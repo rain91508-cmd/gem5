@@ -1,0 +1,9 @@
+# -*- mode:python -*-
+
+Import('*')
+
+if not env['CONF']['BUILD_ISA']:
+    Return()
+
+SimObject('BasePyO3CPU.py', sim_objects=['BasePyO3CPU'])
+Source('pyo3_cpu.cc')
