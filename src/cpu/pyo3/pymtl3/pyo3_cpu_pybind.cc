@@ -1,5 +1,6 @@
 #include "cpu/pyo3/pymtl3/pyo3_cpu_pybind.hh"
 
+#include "arch/riscv/regs/int.hh"
 #include "cpu/pyo3/checker_cpu.hh"
 #include "cpu/pyo3/pyo3_cpu.hh"
 #include "mem/packet.hh"
@@ -96,14 +97,28 @@ PyO3CPUPyBindBridge::setPC(uint64_t pc)
 uint64_t
 PyO3CPUPyBindBridge::getReg(int idx) const
 {
-    // TODO: Get register value from CPU
+    // Get register value from CPU's ThreadContext
+    if (cpu) {
+        ThreadContext *tc = cpu->getThreadContext(0);
+        if (tc && idx >= 0 && idx < 32) {
+            // RISC-V has 32 integer registers (x0-x31)
+            // Use the intRegClass to get the register ID
+            return tc->getReg(RiscvISA::intRegClass[idx]);
+        }
+    }
     return 0;
 }
 
 void
 PyO3CPUPyBindBridge::setReg(int idx, uint64_t val)
 {
-    // TODO: Set register value in CPU
+    // Set register value in CPU's ThreadContext
+    if (cpu) {
+        ThreadContext *tc = cpu->getThreadContext(0);
+        if (tc && idx >= 0 && idx < 32) {
+            tc->setReg(RiscvISA::intRegClass[idx], val);
+        }
+    }
 }
 
 void

@@ -88,6 +88,7 @@ class SimplePipelineCL(Component):
         s.decode_pc = 0
         s.decode_inst = 0
         s.decode_valid = False
+        s.is_compressed_inst = False
 
         s.wb_rd = 0
         s.wb_result = 0
@@ -145,10 +146,11 @@ class SimplePipelineCL(Component):
                 s.tick_pipeline()
 
     def reset_pipeline(s):
-        """Reset pipeline state"""
+        """Reset pipeline state - but NOT register file (registers are initialized by gem5)"""
         s.pc = 0
-        s.reg_file = [0] * 32
-        s.reg_file[0] = 0  # x0 is always 0
+        # Don't reset reg_file - it's initialized by gem5 from ThreadContext
+        # s.reg_file = [0] * 32
+        # s.reg_file[0] = 0  # x0 is always 0
 
         s.fetch_pc = 0
         s.fetch_valid = False
@@ -156,6 +158,7 @@ class SimplePipelineCL(Component):
         s.decode_pc = 0
         s.decode_inst = 0
         s.decode_valid = False
+        s.is_compressed_inst = False
 
         s.wb_rd = 0
         s.wb_result = 0
@@ -314,6 +317,10 @@ class SimplePipelineCL(Component):
 
             # Handle loads and stores specially (they need memory access)
             opcode = decoded["opcode"]
+
+            # Determine PC increment based on instruction type
+            pc_increment = 2 if s.is_compressed_inst else 4
+
             if opcode == 0x03:  # Loads
                 s.trace_mem_access = s.executor.execute_load(
                     decoded["funct3"],
@@ -323,7 +330,7 @@ class SimplePipelineCL(Component):
                 )
                 s._send_load_request(s.trace_mem_access)
                 # Advance PC for load instruction (PC was captured in s.trace_pc)
-                s.pc = pc + 4
+                s.pc = pc + pc_increment
                 s.decode_valid = False
                 return
 
@@ -336,12 +343,27 @@ class SimplePipelineCL(Component):
                 )
                 s._send_store_request(s.trace_mem_access)
                 # Advance PC for store instruction (PC was captured in s.trace_pc)
-                s.pc = pc + 4
+                s.pc = pc + pc_increment
                 s.decode_valid = False
                 return
 
             # Execute the instruction
-            exec_result = s.executor.execute(inst, pc, s.reg_file)
+            # For compressed instructions, treat as NOP for now (not fully supported)
+            if s.is_compressed_inst:
+                unified_print(
+                    f"COMPRESSED: pc={pc:x} inst={inst:04x} - treating as NOP"
+                )
+                exec_result = {
+                    "result": 0,
+                    "next_pc": pc + 2,
+                    "branch_taken": False,
+                    "mem_access": None,
+                    "is_syscall": False,
+                    "syscall_num": 0,
+                    "halted": False,
+                }
+            else:
+                exec_result = s.executor.execute(inst, pc, s.reg_file)
 
             # Capture branch information
             if opcode in [0x63, 0x6F, 0x67]:  # Branch, JAL, JALR
@@ -372,7 +394,11 @@ class SimplePipelineCL(Component):
             s.wb_valid = True
 
             # Update PC
-            s.pc = exec_result["next_pc"]
+            # For compressed instructions, adjust next_pc if it's pc+4
+            next_pc = exec_result["next_pc"]
+            if s.is_compressed_inst and next_pc == pc + 4:
+                next_pc = pc + 2
+            s.pc = next_pc
 
             s.decode_valid = False
 
@@ -506,7 +532,9 @@ class SimplePipelineCL(Component):
         size_map = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1, 5: 2}
         size = size_map.get(funct3, 8)
 
-        unified_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
+        unified_print(
+            f"LOAD: rs1_val={rs1_val:x} imm={imm:x} addr={addr:x} size={size} rd={rd}"
+        )
 
         # Record memory access for trace (will be updated with data when response arrives)
         s.trace_mem_access = MemAccess(
@@ -1089,7 +1117,9 @@ class SimplePipelineCL(Component):
         if not s.ifetch_pending and not s.decode_valid:
             # Request next instruction
             if s.ifetch_request.rdy():
-                req = {"addr": s.pc}
+                # Align fetch address to 4 bytes (for compressed instruction support)
+                fetch_addr = s.pc & ~0x3
+                req = {"addr": fetch_addr}
                 s.ifetch_request(req)
                 s.ifetch_pending = True
                 s.fetch_pc = s.pc
@@ -1098,11 +1128,36 @@ class SimplePipelineCL(Component):
     def handle_ifetch_response(s, resp_dict):
         """Handle instruction fetch response from memory"""
         data = resp_dict.get("data", 0)
-        s.decode_inst = data
-        s.decode_pc = s.fetch_pc
+        pc = s.fetch_pc
+
+        # Check if PC is 2-byte aligned but not 4-byte aligned
+        # In this case, we need to extract the upper 2 bytes of the 4-byte word
+        if pc & 0x2:
+            # PC is 2-byte aligned but not 4-byte aligned
+            # Extract the upper 2 bytes (bits 16-31)
+            inst = (data >> 16) & 0xFFFF
+        else:
+            # PC is 4-byte aligned
+            # Use the lower 2 or 4 bytes
+            inst = data & 0xFFFFFFFF
+
+        # Check if instruction is compressed (opcode bits 0-1 != 0b11)
+        # Compressed instructions are 16-bit, standard instructions are 32-bit
+        is_compressed = (inst & 0x3) != 0x3
+        if is_compressed:
+            # Only use the first 2 bytes for compressed instructions
+            s.decode_inst = inst & 0xFFFF
+            s.is_compressed_inst = True
+        else:
+            s.decode_inst = inst
+            s.is_compressed_inst = False
+
+        s.decode_pc = pc
         s.decode_valid = True
         s.ifetch_pending = False
-        unified_print(f"FETCH: pc={s.fetch_pc:x} inst={data:08x}")
+        unified_print(
+            f"FETCH: pc={pc:x} inst={s.decode_inst:08x} compressed={is_compressed}"
+        )
 
     def handle_dmem_response(s, resp_dict):
         """Handle data memory response"""
@@ -1184,4 +1239,9 @@ class SimplePipelineCL(Component):
     def set_reg(s, idx, val):
         """Set register value"""
         if idx != 0:
+            old_val = s.reg_file[idx]
             s.reg_file[idx] = val & 0xFFFFFFFFFFFFFFFF
+            new_val = s.reg_file[idx]
+            unified_print(
+                f"SET_REG: x{idx} = {val:x} (was {old_val:x}), now {new_val:x}"
+            )

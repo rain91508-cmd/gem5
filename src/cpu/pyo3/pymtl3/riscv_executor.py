@@ -291,7 +291,9 @@ class RISCVExecutor:
         size_map = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1, 5: 2}
         size = size_map.get(funct3, 8)
 
-        unified_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
+        unified_print(
+            f"LOAD: rs1_val={rs1_val:x} imm={imm:x} addr={addr:x} size={size} rd={rd}"
+        )
 
         return MemAccess(
             addr=addr,

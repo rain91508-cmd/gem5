@@ -197,7 +197,10 @@ class MemRequestHandler:
             if self.bridge.pymtl3_model and hasattr(
                 self.bridge.pymtl3_model, "pl2"
             ):
-                self.bridge.pymtl3_model.pl2.handle_mem_response(resp)
+                if hasattr(
+                    self.bridge.pymtl3_model.pl2, "handle_mem_response"
+                ):
+                    self.bridge.pymtl3_model.pl2.handle_mem_response(resp)
 
         # Clear processed responses
         self.pending_responses = []
@@ -377,6 +380,27 @@ class Gem5PyO3CPUBridge:
 
         return self.pymtl3_model
 
+    def sync_registers_from_thread_context(self):
+        """Sync registers from gem5 ThreadContext to PyMTL3 model.
+
+        This is called after the process is initialized to get the initial
+        register values (especially the stack pointer x2).
+        """
+        if self.pybind_bridge and self.pymtl3_model:
+            self.unified_print(f"Syncing registers from ThreadContext...")
+            for i in range(32):
+                reg_val = self.pybind_bridge.get_reg(i)
+                if reg_val != 0:
+                    self.unified_print(f"  x{i} = {reg_val:x}")
+                    self.pymtl3_model.set_reg(i, reg_val)
+                    if i == 2:  # Stack pointer
+                        self.unified_print(
+                            f"Stack pointer (x2) initialized to {reg_val:x}"
+                        )
+            # Verify x2 was set
+            x2_val = self.pybind_bridge.get_reg(2)
+            self.unified_print(f"Verified x2 in ThreadContext: {x2_val:x}")
+
     def tick(self, gem5_tick):
         """
         Advance one cycle - called by gem5 C++.
@@ -467,8 +491,14 @@ class Gem5PyO3CPUBridge:
         return 0
 
     def set_reg(self, idx, val):
-        """Set register value"""
-        pass
+        """Set register value in the Python model"""
+        if self.pymtl3_model:
+            try:
+                self.pymtl3_model.set_reg(idx, val)
+            except Exception as e:
+                self.unified_print(
+                    f"Failed to set register x{idx} in Python model: {e}"
+                )
 
     def is_halted(self):
         """

@@ -122,6 +122,22 @@ PyO3CPU::startup()
     if (!params().switched_out) {
         verifyMemoryMode();
     }
+
+    // Sync registers from ThreadContext after process initialization
+    // This is needed because the stack pointer is set in argsInit() which
+    // is called after activateContext()
+    if (pyBridgeInitialized) {
+        try {
+            pybind11::object sync_regs_fn =
+                pyBridge.attr("sync_registers_from_thread_context");
+            sync_regs_fn();
+            DPRINTF(PyMTL3,
+                    "Registers synced from ThreadContext in startup\n");
+        } catch (const pybind11::error_already_set &e) {
+            DPRINTF(PyMTL3, "Failed to sync registers in startup: %s\n",
+                    e.what());
+        }
+    }
 }
 
 void
@@ -151,7 +167,7 @@ PyO3CPU::activateContext(ThreadID thread_num)
 {
     DPRINTF(PyMTL3, "Activating context for thread %d\n", thread_num);
 
-    // Set the initial PC in the Python model
+    // Set the initial PC and registers in the Python model
     // Get the PC from the workload's entry point
     if (pyBridgeInitialized && thread_num < params().workload.size()) {
         Process *process = params().workload[thread_num];
@@ -299,8 +315,24 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
             Fault fault = mmu->translateAtomic(req, tc, mode);
             if (fault != NoFault) {
                 DPRINTF(PyMTL3, "MMU translation failed: %s\n", fault->name());
-                // Fall back to using virtual address as physical address
-                req->setPaddr(addr);
+                // In SE mode, try to fix up the fault (e.g., stack growth)
+                if (!FullSystem) {
+                    fault->invoke(tc, nullptr);
+                    // Retry translation after fixup
+                    fault = mmu->translateAtomic(req, tc, mode);
+                }
+                if (fault != NoFault) {
+                    DPRINTF(PyMTL3,
+                            "MMU translation still failed after fixup: %s\n",
+                            fault->name());
+                    // Fall back to using virtual address as physical address
+                    req->setPaddr(addr);
+                } else {
+                    DPRINTF(
+                        PyMTL3,
+                        "MMU translated after fixup: vaddr=%#x -> paddr=%#x\n",
+                        addr, req->getPaddr());
+                }
             } else {
                 DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
                         addr, req->getPaddr());
@@ -352,8 +384,10 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
 void
 PyO3CPU::handleMemResponse(PacketPtr pkt)
 {
-    DPRINTF(PyMTL3, "Handling memory response: addr=%#x, size=%lu\n",
-            pkt->getAddr(), pkt->getSize());
+    Addr vaddr = pkt->req->hasVaddr() ? pkt->req->getVaddr() : pkt->getAddr();
+    DPRINTF(PyMTL3,
+            "Handling memory response: paddr=%#x, vaddr=%#x, size=%lu\n",
+            pkt->getAddr(), vaddr, pkt->getSize());
 
     // Extract data from packet
     uint64_t data = 0;
