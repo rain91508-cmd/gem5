@@ -57,6 +57,20 @@ class RiscvTimingSimpleCPU(BaseTimingSimpleCPU, RiscvCPU):
 class RiscvPyO3CPU(BasePyO3CPU, RiscvCPU):
     mmu = RiscvMMU()
 
+    def addCheckerCpu(self):
+        """Add a RISC-V PyO3CheckerCPU for verification."""
+        from m5.objects import PyO3CheckerCPU
+
+        self.checker = PyO3CheckerCPU(
+            workload=self.workload,
+            max_insts=0,  # Unlimited
+            stop_on_mismatch=True,
+        )
+        self.checker.mmu = RiscvMMU()
+        self.checker.cpu_id = self.cpu_id
+        # Don't set up ISA here - let createThreads() handle it
+        # The BaseCPU.createThreads() will set up ISA and decoder automatically
+
 
 class RiscvO3CPU(BaseO3CPU, RiscvCPU):
     mmu = RiscvMMU()

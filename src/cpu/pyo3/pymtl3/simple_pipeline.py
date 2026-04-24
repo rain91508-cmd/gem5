@@ -20,21 +20,13 @@ from .trace_packet import (
     TracePacket,
 )
 
-# Debug flag - set to True to enable debug prints
-DEBUG = True
-
-
-def debug_print(*args):
-    """Print debug message if DEBUG is enabled"""
-    if DEBUG:
-        # Import here to avoid circular import
-        try:
-            from .gem5_bridge import unified_print
-
-            unified_print("[SimplePipeline]", *args)
-        except ImportError:
-            # Fallback if import fails
-            print("[SimplePipeline]", *args)
+# Import unified_print from gem5_bridge for debug output
+try:
+    from .gem5_bridge import unified_print
+except ImportError:
+    # Fallback if import fails
+    def unified_print(*args):
+        print("[PyMTL3]", *args)
 
 
 class SimplePipelineCL(Component):
@@ -136,6 +128,9 @@ class SimplePipelineCL(Component):
         s.trace_mem_access = None  # For loads/stores
         s.trace_is_syscall = False
         s.trace_syscall_num = 0
+        s.trace_is_branch = False
+        s.trace_branch_taken = False
+        s.trace_branch_target = 0
         s.trace_pending = False
 
         # Instruction executor
@@ -192,7 +187,7 @@ class SimplePipelineCL(Component):
         if s.wb_valid:
             if s.wb_rd != 0:  # x0 is always 0
                 s.reg_file[s.wb_rd] = s.wb_result & 0xFFFFFFFFFFFFFFFF
-                debug_print(f"WB: x{s.wb_rd} = {s.wb_result:x}")
+                unified_print(f"WB: x{s.wb_rd} = {s.wb_result:x}")
 
             # Generate trace packet for committed instruction
             s.generate_trace_packet()
@@ -253,13 +248,16 @@ class SimplePipelineCL(Component):
                 else []
             ),
             syscall_result=s.wb_result if s.trace_is_syscall else 0,
+            is_branch=s.trace_is_branch,
+            branch_taken=s.trace_branch_taken,
+            branch_target=s.trace_branch_target,
             cycle=0,  # Will be filled by bridge
         )
 
         # Send trace packet through interface
         if s.trace_request.rdy():
             s.trace_request(packet.to_dict())
-            debug_print(
+            unified_print(
                 f"TRACE: pc={s.trace_pc:x} op={s.trace_opcode:02x} rd={s.wb_rd}"
             )
 
@@ -274,7 +272,10 @@ class SimplePipelineCL(Component):
             return
 
         if s.store_pending:
-            # Store is in progress
+            # Store is in progress - generate trace and complete
+            s.wb_rd = 0  # Stores don't write to registers
+            s.wb_result = 0
+            s.wb_valid = True
             s.store_pending = False
             return
 
@@ -307,6 +308,9 @@ class SimplePipelineCL(Component):
             s.trace_mem_access = None
             s.trace_is_syscall = False
             s.trace_syscall_num = 0
+            s.trace_is_branch = False
+            s.trace_branch_taken = False
+            s.trace_branch_target = 0
 
             # Handle loads and stores specially (they need memory access)
             opcode = decoded["opcode"]
@@ -318,6 +322,8 @@ class SimplePipelineCL(Component):
                     decoded["rd"],
                 )
                 s._send_load_request(s.trace_mem_access)
+                # Advance PC for load instruction (PC was captured in s.trace_pc)
+                s.pc = pc + 4
                 s.decode_valid = False
                 return
 
@@ -329,11 +335,19 @@ class SimplePipelineCL(Component):
                     decoded["imm_s"],
                 )
                 s._send_store_request(s.trace_mem_access)
+                # Advance PC for store instruction (PC was captured in s.trace_pc)
+                s.pc = pc + 4
                 s.decode_valid = False
                 return
 
             # Execute the instruction
             exec_result = s.executor.execute(inst, pc, s.reg_file)
+
+            # Capture branch information
+            if opcode in [0x63, 0x6F, 0x67]:  # Branch, JAL, JALR
+                s.trace_is_branch = True
+                s.trace_branch_taken = exec_result["branch_taken"]
+                s.trace_branch_target = exec_result["next_pc"]
 
             # Handle syscall
             if exec_result["is_syscall"]:
@@ -492,7 +506,7 @@ class SimplePipelineCL(Component):
         size_map = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1, 5: 2}
         size = size_map.get(funct3, 8)
 
-        debug_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
+        unified_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
 
         # Record memory access for trace (will be updated with data when response arrives)
         s.trace_mem_access = MemAccess(
@@ -521,7 +535,7 @@ class SimplePipelineCL(Component):
         # Mask and align data
         data = rs2_val & ((1 << (size * 8)) - 1)
 
-        debug_print(f"STORE: addr={addr:x} size={size} data={data:x}")
+        unified_print(f"STORE: addr={addr:x} size={size} data={data:x}")
 
         # Record memory access for trace
         s.trace_mem_access = MemAccess(
@@ -568,7 +582,7 @@ class SimplePipelineCL(Component):
         a1 = s.reg_file[11]  # arg1
         a2 = s.reg_file[12]  # arg2
 
-        debug_print(
+        unified_print(
             f"ECALL: syscall={syscall_num} a0={a0:x} a1={a1:x} a2={a2:x}"
         )
 
@@ -582,7 +596,7 @@ class SimplePipelineCL(Component):
             # a0 = fd, a1 = buf, a2 = count
             result = s.handle_sys_write(a0, a1, a2)
         elif syscall_num == 93:  # sys_exit
-            debug_print(f"EXIT: code={a0}")
+            unified_print(f"EXIT: code={a0}")
             s.halted = True
             result = 0
         elif syscall_num == 214:  # sys_brk
@@ -592,7 +606,7 @@ class SimplePipelineCL(Component):
             # Simplified mmap - just return a fixed address
             result = 0x20000000
         elif syscall_num == 96:  # sys_exit_group
-            debug_print(f"EXIT_GROUP: code={a0}")
+            unified_print(f"EXIT_GROUP: code={a0}")
             s.halted = True
             result = 0
         elif syscall_num == 63:  # sys_read
@@ -758,7 +772,7 @@ class SimplePipelineCL(Component):
         elif syscall_num == 289:  # sys_io_cancel
             result = 0
         elif syscall_num == 290:  # sys_exit_group
-            debug_print(f"EXIT_GROUP: code={a0}")
+            unified_print(f"EXIT_GROUP: code={a0}")
             s.halted = True
             result = 0
         elif syscall_num == 291:  # sys_lookup_dcookie
@@ -994,7 +1008,7 @@ class SimplePipelineCL(Component):
         elif syscall_num == 406:  # sys_kexec_file_load
             result = -1
         else:
-            debug_print(f"UNHANDLED SYSCALL: {syscall_num}")
+            unified_print(f"UNHANDLED SYSCALL: {syscall_num}")
             result = -1
 
         s.syscall_result = result
@@ -1006,68 +1020,68 @@ class SimplePipelineCL(Component):
         if fd == 1 or fd == 2:  # stdout or stderr
             # For now, just print that we received a write syscall
             # In a full implementation, we'd read from memory at buf
-            debug_print(f"WRITE: fd={fd} buf={buf:x} count={count}")
+            unified_print(f"WRITE: fd={fd} buf={buf:x} count={count}")
             # Return number of bytes written
             return count
         return -1
 
     def handle_sys_read(s, fd, buf, count):
         """Handle sys_read syscall"""
-        debug_print(f"READ: fd={fd} buf={buf:x} count={count}")
+        unified_print(f"READ: fd={fd} buf={buf:x} count={count}")
         return 0  # EOF
 
     def handle_sys_openat(s, dirfd, pathname, flags):
         """Handle sys_openat syscall"""
-        debug_print(
+        unified_print(
             f"OPENAT: dirfd={dirfd} pathname={pathname:x} flags={flags}"
         )
         return 3  # Return a file descriptor
 
     def handle_sys_fstat(s, fd, buf):
         """Handle sys_fstat syscall"""
-        debug_print(f"FSTAT: fd={fd} buf={buf:x}")
+        unified_print(f"FSTAT: fd={fd} buf={buf:x}")
         return 0
 
     def handle_sys_fstatat(s, dirfd, pathname, buf):
         """Handle sys_fstatat syscall"""
-        debug_print(
+        unified_print(
             f"FSTATAT: dirfd={dirfd} pathname={pathname:x} buf={buf:x}"
         )
         return 0
 
     def handle_sys_writev(s, fd, iov, iovcnt):
         """Handle sys_writev syscall"""
-        debug_print(f"WRITEV: fd={fd} iov={iov:x} iovcnt={iovcnt}")
+        unified_print(f"WRITEV: fd={fd} iov={iov:x} iovcnt={iovcnt}")
         return 0
 
     def handle_sys_clock_gettime(s, clk_id, tp):
         """Handle sys_clock_gettime syscall"""
-        debug_print(f"CLOCK_GETTIME: clk_id={clk_id} tp={tp:x}")
+        unified_print(f"CLOCK_GETTIME: clk_id={clk_id} tp={tp:x}")
         return 0
 
     def handle_sys_uname(s, buf):
         """Handle sys_uname syscall"""
-        debug_print(f"UNAME: buf={buf:x}")
+        unified_print(f"UNAME: buf={buf:x}")
         return 0
 
     def handle_sys_getrlimit(s, resource, rlim):
         """Handle sys_getrlimit syscall"""
-        debug_print(f"GETRLIMIT: resource={resource} rlim={rlim:x}")
+        unified_print(f"GETRLIMIT: resource={resource} rlim={rlim:x}")
         return 0
 
     def handle_sys_gettimeofday(s, tv, tz):
         """Handle sys_gettimeofday syscall"""
-        debug_print(f"GETTIMEOFDAY: tv={tv:x} tz={tz:x}")
+        unified_print(f"GETTIMEOFDAY: tv={tv:x} tz={tz:x}")
         return 0
 
     def handle_sys_sysinfo(s, info):
         """Handle sys_sysinfo syscall"""
-        debug_print(f"SYSINFO: info={info:x}")
+        unified_print(f"SYSINFO: info={info:x}")
         return 0
 
     def handle_sys_getrandom(s, buf, buflen, flags):
         """Handle sys_getrandom syscall"""
-        debug_print(f"GETRANDOM: buf={buf:x} buflen={buflen} flags={flags}")
+        unified_print(f"GETRANDOM: buf={buf:x} buflen={buflen} flags={flags}")
         return buflen
 
     def stage_fetch(s):
@@ -1088,7 +1102,7 @@ class SimplePipelineCL(Component):
         s.decode_pc = s.fetch_pc
         s.decode_valid = True
         s.ifetch_pending = False
-        debug_print(f"FETCH: pc={s.fetch_pc:x} inst={data:08x}")
+        unified_print(f"FETCH: pc={s.fetch_pc:x} inst={data:08x}")
 
     def handle_dmem_response(s, resp_dict):
         """Handle data memory response"""
@@ -1133,7 +1147,7 @@ class SimplePipelineCL(Component):
             ):
                 s.trace_mem_access.data = result
 
-            debug_print(
+            unified_print(
                 f"LOAD RESP: addr={addr:x} data={data:x} result={result:x}"
             )
 
@@ -1155,8 +1169,9 @@ class SimplePipelineCL(Component):
 
     def set_pc(s, pc):
         """Set PC"""
-        s.pc = pc
-        s.fetch_pc = pc
+        pc_u64 = int(pc) & 0xFFFFFFFFFFFFFFFF
+        s.pc = pc_u64
+        s.fetch_pc = pc_u64
         s.fetch_valid = False
         s.decode_valid = False
 

@@ -1,5 +1,6 @@
 #include "cpu/pyo3/pymtl3/pyo3_cpu_pybind.hh"
 
+#include "cpu/pyo3/checker_cpu.hh"
 #include "cpu/pyo3/pyo3_cpu.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
@@ -105,6 +106,34 @@ PyO3CPUPyBindBridge::setReg(int idx, uint64_t val)
     // TODO: Set register value in CPU
 }
 
+void
+PyO3CPUPyBindBridge::connectCheckerCPU(pybind11::object checker_cpu)
+{
+    // Forward to the CPU's connectCheckerCPU method
+    if (cpu) {
+        cpu->connectCheckerCPU(checker_cpu);
+    }
+}
+
+// Helper function to connect checker CPU to PyO3CPU
+// This is called from Python after m5.instantiate()
+void
+connectPyO3CheckerCPU(PyO3CPU *cpu, pybind11::object checker_cpu)
+{
+    if (cpu) {
+        cpu->connectCheckerCPU(checker_cpu);
+    }
+}
+
+// Helper function to process a trace packet on the checker CPU
+void
+processTracePacketOnChecker(PyO3CheckerCPU *checker, pybind11::dict trace_dict)
+{
+    if (checker) {
+        checker->processTracePacket(trace_dict);
+    }
+}
+
 // pybind11 module initialization function
 void
 pyo3_cpu_pybind_init(pybind11::module_ &m)
@@ -138,10 +167,19 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
         .def("get_pc", &PyO3CPUPyBindBridge::getPC)
         .def("set_pc", &PyO3CPUPyBindBridge::setPC)
         .def("get_reg", &PyO3CPUPyBindBridge::getReg)
-        .def("set_reg", &PyO3CPUPyBindBridge::setReg);
+        .def("set_reg", &PyO3CPUPyBindBridge::setReg)
+        .def("connect_checker_cpu", &PyO3CPUPyBindBridge::connectCheckerCPU,
+             "Connect a checker CPU to receive trace packets");
 
-    // Note: PyO3CPU class is already registered by gem5's main module
-    // We don't re-register it here to avoid "already registered" errors
+    // Expose the helper function to connect checker CPU
+    m.def("connect_py_o3_checker_cpu", &connectPyO3CheckerCPU,
+          "Connect a checker CPU to a PyO3CPU", pybind11::arg("cpu"),
+          pybind11::arg("checker_cpu"));
+
+    // Expose the helper function to process trace packets on checker CPU
+    m.def("process_trace_packet_on_checker", &processTracePacketOnChecker,
+          "Process a trace packet on the checker CPU",
+          pybind11::arg("checker"), pybind11::arg("trace_dict"));
 }
 
 // Use gem5's pybind11 module initialization macro

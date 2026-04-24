@@ -92,12 +92,12 @@ PyO3CPU::initPythonBridge()
         }
 
         // Create the bridge and model
-        pybind11::tuple result =
-            create_pymtl3_cpu(this,         // gem5_cpu
-                              cpp_print_fn, // cpp_print_fn
-                              true,         // debug
-                              initial_pc    // initial_pc
-            );
+        pybind11::tuple result = create_pymtl3_cpu(
+            this,           // gem5_cpu
+            cpp_print_fn,   // cpp_print_fn
+            DTRACE(PyMTL3), // debug - enabled if PyMTL3 flag is set
+            initial_pc      // initial_pc
+        );
 
         pyBridge = result[0];
         pyModel = result[1];
@@ -170,7 +170,7 @@ PyO3CPU::activateContext(ThreadID thread_num)
     }
 
     if (!fetchEvent.scheduled()) {
-        schedule(fetchEvent, clockEdge(Cycles(0)));
+        schedule(fetchEvent, clockEdge(Cycles(1)));
     }
 
     BaseCPU::activateContext(thread_num);
@@ -243,8 +243,6 @@ PyO3CPU::fetch()
 void
 PyO3CPU::tick()
 {
-    DPRINTF(PyMTL3, "Tick called at tick %lu\n", curTick());
-
     if (!pyBridgeInitialized) {
         return;
     }
@@ -276,11 +274,47 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
         flags |= Request::INST_FETCH;
     }
 
-    RequestPtr req = std::make_shared<Request>(addr, size, flags, 0);
+    // Create request using setVirt which is the proper way for SE mode
+    RequestPtr req = std::make_shared<Request>();
     req->taskId(taskId());
     if (threadContexts.size() > 0) {
         req->setContext(threadContexts[0]->contextId());
     }
+
+    // Set up virtual address
+    // Use proper requestor ID for instruction or data fetches
+    RequestorID req_id = is_write ? dataRequestorId() : instRequestorId();
+    req->setVirt(addr, size, flags, req_id, addr);
+
+    // Use MMU to translate virtual address to physical address
+    // This is necessary for SE mode where virtual addresses are mapped
+    if (threadContexts.size() > 0) {
+        ThreadContext *tc = threadContexts[0];
+        BaseMMU *mmu = tc->getMMUPtr();
+        if (mmu) {
+            BaseMMU::Mode mode = is_write ? BaseMMU::Write : BaseMMU::Read;
+            if (!is_write) {
+                mode = BaseMMU::Execute; // Instruction fetch
+            }
+            Fault fault = mmu->translateAtomic(req, tc, mode);
+            if (fault != NoFault) {
+                DPRINTF(PyMTL3, "MMU translation failed: %s\n", fault->name());
+                // Fall back to using virtual address as physical address
+                req->setPaddr(addr);
+            } else {
+                DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
+                        addr, req->getPaddr());
+            }
+        } else {
+            // No MMU, use virtual address as physical address
+            req->setPaddr(addr);
+        }
+    } else {
+        req->setPaddr(addr);
+    }
+
+    DPRINTF(PyMTL3, "Request created: vaddr=%#x, paddr=%#x, size=%u\n",
+            req->getVaddr(), req->getPaddr(), req->getSize());
 
     // Create a packet
     MemCmd cmd = is_write ? MemCmd::WriteReq : MemCmd::ReadReq;
@@ -294,11 +328,19 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
     }
     pkt->dataDynamic(pkt_data);
 
+    DPRINTF(PyMTL3, "Packet created: addr=%#x, size=%u, cmd=%s\n",
+            pkt->getAddr(), pkt->getSize(), pkt->cmdString());
+
+    // Verify the request is valid
+    DPRINTF(PyMTL3, "Request flags: vaddr_valid=%d, paddr_valid=%d\n",
+            req->hasVaddr(), req->hasPaddr());
+
     // Try to send the request
     if (!memPort.sendTimingReq(pkt)) {
         // Need to wait for retry
         DPRINTF(PyMTL3, "Memory request needs retry\n");
-        delete pkt;
+        // Save packet for retry instead of deleting
+        pendingPkt = pkt;
         waitingForRetry = true;
         return false;
     }
@@ -317,6 +359,11 @@ PyO3CPU::handleMemResponse(PacketPtr pkt)
     uint64_t data = 0;
     if (pkt->isRead()) {
         memcpy(&data, pkt->getPtr<uint8_t>(), pkt->getSize());
+        DPRINTF(
+            PyMTL3,
+            "Memory response data: raw bytes=%02x %02x %02x %02x, data=%#x\n",
+            pkt->getPtr<uint8_t>()[0], pkt->getPtr<uint8_t>()[1],
+            pkt->getPtr<uint8_t>()[2], pkt->getPtr<uint8_t>()[3], data);
     }
 
     // Pass response to Python
@@ -325,8 +372,13 @@ PyO3CPU::handleMemResponse(PacketPtr pkt)
             pybind11::object handle_resp_fn =
                 pyBridge.attr("handle_mem_response");
             pybind11::dict resp;
-            resp["addr"] = pkt->getAddr();
-            resp["data"] = data;
+            // Use virtual address if available, otherwise physical address
+            // This ensures the PL2 cache can match the response to the pending
+            // request
+            Addr resp_addr =
+                pkt->req->hasVaddr() ? pkt->req->getVaddr() : pkt->getAddr();
+            resp["addr"] = resp_addr & 0xFFFFFFFFFFFFFFFF;
+            resp["data"] = data & 0xFFFFFFFFFFFFFFFF;
             resp["size"] = pkt->getSize();
             resp["latency"] = 1;
             resp["error"] = false;
@@ -345,6 +397,50 @@ void
 PyO3CPU::pyPrint(const std::string &msg)
 {
     DPRINTF(PyMTL3, "%s\n", msg);
+}
+
+void
+PyO3CPU::connectCheckerCPU(pybind11::object checker_cpu)
+{
+    DPRINTF(PyMTL3, "Connecting checker CPU to trace handler\n");
+
+    if (!pyBridgeInitialized) {
+        DPRINTF(PyMTL3,
+                "Cannot connect checker CPU: Python bridge not initialized\n");
+        return;
+    }
+
+    try {
+        // Call the Python bridge's connect_checker_cpu method
+        pybind11::object connect_fn = pyBridge.attr("connect_checker_cpu");
+        connect_fn(checker_cpu);
+        DPRINTF(PyMTL3, "Checker CPU connected successfully\n");
+    } catch (const pybind11::error_already_set &e) {
+        DPRINTF(PyMTL3, "Failed to connect checker CPU: %s\n", e.what());
+    } catch (const std::exception &e) {
+        DPRINTF(PyMTL3, "Failed to connect checker CPU: %s\n", e.what());
+    }
+}
+
+bool
+PyO3CPU::isHalted() const
+{
+    if (!pyBridgeInitialized) {
+        return false;
+    }
+
+    try {
+        // Call the Python bridge's is_halted method
+        pybind11::object is_halted_fn = pyBridge.attr("is_halted");
+        pybind11::object result = is_halted_fn();
+        return result.cast<bool>();
+    } catch (const pybind11::error_already_set &e) {
+        DPRINTF(PyMTL3, "Failed to check halted state: %s\n", e.what());
+    } catch (const std::exception &e) {
+        DPRINTF(PyMTL3, "Failed to check halted state: %s\n", e.what());
+    }
+
+    return false;
 }
 
 pybind11::dict
@@ -386,8 +482,25 @@ void
 PyO3CPU::MemPort::recvReqRetry()
 {
     DPRINTF(PyMTL3, "Received request retry\n");
-    // TODO: Handle request retry
-    cpu->waitingForRetry = false;
+
+    // Retry the pending packet if there is one
+    if (cpu->pendingPkt != nullptr) {
+        DPRINTF(PyMTL3, "Retrying memory request: addr=%#x\n",
+                cpu->pendingPkt->getAddr());
+
+        if (sendTimingReq(cpu->pendingPkt)) {
+            // Retry successful, clear pending state
+            cpu->pendingPkt = nullptr;
+            cpu->waitingForRetry = false;
+            DPRINTF(PyMTL3, "Memory request retry successful\n");
+        } else {
+            // Still blocked, will retry again later
+            DPRINTF(PyMTL3, "Memory request retry failed, still waiting\n");
+        }
+    } else {
+        // No pending packet, just clear the flag
+        cpu->waitingForRetry = false;
+    }
 }
 
 void

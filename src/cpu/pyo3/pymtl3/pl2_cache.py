@@ -102,9 +102,9 @@ class PyO3PL2CacheCL(Component):
         Args:
             req_dict: dict with keys 'addr'
         """
-        addr = req_dict.get("addr", 0)
+        addr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
 
-        # Mark as pending ifetch request
+        # Always add to pending first (so we know how to route the response)
         s.pending_requests[addr] = {"type": "ifetch", "addr": addr}
 
         # Forward to gem5 memory
@@ -116,7 +116,15 @@ class PyO3PL2CacheCL(Component):
                 "data": 0,
                 "flags": 0,
             }
-            s.mem_request(mem_req)
+            resp = s.mem_request(mem_req)
+            # If request was not accepted (needs retry), keep it in pending
+            # C++ will retry and response will come back later
+            if resp.get("error", False):
+                # Request needs retry - will be retried by C++
+                pass
+        else:
+            # Memory not ready - will be retried by C++
+            pass
 
     def handle_dmem_request(s, req_dict):
         """
@@ -126,12 +134,12 @@ class PyO3PL2CacheCL(Component):
         Args:
             req_dict: dict with keys 'addr', 'is_write', 'data', 'size'
         """
-        addr = req_dict.get("addr", 0)
+        addr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
         is_write = req_dict.get("is_write", False)
         data = req_dict.get("data", 0)
         size = req_dict.get("size", 8)  # Default 8 bytes
 
-        # Mark as pending dmem request
+        # Always add to pending first (so we know how to route the response)
         s.pending_requests[addr] = {
             "type": "dmem",
             "addr": addr,
@@ -148,7 +156,15 @@ class PyO3PL2CacheCL(Component):
                 "data": data,
                 "flags": 0,
             }
-            s.mem_request(mem_req)
+            resp = s.mem_request(mem_req)
+            # If request was not accepted (needs retry), keep it in pending
+            # C++ will retry and response will come back later
+            if resp.get("error", False):
+                # Request needs retry - will be retried by C++
+                pass
+        else:
+            # Memory not ready - will be retried by C++
+            pass
 
     def handle_mem_response(s, resp_dict):
         """
@@ -158,7 +174,7 @@ class PyO3PL2CacheCL(Component):
         Args:
             resp_dict: dict with keys 'addr', 'data', 'latency', 'error'
         """
-        addr = resp_dict.get("addr", 0)
+        addr = int(resp_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
 
         # Find and remove pending request
         pending = s.pending_requests.pop(addr, None)

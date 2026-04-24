@@ -33,3 +33,26 @@ class BasePyO3CPU(BaseCPU):
 
     # Port for unified memory access (instruction + data)
     mem_port = RequestPort("Unified memory port for instruction and data")
+
+    # Checker CPU for verification
+    checker = Param.BaseCPU(NULL, "Checker CPU for verification")
+
+    def addCheckerCpu(self):
+        """Add a checker CPU for verification.
+
+        The checker CPU will receive trace packets from this CPU and verify
+        instruction execution on its own memory system.
+        """
+        if not hasattr(self, "_checker_cpu_class"):
+            print("Warning: No checker CPU class defined for this CPU type")
+            return
+
+        self.checker = self._checker_cpu_class(
+            workload=self.workload,
+            max_insts=0,  # Unlimited
+            stop_on_mismatch=True,
+        )
+        self.checker.cpu_id = self.cpu_id
+
+        # Connect the checker CPU to this CPU's trace output
+        # This will be done after Python bridge initialization

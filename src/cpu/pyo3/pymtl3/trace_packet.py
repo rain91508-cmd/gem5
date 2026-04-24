@@ -92,6 +92,11 @@ class TracePacket:
     syscall_args: List[int]  # System call arguments
     syscall_result: int  # System call result
 
+    # Branch info
+    is_branch: bool  # True if this is a branch/jump instruction
+    branch_taken: bool  # True if branch was taken
+    branch_target: int  # Target PC if branch taken
+
     # Timing info (for reference)
     cycle: int  # Cycle number when committed
 
@@ -115,6 +120,9 @@ class TracePacket:
         syscall_num: int = 0,
         syscall_args: Optional[List[int]] = None,
         syscall_result: int = 0,
+        is_branch: bool = False,
+        branch_taken: bool = False,
+        branch_target: int = 0,
         cycle: int = 0,
     ):
         self.pc = pc
@@ -135,59 +143,79 @@ class TracePacket:
         self.syscall_num = syscall_num
         self.syscall_args = syscall_args or []
         self.syscall_result = syscall_result
+        self.is_branch = is_branch
+        self.branch_taken = branch_taken
+        self.branch_target = branch_target
         self.cycle = cycle
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert trace packet to dictionary for serialization"""
+
+        # Helper to ensure 64-bit unsigned values
+        def u64(val: int) -> int:
+            return int(val) & 0xFFFFFFFFFFFFFFFF
+
+        def u32(val: int) -> int:
+            return int(val) & 0xFFFFFFFF
+
+        def u16(val: int) -> int:
+            return int(val) & 0xFFFF
+
+        def u8(val: int) -> int:
+            return int(val) & 0xFF
+
         return {
-            "pc": self.pc,
-            "inst": self.inst,
-            "opcode": self.opcode,
-            "rd": self.rd,
-            "rs1": self.rs1,
-            "rs2": self.rs2,
-            "funct3": self.funct3,
-            "funct7": self.funct7,
+            "pc": u64(self.pc),
+            "inst": u32(self.inst),
+            "opcode": u8(self.opcode),
+            "rd": u8(self.rd),
+            "rs1": u8(self.rs1),
+            "rs2": u8(self.rs2),
+            "funct3": u8(self.funct3),
+            "funct7": u8(self.funct7),
             "gpr_accesses": [
                 {
-                    "reg_idx": a.reg_idx,
-                    "value": a.value,
-                    "is_write": a.is_write,
+                    "reg_idx": u8(a.reg_idx),
+                    "value": u64(a.value),
+                    "is_write": bool(a.is_write),
                 }
                 for a in self.gpr_accesses
             ],
             "fpr_accesses": [
                 {
-                    "reg_idx": a.reg_idx,
-                    "value": a.value,
-                    "is_write": a.is_write,
+                    "reg_idx": u8(a.reg_idx),
+                    "value": u64(a.value),
+                    "is_write": bool(a.is_write),
                 }
                 for a in self.fpr_accesses
             ],
             "csr_accesses": [
                 {
-                    "csr_addr": a.csr_addr,
-                    "value": a.value,
-                    "is_write": a.is_write,
+                    "csr_addr": u16(a.csr_addr),
+                    "value": u64(a.value),
+                    "is_write": bool(a.is_write),
                 }
                 for a in self.csr_accesses
             ],
             "mem_accesses": [
                 {
-                    "addr": a.addr,
-                    "size": a.size,
-                    "data": a.data,
-                    "is_write": a.is_write,
+                    "addr": u64(a.addr),
+                    "size": u8(a.size),
+                    "data": u64(a.data),
+                    "is_write": bool(a.is_write),
                 }
                 for a in self.mem_accesses
             ],
-            "fault": self.fault,
-            "fault_type": self.fault_type,
-            "is_syscall": self.is_syscall,
-            "syscall_num": self.syscall_num,
-            "syscall_args": self.syscall_args,
-            "syscall_result": self.syscall_result,
-            "cycle": self.cycle,
+            "fault": bool(self.fault),
+            "fault_type": str(self.fault_type),
+            "is_syscall": bool(self.is_syscall),
+            "syscall_num": u64(self.syscall_num),
+            "syscall_args": [u64(arg) for arg in self.syscall_args],
+            "syscall_result": u64(self.syscall_result),
+            "is_branch": bool(self.is_branch),
+            "branch_taken": bool(self.branch_taken),
+            "branch_target": u64(self.branch_target),
+            "cycle": u64(self.cycle),
         }
 
     @classmethod
@@ -208,6 +236,9 @@ class TracePacket:
             syscall_num=d.get("syscall_num", 0),
             syscall_args=d.get("syscall_args", []),
             syscall_result=d.get("syscall_result", 0),
+            is_branch=d.get("is_branch", False),
+            branch_taken=d.get("branch_taken", False),
+            branch_target=d.get("branch_target", 0),
             cycle=d.get("cycle", 0),
         )
 

@@ -7,21 +7,13 @@ It provides a clean separation between the pipeline control and instruction exec
 
 from .trace_packet import MemAccess
 
-# Debug flag - set to True to enable debug prints
-DEBUG = True
-
-
-def debug_print(*args):
-    """Print debug message if DEBUG is enabled"""
-    if DEBUG:
-        # Import here to avoid circular import
-        try:
-            from .gem5_bridge import unified_print
-
-            unified_print("[RISCVExecutor]", *args)
-        except ImportError:
-            # Fallback if import fails
-            print("[RISCVExecutor]", *args)
+# Import unified_print from gem5_bridge for debug output
+try:
+    from .gem5_bridge import unified_print
+except ImportError:
+    # Fallback if import fails
+    def unified_print(*args):
+        print("[RISCVExecutor]", *args)
 
 
 class RISCVExecutor:
@@ -120,15 +112,17 @@ class RISCVExecutor:
         rs2_val = reg_file[rs2]
 
         result = 0
-        next_pc = pc + 4
+        next_pc = (pc + 4) & 0xFFFFFFFFFFFFFFFF
         branch_taken = False
         mem_access = None
         is_syscall = False
         syscall_num = 0
         halted = False
 
-        debug_print(
-            f"EXEC: pc={pc:x} opcode={opcode:02x} rd={rd} rs1={rs1} rs2={rs2}"
+        # Mask PC to 64 bits for display
+        pc_u64 = pc & 0xFFFFFFFFFFFFFFFF
+        unified_print(
+            f"EXEC: pc={pc_u64:x} opcode={opcode:02x} rd={rd} rs1={rs1} rs2={rs2}"
         )
 
         # Execute based on opcode
@@ -152,15 +146,17 @@ class RISCVExecutor:
             next_pc, branch_taken = self.execute_branch(
                 funct3, rs1_val, rs2_val, pc, decoded["imm_b"]
             )
+            next_pc = next_pc & 0xFFFFFFFFFFFFFFFF
 
         elif opcode == 0x6F:  # JAL
-            result = pc + 4
-            next_pc = pc + decoded["imm_j"]
+            result = (pc + 4) & 0xFFFFFFFFFFFFFFFF
+            next_pc = (pc + decoded["imm_j"]) & 0xFFFFFFFFFFFFFFFF
             branch_taken = True
 
         elif opcode == 0x67:  # JALR
-            result = pc + 4
+            result = (pc + 4) & 0xFFFFFFFFFFFFFFFF
             next_pc = (rs1_val + decoded["imm_i"]) & ~1
+            next_pc = next_pc & 0xFFFFFFFFFFFFFFFF
             branch_taken = True
 
         elif opcode == 0x37:  # LUI
@@ -177,7 +173,7 @@ class RISCVExecutor:
                 result, halted = self.execute_ecall(reg_file)
             elif funct3 == 0 and funct7 == 1:
                 # EBREAK
-                debug_print(f"EBREAK at pc={pc:x}")
+                unified_print(f"EBREAK at pc={pc:x}")
                 halted = True
 
         return {
@@ -295,7 +291,7 @@ class RISCVExecutor:
         size_map = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1, 5: 2}
         size = size_map.get(funct3, 8)
 
-        debug_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
+        unified_print(f"LOAD: addr={addr:x} size={size} rd={rd}")
 
         return MemAccess(
             addr=addr,
@@ -314,7 +310,7 @@ class RISCVExecutor:
         # Mask and align data
         data = rs2_val & ((1 << (size * 8)) - 1)
 
-        debug_print(f"STORE: addr={addr:x} size={size} data={data:x}")
+        unified_print(f"STORE: addr={addr:x} size={size} data={data:x}")
 
         return MemAccess(addr=addr, size=size, data=data, is_write=True)
 
@@ -352,7 +348,7 @@ class RISCVExecutor:
         a1 = reg_file[11]  # arg1
         a2 = reg_file[12]  # arg2
 
-        debug_print(
+        unified_print(
             f"ECALL: syscall={syscall_num} a0={a0:x} a1={a1:x} a2={a2:x}"
         )
 
@@ -362,14 +358,14 @@ class RISCVExecutor:
         if syscall_num == 64:  # sys_write
             result = self.handle_sys_write(a0, a1, a2)
         elif syscall_num == 93:  # sys_exit
-            debug_print(f"EXIT: code={a0}")
+            unified_print(f"EXIT: code={a0}")
             halted = True
         elif syscall_num == 214:  # sys_brk
             result = a0 if a0 != 0 else 0x10000000
         elif syscall_num == 222:  # sys_mmap
             result = 0x20000000
         elif syscall_num == 96:  # sys_exit_group
-            debug_print(f"EXIT_GROUP: code={a0}")
+            unified_print(f"EXIT_GROUP: code={a0}")
             halted = True
         elif syscall_num == 63:  # sys_read
             result = self.handle_sys_read(a0, a1, a2)
@@ -390,10 +386,10 @@ class RISCVExecutor:
         elif syscall_num == 169:  # sys_gettimeofday
             result = 0
         elif syscall_num == 290:  # sys_exit_group
-            debug_print(f"EXIT_GROUP: code={a0}")
+            unified_print(f"EXIT_GROUP: code={a0}")
             halted = True
         else:
-            debug_print(f"UNHANDLED SYSCALL: {syscall_num}")
+            unified_print(f"UNHANDLED SYSCALL: {syscall_num}")
             result = -1
 
         return result, halted
@@ -401,19 +397,20 @@ class RISCVExecutor:
     def handle_sys_write(self, fd, buf, count):
         """Handle sys_write syscall"""
         if fd == 1 or fd == 2:  # stdout or stderr
-            debug_print(f"WRITE: fd={fd} buf={buf:x} count={count}")
+            unified_print(f"WRITE: fd={fd} buf={buf:x} count={count}")
             return count
         return -1
 
     def handle_sys_read(self, fd, buf, count):
         """Handle sys_read syscall"""
-        debug_print(f"READ: fd={fd} buf={buf:x} count={count}")
+        unified_print(f"READ: fd={fd} buf={buf:x} count={count}")
         return 0  # EOF
 
     def sext(self, val, bits):
         """Sign-extend a value to 64 bits"""
         if val & (1 << (bits - 1)):
-            return val | ((0xFFFFFFFFFFFFFFFF >> bits) << bits)
+            # Sign bit is set, extend with 1s
+            return val | (~((1 << bits) - 1) & 0xFFFFFFFFFFFFFFFF)
         return val
 
     def signed(self, val, bits):

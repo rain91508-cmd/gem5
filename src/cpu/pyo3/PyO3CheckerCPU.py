@@ -24,7 +24,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from m5.objects.BaseCPU import BaseCPU
+from m5.objects.CheckerCPU import CheckerCPU
 from m5.params import *
 from m5.proxy import *
 from m5.SimObject import SimObject
@@ -42,7 +42,7 @@ except ImportError:
     has_riscv = False
 
 
-class PyO3CheckerCPU(BaseCPU):
+class PyO3CheckerCPU(CheckerCPU):
     """
     Checker CPU for verifying PyO3CPU execution.
 
@@ -76,6 +76,17 @@ class PyO3CheckerCPU(BaseCPU):
         # node. This is why we are skipping the BaseCPU implementation
         # and we are calling the base SimObject one.
         return SimObject.generateDeviceTree(self, state)
+
+    def createThreads(self):
+        # Override createThreads to not raise an error if decoder is already set up
+        # The SimObject system may automatically set up ISA and decoder
+        if len(self.isa) == 0:
+            self.isa = [self.ArchISA() for i in range(self.numThreads)]
+        # Don't check if decoder is already set up - just ensure it exists
+        if len(self.decoder) == 0:
+            self.decoder = list(
+                [self.ArchDecoder(isa=isa) for isa in self.isa]
+            )
 
 
 # Set architecture-specific attributes if RISC-V is available

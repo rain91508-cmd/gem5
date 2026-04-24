@@ -13,6 +13,45 @@ from .pl2_cache import PyO3PL2CacheCL
 # Import PyMTL3 model
 from .pyo3_cpu_cl import PyO3CPUCL
 
+
+class CheckerCPUWrapper:
+    """
+    Wrapper for PyO3CheckerCPU SimObject to expose process_trace_packet method.
+
+    The gem5 SimObject system doesn't expose C++ methods to Python by default.
+    This wrapper uses the pybind11 helper function to call the C++ method.
+    """
+
+    def __init__(self, checker_cpu):
+        """
+        Args:
+            checker_cpu: The PyO3CheckerCPU SimObject
+        """
+        self.checker_cpu = checker_cpu
+        # Import the pybind module
+        try:
+            import pyo3_cpu_pybind
+
+            self.pybind = pyo3_cpu_pybind
+        except ImportError:
+            self.pybind = None
+
+    def process_trace_packet(self, trace_dict):
+        """
+        Process a trace packet on the checker CPU.
+
+        Args:
+            trace_dict: Dictionary containing trace packet information
+        """
+        if self.pybind is not None:
+            self.pybind.process_trace_packet_on_checker(
+                self.checker_cpu, trace_dict
+            )
+        else:
+            # Fallback: try to call method directly (won't work for SimObject)
+            raise RuntimeError("pyo3_cpu_pybind module not available")
+
+
 # Global bridge reference for unified_print
 _global_bridge = None
 
@@ -99,11 +138,15 @@ class MemRequestHandler:
 
                     pybind = importlib.import_module("pyo3_cpu_pybind")
 
+                # Mask address and data to 64-bit unsigned to prevent pybind11 conversion errors
+                addr_u64 = int(addr) & 0xFFFFFFFFFFFFFFFF
+                data_u64 = int(data) & 0xFFFFFFFFFFFFFFFF
+
                 req = pybind.MemReq()
-                req.addr = addr
+                req.addr = addr_u64
                 req.size = size
                 req.is_write = is_write
-                req.data = data
+                req.data = data_u64
                 req.flags = 0
 
                 # Send the request
@@ -113,11 +156,20 @@ class MemRequestHandler:
                         self.bridge.unified_print(
                             f"[PyMTL3->mem_request] Request needs retry"
                         )
+                    # Return error response so caller knows to retry
+                    return {
+                        "addr": addr,
+                        "data": 0,
+                        "latency": 1,
+                        "error": True,
+                    }
             except Exception as e:
                 if self.bridge.debug:
                     self.bridge.unified_print(
                         f"[PyMTL3->mem_request] Error: {e}"
                     )
+                # Return error response on exception
+                return {"addr": addr, "data": 0, "latency": 1, "error": True}
 
         # Return immediate dummy response (actual response comes async)
         return {"addr": addr, "data": 0, "latency": 1, "error": False}
@@ -214,9 +266,10 @@ class TraceRequestHandler:
         Connect a checker CPU to receive trace packets.
 
         Args:
-            checker_cpu: Object with process_trace_packet method
+            checker_cpu: PyO3CheckerCPU SimObject or wrapper with process_trace_packet method
         """
-        self.checker_cpu = checker_cpu
+        # Wrap the checker CPU to provide process_trace_packet method
+        self.checker_cpu = CheckerCPUWrapper(checker_cpu)
 
         # Process any buffered trace packets
         if self.trace_buffer:
@@ -287,15 +340,11 @@ class Gem5PyO3CPUBridge:
                     pybind = importlib.import_module("pyo3_cpu_pybind")
 
                 self.pybind_bridge = pybind.PyO3CPUPyBindBridge(self.gem5_cpu)
-                if self.debug:
-                    self.unified_print(
-                        "PyO3CPUPyBindBridge created successfully"
-                    )
+                self.unified_print("PyO3CPUPyBindBridge created successfully")
             except Exception as e:
-                if self.debug:
-                    self.unified_print(
-                        f"Failed to create PyO3CPUPyBindBridge: {e}"
-                    )
+                self.unified_print(
+                    f"Failed to create PyO3CPUPyBindBridge: {e}"
+                )
                 self.pybind_bridge = None
         else:
             self.pybind_bridge = None
@@ -324,8 +373,7 @@ class Gem5PyO3CPUBridge:
         # Set the initial PC from the ELF entry point
         if self.initial_pc != 0:
             self.pymtl3_model.set_pc(self.initial_pc)
-            if self.debug:
-                self.unified_print(f"Initial PC set to {self.initial_pc:x}")
+            self.unified_print(f"Initial PC set to {self.initial_pc:x}")
 
         return self.pymtl3_model
 
@@ -361,11 +409,15 @@ class Gem5PyO3CPUBridge:
         """
         Unified print function that outputs through gem5's stdout.
         Automatically prepends current tick count.
+        Only prints if debug mode is enabled.
 
         Usage:
             bridge.unified_print("Hello", "world")
             # Output: [tick 1234] Hello world
         """
+        if not self.debug:
+            return
+
         msg = " ".join(str(arg) for arg in args)
         formatted_msg = f"[tick {self.tick_count}] {msg}"
 
@@ -402,18 +454,13 @@ class Gem5PyO3CPUBridge:
         if self.pymtl3_model:
             try:
                 self.pymtl3_model.set_pc(pc)
-                if self.debug:
-                    self.unified_print(f"PC set to {pc:x} in Python model")
+                self.unified_print(f"PC set to {pc:x} in Python model")
             except Exception as e:
-                if self.debug:
-                    self.unified_print(
-                        f"Failed to set PC in Python model: {e}"
-                    )
+                self.unified_print(f"Failed to set PC in Python model: {e}")
         else:
-            if self.debug:
-                self.unified_print(
-                    f"Cannot set PC: Python model not initialized yet"
-                )
+            self.unified_print(
+                f"Cannot set PC: Python model not initialized yet"
+            )
 
     def get_reg(self, idx):
         """Get register value"""
@@ -422,6 +469,21 @@ class Gem5PyO3CPUBridge:
     def set_reg(self, idx, val):
         """Set register value"""
         pass
+
+    def is_halted(self):
+        """
+        Check if the CPU is halted (e.g., after sys_exit syscall).
+
+        Returns:
+            True if the CPU has halted, False otherwise
+        """
+        if self.pymtl3_model and hasattr(self.pymtl3_model, "core"):
+            try:
+                return self.pymtl3_model.core.halted
+            except Exception as e:
+                self.unified_print(f"Error checking halted state: {e}")
+                return False
+        return False
 
     def connect_checker_cpu(self, checker_cpu):
         """
@@ -435,13 +497,11 @@ class Gem5PyO3CPUBridge:
         """
         if hasattr(self, "trace_handler"):
             self.trace_handler.set_checker_cpu(checker_cpu)
-            if self.debug:
-                self.unified_print("Checker CPU connected to trace handler")
+            self.unified_print("Checker CPU connected to trace handler")
         else:
-            if self.debug:
-                self.unified_print(
-                    "Cannot connect checker CPU: trace handler not initialized"
-                )
+            self.unified_print(
+                "Cannot connect checker CPU: trace handler not initialized"
+            )
 
     def get_trace_buffer(self):
         """Get the current trace buffer for debugging"""

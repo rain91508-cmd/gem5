@@ -75,6 +75,19 @@ class PyO3CPU : public BaseCPU
     // Print function for Python bridge
     void pyPrint(const std::string &msg);
 
+    // Connect a checker CPU to receive trace packets
+    void connectCheckerCPU(pybind11::object checker_cpu);
+
+    // Get the Python bridge object (for connecting checker CPU from Python)
+    pybind11::object
+    getPyBridge()
+    {
+        return pyBridge;
+    }
+
+    // Check if the CPU is halted (e.g., after sys_exit syscall)
+    bool isHalted() const;
+
   private:
     class MemPort : public RequestPort
     {
@@ -93,7 +106,9 @@ class PyO3CPU : public BaseCPU
         bool
         isSnooping() const override
         {
-            return true;
+            // Return false to allow use with RangeAddrMapper
+            // PyO3CPU doesn't have caches that need snooping
+            return false;
         }
     };
 

@@ -1,21 +1,79 @@
 /*
- * Checker CPU for PyO3CPU
+ * Checker CPU for PyO3CPU - Inherits from gem5's CheckerCPU
  *
- * This CPU receives trace packets from the PyO3CPU pipeline and
- * verifies the execution by running the same instructions on its
- * own memory system.
+ * This CPU uses gem5's standard CheckerCPU infrastructure to independently
+ * execute instructions and verify execution by comparing results with
+ * trace packets from the main CPU.
  */
 
 #ifndef __CPU_PYO3_CHECKER_CPU_HH__
 #define __CPU_PYO3_CHECKER_CPU_HH__
 
-#include "cpu/base.hh"
-#include "cpu/simple_thread.hh"
+#include "cpu/checker/cpu.hh"
 #include "debug/PyMTL3.hh"
-#include "mem/port.hh"
 #include "params/PyO3CheckerCPU.hh"
-#include "sim/process.hh"
-#include "sim/system.hh"
+
+// TracePacket structure for PyO3CPU trace packets
+struct TracePacket
+{
+    uint64_t pc;
+    uint32_t inst;
+    uint8_t opcode;
+    uint8_t rd;
+    uint8_t rs1;
+    uint8_t rs2;
+    uint8_t funct3;
+    uint8_t funct7;
+    int32_t imm;
+    bool has_imm;
+    bool is_branch;
+    bool is_load;
+    bool is_store;
+    bool is_compressed;
+    bool branch_taken;
+    uint64_t branch_target;
+    uint64_t mem_addr;
+    uint8_t mem_size;
+    uint64_t mem_data;
+    uint64_t result;
+    bool has_result;
+    uint16_t csr_addr;
+    uint64_t csr_data;
+    bool is_csr;
+    bool exception;
+    uint32_t exception_code;
+    bool valid;
+
+    TracePacket()
+        : pc(0),
+          inst(0),
+          opcode(0),
+          rd(0),
+          rs1(0),
+          rs2(0),
+          funct3(0),
+          funct7(0),
+          imm(0),
+          has_imm(false),
+          is_branch(false),
+          is_load(false),
+          is_store(false),
+          is_compressed(false),
+          branch_taken(false),
+          branch_target(0),
+          mem_addr(0),
+          mem_size(0),
+          mem_data(0),
+          result(0),
+          has_result(false),
+          csr_addr(0),
+          csr_data(0),
+          is_csr(false),
+          exception(false),
+          exception_code(0),
+          valid(false)
+    {}
+};
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -24,15 +82,16 @@ namespace gem5
 {
 
 /**
- * CheckerCPU - A functional CPU for verifying PyO3CPU execution
+ * PyO3CheckerCPU - A golden model CPU for verifying PyO3CPU execution
  *
- * The CheckerCPU receives trace packets from the PyO3CPU pipeline
- * and verifies execution by:
- * 1. Executing the same instruction on its own state
- * 2. Comparing register and memory updates
- * 3. Detecting any mismatches
+ * Inherits from gem5's CheckerCPU to use standard execution infrastructure.
+ * Receives trace packets from PyO3CPU and verifies execution by:
+ * 1. Re-fetching and re-decoding instructions from its own memory
+ * 2. Executing using StaticInst::execute() like any other CPU
+ * 3. Comparing register and memory updates with trace packets
+ * 4. Detecting any mismatches
  */
-class PyO3CheckerCPU : public BaseCPU
+class PyO3CheckerCPU : public CheckerCPU
 {
   public:
     PyO3CheckerCPU(const PyO3CheckerCPUParams &params);
@@ -44,8 +103,15 @@ class PyO3CheckerCPU : public BaseCPU
     /**
      * Process a trace packet from PyO3CPU
      * This is called from Python for each committed instruction
+     * Converts trace packet to a format compatible with CheckerCPU
+     * verification
      */
     void processTracePacket(const pybind11::dict &trace_dict);
+
+    /**
+     * Verify a trace packet using CheckerCPU infrastructure
+     */
+    void verifyTracePacket(const TracePacket &trace);
 
     /**
      * Get the number of instructions checked
@@ -79,7 +145,22 @@ class PyO3CheckerCPU : public BaseCPU
      */
     void reset();
 
-    // Required pure virtual functions from BaseCPU
+    // Override ExecContext methods for execution
+    RegVal getRegOperand(const StaticInst *si, int idx) override;
+    void getRegOperand(const StaticInst *si, int idx, void *val) override;
+    void *getWritableRegOperand(const StaticInst *si, int idx) override;
+    void setRegOperand(const StaticInst *si, int idx, RegVal val) override;
+    void setRegOperand(const StaticInst *si, int idx,
+                       const void *val) override;
+
+    Fault readMem(Addr addr, uint8_t *data, unsigned size,
+                  Request::Flags flags,
+                  const std::vector<bool> &byte_enable) override;
+    Fault writeMem(uint8_t *data, unsigned size, Addr addr,
+                   Request::Flags flags, uint64_t *res,
+                   const std::vector<bool> &byte_enable) override;
+
+    // Port access for memory
     Port &
     getDataPort() override
     {
@@ -90,29 +171,9 @@ class PyO3CheckerCPU : public BaseCPU
     {
         return memPort;
     }
-    void
-    wakeup(ThreadID tid) override
-    {}
-    Counter
-    totalInsts() const override
-    {
-        return numChecked;
-    }
-    Counter
-    totalOps() const override
-    {
-        return numChecked;
-    }
 
-    Port &
-    getPort(const std::string &if_name, PortID idx = InvalidPortID) override
-    {
-        if (if_name == "mem_port") {
-            return memPort;
-        } else {
-            return BaseCPU::getPort(if_name, idx);
-        }
-    }
+    Port &getPort(const std::string &if_name,
+                  PortID idx = InvalidPortID) override;
 
   protected:
     /**
@@ -138,42 +199,51 @@ class PyO3CheckerCPU : public BaseCPU
     MemPort memPort;
 
     /**
-     * Execute an instruction on the checker CPU
+     * Convert pybind11 dict to TracePacket
      */
-    void executeInstruction(uint64_t inst, uint64_t pc);
+    TracePacket dictToTracePacket(const pybind11::dict &trace_dict);
 
     /**
-     * Verify a trace packet against checker state
+     * Validate instruction PC and opcode match
      */
-    bool verifyTracePacket(const pybind11::dict &trace_dict);
+    bool validateInst(const TracePacket &trace);
 
     /**
-     * Send a memory request
+     * Validate execution results match
      */
-    bool sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
-                        uint64_t data);
+    bool validateExecution(const TracePacket &trace);
 
     /**
-     * Handle memory response
+     * Fetch instruction from memory at given PC
      */
-    void handleMemResponse(PacketPtr pkt);
+    bool fetchInstruction(Addr pc, uint32_t &inst);
+
+    /**
+     * Execute instruction using StaticInst infrastructure
+     */
+    bool executeInstruction(uint32_t inst, Addr pc, const TracePacket &trace);
 
   private:
-    // Checker CPU state
-    uint64_t pc;
-    uint64_t regFile[32];
-    bool regFileValid[32];
-
     // Statistics
     uint64_t numChecked;
     uint64_t numMismatches;
     std::string lastMismatch;
 
+    // Current trace being verified
+    TracePacket currentTrace;
+    bool traceValid;
+
     // Memory request state
     bool waitingForRetry;
 
-    // Thread context for the checker
-    std::vector<ThreadContext *> threadContexts;
+    // Pending memory read data for validation
+    uint8_t pendingMemData[8];
+    Addr pendingMemAddr;
+    unsigned pendingMemSize;
+    bool pendingMemValid;
+
+    // Result queue for register writes (matches CheckerCPU's result queue)
+    std::queue<std::pair<int, uint64_t>> regResults;
 };
 
 } // namespace gem5

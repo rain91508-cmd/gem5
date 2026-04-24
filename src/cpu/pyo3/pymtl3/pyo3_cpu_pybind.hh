@@ -59,6 +59,9 @@ class PyO3CPUPyBindBridge
     uint64_t getReg(int idx) const;
     void setReg(int idx, uint64_t val);
 
+    // Connect checker CPU to receive trace packets
+    void connectCheckerCPU(pybind11::object checker_cpu);
+
   private:
     PyO3CPU *cpu;
 };
