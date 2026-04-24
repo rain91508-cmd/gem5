@@ -7,3 +7,13 @@ if not env['CONF']['BUILD_ISA']:
 
 SimObject('BasePyO3CPU.py', sim_objects=['BasePyO3CPU'])
 Source('pyo3_cpu.cc')
+
+# Checker CPU for verification
+SimObject('PyO3CheckerCPU.py', sim_objects=['PyO3CheckerCPU'])
+Source('checker_cpu.cc')
+
+# PyMTL3 bridge support
+Source('pymtl3/pyo3_cpu_pybind.cc')
+
+# Debug flags
+DebugFlag('PyMTL3')

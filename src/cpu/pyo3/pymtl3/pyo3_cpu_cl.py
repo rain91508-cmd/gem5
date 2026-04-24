@@ -1,0 +1,74 @@
+"""
+PyMTL3 Cycle-Level (CL) model for PyO3CPU
+
+This module provides a standalone CL model that implements the PyO3CPU
+functionality directly in PyMTL3. It interfaces with gem5's memory system
+through pybind11 callbacks.
+"""
+
+from pymtl3 import *
+
+from .pl2_cache import PyO3PL2CacheCL
+from .simple_pipeline import SimplePipelineCL
+
+
+class PyO3CPUCL(Component):
+    """
+    PyMTL3 Cycle-Level model for PyO3CPU.
+
+    This model provides:
+    - SimplePipelineCL subcomponent for CPU pipeline
+    - PyO3PL2CacheCL subcomponent for memory interface
+    - Trace interface for checker CPU
+    - Connection between pipeline and memory
+    """
+
+    def construct(s):
+        """Initialize CPU CL model with pipeline and memory interface"""
+        # Simple pipeline CPU subcomponent
+        s.core = SimplePipelineCL()
+
+        # Memory port subcomponent (L2 cache interface)
+        s.pl2 = PyO3PL2CacheCL()
+
+        # Connect pipeline instruction fetch to pl2
+        # Pipeline ifetch_request -> PL2 ifetch_request
+        s.core.ifetch_request //= s.pl2.ifetch_request
+
+        # PL2 ifetch_response -> Pipeline ifetch_response
+        s.pl2.ifetch_response //= s.core.ifetch_response
+
+        # Connect pipeline data access to pl2
+        # Pipeline dmem_request -> PL2 dmem_request
+        s.core.dmem_request //= s.pl2.dmem_request
+
+        # PL2 dmem_response -> Pipeline dmem_response
+        s.pl2.dmem_response //= s.core.dmem_response
+
+        # Trace interface - exposed for checker CPU connection
+        # The trace_request caller interface will be connected to the bridge
+        s.trace_request = s.core.trace_request
+
+        @update_ff
+        def up_pipeline():
+            """Main pipeline state machine"""
+            if s.reset:
+                pass
+            else:
+                pass
+
+    def get_pc(s):
+        """Get current PC from core"""
+        return s.core.get_pc()
+
+    def set_pc(s, pc):
+        """Set PC in core"""
+        s.core.set_pc(pc)
+
+    def get_reg(s, idx):
+        """Get register value from core"""
+        return s.core.get_reg(idx)
+
+    def set_reg(s, idx, val):
+        """Set register value in core"""
+        s.core.set_reg(idx, val)

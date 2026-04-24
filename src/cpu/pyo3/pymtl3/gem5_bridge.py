@@ -1,0 +1,473 @@
+"""
+Bridge between gem5 C++ PyO3CPU and PyMTL3 CL model.
+
+This module provides the integration layer that connects the C++ CPU
+with the PyMTL3 cycle-level model through pybind11.
+"""
+
+import os
+import sys
+
+from .pl2_cache import PyO3PL2CacheCL
+
+# Import PyMTL3 model
+from .pyo3_cpu_cl import PyO3CPUCL
+
+# Global bridge reference for unified_print
+_global_bridge = None
+
+
+def set_global_bridge(bridge):
+    """Set the global bridge reference for unified_print"""
+    global _global_bridge
+    _global_bridge = bridge
+
+
+def unified_print(*args, **kwargs):
+    """
+    Global unified print function that outputs through gem5's stdout.
+    Automatically prepends current tick count.
+    Can be called from anywhere including PyMTL3 code.
+
+    Usage:
+        unified_print("Hello", "world")
+        # Output: Hello world
+    """
+    msg = " ".join(str(arg) for arg in args)
+
+    if _global_bridge is not None:
+        tick_count = _global_bridge.tick_count
+        formatted_msg = f"[PyMTL3] {msg}"
+
+        if _global_bridge.cpp_print_fn:
+            _global_bridge.cpp_print_fn(formatted_msg)
+        else:
+            print(formatted_msg, **kwargs)
+    else:
+        # Fallback when bridge is not set
+        print(f"[tick ?] {msg}", **kwargs)
+
+
+def pymtl3_print_wrapper(msg):
+    """Helper function for printing from PyMTL3 with proper formatting"""
+    unified_print(msg)
+
+
+class MemRequestHandler:
+    """
+    Handler for memory requests from PyMTL3 to gem5 C++.
+
+    This replaces the CallerIfcCL for mem_request and directly
+    calls into the C++ gem5 CPU to handle memory requests.
+    """
+
+    def __init__(self, bridge):
+        """
+        Args:
+            bridge: The Gem5PyO3CPUBridge instance
+        """
+        self.bridge = bridge
+        self._rdy = True
+        # Queue for pending memory responses (from C++)
+        self.pending_responses = []
+
+    def __call__(self, req_dict):
+        """Handle memory request from PyMTL3"""
+        cycle = self.bridge.tick_count
+        addr = req_dict.get("addr", 0)
+        size = req_dict.get("size", 4)
+        is_write = req_dict.get("is_write", False)
+        data = req_dict.get("data", 0)
+
+        # Log the call
+        if self.bridge.debug:
+            self.bridge.unified_print(
+                f"[PyMTL3->mem_request] cycle={cycle}, addr={addr:x}, size={size}, is_write={is_write}"
+            )
+
+        # Call C++ to send the memory request via pybind11 bridge
+        # The response will come back asynchronously via handle_mem_response
+        if self.bridge.pybind_bridge:
+            try:
+                # Get the pybind module from sys.modules (already loaded by gem5)
+                import sys
+
+                pybind = sys.modules.get("pyo3_cpu_pybind")
+                if pybind is None:
+                    # Try direct import
+                    import importlib
+
+                    pybind = importlib.import_module("pyo3_cpu_pybind")
+
+                req = pybind.MemReq()
+                req.addr = addr
+                req.size = size
+                req.is_write = is_write
+                req.data = data
+                req.flags = 0
+
+                # Send the request
+                resp = self.bridge.pybind_bridge.handle_mem_request(req)
+                if resp.error:
+                    if self.bridge.debug:
+                        self.bridge.unified_print(
+                            f"[PyMTL3->mem_request] Request needs retry"
+                        )
+            except Exception as e:
+                if self.bridge.debug:
+                    self.bridge.unified_print(
+                        f"[PyMTL3->mem_request] Error: {e}"
+                    )
+
+        # Return immediate dummy response (actual response comes async)
+        return {"addr": addr, "data": 0, "latency": 1, "error": False}
+
+    def rdy(self):
+        """Check if ready to accept requests"""
+        return self._rdy
+
+    def add_response(self, resp_dict):
+        """Add a memory response from C++ to be processed"""
+        self.pending_responses.append(resp_dict)
+
+    def process_pending_responses(self):
+        """Process pending memory responses and send to pipeline"""
+        if not self.pending_responses:
+            return
+
+        # Send all pending responses to the pipeline
+        for resp in self.pending_responses:
+            if self.bridge.debug:
+                self.bridge.unified_print(
+                    f"[PyMTL3->mem_response] addr={resp['addr']:x}, data={resp['data']:08x}"
+                )
+            # Call the pl2's response handler (which routes to the pipeline)
+            if self.bridge.pymtl3_model and hasattr(
+                self.bridge.pymtl3_model, "pl2"
+            ):
+                self.bridge.pymtl3_model.pl2.handle_mem_response(resp)
+
+        # Clear processed responses
+        self.pending_responses = []
+
+
+class TraceRequestHandler:
+    """
+    Handler for trace requests from PyMTL3 pipeline to checker CPU.
+
+    This captures trace packets from committed instructions and forwards
+    them to a checker CPU for verification.
+    """
+
+    def __init__(self, bridge):
+        """
+        Args:
+            bridge: The Gem5PyO3CPUBridge instance
+        """
+        self.bridge = bridge
+        self._rdy = True
+        self.trace_buffer = []  # Buffer for trace packets
+        self.checker_cpu = None  # Will be set when checker CPU is connected
+
+    def __call__(self, trace_dict):
+        """
+        Handle trace packet from PyMTL3 pipeline.
+
+        Args:
+            trace_dict: Dictionary containing trace packet data
+        """
+        cycle = self.bridge.tick_count
+
+        # Add cycle information to trace packet
+        trace_dict["cycle"] = cycle
+
+        # Log the trace
+        if self.bridge.debug:
+            pc = trace_dict.get("pc", 0)
+            opcode = trace_dict.get("opcode", 0)
+            rd = trace_dict.get("rd", 0)
+            self.bridge.unified_print(
+                f"[PyMTL3->trace] cycle={cycle}, pc={pc:x}, op={opcode:02x}, rd={rd}"
+            )
+
+        # Buffer the trace packet
+        self.trace_buffer.append(trace_dict)
+
+        # Forward to checker CPU if connected
+        if self.checker_cpu is not None:
+            try:
+                self.checker_cpu.process_trace_packet(trace_dict)
+            except Exception as e:
+                if self.bridge.debug:
+                    self.bridge.unified_print(
+                        f"[PyMTL3->trace] Error forwarding to checker: {e}"
+                    )
+
+        return True
+
+    def rdy(self):
+        """Check if ready to accept trace packets"""
+        return self._rdy
+
+    def set_checker_cpu(self, checker_cpu):
+        """
+        Connect a checker CPU to receive trace packets.
+
+        Args:
+            checker_cpu: Object with process_trace_packet method
+        """
+        self.checker_cpu = checker_cpu
+
+        # Process any buffered trace packets
+        if self.trace_buffer:
+            for trace_dict in self.trace_buffer:
+                try:
+                    self.checker_cpu.process_trace_packet(trace_dict)
+                except Exception as e:
+                    if self.bridge.debug:
+                        self.bridge.unified_print(
+                            f"[PyMTL3->trace] Error forwarding buffered trace: {e}"
+                        )
+            self.trace_buffer = []
+
+    def get_trace_buffer(self):
+        """Get the current trace buffer"""
+        return self.trace_buffer
+
+    def clear_trace_buffer(self):
+        """Clear the trace buffer"""
+        self.trace_buffer = []
+
+
+class Gem5PyO3CPUBridge:
+    """
+    Bridge class that connects gem5 C++ PyO3CPU with PyMTL3 CL model.
+
+    This class:
+    1. Creates a PyMTL3 PyO3CPUCL model
+    2. Provides tick counter synchronized with gem5
+    3. Provides unified print function that outputs through gem5
+    4. Handles memory request/response between PyMTL3 and gem5
+    5. Wraps CallerIfcCL interfaces for proper logging/interception
+    """
+
+    def __init__(self, gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0):
+        """
+        Args:
+            gem5_cpu: The gem5 C++ PyO3CPU object
+            cpp_print_fn: C++ function to print to gem5's stdout
+            debug: Enable debug logging
+            initial_pc: Initial program counter from ELF entry point
+        """
+        self.gem5_cpu = gem5_cpu
+        self.cpp_print_fn = cpp_print_fn
+        self.debug = debug
+        self.initial_pc = initial_pc
+
+        # Tick counter - synchronized with gem5 C++ tick
+        self.tick_count = 0
+
+        # Create PyMTL3 model
+        self.pymtl3_model = None
+        self.pybind_bridge = None
+
+    def create_pymtl3_model(self):
+        """Create and return the PyMTL3 CL model with wrapped interfaces"""
+        # Create the pybind11 bridge to C++
+        if self.gem5_cpu:
+            try:
+                # Get the pybind module from sys.modules (already loaded by gem5)
+                import sys
+
+                pybind = sys.modules.get("pyo3_cpu_pybind")
+                if pybind is None:
+                    # Try direct import
+                    import importlib
+
+                    pybind = importlib.import_module("pyo3_cpu_pybind")
+
+                self.pybind_bridge = pybind.PyO3CPUPyBindBridge(self.gem5_cpu)
+                if self.debug:
+                    self.unified_print(
+                        "PyO3CPUPyBindBridge created successfully"
+                    )
+            except Exception as e:
+                if self.debug:
+                    self.unified_print(
+                        f"Failed to create PyO3CPUPyBindBridge: {e}"
+                    )
+                self.pybind_bridge = None
+        else:
+            self.pybind_bridge = None
+
+        self.pymtl3_model = PyO3CPUCL()
+
+        # Elaborate the model to instantiate subcomponents
+        self.pymtl3_model.elaborate()
+
+        # Set global bridge reference for unified_print
+        set_global_bridge(self)
+
+        # Replace the mem_request CallerIfcCL with our handler
+        # This allows PyMTL3 to call into gem5 C++ for memory requests
+        self.pymtl3_model.pl2.mem_request = MemRequestHandler(self)
+
+        # Create and connect trace request handler
+        self.trace_handler = TraceRequestHandler(self)
+        self.pymtl3_model.core.trace_request = self.trace_handler
+
+        # Apply default passes for simulation
+        from pymtl3.passes import DefaultPassGroup
+
+        self.pymtl3_model.apply(DefaultPassGroup())
+
+        # Set the initial PC from the ELF entry point
+        if self.initial_pc != 0:
+            self.pymtl3_model.set_pc(self.initial_pc)
+            if self.debug:
+                self.unified_print(f"Initial PC set to {self.initial_pc:x}")
+
+        return self.pymtl3_model
+
+    def tick(self, gem5_tick):
+        """
+        Advance one cycle - called by gem5 C++.
+
+        Args:
+            gem5_tick: Current tick count from gem5 C++
+        """
+        self.tick_count = gem5_tick
+
+        # Process pending memory responses first
+        # This delivers memory responses to the pipeline before it ticks
+        if hasattr(self.pymtl3_model, "pl2") and hasattr(
+            self.pymtl3_model.pl2, "mem_request"
+        ):
+            mem_handler = self.pymtl3_model.pl2.mem_request
+            if isinstance(mem_handler, MemRequestHandler):
+                mem_handler.process_pending_responses()
+
+        # Call PyMTL3 simulation tick if model exists
+        # This executes all @update_ff blocks in the PyMTL3 model
+        if self.pymtl3_model is not None:
+            try:
+                self.pymtl3_model.sim_tick()
+            except Exception as e:
+                unified_print(
+                    f"[Gem5PyO3CPUBridge] Error in PyMTL3 sim_tick: {e}"
+                )
+
+    def unified_print(self, *args, **kwargs):
+        """
+        Unified print function that outputs through gem5's stdout.
+        Automatically prepends current tick count.
+
+        Usage:
+            bridge.unified_print("Hello", "world")
+            # Output: [tick 1234] Hello world
+        """
+        msg = " ".join(str(arg) for arg in args)
+        formatted_msg = f"[tick {self.tick_count}] {msg}"
+
+        if self.cpp_print_fn:
+            # Pass to C++ for output
+            self.cpp_print_fn(formatted_msg)
+        else:
+            # Fallback to Python print
+            print(formatted_msg, **kwargs)
+
+    def handle_mem_response(self, resp_dict):
+        """
+        Handle memory response from gem5 C++.
+        Called by gem5, queues response to be processed on next tick.
+
+        Args:
+            resp_dict: dict with keys 'addr', 'data', 'latency', 'error'
+        """
+        # Queue the response in the mem_request handler
+        # It will be processed on the next tick
+        if self.pymtl3_model and hasattr(self.pymtl3_model, "pl2"):
+            mem_handler = self.pymtl3_model.pl2.mem_request
+            if isinstance(mem_handler, MemRequestHandler):
+                mem_handler.add_response(resp_dict)
+
+    def set_pc(self, pc):
+        """
+        Set the program counter in the Python model.
+        Called from C++ during activateContext.
+
+        Args:
+            pc: The initial program counter value (entry point)
+        """
+        if self.pymtl3_model:
+            try:
+                self.pymtl3_model.set_pc(pc)
+                if self.debug:
+                    self.unified_print(f"PC set to {pc:x} in Python model")
+            except Exception as e:
+                if self.debug:
+                    self.unified_print(
+                        f"Failed to set PC in Python model: {e}"
+                    )
+        else:
+            if self.debug:
+                self.unified_print(
+                    f"Cannot set PC: Python model not initialized yet"
+                )
+
+    def get_reg(self, idx):
+        """Get register value"""
+        return 0
+
+    def set_reg(self, idx, val):
+        """Set register value"""
+        pass
+
+    def connect_checker_cpu(self, checker_cpu):
+        """
+        Connect a checker CPU to receive trace packets.
+
+        The checker CPU should have a process_trace_packet method that
+        accepts trace packet dictionaries.
+
+        Args:
+            checker_cpu: Object with process_trace_packet(trace_dict) method
+        """
+        if hasattr(self, "trace_handler"):
+            self.trace_handler.set_checker_cpu(checker_cpu)
+            if self.debug:
+                self.unified_print("Checker CPU connected to trace handler")
+        else:
+            if self.debug:
+                self.unified_print(
+                    "Cannot connect checker CPU: trace handler not initialized"
+                )
+
+    def get_trace_buffer(self):
+        """Get the current trace buffer for debugging"""
+        if hasattr(self, "trace_handler"):
+            return self.trace_handler.get_trace_buffer()
+        return []
+
+    def clear_trace_buffer(self):
+        """Clear the trace buffer"""
+        if hasattr(self, "trace_handler"):
+            self.trace_handler.clear_trace_buffer()
+
+
+def create_pymtl3_cpu(gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0):
+    """
+    Factory function to create a PyMTL3 CPU model connected to gem5.
+
+    Args:
+        gem5_cpu: The gem5 C++ PyO3CPU object
+        cpp_print_fn: C++ function to print to gem5's stdout
+        debug: Enable debug logging
+        initial_pc: Initial program counter from ELF entry point
+
+    Returns:
+        Tuple of (Gem5PyO3CPUBridge, PyO3CPUCL)
+    """
+    bridge = Gem5PyO3CPUBridge(gem5_cpu, cpp_print_fn, debug, initial_pc)
+    pymtl3_model = bridge.create_pymtl3_model()
+    return bridge, pymtl3_model

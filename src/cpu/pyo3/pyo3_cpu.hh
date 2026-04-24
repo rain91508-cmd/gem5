@@ -2,8 +2,11 @@
 #define __CPU_PYO3_PYO3_CPU_HH__
 
 #include "cpu/base.hh"
+#include "cpu/simple_thread.hh"
+#include "debug/PyMTL3.hh"
 #include "mem/port.hh"
 #include "params/BasePyO3CPU.hh"
+#include "pybind11/pybind11.h"
 
 namespace gem5
 {
@@ -44,6 +47,34 @@ class PyO3CPU : public BaseCPU
 
     void verifyMemoryMode() const override;
 
+    Port &
+    getPort(const std::string &if_name, PortID idx = InvalidPortID) override
+    {
+        if (if_name == "mem_port") {
+            return memPort;
+        } else {
+            return BaseCPU::getPort(if_name, idx);
+        }
+    }
+
+    // Tick function called from fetch event
+    void tick();
+
+    // Execute an instruction using AtomicSimpleCPU-like functionality
+    // Returns a dict with: new_pc, register_writes, mem_requests, etc.
+    pybind11::dict executeInstruction(uint64_t inst, uint64_t pc);
+
+    // Send memory request from Python to gem5 memory system
+    // Returns true if request was sent successfully
+    bool sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
+                        uint64_t data);
+
+    // Handle memory response from gem5 (called by MemPort)
+    void handleMemResponse(PacketPtr pkt);
+
+    // Print function for Python bridge
+    void pyPrint(const std::string &msg);
+
   private:
     class MemPort : public RequestPort
     {
@@ -72,6 +103,18 @@ class PyO3CPU : public BaseCPU
     EventFunctionWrapper fetchEvent;
 
     void fetch();
+
+    // Python bridge integration
+    pybind11::object pyBridge; // Gem5PyO3CPUBridge Python object
+    pybind11::object pyModel;  // PyO3CPUCL Python model
+    bool pyBridgeInitialized = false;
+
+    // Initialize Python bridge
+    void initPythonBridge();
+
+    // Pending memory request tracking
+    PacketPtr pendingPkt = nullptr;
+    bool waitingForRetry = false;
 };
 
 } // namespace gem5
