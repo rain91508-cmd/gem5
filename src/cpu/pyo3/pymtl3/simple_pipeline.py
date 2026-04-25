@@ -295,7 +295,7 @@ class SimplePipelineCL(Component):
             pc = s.decode_pc
 
             # Use RISCVExecutor to decode the instruction
-            decoded = s.executor.decode_instruction(inst)
+            decoded_inst, decoded = s.executor.decode_instruction(inst)
 
             # Capture trace information for this instruction
             s.trace_pc = pc
