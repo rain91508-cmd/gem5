@@ -39,3 +39,6 @@ configs/dram/lowp_sweep.cfg
 typings
 .DS_Store
 logs/
+.trae/
+.venv/
+run_parser_test.py

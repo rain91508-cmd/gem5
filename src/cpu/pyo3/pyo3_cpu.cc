@@ -71,6 +71,12 @@ PyO3CPU::initPythonBridge()
 
         DPRINTF(PyMTL3, "Added %s to Python path\n", gem5_src);
 
+        // Add virtual environment site-packages to Python path
+        // This is needed to find pymtl3 and other installed packages
+        std::string venv_site_packages = ".venv/lib/python3.12/site-packages";
+        path.attr("insert")(0, venv_site_packages);
+        DPRINTF(PyMTL3, "Added %s to Python path\n", venv_site_packages);
+
         // Import the gem5_bridge module
         pybind11::module_ gem5_bridge =
             pybind11::module_::import("cpu.pyo3.pymtl3.gem5_bridge");

@@ -14,8 +14,9 @@ echo "Log file: ${LOG_FILE}"
 echo "========================================"
 
 # Run the simulation
-cd /home/cp/rgs/gem5
-./build/RISCV/gem5.opt \
+cd ~/gem5
+source .venv/bin/activate
+./build/RISCV/gem5.debug \
     --debug-flags=PyMTL3 \
     configs/example/pyo3_with_checker.py \
     --no-checker \
