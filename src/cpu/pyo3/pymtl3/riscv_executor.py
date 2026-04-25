@@ -6,6 +6,8 @@ It provides a clean separation between the pipeline control and instruction exec
 """
 
 from .trace_packet import MemAccess
+from .decoder.generated.decoder import Decoder
+from .decoder.generated.bitfields import bits
 
 # Import unified_print from gem5_bridge for debug output
 try:
@@ -14,6 +16,22 @@ except ImportError:
     # Fallback if import fails
     def unified_print(*args):
         print("[RISCVExecutor]", *args)
+
+
+class RawMachInst:
+    """Simple wrapper for raw instruction word to use with the generated decoder"""
+    def __init__(self, inst_val, rv_type=1, enable_zcd=1):
+        self.value = inst_val
+        self.rv_type = rv_type
+        self.enable_zcd = enable_zcd
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start = key.start or 0
+            stop = key.stop or 63
+            return bits(self.value, stop, start)
+        else:
+            return bits(self.value, key, key)
 
 
 class RISCVExecutor:
@@ -29,17 +47,27 @@ class RISCVExecutor:
             pipeline: Reference to SimplePipelineCL for register access
         """
         self.pipeline = pipeline
+        self.decoder = Decoder()
 
     def decode_instruction(self, inst):
         """
-        Decode a RISC-V instruction.
+        Decode a RISC-V instruction using the generated decoder.
 
         Args:
             inst: 32-bit instruction word
 
         Returns:
-            dict with decoded fields
+            tuple: (decoded_inst, decoded_fields) where decoded_inst is the
+                   instruction object from the generated decoder, and
+                   decoded_fields is the same dict as before for compatibility
         """
+        # Wrap raw instruction in our RawMachInst class
+        mach_inst = RawMachInst(inst)
+
+        # Decode using the generated decoder
+        decoded_inst = self.decoder.decode(mach_inst)
+
+        # Keep the original dict for compatibility with existing code
         opcode = inst & 0x7F
         rd = (inst >> 7) & 0x1F
         rs1 = (inst >> 15) & 0x1F
@@ -66,7 +94,7 @@ class RISCVExecutor:
             21,
         )
 
-        return {
+        decoded_fields = {
             "opcode": opcode,
             "rd": rd,
             "rs1": rs1,
@@ -79,6 +107,8 @@ class RISCVExecutor:
             "imm_u": imm_u,
             "imm_j": imm_j,
         }
+
+        return decoded_inst, decoded_fields
 
     def execute(self, inst, pc, reg_file):
         """
@@ -99,13 +129,16 @@ class RISCVExecutor:
                 - syscall_num: System call number
                 - halted: Whether CPU should halt
         """
-        decoded = self.decode_instruction(inst)
+        decoded_inst, decoded = self.decode_instruction(inst)
         opcode = decoded["opcode"]
         rd = decoded["rd"]
         rs1 = decoded["rs1"]
         rs2 = decoded["rs2"]
         funct3 = decoded["funct3"]
         funct7 = decoded["funct7"]
+
+        # Print the decoded instruction class name for debug
+        unified_print(f"DECODED: {type(decoded_inst).__name__}")
 
         # Get register values
         rs1_val = reg_file[rs1]
