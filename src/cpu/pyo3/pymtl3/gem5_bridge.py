@@ -329,12 +329,20 @@ class Gem5PyO3CPUBridge:
 
     def create_pymtl3_model(self):
         """Create and return the PyMTL3 CL model with wrapped interfaces"""
+        # Add pyisa parent path to sys.path before creating the model
+        # Note: We need the PARENT of pyisa, not pyisa itself
+        import sys
+        import os
+        
+        pymtl3_dir = os.path.dirname(__file__)
+        if pymtl3_dir not in sys.path:
+            sys.path.insert(0, pymtl3_dir)
+            self.unified_print(f"Added pymtl3 path: {pymtl3_dir}")
+        
         # Create the pybind11 bridge to C++
         if self.gem5_cpu:
             try:
                 # Get the pybind module from sys.modules (already loaded by gem5)
-                import sys
-
                 pybind = sys.modules.get("pyo3_cpu_pybind")
                 if pybind is None:
                     # Try direct import
@@ -352,7 +360,8 @@ class Gem5PyO3CPUBridge:
         else:
             self.pybind_bridge = None
 
-        self.pymtl3_model = PyO3CPUCL()
+        # Create model with bridge reference for gem5 memory access
+        self.pymtl3_model = PyO3CPUCL(bridge=self)
 
         # Elaborate the model to instantiate subcomponents
         self.pymtl3_model.elaborate()

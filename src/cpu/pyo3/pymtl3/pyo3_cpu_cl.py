@@ -23,10 +23,14 @@ class PyO3CPUCL(Component):
     - Connection between pipeline and memory
     """
 
-    def construct(s):
-        """Initialize CPU CL model with pipeline and memory interface"""
-        # Simple pipeline CPU subcomponent
-        s.core = SimplePipelineCL()
+    def construct(s, bridge=None):
+        """Initialize CPU CL model with pipeline and memory interface
+        
+        Args:
+            bridge: Gem5PyO3CPUBridge instance for gem5 memory access (optional)
+        """
+        # Simple pipeline CPU subcomponent (with bridge for gem5 memory access)
+        s.core = SimplePipelineCL(bridge=bridge)
 
         # Memory port subcomponent (L2 cache interface)
         s.pl2 = PyO3PL2CacheCL()

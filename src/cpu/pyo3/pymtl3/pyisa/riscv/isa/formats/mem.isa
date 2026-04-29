@@ -1,0 +1,204 @@
+// -*- mode:c++ -*-
+
+// Copyright (c) 2015 RISC-V Foundation
+// Copyright (c) 2016 The University of Virginia
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met: redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer;
+// redistributions in binary form must reproduce the above copyright
+// notice, this list of conditions and the following disclaimer in the
+// documentation and/or other materials provided with the distribution;
+// neither the name of the copyright holders nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+////////////////////////////////////////////////////////////////////
+//
+// Memory operation instruction templates (Python backend)
+//
+////////////////////////////////////////////////////////////////////
+
+// Python Load instruction class template
+def template LoadDeclare {{
+class %(class_name)s(Instruction):
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+        Mem = xc.mem_read(EA, %(mem_size)s)
+%(memacc_code)s
+%(op_wb)s
+        return None
+
+}};
+
+// Python Store instruction class template
+def template StoreDeclare {{
+class %(class_name)s(Instruction):
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+%(memacc_code)s
+%(postacc_code)s
+%(op_wb)s
+        return None
+
+}};
+
+let {{
+def getAlignFlag(iop):
+    # For Python backend, alignment flags are simplified
+    # Returns memory alignment string based on operand type
+    align_map = {
+        'uint8_t': 'ByteAlign',
+        'int8_t': 'ByteAlign',
+        'uint16_t': 'HalfWordAlign',
+        'int16_t': 'HalfWordAlign',
+        'uint32_t': 'WordAlign',
+        'int32_t': 'WordAlign',
+        'uint64_t': 'DoubleWordAlign',
+        'int64_t': 'DoubleWordAlign',
+    }
+    flag = ''
+    operands = iop.operands
+    if hasattr(operands, 'bases') and 'Mem' in operands.bases:
+        Mem = operands.bases['Mem']
+        if hasattr(Mem, 'ctype'):
+            flag = align_map.get(Mem.ctype, '')
+    return flag
+
+def LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, base_class, postacc_code='', decode_template=BasicDecode,
+        exec_template_base='Load', mem_size=8):
+    # Make sure flags are in lists (convert to lists if not).
+    mem_flags = makeList(mem_flags)
+    inst_flags = makeList(inst_flags)
+
+    # Determine memory size from mem_flags or default
+    size_map = {
+        'Byte': 1, 'HalfWord': 2, 'Word': 4, 'DoubleWord': 8,
+        'Typed': mem_size
+    }
+    for flag in mem_flags:
+        for key, sz in size_map.items():
+            if key in flag:
+                mem_size = sz
+                break
+
+    iop = InstObjParams(name, Name, base_class,
+        {'offset_code': offset_code, 'ea_code': ea_code,
+         'memacc_code': memacc_code, 'postacc_code': postacc_code,
+         'mem_size': mem_size},
+        inst_flags)
+
+    # Select the appropriate declare template
+    if exec_template_base == 'Store':
+        decl_template = StoreDeclare
+    else:
+        decl_template = LoadDeclare
+
+    # (header_output, decoder_output, decode_block, exec_output)
+    return (decl_template.subst(iop),
+        '',
+        decode_template.subst(iop),
+        '')
+}};
+
+// Format definitions for Python backend
+
+def format Load(memacc_code, ea_code = {{        EA = rvSext(Rs1 + offset)}},
+        offset_code={{        offset = sext(IMM12, 12)}},
+        mem_flags=[], inst_flags=[]) {{
+    (header_output, decoder_output, decode_block, exec_output) = \
+        LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, 'Load', exec_template_base='Load', mem_size=8)
+}};
+
+def format Store(memacc_code, ea_code={{        EA = rvSext(Rs1 + offset)}},
+        offset_code={{        offset = sext(IMM5 | (IMM7 << 5), 12)}},
+        mem_flags=[], inst_flags=[]) {{
+    (header_output, decoder_output, decode_block, exec_output) = \
+        LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, 'Store', exec_template_base='Store', mem_size=8)
+}};
+
+// CBMOp format for cache block operations
+def format CBMOp(memacc_code, ea_code={{        EA = rvSext(Rs1)}},
+        offset_code={{        pass}},
+        mem_flags=[], inst_flags=[]) {{
+    (header_output, decoder_output, decode_block, exec_output) = \
+        LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, 'Store', exec_template_base='Store', mem_size=64)
+}};
+
+// Hypervisor extension formats
+def format HyperLoad(memacc_code, ea_code={{EA = rvSext(Rs1 + offset)}},
+        offset_code={{offset = 0}},
+        mem_flags=[], inst_flags=[]) {{
+    (header_output, decoder_output, decode_block, exec_output) = \
+        LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, 'Load', exec_template_base='Load', mem_size=8)
+}};
+
+def format HyperStore(memacc_code, ea_code={{EA = rvSext(Rs1 + offset)}},
+        offset_code={{offset = 0}},
+        mem_flags=[], inst_flags=[]) {{
+    (header_output, decoder_output, decode_block, exec_output) = \
+        LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
+        inst_flags, 'Store', exec_template_base='Store', mem_size=8)
+}};
+
+// AMO formats
+def template AmoDeclare {{
+class %(class_name)s(Instruction):
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+        // AMO operation: read, modify, write
+%(amo_code)s
+%(op_wb)s
+        return None
+
+}};
+
+def format Amo(amo_code, ea_code={{EA = rvSext(Rs1)}},
+        offset_code={{offset = 0}},
+        mem_flags=[], inst_flags=[]) {{
+    iop = InstObjParams(name, Name, 'Amo',
+        {'offset_code': offset_code, 'ea_code': ea_code,
+         'amo_code': amo_code},
+        inst_flags)
+    header_output = AmoDeclare.subst(iop)
+    decoder_output = ''
+    exec_output = ''
+    decode_block = BasicDecode.subst(iop)
+}};

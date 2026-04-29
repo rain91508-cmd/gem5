@@ -2,6 +2,14 @@
 PyMTL3 models for PyO3CPU
 """
 
+# Add pyisa parent path to sys.path before any imports
+# Note: We need the PARENT of pyisa, not pyisa itself
+import sys
+import os
+_pymtl3_dir = os.path.dirname(__file__)
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
 from .gem5_bridge import unified_print
 from .pl2_cache import PyO3PL2CacheCL
 from .pyo3_cpu_cl import PyO3CPUCL

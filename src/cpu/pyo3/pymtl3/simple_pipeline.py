@@ -13,7 +13,7 @@ Supports RISC-V Linux system calls for running real programs.
 
 from pymtl3 import *
 
-from .riscv_executor import RISCVExecutor
+from .riscv_executor_pyisa import RISCVExecutorPyISA
 from .trace_packet import (
     GPRAccess,
     MemAccess,
@@ -45,8 +45,15 @@ class SimplePipelineCL(Component):
     - dmem_response: CalleeIfcCL - Receive data response
     """
 
-    def construct(s):
-        """Initialize pipeline with CL interfaces"""
+    def construct(s, bridge=None):
+        """Initialize pipeline with CL interfaces
+        
+        Args:
+            bridge: Gem5PyO3CPUBridge instance for gem5 memory access (optional)
+        """
+        
+        # Store bridge reference for memory access
+        s.bridge = bridge
 
         # Instruction fetch interfaces
         s.ifetch_request = CallerIfcCL(Type=None)
@@ -134,8 +141,9 @@ class SimplePipelineCL(Component):
         s.trace_branch_target = 0
         s.trace_pending = False
 
-        # Instruction executor
-        s.executor = RISCVExecutor(s)
+        # Instruction executor - use PyISA generated decoder
+        unified_print("Using PyISA generated decoder and executor")
+        s.executor = RISCVExecutorPyISA(s, s.bridge)
 
         @update_ff
         def up_pipeline():
