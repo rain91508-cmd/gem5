@@ -22,6 +22,9 @@ from .pl2_cache import PyO3PL2CacheCL
 # Import PyMTL3 model
 from .pyo3_cpu_cl import PyO3CPUCL
 
+# Import shared utilities
+from .utils import unified_print, set_global_bridge
+
 
 class CheckerCPUWrapper:
     """
@@ -59,46 +62,6 @@ class CheckerCPUWrapper:
         else:
             # Fallback: try to call method directly (won't work for SimObject)
             raise RuntimeError("pyo3_cpu_pybind module not available")
-
-
-# Global bridge reference for unified_print
-_global_bridge = None
-
-
-def set_global_bridge(bridge):
-    """Set the global bridge reference for unified_print"""
-    global _global_bridge
-    _global_bridge = bridge
-
-
-def unified_print(*args, **kwargs):
-    """
-    Global unified print function that outputs through gem5's stdout.
-    Automatically prepends current tick count.
-    Can be called from anywhere including PyMTL3 code.
-
-    Usage:
-        unified_print("Hello", "world")
-        # Output: Hello world
-    """
-    msg = " ".join(str(arg) for arg in args)
-
-    if _global_bridge is not None:
-        tick_count = _global_bridge.tick_count
-        formatted_msg = f"[PyMTL3] {msg}"
-
-        if _global_bridge.cpp_print_fn:
-            _global_bridge.cpp_print_fn(formatted_msg)
-        else:
-            print(formatted_msg, **kwargs)
-    else:
-        # Fallback when bridge is not set
-        print(f"[tick ?] {msg}", **kwargs)
-
-
-def pymtl3_print_wrapper(msg):
-    """Helper function for printing from PyMTL3 with proper formatting"""
-    unified_print(msg)
 
 
 class MemRequestHandler:
@@ -158,20 +121,9 @@ class MemRequestHandler:
                 req.data = data_u64
                 req.flags = 0
 
-                # Send the request
-                resp = self.bridge.pybind_bridge.handle_mem_request(req)
-                if resp.error:
-                    if self.bridge.debug:
-                        self.bridge.unified_print(
-                            f"[PyMTL3->mem_request] Request needs retry"
-                        )
-                    # Return error response so caller knows to retry
-                    return {
-                        "addr": addr,
-                        "data": 0,
-                        "latency": 1,
-                        "error": True,
-                    }
+                # Send async request to gem5 memory system
+                # Response will come back via handle_mem_response
+                self.bridge.pybind_bridge.handle_mem_request(req)
             except Exception as e:
                 if self.bridge.debug:
                     self.bridge.unified_print(

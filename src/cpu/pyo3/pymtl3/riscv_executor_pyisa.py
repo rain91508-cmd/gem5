@@ -29,12 +29,8 @@ from riscv.isa_header import *
 from .trace_packet import MemAccess
 from .pyisa_exec_context import PipelineExecContext
 
-# Import unified_print from gem5_bridge for debug output
-try:
-    from .gem5_bridge import unified_print
-except ImportError:
-    def unified_print(*args):
-        print("[RISCVExecutorPyISA]", *args)
+# Import unified_print from utils for debug output
+from .utils import unified_print
 
 
 class RISCVExecutorPyISA:

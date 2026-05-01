@@ -24,12 +24,8 @@ from pyisa.riscv.runtime import (
     bits,
 )
 
-# Import unified_print from gem5_bridge for debug output
-try:
-    from .gem5_bridge import unified_print
-except ImportError:
-    def unified_print(*args):
-        print("[PyISAExecContext]", *args)
+# Import unified_print from utils for debug output
+from .utils import unified_print
 
 
 class PipelineExecContext(BaseExecContext):
@@ -94,7 +90,11 @@ class PipelineExecContext(BaseExecContext):
         addr = addr & 0xFFFFFFFFFFFFFFFF
         
         # Method 1: Try bridge's direct memory access (highest priority - gem5)
-        if self._bridge is not None and hasattr(self._bridge, 'pybind_bridge'):
+        # NOTE: Currently disabled due to unmapped stack addresses in SE mode
+        # The functional memory access via PortProxy fails for stack addresses
+        # that are not backed by physical memory in the gem5 memory system.
+        # TODO: Re-enable once memory mapping is properly configured
+        if False and self._bridge is not None and hasattr(self._bridge, 'pybind_bridge'):
             try:
                 import sys
                 pybind = sys.modules.get("pyo3_cpu_pybind")
@@ -110,8 +110,8 @@ class PipelineExecContext(BaseExecContext):
                 req.data = data & 0xFFFFFFFFFFFFFFFF
                 req.flags = 0
                 
-                # Send synchronous request to gem5
-                resp = self._bridge.pybind_bridge.handle_mem_request(req)
+                # Send synchronous functional request to gem5
+                resp = self._bridge.pybind_bridge.handle_functional_mem_request(req)
                 
                 if not resp.error:
                     if is_write:

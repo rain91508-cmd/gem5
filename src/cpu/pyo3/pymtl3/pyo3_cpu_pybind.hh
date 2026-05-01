@@ -40,6 +40,7 @@ class PyO3CPUPyBindBridge
 
     // Memory interface methods (called from PyMTL3)
     MemResp handleMemRequest(const MemReq &req);
+    MemResp handleFunctionalMemRequest(const MemReq &req);
     bool memRequestReady() const;
 
     // Instruction fetch interface (placeholder)

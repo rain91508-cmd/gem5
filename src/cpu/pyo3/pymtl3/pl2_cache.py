@@ -118,12 +118,12 @@ class PyO3PL2CacheCL(Component):
             }
             resp = s.mem_request(mem_req)
             # If request was not accepted (needs retry), keep it in pending
-            # C++ will retry and response will come back later
+            # Response will come back async via handle_mem_response
             if resp.get("error", False):
-                # Request needs retry - will be retried by C++
+                # Request needs retry - will be retried
                 pass
         else:
-            # Memory not ready - will be retried by C++
+            # Memory not ready - will be retried
             pass
 
     def handle_dmem_request(s, req_dict):
@@ -158,12 +158,12 @@ class PyO3PL2CacheCL(Component):
             }
             resp = s.mem_request(mem_req)
             # If request was not accepted (needs retry), keep it in pending
-            # C++ will retry and response will come back later
+            # Response will come back async via handle_mem_response
             if resp.get("error", False):
-                # Request needs retry - will be retried by C++
+                # Request needs retry - will be retried
                 pass
         else:
-            # Memory not ready - will be retried by C++
+            # Memory not ready - will be retried
             pass
 
     def handle_mem_response(s, resp_dict):

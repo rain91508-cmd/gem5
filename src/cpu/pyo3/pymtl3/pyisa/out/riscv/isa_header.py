@@ -888,7 +888,7 @@ class C_addi16sp(Instruction):
         super().__init__('c_addi16sp', machInst)
         imm = 0
 
-        imm = sext((CIMM5(self.machInst) << 4) | (CIMM1(self.machInst) << 9), 10)
+        imm = sext(((CIMM5(self.machInst) & (1 << 4)) >> 0) | ((CIMM5(self.machInst) & (1 << 0)) << 5) | ((CIMM5(self.machInst) & (1 << 3)) << 3) | ((CIMM5(self.machInst) & (0x3 << 1)) << 6) | (CIMM1(self.machInst) << 9), 10)
 
         self.imm = imm
 

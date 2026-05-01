@@ -4,11 +4,14 @@
 #include "cpu/pyo3/checker_cpu.hh"
 #include "cpu/pyo3/pyo3_cpu.hh"
 #include "mem/packet.hh"
+#include "mem/port_proxy.hh"
 #include "mem/request.hh"
 #include "pybind11/functional.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "python/pybind_init.hh"
+#include "sim/process.hh"
+#include "sim/se_signal.hh"
 
 namespace gem5
 {
@@ -22,18 +25,72 @@ PyO3CPUPyBindBridge::~PyO3CPUPyBindBridge()
 PyO3CPUPyBindBridge::MemResp
 PyO3CPUPyBindBridge::handleMemRequest(const MemReq &req)
 {
+    // Async memory access - sends request to gem5 memory system
+    // Response comes back later via handleMemResponse
     MemResp resp;
     resp.data = 0;
     resp.latency = 1;
     resp.error = false;
 
-    // Call the CPU's sendMemRequest method
     if (cpu) {
-        bool success =
-            cpu->sendMemRequest(req.addr, req.size, req.is_write, req.data);
-        if (!success) {
+        // Send the request to gem5's memory system
+        // The response will come back asynchronously through
+        // PyO3CPU::recvTimingResp -> handleMemResponse
+        cpu->sendMemRequest(req.addr, req.size, req.is_write, req.data);
+    } else {
+        resp.error = true;
+    }
+
+    return resp;
+}
+
+PyO3CPUPyBindBridge::MemResp
+PyO3CPUPyBindBridge::handleFunctionalMemRequest(const MemReq &req)
+{
+    // Synchronous functional memory access using PortProxy
+    // This is used by the PyISA executor for load/store instructions
+    MemResp resp;
+    resp.data = 0;
+    resp.latency = 1;
+    resp.error = false;
+
+    if (cpu) {
+        ThreadContext *tc = cpu->getThreadContext(0);
+        if (tc) {
+            try {
+                // Create a PortProxy from the ThreadContext for functional access
+                PortProxy proxy(tc, 64);  // 64-byte cache line size
+
+                if (req.is_write) {
+                    // Synchronous write
+                    uint8_t *data_bytes = new uint8_t[req.size];
+                    for (int i = 0; i < req.size; i++) {
+                        data_bytes[i] = (req.data >> (i * 8)) & 0xFF;
+                    }
+                    proxy.writeBlob(req.addr, data_bytes, req.size);
+                    delete[] data_bytes;
+                } else {
+                    // Synchronous read
+                    uint8_t *data_bytes = new uint8_t[req.size];
+                    proxy.readBlob(req.addr, data_bytes, req.size);
+
+                    // Convert bytes to uint64_t (little endian)
+                    resp.data = 0;
+                    for (int i = 0; i < req.size; i++) {
+                        resp.data |= ((uint64_t)data_bytes[i]) << (i * 8);
+                    }
+                    delete[] data_bytes;
+                }
+            } catch (...) {
+                // PortProxy may throw if address is not mapped
+                // Return error so caller can fall back to local memory
+                resp.error = true;
+            }
+        } else {
             resp.error = true;
         }
+    } else {
+        resp.error = true;
     }
 
     return resp;
@@ -42,7 +99,7 @@ PyO3CPUPyBindBridge::handleMemRequest(const MemReq &req)
 bool
 PyO3CPUPyBindBridge::memRequestReady() const
 {
-    // TODO: Check if memory port is ready
+    // Always ready for functional memory access
     return true;
 }
 
@@ -173,6 +230,9 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
     pybind11::class_<PyO3CPUPyBindBridge>(m, "PyO3CPUPyBindBridge")
         .def(pybind11::init<PyO3CPU *>())
         .def("handle_mem_request", &PyO3CPUPyBindBridge::handleMemRequest)
+        .def("handle_functional_mem_request",
+             &PyO3CPUPyBindBridge::handleFunctionalMemRequest,
+             "Synchronous functional memory access for PyISA executor")
         .def("mem_request_ready", &PyO3CPUPyBindBridge::memRequestReady)
         .def("fetch_instruction", &PyO3CPUPyBindBridge::fetchInstruction)
         .def("fetch_ready", &PyO3CPUPyBindBridge::fetchReady)

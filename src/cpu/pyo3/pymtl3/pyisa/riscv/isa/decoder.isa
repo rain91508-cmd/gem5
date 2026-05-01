@@ -194,7 +194,7 @@ decode QUADRANT default Unknown::unknown() {
         }});
         0x3: decode RC1 {
             0x2: CIOp::c_addi16sp({{
-                imm = sext((CIMM5 << 4) | (CIMM1 << 9), 10)
+                imm = sext(((CIMM5 & (1 << 4)) >> 0) | ((CIMM5 & (1 << 0)) << 5) | ((CIMM5 & (1 << 3)) << 3) | ((CIMM5 & (0x3 << 1)) << 6) | (CIMM1 << 9), 10)
             }}, {{
                 if imm == 0:
                     raise IllegalInstFault(

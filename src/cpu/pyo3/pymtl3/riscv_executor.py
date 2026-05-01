@@ -9,13 +9,8 @@ from .trace_packet import MemAccess
 from .decoder.generated.decoder import Decoder
 from .decoder.generated.bitfields import bits
 
-# Import unified_print from gem5_bridge for debug output
-try:
-    from .gem5_bridge import unified_print
-except ImportError:
-    # Fallback if import fails
-    def unified_print(*args):
-        print("[RISCVExecutor]", *args)
+# Import unified_print from utils for debug output
+from .utils import unified_print
 
 
 class RawMachInst:
