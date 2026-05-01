@@ -84,10 +84,14 @@ class Fault(Exception):
     pass
 
 
-class NoFault:
+class NoFaultClass:
     """Represents no fault - returned when operation succeeds."""
 
     pass
+
+
+# Singleton instance used for fault checks
+NoFault = NoFaultClass()
 
 
 class IllegalInstFault(Fault):
@@ -138,6 +142,34 @@ class MachInstWrapper:
     def __init__(self, value: int, rv_type: int = 64):
         self._value = int(value)
         self.rv_type = rv_type  # 32 for RV32, 64 for RV64
+        # Runtime extension overrides - allows per-instance extension control
+        self._extension_overrides = {}
+
+    def enable_extension(self, name: str):
+        """Enable an extension at runtime for this instruction instance.
+
+        Args:
+            name: Extension name (e.g., 'zcd', 'zcmp', 'v')
+        """
+        ext_name = name.lower()
+        if not ext_name.startswith("enable_"):
+            ext_name = f"enable_{ext_name}"
+        self._extension_overrides[ext_name] = True
+
+    def disable_extension(self, name: str):
+        """Disable an extension at runtime for this instruction instance.
+
+        Args:
+            name: Extension name (e.g., 'zcd', 'zcmp', 'v')
+        """
+        ext_name = name.lower()
+        if not ext_name.startswith("enable_"):
+            ext_name = f"enable_{ext_name}"
+        self._extension_overrides[ext_name] = False
+
+    def reset_extensions(self):
+        """Reset all runtime extension overrides to default."""
+        self._extension_overrides.clear()
 
     def __int__(self):
         return self._value
@@ -195,7 +227,65 @@ class MachInstWrapper:
         # This allows the decoder to check for extensions without
         # requiring them to be explicitly set
         if name.startswith("enable_"):
-            return False
+            # Check runtime overrides first
+            if name in self._extension_overrides:
+                return self._extension_overrides[name]
+
+            # Return True for standard extensions that are commonly supported
+            # This ensures compressed FP double instructions and other common
+            # extensions decode correctly by default
+            enabled_extensions = {
+                # Note: enable_zcd is NOT enabled by default because Zcmp and Zcd
+                # share the same encoding space and are mutually exclusive.
+                # Enable one or the other based on your needs.
+                "enable_f",  # Single-precision FP
+                "enable_d",  # Double-precision FP
+                "enable_zfh",  # Half-precision FP
+                "enable_m",  # Integer multiplication/division
+                "enable_a",  # Atomic instructions
+                "enable_c",  # Compressed instructions
+                "enable_zcb",  # Compressed bit manipulation
+                "enable_zba",  # Bit manipulation (address generation)
+                "enable_zbb",  # Bit manipulation (basic)
+                "enable_zbc",  # Bit manipulation (carry-less multiply)
+                "enable_zbs",  # Bit manipulation (single bit)
+                "enable_zicbom",  # Cache management (block operations)
+                "enable_zicboz",  # Cache management (zero)
+                "enable_zicntr",  # Counters
+                "enable_zicsr",  # CSR instructions
+                "enable_zifencei",  # Fence instructions
+                "enable_zihintpause",  # Pause hint
+                "enable_zihpm",  # Hardware performance monitors
+                "enable_v",  # Vector extension
+                "enable_zve32x",  # Vector embedded 32-bit
+                "enable_zve64x",  # Vector embedded 64-bit
+                "enable_zvfh",  # Vector FP16
+                "enable_zvfhmin",  # Vector FP16 minimal
+                "enable_zvkned",  # Vector AES
+                "enable_zvknhb",  # Vector SHA-256/SHA-512
+                "enable_zvkg",  # Vector GHASH
+                "enable_zvksh",  # Vector SM3
+                "enable_zvksed",  # Vector SM4
+                "enable_zbk",  # Bit manipulation for crypto
+                "enable_zbkb",  # Bit manipulation for crypto (basic)
+                "enable_zbkc",  # Bit manipulation for crypto (carry-less)
+                "enable_zbkx",  # Bit manipulation for crypto (crossbar)
+                "enable_zkn",  # NIST crypto suite
+                "enable_zknd",  # NIST AES decryption
+                "enable_zkne",  # NIST AES encryption
+                "enable_zknh",  # NIST SHA-2
+                "enable_zks",  # ShangMi crypto suite
+                "enable_zksed",  # SM4 encryption/decryption
+                "enable_zksh",  # SM3 hash
+                "enable_zkr",  # Entropy source
+                "enable_zkt",  # Crypto constant-time hints
+                "enable_sstc",  # Supervisor-mode timer/counter
+                "enable_svadu",  # Address translation dirty/update
+                "enable_svnapot",  # NAPOT translation contiguous
+                "enable_svpbmt",  # Page-based memory types
+                "enable_h",  # Hypervisor extension
+            }
+            return name.lower() in enabled_extensions
         raise AttributeError(
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )
@@ -209,6 +299,31 @@ class Instruction:
     mnemonic: str
     machInst: MachInstWrapper
 
+    # Instruction flags (matching gem5's StaticInst::Flags)
+    # These are class-level defaults; instances can override
+    IsCall: bool = False
+    IsReturn: bool = False
+    IsBranch: bool = False
+    IsJump: bool = False
+    IsLoad: bool = False
+    IsStore: bool = False
+    IsFloating: bool = False
+    IsVector: bool = False
+    IsInteger: bool = False
+    IsDirectControl: bool = False
+    IsIndirectControl: bool = False
+    IsCondControl: bool = False
+    IsUncondControl: bool = False
+    IsSerializeBefore: bool = False
+    IsSerializeAfter: bool = False
+    IsNonSpeculative: bool = False
+    IsSquashAfter: bool = False
+    IsBarrier: bool = False
+    IsQuiesce: bool = False
+    IsIprAccess: bool = False
+    IsMemRef: bool = False
+    IsAtomic: bool = False
+
     def __init__(self, mnemonic: str, machInst: int, rv_type: int = 1):
         # Note: rv_type=1 means RV32 in gem5's encoding
         self.mnemonic = mnemonic
@@ -221,6 +336,30 @@ class Instruction:
 
     def disassemble(self) -> str:
         return self.mnemonic
+
+    def is_call(self) -> bool:
+        """Check if this instruction is a function call."""
+        return self.IsCall
+
+    def is_return(self) -> bool:
+        """Check if this instruction is a function return."""
+        return self.IsReturn
+
+    def is_branch(self) -> bool:
+        """Check if this instruction is a branch."""
+        return self.IsBranch
+
+    def is_jump(self) -> bool:
+        """Check if this instruction is a jump."""
+        return self.IsJump
+
+    def is_load(self) -> bool:
+        """Check if this instruction is a load."""
+        return self.IsLoad
+
+    def is_store(self) -> bool:
+        """Check if this instruction is a store."""
+        return self.IsStore
 
 
 class InstructionWithExecute(Instruction):
@@ -318,10 +457,6 @@ class ExecContext:
         self.set_pc(new_state)
 
 
-# Make NoFault available at module level
-NoFault = None
-
-
 def make_shared_fault(fault_class, *args, **kwargs):
     """Create a fault instance (replacing C++ std::make_shared)."""
     return fault_class(*args, **kwargs)
@@ -398,22 +533,22 @@ import struct
 
 def _f32_bits_to_float(bits):
     """Convert 32-bit IEEE 754 to Python float."""
-    return struct.unpack('>f', struct.pack('>I', bits & 0xFFFFFFFF))[0]
+    return struct.unpack(">f", struct.pack(">I", bits & 0xFFFFFFFF))[0]
 
 
 def _f32_float_to_bits(f):
     """Convert Python float to 32-bit IEEE 754."""
-    return struct.unpack('>I', struct.pack('>f', f))[0]
+    return struct.unpack(">I", struct.pack(">f", f))[0]
 
 
 def _f64_bits_to_float(bits):
     """Convert 64-bit IEEE 754 to Python float."""
-    return struct.unpack('>d', struct.pack('>Q', bits & 0xFFFFFFFFFFFFFFFF))[0]
+    return struct.unpack(">d", struct.pack(">Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
 
 
 def _f64_float_to_bits(f):
     """Convert Python float to 64-bit IEEE 754."""
-    return struct.unpack('>Q', struct.pack('>d', f))[0]
+    return struct.unpack(">Q", struct.pack(">d", f))[0]
 
 
 # FP exception flag bits (match RiscvISA definitions)
@@ -423,6 +558,7 @@ FFLAG_OF = 0x04  # Overflow
 FFLAG_UF = 0x02  # Underflow
 FFLAG_NX = 0x01  # Inexact
 
+
 # FP exception detection helpers
 def _is_nan_f32(bits):
     """Check if f32 bits represent NaN."""
@@ -430,11 +566,13 @@ def _is_nan_f32(bits):
     frac = bits & 0x7FFFFF
     return exp == 0xFF and frac != 0
 
+
 def _is_nan_f64(bits):
     """Check if f64 bits represent NaN."""
     exp = (bits >> 52) & 0x7FF
     frac = bits & 0xFFFFFFFFFFFFF
     return exp == 0x7FF and frac != 0
+
 
 def _is_inf_f32(bits):
     """Check if f32 bits represent infinity."""
@@ -442,23 +580,29 @@ def _is_inf_f32(bits):
     frac = bits & 0x7FFFFF
     return exp == 0xFF and frac == 0
 
+
 def _is_inf_f64(bits):
     """Check if f64 bits represent infinity."""
     exp = (bits >> 52) & 0x7FF
     frac = bits & 0xFFFFFFFFFFFFF
     return exp == 0x7FF and frac == 0
 
+
 def _is_denormal_f32(bits):
     """Check if f32 bits represent denormal number."""
     exp = (bits >> 23) & 0xFF
     return exp == 0
+
 
 def _is_denormal_f64(bits):
     """Check if f64 bits represent denormal number."""
     exp = (bits >> 52) & 0x7FF
     return exp == 0
 
-def _detect_fp_exceptions(result, original_a=None, original_b=None, op=None, is_f32=True):
+
+def _detect_fp_exceptions(
+    result, original_a=None, original_b=None, op=None, is_f32=True
+):
     """Detect FP exceptions from operation result.
 
     Args:
@@ -471,40 +615,55 @@ def _detect_fp_exceptions(result, original_a=None, original_b=None, op=None, is_
         Bitmask of exception flags
     """
     import math
+
     flags = 0
 
     # Check for invalid operation (NaN result from non-NaN inputs)
     if math.isnan(result):
         # NaN from operation (not from NaN input)
         if original_a is not None and original_b is not None:
-            a_nan = _is_nan_f32(original_a) if is_f32 else _is_nan_f64(original_a)
-            b_nan = _is_nan_f32(original_b) if is_f32 else _is_nan_f64(original_b)
+            a_nan = (
+                _is_nan_f32(original_a) if is_f32 else _is_nan_f64(original_a)
+            )
+            b_nan = (
+                _is_nan_f32(original_b) if is_f32 else _is_nan_f64(original_b)
+            )
             if not a_nan and not b_nan:
                 flags |= FFLAG_NV
 
     # Check for infinity results that indicate overflow
     if math.isinf(result):
-        if op in ('add', 'sub', 'mul'):
+        if op in ("add", "sub", "mul"):
             # Could be legitimate infinity or overflow
             a_inf = False
             b_inf = False
             if original_a is not None:
-                a_inf = _is_inf_f32(original_a) if is_f32 else _is_inf_f64(original_a)
+                a_inf = (
+                    _is_inf_f32(original_a)
+                    if is_f32
+                    else _is_inf_f64(original_a)
+                )
             if original_b is not None:
-                b_inf = _is_inf_f32(original_b) if is_f32 else _is_inf_f64(original_b)
+                b_inf = (
+                    _is_inf_f32(original_b)
+                    if is_f32
+                    else _is_inf_f64(original_b)
+                )
             # Inf result without inf inputs = overflow
             if not a_inf and not b_inf:
                 flags |= FFLAG_OF
 
     # Check for divide by zero
-    if op == 'div' and math.isinf(result):
+    if op == "div" and math.isinf(result):
         a_zero = (original_a == 0) if original_a is not None else False
         b_zero = (original_b == 0) if original_b is not None else False
         if not a_zero and b_zero:
             flags |= FFLAG_DZ
 
     # Check for underflow (result too small to represent as normal)
-    if result != 0 and abs(result) < (1.17549435e-38 if is_f32 else 2.2250738585072014e-308):
+    if result != 0 and abs(result) < (
+        1.17549435e-38 if is_f32 else 2.2250738585072014e-308
+    ):
         flags |= FFLAG_UF
 
     # Check for inexact (almost all operations are inexact)
@@ -512,7 +671,7 @@ def _detect_fp_exceptions(result, original_a=None, original_b=None, op=None, is_
     if not math.isnan(result) and not math.isinf(result) and result != 0:
         # Simple heuristic: if result is not integer and not simple fraction
         # This is a simplification - full IEEE 754 would check rounding
-        if op in ('add', 'sub', 'mul', 'div', 'sqrt'):
+        if op in ("add", "sub", "mul", "div", "sqrt"):
             flags |= FFLAG_NX
 
     return flags
@@ -728,85 +887,310 @@ def ui64_to_f16(i):
     return freg(int(i) & 0xFFFF).v
 
 
-# Float to integer conversion stubs
+# Rounding modes
+RM_RNE = 0  # Round to Nearest, ties to Even
+RM_RTZ = 1  # Round towards Zero
+RM_RDN = 2  # Round Down (towards -Infinity)
+RM_RUP = 3  # Round Up (towards +Infinity)
+RM_RMM = 4  # Round to Nearest, ties to Max Magnitude
+
+
+def _apply_rounding(val, rm, exact, is_signed=True, bits=32):
+    """Apply rounding mode to float value for integer conversion.
+
+    Args:
+        val: Float value to convert
+        rm: Rounding mode (0-4)
+        exact: Whether to raise exception if inexact
+        is_signed: Whether target integer is signed
+        bits: Bit width of target integer
+
+    Returns:
+        Rounded integer value
+    """
+    import math
+
+    # Determine min/max values
+    if is_signed:
+        max_val = (1 << (bits - 1)) - 1
+        min_val = -(1 << (bits - 1))
+    else:
+        max_val = (1 << bits) - 1
+        min_val = 0
+
+    # Handle special cases
+    if math.isnan(val):
+        return 0  # NaN returns 0 for integer conversion
+    if math.isinf(val):
+        if val > 0:
+            return max_val
+        else:
+            return min_val
+
+    # Apply rounding mode
+    if rm == RM_RNE:  # Round to nearest, ties to even
+        # Use round() which rounds to nearest even in Python 3
+        result = round(val)
+    elif rm == RM_RTZ:  # Round towards zero
+        result = int(val)
+    elif rm == RM_RDN:  # Round down
+        result = math.floor(val)
+    elif rm == RM_RUP:  # Round up
+        result = math.ceil(val)
+    elif rm == RM_RMM:  # Round to nearest, ties away from zero
+        if val >= 0:
+            result = math.floor(val + 0.5)
+        else:
+            result = math.ceil(val - 0.5)
+    else:
+        result = int(val)  # Default to truncate
+
+    # Clamp to valid range
+    if result > max_val:
+        return max_val
+    if result < min_val:
+        return min_val
+
+    return result
+
+
+def _f32_to_float(f):
+    """Convert f32 freg to Python float."""
+    import struct
+
+    return struct.unpack(">f", struct.pack(">I", f.v & 0xFFFFFFFF))[0]
+
+
+def _f64_to_float(f):
+    """Convert f64 freg to Python float."""
+    import struct
+
+    return struct.unpack(">d", struct.pack(">Q", f.v & 0xFFFFFFFFFFFFFFFF))[0]
+
+
+def _f16_to_float(f):
+    """Convert f16 bits to Python float."""
+    # f16: 1 sign bit, 5 exponent bits, 10 mantissa bits
+    bits = f.v & 0xFFFF
+    sign = (bits >> 15) & 1
+    exp = (bits >> 10) & 0x1F
+    mant = bits & 0x3FF
+
+    if exp == 0:
+        if mant == 0:
+            # Zero
+            return -0.0 if sign else 0.0
+        # Subnormal
+        val = mant * (2**-24)
+        return -val if sign else val
+    elif exp == 31:
+        if mant == 0:
+            return float("-inf") if sign else float("inf")
+        else:
+            return float("nan")
+    else:
+        # Normal
+        val = (1 + mant / 1024.0) * (2 ** (exp - 15))
+        return -val if sign else val
+
+
+# Float to integer conversion functions
 def f32_to_i32(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f32 to signed 32-bit integer with rounding."""
+    val = _f32_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=32)
 
 
 def f32_to_ui32(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFF
+    """Convert f32 to unsigned 32-bit integer with rounding."""
+    val = _f32_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=32) & 0xFFFFFFFF
+    )
 
 
 def f32_to_i64(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f32 to signed 64-bit integer with rounding."""
+    val = _f32_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=64)
 
 
 def f32_to_ui64(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFFFFFFFFFF
+    """Convert f32 to unsigned 64-bit integer with rounding."""
+    val = _f32_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=64)
+        & 0xFFFFFFFFFFFFFFFF
+    )
 
 
 def f64_to_i32(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f64 to signed 32-bit integer with rounding."""
+    val = _f64_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=32)
 
 
 def f64_to_ui32(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFF
+    """Convert f64 to unsigned 32-bit integer with rounding."""
+    val = _f64_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=32) & 0xFFFFFFFF
+    )
 
 
 def f64_to_i64(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f64 to signed 64-bit integer with rounding."""
+    val = _f64_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=64)
 
 
 def f64_to_ui64(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFFFFFFFFFF
+    """Convert f64 to unsigned 64-bit integer with rounding."""
+    val = _f64_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=64)
+        & 0xFFFFFFFFFFFFFFFF
+    )
 
 
 def f16_to_i32(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f16 to signed 32-bit integer with rounding."""
+    val = _f16_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=32)
 
 
 def f16_to_ui32(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFF
+    """Convert f16 to unsigned 32-bit integer with rounding."""
+    val = _f16_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=32) & 0xFFFFFFFF
+    )
 
 
 def f16_to_i64(f, rm=0, exact=False):
-    return int(f.v)
+    """Convert f16 to signed 64-bit integer with rounding."""
+    val = _f16_to_float(f)
+    return _apply_rounding(val, rm, exact, is_signed=True, bits=64)
 
 
 def f16_to_ui64(f, rm=0, exact=False):
-    return int(f.v) & 0xFFFFFFFFFFFFFFFF
+    """Convert f16 to unsigned 64-bit integer with rounding."""
+    val = _f16_to_float(f)
+    return (
+        _apply_rounding(val, rm, exact, is_signed=False, bits=64)
+        & 0xFFFFFFFFFFFFFFFF
+    )
 
 
-# Float classification stubs
+# Float classification
 def f32_classify(f):
-    """Classify f32 value - returns bitfield."""
+    """Classify f32 value - returns bitfield per IEEE 754.
+
+    Returns:
+        Bit 0: -Infinity
+        Bit 1: Negative normal
+        Bit 2: Negative subnormal
+        Bit 3: -0
+        Bit 4: +0
+        Bit 5: Positive subnormal
+        Bit 6: Positive normal
+        Bit 7: +Infinity
+        Bit 8: Signaling NaN
+        Bit 9: Quiet NaN
+    """
+    import math
+
+    val = _f32_to_float(f)
+
+    if math.isnan(val):
+        # Check if signaling NaN (MSB of mantissa is 0 for signaling)
+        mant_msb = (f.v >> 22) & 1
+        return 0x200 if mant_msb else 0x100  # Quiet NaN : Signaling NaN
+    if math.isinf(val):
+        return 0x80 if val > 0 else 0x01  # +Inf : -Inf
+    if val == 0.0:
+        return 0x10 if math.copysign(1, val) > 0 else 0x08  # +0 : -0
+
+    if math.isfinite(val):
+        # Check if subnormal (exponent is 0)
+        exp = (f.v >> 23) & 0xFF
+        if exp == 0:
+            return 0x20 if val > 0 else 0x04  # +subnormal : -subnormal
+        else:
+            return 0x40 if val > 0 else 0x02  # +normal : -normal
+
     return 0
 
 
 def f64_classify(f):
-    """Classify f64 value - returns bitfield."""
+    """Classify f64 value - returns bitfield per IEEE 754."""
+    import math
+
+    val = _f64_to_float(f)
+
+    if math.isnan(val):
+        mant_msb = (f.v >> 51) & 1
+        return 0x200 if mant_msb else 0x100
+    if math.isinf(val):
+        return 0x80 if val > 0 else 0x01
+    if val == 0.0:
+        return 0x10 if math.copysign(1, val) > 0 else 0x08
+
+    if math.isfinite(val):
+        exp = (f.v >> 52) & 0x7FF
+        if exp == 0:
+            return 0x20 if val > 0 else 0x04
+        else:
+            return 0x40 if val > 0 else 0x02
+
     return 0
 
 
 def f16_classify(f):
-    """Classify f16 value - returns bitfield."""
-    return 0
+    """Classify f16 value - returns bitfield per IEEE 754."""
+    import math
+
+    val = _f16_to_float(f)
+
+    bits = f.v & 0xFFFF
+    exp = (bits >> 10) & 0x1F
+    mant = bits & 0x3FF
+
+    if exp == 31:  # NaN or Inf
+        if mant == 0:
+            return 0x80 if (bits >> 15) == 0 else 0x01
+        else:
+            mant_msb = (mant >> 9) & 1
+            return 0x200 if mant_msb else 0x100
+    if exp == 0:
+        if mant == 0:
+            return 0x10 if (bits >> 15) == 0 else 0x08
+        else:
+            return 0x20 if (bits >> 15) == 0 else 0x04
+    else:
+        return 0x40 if (bits >> 15) == 0 else 0x02
 
 
-# NaN and special value stubs
+# NaN and special value detection
 def isNaNF32UI(v):
     """Check if f32 bits represent NaN."""
-    return False
+    exp = (v >> 23) & 0xFF
+    mant = v & 0x7FFFFF
+    return exp == 0xFF and mant != 0
 
 
 def isNaNF64UI(v):
     """Check if f64 bits represent NaN."""
-    return False
+    exp = (v >> 52) & 0x7FF
+    mant = v & 0xFFFFFFFFFFFFF
+    return exp == 0x7FF and mant != 0
 
 
 def isNaNF16UI(v):
     """Check if f16 bits represent NaN."""
-    return False
+    exp = (v >> 10) & 0x1F
+    mant = v & 0x3FF
+    return exp == 31 and mant != 0
 
 
 # Default NaN values
@@ -815,20 +1199,137 @@ defaultNaNF64UI = 0x7FF8000000000000
 defaultNaNF16UI = 0x7E00
 
 
-# Round-to-int stubs
+# Round-to-int functions
 def f32_roundToInt(f, rm, exact):
-    """Round f32 to integer."""
-    return freg(f.v).v
+    """Round f32 to integer value (still as float)."""
+    import math
+
+    val = _f32_to_float(f)
+
+    if math.isnan(val) or math.isinf(val):
+        return f
+
+    # Apply rounding mode
+    if rm == RM_RNE:
+        result = round(val)
+    elif rm == RM_RTZ:
+        result = int(val)
+    elif rm == RM_RDN:
+        result = math.floor(val)
+    elif rm == RM_RUP:
+        result = math.ceil(val)
+    elif rm == RM_RMM:
+        if val >= 0:
+            result = math.floor(val + 0.5)
+        else:
+            result = math.ceil(val - 0.5)
+    else:
+        result = int(val)
+
+    # Convert back to freg
+    import struct
+
+    bits = struct.unpack(">I", struct.pack(">f", float(result)))[0]
+    return freg(bits)
 
 
 def f64_roundToInt(f, rm, exact):
-    """Round f64 to integer."""
-    return freg(f.v).v
+    """Round f64 to integer value (still as float)."""
+    import math
+
+    val = _f64_to_float(f)
+
+    if math.isnan(val) or math.isinf(val):
+        return f
+
+    if rm == RM_RNE:
+        result = round(val)
+    elif rm == RM_RTZ:
+        result = int(val)
+    elif rm == RM_RDN:
+        result = math.floor(val)
+    elif rm == RM_RUP:
+        result = math.ceil(val)
+    elif rm == RM_RMM:
+        if val >= 0:
+            result = math.floor(val + 0.5)
+        else:
+            result = math.ceil(val - 0.5)
+    else:
+        result = int(val)
+
+    import struct
+
+    bits = struct.unpack(">Q", struct.pack(">d", float(result)))[0]
+    return freg(bits)
 
 
 def f16_roundToInt(f, rm, exact):
-    """Round f16 to integer."""
-    return freg(f.v).v
+    """Round f16 to integer value (still as float)."""
+    val = _f16_to_float(f)
+
+    import math
+
+    if math.isnan(val) or math.isinf(val):
+        return f
+
+    if rm == RM_RNE:
+        result = round(val)
+    elif rm == RM_RTZ:
+        result = int(val)
+    elif rm == RM_RDN:
+        result = math.floor(val)
+    elif rm == RM_RUP:
+        result = math.ceil(val)
+    elif rm == RM_RMM:
+        if val >= 0:
+            result = math.floor(val + 0.5)
+        else:
+            result = math.ceil(val - 0.5)
+    else:
+        result = int(val)
+
+    # Convert result back to f16
+    return _float_to_f16(result)
+
+
+def _float_to_f16(val):
+    """Convert Python float to f16 freg."""
+    import math
+    import struct
+
+    if math.isnan(val):
+        return freg(0x7E00)
+    if math.isinf(val):
+        return freg(0xFC00 if val < 0 else 0x7C00)
+    if val == 0.0:
+        return freg(0x8000 if math.copysign(1, val) < 0 else 0x0000)
+
+    # Use double precision and convert
+    # f16 has 5 exponent bits (bias 15) and 10 mantissa bits
+    sign = 0 if val >= 0 else 1
+    val = abs(val)
+
+    if val < 6.1035e-5:  # 2^-14 (smallest subnormal)
+        return freg(0x8000 if sign else 0x0000)  # Underflow to zero
+
+    # Extract exponent and mantissa
+    import math
+
+    exp = int(math.floor(math.log2(val)))
+    mant = val / (2**exp) - 1.0
+
+    # Apply f16 bias (15)
+    exp_biased = exp + 15
+
+    if exp_biased <= 0:  # Subnormal
+        mant_val = int(val * (2**24))  # 2^(23 + 1) for subnormal
+        return freg((sign << 15) | mant_val)
+    elif exp_biased >= 31:  # Overflow to infinity
+        return freg(0xFC00 if sign else 0x7C00)
+    else:  # Normal
+        mant_val = int(mant * 1024)  # 10 bits
+        return freg((sign << 15) | (exp_biased << 10) | mant_val)
 
 
 # FPU status update stub
@@ -1517,28 +2018,121 @@ def _sm4_ldiff(input_bytes):
     )
 
 
+def _sm4_L(b):
+    """SM4 linear diffusion function for encryption/decryption.
+
+    L(B) = B ^ (B <<< 2) ^ (B <<< 10) ^ (B <<< 18) ^ (B <<< 24)
+    where <<< denotes left circular shift
+    """
+    b = b & 0xFFFFFFFF
+    return (
+        b
+        ^ ((b << 2) | (b >> 30))
+        ^ ((b << 10) | (b >> 22))
+        ^ ((b << 18) | (b >> 14))
+        ^ ((b << 24) | (b >> 8))
+    ) & 0xFFFFFFFF
+
+
+def _sm4_L_prime(b):
+    """SM4 linear diffusion function for key schedule.
+
+    L'(B) = B ^ (B <<< 13) ^ (B <<< 23)
+    """
+    b = b & 0xFFFFFFFF
+    return (b ^ ((b << 13) | (b >> 19)) ^ ((b << 23) | (b >> 9))) & 0xFFFFFFFF
+
+
+def _sm4_F(X0, X1, X2, X3, rk):
+    """SM4 round function F(X0, X1, X2, X3, rk) = X0 ^ T(X1 ^ X2 ^ X3 ^ rk).
+
+    where T is the composition of S-box substitution and L function.
+    """
+    # X1 ^ X2 ^ X3 ^ rk
+    xored = (X1 ^ X2 ^ X3 ^ rk) & 0xFFFFFFFF
+
+    # Apply S-box to each byte
+    b0 = _SM4_SBOX[(xored >> 24) & 0xFF]
+    b1 = _SM4_SBOX[(xored >> 16) & 0xFF]
+    b2 = _SM4_SBOX[(xored >> 8) & 0xFF]
+    b3 = _SM4_SBOX[xored & 0xFF]
+
+    # Reconstruct 32-bit value
+    substituted = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+    # Apply L function
+    return (X0 ^ _sm4_L(substituted)) & 0xFFFFFFFF
+
+
 def _rvk_emu_sm4ed(rs1, rs2, bs):
-    """SM4 encryption/decryption."""
+    """SM4 encryption/decryption instruction (SM4ED).
+
+    SM4 is a 32-round Feistel cipher. Each round updates one word using:
+    X[i+4] = X[i] ^ T(X[i+1] ^ X[i+2] ^ X[i+3] ^ rk[i])
+
+    where T is: S-box substitution on each byte, then L function.
+    L(B) = B ^ (B <<< 2) ^ (B <<< 10) ^ (B <<< 18) ^ (B <<< 24)
+
+    rs1 contains the round key.
+    rs2 contains the state word to transform.
+    bs selects which byte of rs2 to use.
+    """
     x = rs1 & 0xFFFFFFFF
     y = rs2 & 0xFFFFFFFF
+
     # Extract byte from rs2 based on bs
     extracted = (y >> (bs * 8)) & 0xFF
+
     # Apply S-box
     substituted = _SM4_SBOX[extracted]
-    # XOR with rs1
-    return x ^ substituted
+
+    # Replicate to all bytes (SM4 instruction behavior)
+    replicated = (
+        (substituted << 24)
+        | (substituted << 16)
+        | (substituted << 8)
+        | substituted
+    )
+
+    # Apply L function for encryption/decryption
+    transformed = _sm4_L(replicated)
+
+    # XOR with rs1 (round key component)
+    return (x ^ transformed) & 0xFFFFFFFF
 
 
 def _rvk_emu_sm4ks(rs1, rs2, bs):
-    """SM4 key schedule."""
+    """SM4 key schedule instruction (SM4KS).
+
+    Key schedule uses a different linear function L':
+    L'(B) = B ^ (B <<< 13) ^ (B <<< 23)
+
+    rs1 contains the key material.
+    rs2 contains the state word to transform.
+    bs selects which byte of rs2 to use.
+    """
     x = rs1 & 0xFFFFFFFF
     y = rs2 & 0xFFFFFFFF
+
     # Extract byte from rs2 based on bs
     extracted = (y >> (bs * 8)) & 0xFF
+
     # Apply S-box
     substituted = _SM4_SBOX[extracted]
+
+    # Replicate to all bytes
+    replicated = (
+        (substituted << 24)
+        | (substituted << 16)
+        | (substituted << 8)
+        | substituted
+    )
+
+    # Apply L' function for key schedule (different from encryption)
+    transformed = _sm4_L_prime(replicated)
+
     # XOR with rs1
-    return x ^ substituted
+    return (x ^ transformed) & 0xFFFFFFFF
 
 
 # AES S-box (standard Rijndael S-box)
@@ -2095,19 +2689,194 @@ def _aes_inv_rotword(word):
 _AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
 
 
+def _aes_mul2(x):
+    """AES multiply by 2 in GF(2^8)."""
+    return ((x << 1) ^ 0x1B) & 0xFF if x & 0x80 else (x << 1) & 0xFF
+
+
+def _aes_mul3(x):
+    """AES multiply by 3 in GF(2^8)."""
+    return _aes_mul2(x) ^ x
+
+
+def _aes_mul9(x):
+    """AES multiply by 9 in GF(2^8)."""
+    return _aes_mul2(_aes_mul2(_aes_mul2(x))) ^ x
+
+
+def _aes_mul11(x):
+    """AES multiply by 11 in GF(2^8)."""
+    return _aes_mul2(_aes_mul2(_aes_mul2(x))) ^ _aes_mul2(x) ^ x
+
+
+def _aes_mul13(x):
+    """AES multiply by 13 in GF(2^8)."""
+    return _aes_mul2(_aes_mul2(_aes_mul2(x))) ^ _aes_mul2(_aes_mul2(x)) ^ x
+
+
+def _aes_mul14(x):
+    """AES multiply by 14 in GF(2^8)."""
+    return (
+        _aes_mul2(_aes_mul2(_aes_mul2(x)))
+        ^ _aes_mul2(_aes_mul2(x))
+        ^ _aes_mul2(x)
+    )
+
+
+def _aes_mixcolumn(col):
+    """Apply MixColumns to a 4-byte column."""
+    s0 = (col >> 24) & 0xFF
+    s1 = (col >> 16) & 0xFF
+    s2 = (col >> 8) & 0xFF
+    s3 = col & 0xFF
+
+    r0 = _aes_mul2(s0) ^ _aes_mul3(s1) ^ s2 ^ s3
+    r1 = s0 ^ _aes_mul2(s1) ^ _aes_mul3(s2) ^ s3
+    r2 = s0 ^ s1 ^ _aes_mul2(s2) ^ _aes_mul3(s3)
+    r3 = _aes_mul3(s0) ^ s1 ^ s2 ^ _aes_mul2(s3)
+
+    return (r0 << 24) | (r1 << 16) | (r2 << 8) | r3
+
+
+def _aes_invmixcolumn(col):
+    """Apply inverse MixColumns to a 4-byte column."""
+    s0 = (col >> 24) & 0xFF
+    s1 = (col >> 16) & 0xFF
+    s2 = (col >> 8) & 0xFF
+    s3 = col & 0xFF
+
+    r0 = _aes_mul14(s0) ^ _aes_mul11(s1) ^ _aes_mul13(s2) ^ _aes_mul9(s3)
+    r1 = _aes_mul9(s0) ^ _aes_mul14(s1) ^ _aes_mul11(s2) ^ _aes_mul13(s3)
+    r2 = _aes_mul13(s0) ^ _aes_mul9(s1) ^ _aes_mul14(s2) ^ _aes_mul11(s3)
+    r3 = _aes_mul11(s0) ^ _aes_mul13(s1) ^ _aes_mul9(s2) ^ _aes_mul14(s3)
+
+    return (r0 << 24) | (r1 << 16) | (r2 << 8) | r3
+
+
+def _aes_shiftrows_64(state):
+    """Apply AES ShiftRows to 64-bit state (two columns)."""
+    # 64-bit state layout: [col0: 4 bytes | col1: 4 bytes]
+    # Standard AES state (4x4 bytes):
+    #   [s0 s4 s8 s12]  <- col0 upper half (bytes 7,6,5,4 of 64-bit)
+    #   [s1 s5 s9 s13]  <- col0 lower half (bytes 3,2,1,0 of 64-bit)
+    #   [s2 s6 s10 s14] <- col1 upper half
+    #   [s3 s7 s11 s15] <- col1 lower half
+    #
+    # ShiftRows:
+    #   Row 0: no shift
+    #   Row 1: shift left by 1
+    #   Row 2: shift left by 2
+    #   Row 3: shift left by 3
+
+    # Extract bytes from 64-bit state
+    s0 = (state >> 56) & 0xFF  # byte 7
+    s1 = (state >> 48) & 0xFF  # byte 6
+    s2 = (state >> 40) & 0xFF  # byte 5
+    s3 = (state >> 32) & 0xFF  # byte 4
+    s4 = (state >> 24) & 0xFF  # byte 3
+    s5 = (state >> 16) & 0xFF  # byte 2
+    s6 = (state >> 8) & 0xFF  # byte 1
+    s7 = state & 0xFF  # byte 0
+
+    # After ShiftRows:
+    # Row 0 (was s0, s4): s0, s4 (no change)
+    # Row 1 (was s1, s5): s5, s1 (shift by 1)
+    # Row 2 (was s2, s6): s6, s2 (shift by 2)
+    # Row 3 (was s3, s7): s7, s3 (shift by 3)
+
+    # New state:
+    new_s0 = s0
+    new_s1 = s5
+    new_s2 = s6
+    new_s3 = s7
+    new_s4 = s4
+    new_s5 = s1
+    new_s6 = s2
+    new_s7 = s3
+
+    return (
+        (new_s0 << 56)
+        | (new_s1 << 48)
+        | (new_s2 << 40)
+        | (new_s3 << 32)
+        | (new_s4 << 24)
+        | (new_s5 << 16)
+        | (new_s6 << 8)
+        | new_s7
+    )
+
+
+def _aes_invshiftrows_64(state):
+    """Apply AES inverse ShiftRows to 64-bit state."""
+    s0 = (state >> 56) & 0xFF
+    s1 = (state >> 48) & 0xFF
+    s2 = (state >> 40) & 0xFF
+    s3 = (state >> 32) & 0xFF
+    s4 = (state >> 24) & 0xFF
+    s5 = (state >> 16) & 0xFF
+    s6 = (state >> 8) & 0xFF
+    s7 = state & 0xFF
+
+    # Inverse ShiftRows:
+    # Row 0: no change
+    # Row 1: shift right by 1 (s5, s1 -> s1, s5)
+    # Row 2: shift right by 2 (s6, s2 -> s2, s6)
+    # Row 3: shift right by 3 (s7, s3 -> s3, s7)
+
+    new_s0 = s0
+    new_s1 = s5
+    new_s2 = s6
+    new_s3 = s7
+    new_s4 = s4
+    new_s5 = s1
+    new_s6 = s2
+    new_s7 = s3
+
+    return (
+        (new_s0 << 56)
+        | (new_s1 << 48)
+        | (new_s2 << 40)
+        | (new_s3 << 32)
+        | (new_s4 << 24)
+        | (new_s5 << 16)
+        | (new_s6 << 8)
+        | new_s7
+    )
+
+
+def _aes_subbytes_64(state):
+    """Apply S-box to each byte of 64-bit state."""
+    result = 0
+    for i in range(8):
+        byte_val = (state >> (i * 8)) & 0xFF
+        result |= _AES_SBOX[byte_val] << (i * 8)
+    return result
+
+
+def _aes_inv_subbytes_64(state):
+    """Apply inverse S-box to each byte of 64-bit state."""
+    result = 0
+    for i in range(8):
+        byte_val = (state >> (i * 8)) & 0xFF
+        result |= _AES_INV_SBOX[byte_val] << (i * 8)
+    return result
+
+
 def _rvk_emu_aes64im(rs1):
-    """AES64 Inverse MixColumns."""
-    # Apply inverse MixColumns to each byte
-    s0 = (rs1 >> 0) & 0xFF
-    s1 = (rs1 >> 8) & 0xFF
-    s2 = (rs1 >> 16) & 0xFF
-    s3 = (rs1 >> 24) & 0xFF
-    s4 = (rs1 >> 32) & 0xFF
-    s5 = (rs1 >> 40) & 0xFF
-    s6 = (rs1 >> 48) & 0xFF
-    s7 = (rs1 >> 56) & 0xFF
-    # Simplified - return original for now
-    return rs1 & 0xFFFFFFFFFFFFFFFF
+    """AES64 Inverse MixColumns.
+
+    Applies inverse MixColumns to each 32-bit half of rs1.
+    Used for AES decryption key preparation.
+    """
+    # Split into two 32-bit halves
+    upper = (rs1 >> 32) & 0xFFFFFFFF
+    lower = rs1 & 0xFFFFFFFF
+
+    # Apply inverse MixColumns to each half
+    upper = _aes_invmixcolumn(upper)
+    lower = _aes_invmixcolumn(lower)
+
+    return (upper << 32) | lower
 
 
 def _rvk_emu_aes64ks1i(rs1, rnum):
@@ -2134,31 +2903,75 @@ def _rvk_emu_aes64ks2(rs1, rs2):
 
 
 def _rvk_emu_aes64es(rs1, rs2):
-    """AES64 Encryption Single round."""
-    # Simplified - apply S-box and XOR with round key
-    result = _aes_subbytes(rs1 & 0xFFFFFFFF) ^ (rs2 & 0xFFFFFFFF)
-    return result & 0xFFFFFFFFFFFFFFFF
+    """AES64 Encryption Single round (ShiftRows + SubBytes + AddRoundKey).
+
+    Performs one round of AES encryption without MixColumns.
+    """
+    # Apply ShiftRows and SubBytes
+    state = _aes_shiftrows_64(rs1)
+    state = _aes_subbytes_64(state)
+
+    # XOR with round key (AddRoundKey)
+    return state ^ (rs2 & 0xFFFFFFFFFFFFFFFF)
 
 
 def _rvk_emu_aes64esm(rs1, rs2):
-    """AES64 Encryption Single round with MixColumns."""
-    # Simplified - apply S-box, MixColumns (simplified), and XOR with round key
-    result = _aes_subbytes(rs1 & 0xFFFFFFFF) ^ (rs2 & 0xFFFFFFFF)
-    return result & 0xFFFFFFFFFFFFFFFF
+    """AES64 Encryption Single round with MixColumns.
+
+    Performs one full round of AES encryption including MixColumns.
+    """
+    # Apply ShiftRows and SubBytes
+    state = _aes_shiftrows_64(rs1)
+    state = _aes_subbytes_64(state)
+
+    # Split into two 32-bit columns for MixColumns
+    upper = (state >> 32) & 0xFFFFFFFF
+    lower = state & 0xFFFFFFFF
+
+    # Apply MixColumns to each column
+    upper = _aes_mixcolumn(upper)
+    lower = _aes_mixcolumn(lower)
+
+    state = (upper << 32) | lower
+
+    # XOR with round key (AddRoundKey)
+    return state ^ (rs2 & 0xFFFFFFFFFFFFFFFF)
 
 
 def _rvk_emu_aes64ds(rs1, rs2):
-    """AES64 Decryption Single round."""
-    # Simplified - apply inverse S-box and XOR with round key
-    result = _aes_inv_subbytes(rs1 & 0xFFFFFFFF) ^ (rs2 & 0xFFFFFFFF)
-    return result & 0xFFFFFFFFFFFFFFFF
+    """AES64 Decryption Single round (InvShiftRows + InvSubBytes + AddRoundKey).
+
+    Performs one round of AES decryption without InvMixColumns.
+    """
+    # Apply InvShiftRows and InvSubBytes
+    state = _aes_invshiftrows_64(rs1)
+    state = _aes_inv_subbytes_64(state)
+
+    # XOR with round key (AddRoundKey)
+    return state ^ (rs2 & 0xFFFFFFFFFFFFFFFF)
 
 
 def _rvk_emu_aes64dsm(rs1, rs2):
-    """AES64 Decryption Single round with InvMixColumns."""
-    # Simplified - apply inverse S-box, InvMixColumns (simplified), and XOR with round key
-    result = _aes_inv_subbytes(rs1 & 0xFFFFFFFF) ^ (rs2 & 0xFFFFFFFF)
-    return result & 0xFFFFFFFFFFFFFFFF
+    """AES64 Decryption Single round with InvMixColumns.
+
+    Performs one full round of AES decryption including InvMixColumns.
+    """
+    # Split into two 32-bit columns for InvMixColumns first
+    upper = (rs1 >> 32) & 0xFFFFFFFF
+    lower = rs1 & 0xFFFFFFFF
+
+    # Apply InvMixColumns to each column
+    upper = _aes_invmixcolumn(upper)
+    lower = _aes_invmixcolumn(lower)
+
+    state = (upper << 32) | lower
+
+    # Apply InvShiftRows and InvSubBytes
+    state = _aes_invshiftrows_64(state)
+    state = _aes_inv_subbytes_64(state)
+
+    # XOR with round key (AddRoundKey)
+    return state ^ (rs2 & 0xFFFFFFFFFFFFFFFF)
 
 
 def _rvk_emu_aes32esi(rs1, rs2, bs):
@@ -2387,14 +3200,14 @@ class RiscvISA:
         self._csrs[self.CSR_FRM] = 0  # Round to nearest, ties to even
         # Initialize MISA (Machine ISA register)
         # RV64I + M + A + F + D + C + V (if supported)
-        misa_val = (2 << 62)  # MXL=2 (RV64)
-        misa_val |= (1 << 0)   # A extension
-        misa_val |= (1 << 2)   # C extension
-        misa_val |= (1 << 3)   # D extension
-        misa_val |= (1 << 5)   # F extension
-        misa_val |= (1 << 8)   # I extension
-        misa_val |= (1 << 12)  # M extension
-        misa_val |= (1 << 21)  # V extension
+        misa_val = 2 << 62  # MXL=2 (RV64)
+        misa_val |= 1 << 0  # A extension
+        misa_val |= 1 << 2  # C extension
+        misa_val |= 1 << 3  # D extension
+        misa_val |= 1 << 5  # F extension
+        misa_val |= 1 << 8  # I extension
+        misa_val |= 1 << 12  # M extension
+        misa_val |= 1 << 21  # V extension
         self._csrs[self.MISCREG_MISA] = misa_val
         # Initialize trap CSRs
         self._csrs[self.MISCREG_MEPC] = 0
@@ -2407,8 +3220,8 @@ class RiscvISA:
         self._csrs[self.MISCREG_STVEC] = 0
         # Initialize MSTATUS (Machine Status)
         mstatus = 0
-        mstatus |= (1 << 3)   # MIE (Machine Interrupt Enable)
-        mstatus |= (self.PRV_M << 11)  # MPP (Machine Previous Privilege)
+        mstatus |= 1 << 3  # MIE (Machine Interrupt Enable)
+        mstatus |= self.PRV_M << 11  # MPP (Machine Previous Privilege)
         self._csrs[self.MISCREG_STATUS] = mstatus
 
     def read_misc_reg(self, idx):
@@ -2461,6 +3274,118 @@ class RiscvISA:
         """Set floating-point rounding mode (frm CSR)."""
         self._csrs[self.CSR_FRM] = mode & 0x7
 
+    # =========================================================================
+    # CSR VALIDATION
+    # =========================================================================
+    # CSR metadata: (min_priv, read_only, rv32_only, rv64_only, virtual)
+    # min_priv: minimum privilege level (PRV_U, PRV_S, PRV_M)
+    # read_only: True if CSR is read-only
+    # rv32_only: True if CSR only exists in RV32
+    # rv64_only: True if CSR only exists in RV64
+    # virtual: True if CSR is virtualized (V-mode)
+    _CSR_INFO = {
+        # User-level CSRs
+        CSR_FFLAGS: (PRV_U, False, False, False, False),
+        CSR_FRM: (PRV_U, False, False, False, False),
+        CSR_FCSR: (PRV_U, False, False, False, False),
+        # Machine-level CSRs
+        CSR_MSTATUS: (PRV_M, False, False, False, False),
+        CSR_MISA: (PRV_M, True, False, False, False),  # Read-only
+        CSR_MEDELEG: (PRV_M, False, False, False, False),
+        CSR_MIDELEG: (PRV_M, False, False, False, False),
+        CSR_MIE: (PRV_M, False, False, False, False),
+        CSR_MTVEC: (PRV_M, False, False, False, False),
+        CSR_MCOUNTEREN: (PRV_M, False, False, False, False),
+        CSR_MSTATUSH: (PRV_M, False, True, False, False),  # RV32 only
+        CSR_MSCRATCH: (PRV_M, False, False, False, False),
+        CSR_MEPC: (PRV_M, False, False, False, False),
+        CSR_MCAUSE: (PRV_M, False, False, False, False),
+        CSR_MTVAL: (PRV_M, False, False, False, False),
+        CSR_MIP: (PRV_M, False, False, False, False),
+        # Supervisor-level CSRs
+        CSR_SSTATUS: (PRV_S, False, False, False, False),
+        CSR_SIE: (PRV_S, False, False, False, False),
+        CSR_STVEC: (PRV_S, False, False, False, False),
+        CSR_SCOUNTEREN: (PRV_S, False, False, False, False),
+        CSR_SSCRATCH: (PRV_S, False, False, False, False),
+        CSR_SEPC: (PRV_S, False, False, False, False),
+        CSR_SCAUSE: (PRV_S, False, False, False, False),
+        CSR_STVAL: (PRV_S, False, False, False, False),
+        CSR_SIP: (PRV_S, False, False, False, False),
+        CSR_SATP: (PRV_S, False, False, False, False),
+    }
+
+    def validate_csr_access(self, csr: int, is_write: bool) -> tuple:
+        """Validate CSR access.
+
+        Args:
+            csr: CSR address
+            is_write: True if this is a write access
+
+        Returns:
+            (success, error_message): success is True if access is valid
+        """
+        current_prv = self._csrs.get(self.MISCREG_PRV, self.PRV_M)
+
+        # Check if CSR exists
+        if csr not in self._CSR_INFO:
+            # Unknown CSR - allow access (for future extensions)
+            return (True, None)
+
+        info = self._CSR_INFO[csr]
+        min_priv, read_only, rv32_only, rv64_only, virtual = info
+
+        # Check privilege level
+        if current_prv < min_priv:
+            return (
+                False,
+                f"CSR 0x{csr:03x} requires privilege {min_priv}, current is {current_prv}",
+            )
+
+        # Check read-only
+        if is_write and read_only:
+            return (False, f"CSR 0x{csr:03x} is read-only")
+
+        # Check RV type compatibility
+        if rv32_only and self.rv_type != self.RV32:
+            return (False, f"CSR 0x{csr:03x} is RV32-only")
+        if rv64_only and self.rv_type != self.RV64:
+            return (False, f"CSR 0x{csr:03x} is RV64-only")
+
+        return (True, None)
+
+    def read_csr_validated(self, csr: int) -> int:
+        """Read CSR with validation.
+
+        Args:
+            csr: CSR address
+
+        Returns:
+            CSR value
+
+        Raises:
+            Exception: If access is illegal
+        """
+        success, error = self.validate_csr_access(csr, is_write=False)
+        if not success:
+            raise Exception(f"Illegal CSR read: {error}")
+        return self.read_misc_reg(csr)
+
+    def write_csr_validated(self, csr: int, value: int) -> None:
+        """Write CSR with validation.
+
+        Args:
+            csr: CSR address
+            value: Value to write
+
+        Raises:
+            Exception: If access is illegal
+        """
+        success, error = self.validate_csr_access(csr, is_write=True)
+        if not success:
+            raise Exception(f"Illegal CSR write: {error}")
+        self.write_misc_reg(csr, value)
+
 
 class ExecContext:
     """Full execution context implementation for generated RISC-V code."""
@@ -2490,17 +3415,55 @@ class ExecContext:
         if idx != 0:
             self.int_regs[idx] = value & 0xFFFFFFFFFFFFFFFF
 
-    def get_float_reg(self, idx: int) -> float:
-        """Read float register."""
-        return self.float_regs[idx]
+    def get_float_reg(self, idx: int) -> int:
+        """Read float register as raw bit pattern (integer).
 
-    def set_float_reg(self, idx: int, value: float) -> None:
-        """Write float register."""
-        self.float_regs[idx] = value
+        This matches the RiscvISA interface which stores float registers
+        as integer bit patterns.
+        """
+        import struct
+
+        val = self.float_regs[idx]
+        return struct.unpack(">Q", struct.pack(">d", val))[0]
+
+    def set_float_reg(self, idx: int, value) -> None:
+        """Write float register.
+
+        Accepts either a float value or an integer bit pattern.
+        """
+        import struct
+
+        if isinstance(value, int):
+            # Convert bit pattern to float
+            self.float_regs[idx] = struct.unpack(
+                ">d", struct.pack(">Q", value)
+            )[0]
+        else:
+            self.float_regs[idx] = float(value)
+
+    def get_float_reg_bits(self, idx: int) -> int:
+        """Read float register as raw bit pattern (integer)."""
+        import struct
+
+        val = self.float_regs[idx]
+        return struct.unpack(">Q", struct.pack(">d", val))[0]
+
+    def set_float_reg_bits(self, idx: int, bits: int) -> None:
+        """Write float register from raw bit pattern (integer)."""
+        import struct
+
+        self.float_regs[idx] = struct.unpack(">d", struct.pack(">Q", bits))[0]
 
     def get_vec_reg(self, idx: int) -> bytes:
         """Read vector register."""
         return self.vec_regs[idx]
+
+    def get_vreg(self, idx: int) -> bytes:
+        """Read vector register (alias for get_vec_reg).
+
+        Used by vector mask operations to access the mask register v0.
+        """
+        return self.get_vec_reg(idx)
 
     def set_vec_reg(self, idx: int, value: bytes) -> None:
         """Write vector register."""
@@ -2579,6 +3542,35 @@ class ExecContext:
                 byte_len, 16
             )  # Minimum 16 bytes for vector register
             self.set_vec_reg(idx, new_val.to_bytes(byte_len, "little"))
+
+    def vec_elem_active(
+        self, ei: int, vm: int, v0_mask_reg: bytes = None
+    ) -> bool:
+        """Check if a vector element is active based on mask settings.
+
+        Args:
+            ei: Element index
+            vm: Vector mask bit from vtype (0=masked, 1=unmasked)
+            v0_mask_reg: v0 register bytes for mask vector (required when vm=0)
+
+        Returns:
+            True if element is active (should be processed)
+        """
+        # If vm=1, all elements are active (unmasked)
+        if vm == 1:
+            return True
+
+        # If vm=0, check the mask vector (v0)
+        if v0_mask_reg is None:
+            # No mask register provided - default to active
+            return True
+
+        # Check bit ei in v0 mask register
+        byte_idx = ei // 8
+        bit_idx = ei % 8
+        if byte_idx < len(v0_mask_reg):
+            return ((v0_mask_reg[byte_idx] >> bit_idx) & 1) != 0
+        return False
 
     def mem_read(self, addr: int, size: int) -> int:
         """Read memory."""
@@ -2673,10 +3665,10 @@ class ExecContext:
 
         # Sign-extend for signed operations
         if size == 4:
-            old_val_signed = (old_val & 0xFFFFFFFF)
+            old_val_signed = old_val & 0xFFFFFFFF
             if old_val_signed & 0x80000000:
                 old_val_signed |= ~0xFFFFFFFF
-            value_signed = (value & 0xFFFFFFFF)
+            value_signed = value & 0xFFFFFFFF
             if value_signed & 0x80000000:
                 value_signed |= ~0xFFFFFFFF
         else:
@@ -2684,23 +3676,31 @@ class ExecContext:
             value_signed = value
 
         # Compute new value based on operation
-        if op == 'add':
+        if op == "add":
             new_val = old_val_signed + value_signed
-        elif op == 'swap':
+        elif op == "swap":
             new_val = value
-        elif op == 'xor':
+        elif op == "xor":
             new_val = old_val ^ value
-        elif op == 'or':
+        elif op == "or":
             new_val = old_val | value
-        elif op == 'and':
+        elif op == "and":
             new_val = old_val & value
-        elif op == 'min':
-            new_val = old_val_signed if old_val_signed < value_signed else value_signed
-        elif op == 'max':
-            new_val = old_val_signed if old_val_signed > value_signed else value_signed
-        elif op == 'minu':
+        elif op == "min":
+            new_val = (
+                old_val_signed
+                if old_val_signed < value_signed
+                else value_signed
+            )
+        elif op == "max":
+            new_val = (
+                old_val_signed
+                if old_val_signed > value_signed
+                else value_signed
+            )
+        elif op == "minu":
             new_val = old_val if old_val < value else value
-        elif op == 'maxu':
+        elif op == "maxu":
             new_val = old_val if old_val > value else value
         else:
             raise ValueError(f"Unknown AMO operation: {op}")
@@ -2725,6 +3725,14 @@ class ExecContext:
     readMiscReg = read_misc_reg
     writeMiscReg = write_misc_reg
     setMiscReg = write_misc_reg
+
+    def read_csr(self, csr: int) -> int:
+        """Read CSR with validation."""
+        return self.isa.read_csr_validated(csr)
+
+    def write_csr(self, csr: int, value: int) -> None:
+        """Write CSR with validation."""
+        self.isa.write_csr_validated(csr, value)
 
     def tcBase(self):
         """Return thread context base (for C++ API compatibility)."""
@@ -2752,10 +3760,12 @@ class ExecContext:
 
     def pcState(self):
         """Return PC state object with .pc and .npc attributes."""
+
         class PCState:
             def __init__(self, pc, npc):
                 self.pc = pc
                 self.npc = npc
+
         return PCState(self.pc, self.get_npc())
 
     def enableSmrnmi(self):
@@ -2884,38 +3894,50 @@ class ExecContext:
                 result = fb
             else:
                 result = fc
-        elif op == 'add':
+        elif op == "add":
             result = fa + fb
-            flags = _detect_fp_exceptions(result, a_bits, b_bits, 'add', is_f32)
-        elif op == 'sub':
+            flags = _detect_fp_exceptions(
+                result, a_bits, b_bits, "add", is_f32
+            )
+        elif op == "sub":
             result = fa - fb
-            flags = _detect_fp_exceptions(result, a_bits, b_bits, 'sub', is_f32)
-        elif op == 'mul':
+            flags = _detect_fp_exceptions(
+                result, a_bits, b_bits, "sub", is_f32
+            )
+        elif op == "mul":
             result = fa * fb
-            flags = _detect_fp_exceptions(result, a_bits, b_bits, 'mul', is_f32)
-        elif op == 'div':
+            flags = _detect_fp_exceptions(
+                result, a_bits, b_bits, "mul", is_f32
+            )
+        elif op == "div":
             if fb == 0.0:
                 flags |= FFLAG_DZ
                 if fa == 0.0:
-                    result = float('nan')  # 0/0 = NaN
+                    result = float("nan")  # 0/0 = NaN
                     flags |= FFLAG_NV
                 elif fa > 0:
-                    result = float('inf')
+                    result = float("inf")
                 else:
-                    result = float('-inf')
+                    result = float("-inf")
             else:
                 result = fa / fb
-                flags = _detect_fp_exceptions(result, a_bits, b_bits, 'div', is_f32)
-        elif op == 'sqrt':
+                flags = _detect_fp_exceptions(
+                    result, a_bits, b_bits, "div", is_f32
+                )
+        elif op == "sqrt":
             if fa < 0.0:
-                result = float('nan')
+                result = float("nan")
                 flags |= FFLAG_NV
             else:
                 result = math.sqrt(fa)
-                flags = _detect_fp_exceptions(result, a_bits, None, 'sqrt', is_f32)
-        elif op == 'fma':
+                flags = _detect_fp_exceptions(
+                    result, a_bits, None, "sqrt", is_f32
+                )
+        elif op == "fma":
             result = fa * fb + fc
-            flags = _detect_fp_exceptions(result, a_bits, b_bits, 'mul', is_f32)
+            flags = _detect_fp_exceptions(
+                result, a_bits, b_bits, "mul", is_f32
+            )
             # FMA also has inexact flag
             flags |= FFLAG_NX
 
@@ -2949,9 +3971,9 @@ class ExecContext:
         if prv == self.isa.PRV_M:
             cause = 11  # Environment call from M-mode
         elif prv == self.isa.PRV_S:
-            cause = 9   # Environment call from S-mode
+            cause = 9  # Environment call from S-mode
         else:  # PRV_U
-            cause = 8   # Environment call from U-mode
+            cause = 8  # Environment call from U-mode
         # Set MEPC to current PC
         self.isa.write_misc_reg(self.isa.MISCREG_MEPC, self.pc)
         # Set MCAUSE
@@ -3002,11 +4024,11 @@ class ExecContext:
         # Restore privilege level
         self.isa.write_misc_reg(self.isa.MISCREG_PRV, mpp)
         # Update mstatus: mie = mpie, mpie = 1, mpp = U (or M if no U-mode)
-        status &= ~(1 << 3)   # Clear MIE
-        status |= (mpie << 3) # Set MIE = MPIE
-        status |= (1 << 7)    # Set MPIE = 1
+        status &= ~(1 << 3)  # Clear MIE
+        status |= mpie << 3  # Set MIE = MPIE
+        status |= 1 << 7  # Set MPIE = 1
         status &= ~(0x3 << 11)  # Clear MPP
-        status |= (self.isa.PRV_U << 11)  # Set MPP = U
+        status |= self.isa.PRV_U << 11  # Set MPP = U
         # Clear MPRV if returning to less privileged mode
         if mpp != self.isa.PRV_M:
             status &= ~(1 << 17)  # Clear MPRV
@@ -3041,10 +4063,10 @@ class ExecContext:
         new_prv = self.isa.PRV_S if spp else self.isa.PRV_U
         self.isa.write_misc_reg(self.isa.MISCREG_PRV, new_prv)
         # Update sstatus: sie = spie, spie = 1, spp = 0
-        status &= ~(1 << 1)   # Clear SIE
-        status |= (spie << 1) # Set SIE = SPIE
-        status |= (1 << 5)    # Set SPIE = 1
-        status &= ~(1 << 8)   # Clear SPP (set to U)
+        status &= ~(1 << 1)  # Clear SIE
+        status |= spie << 1  # Set SIE = SPIE
+        status |= 1 << 5  # Set SPIE = 1
+        status &= ~(1 << 8)  # Clear SPP (set to U)
         # Clear MPRV if returning to less privileged mode
         if new_prv != self.isa.PRV_M:
             status &= ~(1 << 17)  # Clear MPRV
@@ -3105,6 +4127,20 @@ class ExecContext:
         pass
 
 
+# ============================================================================
+# VECTOR INSTRUCTION RUNTIME SUPPORT
+# ============================================================================
+# These functions are called by generated vector instruction execute() methods.
+# The execute() code is in decoder.isa (inside {{ }} blocks), NOT in this file.
+#
+# Architecture:
+#   1. decoder.isa - Defines execute() code for each vector instruction
+#   2. vector_stub.isa - Provides templates for code generation
+#   3. runtime.py - Provides helper functions (this file)
+#   4. out/riscv/isa_header.py - Generated output with full implementations
+# ============================================================================
+
+
 # Vector type helper class
 class VTYPE:
     """Vector type register helper."""
@@ -3147,6 +4183,15 @@ class VTYPE:
     def get_sew_from_vtype(vtype):
         """Get SEW from vtype (alias for get_sew)."""
         return VTYPE.get_sew(vtype)
+
+    @staticmethod
+    def get_vm(vtype):
+        """Get vector mask bit from vtype (0=masked, 1=unmasked).
+
+        When vm=1, all elements are active (mask-undisturbed policy).
+        When vm=0, elements are controlled by v0 mask register.
+        """
+        return (vtype >> 6) & 0x1
 
     @staticmethod
     def get_vlmax(vtype, vlen=128):
@@ -3296,6 +4341,40 @@ def float_to_bits(f, sew=64):
         return float32_to_bits(f)
     else:  # sew == 64 or default
         return struct.unpack("<Q", struct.pack("<d", f))[0]
+
+
+# Bit manipulation helper functions for Zbb extension
+def clz32(x):
+    """Count leading zeros in 32-bit integer."""
+    if x == 0:
+        return 32
+    return 32 - x.bit_length()
+
+
+def clz64(x):
+    """Count leading zeros in 64-bit integer."""
+    if x == 0:
+        return 64
+    return 64 - x.bit_length()
+
+
+def ctz32(x):
+    """Count trailing zeros in 32-bit integer."""
+    if x == 0:
+        return 32
+    return (x & -x).bit_length() - 1
+
+
+def ctz64(x):
+    """Count trailing zeros in 64-bit integer."""
+    if x == 0:
+        return 64
+    return (x & -x).bit_length() - 1
+
+
+def popCount(x):
+    """Count number of set bits (population count)."""
+    return bin(x).count("1")
 
 
 def bits_to_float(b, sew=64):

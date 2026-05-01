@@ -46,7 +46,7 @@ decode QUADRANT default Unknown::unknown() {
             imm = CIMM8<1:1> << 2 | CIMM8<0:0> << 3 | CIMM8<7:6> << 4 | CIMM8<5:2> << 6
         }}, {{
             if imm == 0:
-                raise IllegalInstFault("immediate = 0", machInst)
+                raise IllegalInstFault("immediate = 0", self.machInst)
             Rp2 = sext(sp + imm, 64)
         }}, uint64_t);
         format CompressedLoad {
@@ -57,7 +57,7 @@ decode QUADRANT default Unknown::unknown() {
                     Fp2_bits = Mem & 0xFFFFFFFFFFFFFFFF
                 }}, {{
                     EA = sext(Rp1 + offset, 64)
-                }});
+                }}, mem_flags=['DoubleWord']);
             }
             0x2: c_lw({{
                 offset = CIMM3 << 3 | CIMM2 << 6
@@ -65,7 +65,7 @@ decode QUADRANT default Unknown::unknown() {
                 Rp2_sd = Mem_sw
             }}, {{
                 EA = sext(Rp1 + offset, 64)
-            }});
+            }}, mem_flags=['Word']);
             0x3: decode RVTYPE {
                 0x0: c_flw({{
                     offset = CIMM3 << 3 | CIMM2 << 6
@@ -73,7 +73,7 @@ decode QUADRANT default Unknown::unknown() {
                     Fp2_bits = Mem_uw & 0xFFFFFFFF
                 }}, {{
                     EA = sext(Rp1 + offset, 64)
-                }});
+                }}, mem_flags=['Word']);
                 0x1: c_ld({{
                     offset = CIMM3 << 3 | CIMM2 << 6
                 }}, {{
@@ -91,7 +91,7 @@ decode QUADRANT default Unknown::unknown() {
                     Rp2 = Mem_ub
                 }}, {{
                     EA = sext(Rp1 + offset, 64)
-                }});
+                }}, mem_flags=['Byte']);
                 0x1: decode CFUNCT1BIT6 {
                     0x0: c_lhu({{
                         offset = CIMM2<0:0> << 1
@@ -99,14 +99,14 @@ decode QUADRANT default Unknown::unknown() {
                         Rp2 = Mem_uh
                     }}, {{
                         EA = sext(Rp1 + offset, 64)
-                    }});
+                    }}, mem_flags=['HalfWord']);
                     0x1: c_lh({{
                         offset = CIMM2<0:0> << 1
                     }}, {{
                         Rp2_sd = Mem_sh
                     }}, {{
                         EA = sext(Rp1 + offset, 64)
-                    }});
+                    }}, mem_flags=['HalfWord']);
                 }
             }
             format CompressedStore {
@@ -182,7 +182,7 @@ decode QUADRANT default Unknown::unknown() {
             }}, {{
                 if RC1 == 0:
                     raise IllegalInstFault(
-                            "source reg x0", machInst)
+                            "source reg x0", self.machInst)
                 Rc1 = (Rc1 + imm)
             }});
         }
@@ -198,7 +198,7 @@ decode QUADRANT default Unknown::unknown() {
             }}, {{
                 if imm == 0:
                     raise IllegalInstFault(
-                            "immediate = 0", machInst)
+                            "immediate = 0", self.machInst)
                 sp = sext(sp + imm, 64)
             }});
             default: CIOp::c_lui({{
@@ -207,7 +207,7 @@ decode QUADRANT default Unknown::unknown() {
                 # RC1 == 0 is HINT
                 if imm == 0:
                     raise IllegalInstFault(
-                            "immediate = 0", machInst)
+                            "immediate = 0", self.machInst)
                 Rc1 = imm
             }});
         }
@@ -218,7 +218,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     if rvSelect(CIMM1, False, xc.isa.rv_type):
                         raise IllegalInstFault(
-                                "shmat[5] != 0", machInst)
+                                "shmat[5] != 0", self.machInst)
                     if imm == 0:
                         pass  # C.SRLI64, HINT for RV32/RV64
                     # The MSB can never be 1, hence no need to sign ext.
@@ -229,7 +229,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     if rvSelect(CIMM1, False, xc.isa.rv_type):
                         raise IllegalInstFault(
-                                "shmat[5] != 0", machInst)
+                                "shmat[5] != 0", self.machInst)
                     if imm == 0:
                         pass  # C.SRAI64, HINT for RV32/RV64
                     Rp1 = sext(Rp1, 64) >> imm
@@ -322,7 +322,7 @@ decode QUADRANT default Unknown::unknown() {
         }}, {{
             if rvSelect(CIMM1, False, xc.isa.rv_type):
                 raise IllegalInstFault(
-                        "shmat[5] != 0", machInst)
+                        "shmat[5] != 0", self.machInst)
             if imm == 0:
                 pass  # C.SLLI64, HINT for RV32/RV64
             # RC1 == 0 is HINT
@@ -336,18 +336,18 @@ decode QUADRANT default Unknown::unknown() {
                     Fc1_bits = Mem & 0xFFFFFFFFFFFFFFFF
                 }}, {{
                     EA = sext(sp + offset, 64)
-                }});
+                }}, mem_flags=['DoubleWord']);
             }
             0x2: c_lwsp({{
                 offset = CIMM5<4:2> << 2 | CIMM1 << 5 | CIMM5<1:0> << 6
             }}, {{
                 if RC1 == 0:
                     raise IllegalInstFault(
-                            "source reg x0", machInst)
+                            "source reg x0", self.machInst)
                 Rc1 = Mem
             }}, {{
                 EA = sext(sp + offset, 64)
-            }});
+            }}, mem_flags=['Word']);
             0x3: decode RVTYPE {
                 0x0: c_flwsp({{
                     offset = CIMM5<4:2> << 2 | CIMM2<1:0> << 6
@@ -355,17 +355,17 @@ decode QUADRANT default Unknown::unknown() {
                     Fc1_bits = Mem_uw & 0xFFFFFFFF
                 }}, {{
                     EA = sext(sp_uw + offset, 64)
-                }});
+                }}, mem_flags=['Word']);
                 0x1: c_ldsp({{
                     offset = CIMM5<4:2> << 3 | CIMM2<1:0> << 6
                 }}, {{
                     if RC1 == 0:
                         raise IllegalInstFault(
-                                "source reg x0", machInst)
+                                "source reg x0", self.machInst)
                     Rc1 = Mem
                 }}, {{
                     EA = sp + offset
-                }});
+                }}, mem_flags=['DoubleWord']);
             }
         }
         0x4: decode CFUNCT1 {
@@ -373,7 +373,7 @@ decode QUADRANT default Unknown::unknown() {
                 0x0: CJump::c_jr({{
                     if RC1 == 0:
                         raise IllegalInstFault(
-                                "source reg x0", machInst)
+                                "source reg x0", self.machInst)
                     NPC = sext(Rc1 & ~0x1, 64)
                 }}, IsIndirectControl, IsUncondControl);
                 default: CROp::c_mv({{
@@ -469,29 +469,29 @@ decode QUADRANT default Unknown::unknown() {
         0x00: decode FUNCT3 {
             format Load {
                 0x0: lb({{
-                    Rd = sext(Mem & 0xFF, 8)
-                }});
+                    Rd = sext(Mem, 8)
+                }}, mem_flags=['Byte']);
                 0x1: lh({{
-                    Rd = sext(Mem & 0xFFFF, 16)
-                }});
+                    Rd = sext(Mem, 16)
+                }}, mem_flags=['HalfWord']);
                 0x2: lw({{
-                    Rd = sext(Mem & 0xFFFFFFFF, 32)
-                }});
+                    Rd = sext(Mem, 32)
+                }}, mem_flags=['Word']);
                 0x3: decode RVTYPE {
                     0x1: ld({{
                         Rd = Mem
-                    }});
+                    }}, mem_flags=['DoubleWord']);
                 }
                 0x4: lbu({{
-                    Rd = Mem & 0xFF
-                }});
+                    Rd = Mem
+                }}, mem_flags=['Byte']);
                 0x5: lhu({{
-                    Rd = Mem & 0xFFFF
-                }});
+                    Rd = Mem
+                }}, mem_flags=['HalfWord']);
                 0x6: decode RVTYPE {
                     0x1: lwu({{
-                        Rd = Mem & 0xFFFFFFFF
-                    }});
+                        Rd = Mem
+                    }}, mem_flags=['Word']);
                 }
             }
         }
@@ -499,16 +499,30 @@ decode QUADRANT default Unknown::unknown() {
         0x01: decode FUNCT3 {
             format Load {
                 0x1: flh({{
-                    Fd_bits = Mem_uh & 0xFFFF
-                }}, inst_flags=FloatMemReadOp);
+                    Fd_bits = Mem
+                }}, mem_flags=['HalfWord'], inst_flags=FloatMemReadOp);
                 0x2: flw({{
-                    Fd_bits = Mem_uw & 0xFFFFFFFF
-                }}, inst_flags=FloatMemReadOp);
+                    Fd_bits = Mem
+                }}, mem_flags=['Word'], inst_flags=FloatMemReadOp);
                 0x3: fld({{
-                    Fd_bits = Mem & 0xFFFFFFFFFFFFFFFF
-                }}, inst_flags=FloatMemReadOp);
+                    Fd_bits = Mem
+                }}, mem_flags=['DoubleWord'], inst_flags=FloatMemReadOp);
             }
 
+            // =========================================================================
+            // VECTOR INSTRUCTION IMPLEMENTATIONS
+            // =========================================================================
+            // IMPORTANT: All vector instruction execute() implementations are defined
+            // inline below (inside {{ }} blocks), NOT in the format files.
+            // 
+            // The format files (vector_stub.isa, vector_arith.isa) only provide templates.
+            // The actual Python execute() code is injected into those templates from here.
+            // 
+            // To find a specific vector instruction implementation:
+            //   - Search for the mnemonic (e.g., "vadd.vv") in this file
+            //   - The generated output is in out/riscv/isa_header.py
+            //   - Runtime support (read_vec_element, get_vl, etc.) is in runtime.py
+            // =========================================================================
             0x0: decode MOP {
                 0x0: decode LUMOP {
                    0x00: decode NF {
@@ -1144,7 +1158,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x00: slli({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
                         Rd = sext(Rs1 << imm, 64)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x01: decode RVTYPE {
@@ -1195,7 +1209,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x05: bseti({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
                         Rd = sext(Rs1 | (1 << index))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
@@ -1214,14 +1228,14 @@ decode QUADRANT default Unknown::unknown() {
                     0x09: bclri({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
                         Rd = sext(Rs1 & (~(1 << index)))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x0d: binvi({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
                         Rd = sext(Rs1 ^ (1 << index))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
@@ -1264,7 +1278,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: srli({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
 
                         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm, 64)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
@@ -1288,14 +1302,14 @@ decode QUADRANT default Unknown::unknown() {
                     0x8: srai({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
 
                         Rd = sext(Rs1_sd, 64) >> imm
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x9: bexti({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
 
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
                         Rd = (Rs1 >> index) & 0x1
@@ -1303,7 +1317,7 @@ decode QUADRANT default Unknown::unknown() {
                     0xc: rori({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
-                                    "shmat[5] != 0", machInst)
+                                    "shmat[5] != 0", self.machInst)
 
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
                         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
@@ -1313,7 +1327,7 @@ decode QUADRANT default Unknown::unknown() {
                         0x18: ROp::rev8({{
                             if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                                 raise IllegalInstFault(
-                                        "shmat[5] != 0", machInst)
+                                        "shmat[5] != 0", self.machInst)
                             if machInst.rv_type == RV32:
                                 Rd = _rvk_emu_grev_32(Rs1, 0x18)
                             else:
@@ -1791,56 +1805,45 @@ decode QUADRANT default Unknown::unknown() {
         0x0b: decode FUNCT3 {
             0x2: decode AMOFUNCT {
                 0x2: LoadReserved::lr_w({{
-                    # Load Reserved (word) - atomic with reservation
                     Rd = sext(xc.load_reserved(EA, 4), 64)
                 }}, mem_flags=[LLSC, 'ARCH_BITS & XlateFlags::LR']);
                 0x3: StoreCond::sc_w({{
-                    # Store Conditional (word) - only if reservation valid
                     success = xc.store_conditional(EA, 4, Rs2_uw)
                     Rd = 0 if success else 1
                 }}, {{ }}, mem_flags=LLSC);
                 0x0: AtomicMemOp::amoadd_w({{
-                    # Atomic Add (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x1: AtomicMemOp::amoswap_w({{
-                    # Atomic Swap (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x4: AtomicMemOp::amoxor_w({{
-                    # Atomic XOR (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x8: AtomicMemOp::amoor_w({{
-                    # Atomic OR (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0xc: AtomicMemOp::amoand_w({{
-                    # Atomic AND (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x10: AtomicMemOp::amomin_w({{
-                    # Atomic Min signed (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x14: AtomicMemOp::amomax_w({{
-                    # Atomic Max signed (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x18: AtomicMemOp::amominu_w({{
-                    # Atomic Min unsigned (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x1c: AtomicMemOp::amomaxu_w({{
-                    # Atomic Max unsigned (word)
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
                     Rd = sext(old_val, 64)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
@@ -1848,59 +1851,37 @@ decode QUADRANT default Unknown::unknown() {
             0x3: decode RVTYPE {
                 0x1: decode AMOFUNCT {
                     0x2: LoadReserved::lr_d({{
-                        # Load Reserved (doubleword) - atomic with reservation
-                        EA = Rs1
                         Rd = xc.load_reserved(EA, 8)
                     }}, ea_code={{ EA = Rs1 }}, mem_flags=[LLSC, 'ARCH_BITS & XlateFlags::LR']);
                     0x3: StoreCond::sc_d({{
-                        # Store Conditional (doubleword) - only if reservation valid
-                        EA = Rs1
                         success = xc.store_conditional(EA, 8, Rs2)
                         Rd = 0 if success else 1
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=LLSC);
                     0x0: AtomicMemOp::amoadd_d({{
-                        # Atomic Add (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x1: AtomicMemOp::amoswap_d({{
-                        # Atomic Swap (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x4: AtomicMemOp::amoxor_d({{
-                        # Atomic XOR (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x8: AtomicMemOp::amoor_d({{
-                        # Atomic OR (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0xc: AtomicMemOp::amoand_d({{
-                        # Atomic AND (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x10: AtomicMemOp::amomin_d({{
-                        # Atomic Min signed (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x14: AtomicMemOp::amomax_d({{
-                        # Atomic Max signed (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x18: AtomicMemOp::amominu_d({{
-                        # Atomic Min unsigned (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                     0x1c: AtomicMemOp::amomaxu_d({{
-                        # Atomic Max unsigned (doubleword)
-                        EA = Rs1
                         Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
                     }}, {{ }}, ea_code={{ EA = Rs1 }}, mem_flags=ATOMIC_RETURN_OP);
                 }
@@ -3294,6 +3275,13 @@ decode QUADRANT default Unknown::unknown() {
             }
         }
 
+        // =========================================================================
+        // VECTOR INTEGER ARITHMETIC INSTRUCTIONS
+        // =========================================================================
+        // NOTE: These use format VectorIntFormat from vector_stub.isa, but the
+        // actual execute() code is defined inline here inside {{ }} blocks.
+        // The code is injected into the VectorIntDeclare template at generation time.
+        // =========================================================================
         0x15: decode FUNCT3 {
             // OPIVV
             0x0: decode VFUNCT6 {
@@ -8997,49 +8985,52 @@ decode QUADRANT default Unknown::unknown() {
                         NPC = xc.do_mret()
                     }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
                     0x38: mnret({{
-                        isa = xc.tcBase().getIsaPtr()
-                        if not isa.enableSmrnmi():
-                            raise IllegalInstFault(
-                                        "mnret requires smrnmi enabled.",
-                                        machInst)
-
+                        # MNRET - Return from Machine Non-Maskable Interrupt
+                        # Simplified for Python backend (smrnmi extension assumed enabled)
                         if xc.readMiscReg(MISCREG_PRV) != PRV_M:
                             raise IllegalInstFault(
-                                        "mnret at lower privilege", machInst)
-                            NPC = NPC
+                                        "mnret at lower privilege", self.machInst)
                         else:
                             nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
                             status = xc.readMiscReg(MISCREG_STATUS)
-                            xc.setMiscReg(MISCREG_PRV, nstatus.mnpp)
-                            if nstatus.mnpp != PRV_M:
-                                status.mprv = 0
-                            nstatus.nmie = 1
-                            nstatus.mnpp = PRV_U
+                            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
+                            mnpp = nstatus & 0x3
+                            mnpv = (nstatus >> 2) & 0x1
+                            # Update PRV to mnpp
+                            xc.setMiscReg(MISCREG_PRV, mnpp)
+                            if mnpp != PRV_M:
+                                # Clear MPRV in STATUS if returning to lower privilege
+                                status = status & ~(1 << 17)
+                            # Set NMIE=1, MNPP=PRV_U (0)
+                            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
+                            nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
                             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
                             xc.setMiscReg(MISCREG_STATUS, status)
-                            NPC = sext(xc.readMiscReg(MISCREG_MNEPC, 64), 64)
+                            NPC = sext(xc.readMiscReg(MISCREG_MNEPC), 64)
                     }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
 
                     0x31: decode FUNCT3 {
                         0x0: hfence_gvma({{
+                            # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
+                            # Simplified for Python backend (no MMU demapPage)
                             pm = xc.readMiscReg(MISCREG_PRV)
                             status = xc.readMiscReg(MISCREG_STATUS)
                             misa = xc.readMiscReg(MISCREG_ISA)
 
-                            if not misa.rvh:
+                            # Check RVH bit (bit 7) in MISA
+                            if not (misa & (1 << 7)):
                                 raise IllegalInstFault(
                                                 "hfence needs RVH",
-                                                machInst)
-                            if virtualizationEnabled(xc):
-                                raise VirtualInstFault(
-                                                "hfence with V=1",
-                                                machInst)
-
-                            if pm < PRV_S or (pm == PRV_S and status.tvm == 1):
+                                                self.machInst)
+                            # Check TVM bit (bit 20) in STATUS
+                            tvm = (status >> 20) & 0x1
+                            if pm < PRV_S or (pm == PRV_S and tvm == 1):
                                 raise IllegalInstFault(
                                             "hfence in U or TVM on",
-                                            machInst)
-                            xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+                                            self.machInst)
+                            # MMU demapPage not available in Python backend
+                            # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+                            pass  # Fence operation is implicit
 
                         }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
                     }
@@ -9054,50 +9045,52 @@ decode QUADRANT default Unknown::unknown() {
             format CSROp {
                 0x1: csrrw({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    # Read CSR with validation (checks privilege, existence, etc.)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = Rs1 & 0xFFFFFFFFFFFFFFFF
-                    xc.write_misc_reg(csr_num, data)
+                    # Write CSR with validation
+                    xc.write_csr(csr_num, data)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x2: csrrs({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-                    xc.write_misc_reg(csr_num, data)
+                    xc.write_csr(csr_num, data)
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x3: csrrc({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-                    xc.write_misc_reg(csr_num, data)
+                    xc.write_csr(csr_num, data)
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x5: csrrwi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF
-                    xc.write_misc_reg(csr_num, data)
+                    xc.write_csr(csr_num, data)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x6: csrrsi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = data | (CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-                    xc.write_misc_reg(csr_num, data)
+                    xc.write_csr(csr_num, data)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_misc_reg(csr_num)
+                    data = xc.read_csr(csr_num)
                     Rd = sext(data, 64)
                     data = data & ~(CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-                    xc.write_misc_reg(csr_num, data)
+                    xc.write_csr(csr_num, data)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
             }

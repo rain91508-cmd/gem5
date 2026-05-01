@@ -97,7 +97,10 @@ class TracePacket:
     branch_taken: bool  # True if branch was taken
     branch_target: int  # Target PC if branch taken
 
-    # Timing info (for reference)
+    # Compressed instruction info
+    is_compressed: bool  # True if this is a compressed (16-bit) instruction
+
+    # timing info (for reference)
     cycle: int  # Cycle number when committed
 
     def __init__(
@@ -123,6 +126,7 @@ class TracePacket:
         is_branch: bool = False,
         branch_taken: bool = False,
         branch_target: int = 0,
+        is_compressed: bool = False,
         cycle: int = 0,
     ):
         self.pc = pc
@@ -146,6 +150,7 @@ class TracePacket:
         self.is_branch = is_branch
         self.branch_taken = branch_taken
         self.branch_target = branch_target
+        self.is_compressed = is_compressed
         self.cycle = cycle
 
     def to_dict(self) -> Dict[str, Any]:
@@ -215,6 +220,7 @@ class TracePacket:
             "is_branch": bool(self.is_branch),
             "branch_taken": bool(self.branch_taken),
             "branch_target": u64(self.branch_target),
+            "is_compressed": bool(self.is_compressed),
             "cycle": u64(self.cycle),
         }
 
@@ -239,6 +245,7 @@ class TracePacket:
             is_branch=d.get("is_branch", False),
             branch_taken=d.get("branch_taken", False),
             branch_target=d.get("branch_target", 0),
+            is_compressed=d.get("is_compressed", False),
             cycle=d.get("cycle", 0),
         )
 

@@ -297,6 +297,12 @@ PyO3CheckerCPU::executeInstruction(uint32_t inst, Addr pc,
     // Create PC state
     RiscvISA::PCState pc_state(pc);
 
+    // Mark as compressed if this is a compressed instruction
+    // This ensures pc_state.advance() correctly increments by 2 instead of 4
+    if (trace.is_compressed) {
+        pc_state.compressed(true);
+    }
+
     // Set up decoder with instruction bytes
     // For RISC-V, we need to feed the instruction bytes to the decoder
     // This is a simplified version - full implementation would handle
@@ -341,12 +347,25 @@ PyO3CheckerCPU::executeInstruction(uint32_t inst, Addr pc,
 
     // Advance PC
     if (fault == NoFault) {
+        uint64_t next_pc;
         if (trace.is_branch && trace.branch_taken) {
-            pc_state.set(trace.branch_target);
+            next_pc = trace.branch_target;
+            DPRINTF(PyMTL3, "CheckerCPU: Branch taken, next PC = %#x\n",
+                    next_pc);
         } else {
-            pc_state.advance();
+            uint64_t inst_size = trace.is_compressed ? 2 : 4;
+            next_pc = pc + inst_size;
+            DPRINTF(PyMTL3, "CheckerCPU: Sequential next PC: %#x + %d = %#x\n",
+                    pc, inst_size, next_pc);
         }
+        // Update PC: _pc = next_pc, _npc = next_pc + 4 (assume next instr is standard)
+        // This matches SimplePCState::advance() behavior
+        pc_state.pc(next_pc);
+        pc_state.npc(next_pc + 4);
         thread->pcState(pc_state);
+        DPRINTF(PyMTL3, "CheckerCPU: PC updated to %#x (npc=%#x)\n",
+                thread->pcState().instAddr(),
+                thread->pcState().as<RiscvISA::PCState>().npc());
     }
 
     return (fault == NoFault);
@@ -371,16 +390,21 @@ PyO3CheckerCPU::validateExecution(const TracePacket &trace)
     }
 
     // Check PC
-    if (thread->pcState().instAddr() !=
-        trace.pc + (trace.is_compressed ? 2 : 4)) {
-        // PC might be different for branches
-        if (!trace.is_branch) {
-            mismatch = true;
-            mismatch_reason =
-                csprintf("PC mismatch: checker=%#x expected=%#x",
-                         thread->pcState().instAddr(),
-                         trace.pc + (trace.is_compressed ? 2 : 4));
-        }
+    // For non-branch instructions, PC should be sequential
+    // For branch instructions, PC should be branch_target (if taken) or sequential (if not taken)
+    uint64_t expected_pc;
+    if (trace.is_branch) {
+        expected_pc = trace.branch_taken ? trace.branch_target :
+                      trace.pc + (trace.is_compressed ? 2 : 4);
+    } else {
+        expected_pc = trace.pc + (trace.is_compressed ? 2 : 4);
+    }
+    
+    if (thread->pcState().instAddr() != expected_pc) {
+        mismatch = true;
+        mismatch_reason =
+            csprintf("PC mismatch: checker=%#x expected=%#x",
+                     thread->pcState().instAddr(), expected_pc);
     }
 
     // Check memory data for loads

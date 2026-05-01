@@ -37,8 +37,18 @@
 
 
 // Python-compatible M5Op format
+//
+// NOTE: M5Ops (gem5 pseudo-instructions like m5_exit, m5_fail, m5_checkpoint)
+// are intentionally implemented as no-ops in the Python backend. These
+// instructions are specific to the gem5 simulator and interact with gem5's
+// internal simulator state (e.g., forcing simulation exit, creating checkpoints).
+// They have no meaningful equivalent in a standalone Python ISA simulator.
+//
+// If you need these operations in a Python simulation environment, you should
+// implement custom handlers or use a different mechanism appropriate for
+// your specific use case.
 def format M5Op() {{
-    iop = InstObjParams(name, Name, 'PseudoOp', '''        # M5Op - gem5 pseudo-instruction (no-op in Python)''', [])
+    iop = InstObjParams(name, Name, 'PseudoOp', '''        # M5Op - gem5 pseudo-instruction (no-op in Python backend)''', [])
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

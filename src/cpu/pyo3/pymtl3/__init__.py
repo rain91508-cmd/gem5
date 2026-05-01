@@ -10,6 +10,11 @@ _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+# Also add pyisa/out for generated riscv module
+_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+if _pyisa_out_path not in sys.path:
+    sys.path.insert(0, _pyisa_out_path)
+
 from .gem5_bridge import unified_print
 from .pl2_cache import PyO3PL2CacheCL
 from .pyo3_cpu_cl import PyO3CPUCL

@@ -60,6 +60,9 @@ def template FloatExecute {{
 // Python template for FP operations with FPU status checking
 def template FloatDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 

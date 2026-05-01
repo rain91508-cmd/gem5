@@ -94,6 +94,10 @@ def format CBOp(code, *opt_flags) {{
 
 def format CompressedLoad(ldisp_code, memacc_code,
         ea_code, mem_flags=[], inst_flags=[]) {{
+    # Add IsLoad flag by default for compressed load instructions
+    inst_flags = makeList(inst_flags)
+    if 'IsLoad' not in inst_flags:
+        inst_flags.append('IsLoad')
     (header_output, decoder_output, decode_block, exec_output) = \
         LoadStoreBase(name, Name, ldisp_code, ea_code, memacc_code, mem_flags,
         inst_flags, 'Load', exec_template_base='Load')
@@ -101,6 +105,10 @@ def format CompressedLoad(ldisp_code, memacc_code,
 
 def format CompressedStore(sdisp_code, memacc_code,
         ea_code, mem_flags=[], inst_flags=[]) {{
+    # Add IsStore flag by default for compressed store instructions
+    inst_flags = makeList(inst_flags)
+    if 'IsStore' not in inst_flags:
+        inst_flags.append('IsStore')
     (header_output, decoder_output, decode_block, exec_output) = \
         LoadStoreBase(name, Name, sdisp_code, ea_code, memacc_code, mem_flags,
         inst_flags, 'Store', exec_template_base='Store')

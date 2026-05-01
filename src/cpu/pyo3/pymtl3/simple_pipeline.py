@@ -11,6 +11,16 @@ Uses CL interfaces for instruction fetch and data access.
 Supports RISC-V Linux system calls for running real programs.
 """
 
+import os
+import sys
+# Add pyisa paths before any imports
+_pymtl3_dir = os.path.dirname(__file__)
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+if _pyisa_out_path not in sys.path:
+    sys.path.insert(0, _pyisa_out_path)
+
 from pymtl3 import *
 
 from .riscv_executor_pyisa import RISCVExecutorPyISA
@@ -262,6 +272,7 @@ class SimplePipelineCL(Component):
             is_branch=s.trace_is_branch,
             branch_taken=s.trace_branch_taken,
             branch_target=s.trace_branch_target,
+            is_compressed=s.is_compressed_inst,
             cycle=0,  # Will be filled by bridge
         )
 
@@ -355,26 +366,22 @@ class SimplePipelineCL(Component):
                 s.decode_valid = False
                 return
 
-            # Execute the instruction
-            # For compressed instructions, treat as NOP for now (not fully supported)
+            # Execute the instruction using PyISA executor
+            # PyISA supports both standard (32-bit) and compressed (16-bit) instructions
             if s.is_compressed_inst:
                 unified_print(
-                    f"COMPRESSED: pc={pc:x} inst={inst:04x} - treating as NOP"
+                    f"COMPRESSED: pc={pc:x} inst={inst:04x} - executing via PyISA"
                 )
-                exec_result = {
-                    "result": 0,
-                    "next_pc": pc + 2,
-                    "branch_taken": False,
-                    "mem_access": None,
-                    "is_syscall": False,
-                    "syscall_num": 0,
-                    "halted": False,
-                }
-            else:
-                exec_result = s.executor.execute(inst, pc, s.reg_file)
+            exec_result = s.executor.execute(inst, pc, s.reg_file)
 
             # Capture branch information
-            if opcode in [0x63, 0x6F, 0x67]:  # Branch, JAL, JALR
+            # Standard branches: BEQ, BNE, etc (0x63), JAL (0x6F), JALR (0x67)
+            # Compressed branches: c_jr, c_jalr, c_j, c_jal, c_beqz, c_bnez
+            is_standard_branch = opcode in [0x63, 0x6F, 0x67]
+            # For compressed instructions, check if PC changed non-sequentially
+            is_compressed_branch = s.is_compressed_inst and exec_result["branch_taken"]
+            
+            if is_standard_branch or is_compressed_branch:
                 s.trace_is_branch = True
                 s.trace_branch_taken = exec_result["branch_taken"]
                 s.trace_branch_target = exec_result["next_pc"]

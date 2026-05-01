@@ -6,6 +6,16 @@ functionality directly in PyMTL3. It interfaces with gem5's memory system
 through pybind11 callbacks.
 """
 
+import os
+import sys
+# Add pyisa paths before any imports
+_pymtl3_dir = os.path.dirname(__file__)
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+if _pyisa_out_path not in sys.path:
+    sys.path.insert(0, _pyisa_out_path)
+
 from pymtl3 import *
 
 from .pl2_cache import PyO3PL2CacheCL

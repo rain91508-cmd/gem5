@@ -46,7 +46,7 @@ import traceback
 # get type names
 from types import *
 
-from grammar import Grammar
+from .grammar import Grammar
 
 from .operand_list import *
 from .operand_types import *
@@ -482,6 +482,16 @@ class InstObjParams:
         # any flags added via opt_args
         self.constructor += makeFlagConstructor(self.flags)
 
+        # Generate Python flag assignments for Python backend
+        # These are used in templates like BasicDeclare
+        if self.flags:
+            flag_lines = [
+                f"    {flag} = True" for flag in sorted(set(self.flags))
+            ]
+            self.python_flags = "\n".join(flag_lines)
+        else:
+            self.python_flags = "    pass  # No flags"
+
         # if 'IsFloating' is set, add call to the FP enable check
         # function (which should be provided by isa_desc via a declare)
         # if 'IsVector' is set, add call to the Vector enable check
@@ -544,6 +554,9 @@ class ISAParser(Grammar):
 
         # The format stack.
         self.formatStack = Stack(NoFormat())
+
+        # Track bitfield names for dynamic substitution
+        self.bitfield_names = set()
 
         # The default case stack.
         self.defaultStack = Stack(None)
@@ -661,6 +674,32 @@ class ISAParser(Grammar):
                 "    MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,\n"
                 "    MISCREG_NMIE, MISCREG_NMIP,\n"
                 "    MISCREG_JVT, MISCREG_FFLAGS_EXE,\n"
+                "    # RV type constants\n"
+                "    RV32, RV64,\n"
+                "    # Privilege levels\n"
+                "    PRV_M,\n"
+                "    # Bit manipulation functions (Zbb)\n"
+                "    clz32, clz64, ctz32, ctz64, popCount,\n"
+                "    # Crypto functions (Zkn, Zks)\n"
+                "    _rvk_emu_zip_32, _rvk_emu_unzip_32,\n"
+                "    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,\n"
+                "    _rvk_emu_sha256sig0, _rvk_emu_sha256sig1,\n"
+                "    _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,\n"
+                "    _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,\n"
+                "    _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,\n"
+                "    _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,\n"
+                "    _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,\n"
+                "    _rvk_emu_sm3p0, _rvk_emu_sm3p1,\n"
+                "    _rvk_emu_sm4ed, _rvk_emu_sm4ks,\n"
+                "    _rvk_emu_aes64im, _rvk_emu_aes64ks1i, _rvk_emu_aes64ks2,\n"
+                "    _rvk_emu_aes64es, _rvk_emu_aes64esm,\n"
+                "    _rvk_emu_aes64ds, _rvk_emu_aes64dsm,\n"
+                "    _rvk_emu_aes32esi, _rvk_emu_aes32esmi,\n"
+                "    _rvk_emu_aes32dsi, _rvk_emu_aes32dsmi,\n"
+                "    _rvk_emu_grev_32, _rvk_emu_grev_64,\n"
+                "    _rvk_emu_brev8_32, _rvk_emu_brev8_64,\n"
+                "    _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,\n"
+                "    _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,\n"
                 ")\n\n"
             )
         return f
@@ -1054,14 +1093,17 @@ del wrap
         hi = t[6]
         lo = t[8]
         width = hi - lo + 1
+        bitfield_name = t[4]
+        # Track bitfield name for dynamic substitution
+        self.bitfield_names.add(bitfield_name)
         if t[2] == "signed":
             fn = (
-                f"def {t[4]}(machInst):\n"
+                f"def {bitfield_name}(machInst):\n"
                 f"    return sext(bits(machInst, {hi}, {lo}), {width})\n\n"
             )
         else:
             fn = (
-                f"def {t[4]}(machInst):\n"
+                f"def {bitfield_name}(machInst):\n"
                 f"    return bits(machInst, {hi}, {lo})\n\n"
             )
         GenCode(self, header_output=fn).emit()
@@ -1070,14 +1112,17 @@ del wrap
     def p_def_bitfield_1(self, t):
         "def_bitfield : DEF opt_signed BITFIELD ID LESS INTLIT GREATER SEMI"
         bit = t[6]
+        bitfield_name = t[4]
+        # Track bitfield name for dynamic substitution
+        self.bitfield_names.add(bitfield_name)
         if t[2] == "signed":
             fn = (
-                f"def {t[4]}(machInst):\n"
+                f"def {bitfield_name}(machInst):\n"
                 f"    return sext(bits(machInst, {bit}, {bit}), 1)\n\n"
             )
         else:
             fn = (
-                f"def {t[4]}(machInst):\n"
+                f"def {bitfield_name}(machInst):\n"
                 f"    return bits(machInst, {bit}, {bit})\n\n"
             )
         GenCode(self, header_output=fn).emit()
@@ -1093,8 +1138,11 @@ del wrap
             error(
                 t.lineno(1), "error: structure bitfields are always unsigned."
             )
+        bitfield_name = t[4]
+        # Track bitfield name for dynamic substitution
+        self.bitfield_names.add(bitfield_name)
         fn = (
-            f"def {t[4]}(machInst):\n"
+            f"def {bitfield_name}(machInst):\n"
             f"    return getattr(machInst, {t[5]!r})\n\n"
         )
         GenCode(self, header_output=fn).emit()
@@ -1418,10 +1466,7 @@ del wrap
         currentFormat = self.formatStack.top()
         codeObj = currentFormat.defineInst(self, t[1], t[3], t.lexer.lineno)
         codeObj.inst_name = t[1]
-        # Emit header_output immediately so it's not lost when inside decode blocks
-        # Only emit header_output here, decode_block is handled at the end
-        if codeObj.header_output:
-            self.get_file("header").write(codeObj.header_output)
+        # Note: header_output is now written in emit() to avoid duplication
         t[0] = codeObj
 
     # Define an instruction using an explicitly specified format:
@@ -1435,10 +1480,7 @@ del wrap
 
         codeObj = format.defineInst(self, t[3], t[5], t.lexer.lineno)
         codeObj.inst_name = t[3]
-        # Emit header_output immediately so it's not lost when inside decode blocks
-        # Only emit header_output here, decode_block is handled at the end
-        if codeObj.header_output:
-            self.get_file("header").write(codeObj.header_output)
+        # Note: header_output is now written in emit() to avoid duplication
         t[0] = codeObj
 
     # The arg list generates a tuple, where the first element is a
@@ -1633,72 +1675,77 @@ del wrap
 
     def substBitfieldCalls(self, code):
         """Convert bitfield names like IMM12, RS1 to function calls IMM12(self.machInst)."""
-        # List of known bitfield names
-        bitfield_names = [
-            "RVTYPE",
-            "ENABLE_ZCD",
-            "QUADRANT",
-            "OPCODE5",
-            "ALL",
-            "RD",
-            "FUNCT3",
-            "RS1",
-            "RS2",
-            "FUNCT7",
-            "SRTYPE",
-            "SHAMT5",
-            "SHAMT6",
-            "SHAMT6BIT5",
-            "IMM12",
-            "SUCC",
-            "PRED",
-            "IMM5",
-            "IMM7",
-            "IMM20",
-            "BIMM12BIT11",
-            "BIMM12BITS4TO1",
-            "BIMM12BITS10TO5",
-            "IMMSIGN",
-            "UJIMMBITS10TO1",
-            "UJIMMBIT11",
-            "UJIMMBITS19TO12",
-            "FUNCT12",
-            "CSRIMM",
-            "FD",
-            "FS1",
-            "FS2",
-            "FS3",
-            "FC1",
-            "FC2",
-            "RC1",
-            "RC2",
-            "RP1",
-            "RP2",
-            "FP2",
-            "CIMM8",
-            "CIMM6",
-            "CIMM5",
-            "CIMM3",
-            "CIMM2",
-            "CIMM1",
-            "CJUMPIMM10TO10",
-            "CJUMPIMM9TO8",
-            "CJUMPIMM7TO7",
-            "CJUMPIMM6TO6",
-            "CJUMPIMM5TO5",
-            "CJUMPIMM4TO4",
-            "CJUMPIMM3TO1",
-            "CJUMPIMMSIGN",
-            "M5FUNC",
-            "BIT24",
-            "BIT25",
-            "BIT26",
-            "BIT27",
-            "BIT28",
-            "BIT29",
-            "BIT30",
-            "BIT31",
-        ]
+        # Use dynamically tracked bitfield names from parsing
+        # Fall back to hardcoded list if no bitfields have been tracked
+        if self.bitfield_names:
+            bitfield_names = sorted(self.bitfield_names)
+        else:
+            # Fallback hardcoded list for backward compatibility
+            bitfield_names = [
+                "RVTYPE",
+                "ENABLE_ZCD",
+                "QUADRANT",
+                "OPCODE5",
+                "ALL",
+                "RD",
+                "FUNCT3",
+                "RS1",
+                "RS2",
+                "FUNCT7",
+                "SRTYPE",
+                "SHAMT5",
+                "SHAMT6",
+                "SHAMT6BIT5",
+                "IMM12",
+                "SUCC",
+                "PRED",
+                "IMM5",
+                "IMM7",
+                "IMM20",
+                "BIMM12BIT11",
+                "BIMM12BITS4TO1",
+                "BIMM12BITS10TO5",
+                "IMMSIGN",
+                "UJIMMBITS10TO1",
+                "UJIMMBIT11",
+                "UJIMMBITS19TO12",
+                "FUNCT12",
+                "CSRIMM",
+                "FD",
+                "FS1",
+                "FS2",
+                "FS3",
+                "FC1",
+                "FC2",
+                "RC1",
+                "RC2",
+                "RP1",
+                "RP2",
+                "FP2",
+                "CIMM8",
+                "CIMM6",
+                "CIMM5",
+                "CIMM3",
+                "CIMM2",
+                "CIMM1",
+                "CJUMPIMM10TO10",
+                "CJUMPIMM9TO8",
+                "CJUMPIMM7TO7",
+                "CJUMPIMM6TO6",
+                "CJUMPIMM5TO5",
+                "CJUMPIMM4TO4",
+                "CJUMPIMM3TO1",
+                "CJUMPIMMSIGN",
+                "M5FUNC",
+                "BIT24",
+                "BIT25",
+                "BIT26",
+                "BIT27",
+                "BIT28",
+                "BIT29",
+                "BIT30",
+                "BIT31",
+            ]
 
         import re
 

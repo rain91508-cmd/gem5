@@ -32,8 +32,12 @@
 // C++ templates removed - Python backend uses JumpDeclare/JumpExecute
 
 def format CmJalt(code, *flags) {{
-    imm_code = '        imm = 0'
-    iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
+    # cm.jalt/cm.jt - Table jump instructions using JVT (Jump Vector Table) register
+    # JVT CSR contains: base address [63:6], mode [1:0] (0=RV32, 1=RV64)
+    # Jump target = (JVT.base << 6) + (JTINDEX << 3)
+    # Note: imm is computed in the code block, not via imm_code
+    imm_code = '        # imm computed in execute block'
+    iop = InstObjParams(name, Name, 'Jump',
         {'code': code, 'imm_code': imm_code}, flags)
     header_output = JumpDeclare.subst(iop)
     decoder_output = JumpConstructor.subst(iop)

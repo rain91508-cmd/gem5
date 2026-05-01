@@ -44,6 +44,9 @@ def format VConfOp(code, *flags) {{
 // Python template for vector configuration instructions
 def template VConfPyDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 

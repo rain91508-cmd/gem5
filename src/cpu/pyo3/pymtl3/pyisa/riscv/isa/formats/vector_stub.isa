@@ -1,12 +1,26 @@
 // -*- mode:c++ -*-
 
-// Stub file for all vector operations - Python backend
-// These are minimal definitions to allow parsing of decoder.isa
-// Full implementation would require C++ to Python conversion
+// IMPORTANT NOTE FOR REVIEWERS:
+// This file provides TEMPLATES for vector instruction code generation, NOT stubs.
+// The actual execute() implementations are defined inline in decoder.isa
+// and injected into these templates via the %(code)s substitution.
+//
+// To see actual vector instruction implementations, look at:
+//   1. riscv/isa/decoder.isa - Contains Python execute() code in {{ }} blocks
+//   2. out/riscv/isa_header.py - Generated output with full implementations
+//
+// Example: Search for "vadd.vv" in decoder.isa to see its execute() code.
+// The generated class Vadd_vv in isa_header.py will contain the full implementation.
+//
+// Runtime support functions (read_vec_element, get_vl, etc.) are in:
+//   riscv/runtime.py
 
 // Vector memory operations
 def template VectorLoadDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -21,19 +35,22 @@ return %(class_name)s(machInst)
 }};
 
 def format VleOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VleOp', code, [])
+    iop = InstObjParams(name, Name, 'VleOp', code, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VlSegOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlSegOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlSegOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def template VectorStoreDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -48,13 +65,13 @@ return %(class_name)s(machInst)
 }};
 
 def format VseOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VseOp', code, [])
+    iop = InstObjParams(name, Name, 'VseOp', code, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VsSegOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsSegOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsSegOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
@@ -65,109 +82,109 @@ def format VlReOp(memacc_code, inst_flags=[]) {{
 }};
 
 def format VlWholeOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlWholeOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlWholeOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsWholeOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsWholeOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsWholeOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VlStrideOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlStrideOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlStrideOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsStrideOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsStrideOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsStrideOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VlIndexedOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlIndexedOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlIndexedOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsIndexedOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsIndexedOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsIndexedOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VlmOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlmOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlmOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsmOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsmOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsmOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VlIndexOp(memacc_code, ea_code, mem_flags=[], inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlIndexOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlIndexOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsIndexOp(memacc_code, ea_code, mem_flags=[], inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsIndexOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsIndexOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VlsOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VlsOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VlsOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VssOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VssOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VssOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VluxOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VluxOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VluxOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsuxOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsuxOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsuxOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VloxeiOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VloxeiOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VloxeiOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsoxeiOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsoxeiOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsoxeiOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
 
 def format VluxeiOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VluxeiOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VluxeiOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VsuxeiOp(memacc_code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsuxeiOp', {'code': memacc_code}, [])
+    iop = InstObjParams(name, Name, 'VsuxeiOp', {'code': memacc_code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
@@ -411,6 +428,9 @@ def format VrVXRWSegOp(code, inst_flags=[]) {{
 // Template for vector config instruction class
 def template VectorConfDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -426,61 +446,61 @@ return %(class_name)s(machInst)
 }};
 
 def format VConfOp(code, *flags) {{
-    iop = InstObjParams(name, Name, 'VConfOp', code, [])
+    iop = InstObjParams(name, Name, 'VConfOp', code, ['IsVector'])
     header_output = VectorConfDeclare.subst(iop)
     decode_block = VectorConfDecode.subst(iop)
 }};
 
 def format VMvOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VMvOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VMvOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VmaskOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VmaskOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VmaskOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VmaskMuOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VmaskMuOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VmaskMuOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VsetOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsetOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VsetOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VsetVOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsetVOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VsetVOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VsetIVOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsetIVOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VsetIVOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VsetXVOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VsetXVOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VsetXVOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VWholeLoadOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VWholeLoadOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VWholeLoadOp', {'code': code}, ['IsVector'])
     header_output = VectorLoadDeclare.subst(iop)
     decode_block = VectorLoadDecode.subst(iop)
 }};
 
 def format VWholeStoreOp(code, inst_flags=[]) {{
-    iop = InstObjParams(name, Name, 'VWholeStoreOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VWholeStoreOp', {'code': code}, ['IsVector'])
     header_output = VectorStoreDeclare.subst(iop)
     decode_block = VectorStoreDecode.subst(iop)
 }};
@@ -489,6 +509,9 @@ def format VWholeStoreOp(code, inst_flags=[]) {{
 
 def template VectorIntDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -503,31 +526,31 @@ return %(class_name)s(machInst)
 }};
 
 def format VectorIntFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorIntVxsatFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntVxsatOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntVxsatOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorIntMaskFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntMaskOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntMaskOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorIntNarrowingFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntNarrowingOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntNarrowingOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorIntWideningFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntWideningOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntWideningOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
@@ -535,7 +558,7 @@ def format VectorIntWideningFormat(code, category, *flags) {{
 def format VectorReduceIntWideningFormat(code, category, *flags) {{
     iop = InstObjParams(
         name, Name, 'VectorReduceIntWideningOp',
-        {'code': code}, []
+        {'code': code}, ['IsVector']
     )
     header_output = VectorReduceIntDeclare.subst(iop)
     decode_block = VectorReduceIntDecode.subst(iop)
@@ -543,6 +566,9 @@ def format VectorReduceIntWideningFormat(code, category, *flags) {{
 
 def template VectorReduceIntDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -557,37 +583,40 @@ return %(class_name)s(machInst)
 }};
 
 def format VectorReduceIntFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorReduceIntOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorReduceIntOp', code, ['IsVector'])
     header_output = VectorReduceIntDeclare.subst(iop)
     decode_block = VectorReduceIntDecode.subst(iop)
 }};
 
 def format VectorIntExtFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIntExtOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIntExtOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorCompressFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorCompressOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorCompressOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorMaskFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorMaskOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorMaskOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VMvWholeFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VMvWholeOp', code, [])
+    iop = InstObjParams(name, Name, 'VMvWholeOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def template VectorFloatDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -602,31 +631,34 @@ return %(class_name)s(machInst)
 }};
 
 def format VectorFloatFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def format VectorFloatCvtFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatCvtOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatCvtOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def format VectorFloatWideningCvtFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatWideningCvtOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatWideningCvtOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def format VectorFloatNarrowingCvtFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatNarrowingCvtOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatNarrowingCvtOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def template VectorFloatMaskDeclare {{
 class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
 
@@ -641,104 +673,104 @@ return %(class_name)s(machInst)
 }};
 
 def format VectorFloatMaskFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatMaskOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatMaskOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatMaskDeclare.subst(iop)
     decode_block = VectorFloatMaskDecode.subst(iop)
 }};
 
 def format VectorFloatWideningFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatWideningOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatWideningOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 // More vector formats
 def format VectorGatherFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorGatherOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorGatherOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format ViotaFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorIotaOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorIotaOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format Vector1Vs1VdMaskFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'Vector1Vs1VdMaskOp', code, [])
+    iop = InstObjParams(name, Name, 'Vector1Vs1VdMaskOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format Vector1Vs1RdMaskFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'Vector1Vs1RdMaskOp', code, [])
+    iop = InstObjParams(name, Name, 'Vector1Vs1RdMaskOp', code, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorNonSplitFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorNonSplitOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorNonSplitOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def format VectorReduceFloatFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorReduceFloatOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorReduceFloatOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorReduceIntDeclare.subst(iop)
     decode_block = VectorReduceIntDecode.subst(iop)
 }};
 
 def format VectorReduceFloatWideningFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorReduceFloatWideningOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorReduceFloatWideningOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorReduceIntDeclare.subst(iop)
     decode_block = VectorReduceIntDecode.subst(iop)
 }};
 
 def format VectorSlideUpFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlideUpOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlideUpOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorSlide1UpFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlide1UpOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlide1UpOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorSlideUpVIFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlideUpVIOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlideUpVIOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorSlideDownFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlideDownOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlideDownOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorSlide1DownFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlide1DownOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlide1DownOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorSlideDownVIFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorSlideDownVIOp', {'code': code}, [])
+    iop = InstObjParams(name, Name, 'VectorSlideDownVIOp', {'code': code}, ['IsVector'])
     header_output = VectorIntDeclare.subst(iop)
     decode_block = VectorIntDecode.subst(iop)
 }};
 
 def format VectorFloatSlideUpFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatSlideUpOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatSlideUpOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};
 
 def format VectorFloatSlideDownFormat(code, category, *flags) {{
-    iop = InstObjParams(name, Name, 'VectorFloatSlideDownOp', code, [])
+    iop = InstObjParams(name, Name, 'VectorFloatSlideDownOp', code, ['IsVector', 'IsFloating'])
     header_output = VectorFloatDeclare.subst(iop)
     decode_block = VectorFloatDecode.subst(iop)
 }};

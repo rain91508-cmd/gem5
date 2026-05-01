@@ -432,20 +432,18 @@ def template AtomicMemOpRMWCompleteAcc {{
 def format LoadReserved(memacc_code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
     # For Python, construct code with EA calculation first (if provided)
-    # Instructions should provide EA in their code block or rely on default
+    # Note: BasicDeclare template already adds 8-space indentation, so we just
+    # need to provide properly formatted code without extra indentation
     import textwrap
-    indented_ea = ea_code.strip()
-    if indented_ea:
-        indented_ea = '        ' + indented_ea
-    else:
-        indented_ea = '        EA = rvSext(Rs1)'
-    indented_mem = memacc_code.strip()
-    if indented_mem:
-        indented_mem = '        ' + indented_mem
-    indented_post = postacc_code.strip()
-    if indented_post:
-        indented_post = '        ' + indented_post
-    combined_code = indented_ea + '\n' + indented_mem + '\n' + indented_post
+    ea_str = ea_code.strip()
+    if not ea_str:
+        ea_str = 'EA = rvSext(Rs1)'
+    # Use dedent to remove common leading whitespace from multi-line code
+    mem_str = textwrap.dedent(memacc_code).strip()
+    post_str = textwrap.dedent(postacc_code).strip()
+    combined_code = ea_str + '\n' + mem_str
+    if post_str:
+        combined_code += '\n' + post_str
     iop = InstObjParams(name, Name, 'LoadReserved', combined_code, inst_flags)
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
@@ -456,18 +454,15 @@ def format StoreCond(memacc_code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
     # For Python, construct code with EA calculation first (if provided)
     import textwrap
-    indented_ea = ea_code.strip()
-    if indented_ea:
-        indented_ea = '        ' + indented_ea
-    else:
-        indented_ea = '        EA = rvSext(Rs1)'
-    indented_mem = memacc_code.strip()
-    if indented_mem:
-        indented_mem = '        ' + indented_mem
-    indented_post = postacc_code.strip()
-    if indented_post:
-        indented_post = '        ' + indented_post
-    combined_code = indented_ea + '\n' + indented_mem + '\n' + indented_post
+    ea_str = ea_code.strip()
+    if not ea_str:
+        ea_str = 'EA = rvSext(Rs1)'
+    # Use dedent to remove common leading whitespace from multi-line code
+    mem_str = textwrap.dedent(memacc_code).strip()
+    post_str = textwrap.dedent(postacc_code).strip()
+    combined_code = ea_str + '\n' + mem_str
+    if post_str:
+        combined_code += '\n' + post_str
     iop = InstObjParams(name, Name, 'StoreCond', combined_code, inst_flags)
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
@@ -478,16 +473,14 @@ def format StoreCond(memacc_code, postacc_code={{ }},
 def format AtomicMemOp(code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
     # For Python, construct code with EA calculation first (if provided)
+    # Note: BasicDeclare template already adds 8-space indentation
     import textwrap
-    indented_ea = ea_code.strip()
-    if indented_ea:
-        indented_ea = '        ' + indented_ea
-    else:
-        indented_ea = '        EA = rvSext(Rs1)'
-    # Use dedent to handle multi-line code with inconsistent indentation
-    dedented_code = textwrap.dedent(code)
-    indented_code = '\n'.join('        ' + line for line in dedented_code.strip().split('\n'))
-    combined_code = indented_ea + '\n' + indented_code
+    ea_str = ea_code.strip()
+    if not ea_str:
+        ea_str = 'EA = rvSext(Rs1)'
+    # Use dedent to remove common leading whitespace from multi-line code
+    code_str = textwrap.dedent(code).strip()
+    combined_code = ea_str + '\n' + code_str
     iop = InstObjParams(name, Name, 'AtomicMemOp', combined_code, inst_flags)
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)

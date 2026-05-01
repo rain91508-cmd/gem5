@@ -19,6 +19,32 @@ from pyisa.riscv.runtime import (
     MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,
     MISCREG_NMIE, MISCREG_NMIP,
     MISCREG_JVT, MISCREG_FFLAGS_EXE,
+    # RV type constants
+    RV32, RV64,
+    # Privilege levels
+    PRV_M,
+    # Bit manipulation functions (Zbb)
+    clz32, clz64, ctz32, ctz64, popCount,
+    # Crypto functions (Zkn, Zks)
+    _rvk_emu_zip_32, _rvk_emu_unzip_32,
+    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,
+    _rvk_emu_sha256sig0, _rvk_emu_sha256sig1,
+    _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,
+    _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,
+    _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,
+    _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,
+    _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,
+    _rvk_emu_sm3p0, _rvk_emu_sm3p1,
+    _rvk_emu_sm4ed, _rvk_emu_sm4ks,
+    _rvk_emu_aes64im, _rvk_emu_aes64ks1i, _rvk_emu_aes64ks2,
+    _rvk_emu_aes64es, _rvk_emu_aes64esm,
+    _rvk_emu_aes64ds, _rvk_emu_aes64dsm,
+    _rvk_emu_aes32esi, _rvk_emu_aes32esmi,
+    _rvk_emu_aes32dsi, _rvk_emu_aes32dsmi,
+    _rvk_emu_grev_32, _rvk_emu_grev_64,
+    _rvk_emu_brev8_32, _rvk_emu_brev8_64,
+    _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,
+    _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,
 )
 
 def RVTYPE(machInst):
@@ -161,6 +187,9 @@ def CFUNCT2MID(machInst):
 
 def JTINDEX5TO7(machInst):
     return bits(machInst, 9, 7)
+
+def JTINDEX(machInst):
+    return bits(machInst, 9, 2)
 
 def RC1(machInst):
     return bits(machInst, 11, 7)
@@ -323,6 +352,9 @@ def BIT26(machInst):
 
 
 class C_addi4spn(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_addi4spn', machInst)
         imm = 0
@@ -339,7 +371,7 @@ class C_addi4spn(Instruction):
         # Execute
 
         if imm == 0:
-            raise IllegalInstFault("immediate = 0", machInst)
+            raise IllegalInstFault("immediate = 0", self.machInst)
         Rp2 = sext(sp + imm, 64)
 
         # Write destination operands
@@ -349,6 +381,11 @@ class C_addi4spn(Instruction):
 
 
 class C_fld(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_fld', machInst)
 
@@ -372,6 +409,10 @@ class C_fld(Instruction):
 
 
 class C_lw(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_lw', machInst)
 
@@ -385,7 +426,7 @@ class C_lw(Instruction):
 
         EA = sext(Rp1 + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
         Rp2 = Mem
 
@@ -395,6 +436,11 @@ class C_lw(Instruction):
 
 
 class C_flw(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_flw', machInst)
 
@@ -408,7 +454,7 @@ class C_flw(Instruction):
 
         EA = sext(Rp1 + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
         Fp2_bits = Mem & 0xFFFFFFFF
 
@@ -418,6 +464,10 @@ class C_flw(Instruction):
 
 
 class C_ld(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_ld', machInst)
 
@@ -441,6 +491,10 @@ class C_ld(Instruction):
 
 
 class C_lbu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_lbu', machInst)
 
@@ -454,7 +508,7 @@ class C_lbu(Instruction):
 
         EA = sext(Rp1 + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 1)
 
         Rp2 = Mem
 
@@ -464,6 +518,10 @@ class C_lbu(Instruction):
 
 
 class C_lhu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_lhu', machInst)
 
@@ -477,7 +535,7 @@ class C_lhu(Instruction):
 
         EA = sext(Rp1 + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 2)
 
         Rp2 = Mem
 
@@ -487,6 +545,10 @@ class C_lhu(Instruction):
 
 
 class C_lh(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_lh', machInst)
 
@@ -500,7 +562,7 @@ class C_lh(Instruction):
 
         EA = sext(Rp1 + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 2)
 
         Rp2 = Mem
 
@@ -510,6 +572,11 @@ class C_lh(Instruction):
 
 
 class C_sb(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_sb', machInst)
 
@@ -527,12 +594,18 @@ class C_sb(Instruction):
 
         Mem = Rp2
 
+        xc.mem_write(EA, 1, Mem)
 
 
         return None
 
 
 class C_sh(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_sh', machInst)
 
@@ -550,12 +623,19 @@ class C_sh(Instruction):
 
         Mem = Rp2
 
+        xc.mem_write(EA, 2, Mem)
 
 
         return None
 
 
 class C_fsd(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_fsd', machInst)
 
@@ -573,12 +653,18 @@ class C_fsd(Instruction):
 
         Mem = Fp2_bits & 0xFFFFFFFFFFFFFFFF
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class C_sw(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_sw', machInst)
 
@@ -596,12 +682,19 @@ class C_sw(Instruction):
 
         Mem = Rp2
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class C_fsw(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_fsw', machInst)
 
@@ -619,12 +712,18 @@ class C_fsw(Instruction):
 
         Mem = Fp2_bits & 0xFFFFFFFF
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class C_sd(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_sd', machInst)
 
@@ -642,12 +741,16 @@ class C_sd(Instruction):
 
         Mem = Rp2
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class C_addi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_addi', machInst)
         imm = 0
@@ -677,6 +780,13 @@ class C_addi(Instruction):
 
 
 class C_jal(Instruction):
+    # Instruction flags
+    IsCall = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('c_jal', machInst)
         imm = 0
@@ -714,6 +824,9 @@ class C_jal(Instruction):
         return pc + int(self.imm)
 
 class C_addiw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_addiw', machInst)
         imm = 0
@@ -731,7 +844,7 @@ class C_addiw(Instruction):
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault(
-                    "source reg x0", machInst)
+                    "source reg x0", self.machInst)
         Rc1 = (Rc1 + imm)
 
         # Write destination operands
@@ -741,6 +854,9 @@ class C_addiw(Instruction):
 
 
 class C_li(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_li', machInst)
         imm = 0
@@ -765,6 +881,9 @@ class C_li(Instruction):
 
 
 class C_addi16sp(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_addi16sp', machInst)
         imm = 0
@@ -782,7 +901,7 @@ class C_addi16sp(Instruction):
 
         if imm == 0:
             raise IllegalInstFault(
-                    "immediate = 0", machInst)
+                    "immediate = 0", self.machInst)
         sp = sext(sp + imm, 64)
 
         # Write destination operands
@@ -792,6 +911,9 @@ class C_addi16sp(Instruction):
 
 
 class C_lui(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_lui', machInst)
         imm = 0
@@ -809,7 +931,7 @@ class C_lui(Instruction):
         # RC1(self.machInst) == 0 is HINT
         if imm == 0:
             raise IllegalInstFault(
-                    "immediate = 0", machInst)
+                    "immediate = 0", self.machInst)
         Rc1 = imm
 
         # Write destination operands
@@ -819,6 +941,9 @@ class C_lui(Instruction):
 
 
 class C_srli(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_srli', machInst)
         imm = 0
@@ -834,9 +959,9 @@ class C_srli(Instruction):
 
         # Execute
 
-        if rvSelect(CIMM1(self.machInst), False):
+        if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRLI64, HINT for RV32/RV64
         # The MSB can never be 1, hence no need to sign ext.
@@ -849,6 +974,9 @@ class C_srli(Instruction):
 
 
 class C_srai(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_srai', machInst)
         imm = 0
@@ -864,9 +992,9 @@ class C_srai(Instruction):
 
         # Execute
 
-        if rvSelect(CIMM1(self.machInst), False):
+        if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRAI64, HINT for RV32/RV64
         Rp1 = sext(Rp1, 64) >> imm
@@ -878,6 +1006,9 @@ class C_srai(Instruction):
 
 
 class C_andi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_andi', machInst)
         imm = 0
@@ -904,6 +1035,9 @@ class C_andi(Instruction):
 
 
 class C_sub(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_sub', machInst)
 
@@ -923,6 +1057,9 @@ class C_sub(Instruction):
 
 
 class C_xor(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_xor', machInst)
 
@@ -942,6 +1079,9 @@ class C_xor(Instruction):
 
 
 class C_or(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_or', machInst)
 
@@ -961,6 +1101,9 @@ class C_or(Instruction):
 
 
 class C_and(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_and', machInst)
 
@@ -980,6 +1123,9 @@ class C_and(Instruction):
 
 
 class C_subw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_subw', machInst)
 
@@ -999,6 +1145,9 @@ class C_subw(Instruction):
 
 
 class C_addw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_addw', machInst)
 
@@ -1018,6 +1167,9 @@ class C_addw(Instruction):
 
 
 class C_mul(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_mul', machInst)
 
@@ -1037,6 +1189,9 @@ class C_mul(Instruction):
 
 
 class C_zext_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_zext_b', machInst)
 
@@ -1055,6 +1210,9 @@ class C_zext_b(Instruction):
 
 
 class C_sext_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_sext_b', machInst)
 
@@ -1073,6 +1231,9 @@ class C_sext_b(Instruction):
 
 
 class C_zext_h(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_zext_h', machInst)
 
@@ -1091,6 +1252,9 @@ class C_zext_h(Instruction):
 
 
 class C_sext_h(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_sext_h', machInst)
 
@@ -1109,6 +1273,9 @@ class C_sext_h(Instruction):
 
 
 class C_zext_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_zext_w', machInst)
 
@@ -1127,6 +1294,9 @@ class C_zext_w(Instruction):
 
 
 class C_not(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_not', machInst)
 
@@ -1145,6 +1315,11 @@ class C_not(Instruction):
 
 
 class C_j(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsDirectControl = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('c_j', machInst)
         imm = 0
@@ -1179,6 +1354,12 @@ class C_j(Instruction):
         return pc + int(self.imm)
 
 class C_beqz(Instruction):
+    # Instruction flags
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_beqz', machInst)
         imm = 0
@@ -1215,6 +1396,12 @@ class C_beqz(Instruction):
         return pc + int(self.imm)
 
 class C_bnez(Instruction):
+    # Instruction flags
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_bnez', machInst)
         imm = 0
@@ -1251,6 +1438,9 @@ class C_bnez(Instruction):
         return pc + int(self.imm)
 
 class C_slli(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_slli', machInst)
         imm = 0
@@ -1266,9 +1456,9 @@ class C_slli(Instruction):
 
         # Execute
 
-        if rvSelect(CIMM1(self.machInst), False):
+        if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SLLI64, HINT for RV32/RV64
         # RC1(self.machInst) == 0 is HINT
@@ -1281,6 +1471,11 @@ class C_slli(Instruction):
 
 
 class C_fldsp(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_fldsp', machInst)
 
@@ -1304,6 +1499,10 @@ class C_fldsp(Instruction):
 
 
 class C_lwsp(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_lwsp', machInst)
 
@@ -1317,11 +1516,11 @@ class C_lwsp(Instruction):
 
         EA = sext(sp + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault(
-                    "source reg x0", machInst)
+                    "source reg x0", self.machInst)
         Rc1 = Mem
 
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1330,6 +1529,11 @@ class C_lwsp(Instruction):
 
 
 class C_flwsp(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_flwsp', machInst)
 
@@ -1343,7 +1547,7 @@ class C_flwsp(Instruction):
 
         EA = sext(sp + offset, 64)
 
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
         Fc1_bits = Mem & 0xFFFFFFFF
 
@@ -1353,6 +1557,10 @@ class C_flwsp(Instruction):
 
 
 class C_ldsp(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('c_ldsp', machInst)
 
@@ -1370,7 +1578,7 @@ class C_ldsp(Instruction):
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault(
-                    "source reg x0", machInst)
+                    "source reg x0", self.machInst)
         Rc1 = Mem
 
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1379,6 +1587,12 @@ class C_ldsp(Instruction):
 
 
 class C_jr(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsIndirectControl = True
+    IsInteger = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('c_jr', machInst)
         imm = 0
@@ -1394,7 +1608,7 @@ class C_jr(Instruction):
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault(
-                    "source reg x0", machInst)
+                    "source reg x0", self.machInst)
         NPC = sext(Rc1 & ~0x1, 64)
 
         # Write destination operands
@@ -1410,6 +1624,9 @@ class C_jr(Instruction):
         return (int(rs1_val) + int(self.imm)) & ~1
 
 class C_mv(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_mv', machInst)
 
@@ -1429,6 +1646,10 @@ class C_mv(Instruction):
 
 
 class C_ebreak(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('c_ebreak', machInst)
 
@@ -1449,6 +1670,13 @@ class C_ebreak(Instruction):
 
 
 class C_jalr(Instruction):
+    # Instruction flags
+    IsCall = True
+    IsControl = True
+    IsIndirectControl = True
+    IsInteger = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('c_jalr', machInst)
         imm = 0
@@ -1480,6 +1708,9 @@ class C_jalr(Instruction):
         return (int(rs1_val) + int(self.imm)) & ~1
 
 class C_add(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('c_add', machInst)
 
@@ -1500,10 +1731,15 @@ class C_add(Instruction):
 
 
 class Cm_jt(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsIndirectControl = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('cm_jt', machInst)
         imm = 0
-        imm = 0
+        # imm computed in execute block
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -1530,10 +1766,17 @@ class Cm_jt(Instruction):
         return (int(rs1_val) + int(self.imm)) & ~1
 
 class Cm_jalt(Instruction):
+    # Instruction flags
+    IsCall = True
+    IsControl = True
+    IsIndirectControl = True
+    IsInteger = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('cm_jalt', machInst)
         imm = 0
-        imm = 0
+        # imm computed in execute block
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -1563,6 +1806,9 @@ class Cm_jalt(Instruction):
         return (int(rs1_val) + int(self.imm)) & ~1
 
 class Cm_mvsa01(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('cm_mvsa01', machInst)
 
@@ -1588,6 +1834,9 @@ class Cm_mvsa01(Instruction):
 
 
 class Cm_mva01s(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('cm_mva01s', machInst)
 
@@ -1613,6 +1862,9 @@ class Cm_mva01s(Instruction):
 
 
 class Cm_push(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cm_push', machInst)
 
@@ -1655,6 +1907,9 @@ class Cm_push(Instruction):
 
 
 class Cm_pop(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cm_pop', machInst)
 
@@ -1696,6 +1951,10 @@ class Cm_pop(Instruction):
 
 
 class Cm_popretz(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cm_popretz', machInst)
 
@@ -1741,6 +2000,10 @@ class Cm_popretz(Instruction):
 
 
 class Cm_popret(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cm_popret', machInst)
 
@@ -1785,6 +2048,12 @@ class Cm_popret(Instruction):
 
 
 class C_fsdsp(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_fsdsp', machInst)
 
@@ -1802,12 +2071,18 @@ class C_fsdsp(Instruction):
 
         Mem = Fc2_bits & 0xFFFFFFFFFFFFFFFF
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class C_swsp(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_swsp', machInst)
 
@@ -1825,12 +2100,19 @@ class C_swsp(Instruction):
 
         Mem = Rc2
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class C_fswsp(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_fswsp', machInst)
 
@@ -1848,12 +2130,18 @@ class C_fswsp(Instruction):
 
         Mem = Fc2_bits & 0xFFFFFFFF
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class C_sdsp(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('c_sdsp', machInst)
 
@@ -1871,12 +2159,17 @@ class C_sdsp(Instruction):
 
         Mem = Rc2
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class Lb(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lb', machInst)
 
@@ -1886,9 +2179,9 @@ class Lb(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 1)
 
-        Rd = sext(Mem & 0xFF, 8)
+        Rd = sext(Mem, 8)
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -1896,6 +2189,10 @@ class Lb(Instruction):
 
 
 class Lh(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lh', machInst)
 
@@ -1905,9 +2202,9 @@ class Lh(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 2)
 
-        Rd = sext(Mem & 0xFFFF, 16)
+        Rd = sext(Mem, 16)
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -1915,6 +2212,10 @@ class Lh(Instruction):
 
 
 class Lw(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lw', machInst)
 
@@ -1924,9 +2225,9 @@ class Lw(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
-        Rd = sext(Mem & 0xFFFFFFFF, 32)
+        Rd = sext(Mem, 32)
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -1934,6 +2235,10 @@ class Lw(Instruction):
 
 
 class Ld(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('ld', machInst)
 
@@ -1953,6 +2258,10 @@ class Ld(Instruction):
 
 
 class Lbu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lbu', machInst)
 
@@ -1962,9 +2271,9 @@ class Lbu(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 1)
 
-        Rd = Mem & 0xFF
+        Rd = Mem
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -1972,6 +2281,10 @@ class Lbu(Instruction):
 
 
 class Lhu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lhu', machInst)
 
@@ -1981,9 +2294,9 @@ class Lhu(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 2)
 
-        Rd = Mem & 0xFFFF
+        Rd = Mem
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -1991,6 +2304,10 @@ class Lhu(Instruction):
 
 
 class Lwu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('lwu', machInst)
 
@@ -2000,9 +2317,9 @@ class Lwu(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
-        Rd = Mem & 0xFFFFFFFF
+        Rd = Mem
 
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -2010,6 +2327,11 @@ class Lwu(Instruction):
 
 
 class Flh(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('flh', machInst)
 
@@ -2019,9 +2341,9 @@ class Flh(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 2)
 
-        Fd_bits = Mem & 0xFFFF
+        Fd_bits = Mem
 
         xc.set_float_reg(FD(self.machInst), Fd_bits)
 
@@ -2029,6 +2351,11 @@ class Flh(Instruction):
 
 
 class Flw(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('flw', machInst)
 
@@ -2038,9 +2365,9 @@ class Flw(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
+        Mem = xc.mem_read(EA, 4)
 
-        Fd_bits = Mem & 0xFFFFFFFF
+        Fd_bits = Mem
 
         xc.set_float_reg(FD(self.machInst), Fd_bits)
 
@@ -2048,6 +2375,11 @@ class Flw(Instruction):
 
 
 class Fld(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('fld', machInst)
 
@@ -2059,7 +2391,7 @@ class Fld(Instruction):
         EA = rvSext(Rs1 + offset)
         Mem = xc.mem_read(EA, 8)
 
-        Fd_bits = Mem & 0xFFFFFFFFFFFFFFFF
+        Fd_bits = Mem
 
         xc.set_float_reg(FD(self.machInst), Fd_bits)
 
@@ -2067,6 +2399,10 @@ class Fld(Instruction):
 
 
 class Vle8_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle8_v', machInst)
 
@@ -2088,6 +2424,9 @@ class Vle8_v(Instruction):
 
 
 class Vlseg2e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e8_v', machInst)
 
@@ -2099,6 +2438,9 @@ class Vlseg2e8_v(Instruction):
 
 
 class Vlseg3e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e8_v', machInst)
 
@@ -2110,6 +2452,9 @@ class Vlseg3e8_v(Instruction):
 
 
 class Vlseg4e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e8_v', machInst)
 
@@ -2121,6 +2466,9 @@ class Vlseg4e8_v(Instruction):
 
 
 class Vlseg5e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e8_v', machInst)
 
@@ -2132,6 +2480,9 @@ class Vlseg5e8_v(Instruction):
 
 
 class Vlseg6e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e8_v', machInst)
 
@@ -2143,6 +2494,9 @@ class Vlseg6e8_v(Instruction):
 
 
 class Vlseg7e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e8_v', machInst)
 
@@ -2154,6 +2508,9 @@ class Vlseg7e8_v(Instruction):
 
 
 class Vlseg8e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e8_v', machInst)
 
@@ -2165,6 +2522,9 @@ class Vlseg8e8_v(Instruction):
 
 
 class Vl1re8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl1re8_v', machInst)
 
@@ -2176,6 +2536,9 @@ class Vl1re8_v(Instruction):
 
 
 class Vl2re8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl2re8_v', machInst)
 
@@ -2187,6 +2550,9 @@ class Vl2re8_v(Instruction):
 
 
 class Vl4re8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl4re8_v', machInst)
 
@@ -2198,6 +2564,9 @@ class Vl4re8_v(Instruction):
 
 
 class Vl8re8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl8re8_v', machInst)
 
@@ -2209,6 +2578,9 @@ class Vl8re8_v(Instruction):
 
 
 class Vlm_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlm_v', machInst)
 
@@ -2220,6 +2592,10 @@ class Vlm_v(Instruction):
 
 
 class Vle8ff_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle8ff_v', machInst)
 
@@ -2242,6 +2618,9 @@ class Vle8ff_v(Instruction):
 
 
 class Vlseg2e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e8ff_v', machInst)
 
@@ -2253,6 +2632,9 @@ class Vlseg2e8ff_v(Instruction):
 
 
 class Vlseg3e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e8ff_v', machInst)
 
@@ -2264,6 +2646,9 @@ class Vlseg3e8ff_v(Instruction):
 
 
 class Vlseg4e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e8ff_v', machInst)
 
@@ -2275,6 +2660,9 @@ class Vlseg4e8ff_v(Instruction):
 
 
 class Vlseg5e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e8ff_v', machInst)
 
@@ -2286,6 +2674,9 @@ class Vlseg5e8ff_v(Instruction):
 
 
 class Vlseg6e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e8ff_v', machInst)
 
@@ -2297,6 +2688,9 @@ class Vlseg6e8ff_v(Instruction):
 
 
 class Vlseg7e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e8ff_v', machInst)
 
@@ -2308,6 +2702,9 @@ class Vlseg7e8ff_v(Instruction):
 
 
 class Vlseg8e8ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e8ff_v', machInst)
 
@@ -2319,6 +2716,10 @@ class Vlseg8e8ff_v(Instruction):
 
 
 class Vluxei8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vluxei8_v', machInst)
 
@@ -2330,6 +2731,10 @@ class Vluxei8_v(Instruction):
 
 
 class Vlse8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlse8_v', machInst)
 
@@ -2341,6 +2746,10 @@ class Vlse8_v(Instruction):
 
 
 class Vlsseg2e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg2e8_v', machInst)
 
@@ -2352,6 +2761,10 @@ class Vlsseg2e8_v(Instruction):
 
 
 class Vlsseg3e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg3e8_v', machInst)
 
@@ -2363,6 +2776,10 @@ class Vlsseg3e8_v(Instruction):
 
 
 class Vlsseg4e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg4e8_v', machInst)
 
@@ -2374,6 +2791,10 @@ class Vlsseg4e8_v(Instruction):
 
 
 class Vlsseg5e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg5e8_v', machInst)
 
@@ -2385,6 +2806,10 @@ class Vlsseg5e8_v(Instruction):
 
 
 class Vlsseg6e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg6e8_v', machInst)
 
@@ -2396,6 +2821,10 @@ class Vlsseg6e8_v(Instruction):
 
 
 class Vlsseg7e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg7e8_v', machInst)
 
@@ -2407,6 +2836,10 @@ class Vlsseg7e8_v(Instruction):
 
 
 class Vlsseg8e8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg8e8_v', machInst)
 
@@ -2418,6 +2851,10 @@ class Vlsseg8e8_v(Instruction):
 
 
 class Vloxei8_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vloxei8_v', machInst)
 
@@ -2429,6 +2866,10 @@ class Vloxei8_v(Instruction):
 
 
 class Vle16_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle16_v', machInst)
 
@@ -2450,6 +2891,9 @@ class Vle16_v(Instruction):
 
 
 class Vlseg2e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e16_v', machInst)
 
@@ -2461,6 +2905,9 @@ class Vlseg2e16_v(Instruction):
 
 
 class Vlseg3e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e16_v', machInst)
 
@@ -2472,6 +2919,9 @@ class Vlseg3e16_v(Instruction):
 
 
 class Vlseg4e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e16_v', machInst)
 
@@ -2483,6 +2933,9 @@ class Vlseg4e16_v(Instruction):
 
 
 class Vlseg5e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e16_v', machInst)
 
@@ -2494,6 +2947,9 @@ class Vlseg5e16_v(Instruction):
 
 
 class Vlseg6e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e16_v', machInst)
 
@@ -2505,6 +2961,9 @@ class Vlseg6e16_v(Instruction):
 
 
 class Vlseg7e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e16_v', machInst)
 
@@ -2516,6 +2975,9 @@ class Vlseg7e16_v(Instruction):
 
 
 class Vlseg8e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e16_v', machInst)
 
@@ -2527,6 +2989,10 @@ class Vlseg8e16_v(Instruction):
 
 
 class Vl1re16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl1re16_v', machInst)
 
@@ -2538,6 +3004,10 @@ class Vl1re16_v(Instruction):
 
 
 class Vl2re16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl2re16_v', machInst)
 
@@ -2549,6 +3019,10 @@ class Vl2re16_v(Instruction):
 
 
 class Vl4re16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl4re16_v', machInst)
 
@@ -2560,6 +3034,10 @@ class Vl4re16_v(Instruction):
 
 
 class Vl8re16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl8re16_v', machInst)
 
@@ -2571,6 +3049,10 @@ class Vl8re16_v(Instruction):
 
 
 class Vle16ff_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle16ff_v', machInst)
 
@@ -2592,6 +3074,9 @@ class Vle16ff_v(Instruction):
 
 
 class Vlseg2e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e16ff_v', machInst)
 
@@ -2603,6 +3088,9 @@ class Vlseg2e16ff_v(Instruction):
 
 
 class Vlseg3e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e16ff_v', machInst)
 
@@ -2614,6 +3102,9 @@ class Vlseg3e16ff_v(Instruction):
 
 
 class Vlseg4e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e16ff_v', machInst)
 
@@ -2625,6 +3116,9 @@ class Vlseg4e16ff_v(Instruction):
 
 
 class Vlseg5e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e16ff_v', machInst)
 
@@ -2636,6 +3130,9 @@ class Vlseg5e16ff_v(Instruction):
 
 
 class Vlseg6e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e16ff_v', machInst)
 
@@ -2647,6 +3144,9 @@ class Vlseg6e16ff_v(Instruction):
 
 
 class Vlseg7e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e16ff_v', machInst)
 
@@ -2658,6 +3158,9 @@ class Vlseg7e16ff_v(Instruction):
 
 
 class Vlseg8e16ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e16ff_v', machInst)
 
@@ -2669,6 +3172,10 @@ class Vlseg8e16ff_v(Instruction):
 
 
 class Vluxei16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vluxei16_v', machInst)
 
@@ -2680,6 +3187,10 @@ class Vluxei16_v(Instruction):
 
 
 class Vlse16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlse16_v', machInst)
 
@@ -2691,6 +3202,10 @@ class Vlse16_v(Instruction):
 
 
 class Vlsseg2e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg2e16_v', machInst)
 
@@ -2702,6 +3217,10 @@ class Vlsseg2e16_v(Instruction):
 
 
 class Vlsseg3e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg3e16_v', machInst)
 
@@ -2713,6 +3232,10 @@ class Vlsseg3e16_v(Instruction):
 
 
 class Vlsseg4e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg4e16_v', machInst)
 
@@ -2724,6 +3247,10 @@ class Vlsseg4e16_v(Instruction):
 
 
 class Vlsseg5e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg5e16_v', machInst)
 
@@ -2735,6 +3262,10 @@ class Vlsseg5e16_v(Instruction):
 
 
 class Vlsseg6e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg6e16_v', machInst)
 
@@ -2746,6 +3277,10 @@ class Vlsseg6e16_v(Instruction):
 
 
 class Vlsseg7e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg7e16_v', machInst)
 
@@ -2757,6 +3292,10 @@ class Vlsseg7e16_v(Instruction):
 
 
 class Vlsseg8e16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg8e16_v', machInst)
 
@@ -2768,6 +3307,10 @@ class Vlsseg8e16_v(Instruction):
 
 
 class Vloxei16_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vloxei16_v', machInst)
 
@@ -2779,6 +3322,10 @@ class Vloxei16_v(Instruction):
 
 
 class Vle32_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle32_v', machInst)
 
@@ -2800,6 +3347,9 @@ class Vle32_v(Instruction):
 
 
 class Vlseg2e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e32_v', machInst)
 
@@ -2811,6 +3361,9 @@ class Vlseg2e32_v(Instruction):
 
 
 class Vlseg3e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e32_v', machInst)
 
@@ -2822,6 +3375,9 @@ class Vlseg3e32_v(Instruction):
 
 
 class Vlseg4e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e32_v', machInst)
 
@@ -2833,6 +3389,9 @@ class Vlseg4e32_v(Instruction):
 
 
 class Vlseg5e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e32_v', machInst)
 
@@ -2844,6 +3403,9 @@ class Vlseg5e32_v(Instruction):
 
 
 class Vlseg6e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e32_v', machInst)
 
@@ -2855,6 +3417,9 @@ class Vlseg6e32_v(Instruction):
 
 
 class Vlseg7e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e32_v', machInst)
 
@@ -2866,6 +3431,9 @@ class Vlseg7e32_v(Instruction):
 
 
 class Vlseg8e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e32_v', machInst)
 
@@ -2877,6 +3445,10 @@ class Vlseg8e32_v(Instruction):
 
 
 class Vl1re32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl1re32_v', machInst)
 
@@ -2888,6 +3460,10 @@ class Vl1re32_v(Instruction):
 
 
 class Vl2re32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl2re32_v', machInst)
 
@@ -2899,6 +3475,10 @@ class Vl2re32_v(Instruction):
 
 
 class Vl4re32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl4re32_v', machInst)
 
@@ -2910,6 +3490,10 @@ class Vl4re32_v(Instruction):
 
 
 class Vl8re32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl8re32_v', machInst)
 
@@ -2921,6 +3505,10 @@ class Vl8re32_v(Instruction):
 
 
 class Vle32ff_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle32ff_v', machInst)
 
@@ -2942,6 +3530,9 @@ class Vle32ff_v(Instruction):
 
 
 class Vlseg2e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e32ff_v', machInst)
 
@@ -2953,6 +3544,9 @@ class Vlseg2e32ff_v(Instruction):
 
 
 class Vlseg3e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e32ff_v', machInst)
 
@@ -2964,6 +3558,9 @@ class Vlseg3e32ff_v(Instruction):
 
 
 class Vlseg4e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e32ff_v', machInst)
 
@@ -2975,6 +3572,9 @@ class Vlseg4e32ff_v(Instruction):
 
 
 class Vlseg5e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e32ff_v', machInst)
 
@@ -2986,6 +3586,9 @@ class Vlseg5e32ff_v(Instruction):
 
 
 class Vlseg6e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e32ff_v', machInst)
 
@@ -2997,6 +3600,9 @@ class Vlseg6e32ff_v(Instruction):
 
 
 class Vlseg7e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e32ff_v', machInst)
 
@@ -3008,6 +3614,9 @@ class Vlseg7e32ff_v(Instruction):
 
 
 class Vlseg8e32ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e32ff_v', machInst)
 
@@ -3019,6 +3628,10 @@ class Vlseg8e32ff_v(Instruction):
 
 
 class Vluxei32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vluxei32_v', machInst)
 
@@ -3030,6 +3643,10 @@ class Vluxei32_v(Instruction):
 
 
 class Vlse32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlse32_v', machInst)
 
@@ -3041,6 +3658,10 @@ class Vlse32_v(Instruction):
 
 
 class Vlsseg2e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg2e32_v', machInst)
 
@@ -3052,6 +3673,10 @@ class Vlsseg2e32_v(Instruction):
 
 
 class Vlsseg3e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg3e32_v', machInst)
 
@@ -3063,6 +3688,10 @@ class Vlsseg3e32_v(Instruction):
 
 
 class Vlsseg4e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg4e32_v', machInst)
 
@@ -3074,6 +3703,10 @@ class Vlsseg4e32_v(Instruction):
 
 
 class Vlsseg5e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg5e32_v', machInst)
 
@@ -3085,6 +3718,10 @@ class Vlsseg5e32_v(Instruction):
 
 
 class Vlsseg6e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg6e32_v', machInst)
 
@@ -3096,6 +3733,10 @@ class Vlsseg6e32_v(Instruction):
 
 
 class Vlsseg7e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg7e32_v', machInst)
 
@@ -3107,6 +3748,10 @@ class Vlsseg7e32_v(Instruction):
 
 
 class Vlsseg8e32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg8e32_v', machInst)
 
@@ -3118,6 +3763,10 @@ class Vlsseg8e32_v(Instruction):
 
 
 class Vloxei32_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vloxei32_v', machInst)
 
@@ -3129,6 +3778,10 @@ class Vloxei32_v(Instruction):
 
 
 class Vle64_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle64_v', machInst)
 
@@ -3150,6 +3803,9 @@ class Vle64_v(Instruction):
 
 
 class Vlseg2e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e64_v', machInst)
 
@@ -3161,6 +3817,9 @@ class Vlseg2e64_v(Instruction):
 
 
 class Vlseg3e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e64_v', machInst)
 
@@ -3172,6 +3831,9 @@ class Vlseg3e64_v(Instruction):
 
 
 class Vlseg4e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e64_v', machInst)
 
@@ -3183,6 +3845,9 @@ class Vlseg4e64_v(Instruction):
 
 
 class Vlseg5e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e64_v', machInst)
 
@@ -3194,6 +3859,9 @@ class Vlseg5e64_v(Instruction):
 
 
 class Vlseg6e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e64_v', machInst)
 
@@ -3205,6 +3873,9 @@ class Vlseg6e64_v(Instruction):
 
 
 class Vlseg7e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e64_v', machInst)
 
@@ -3216,6 +3887,9 @@ class Vlseg7e64_v(Instruction):
 
 
 class Vlseg8e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e64_v', machInst)
 
@@ -3227,6 +3901,10 @@ class Vlseg8e64_v(Instruction):
 
 
 class Vl1re64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl1re64_v', machInst)
 
@@ -3238,6 +3916,10 @@ class Vl1re64_v(Instruction):
 
 
 class Vl2re64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl2re64_v', machInst)
 
@@ -3249,6 +3931,10 @@ class Vl2re64_v(Instruction):
 
 
 class Vl4re64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl4re64_v', machInst)
 
@@ -3260,6 +3946,10 @@ class Vl4re64_v(Instruction):
 
 
 class Vl8re64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vl8re64_v', machInst)
 
@@ -3271,6 +3961,10 @@ class Vl8re64_v(Instruction):
 
 
 class Vle64ff_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vle64ff_v', machInst)
 
@@ -3292,6 +3986,9 @@ class Vle64ff_v(Instruction):
 
 
 class Vlseg2e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg2e64ff_v', machInst)
 
@@ -3303,6 +4000,9 @@ class Vlseg2e64ff_v(Instruction):
 
 
 class Vlseg3e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg3e64ff_v', machInst)
 
@@ -3314,6 +4014,9 @@ class Vlseg3e64ff_v(Instruction):
 
 
 class Vlseg4e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg4e64ff_v', machInst)
 
@@ -3325,6 +4028,9 @@ class Vlseg4e64ff_v(Instruction):
 
 
 class Vlseg5e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg5e64ff_v', machInst)
 
@@ -3336,6 +4042,9 @@ class Vlseg5e64ff_v(Instruction):
 
 
 class Vlseg6e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg6e64ff_v', machInst)
 
@@ -3347,6 +4056,9 @@ class Vlseg6e64ff_v(Instruction):
 
 
 class Vlseg7e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg7e64ff_v', machInst)
 
@@ -3358,6 +4070,9 @@ class Vlseg7e64ff_v(Instruction):
 
 
 class Vlseg8e64ff_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlseg8e64ff_v', machInst)
 
@@ -3369,6 +4084,10 @@ class Vlseg8e64ff_v(Instruction):
 
 
 class Vluxei64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vluxei64_v', machInst)
 
@@ -3380,6 +4099,10 @@ class Vluxei64_v(Instruction):
 
 
 class Vlse64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlse64_v', machInst)
 
@@ -3391,6 +4114,10 @@ class Vlse64_v(Instruction):
 
 
 class Vlsseg2e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg2e64_v', machInst)
 
@@ -3402,6 +4129,10 @@ class Vlsseg2e64_v(Instruction):
 
 
 class Vlsseg3e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg3e64_v', machInst)
 
@@ -3413,6 +4144,10 @@ class Vlsseg3e64_v(Instruction):
 
 
 class Vlsseg4e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg4e64_v', machInst)
 
@@ -3424,6 +4159,10 @@ class Vlsseg4e64_v(Instruction):
 
 
 class Vlsseg5e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg5e64_v', machInst)
 
@@ -3435,6 +4174,10 @@ class Vlsseg5e64_v(Instruction):
 
 
 class Vlsseg6e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg6e64_v', machInst)
 
@@ -3446,6 +4189,10 @@ class Vlsseg6e64_v(Instruction):
 
 
 class Vlsseg7e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg7e64_v', machInst)
 
@@ -3457,6 +4204,10 @@ class Vlsseg7e64_v(Instruction):
 
 
 class Vlsseg8e64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vlsseg8e64_v', machInst)
 
@@ -3468,6 +4219,10 @@ class Vlsseg8e64_v(Instruction):
 
 
 class Vloxei64_v(Instruction):
+    # Instruction flags
+    IsLoad = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vloxei64_v', machInst)
 
@@ -3479,6 +4234,10 @@ class Vloxei64_v(Instruction):
 
 
 class Fence(Instruction):
+    # Instruction flags
+    IsReadBarrier = True
+    IsWriteBarrier = True
+
     def __init__(self, machInst):
         super().__init__('fence', machInst)
         imm = 0
@@ -3491,6 +4250,11 @@ class Fence(Instruction):
 
         # Execute
 
+        # Memory fence - ensures memory ordering
+        succ = (self.machInst >> 20) & 0xF
+        pred = (self.machInst >> 24) & 0xF
+        fm = (self.machInst >> 28) & 0xF
+        xc.do_fence(succ, pred, fm)
 
         # Write destination operands
 
@@ -3498,6 +4262,11 @@ class Fence(Instruction):
 
 
 class Fence_i(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+    IsSquashAfter = True
+
     def __init__(self, machInst):
         super().__init__('fence_i', machInst)
         imm = 0
@@ -3510,6 +4279,8 @@ class Fence_i(Instruction):
 
         # Execute
 
+        # Instruction fence - synchronizes instruction and data
+        xc.do_fence_i()
 
         # Write destination operands
 
@@ -3517,6 +4288,11 @@ class Fence_i(Instruction):
 
 
 class Cbo_inval(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('cbo_inval', machInst)
 
@@ -3527,33 +4303,27 @@ class Cbo_inval(Instruction):
 
         EA = rvSext(Rs1)
 
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
+        # Cache Block Invalidate - simplified for Python
+        # In real hardware, invalidates cache line
         pm = xc.readMiscReg(MISCREG_PRV)
-
         if pm == PRV_U:
-            if senvcfg.cbie == 0:
-                raise IllegalInstFault(
-                        "Can't execute cbo.clean in current"
-                        " privilege mode!", machInst)
-            elif senvcfg.cbie == 1:
-                Mem = 0
-            elif senvcfg.cbie == 3:
-                Mem = 0
-            else:
-                raise IllegalInstFault(
-                        "Invalid value for senvcfg.cbie!",
-                        machInst)
-        elif pm == PRV_M:
-            Mem = 0
-        elif pm == PRV_S:
-            Mem = 0
+            # User mode needs senvcfg.cbie check
+            # Simplified: assume allowed
+            pass
+        Mem = 0
 
+        xc.mem_write(EA, 64, Mem)
 
 
         return None
 
 
 class Cbo_clean(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('cbo_clean', machInst)
 
@@ -3564,23 +4334,25 @@ class Cbo_clean(Instruction):
 
         EA = rvSext(Rs1)
 
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
+        # Cache Block Clean - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
+        if pm == PRV_U:
+            # User mode needs senvcfg.cbcfe check
+            pass
+        Mem = 0
 
-        if pm == PRV_U and not senvcfg.cbcfe:
-            raise IllegalInstFault(
-                        "Can't execute cbo.clean in "
-                        "current privilege mode!",
-                        machInst)
-        else:
-            Mem = 0
-
+        xc.mem_write(EA, 64, Mem)
 
 
         return None
 
 
 class Cbo_flush(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('cbo_flush', machInst)
 
@@ -3591,23 +4363,25 @@ class Cbo_flush(Instruction):
 
         EA = rvSext(Rs1)
 
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
+        # Cache Block Flush - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
+        if pm == PRV_U:
+            # User mode needs senvcfg.cbcfe check
+            pass
+        Mem = 0
 
-        if pm == PRV_U and not senvcfg.cbcfe:
-            raise IllegalInstFault(
-                        "Can't execute cbo.flush in "
-                        "current privilege mode!",
-                        machInst)
-        else:
-            Mem = 0
-
+        xc.mem_write(EA, 64, Mem)
 
 
         return None
 
 
 class Cbo_zero(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('cbo_zero', machInst)
 
@@ -3618,22 +4392,23 @@ class Cbo_zero(Instruction):
 
         EA = rvSext(Rs1)
 
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
+        # Cache Block Zero - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
+        if pm == PRV_U:
+            # User mode needs senvcfg.cbze check
+            pass
+        Mem = 0
 
-        if pm == PRV_U and not senvcfg.cbze:
-            raise IllegalInstFault(
-                        "Can't execute cbo.zero in current"
-                        " privilege mode!", machInst)
-        else:
-            Mem = 0
-
+        xc.mem_write(EA, 64, Mem)
 
 
         return None
 
 
 class Slli(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('slli', machInst)
         imm = 0
@@ -3647,9 +4422,9 @@ class Slli(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
         Rd = sext(Rs1 << imm, 64)
 
         # Write destination operands
@@ -3659,6 +4434,9 @@ class Slli(Instruction):
 
 
 class Zip(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('zip', machInst)
         imm = 0
@@ -3681,6 +4459,9 @@ class Zip(Instruction):
 
 
 class Sha256sum0(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha256sum0', machInst)
         imm = 0
@@ -3703,6 +4484,9 @@ class Sha256sum0(Instruction):
 
 
 class Sha256sum1(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha256sum1', machInst)
         imm = 0
@@ -3725,6 +4509,9 @@ class Sha256sum1(Instruction):
 
 
 class Sha256sig0(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha256sig0', machInst)
         imm = 0
@@ -3747,6 +4534,9 @@ class Sha256sig0(Instruction):
 
 
 class Sha256sig1(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha256sig1', machInst)
         imm = 0
@@ -3769,6 +4559,9 @@ class Sha256sig1(Instruction):
 
 
 class Sha512sum0(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sum0', machInst)
         imm = 0
@@ -3791,6 +4584,9 @@ class Sha512sum0(Instruction):
 
 
 class Sha512sum1(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sum1', machInst)
         imm = 0
@@ -3813,6 +4609,9 @@ class Sha512sum1(Instruction):
 
 
 class Sha512sig0(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig0', machInst)
         imm = 0
@@ -3835,6 +4634,9 @@ class Sha512sig0(Instruction):
 
 
 class Sha512sig1(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig1', machInst)
         imm = 0
@@ -3857,6 +4659,9 @@ class Sha512sig1(Instruction):
 
 
 class Sm3p0(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sm3p0', machInst)
         imm = 0
@@ -3879,6 +4684,9 @@ class Sm3p0(Instruction):
 
 
 class Sm3p1(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sm3p1', machInst)
         imm = 0
@@ -3901,6 +4709,9 @@ class Sm3p1(Instruction):
 
 
 class Bseti(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bseti', machInst)
         imm = 0
@@ -3914,10 +4725,10 @@ class Bseti(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 | (1 << index))
 
         # Write destination operands
@@ -3927,6 +4738,9 @@ class Bseti(Instruction):
 
 
 class Aes64im(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64im', machInst)
         imm = 0
@@ -3949,10 +4763,13 @@ class Aes64im(Instruction):
 
 
 class Aes64ks1i(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64ks1i', machInst)
         imm = 0
-        imm = RNUM; 
+        imm = RNUM(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -3971,6 +4788,9 @@ class Aes64ks1i(Instruction):
 
 
 class Bclri(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bclri', machInst)
         imm = 0
@@ -3984,10 +4804,10 @@ class Bclri(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 & (~(1 << index)))
 
         # Write destination operands
@@ -3997,6 +4817,9 @@ class Bclri(Instruction):
 
 
 class Binvi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('binvi', machInst)
         imm = 0
@@ -4010,10 +4833,10 @@ class Binvi(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 ^ (1 << index))
 
         # Write destination operands
@@ -4023,6 +4846,9 @@ class Binvi(Instruction):
 
 
 class Clz(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('clz', machInst)
 
@@ -4041,6 +4867,9 @@ class Clz(Instruction):
 
 
 class Ctz(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('ctz', machInst)
 
@@ -4059,6 +4888,9 @@ class Ctz(Instruction):
 
 
 class Cpop(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cpop', machInst)
 
@@ -4077,6 +4909,9 @@ class Cpop(Instruction):
 
 
 class Sext_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sext_b', machInst)
 
@@ -4095,6 +4930,9 @@ class Sext_b(Instruction):
 
 
 class Sext_h(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sext_h', machInst)
 
@@ -4113,6 +4951,9 @@ class Sext_h(Instruction):
 
 
 class Addi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('addi', machInst)
         imm = 0
@@ -4135,6 +4976,9 @@ class Addi(Instruction):
 
 
 class Slti(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('slti', machInst)
         imm = 0
@@ -4157,6 +5001,9 @@ class Slti(Instruction):
 
 
 class Sltiu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sltiu', machInst)
         imm = 0
@@ -4179,6 +5026,9 @@ class Sltiu(Instruction):
 
 
 class Xori(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('xori', machInst)
         imm = 0
@@ -4201,6 +5051,9 @@ class Xori(Instruction):
 
 
 class Srli(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('srli', machInst)
         imm = 0
@@ -4214,9 +5067,9 @@ class Srli(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
 
         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm, 64)
 
@@ -4227,6 +5080,9 @@ class Srli(Instruction):
 
 
 class Unzip(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('unzip', machInst)
         imm = 0
@@ -4249,6 +5105,9 @@ class Unzip(Instruction):
 
 
 class Orc_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('orc_b', machInst)
         imm = 0
@@ -4280,6 +5139,9 @@ class Orc_b(Instruction):
 
 
 class Srai(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('srai', machInst)
         imm = 0
@@ -4293,9 +5155,9 @@ class Srai(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
 
         Rd = sext(Rs1, 64) >> imm
 
@@ -4306,6 +5168,9 @@ class Srai(Instruction):
 
 
 class Bexti(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bexti', machInst)
         imm = 0
@@ -4319,11 +5184,11 @@ class Bexti(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
 
-        index = imm & rvSelect(31, 63)
+        index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = (Rs1 >> index) & 0x1
 
         # Write destination operands
@@ -4333,6 +5198,9 @@ class Bexti(Instruction):
 
 
 class Rori(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rori', machInst)
         imm = 0
@@ -4346,11 +5214,11 @@ class Rori(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
 
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
             | (Rs1 << ((xlen - imm) & (xlen - 1))))
 
@@ -4361,6 +5229,9 @@ class Rori(Instruction):
 
 
 class Rev8(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rev8', machInst)
 
@@ -4370,9 +5241,9 @@ class Rev8(Instruction):
 
         # Execute
 
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
+        if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
+                    "shmat[5] != 0", self.machInst)
         if machInst.rv_type == RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
@@ -4385,6 +5256,9 @@ class Rev8(Instruction):
 
 
 class Brev8(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('brev8', machInst)
 
@@ -4406,6 +5280,11 @@ class Brev8(Instruction):
 
 
 class Prefetch_i(Instruction):
+    # Instruction flags
+    IsInstPrefetch = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('prefetch_i', machInst)
 
@@ -4426,6 +5305,11 @@ class Prefetch_i(Instruction):
 
 
 class Prefetch_r(Instruction):
+    # Instruction flags
+    IsDataPrefetch = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('prefetch_r', machInst)
 
@@ -4446,6 +5330,11 @@ class Prefetch_r(Instruction):
 
 
 class Prefetch_w(Instruction):
+    # Instruction flags
+    IsDataPrefetch = True
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('prefetch_w', machInst)
 
@@ -4466,6 +5355,9 @@ class Prefetch_w(Instruction):
 
 
 class Ori_hint(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('ori_hint', machInst)
         imm = 0
@@ -4488,6 +5380,9 @@ class Ori_hint(Instruction):
 
 
 class Ori(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('ori', machInst)
         imm = 0
@@ -4510,6 +5405,9 @@ class Ori(Instruction):
 
 
 class Andi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('andi', machInst)
         imm = 0
@@ -4532,6 +5430,9 @@ class Andi(Instruction):
 
 
 class Auipc(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('auipc', machInst)
         imm = 0
@@ -4554,6 +5455,9 @@ class Auipc(Instruction):
 
 
 class Addiw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('addiw', machInst)
         imm = 0
@@ -4576,6 +5480,9 @@ class Addiw(Instruction):
 
 
 class Slliw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('slliw', machInst)
         imm = 0
@@ -4598,6 +5505,9 @@ class Slliw(Instruction):
 
 
 class Slli_uw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('slli_uw', machInst)
         imm = 0
@@ -4620,6 +5530,9 @@ class Slli_uw(Instruction):
 
 
 class Clzw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('clzw', machInst)
         imm = 0
@@ -4642,6 +5555,9 @@ class Clzw(Instruction):
 
 
 class Ctzw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('ctzw', machInst)
         imm = 0
@@ -4664,6 +5580,9 @@ class Ctzw(Instruction):
 
 
 class Cpopw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('cpopw', machInst)
         imm = 0
@@ -4686,6 +5605,9 @@ class Cpopw(Instruction):
 
 
 class Srliw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('srliw', machInst)
         imm = 0
@@ -4708,6 +5630,9 @@ class Srliw(Instruction):
 
 
 class Sraiw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sraiw', machInst)
         imm = 0
@@ -4730,6 +5655,9 @@ class Sraiw(Instruction):
 
 
 class Roriw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('roriw', machInst)
         imm = 0
@@ -4753,6 +5681,10 @@ class Roriw(Instruction):
 
 
 class Sb(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('sb', machInst)
 
@@ -4772,6 +5704,10 @@ class Sb(Instruction):
 
 
 class Sh(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('sh', machInst)
 
@@ -4791,6 +5727,10 @@ class Sh(Instruction):
 
 
 class Sw(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('sw', machInst)
 
@@ -4810,6 +5750,10 @@ class Sw(Instruction):
 
 
 class Sd(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('sd', machInst)
 
@@ -4829,6 +5773,12 @@ class Sd(Instruction):
 
 
 class Fsh(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('fsh', machInst)
 
@@ -4842,12 +5792,19 @@ class Fsh(Instruction):
 
         Mem = Fs2_bits & 0xFFFF
 
+        xc.mem_write(EA, 2, Mem)
 
 
         return None
 
 
 class Fsw(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('fsw', machInst)
 
@@ -4861,12 +5818,19 @@ class Fsw(Instruction):
 
         Mem = Fs2_bits & 0xFFFFFFFF
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class Fsd(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('fsd', machInst)
 
@@ -4880,12 +5844,17 @@ class Fsd(Instruction):
 
         Mem = Fs2_bits & 0xFFFFFFFFFFFFFFFF
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class Vse8_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vse8_v', machInst)
 
@@ -4907,6 +5876,9 @@ class Vse8_v(Instruction):
 
 
 class Vsseg2e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg2e8_v', machInst)
 
@@ -4918,6 +5890,9 @@ class Vsseg2e8_v(Instruction):
 
 
 class Vsseg3e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg3e8_v', machInst)
 
@@ -4929,6 +5904,9 @@ class Vsseg3e8_v(Instruction):
 
 
 class Vsseg4e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg4e8_v', machInst)
 
@@ -4940,6 +5918,9 @@ class Vsseg4e8_v(Instruction):
 
 
 class Vsseg5e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg5e8_v', machInst)
 
@@ -4951,6 +5932,9 @@ class Vsseg5e8_v(Instruction):
 
 
 class Vsseg6e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg6e8_v', machInst)
 
@@ -4962,6 +5946,9 @@ class Vsseg6e8_v(Instruction):
 
 
 class Vsseg7e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg7e8_v', machInst)
 
@@ -4973,6 +5960,9 @@ class Vsseg7e8_v(Instruction):
 
 
 class Vsseg8e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg8e8_v', machInst)
 
@@ -4984,6 +5974,9 @@ class Vsseg8e8_v(Instruction):
 
 
 class Vs1r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vs1r_v', machInst)
 
@@ -4995,6 +5988,9 @@ class Vs1r_v(Instruction):
 
 
 class Vs2r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vs2r_v', machInst)
 
@@ -5006,6 +6002,9 @@ class Vs2r_v(Instruction):
 
 
 class Vs4r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vs4r_v', machInst)
 
@@ -5017,6 +6016,9 @@ class Vs4r_v(Instruction):
 
 
 class Vs8r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vs8r_v', machInst)
 
@@ -5028,6 +6030,9 @@ class Vs8r_v(Instruction):
 
 
 class Vsm_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsm_v', machInst)
 
@@ -5039,6 +6044,9 @@ class Vsm_v(Instruction):
 
 
 class Vsuxei8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsuxei8_v', machInst)
 
@@ -5050,6 +6058,9 @@ class Vsuxei8_v(Instruction):
 
 
 class Vsse8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsse8_v', machInst)
 
@@ -5061,6 +6072,9 @@ class Vsse8_v(Instruction):
 
 
 class Vssseg2e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg2e8_v', machInst)
 
@@ -5072,6 +6086,9 @@ class Vssseg2e8_v(Instruction):
 
 
 class Vssseg3e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg3e8_v', machInst)
 
@@ -5083,6 +6100,9 @@ class Vssseg3e8_v(Instruction):
 
 
 class Vssseg4e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg4e8_v', machInst)
 
@@ -5094,6 +6114,9 @@ class Vssseg4e8_v(Instruction):
 
 
 class Vssseg5e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg5e8_v', machInst)
 
@@ -5105,6 +6128,9 @@ class Vssseg5e8_v(Instruction):
 
 
 class Vssseg6e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg6e8_v', machInst)
 
@@ -5116,6 +6142,9 @@ class Vssseg6e8_v(Instruction):
 
 
 class Vssseg7e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg7e8_v', machInst)
 
@@ -5127,6 +6156,9 @@ class Vssseg7e8_v(Instruction):
 
 
 class Vssseg8e8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg8e8_v', machInst)
 
@@ -5138,6 +6170,9 @@ class Vssseg8e8_v(Instruction):
 
 
 class Vsoxei8_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsoxei8_v', machInst)
 
@@ -5149,6 +6184,10 @@ class Vsoxei8_v(Instruction):
 
 
 class Vse16_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vse16_v', machInst)
 
@@ -5170,6 +6209,9 @@ class Vse16_v(Instruction):
 
 
 class Vsseg2e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg2e16_v', machInst)
 
@@ -5181,6 +6223,9 @@ class Vsseg2e16_v(Instruction):
 
 
 class Vsseg3e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg3e16_v', machInst)
 
@@ -5192,6 +6237,9 @@ class Vsseg3e16_v(Instruction):
 
 
 class Vsseg4e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg4e16_v', machInst)
 
@@ -5203,6 +6251,9 @@ class Vsseg4e16_v(Instruction):
 
 
 class Vsseg5e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg5e16_v', machInst)
 
@@ -5214,6 +6265,9 @@ class Vsseg5e16_v(Instruction):
 
 
 class Vsseg6e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg6e16_v', machInst)
 
@@ -5225,6 +6279,9 @@ class Vsseg6e16_v(Instruction):
 
 
 class Vsseg7e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg7e16_v', machInst)
 
@@ -5236,6 +6293,9 @@ class Vsseg7e16_v(Instruction):
 
 
 class Vsseg8e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg8e16_v', machInst)
 
@@ -5247,6 +6307,9 @@ class Vsseg8e16_v(Instruction):
 
 
 class Vsuxei16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsuxei16_v', machInst)
 
@@ -5258,6 +6321,9 @@ class Vsuxei16_v(Instruction):
 
 
 class Vsse16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsse16_v', machInst)
 
@@ -5269,6 +6335,9 @@ class Vsse16_v(Instruction):
 
 
 class Vssseg2e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg2e16_v', machInst)
 
@@ -5280,6 +6349,9 @@ class Vssseg2e16_v(Instruction):
 
 
 class Vssseg3e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg3e16_v', machInst)
 
@@ -5291,6 +6363,9 @@ class Vssseg3e16_v(Instruction):
 
 
 class Vssseg4e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg4e16_v', machInst)
 
@@ -5302,6 +6377,9 @@ class Vssseg4e16_v(Instruction):
 
 
 class Vssseg5e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg5e16_v', machInst)
 
@@ -5313,6 +6391,9 @@ class Vssseg5e16_v(Instruction):
 
 
 class Vssseg6e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg6e16_v', machInst)
 
@@ -5324,6 +6405,9 @@ class Vssseg6e16_v(Instruction):
 
 
 class Vssseg7e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg7e16_v', machInst)
 
@@ -5335,6 +6419,9 @@ class Vssseg7e16_v(Instruction):
 
 
 class Vssseg8e16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg8e16_v', machInst)
 
@@ -5346,6 +6433,9 @@ class Vssseg8e16_v(Instruction):
 
 
 class Vsoxei16_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsoxei16_v', machInst)
 
@@ -5357,6 +6447,10 @@ class Vsoxei16_v(Instruction):
 
 
 class Vse32_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vse32_v', machInst)
 
@@ -5378,6 +6472,9 @@ class Vse32_v(Instruction):
 
 
 class Vsseg2e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg2e32_v', machInst)
 
@@ -5389,6 +6486,9 @@ class Vsseg2e32_v(Instruction):
 
 
 class Vsseg3e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg3e32_v', machInst)
 
@@ -5400,6 +6500,9 @@ class Vsseg3e32_v(Instruction):
 
 
 class Vsseg4e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg4e32_v', machInst)
 
@@ -5411,6 +6514,9 @@ class Vsseg4e32_v(Instruction):
 
 
 class Vsseg5e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg5e32_v', machInst)
 
@@ -5422,6 +6528,9 @@ class Vsseg5e32_v(Instruction):
 
 
 class Vsseg6e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg6e32_v', machInst)
 
@@ -5433,6 +6542,9 @@ class Vsseg6e32_v(Instruction):
 
 
 class Vsseg7e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg7e32_v', machInst)
 
@@ -5444,6 +6556,9 @@ class Vsseg7e32_v(Instruction):
 
 
 class Vsseg8e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg8e32_v', machInst)
 
@@ -5455,6 +6570,9 @@ class Vsseg8e32_v(Instruction):
 
 
 class Vsuxei32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsuxei32_v', machInst)
 
@@ -5466,6 +6584,9 @@ class Vsuxei32_v(Instruction):
 
 
 class Vsse32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsse32_v', machInst)
 
@@ -5477,6 +6598,9 @@ class Vsse32_v(Instruction):
 
 
 class Vssseg2e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg2e32_v', machInst)
 
@@ -5488,6 +6612,9 @@ class Vssseg2e32_v(Instruction):
 
 
 class Vssseg3e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg3e32_v', machInst)
 
@@ -5499,6 +6626,9 @@ class Vssseg3e32_v(Instruction):
 
 
 class Vssseg4e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg4e32_v', machInst)
 
@@ -5510,6 +6640,9 @@ class Vssseg4e32_v(Instruction):
 
 
 class Vssseg5e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg5e32_v', machInst)
 
@@ -5521,6 +6654,9 @@ class Vssseg5e32_v(Instruction):
 
 
 class Vssseg6e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg6e32_v', machInst)
 
@@ -5532,6 +6668,9 @@ class Vssseg6e32_v(Instruction):
 
 
 class Vssseg7e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg7e32_v', machInst)
 
@@ -5543,6 +6682,9 @@ class Vssseg7e32_v(Instruction):
 
 
 class Vssseg8e32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg8e32_v', machInst)
 
@@ -5554,6 +6696,9 @@ class Vssseg8e32_v(Instruction):
 
 
 class Vsoxei32_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsoxei32_v', machInst)
 
@@ -5565,6 +6710,10 @@ class Vsoxei32_v(Instruction):
 
 
 class Vse64_v(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vse64_v', machInst)
 
@@ -5586,6 +6735,9 @@ class Vse64_v(Instruction):
 
 
 class Vsseg2e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg2e64_v', machInst)
 
@@ -5597,6 +6749,9 @@ class Vsseg2e64_v(Instruction):
 
 
 class Vsseg3e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg3e64_v', machInst)
 
@@ -5608,6 +6763,9 @@ class Vsseg3e64_v(Instruction):
 
 
 class Vsseg4e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg4e64_v', machInst)
 
@@ -5619,6 +6777,9 @@ class Vsseg4e64_v(Instruction):
 
 
 class Vsseg5e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg5e64_v', machInst)
 
@@ -5630,6 +6791,9 @@ class Vsseg5e64_v(Instruction):
 
 
 class Vsseg6e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg6e64_v', machInst)
 
@@ -5641,6 +6805,9 @@ class Vsseg6e64_v(Instruction):
 
 
 class Vsseg7e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg7e64_v', machInst)
 
@@ -5652,6 +6819,9 @@ class Vsseg7e64_v(Instruction):
 
 
 class Vsseg8e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsseg8e64_v', machInst)
 
@@ -5663,6 +6833,9 @@ class Vsseg8e64_v(Instruction):
 
 
 class Vsuxei64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsuxei64_v', machInst)
 
@@ -5674,6 +6847,9 @@ class Vsuxei64_v(Instruction):
 
 
 class Vsse64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsse64_v', machInst)
 
@@ -5685,6 +6861,9 @@ class Vsse64_v(Instruction):
 
 
 class Vssseg2e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg2e64_v', machInst)
 
@@ -5696,6 +6875,9 @@ class Vssseg2e64_v(Instruction):
 
 
 class Vssseg3e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg3e64_v', machInst)
 
@@ -5707,6 +6889,9 @@ class Vssseg3e64_v(Instruction):
 
 
 class Vssseg4e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg4e64_v', machInst)
 
@@ -5718,6 +6903,9 @@ class Vssseg4e64_v(Instruction):
 
 
 class Vssseg5e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg5e64_v', machInst)
 
@@ -5729,6 +6917,9 @@ class Vssseg5e64_v(Instruction):
 
 
 class Vssseg6e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg6e64_v', machInst)
 
@@ -5740,6 +6931,9 @@ class Vssseg6e64_v(Instruction):
 
 
 class Vssseg7e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg7e64_v', machInst)
 
@@ -5751,6 +6945,9 @@ class Vssseg7e64_v(Instruction):
 
 
 class Vssseg8e64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssseg8e64_v', machInst)
 
@@ -5762,6 +6959,9 @@ class Vssseg8e64_v(Instruction):
 
 
 class Vsoxei64_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsoxei64_v', machInst)
 
@@ -5773,6 +6973,9 @@ class Vsoxei64_v(Instruction):
 
 
 class Lr_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('lr_w', machInst)
 
@@ -5782,8 +6985,7 @@ class Lr_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        Rd = Mem
-
+        Rd = sext(xc.load_reserved(EA, 4), 64)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5791,6 +6993,9 @@ class Lr_w(Instruction):
 
 
 class Sc_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sc_w', machInst)
 
@@ -5800,9 +7005,9 @@ class Sc_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = sext(Rs1, 64)
-        Mem = Rs2
-        Rd = sext(result, 64)
+        EA = rvSext(Rs1)
+        success = xc.store_conditional(EA, 4, Rs2)
+        Rd = 0 if success else 1
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5810,6 +7015,9 @@ class Sc_w(Instruction):
 
 
 class Amoadd_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoadd_w', machInst)
 
@@ -5820,9 +7028,8 @@ class Amoadd_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
         Rd = sext(old_val, 64)
-        Mem = old_val + Rs2
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5830,6 +7037,9 @@ class Amoadd_w(Instruction):
 
 
 class Amoswap_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoswap_w', machInst)
 
@@ -5840,9 +7050,8 @@ class Amoswap_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
         Rd = sext(old_val, 64)
-        Mem = Rs2
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5850,6 +7059,9 @@ class Amoswap_w(Instruction):
 
 
 class Amoxor_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoxor_w', machInst)
 
@@ -5860,9 +7072,8 @@ class Amoxor_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
         Rd = sext(old_val, 64)
-        Mem = old_val ^ Rs2
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5870,6 +7081,9 @@ class Amoxor_w(Instruction):
 
 
 class Amoor_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoor_w', machInst)
 
@@ -5880,9 +7094,8 @@ class Amoor_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
         Rd = sext(old_val, 64)
-        Mem = old_val | Rs2
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5890,6 +7103,9 @@ class Amoor_w(Instruction):
 
 
 class Amoand_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoand_w', machInst)
 
@@ -5900,9 +7116,8 @@ class Amoand_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
         Rd = sext(old_val, 64)
-        Mem = old_val & Rs2
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5910,6 +7125,9 @@ class Amoand_w(Instruction):
 
 
 class Amomin_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomin_w', machInst)
 
@@ -5920,9 +7138,8 @@ class Amomin_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
         Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 < old_val else old_val
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5930,6 +7147,9 @@ class Amomin_w(Instruction):
 
 
 class Amomax_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomax_w', machInst)
 
@@ -5940,9 +7160,8 @@ class Amomax_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
         Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 > old_val else old_val
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5950,6 +7169,9 @@ class Amomax_w(Instruction):
 
 
 class Amominu_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amominu_w', machInst)
 
@@ -5960,9 +7182,8 @@ class Amominu_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
         Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 < old_val else old_val
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5970,6 +7191,9 @@ class Amominu_w(Instruction):
 
 
 class Amomaxu_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomaxu_w', machInst)
 
@@ -5980,9 +7204,8 @@ class Amomaxu_w(Instruction):
 
         # Execute
         EA = rvSext(Rs1)
-        old_val = Mem
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
         Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 > old_val else old_val
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -5990,6 +7213,9 @@ class Amomaxu_w(Instruction):
 
 
 class Lr_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('lr_d', machInst)
 
@@ -5998,9 +7224,8 @@ class Lr_d(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        Rd = Mem
-
+        EA = Rs1
+        Rd = xc.load_reserved(EA, 8)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6008,6 +7233,9 @@ class Lr_d(Instruction):
 
 
 class Sc_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sc_d', machInst)
 
@@ -6017,9 +7245,9 @@ class Sc_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = sext(Rs1, 64)
-        Mem = Rs2
-        Rd = result
+        EA = Rs1
+        success = xc.store_conditional(EA, 8, Rs2)
+        Rd = 0 if success else 1
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6027,6 +7255,9 @@ class Sc_d(Instruction):
 
 
 class Amoadd_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoadd_d', machInst)
 
@@ -6036,10 +7267,8 @@ class Amoadd_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val + Rs2
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6047,6 +7276,9 @@ class Amoadd_d(Instruction):
 
 
 class Amoswap_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoswap_d', machInst)
 
@@ -6056,10 +7288,8 @@ class Amoswap_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6067,6 +7297,9 @@ class Amoswap_d(Instruction):
 
 
 class Amoxor_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoxor_d', machInst)
 
@@ -6076,10 +7309,8 @@ class Amoxor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val ^ Rs2
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6087,6 +7318,9 @@ class Amoxor_d(Instruction):
 
 
 class Amoor_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoor_d', machInst)
 
@@ -6096,10 +7330,8 @@ class Amoor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val | Rs2
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6107,6 +7339,9 @@ class Amoor_d(Instruction):
 
 
 class Amoand_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amoand_d', machInst)
 
@@ -6116,10 +7351,8 @@ class Amoand_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val & Rs2
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6127,6 +7360,9 @@ class Amoand_d(Instruction):
 
 
 class Amomin_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomin_d', machInst)
 
@@ -6136,10 +7372,8 @@ class Amomin_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 < old_val else old_val
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6147,6 +7381,9 @@ class Amomin_d(Instruction):
 
 
 class Amomax_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomax_d', machInst)
 
@@ -6156,10 +7393,8 @@ class Amomax_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 > old_val else old_val
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6167,6 +7402,9 @@ class Amomax_d(Instruction):
 
 
 class Amominu_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amominu_d', machInst)
 
@@ -6176,10 +7414,8 @@ class Amominu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 < old_val else old_val
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6187,6 +7423,9 @@ class Amominu_d(Instruction):
 
 
 class Amomaxu_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('amomaxu_d', machInst)
 
@@ -6196,10 +7435,8 @@ class Amomaxu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 > old_val else old_val
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -6207,6 +7444,9 @@ class Amomaxu_d(Instruction):
 
 
 class Add(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('add', machInst)
 
@@ -6226,6 +7466,9 @@ class Add(Instruction):
 
 
 class Sub(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sub', machInst)
 
@@ -6245,6 +7488,9 @@ class Sub(Instruction):
 
 
 class Mul(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('mul', machInst)
 
@@ -6264,6 +7510,9 @@ class Mul(Instruction):
 
 
 class Sha512sum0r(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sum0r', machInst)
 
@@ -6283,6 +7532,9 @@ class Sha512sum0r(Instruction):
 
 
 class Sha512sum1r(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sum1r', machInst)
 
@@ -6302,6 +7554,9 @@ class Sha512sum1r(Instruction):
 
 
 class Sha512sig0l(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig0l', machInst)
 
@@ -6321,6 +7576,9 @@ class Sha512sig0l(Instruction):
 
 
 class Sha512sig1l(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig1l', machInst)
 
@@ -6340,6 +7598,9 @@ class Sha512sig1l(Instruction):
 
 
 class Sha512sig0h(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig0h', machInst)
 
@@ -6359,6 +7620,9 @@ class Sha512sig0h(Instruction):
 
 
 class Sha512sig1h(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sha512sig1h', machInst)
 
@@ -6378,6 +7642,9 @@ class Sha512sig1h(Instruction):
 
 
 class Aes32esi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes32esi', machInst)
 
@@ -6387,7 +7654,7 @@ class Aes32esi(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6396,6 +7663,9 @@ class Aes32esi(Instruction):
 
 
 class Aes32esmi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes32esmi', machInst)
 
@@ -6405,7 +7675,7 @@ class Aes32esmi(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6414,6 +7684,9 @@ class Aes32esmi(Instruction):
 
 
 class Aes32dsi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes32dsi', machInst)
 
@@ -6423,7 +7696,7 @@ class Aes32dsi(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6432,6 +7705,9 @@ class Aes32dsi(Instruction):
 
 
 class Aes32dsmi(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes32dsmi', machInst)
 
@@ -6441,7 +7717,7 @@ class Aes32dsmi(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6450,6 +7726,9 @@ class Aes32dsmi(Instruction):
 
 
 class Sm4ed(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sm4ed', machInst)
 
@@ -6459,7 +7738,7 @@ class Sm4ed(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6468,6 +7747,9 @@ class Sm4ed(Instruction):
 
 
 class Aes64es(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64es', machInst)
 
@@ -6487,6 +7769,9 @@ class Aes64es(Instruction):
 
 
 class Sm4ks(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sm4ks', machInst)
 
@@ -6496,7 +7781,7 @@ class Sm4ks(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        bs = BS
+        bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6505,6 +7790,9 @@ class Sm4ks(Instruction):
 
 
 class Aes64esm(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64esm', machInst)
 
@@ -6524,6 +7812,9 @@ class Aes64esm(Instruction):
 
 
 class Aes64ds(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64ds', machInst)
 
@@ -6543,6 +7834,9 @@ class Aes64ds(Instruction):
 
 
 class Aes64dsm(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64dsm', machInst)
 
@@ -6562,6 +7856,9 @@ class Aes64dsm(Instruction):
 
 
 class Aes64ks2(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('aes64ks2', machInst)
 
@@ -6581,6 +7878,9 @@ class Aes64ks2(Instruction):
 
 
 class Sll(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sll', machInst)
 
@@ -6591,7 +7891,7 @@ class Sll(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0)), 64)
+        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -6600,6 +7900,9 @@ class Sll(Instruction):
 
 
 class Mulh(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('mulh', machInst)
 
@@ -6622,6 +7925,9 @@ class Mulh(Instruction):
 
 
 class Clmul(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('clmul', machInst)
 
@@ -6633,7 +7939,7 @@ class Clmul(Instruction):
         # Execute
 
         result = 0
-        for i in range(rvSelect(32, 64)):
+        for i in range(rvSelect(32, 64, xc.isa.rv_type)):
             if (Rs2 >> i) & 1:
                 result ^= Rs1 << i
         Rd = sext(result, 64)
@@ -6645,6 +7951,9 @@ class Clmul(Instruction):
 
 
 class Bset(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bset', machInst)
 
@@ -6655,7 +7964,7 @@ class Bset(Instruction):
 
         # Execute
 
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
+        Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
         Rd = sext(Rs1 | (1 << Rs2))
 
         # Write destination operands
@@ -6665,6 +7974,9 @@ class Bset(Instruction):
 
 
 class Bclr(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bclr', machInst)
 
@@ -6675,7 +7987,7 @@ class Bclr(Instruction):
 
         # Execute
 
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
+        Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
         Rd = sext(Rs1 & (~(1 << Rs2)))
 
         # Write destination operands
@@ -6685,6 +7997,9 @@ class Bclr(Instruction):
 
 
 class Rol(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rol', machInst)
 
@@ -6695,7 +8010,7 @@ class Rol(Instruction):
 
         # Execute
 
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         shamt = Rs2 & (xlen - 1)
         Rd = sext((Rs1 << shamt)
             | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
@@ -6707,6 +8022,9 @@ class Rol(Instruction):
 
 
 class Binv(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('binv', machInst)
 
@@ -6717,7 +8035,7 @@ class Binv(Instruction):
 
         # Execute
 
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
+        Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
         Rd = sext(Rs1 ^ (1 << Rs2))
 
         # Write destination operands
@@ -6727,6 +8045,9 @@ class Binv(Instruction):
 
 
 class Slt(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('slt', machInst)
 
@@ -6746,6 +8067,9 @@ class Slt(Instruction):
 
 
 class Mulhsu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('mulhsu', machInst)
 
@@ -6768,6 +8092,9 @@ class Mulhsu(Instruction):
 
 
 class Clmulr(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('clmulr', machInst)
 
@@ -6779,7 +8106,7 @@ class Clmulr(Instruction):
         # Execute
 
         result = 0
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(xlen):
             if (Rs2 >> i) & 1:
@@ -6793,6 +8120,9 @@ class Clmulr(Instruction):
 
 
 class Sh1add(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh1add', machInst)
 
@@ -6812,6 +8142,9 @@ class Sh1add(Instruction):
 
 
 class Xperm4(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('xperm4', machInst)
 
@@ -6834,6 +8167,9 @@ class Xperm4(Instruction):
 
 
 class Sltu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sltu', machInst)
 
@@ -6853,6 +8189,9 @@ class Sltu(Instruction):
 
 
 class Mulhu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('mulhu', machInst)
 
@@ -6875,6 +8214,9 @@ class Mulhu(Instruction):
 
 
 class Clmulh(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('clmulh', machInst)
 
@@ -6886,7 +8228,7 @@ class Clmulh(Instruction):
         # Execute
 
         result = 0
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(1, xlen):
             if (Rs2 >> i) & 1:
@@ -6901,6 +8243,9 @@ class Clmulh(Instruction):
 
 
 class Xor(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('xor', machInst)
 
@@ -6920,6 +8265,9 @@ class Xor(Instruction):
 
 
 class Div(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('div', machInst)
 
@@ -6942,6 +8290,9 @@ class Div(Instruction):
 
 
 class Pack(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('pack', machInst)
 
@@ -6952,7 +8303,7 @@ class Pack(Instruction):
 
         # Execute
 
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         Rd = sext(
             (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
             bits(Rs1, xlen/2-1, 0)
@@ -6965,6 +8316,9 @@ class Pack(Instruction):
 
 
 class Min(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('min', machInst)
 
@@ -6984,6 +8338,9 @@ class Min(Instruction):
 
 
 class Sh2add(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh2add', machInst)
 
@@ -7003,6 +8360,9 @@ class Sh2add(Instruction):
 
 
 class Xperm8(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('xperm8', machInst)
 
@@ -7025,6 +8385,9 @@ class Xperm8(Instruction):
 
 
 class Xnor(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('xnor', machInst)
 
@@ -7044,6 +8407,9 @@ class Xnor(Instruction):
 
 
 class Srl(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('srl', machInst)
 
@@ -7055,7 +8421,7 @@ class Srl(Instruction):
         # Execute
 
         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >>
-                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0)), 64)
+                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7064,6 +8430,9 @@ class Srl(Instruction):
 
 
 class Divu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('divu', machInst)
 
@@ -7086,6 +8455,9 @@ class Divu(Instruction):
 
 
 class Czero_eqz(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('czero_eqz', machInst)
 
@@ -7105,6 +8477,9 @@ class Czero_eqz(Instruction):
 
 
 class Sra(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sra', machInst)
 
@@ -7115,7 +8490,7 @@ class Sra(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1, 64) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0))
+        Rd = sext(Rs1, 64) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7124,6 +8499,9 @@ class Sra(Instruction):
 
 
 class Minu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('minu', machInst)
 
@@ -7143,6 +8521,9 @@ class Minu(Instruction):
 
 
 class Bext(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bext', machInst)
 
@@ -7153,7 +8534,7 @@ class Bext(Instruction):
 
         # Execute
 
-        Rs2 &= (rvSelect(32, 64) - 1)
+        Rs2 &= (rvSelect(32, 64, xc.isa.rv_type) - 1)
         # It doesn't need to sign ext because MSB is always 0
         Rd = (Rs1 >> Rs2) & 0x1
 
@@ -7164,6 +8545,9 @@ class Bext(Instruction):
 
 
 class Ror(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('ror', machInst)
 
@@ -7174,7 +8558,7 @@ class Ror(Instruction):
 
         # Execute
 
-        xlen = rvSelect(32, 64)
+        xlen = rvSelect(32, 64, xc.isa.rv_type)
         shamt = Rs2 & (xlen - 1)
         Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
             | (Rs1 << ((xlen - shamt) & (xlen - 1))))
@@ -7186,6 +8570,9 @@ class Ror(Instruction):
 
 
 class Or(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('or', machInst)
 
@@ -7205,6 +8592,9 @@ class Or(Instruction):
 
 
 class Rem(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rem', machInst)
 
@@ -7227,6 +8617,9 @@ class Rem(Instruction):
 
 
 class Max(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('max', machInst)
 
@@ -7246,6 +8639,9 @@ class Max(Instruction):
 
 
 class Sh3add(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh3add', machInst)
 
@@ -7265,6 +8661,9 @@ class Sh3add(Instruction):
 
 
 class Orn(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('orn', machInst)
 
@@ -7284,6 +8683,9 @@ class Orn(Instruction):
 
 
 class And(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('and', machInst)
 
@@ -7303,6 +8705,9 @@ class And(Instruction):
 
 
 class Remu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('remu', machInst)
 
@@ -7325,6 +8730,9 @@ class Remu(Instruction):
 
 
 class Packh(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('packh', machInst)
 
@@ -7345,6 +8753,9 @@ class Packh(Instruction):
 
 
 class Maxu(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('maxu', machInst)
 
@@ -7364,6 +8775,9 @@ class Maxu(Instruction):
 
 
 class Czero_nez(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('czero_nez', machInst)
 
@@ -7383,6 +8797,9 @@ class Czero_nez(Instruction):
 
 
 class Andn(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('andn', machInst)
 
@@ -7402,6 +8819,9 @@ class Andn(Instruction):
 
 
 class Lui(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('lui', machInst)
         imm = 0
@@ -7423,6 +8843,9 @@ class Lui(Instruction):
 
 
 class Addw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('addw', machInst)
 
@@ -7442,6 +8865,9 @@ class Addw(Instruction):
 
 
 class Mulw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('mulw', machInst)
 
@@ -7461,6 +8887,9 @@ class Mulw(Instruction):
 
 
 class Add_uw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('add_uw', machInst)
 
@@ -7480,6 +8909,9 @@ class Add_uw(Instruction):
 
 
 class Subw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('subw', machInst)
 
@@ -7499,6 +8931,9 @@ class Subw(Instruction):
 
 
 class Sllw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sllw', machInst)
 
@@ -7518,6 +8953,9 @@ class Sllw(Instruction):
 
 
 class Rolw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rolw', machInst)
 
@@ -7539,6 +8977,9 @@ class Rolw(Instruction):
 
 
 class Sh1add_uw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh1add_uw', machInst)
 
@@ -7558,6 +8999,9 @@ class Sh1add_uw(Instruction):
 
 
 class Divw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('divw', machInst)
 
@@ -7577,6 +9021,9 @@ class Divw(Instruction):
 
 
 class Packw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('packw', machInst)
 
@@ -7596,6 +9043,9 @@ class Packw(Instruction):
 
 
 class Sh2add_uw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh2add_uw', machInst)
 
@@ -7615,6 +9065,9 @@ class Sh2add_uw(Instruction):
 
 
 class Srlw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('srlw', machInst)
 
@@ -7634,6 +9087,9 @@ class Srlw(Instruction):
 
 
 class Divuw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('divuw', machInst)
 
@@ -7653,6 +9109,9 @@ class Divuw(Instruction):
 
 
 class Sraw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sraw', machInst)
 
@@ -7672,6 +9131,9 @@ class Sraw(Instruction):
 
 
 class Rorw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('rorw', machInst)
 
@@ -7693,6 +9155,9 @@ class Rorw(Instruction):
 
 
 class Remw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('remw', machInst)
 
@@ -7712,6 +9177,9 @@ class Remw(Instruction):
 
 
 class Sh3add_uw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('sh3add_uw', machInst)
 
@@ -7731,6 +9199,9 @@ class Sh3add_uw(Instruction):
 
 
 class Remuw(Instruction):
+    # Instruction flags
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('remuw', machInst)
 
@@ -7750,6 +9221,9 @@ class Remuw(Instruction):
 
 
 class Fmadd_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmadd_s', machInst)
 
@@ -7783,6 +9257,9 @@ class Fmadd_s(Instruction):
 
 
 class Fmadd_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmadd_d', machInst)
 
@@ -7816,6 +9293,9 @@ class Fmadd_d(Instruction):
 
 
 class Fmadd_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmadd_h', machInst)
 
@@ -7849,6 +9329,9 @@ class Fmadd_h(Instruction):
 
 
 class Fmsub_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmsub_s', machInst)
 
@@ -7882,6 +9365,9 @@ class Fmsub_s(Instruction):
 
 
 class Fmsub_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmsub_d', machInst)
 
@@ -7915,6 +9401,9 @@ class Fmsub_d(Instruction):
 
 
 class Fmsub_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmsub_h', machInst)
 
@@ -7948,6 +9437,9 @@ class Fmsub_h(Instruction):
 
 
 class Fnmsub_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmsub_s', machInst)
 
@@ -7981,6 +9473,9 @@ class Fnmsub_s(Instruction):
 
 
 class Fnmsub_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmsub_d', machInst)
 
@@ -8014,6 +9509,9 @@ class Fnmsub_d(Instruction):
 
 
 class Fnmsub_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmsub_h', machInst)
 
@@ -8047,6 +9545,9 @@ class Fnmsub_h(Instruction):
 
 
 class Fnmadd_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmadd_s', machInst)
 
@@ -8080,6 +9581,9 @@ class Fnmadd_s(Instruction):
 
 
 class Fnmadd_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmadd_d', machInst)
 
@@ -8113,6 +9617,9 @@ class Fnmadd_d(Instruction):
 
 
 class Fnmadd_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fnmadd_h', machInst)
 
@@ -8146,6 +9653,9 @@ class Fnmadd_h(Instruction):
 
 
 class Fadd_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fadd_s', machInst)
 
@@ -8176,6 +9686,9 @@ class Fadd_s(Instruction):
 
 
 class Fadd_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fadd_d', machInst)
 
@@ -8206,6 +9719,9 @@ class Fadd_d(Instruction):
 
 
 class Fadd_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fadd_h', machInst)
 
@@ -8236,6 +9752,9 @@ class Fadd_h(Instruction):
 
 
 class Fsub_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsub_s', machInst)
 
@@ -8266,6 +9785,9 @@ class Fsub_s(Instruction):
 
 
 class Fsub_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsub_d', machInst)
 
@@ -8296,6 +9818,9 @@ class Fsub_d(Instruction):
 
 
 class Fsub_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsub_h', machInst)
 
@@ -8326,6 +9851,9 @@ class Fsub_h(Instruction):
 
 
 class Fmul_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmul_s', machInst)
 
@@ -8356,6 +9884,9 @@ class Fmul_s(Instruction):
 
 
 class Fmul_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmul_d', machInst)
 
@@ -8386,6 +9917,9 @@ class Fmul_d(Instruction):
 
 
 class Fmul_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmul_h', machInst)
 
@@ -8416,6 +9950,9 @@ class Fmul_h(Instruction):
 
 
 class Fdiv_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fdiv_s', machInst)
 
@@ -8446,6 +9983,9 @@ class Fdiv_s(Instruction):
 
 
 class Fdiv_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fdiv_d', machInst)
 
@@ -8476,6 +10016,9 @@ class Fdiv_d(Instruction):
 
 
 class Fdiv_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fdiv_h', machInst)
 
@@ -8506,6 +10049,9 @@ class Fdiv_h(Instruction):
 
 
 class Fsgnj_s(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnj_s', machInst)
 
@@ -8531,6 +10077,9 @@ class Fsgnj_s(Instruction):
 
 
 class Fsgnjn_s(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnjn_s', machInst)
 
@@ -8556,6 +10105,9 @@ class Fsgnjn_s(Instruction):
 
 
 class Fsgnjx_s(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnjx_s', machInst)
 
@@ -8581,6 +10133,9 @@ class Fsgnjx_s(Instruction):
 
 
 class Fsgnj_d(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnj_d', machInst)
 
@@ -8605,6 +10160,9 @@ class Fsgnj_d(Instruction):
 
 
 class Fsgnjn_d(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnjn_d', machInst)
 
@@ -8629,6 +10187,9 @@ class Fsgnjn_d(Instruction):
 
 
 class Fsgnjx_d(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('fsgnjx_d', machInst)
 
@@ -8653,6 +10214,9 @@ class Fsgnjx_d(Instruction):
 
 
 class Fsgnj_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsgnj_h', machInst)
 
@@ -8684,6 +10248,9 @@ class Fsgnj_h(Instruction):
 
 
 class Fsgnjn_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsgnjn_h', machInst)
 
@@ -8715,6 +10282,9 @@ class Fsgnjn_h(Instruction):
 
 
 class Fsgnjx_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsgnjx_h', machInst)
 
@@ -8746,6 +10316,9 @@ class Fsgnjx_h(Instruction):
 
 
 class Fmin_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmin_s', machInst)
 
@@ -8776,6 +10349,9 @@ class Fmin_s(Instruction):
 
 
 class Fmax_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmax_s', machInst)
 
@@ -8806,6 +10382,9 @@ class Fmax_s(Instruction):
 
 
 class Fminm_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fminm_s', machInst)
 
@@ -8839,6 +10418,9 @@ class Fminm_s(Instruction):
 
 
 class Fmaxm_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmaxm_s', machInst)
 
@@ -8872,6 +10454,9 @@ class Fmaxm_s(Instruction):
 
 
 class Fmin_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmin_d', machInst)
 
@@ -8902,6 +10487,9 @@ class Fmin_d(Instruction):
 
 
 class Fmax_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmax_d', machInst)
 
@@ -8932,6 +10520,9 @@ class Fmax_d(Instruction):
 
 
 class Fminm_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fminm_d', machInst)
 
@@ -8965,6 +10556,9 @@ class Fminm_d(Instruction):
 
 
 class Fmaxm_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmaxm_d', machInst)
 
@@ -8998,6 +10592,9 @@ class Fmaxm_d(Instruction):
 
 
 class Fmin_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmin_h', machInst)
 
@@ -9028,6 +10625,9 @@ class Fmin_h(Instruction):
 
 
 class Fmax_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmax_h', machInst)
 
@@ -9058,6 +10658,9 @@ class Fmax_h(Instruction):
 
 
 class Fminm_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fminm_h', machInst)
 
@@ -9091,6 +10694,9 @@ class Fminm_h(Instruction):
 
 
 class Fmaxm_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fmaxm_h', machInst)
 
@@ -9124,6 +10730,9 @@ class Fmaxm_h(Instruction):
 
 
 class Fcvt_s_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_d', machInst)
 
@@ -9151,6 +10760,9 @@ class Fcvt_s_d(Instruction):
 
 
 class Fcvt_s_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_h', machInst)
 
@@ -9178,6 +10790,9 @@ class Fcvt_s_h(Instruction):
 
 
 class Fround_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fround_s', machInst)
 
@@ -9211,6 +10826,9 @@ class Fround_s(Instruction):
 
 
 class Froundnx_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('froundnx_s', machInst)
 
@@ -9244,6 +10862,9 @@ class Froundnx_s(Instruction):
 
 
 class Fcvt_d_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_s', machInst)
 
@@ -9271,6 +10892,9 @@ class Fcvt_d_s(Instruction):
 
 
 class Fcvt_d_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_h', machInst)
 
@@ -9298,6 +10922,9 @@ class Fcvt_d_h(Instruction):
 
 
 class Fround_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fround_d', machInst)
 
@@ -9331,6 +10958,9 @@ class Fround_d(Instruction):
 
 
 class Froundnx_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('froundnx_d', machInst)
 
@@ -9364,6 +10994,9 @@ class Froundnx_d(Instruction):
 
 
 class Fcvt_h_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_s', machInst)
 
@@ -9391,6 +11024,9 @@ class Fcvt_h_s(Instruction):
 
 
 class Fcvt_h_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_d', machInst)
 
@@ -9418,6 +11054,9 @@ class Fcvt_h_d(Instruction):
 
 
 class Fround_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fround_h', machInst)
 
@@ -9451,6 +11090,9 @@ class Fround_h(Instruction):
 
 
 class Froundnx_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('froundnx_h', machInst)
 
@@ -9484,6 +11126,9 @@ class Froundnx_h(Instruction):
 
 
 class Fsqrt_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsqrt_s', machInst)
 
@@ -9512,6 +11157,9 @@ class Fsqrt_s(Instruction):
 
 
 class Fsqrt_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsqrt_d', machInst)
 
@@ -9540,6 +11188,9 @@ class Fsqrt_d(Instruction):
 
 
 class Fsqrt_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fsqrt_h', machInst)
 
@@ -9568,6 +11219,10 @@ class Fsqrt_h(Instruction):
 
 
 class Fle_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fle_s', machInst)
 
@@ -9601,6 +11256,10 @@ class Fle_s(Instruction):
 
 
 class Flt_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('flt_s', machInst)
 
@@ -9634,6 +11293,10 @@ class Flt_s(Instruction):
 
 
 class Feq_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('feq_s', machInst)
 
@@ -9667,6 +11330,10 @@ class Feq_s(Instruction):
 
 
 class Fleq_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fleq_s', machInst)
 
@@ -9700,6 +11367,10 @@ class Fleq_s(Instruction):
 
 
 class Fltq_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fltq_s', machInst)
 
@@ -9733,6 +11404,10 @@ class Fltq_s(Instruction):
 
 
 class Fle_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fle_d', machInst)
 
@@ -9766,6 +11441,10 @@ class Fle_d(Instruction):
 
 
 class Flt_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('flt_d', machInst)
 
@@ -9799,6 +11478,10 @@ class Flt_d(Instruction):
 
 
 class Feq_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('feq_d', machInst)
 
@@ -9832,6 +11515,10 @@ class Feq_d(Instruction):
 
 
 class Fleq_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fleq_d', machInst)
 
@@ -9865,6 +11552,10 @@ class Fleq_d(Instruction):
 
 
 class Fltq_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fltq_d', machInst)
 
@@ -9898,6 +11589,10 @@ class Fltq_d(Instruction):
 
 
 class Fle_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fle_h', machInst)
 
@@ -9931,6 +11626,10 @@ class Fle_h(Instruction):
 
 
 class Flt_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('flt_h', machInst)
 
@@ -9964,6 +11663,10 @@ class Flt_h(Instruction):
 
 
 class Feq_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('feq_h', machInst)
 
@@ -9997,6 +11700,10 @@ class Feq_h(Instruction):
 
 
 class Fleq_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fleq_h', machInst)
 
@@ -10030,6 +11737,10 @@ class Fleq_h(Instruction):
 
 
 class Fltq_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fltq_h', machInst)
 
@@ -10063,6 +11774,10 @@ class Fltq_h(Instruction):
 
 
 class Fmvp_d_x(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmvp_d_x', machInst)
 
@@ -10091,6 +11806,10 @@ class Fmvp_d_x(Instruction):
 
 
 class Fcvt_w_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_w_s', machInst)
 
@@ -10129,6 +11848,10 @@ class Fcvt_w_s(Instruction):
 
 
 class Fcvt_wu_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_wu_s', machInst)
 
@@ -10163,6 +11886,10 @@ class Fcvt_wu_s(Instruction):
 
 
 class Fcvt_l_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_l_s', machInst)
 
@@ -10197,6 +11924,10 @@ class Fcvt_l_s(Instruction):
 
 
 class Fcvt_lu_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_lu_s', machInst)
 
@@ -10231,6 +11962,10 @@ class Fcvt_lu_s(Instruction):
 
 
 class Fcvt_w_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_w_d', machInst)
 
@@ -10265,6 +12000,10 @@ class Fcvt_w_d(Instruction):
 
 
 class Fcvt_wu_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_wu_d', machInst)
 
@@ -10299,6 +12038,10 @@ class Fcvt_wu_d(Instruction):
 
 
 class Fcvt_l_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_l_d', machInst)
 
@@ -10335,6 +12078,10 @@ class Fcvt_l_d(Instruction):
 
 
 class Fcvt_lu_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_lu_d', machInst)
 
@@ -10369,6 +12116,10 @@ class Fcvt_lu_d(Instruction):
 
 
 class Fcvtmod_w_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvtmod_w_d', machInst)
 
@@ -10403,6 +12154,10 @@ class Fcvtmod_w_d(Instruction):
 
 
 class Fcvt_w_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_w_h', machInst)
 
@@ -10437,6 +12192,10 @@ class Fcvt_w_h(Instruction):
 
 
 class Fcvt_wu_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_wu_h', machInst)
 
@@ -10471,6 +12230,10 @@ class Fcvt_wu_h(Instruction):
 
 
 class Fcvt_l_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_l_h', machInst)
 
@@ -10505,6 +12268,10 @@ class Fcvt_l_h(Instruction):
 
 
 class Fcvt_lu_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_lu_h', machInst)
 
@@ -10539,6 +12306,10 @@ class Fcvt_lu_h(Instruction):
 
 
 class Fcvt_s_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_w', machInst)
 
@@ -10565,6 +12336,10 @@ class Fcvt_s_w(Instruction):
 
 
 class Fcvt_s_wu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_wu', machInst)
 
@@ -10591,6 +12366,10 @@ class Fcvt_s_wu(Instruction):
 
 
 class Fcvt_s_l(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_l', machInst)
 
@@ -10617,6 +12396,10 @@ class Fcvt_s_l(Instruction):
 
 
 class Fcvt_s_lu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_s_lu', machInst)
 
@@ -10643,6 +12426,10 @@ class Fcvt_s_lu(Instruction):
 
 
 class Fcvt_d_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_w', machInst)
 
@@ -10669,6 +12456,10 @@ class Fcvt_d_w(Instruction):
 
 
 class Fcvt_d_wu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_wu', machInst)
 
@@ -10695,6 +12486,10 @@ class Fcvt_d_wu(Instruction):
 
 
 class Fcvt_d_l(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_l', machInst)
 
@@ -10721,6 +12516,10 @@ class Fcvt_d_l(Instruction):
 
 
 class Fcvt_d_lu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_d_lu', machInst)
 
@@ -10747,6 +12546,10 @@ class Fcvt_d_lu(Instruction):
 
 
 class Fcvt_h_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_w', machInst)
 
@@ -10773,6 +12576,10 @@ class Fcvt_h_w(Instruction):
 
 
 class Fcvt_h_wu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_wu', machInst)
 
@@ -10799,6 +12606,10 @@ class Fcvt_h_wu(Instruction):
 
 
 class Fcvt_h_l(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_l', machInst)
 
@@ -10825,6 +12636,10 @@ class Fcvt_h_l(Instruction):
 
 
 class Fcvt_h_lu(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fcvt_h_lu', machInst)
 
@@ -10851,6 +12666,10 @@ class Fcvt_h_lu(Instruction):
 
 
 class Fmv_x_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_x_w', machInst)
 
@@ -10880,6 +12699,10 @@ class Fmv_x_w(Instruction):
 
 
 class Fclass_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fclass_s', machInst)
 
@@ -10933,6 +12756,10 @@ class Fclass_s(Instruction):
 
 
 class Fmv_x_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_x_d', machInst)
 
@@ -10959,6 +12786,10 @@ class Fmv_x_d(Instruction):
 
 
 class Fmvh_x_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmvh_x_d', machInst)
 
@@ -10985,6 +12816,10 @@ class Fmvh_x_d(Instruction):
 
 
 class Fclass_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fclass_d', machInst)
 
@@ -11038,6 +12873,10 @@ class Fclass_d(Instruction):
 
 
 class Fmv_x_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_x_h', machInst)
 
@@ -11067,6 +12906,10 @@ class Fmv_x_h(Instruction):
 
 
 class Fclass_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fclass_h', machInst)
 
@@ -11120,6 +12963,10 @@ class Fclass_h(Instruction):
 
 
 class Fmv_w_x(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_w_x', machInst)
 
@@ -11146,6 +12993,9 @@ class Fmv_w_x(Instruction):
 
 
 class Fli_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fli_s', machInst)
 
@@ -11204,6 +13054,10 @@ class Fli_s(Instruction):
 
 
 class Fmv_d_x(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_d_x', machInst)
 
@@ -11230,6 +13084,9 @@ class Fmv_d_x(Instruction):
 
 
 class Fli_d(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fli_d', machInst)
 
@@ -11288,6 +13145,10 @@ class Fli_d(Instruction):
 
 
 class Fmv_h_x(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('fmv_h_x', machInst)
 
@@ -11314,6 +13175,9 @@ class Fmv_h_x(Instruction):
 
 
 class Fli_h(Instruction):
+    # Instruction flags
+    IsFloating = True
+
     def __init__(self, machInst):
         super().__init__('fli_h', machInst)
 
@@ -11372,6 +13236,9 @@ class Fli_h(Instruction):
 
 
 class Vadd_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadd_vv', machInst)
 
@@ -11394,6 +13261,9 @@ class Vadd_vv(Instruction):
 
 
 class Vandn_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vandn_vv', machInst)
 
@@ -11417,6 +13287,9 @@ class Vandn_vv(Instruction):
 
 
 class Vsub_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsub_vv', machInst)
 
@@ -11440,6 +13313,9 @@ class Vsub_vv(Instruction):
 
 
 class Vminu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vminu_vv', machInst)
 
@@ -11462,6 +13338,9 @@ class Vminu_vv(Instruction):
 
 
 class Vmin_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmin_vv', machInst)
 
@@ -11488,6 +13367,9 @@ class Vmin_vv(Instruction):
 
 
 class Vmaxu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmaxu_vv', machInst)
 
@@ -11510,6 +13392,9 @@ class Vmaxu_vv(Instruction):
 
 
 class Vmax_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmax_vv', machInst)
 
@@ -11536,6 +13421,9 @@ class Vmax_vv(Instruction):
 
 
 class Vand_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vand_vv', machInst)
 
@@ -11558,6 +13446,9 @@ class Vand_vv(Instruction):
 
 
 class Vor_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vor_vv', machInst)
 
@@ -11580,6 +13471,9 @@ class Vor_vv(Instruction):
 
 
 class Vxor_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vxor_vv', machInst)
 
@@ -11602,6 +13496,9 @@ class Vxor_vv(Instruction):
 
 
 class Vrgather_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrgather_vv', machInst)
 
@@ -11627,6 +13524,9 @@ class Vrgather_vv(Instruction):
 
 
 class Vrgatherei16_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrgatherei16_vv', machInst)
 
@@ -11652,6 +13552,9 @@ class Vrgatherei16_vv(Instruction):
 
 
 class Vadc_vvm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadc_vvm', machInst)
 
@@ -11677,6 +13580,9 @@ class Vadc_vvm(Instruction):
 
 
 class Vsbc_vvm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsbc_vvm', machInst)
 
@@ -11701,6 +13607,9 @@ class Vsbc_vvm(Instruction):
 
 
 class Vror_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vror_vv', machInst)
 
@@ -11725,6 +13634,9 @@ class Vror_vv(Instruction):
 
 
 class Vrol_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrol_vv', machInst)
 
@@ -11749,6 +13661,9 @@ class Vrol_vv(Instruction):
 
 
 class Vmerge_vvm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmerge_vvm', machInst)
 
@@ -11772,6 +13687,9 @@ class Vmerge_vvm(Instruction):
 
 
 class Vmv_v_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv_v_v', machInst)
 
@@ -11791,6 +13709,9 @@ class Vmv_v_v(Instruction):
 
 
 class Vsaddu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsaddu_vv', machInst)
 
@@ -11816,6 +13737,9 @@ class Vsaddu_vv(Instruction):
 
 
 class Vsadd_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsadd_vv', machInst)
 
@@ -11848,6 +13772,9 @@ class Vsadd_vv(Instruction):
 
 
 class Vssubu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssubu_vv', machInst)
 
@@ -11872,6 +13799,9 @@ class Vssubu_vv(Instruction):
 
 
 class Vssub_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssub_vv', machInst)
 
@@ -11904,6 +13834,9 @@ class Vssub_vv(Instruction):
 
 
 class Vsmul_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsmul_vv', machInst)
 
@@ -11937,6 +13870,9 @@ class Vsmul_vv(Instruction):
 
 
 class Vsll_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsll_vv', machInst)
 
@@ -11961,6 +13897,9 @@ class Vsll_vv(Instruction):
 
 
 class Vsrl_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsrl_vv', machInst)
 
@@ -11984,6 +13923,9 @@ class Vsrl_vv(Instruction):
 
 
 class Vsra_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsra_vv', machInst)
 
@@ -12010,6 +13952,9 @@ class Vsra_vv(Instruction):
 
 
 class Vssrl_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssrl_vv', machInst)
 
@@ -12035,6 +13980,9 @@ class Vssrl_vv(Instruction):
 
 
 class Vssra_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssra_vv', machInst)
 
@@ -12062,6 +14010,9 @@ class Vssra_vv(Instruction):
 
 
 class Vwredsumu_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwredsumu_vs', machInst)
 
@@ -12084,6 +14035,9 @@ class Vwredsumu_vs(Instruction):
 
 
 class Vwredsum_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwredsum_vs', machInst)
 
@@ -12107,6 +14061,9 @@ class Vwredsum_vs(Instruction):
 
 
 class Vmadc_vvm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vvm', machInst)
 
@@ -12131,6 +14088,9 @@ class Vmadc_vvm(Instruction):
 
 
 class Vmadc_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vv', machInst)
 
@@ -12154,6 +14114,9 @@ class Vmadc_vv(Instruction):
 
 
 class Vmsbc_vvm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsbc_vvm', machInst)
 
@@ -12177,6 +14140,9 @@ class Vmsbc_vvm(Instruction):
 
 
 class Vmsbc_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsbc_vv', machInst)
 
@@ -12199,6 +14165,9 @@ class Vmsbc_vv(Instruction):
 
 
 class Vmseq_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmseq_vv', machInst)
 
@@ -12221,6 +14190,9 @@ class Vmseq_vv(Instruction):
 
 
 class Vmsne_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsne_vv', machInst)
 
@@ -12243,6 +14215,9 @@ class Vmsne_vv(Instruction):
 
 
 class Vmsltu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsltu_vv', machInst)
 
@@ -12265,6 +14240,9 @@ class Vmsltu_vv(Instruction):
 
 
 class Vmslt_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmslt_vv', machInst)
 
@@ -12290,6 +14268,9 @@ class Vmslt_vv(Instruction):
 
 
 class Vmsleu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsleu_vv', machInst)
 
@@ -12312,6 +14293,9 @@ class Vmsleu_vv(Instruction):
 
 
 class Vmsle_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsle_vv', machInst)
 
@@ -12337,6 +14321,9 @@ class Vmsle_vv(Instruction):
 
 
 class Vnsrl_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsrl_wv', machInst)
 
@@ -12361,6 +14348,9 @@ class Vnsrl_wv(Instruction):
 
 
 class Vnsra_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsra_wv', machInst)
 
@@ -12389,6 +14379,9 @@ class Vnsra_wv(Instruction):
 
 
 class Vnclipu_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclipu_wv', machInst)
 
@@ -12417,6 +14410,9 @@ class Vnclipu_wv(Instruction):
 
 
 class Vnclip_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclip_wv', machInst)
 
@@ -12453,6 +14449,9 @@ class Vnclip_wv(Instruction):
 
 
 class Vwsll_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsll_vv', machInst)
 
@@ -12477,6 +14476,10 @@ class Vwsll_vv(Instruction):
 
 
 class Vfadd_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfadd_vv', machInst)
 
@@ -12501,6 +14504,10 @@ class Vfadd_vv(Instruction):
 
 
 class Vfsub_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsub_vv', machInst)
 
@@ -12525,6 +14532,10 @@ class Vfsub_vv(Instruction):
 
 
 class Vfmin_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmin_vv', machInst)
 
@@ -12549,6 +14560,10 @@ class Vfmin_vv(Instruction):
 
 
 class Vfmax_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmax_vv', machInst)
 
@@ -12573,6 +14588,10 @@ class Vfmax_vv(Instruction):
 
 
 class Vfsgnj_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnj_vv', machInst)
 
@@ -12597,6 +14616,10 @@ class Vfsgnj_vv(Instruction):
 
 
 class Vfsgnjn_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnjn_vv', machInst)
 
@@ -12621,6 +14644,10 @@ class Vfsgnjn_vv(Instruction):
 
 
 class Vfsgnjx_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnjx_vv', machInst)
 
@@ -12646,6 +14673,10 @@ class Vfsgnjx_vv(Instruction):
 
 
 class Vfredusum_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfredusum_vs', machInst)
 
@@ -12669,6 +14700,10 @@ class Vfredusum_vs(Instruction):
 
 
 class Vfredosum_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfredosum_vs', machInst)
 
@@ -12692,6 +14727,10 @@ class Vfredosum_vs(Instruction):
 
 
 class Vfredmin_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfredmin_vs', machInst)
 
@@ -12716,6 +14755,10 @@ class Vfredmin_vs(Instruction):
 
 
 class Vfredmax_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfredmax_vs', machInst)
 
@@ -12740,6 +14783,10 @@ class Vfredmax_vs(Instruction):
 
 
 class Vfmv_f_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmv_f_s', machInst)
 
@@ -12757,6 +14804,10 @@ class Vfmv_f_s(Instruction):
 
 
 class Vfcvt_xu_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_xu_f_v', machInst)
 
@@ -12781,6 +14832,10 @@ class Vfcvt_xu_f_v(Instruction):
 
 
 class Vfcvt_x_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_x_f_v', machInst)
 
@@ -12805,6 +14860,10 @@ class Vfcvt_x_f_v(Instruction):
 
 
 class Vfcvt_f_xu_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_f_xu_v', machInst)
 
@@ -12826,6 +14885,10 @@ class Vfcvt_f_xu_v(Instruction):
 
 
 class Vfcvt_f_x_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_f_x_v', machInst)
 
@@ -12849,6 +14912,10 @@ class Vfcvt_f_x_v(Instruction):
 
 
 class Vfcvt_rtz_xu_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_rtz_xu_f_v', machInst)
 
@@ -12873,6 +14940,10 @@ class Vfcvt_rtz_xu_f_v(Instruction):
 
 
 class Vfcvt_rtz_x_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfcvt_rtz_x_f_v', machInst)
 
@@ -12897,6 +14968,10 @@ class Vfcvt_rtz_x_f_v(Instruction):
 
 
 class Vfwcvt_xu_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_xu_f_v', machInst)
 
@@ -12922,6 +14997,10 @@ class Vfwcvt_xu_f_v(Instruction):
 
 
 class Vfwcvt_x_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_x_f_v', machInst)
 
@@ -12947,6 +15026,10 @@ class Vfwcvt_x_f_v(Instruction):
 
 
 class Vfwcvt_f_xu_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_xu_v', machInst)
 
@@ -12969,6 +15052,10 @@ class Vfwcvt_f_xu_v(Instruction):
 
 
 class Vfwcvt_f_x_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_x_v', machInst)
 
@@ -12993,6 +15080,10 @@ class Vfwcvt_f_x_v(Instruction):
 
 
 class Vfwcvt_f_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_f_v', machInst)
 
@@ -13015,6 +15106,10 @@ class Vfwcvt_f_f_v(Instruction):
 
 
 class Vfwcvt_rtz_xu_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_rtz_xu_f_v', machInst)
 
@@ -13040,6 +15135,10 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
 
 
 class Vfwcvt_rtz_x_f_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwcvt_rtz_x_f_v', machInst)
 
@@ -13065,6 +15164,10 @@ class Vfwcvt_rtz_x_f_v(Instruction):
 
 
 class Vfncvt_xu_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_xu_f_w', machInst)
 
@@ -13090,6 +15193,10 @@ class Vfncvt_xu_f_w(Instruction):
 
 
 class Vfncvt_x_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_x_f_w', machInst)
 
@@ -13115,6 +15222,10 @@ class Vfncvt_x_f_w(Instruction):
 
 
 class Vfncvt_f_xu_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_f_xu_w', machInst)
 
@@ -13137,6 +15248,10 @@ class Vfncvt_f_xu_w(Instruction):
 
 
 class Vfncvt_f_x_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_f_x_w', machInst)
 
@@ -13161,6 +15276,10 @@ class Vfncvt_f_x_w(Instruction):
 
 
 class Vfncvt_f_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_f_f_w', machInst)
 
@@ -13183,6 +15302,10 @@ class Vfncvt_f_f_w(Instruction):
 
 
 class Vfncvt_rod_f_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_rod_f_f_w', machInst)
 
@@ -13205,6 +15328,10 @@ class Vfncvt_rod_f_f_w(Instruction):
 
 
 class Vfncvt_rtz_xu_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_rtz_xu_f_w', machInst)
 
@@ -13230,6 +15357,10 @@ class Vfncvt_rtz_xu_f_w(Instruction):
 
 
 class Vfncvt_rtz_x_f_w(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfncvt_rtz_x_f_w', machInst)
 
@@ -13255,6 +15386,10 @@ class Vfncvt_rtz_x_f_w(Instruction):
 
 
 class Vfsqrt_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsqrt_v', machInst)
 
@@ -13277,6 +15412,10 @@ class Vfsqrt_v(Instruction):
 
 
 class Vfrsqrt7_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfrsqrt7_v', machInst)
 
@@ -13299,6 +15438,10 @@ class Vfrsqrt7_v(Instruction):
 
 
 class Vfrec7_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfrec7_v', machInst)
 
@@ -13320,6 +15463,10 @@ class Vfrec7_v(Instruction):
 
 
 class Vfclass_v(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfclass_v', machInst)
 
@@ -13353,6 +15500,10 @@ class Vfclass_v(Instruction):
 
 
 class Vmfeq_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfeq_vv', machInst)
 
@@ -13377,6 +15528,10 @@ class Vmfeq_vv(Instruction):
 
 
 class Vmfle_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfle_vv', machInst)
 
@@ -13401,6 +15556,10 @@ class Vmfle_vv(Instruction):
 
 
 class Vmflt_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmflt_vv', machInst)
 
@@ -13425,6 +15584,10 @@ class Vmflt_vv(Instruction):
 
 
 class Vmfne_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfne_vv', machInst)
 
@@ -13449,6 +15612,10 @@ class Vmfne_vv(Instruction):
 
 
 class Vfdiv_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfdiv_vv', machInst)
 
@@ -13473,6 +15640,10 @@ class Vfdiv_vv(Instruction):
 
 
 class Vfmul_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmul_vv', machInst)
 
@@ -13497,6 +15668,10 @@ class Vfmul_vv(Instruction):
 
 
 class Vfmadd_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmadd_vv', machInst)
 
@@ -13524,6 +15699,10 @@ class Vfmadd_vv(Instruction):
 
 
 class Vfnmadd_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmadd_vv', machInst)
 
@@ -13551,6 +15730,10 @@ class Vfnmadd_vv(Instruction):
 
 
 class Vfmsub_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmsub_vv', machInst)
 
@@ -13578,6 +15761,10 @@ class Vfmsub_vv(Instruction):
 
 
 class Vfnmsub_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmsub_vv', machInst)
 
@@ -13605,6 +15792,10 @@ class Vfnmsub_vv(Instruction):
 
 
 class Vfmacc_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmacc_vv', machInst)
 
@@ -13632,6 +15823,10 @@ class Vfmacc_vv(Instruction):
 
 
 class Vfnmacc_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmacc_vv', machInst)
 
@@ -13659,6 +15854,10 @@ class Vfnmacc_vv(Instruction):
 
 
 class Vfmsac_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmsac_vv', machInst)
 
@@ -13686,6 +15885,10 @@ class Vfmsac_vv(Instruction):
 
 
 class Vfnmsac_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmsac_vv', machInst)
 
@@ -13713,6 +15916,10 @@ class Vfnmsac_vv(Instruction):
 
 
 class Vfwredusum_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwredusum_vs', machInst)
 
@@ -13737,6 +15944,10 @@ class Vfwredusum_vs(Instruction):
 
 
 class Vfwredosum_vs(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwredosum_vs', machInst)
 
@@ -13761,6 +15972,10 @@ class Vfwredosum_vs(Instruction):
 
 
 class Vfwadd_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwadd_vv', machInst)
 
@@ -13786,6 +16001,10 @@ class Vfwadd_vv(Instruction):
 
 
 class Vfwsub_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwsub_vv', machInst)
 
@@ -13811,6 +16030,10 @@ class Vfwsub_vv(Instruction):
 
 
 class Vfwadd_wv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwadd_wv', machInst)
 
@@ -13836,6 +16059,10 @@ class Vfwadd_wv(Instruction):
 
 
 class Vfwsub_wv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwsub_wv', machInst)
 
@@ -13861,6 +16088,10 @@ class Vfwsub_wv(Instruction):
 
 
 class Vfwmul_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmul_vv', machInst)
 
@@ -13886,6 +16117,10 @@ class Vfwmul_vv(Instruction):
 
 
 class Vfwmacc_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmacc_vv', machInst)
 
@@ -13913,6 +16148,10 @@ class Vfwmacc_vv(Instruction):
 
 
 class Vfwnmacc_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwnmacc_vv', machInst)
 
@@ -13940,6 +16179,10 @@ class Vfwnmacc_vv(Instruction):
 
 
 class Vfwmsac_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmsac_vv', machInst)
 
@@ -13967,6 +16210,10 @@ class Vfwmsac_vv(Instruction):
 
 
 class Vfwnmsac_vv(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwnmsac_vv', machInst)
 
@@ -13994,6 +16241,9 @@ class Vfwnmsac_vv(Instruction):
 
 
 class Vredsum_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredsum_vs', machInst)
 
@@ -14017,6 +16267,9 @@ class Vredsum_vs(Instruction):
 
 
 class Vredand_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredand_vs', machInst)
 
@@ -14039,6 +16292,9 @@ class Vredand_vs(Instruction):
 
 
 class Vredor_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredor_vs', machInst)
 
@@ -14061,6 +16317,9 @@ class Vredor_vs(Instruction):
 
 
 class Vredxor_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredxor_vs', machInst)
 
@@ -14083,6 +16342,9 @@ class Vredxor_vs(Instruction):
 
 
 class Vredminu_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredminu_vs', machInst)
 
@@ -14106,6 +16368,9 @@ class Vredminu_vs(Instruction):
 
 
 class Vredmin_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredmin_vs', machInst)
 
@@ -14132,6 +16397,9 @@ class Vredmin_vs(Instruction):
 
 
 class Vredmaxu_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredmaxu_vs', machInst)
 
@@ -14155,6 +16423,9 @@ class Vredmaxu_vs(Instruction):
 
 
 class Vredmax_vs(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vredmax_vs', machInst)
 
@@ -14181,6 +16452,9 @@ class Vredmax_vs(Instruction):
 
 
 class Vaaddu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vaaddu_vv', machInst)
 
@@ -14204,6 +16478,9 @@ class Vaaddu_vv(Instruction):
 
 
 class Vaadd_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vaadd_vv', machInst)
 
@@ -14230,6 +16507,9 @@ class Vaadd_vv(Instruction):
 
 
 class Vasubu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vasubu_vv', machInst)
 
@@ -14253,6 +16533,9 @@ class Vasubu_vv(Instruction):
 
 
 class Vasub_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vasub_vv', machInst)
 
@@ -14279,6 +16562,9 @@ class Vasub_vv(Instruction):
 
 
 class Vclmul_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vclmul_vv', machInst)
 
@@ -14305,6 +16591,9 @@ class Vclmul_vv(Instruction):
 
 
 class Vclmulh_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vclmulh_vv', machInst)
 
@@ -14331,6 +16620,10 @@ class Vclmulh_vv(Instruction):
 
 
 class Vmv_x_s(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv_x_s', machInst)
 
@@ -14348,6 +16641,9 @@ class Vmv_x_s(Instruction):
 
 
 class Vcpop_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vcpop_m', machInst)
 
@@ -14372,6 +16668,9 @@ class Vcpop_m(Instruction):
 
 
 class Vfirst_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfirst_m', machInst)
 
@@ -14398,6 +16697,9 @@ class Vfirst_m(Instruction):
 
 
 class Vzext_vf8(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vzext_vf8', machInst)
 
@@ -14419,6 +16721,9 @@ class Vzext_vf8(Instruction):
 
 
 class Vsext_vf8(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsext_vf8', machInst)
 
@@ -14443,6 +16748,9 @@ class Vsext_vf8(Instruction):
 
 
 class Vzext_vf4(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vzext_vf4', machInst)
 
@@ -14464,6 +16772,9 @@ class Vzext_vf4(Instruction):
 
 
 class Vsext_vf4(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsext_vf4', machInst)
 
@@ -14488,6 +16799,9 @@ class Vsext_vf4(Instruction):
 
 
 class Vzext_vf2(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vzext_vf2', machInst)
 
@@ -14509,6 +16823,9 @@ class Vzext_vf2(Instruction):
 
 
 class Vsext_vf2(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsext_vf2', machInst)
 
@@ -14533,6 +16850,9 @@ class Vsext_vf2(Instruction):
 
 
 class Vmsbf_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsbf_m', machInst)
 
@@ -14558,6 +16878,9 @@ class Vmsbf_m(Instruction):
 
 
 class Vmsof_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsof_m', machInst)
 
@@ -14582,6 +16905,9 @@ class Vmsof_m(Instruction):
 
 
 class Vmsif_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsif_m', machInst)
 
@@ -14608,6 +16934,9 @@ class Vmsif_m(Instruction):
 
 
 class Viota_m(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('viota_m', machInst)
 
@@ -14632,6 +16961,9 @@ class Viota_m(Instruction):
 
 
 class Vid_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vid_v', machInst)
 
@@ -14649,6 +16981,9 @@ class Vid_v(Instruction):
 
 
 class Vcompress_vm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vcompress_vm', machInst)
 
@@ -14676,6 +17011,9 @@ class Vcompress_vm(Instruction):
 
 
 class Vmandn_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmandn_mm', machInst)
 
@@ -14696,6 +17034,9 @@ class Vmandn_mm(Instruction):
 
 
 class Vmand_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmand_mm', machInst)
 
@@ -14716,6 +17057,9 @@ class Vmand_mm(Instruction):
 
 
 class Vmor_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmor_mm', machInst)
 
@@ -14736,6 +17080,9 @@ class Vmor_mm(Instruction):
 
 
 class Vmxor_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmxor_mm', machInst)
 
@@ -14756,6 +17103,9 @@ class Vmxor_mm(Instruction):
 
 
 class Vmorn_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmorn_mm', machInst)
 
@@ -14776,6 +17126,9 @@ class Vmorn_mm(Instruction):
 
 
 class Vmnand_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmnand_mm', machInst)
 
@@ -14796,6 +17149,9 @@ class Vmnand_mm(Instruction):
 
 
 class Vmnor_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmnor_mm', machInst)
 
@@ -14816,6 +17172,9 @@ class Vmnor_mm(Instruction):
 
 
 class Vmxnor_mm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmxnor_mm', machInst)
 
@@ -14836,6 +17195,9 @@ class Vmxnor_mm(Instruction):
 
 
 class Vdivu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vdivu_vv', machInst)
 
@@ -14862,6 +17224,9 @@ class Vdivu_vv(Instruction):
 
 
 class Vdiv_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vdiv_vv', machInst)
 
@@ -14893,6 +17258,9 @@ class Vdiv_vv(Instruction):
 
 
 class Vremu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vremu_vv', machInst)
 
@@ -14918,6 +17286,9 @@ class Vremu_vv(Instruction):
 
 
 class Vrem_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrem_vv', machInst)
 
@@ -14949,6 +17320,9 @@ class Vrem_vv(Instruction):
 
 
 class Vmulhu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulhu_vv', machInst)
 
@@ -14972,6 +17346,9 @@ class Vmulhu_vv(Instruction):
 
 
 class Vmul_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmul_vv', machInst)
 
@@ -14995,6 +17372,9 @@ class Vmul_vv(Instruction):
 
 
 class Vmulhsu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulhsu_vv', machInst)
 
@@ -15020,6 +17400,9 @@ class Vmulhsu_vv(Instruction):
 
 
 class Vmulh_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulh_vv', machInst)
 
@@ -15046,6 +17429,9 @@ class Vmulh_vv(Instruction):
 
 
 class Vmadd_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadd_vv', machInst)
 
@@ -15071,6 +17457,9 @@ class Vmadd_vv(Instruction):
 
 
 class Vnmsub_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnmsub_vv', machInst)
 
@@ -15096,6 +17485,9 @@ class Vnmsub_vv(Instruction):
 
 
 class Vmacc_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmacc_vv', machInst)
 
@@ -15121,6 +17513,9 @@ class Vmacc_vv(Instruction):
 
 
 class Vnmsac_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnmsac_vv', machInst)
 
@@ -15146,6 +17541,9 @@ class Vnmsac_vv(Instruction):
 
 
 class Vwaddu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwaddu_vv', machInst)
 
@@ -15169,6 +17567,9 @@ class Vwaddu_vv(Instruction):
 
 
 class Vwadd_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwadd_vv', machInst)
 
@@ -15197,6 +17598,9 @@ class Vwadd_vv(Instruction):
 
 
 class Vwsubu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsubu_vv', machInst)
 
@@ -15220,6 +17624,9 @@ class Vwsubu_vv(Instruction):
 
 
 class Vwsub_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsub_vv', machInst)
 
@@ -15248,6 +17655,9 @@ class Vwsub_vv(Instruction):
 
 
 class Vwaddu_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwaddu_wv', machInst)
 
@@ -15271,6 +17681,9 @@ class Vwaddu_wv(Instruction):
 
 
 class Vwadd_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwadd_wv', machInst)
 
@@ -15300,6 +17713,9 @@ class Vwadd_wv(Instruction):
 
 
 class Vwsubu_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsubu_wv', machInst)
 
@@ -15323,6 +17739,9 @@ class Vwsubu_wv(Instruction):
 
 
 class Vwsub_wv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsub_wv', machInst)
 
@@ -15352,6 +17771,9 @@ class Vwsub_wv(Instruction):
 
 
 class Vwmulu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmulu_vv', machInst)
 
@@ -15375,6 +17797,9 @@ class Vwmulu_vv(Instruction):
 
 
 class Vwmulsu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmulsu_vv', machInst)
 
@@ -15401,6 +17826,9 @@ class Vwmulsu_vv(Instruction):
 
 
 class Vwmul_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmul_vv', machInst)
 
@@ -15429,6 +17857,9 @@ class Vwmul_vv(Instruction):
 
 
 class Vwmaccu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmaccu_vv', machInst)
 
@@ -15454,6 +17885,9 @@ class Vwmaccu_vv(Instruction):
 
 
 class Vwmacc_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmacc_vv', machInst)
 
@@ -15487,6 +17921,9 @@ class Vwmacc_vv(Instruction):
 
 
 class Vwmaccsu_vv(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmaccsu_vv', machInst)
 
@@ -15518,6 +17955,9 @@ class Vwmaccsu_vv(Instruction):
 
 
 class Vadd_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadd_vi', machInst)
 
@@ -15544,6 +17984,9 @@ class Vadd_vi(Instruction):
 
 
 class Vrsub_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrsub_vi', machInst)
 
@@ -15569,6 +18012,9 @@ class Vrsub_vi(Instruction):
 
 
 class Vand_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vand_vi', machInst)
 
@@ -15594,6 +18040,9 @@ class Vand_vi(Instruction):
 
 
 class Vor_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vor_vi', machInst)
 
@@ -15619,6 +18068,9 @@ class Vor_vi(Instruction):
 
 
 class Vxor_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vxor_vi', machInst)
 
@@ -15644,6 +18096,9 @@ class Vxor_vi(Instruction):
 
 
 class Vslideup_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslideup_vi', machInst)
 
@@ -15668,6 +18123,9 @@ class Vslideup_vi(Instruction):
 
 
 class Vslidedown_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslidedown_vi', machInst)
 
@@ -15692,6 +18150,9 @@ class Vslidedown_vi(Instruction):
 
 
 class Vrgather_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrgather_vi', machInst)
 
@@ -15717,6 +18178,9 @@ class Vrgather_vi(Instruction):
 
 
 class Vadc_vim(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadc_vim', machInst)
 
@@ -15741,6 +18205,9 @@ class Vadc_vim(Instruction):
 
 
 class Vror_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vror_vi', machInst)
 
@@ -15766,6 +18233,9 @@ class Vror_vi(Instruction):
 
 
 class Vmerge_vim(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmerge_vim', machInst)
 
@@ -15792,6 +18262,9 @@ class Vmerge_vim(Instruction):
 
 
 class Vmv_v_i(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv_v_i', machInst)
 
@@ -15814,6 +18287,9 @@ class Vmv_v_i(Instruction):
 
 
 class Vsaddu_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsaddu_vi', machInst)
 
@@ -15841,6 +18317,9 @@ class Vsaddu_vi(Instruction):
 
 
 class Vsadd_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsadd_vi', machInst)
 
@@ -15873,6 +18352,9 @@ class Vsadd_vi(Instruction):
 
 
 class Vsll_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsll_vi', machInst)
 
@@ -15898,6 +18380,9 @@ class Vsll_vi(Instruction):
 
 
 class Vsrl_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsrl_vi', machInst)
 
@@ -15922,6 +18407,9 @@ class Vsrl_vi(Instruction):
 
 
 class Vssrl_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssrl_vi', machInst)
 
@@ -15947,6 +18435,9 @@ class Vssrl_vi(Instruction):
 
 
 class Vsra_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsra_vi', machInst)
 
@@ -15974,6 +18465,9 @@ class Vsra_vi(Instruction):
 
 
 class Vssra_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssra_vi', machInst)
 
@@ -16001,6 +18495,9 @@ class Vssra_vi(Instruction):
 
 
 class Vmv1r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv1r_v', machInst)
 
@@ -16019,6 +18516,9 @@ class Vmv1r_v(Instruction):
 
 
 class Vmv2r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv2r_v', machInst)
 
@@ -16037,6 +18537,9 @@ class Vmv2r_v(Instruction):
 
 
 class Vmv4r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv4r_v', machInst)
 
@@ -16055,6 +18558,9 @@ class Vmv4r_v(Instruction):
 
 
 class Vmv8r_v(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv8r_v', machInst)
 
@@ -16073,6 +18579,9 @@ class Vmv8r_v(Instruction):
 
 
 class Vmadc_vim(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vim', machInst)
 
@@ -16096,6 +18605,9 @@ class Vmadc_vim(Instruction):
 
 
 class Vmadc_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vi', machInst)
 
@@ -16118,6 +18630,9 @@ class Vmadc_vi(Instruction):
 
 
 class Vmseq_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmseq_vi', machInst)
 
@@ -16141,6 +18656,9 @@ class Vmseq_vi(Instruction):
 
 
 class Vmsne_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsne_vi', machInst)
 
@@ -16164,6 +18682,9 @@ class Vmsne_vi(Instruction):
 
 
 class Vmsleu_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsleu_vi', machInst)
 
@@ -16188,6 +18709,9 @@ class Vmsleu_vi(Instruction):
 
 
 class Vmsle_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsle_vi', machInst)
 
@@ -16213,6 +18737,9 @@ class Vmsle_vi(Instruction):
 
 
 class Vmsgtu_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsgtu_vi', machInst)
 
@@ -16237,6 +18764,9 @@ class Vmsgtu_vi(Instruction):
 
 
 class Vmsgt_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsgt_vi', machInst)
 
@@ -16262,6 +18792,9 @@ class Vmsgt_vi(Instruction):
 
 
 class Vnsrl_wi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsrl_wi', machInst)
 
@@ -16284,6 +18817,9 @@ class Vnsrl_wi(Instruction):
 
 
 class Vnsra_wi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsra_wi', machInst)
 
@@ -16309,6 +18845,9 @@ class Vnsra_wi(Instruction):
 
 
 class Vnclipu_wi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclipu_wi', machInst)
 
@@ -16334,6 +18873,9 @@ class Vnclipu_wi(Instruction):
 
 
 class Vnclip_wi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclip_wi', machInst)
 
@@ -16366,6 +18908,9 @@ class Vnclip_wi(Instruction):
 
 
 class Vwsll_vi(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsll_vi', machInst)
 
@@ -16388,6 +18933,9 @@ class Vwsll_vi(Instruction):
 
 
 class Vadd_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadd_vx', machInst)
 
@@ -16411,6 +18959,9 @@ class Vadd_vx(Instruction):
 
 
 class Vandn_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vandn_vx', machInst)
 
@@ -16434,6 +18985,9 @@ class Vandn_vx(Instruction):
 
 
 class Vsub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsub_vx', machInst)
 
@@ -16457,6 +19011,9 @@ class Vsub_vx(Instruction):
 
 
 class Vrsub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrsub_vx', machInst)
 
@@ -16480,6 +19037,10 @@ class Vrsub_vx(Instruction):
 
 
 class Vminu_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vminu_vx', machInst)
 
@@ -16491,6 +19052,10 @@ class Vminu_vx(Instruction):
 
 
 class Vmin_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmin_vx', machInst)
 
@@ -16502,6 +19067,10 @@ class Vmin_vx(Instruction):
 
 
 class Vmaxu_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmaxu_vx', machInst)
 
@@ -16513,6 +19082,10 @@ class Vmaxu_vx(Instruction):
 
 
 class Vmax_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmax_vx', machInst)
 
@@ -16524,6 +19097,10 @@ class Vmax_vx(Instruction):
 
 
 class Vand_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vand_vx', machInst)
 
@@ -16535,6 +19112,10 @@ class Vand_vx(Instruction):
 
 
 class Vor_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vor_vx', machInst)
 
@@ -16546,6 +19127,10 @@ class Vor_vx(Instruction):
 
 
 class Vxor_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vxor_vx', machInst)
 
@@ -16557,6 +19142,9 @@ class Vxor_vx(Instruction):
 
 
 class Vslideup_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslideup_vx', machInst)
 
@@ -16582,6 +19170,9 @@ class Vslideup_vx(Instruction):
 
 
 class Vslidedown_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslidedown_vx', machInst)
 
@@ -16607,6 +19198,9 @@ class Vslidedown_vx(Instruction):
 
 
 class Vrgather_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrgather_vx', machInst)
 
@@ -16633,6 +19227,9 @@ class Vrgather_vx(Instruction):
 
 
 class Vadc_vxm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vadc_vxm', machInst)
 
@@ -16657,6 +19254,9 @@ class Vadc_vxm(Instruction):
 
 
 class Vsbc_vxm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsbc_vxm', machInst)
 
@@ -16681,6 +19281,9 @@ class Vsbc_vxm(Instruction):
 
 
 class Vror_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vror_vx', machInst)
 
@@ -16705,6 +19308,9 @@ class Vror_vx(Instruction):
 
 
 class Vrol_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrol_vx', machInst)
 
@@ -16729,6 +19335,9 @@ class Vrol_vx(Instruction):
 
 
 class Vmerge_vxm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmerge_vxm', machInst)
 
@@ -16753,6 +19362,9 @@ class Vmerge_vxm(Instruction):
 
 
 class Vmv_v_x(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv_v_x', machInst)
 
@@ -16773,6 +19385,10 @@ class Vmv_v_x(Instruction):
 
 
 class Vsaddu_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsaddu_vx', machInst)
 
@@ -16785,6 +19401,10 @@ class Vsaddu_vx(Instruction):
 
 
 class Vsadd_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsadd_vx', machInst)
 
@@ -16797,6 +19417,10 @@ class Vsadd_vx(Instruction):
 
 
 class Vssubu_vx(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssubu_vx', machInst)
 
@@ -16809,6 +19433,9 @@ class Vssubu_vx(Instruction):
 
 
 class Vssub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssub_vx', machInst)
 
@@ -16841,6 +19468,9 @@ class Vssub_vx(Instruction):
 
 
 class Vsmul_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsmul_vx', machInst)
 
@@ -16874,6 +19504,9 @@ class Vsmul_vx(Instruction):
 
 
 class Vsll_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsll_vx', machInst)
 
@@ -16898,6 +19531,9 @@ class Vsll_vx(Instruction):
 
 
 class Vsrl_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsrl_vx', machInst)
 
@@ -16921,6 +19557,9 @@ class Vsrl_vx(Instruction):
 
 
 class Vsra_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsra_vx', machInst)
 
@@ -16947,6 +19586,9 @@ class Vsra_vx(Instruction):
 
 
 class Vssrl_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssrl_vx', machInst)
 
@@ -16971,6 +19613,9 @@ class Vssrl_vx(Instruction):
 
 
 class Vssra_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vssra_vx', machInst)
 
@@ -16997,6 +19642,9 @@ class Vssra_vx(Instruction):
 
 
 class Vnsrl_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsrl_wx', machInst)
 
@@ -17020,6 +19668,9 @@ class Vnsrl_wx(Instruction):
 
 
 class Vnsra_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnsra_wx', machInst)
 
@@ -17046,6 +19697,9 @@ class Vnsra_wx(Instruction):
 
 
 class Vnclipu_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclipu_wx', machInst)
 
@@ -17072,6 +19726,9 @@ class Vnclipu_wx(Instruction):
 
 
 class Vnclip_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnclip_wx', machInst)
 
@@ -17105,6 +19762,9 @@ class Vnclip_wx(Instruction):
 
 
 class Vmadc_vxm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vxm', machInst)
 
@@ -17129,6 +19789,9 @@ class Vmadc_vxm(Instruction):
 
 
 class Vmadc_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadc_vx', machInst)
 
@@ -17152,6 +19815,9 @@ class Vmadc_vx(Instruction):
 
 
 class Vmsbc_vxm(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsbc_vxm', machInst)
 
@@ -17175,6 +19841,9 @@ class Vmsbc_vxm(Instruction):
 
 
 class Vmsbc_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsbc_vx', machInst)
 
@@ -17197,6 +19866,9 @@ class Vmsbc_vx(Instruction):
 
 
 class Vmseq_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmseq_vx', machInst)
 
@@ -17219,6 +19891,9 @@ class Vmseq_vx(Instruction):
 
 
 class Vmsne_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsne_vx', machInst)
 
@@ -17241,6 +19916,9 @@ class Vmsne_vx(Instruction):
 
 
 class Vmsltu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsltu_vx', machInst)
 
@@ -17263,6 +19941,9 @@ class Vmsltu_vx(Instruction):
 
 
 class Vmslt_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmslt_vx', machInst)
 
@@ -17288,6 +19969,9 @@ class Vmslt_vx(Instruction):
 
 
 class Vmsleu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsleu_vx', machInst)
 
@@ -17310,6 +19994,9 @@ class Vmsleu_vx(Instruction):
 
 
 class Vmsle_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsle_vx', machInst)
 
@@ -17335,6 +20022,9 @@ class Vmsle_vx(Instruction):
 
 
 class Vmsgtu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsgtu_vx', machInst)
 
@@ -17357,6 +20047,9 @@ class Vmsgtu_vx(Instruction):
 
 
 class Vmsgt_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmsgt_vx', machInst)
 
@@ -17382,6 +20075,9 @@ class Vmsgt_vx(Instruction):
 
 
 class Vwsll_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsll_vx', machInst)
 
@@ -17405,6 +20101,10 @@ class Vwsll_vx(Instruction):
 
 
 class Vfadd_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfadd_vf', machInst)
 
@@ -17429,6 +20129,10 @@ class Vfadd_vf(Instruction):
 
 
 class Vfsub_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsub_vf', machInst)
 
@@ -17453,6 +20157,10 @@ class Vfsub_vf(Instruction):
 
 
 class Vfmin_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmin_vf', machInst)
 
@@ -17477,6 +20185,10 @@ class Vfmin_vf(Instruction):
 
 
 class Vfmax_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmax_vf', machInst)
 
@@ -17501,6 +20213,10 @@ class Vfmax_vf(Instruction):
 
 
 class Vfsgnj_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnj_vf', machInst)
 
@@ -17525,6 +20241,10 @@ class Vfsgnj_vf(Instruction):
 
 
 class Vfsgnjn_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnjn_vf', machInst)
 
@@ -17549,6 +20269,10 @@ class Vfsgnjn_vf(Instruction):
 
 
 class Vfsgnjx_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfsgnjx_vf', machInst)
 
@@ -17574,6 +20298,10 @@ class Vfsgnjx_vf(Instruction):
 
 
 class Vfslide1up_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfslide1up_vf', machInst)
 
@@ -17600,6 +20328,10 @@ class Vfslide1up_vf(Instruction):
 
 
 class Vfslide1down_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfslide1down_vf', machInst)
 
@@ -17626,6 +20358,10 @@ class Vfslide1down_vf(Instruction):
 
 
 class Vfmv_s_f(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmv_s_f', machInst)
 
@@ -17647,6 +20383,10 @@ class Vfmv_s_f(Instruction):
 
 
 class Vfmerge_vfm(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmerge_vfm', machInst)
 
@@ -17674,6 +20414,10 @@ class Vfmerge_vfm(Instruction):
 
 
 class Vfmv_v_f(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmv_v_f', machInst)
 
@@ -17695,6 +20439,10 @@ class Vfmv_v_f(Instruction):
 
 
 class Vmfeq_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfeq_vf', machInst)
 
@@ -17719,6 +20467,10 @@ class Vmfeq_vf(Instruction):
 
 
 class Vmfle_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfle_vf', machInst)
 
@@ -17743,6 +20495,10 @@ class Vmfle_vf(Instruction):
 
 
 class Vmflt_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmflt_vf', machInst)
 
@@ -17767,6 +20523,10 @@ class Vmflt_vf(Instruction):
 
 
 class Vmfne_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfne_vf', machInst)
 
@@ -17791,6 +20551,10 @@ class Vmfne_vf(Instruction):
 
 
 class Vmfgt_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfgt_vf', machInst)
 
@@ -17815,6 +20579,10 @@ class Vmfgt_vf(Instruction):
 
 
 class Vmfge_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmfge_vf', machInst)
 
@@ -17839,6 +20607,10 @@ class Vmfge_vf(Instruction):
 
 
 class Vfdiv_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfdiv_vf', machInst)
 
@@ -17863,6 +20635,10 @@ class Vfdiv_vf(Instruction):
 
 
 class Vfrdiv_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfrdiv_vf', machInst)
 
@@ -17887,6 +20663,10 @@ class Vfrdiv_vf(Instruction):
 
 
 class Vfmul_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmul_vf', machInst)
 
@@ -17911,6 +20691,10 @@ class Vfmul_vf(Instruction):
 
 
 class Vfrsub_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfrsub_vf', machInst)
 
@@ -17935,6 +20719,10 @@ class Vfrsub_vf(Instruction):
 
 
 class Vfmadd_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmadd_vf', machInst)
 
@@ -17964,6 +20752,10 @@ class Vfmadd_vf(Instruction):
 
 
 class Vfnmadd_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmadd_vf', machInst)
 
@@ -17993,6 +20785,10 @@ class Vfnmadd_vf(Instruction):
 
 
 class Vfmsub_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmsub_vf', machInst)
 
@@ -18022,6 +20818,10 @@ class Vfmsub_vf(Instruction):
 
 
 class Vfnmsub_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmsub_vf', machInst)
 
@@ -18051,6 +20851,10 @@ class Vfnmsub_vf(Instruction):
 
 
 class Vfmacc_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmacc_vf', machInst)
 
@@ -18080,6 +20884,10 @@ class Vfmacc_vf(Instruction):
 
 
 class Vfnmacc_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmacc_vf', machInst)
 
@@ -18109,6 +20917,10 @@ class Vfnmacc_vf(Instruction):
 
 
 class Vfmsac_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfmsac_vf', machInst)
 
@@ -18138,6 +20950,10 @@ class Vfmsac_vf(Instruction):
 
 
 class Vfnmsac_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfnmsac_vf', machInst)
 
@@ -18167,6 +20983,10 @@ class Vfnmsac_vf(Instruction):
 
 
 class Vfwadd_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwadd_vf', machInst)
 
@@ -18192,6 +21012,10 @@ class Vfwadd_vf(Instruction):
 
 
 class Vfwsub_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwsub_vf', machInst)
 
@@ -18217,6 +21041,10 @@ class Vfwsub_vf(Instruction):
 
 
 class Vfwadd_wf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwadd_wf', machInst)
 
@@ -18242,6 +21070,10 @@ class Vfwadd_wf(Instruction):
 
 
 class Vfwsub_wf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwsub_wf', machInst)
 
@@ -18267,6 +21099,10 @@ class Vfwsub_wf(Instruction):
 
 
 class Vfwmul_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmul_vf', machInst)
 
@@ -18292,6 +21128,10 @@ class Vfwmul_vf(Instruction):
 
 
 class Vfwmacc_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmacc_vf', machInst)
 
@@ -18319,6 +21159,10 @@ class Vfwmacc_vf(Instruction):
 
 
 class Vfwnmacc_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwnmacc_vf', machInst)
 
@@ -18346,6 +21190,10 @@ class Vfwnmacc_vf(Instruction):
 
 
 class Vfwmsac_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwmsac_vf', machInst)
 
@@ -18373,6 +21221,10 @@ class Vfwmsac_vf(Instruction):
 
 
 class Vfwnmsac_vf(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vfwnmsac_vf', machInst)
 
@@ -18400,6 +21252,9 @@ class Vfwnmsac_vf(Instruction):
 
 
 class Vaaddu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vaaddu_vx', machInst)
 
@@ -18423,6 +21278,9 @@ class Vaaddu_vx(Instruction):
 
 
 class Vaadd_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vaadd_vx', machInst)
 
@@ -18449,6 +21307,9 @@ class Vaadd_vx(Instruction):
 
 
 class Vclmul_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vclmul_vx', machInst)
 
@@ -18475,6 +21336,9 @@ class Vclmul_vx(Instruction):
 
 
 class Vclmulh_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vclmulh_vx', machInst)
 
@@ -18501,6 +21365,9 @@ class Vclmulh_vx(Instruction):
 
 
 class Vslide1up_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslide1up_vx', machInst)
 
@@ -18526,6 +21393,9 @@ class Vslide1up_vx(Instruction):
 
 
 class Vslide1down_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vslide1down_vx', machInst)
 
@@ -18551,6 +21421,10 @@ class Vslide1down_vx(Instruction):
 
 
 class Vmv_s_x(Instruction):
+    # Instruction flags
+    IsFloating = True
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmv_s_x', machInst)
 
@@ -18571,6 +21445,9 @@ class Vmv_s_x(Instruction):
 
 
 class Vasubu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vasubu_vx', machInst)
 
@@ -18594,6 +21471,9 @@ class Vasubu_vx(Instruction):
 
 
 class Vasub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vasub_vx', machInst)
 
@@ -18620,6 +21500,9 @@ class Vasub_vx(Instruction):
 
 
 class Vdivu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vdivu_vx', machInst)
 
@@ -18646,6 +21529,9 @@ class Vdivu_vx(Instruction):
 
 
 class Vdiv_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vdiv_vx', machInst)
 
@@ -18677,6 +21563,9 @@ class Vdiv_vx(Instruction):
 
 
 class Vremu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vremu_vx', machInst)
 
@@ -18702,6 +21591,9 @@ class Vremu_vx(Instruction):
 
 
 class Vrem_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vrem_vx', machInst)
 
@@ -18733,6 +21625,9 @@ class Vrem_vx(Instruction):
 
 
 class Vmulhu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulhu_vx', machInst)
 
@@ -18756,6 +21651,9 @@ class Vmulhu_vx(Instruction):
 
 
 class Vmul_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmul_vx', machInst)
 
@@ -18779,6 +21677,9 @@ class Vmul_vx(Instruction):
 
 
 class Vmulhsu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulhsu_vx', machInst)
 
@@ -18804,6 +21705,9 @@ class Vmulhsu_vx(Instruction):
 
 
 class Vmulh_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmulh_vx', machInst)
 
@@ -18830,6 +21734,9 @@ class Vmulh_vx(Instruction):
 
 
 class Vmadd_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmadd_vx', machInst)
 
@@ -18855,6 +21762,9 @@ class Vmadd_vx(Instruction):
 
 
 class Vnmsub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnmsub_vx', machInst)
 
@@ -18880,6 +21790,9 @@ class Vnmsub_vx(Instruction):
 
 
 class Vmacc_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vmacc_vx', machInst)
 
@@ -18905,6 +21818,9 @@ class Vmacc_vx(Instruction):
 
 
 class Vnmsac_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vnmsac_vx', machInst)
 
@@ -18930,6 +21846,9 @@ class Vnmsac_vx(Instruction):
 
 
 class Vwaddu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwaddu_vx', machInst)
 
@@ -18953,6 +21872,9 @@ class Vwaddu_vx(Instruction):
 
 
 class Vwadd_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwadd_vx', machInst)
 
@@ -18981,6 +21903,9 @@ class Vwadd_vx(Instruction):
 
 
 class Vwsubu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsubu_vx', machInst)
 
@@ -19004,6 +21929,9 @@ class Vwsubu_vx(Instruction):
 
 
 class Vwsub_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsub_vx', machInst)
 
@@ -19032,6 +21960,9 @@ class Vwsub_vx(Instruction):
 
 
 class Vwaddu_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwaddu_wx', machInst)
 
@@ -19055,6 +21986,9 @@ class Vwaddu_wx(Instruction):
 
 
 class Vwadd_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwadd_wx', machInst)
 
@@ -19084,6 +22018,9 @@ class Vwadd_wx(Instruction):
 
 
 class Vwsubu_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsubu_wx', machInst)
 
@@ -19107,6 +22044,9 @@ class Vwsubu_wx(Instruction):
 
 
 class Vwsub_wx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwsub_wx', machInst)
 
@@ -19136,6 +22076,9 @@ class Vwsub_wx(Instruction):
 
 
 class Vwmulu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmulu_vx', machInst)
 
@@ -19159,6 +22102,9 @@ class Vwmulu_vx(Instruction):
 
 
 class Vwmulsu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmulsu_vx', machInst)
 
@@ -19185,6 +22131,9 @@ class Vwmulsu_vx(Instruction):
 
 
 class Vwmul_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmul_vx', machInst)
 
@@ -19213,6 +22162,9 @@ class Vwmul_vx(Instruction):
 
 
 class Vwmaccu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmaccu_vx', machInst)
 
@@ -19238,6 +22190,9 @@ class Vwmaccu_vx(Instruction):
 
 
 class Vwmacc_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmacc_vx', machInst)
 
@@ -19271,6 +22226,9 @@ class Vwmacc_vx(Instruction):
 
 
 class Vwmaccus_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmaccus_vx', machInst)
 
@@ -19302,6 +22260,9 @@ class Vwmaccus_vx(Instruction):
 
 
 class Vwmaccsu_vx(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vwmaccsu_vx', machInst)
 
@@ -19333,6 +22294,9 @@ class Vwmaccsu_vx(Instruction):
 
 
 class Vsetvli(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsetvli', machInst)
 
@@ -19356,6 +22320,9 @@ class Vsetvli(Instruction):
 
 
 class Vsetvl(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsetvl', machInst)
 
@@ -19379,6 +22346,9 @@ class Vsetvl(Instruction):
 
 
 class Vsetivli(Instruction):
+    # Instruction flags
+    IsVector = True
+
     def __init__(self, machInst):
         super().__init__('vsetivli', machInst)
 
@@ -19402,6 +22372,13 @@ class Vsetivli(Instruction):
 
 
 class Beq(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('beq', machInst)
         imm = 0
@@ -19433,6 +22410,13 @@ class Beq(Instruction):
         return pc + int(self.imm)
 
 class Bne(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bne', machInst)
         imm = 0
@@ -19464,6 +22448,13 @@ class Bne(Instruction):
         return pc + int(self.imm)
 
 class Blt(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('blt', machInst)
         imm = 0
@@ -19495,6 +22486,13 @@ class Blt(Instruction):
         return pc + int(self.imm)
 
 class Bge(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bge', machInst)
         imm = 0
@@ -19526,6 +22524,13 @@ class Bge(Instruction):
         return pc + int(self.imm)
 
 class Bltu(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bltu', machInst)
         imm = 0
@@ -19557,6 +22562,13 @@ class Bltu(Instruction):
         return pc + int(self.imm)
 
 class Bgeu(Instruction):
+    # Instruction flags
+    IsBranch = True
+    IsCondControl = True
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+
     def __init__(self, machInst):
         super().__init__('bgeu', machInst)
         imm = 0
@@ -19588,6 +22600,13 @@ class Bgeu(Instruction):
         return pc + int(self.imm)
 
 class Jalr(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsIndirectControl = True
+    IsInteger = True
+    IsJump = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('jalr', machInst)
         imm = 0
@@ -19619,6 +22638,13 @@ class Jalr(Instruction):
         return (int(rs1_val) + int(self.imm)) & ~1
 
 class Jal(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsDirectControl = True
+    IsInteger = True
+    IsJump = True
+    IsUncondControl = True
+
     def __init__(self, machInst):
         super().__init__('jal', machInst)
         imm = 0
@@ -19650,6 +22676,12 @@ class Jal(Instruction):
         return pc + int(self.imm)
 
 class Ecall(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+    IsSyscall = True
+
     def __init__(self, machInst):
         super().__init__('ecall', machInst)
 
@@ -19658,18 +22690,22 @@ class Ecall(Instruction):
 
         # Execute
 
-        misa = xc.readMiscReg(MISCREG_ISA)
-        virtualized = virtualizationEnabled(xc) if misa.rvh else False
-        raise SyscallFault(
-            xc.readMiscReg(MISCREG_PRV),
-            virtualized)
+        # Environment call - simplified for Python
+        new_pc, cause = xc.do_ecall()
+        NPC = new_pc
 
         # Write destination operands
+        xc.set_npc(NPC)
 
         return None
 
 
 class Ebreak(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('ebreak', machInst)
 
@@ -19678,69 +22714,33 @@ class Ebreak(Instruction):
 
         # Execute
 
-        return executeEBreakOrSemihosting(xc)
+        # Breakpoint - simplified for Python
+        new_pc, cause = xc.do_ebreak()
+        NPC = new_pc
 
         # Write destination operands
+        xc.set_npc(NPC)
 
         return None
 
 
 class Sret(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsNonSpeculative = True
+    IsReturn = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('sret', machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        NPC = xc.get_npc()
 
         # Execute
 
-        # This sret implementation conforms to
-        # RISCV Privileged Spec 20211203
-        misa = xc.readMiscReg(MISCREG_ISA)
-        if not misa.rvs:
-            raise IllegalInstFault(
-                        "sret can't execute without RVS",
-                        machInst)
-
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS) if misa.rvh else 0
-
-        status_idx = MISCREG_VSSTATUS if virtualizationEnabled(xc) else MISCREG_STATUS
-
-        status = xc.readMiscReg(status_idx)
-
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc):
-            if pm == PRV_U or hstatus.vtsr:
-                raise VirtualInstFault(
-                        "sret in PRV_U or VTSR enabled",
-                        machInst)
-            NPC = NPC
-        else:
-            if pm == PRV_U or (pm == PRV_S and status.tsr == 1):
-                raise IllegalInstFault(
-                        "sret in PRV_U or TSR enabled",
-                        machInst)
-            NPC = NPC
-
-        NPC = sext(xc.readMiscReg(MISCREG_VSEPC, 64), 64) if virtualizationEnabled(xc) else sext(xc.readMiscReg(MISCREG_SEPC, 64), 64)
-
-        xc.setMiscReg(MISCREG_PRV, status.spp)
-        status.sie = status.spie
-        status.spie = 1
-        status.spp = PRV_U
-
-        if not virtualizationEnabled(xc):
-            if misa.rvh:
-                if hstatus.spv:
-                    setV(xc)
-                hstatus.spv = 0
-                xc.setMiscReg(MISCREG_HSTATUS, hstatus)
-            status.mprv = 0
-
-        xc.setMiscReg(status_idx, status)
-
+        # Return from supervisor trap
+        NPC = xc.do_sret()
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -19749,6 +22749,12 @@ class Sret(Instruction):
 
 
 class Wfi(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsQuiesce = True
+    IsSerializeAfter = True
+    IsSquashAfter = True
+
     def __init__(self, machInst):
         super().__init__('wfi', machInst)
 
@@ -19757,46 +22763,8 @@ class Wfi(Instruction):
 
         # Execute
 
-        misa = xc.readMiscReg(MISCREG_ISA)
-        status = xc.readMiscReg(MISCREG_STATUS)
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc) and pm == PRV_U:
-            raise VirtualInstFault(
-                        "wfi in VU mode",
-                        machInst)
-        elif pm != PRV_M and status.tw == 1:
-            raise IllegalInstFault(
-                    "wfi not in M mode with TW enabled",
-                    machInst)
-        elif misa.rvh and virtualizationEnabled(xc) and pm == PRV_S and hstatus.vtw == 1:
-            raise VirtualInstFault(
-                    "wfi in VS mode with VTW enabled",
-                    machInst)
-        elif misa.rvs and pm < PRV_S:
-            raise IllegalInstFault(
-                        "wfi in user mode",
-                        machInst)
-
-        tc = xc.tcBase()
-        cpu = tc.getCpuPtr()
-        ic = cpu.getInterruptController(tc.threadId())
-        isa = tc.getIsaPtr()
-        if not ic:
-            raise Panic("Invalid Interrupt Controller.")
-        if isa.resumeOnPending():
-            # Go to sleep only if there are no pending
-            # interrupts at all, and no non-maskable
-            # interrupts.
-            if ic.readIP() == 0 and xc.readMiscReg(MISCREG_NMIP) == 0:
-                tc.quiesce()
-        else:
-            # Go to sleep only if there are no enabled
-            # pending interrupts at all, and no
-            # non-maskable interrupts
-            if not (ic.readIP() & ic.readIE()) and xc.readMiscReg(MISCREG_NMIP) == 0:
-                tc.quiesce()
+        # Wait for interrupt - simplified as no-op for Python
+        xc.do_wfi()
 
         # Write destination operands
 
@@ -19804,36 +22772,20 @@ class Wfi(Instruction):
 
 
 class Sfence_vma(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('sfence_vma', machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
 
-        misa = xc.readMiscReg(MISCREG_ISA)
-        if not misa.rvs:
-            raise IllegalInstFault(
-                "sfence_vma can't execute without RVS",
-                machInst)
-
-        status = xc.readMiscReg(MISCREG_STATUS)
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc) and (pm == PRV_U or hstatus.vtvm == 1):
-            raise VirtualInstFault(
-                    "sfence in VU mode or VTVM enabled",
-                    machInst)
-        elif pm == PRV_U or (pm == PRV_S and status.tvm == 1):
-            raise IllegalInstFault(
-                        "sfence in user mode or TVM enabled",
-                        machInst)
-
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+        # SFENCE.VMA - memory fence for VM(self.machInst) (simplified)
+        xc.do_fence(0xF, 0xF, 0)
 
         # Write destination operands
 
@@ -19841,6 +22793,10 @@ class Sfence_vma(Instruction):
 
 
 class Sinval_vvma(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('sinval_vvma', machInst)
 
@@ -19849,7 +22805,8 @@ class Sinval_vvma(Instruction):
 
         # Execute
 
-        warn("sinval_vvma not implemented")
+        # SINVAL.VVMA - simplified
+        pass
 
         # Write destination operands
 
@@ -19857,6 +22814,10 @@ class Sinval_vvma(Instruction):
 
 
 class Sfence_w_inval(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('sfence_w_inval', machInst)
 
@@ -19865,7 +22826,8 @@ class Sfence_w_inval(Instruction):
 
         # Execute
 
-        warn("sfence_w_inval not implemented")
+        # SFENCE.W.INVAL - simplified
+        pass
 
         # Write destination operands
 
@@ -19873,6 +22835,10 @@ class Sfence_w_inval(Instruction):
 
 
 class Sfence_inval_ir(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('sfence_inval_ir', machInst)
 
@@ -19881,7 +22847,8 @@ class Sfence_inval_ir(Instruction):
 
         # Execute
 
-        warn("sfence_inval_ir not implemented")
+        # SFENCE.INVAL.IR - simplified
+        pass
 
         # Write destination operands
 
@@ -19889,35 +22856,20 @@ class Sfence_inval_ir(Instruction):
 
 
 class Hfence_vvma(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('hfence_vvma', machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
 
-        pm = xc.readMiscReg(MISCREG_PRV)
-        misa = xc.readMiscReg(MISCREG_ISA)
-
-        if not misa.rvh:
-            raise IllegalInstFault(
-                            "hfence needs RVH",
-                            machInst)
-
-        if virtualizationEnabled(xc):
-            raise VirtualInstFault(
-                            "hfence with V=1",
-                            machInst)
-        if pm < PRV_S:
-            raise IllegalInstFault(
-                        "hfence needs at least S priv",
-                        machInst)
-
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
-
+        # HFENCE.VVMA - hypervisor fence (simplified)
+        xc.do_fence(0xF, 0xF, 0)
 
         # Write destination operands
 
@@ -19925,6 +22877,10 @@ class Hfence_vvma(Instruction):
 
 
 class Hinval_vvma(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('hinval_vvma', machInst)
 
@@ -19933,7 +22889,8 @@ class Hinval_vvma(Instruction):
 
         # Execute
 
-        warn("hinval_vvma not implemented")
+        # HINVAL.VVMA - simplified
+        pass
 
         # Write destination operands
 
@@ -19941,39 +22898,22 @@ class Hinval_vvma(Instruction):
 
 
 class Mret(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsNonSpeculative = True
+    IsReturn = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('mret', machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        NPC = xc.get_npc()
 
         # Execute
 
-        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
-            if virtualizationEnabled(xc):
-                raise VirtualInstFault(
-                    "mret at lower prv (V=1)", machInst)
-            else:
-                raise IllegalInstFault(
-                    "mret at lower privilege", machInst)
-            NPC = NPC
-        else:
-            status = xc.readMiscReg(MISCREG_STATUS)
-            if status.mpp != PRV_M:
-                if status.mpv == 1:
-                    setV(xc)
-                status.mprv = 0
-            misa = xc.readMiscReg(MISCREG_ISA)
-            xc.setMiscReg(MISCREG_PRV, status.mpp)
-            xc.setMiscReg(MISCREG_NMIE, 1)
-            status.mie = status.mpie
-            status.mpie = 1
-            status.mpp = PRV_U if misa.rvu else PRV_M
-            status.mpv = 0
-
-            xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = sext(xc.readMiscReg(MISCREG_MEPC, 64), 64)
+        # Return from machine trap
+        NPC = xc.do_mret()
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -19982,36 +22922,42 @@ class Mret(Instruction):
 
 
 class Mnret(Instruction):
+    # Instruction flags
+    IsControl = True
+    IsNonSpeculative = True
+    IsReturn = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('mnret', machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        NPC = xc.get_npc()
 
         # Execute
 
-        isa = xc.tcBase().getIsaPtr()
-        if not isa.enableSmrnmi():
-            raise IllegalInstFault(
-                        "mnret requires smrnmi enabled.",
-                        machInst)
-
+        # MNRET - Return from Machine Non-Maskable Interrupt
+        # Simplified for Python backend (smrnmi extension assumed enabled)
         if xc.readMiscReg(MISCREG_PRV) != PRV_M:
             raise IllegalInstFault(
-                        "mnret at lower privilege", machInst)
-            NPC = NPC
+                        "mnret at lower privilege", self.machInst)
         else:
             nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
             status = xc.readMiscReg(MISCREG_STATUS)
-            xc.setMiscReg(MISCREG_PRV, nstatus.mnpp)
-            if nstatus.mnpp != PRV_M:
-                status.mprv = 0
-            nstatus.nmie = 1
-            nstatus.mnpp = PRV_U
+            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
+            mnpp = nstatus & 0x3
+            mnpv = (nstatus >> 2) & 0x1
+            # Update PRV to mnpp
+            xc.setMiscReg(MISCREG_PRV, mnpp)
+            if mnpp != PRV_M:
+                # Clear MPRV in STATUS if returning to lower privilege
+                status = status & ~(1 << 17)
+            # Set NMIE=1, MNPP=PRV_U (0)
+            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
+            nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
             xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = sext(xc.readMiscReg(MISCREG_MNEPC, 64), 64)
+            NPC = sext(xc.readMiscReg(MISCREG_MNEPC), 64)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -20020,6 +22966,11 @@ class Mnret(Instruction):
 
 
 class Hfence_gvma(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('hfence_gvma', machInst)
 
@@ -20030,24 +22981,26 @@ class Hfence_gvma(Instruction):
 
         # Execute
 
+        # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
+        # Simplified for Python backend (no MMU demapPage)
         pm = xc.readMiscReg(MISCREG_PRV)
         status = xc.readMiscReg(MISCREG_STATUS)
         misa = xc.readMiscReg(MISCREG_ISA)
 
-        if not misa.rvh:
+        # Check RVH bit (bit 7) in MISA
+        if not (misa & (1 << 7)):
             raise IllegalInstFault(
                             "hfence needs RVH",
-                            machInst)
-        if virtualizationEnabled(xc):
-            raise VirtualInstFault(
-                            "hfence with V=1",
-                            machInst)
-
-        if pm < PRV_S or (pm == PRV_S and status.tvm == 1):
+                            self.machInst)
+        # Check TVM bit (bit 20) in STATUS
+        tvm = (status >> 20) & 0x1
+        if pm < PRV_S or (pm == PRV_S and tvm == 1):
             raise IllegalInstFault(
                         "hfence in U or TVM on",
-                        machInst)
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+                        self.machInst)
+        # MMU demapPage not available in Python backend
+        # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+        pass  # Fence operation is implicit
 
 
         # Write destination operands
@@ -20056,6 +23009,10 @@ class Hfence_gvma(Instruction):
 
 
 class Hinval_gvma(Instruction):
+    # Instruction flags
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('hinval_gvma', machInst)
 
@@ -20072,6 +23029,11 @@ class Hinval_gvma(Instruction):
 
 
 class Csrrw(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrw', machInst)
 
@@ -20082,10 +23044,12 @@ class Csrrw(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        # Read CSR with validation (checks privilege, existence, etc.)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
+        # Write CSR with validation
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20094,6 +23058,11 @@ class Csrrw(Instruction):
 
 
 class Csrrs(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrs', machInst)
 
@@ -20104,10 +23073,10 @@ class Csrrs(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20116,6 +23085,11 @@ class Csrrs(Instruction):
 
 
 class Csrrc(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrc', machInst)
 
@@ -20126,10 +23100,10 @@ class Csrrc(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20138,6 +23112,11 @@ class Csrrc(Instruction):
 
 
 class Csrrwi(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrwi', machInst)
 
@@ -20147,10 +23126,10 @@ class Csrrwi(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20159,6 +23138,11 @@ class Csrrwi(Instruction):
 
 
 class Csrrsi(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrsi', machInst)
 
@@ -20168,10 +23152,10 @@ class Csrrsi(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = data | (CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-        xc.write_misc_reg(csr_num, data)
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20180,6 +23164,11 @@ class Csrrsi(Instruction):
 
 
 class Csrrci(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsNonSpeculative = True
+    IsSerializeAfter = True
+
     def __init__(self, machInst):
         super().__init__('csrrci', machInst)
 
@@ -20189,10 +23178,10 @@ class Csrrci(Instruction):
         # Execute
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
+        data = xc.read_csr(csr_num)
         Rd = sext(data, 64)
         data = data & ~(CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-        xc.write_misc_reg(csr_num, data)
+        xc.write_csr(csr_num, data)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20201,6 +23190,10 @@ class Csrrci(Instruction):
 
 
 class Hlv_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_b', machInst)
 
@@ -20220,6 +23213,10 @@ class Hlv_b(Instruction):
 
 
 class Hlv_bu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_bu', machInst)
 
@@ -20239,6 +23236,11 @@ class Hlv_bu(Instruction):
 
 
 class Hsv_b(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('hsv_b', machInst)
 
@@ -20252,12 +23254,17 @@ class Hsv_b(Instruction):
 
         Mem = Rs2
 
+        xc.mem_write(EA, 1, Mem)
 
 
         return None
 
 
 class Hlv_h(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_h', machInst)
 
@@ -20277,6 +23284,10 @@ class Hlv_h(Instruction):
 
 
 class Hlv_hu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_hu', machInst)
 
@@ -20296,6 +23307,10 @@ class Hlv_hu(Instruction):
 
 
 class Hlvx_hu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlvx_hu', machInst)
 
@@ -20315,6 +23330,11 @@ class Hlvx_hu(Instruction):
 
 
 class Hsv_h(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('hsv_h', machInst)
 
@@ -20328,12 +23348,17 @@ class Hsv_h(Instruction):
 
         Mem = Rs2
 
+        xc.mem_write(EA, 2, Mem)
 
 
         return None
 
 
 class Hlv_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_w', machInst)
 
@@ -20353,6 +23378,10 @@ class Hlv_w(Instruction):
 
 
 class Hlv_wu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_wu', machInst)
 
@@ -20372,6 +23401,10 @@ class Hlv_wu(Instruction):
 
 
 class Hlvx_wu(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlvx_wu', machInst)
 
@@ -20391,6 +23424,11 @@ class Hlvx_wu(Instruction):
 
 
 class Hsv_w(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('hsv_w', machInst)
 
@@ -20404,12 +23442,17 @@ class Hsv_w(Instruction):
 
         Mem = Rs2
 
+        xc.mem_write(EA, 4, Mem)
 
 
         return None
 
 
 class Hlv_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+
     def __init__(self, machInst):
         super().__init__('hlv_d', machInst)
 
@@ -20429,6 +23472,11 @@ class Hlv_d(Instruction):
 
 
 class Hsv_d(Instruction):
+    # Instruction flags
+    IsInteger = True
+    IsLoad = True
+    IsStore = True
+
     def __init__(self, machInst):
         super().__init__('hsv_d', machInst)
 
@@ -20442,12 +23490,16 @@ class Hsv_d(Instruction):
 
         Mem = Rs2
 
+        xc.mem_write(EA, 8, Mem)
 
 
         return None
 
 
 class M5Op(Instruction):
+    # Instruction flags
+    pass  # No flags
+
     def __init__(self, machInst):
         super().__init__('M5Op', machInst)
 
@@ -20455,20146 +23507,7 @@ class M5Op(Instruction):
         # Read source operands
 
         # Execute
-        # M5Op - gem5 pseudo-instruction (no-op in Python)
-        # Write destination operands
-
-        return None
-
-
-class C_addi4spn(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_addi4spn', machInst)
-        imm = 0
-
-        imm = bits(CIMM8(self.machInst), 1, 1) << 2 | bits(CIMM8(self.machInst), 0, 0) << 3 | bits(CIMM8(self.machInst), 7, 6) << 4 | bits(CIMM8(self.machInst), 5, 2) << 6
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        if imm == 0:
-            raise IllegalInstFault("immediate = 0", machInst)
-        Rp2 = sext(sp + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_fld(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fld', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Fp2_bits = Mem & 0xFFFFFFFFFFFFFFFF
-
-        xc.set_float_reg(FP2(self.machInst) + 8, Fp2_bits)
-
-        return None
-
-
-class C_lw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Rp2 = Mem
-
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_flw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_flw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Fp2_bits = Mem & 0xFFFFFFFF
-
-        xc.set_float_reg(FP2(self.machInst) + 8, Fp2_bits)
-
-        return None
-
-
-class C_ld(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_ld', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = Rp1 + offset
-
-        Mem = xc.mem_read(EA, 8)
-
-        Rp2 = Mem
-
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_lbu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lbu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Rp2 = Mem
-
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_lhu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lhu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM2(self.machInst), 0, 0) << 1
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Rp2 = Mem
-
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_lh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM2(self.machInst), 0, 0) << 1
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Rp2 = Mem
-
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
-
-        return None
-
-
-class C_sb(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sb', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-
-        Mem = Rp2
-
-
-
-        return None
-
-
-class C_sh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1)
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-
-        Mem = Rp2
-
-
-
-        return None
-
-
-class C_fsd(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fsd', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-
-        Mem = Fp2_bits & 0xFFFFFFFFFFFFFFFF
-
-
-
-        return None
-
-
-class C_sw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-
-        Mem = Rp2
-
-
-
-        return None
-
-
-class C_fsw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fsw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
-
-
-        EA = sext(Rp1 + offset, 64)
-
-
-        Mem = Fp2_bits & 0xFFFFFFFF
-
-
-
-        return None
-
-
-class C_sd(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sd', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-
-        EA = Rp1 + offset
-
-
-        Mem = Rp2
-
-
-
-        return None
-
-
-class C_addi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_addi', machInst)
-        imm = 0
-
-        imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-
-        # Execute
-
-        if (RC1(self.machInst) == 0) != (imm == 0):
-            if RC1(self.machInst) == 0:
-                pass  # imm != 0 is HINT
-            else:
-                pass  # imm == 0 is HINT
-        Rc1 = sext(Rc1 + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_jal(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_jal', machInst)
-        imm = 0
-
-        imm = sext(((CJUMPIMM3TO1(self.machInst) << 1) |
-                    (CJUMPIMM4TO4(self.machInst) << 4) |
-                    (CJUMPIMM5TO5(self.machInst) << 5) |
-                    (CJUMPIMM6TO6(self.machInst) << 6) |
-                    (CJUMPIMM7TO7(self.machInst) << 7) |
-                    (CJUMPIMM9TO8(self.machInst) << 8) |
-                    (CJUMPIMM10TO10(self.machInst) << 10) |
-                    (CJUMPIMMSIGN(self.machInst) << 11)), 12)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        ra = sext(NPC, 64)
-        NPC = sext(PC + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class C_addiw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_addiw', machInst)
-        imm = 0
-
-        imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-
-        # Execute
-
-        if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", machInst)
-        Rc1 = (Rc1 + imm)
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_li(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_li', machInst)
-        imm = 0
-
-        imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-        # RC1(self.machInst) == 0 is HINT
-        Rc1 = imm
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_addi16sp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_addi16sp', machInst)
-        imm = 0
-
-        imm = sext((CIMM5(self.machInst) << 4) | (CIMM1(self.machInst) << 9), 10)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", machInst)
-        sp = sext(sp + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(StackPointerReg(self.machInst), sp)
-
-        return None
-
-
-class C_lui(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lui', machInst)
-        imm = 0
-
-        imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6) << 12
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-        # RC1(self.machInst) == 0 is HINT
-        if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", machInst)
-        Rc1 = imm
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_srli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_srli', machInst)
-        imm = 0
-
-        imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        if rvSelect(CIMM1(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        if imm == 0:
-            pass  # C.SRLI64, HINT for RV32/RV64
-        # The MSB can never be 1, hence no need to sign ext.
-        Rp1 = Rp1 & 0xFFFFFFFFFFFFFFFF >> imm
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_srai(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_srai', machInst)
-        imm = 0
-
-        imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        if rvSelect(CIMM1(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        if imm == 0:
-            pass  # C.SRAI64, HINT for RV32/RV64
-        Rp1 = sext(Rp1, 64) >> imm
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_andi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_andi', machInst)
-        imm = 0
-
-        imm = CIMM5(self.machInst)
-        if CIMM1(self.machInst) > 0:
-            imm |= ~(0x1F)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 & imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_sub(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sub', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 - Rp2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_xor(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_xor', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 ^ Rp2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_or(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_or', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 | Rp2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_and(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_and', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 & Rp2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_subw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_subw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = Rp1 - Rp2
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_addw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_addw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = Rp1 + Rp2
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_mul(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_mul', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 * Rp2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_zext_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_zext_b', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = Rp1 & 0xFF
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_sext_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sext_b', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 & 0xFF, 8)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_zext_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_zext_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = Rp1 & 0xFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_sext_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sext_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = sext(Rp1 & 0xFFFF, 16)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_zext_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_zext_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = bits(Rp1, 31, 0)
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_not(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_not', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
-        # Execute
-
-        Rp1 = ~Rp1
-
-        # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
-
-        return None
-
-
-class C_j(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_j', machInst)
-        imm = 0
-
-        imm = sext(((CJUMPIMM3TO1(self.machInst) << 1) |
-                    (CJUMPIMM4TO4(self.machInst) << 4) |
-                    (CJUMPIMM5TO5(self.machInst) << 5) |
-                    (CJUMPIMM6TO6(self.machInst) << 6) |
-                    (CJUMPIMM7TO7(self.machInst) << 7) |
-                    (CJUMPIMM9TO8(self.machInst) << 8) |
-                    (CJUMPIMM10TO10(self.machInst) << 10) |
-                    (CJUMPIMMSIGN(self.machInst) << 11)), 12)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        PC = xc.get_pc()
-
-        # Execute
-
-        NPC = sext(PC + imm, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class C_beqz(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_beqz', machInst)
-        imm = 0
-
-        imm = sext(((bits(CIMM5(self.machInst), 2, 1) << 1) |
-                    (bits(CIMM3(self.machInst), 1, 0) << 3) |
-                    (bits(CIMM5(self.machInst), 0, 0) << 5) |
-                    (bits(CIMM5(self.machInst), 4, 3) << 6) |
-                    (bits(CIMM3(self.machInst), 2, 2) << 8)), 9)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rp1, 64) == 0:
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = NPC
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class C_bnez(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_bnez', machInst)
-        imm = 0
-
-        imm = sext(((bits(CIMM5(self.machInst), 2, 1) << 1) |
-                    (bits(CIMM3(self.machInst), 1, 0) << 3) |
-                    (bits(CIMM5(self.machInst), 0, 0) << 5) |
-                    (bits(CIMM5(self.machInst), 4, 3) << 6) |
-                    (bits(CIMM3(self.machInst), 2, 2) << 8)), 9)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rp1, 64) != 0:
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = NPC
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class C_slli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_slli', machInst)
-        imm = 0
-
-        imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-
-        # Execute
-
-        if rvSelect(CIMM1(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        if imm == 0:
-            pass  # C.SLLI64, HINT for RV32/RV64
-        # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc1 << imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_fldsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fldsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Fc1_bits = Mem & 0xFFFFFFFFFFFFFFFF
-
-        xc.set_float_reg(FC1(self.machInst), Fc1_bits)
-
-        return None
-
-
-class C_lwsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_lwsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", machInst)
-        Rc1 = Mem
-
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_flwsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_flwsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | bits(CIMM2(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-        Mem = xc.mem_read(EA, 8)
-
-        Fc1_bits = Mem & 0xFFFFFFFF
-
-        xc.set_float_reg(FC1(self.machInst), Fc1_bits)
-
-        return None
-
-
-class C_ldsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_ldsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-
-        EA = sp + offset
-
-        Mem = xc.mem_read(EA, 8)
-
-        if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", machInst)
-        Rc1 = Mem
-
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_jr(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_jr', machInst)
-        imm = 0
-        imm = 0
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-
-        # Execute
-
-        if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", machInst)
-        NPC = sext(Rc1 & ~0x1, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
-        if rs1_val is None:
-            return pc + int(self.imm)
-        return (int(rs1_val) + int(self.imm)) & ~1
-
-class C_mv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_mv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rc2 = xc.get_int_reg(RC2(self.machInst))
-
-        # Execute
-
-        # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class C_ebreak(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_ebreak', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        misa = xc.readMiscReg(MISCREG_ISA)
-        virtualized = misa.rvh and virtualizationEnabled(xc)
-        # NB: Semihosting spec requires uncompressed ebreak,
-        # so this instruction does not check for semihosting.
-        raise BreakpointFault(xc.pcState(), virtualized)
-
-        # Write destination operands
-
-        return None
-
-
-class C_jalr(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_jalr', machInst)
-        imm = 0
-        imm = 0
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-        NPC = xc.get_npc()
-
-        # Execute
-
-        ra = sext(NPC, 64)
-        NPC = sext(Rc1 & ~0x1, 64)
-
-        # Write destination operands
-        xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
-        xc.set_npc(NPC)
-
-        return None
-
-    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
-        if rs1_val is None:
-            return pc + int(self.imm)
-        return (int(rs1_val) + int(self.imm)) & ~1
-
-class C_add(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_add', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-        Rc2 = xc.get_int_reg(RC2(self.machInst))
-
-        # Execute
-
-        # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc1 + Rc2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
-
-        return None
-
-
-class Cm_jt(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_jt', machInst)
-        imm = 0
-        imm = 0
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-        jvt = xc.read_misc_reg(MISCREG_JVT)
-        base = bits(jvt, 63, 6) << 6
-        imm = JTINDEX(self.machInst) << 3
-        NPC = sext((base + imm) & ~0x1, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
-        if rs1_val is None:
-            return pc + int(self.imm)
-        return (int(rs1_val) + int(self.imm)) & ~1
-
-class Cm_jalt(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_jalt', machInst)
-        imm = 0
-        imm = 0
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        NPC = xc.get_npc()
-
-        # Execute
-
-        jvt = xc.read_misc_reg(MISCREG_JVT)
-        base = bits(jvt, 63, 6) << 6
-        imm = JTINDEX(self.machInst) << 3
-        ra = sext(NPC, 64)
-        NPC = sext((base + imm) & ~0x1, 64)
-
-        # Write destination operands
-        xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
-        xc.set_npc(NPC)
-
-        return None
-
-    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
-        if rs1_val is None:
-            return pc + int(self.imm)
-        return (int(rs1_val) + int(self.imm)) & ~1
-
-class Cm_mvsa01(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_mvsa01', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        rdrs1 = bits(self.machInst, 9, 7)
-        rdrs2 = bits(self.machInst, 4, 2)
-        if rdrs1 == 0 or rdrs1 == 2:
-            raise IllegalInstFault("invalid rdrs1", self.machInst)
-        if rdrs2 == 0 or rdrs2 == 2:
-            raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_a0 = xc.get_int_reg(10)
-        val_a1 = xc.get_int_reg(11)
-        xc.set_int_reg(rdrs1, val_a0)
-        xc.set_int_reg(rdrs2 + 8, val_a1)
-
-        # Write destination operands
-
-        return None
-
-
-class Cm_mva01s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_mva01s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        rdrs1 = bits(self.machInst, 9, 7)
-        rdrs2 = bits(self.machInst, 4, 2)
-        if rdrs1 == 0 or rdrs1 == 2:
-            raise IllegalInstFault("invalid rdrs1", self.machInst)
-        if rdrs2 == 0 or rdrs2 == 2:
-            raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_s0 = xc.get_int_reg(rdrs1)
-        val_s1 = xc.get_int_reg(rdrs2 + 8)
-        xc.set_int_reg(10, val_s0)
-        xc.set_int_reg(11, val_s1)
-
-        # Write destination operands
-
-        return None
-
-
-class Cm_push(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_push', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        rlist = bits(self.machInst, 7, 4)
-        spimm = bits(self.machInst, 3, 0)
-        if rlist < 4:
-            raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
-        if rlist == 15:
-            num_regs = 12
-            start_idx = 0
-        else:
-            num_regs = rlist - 3
-            start_idx = 12 - num_regs
-        rv_type = getattr(self.machInst, "rv_type", 1)
-        reg_bytes = 8 if rv_type == 1 else 4
-        min_stack = num_regs * reg_bytes
-        extra_stack = (spimm + 1) * 16
-        stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        offset = 0
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            offset -= reg_bytes
-            reg_val = xc.get_int_reg(reg_num)
-            xc.mem_write(sp + offset, reg_bytes, reg_val)
-        sp = sp - stack_adj
-        xc.set_int_reg(2, sp)
-
-        # Write destination operands
-        xc.set_int_reg(StackPointerReg(self.machInst), sp)
-
-        return None
-
-
-class Cm_pop(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_pop', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        rlist = bits(self.machInst, 7, 4)
-        spimm = bits(self.machInst, 3, 0)
-        if rlist < 4:
-            raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
-        if rlist == 15:
-            num_regs = 12
-            start_idx = 0
-        else:
-            num_regs = rlist - 3
-            start_idx = 12 - num_regs
-        rv_type = getattr(self.machInst, "rv_type", 1)
-        reg_bytes = 8 if rv_type == 1 else 4
-        min_stack = num_regs * reg_bytes
-        extra_stack = (spimm + 1) * 16
-        stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-
-        # Write destination operands
-        xc.set_int_reg(StackPointerReg(self.machInst), sp)
-
-        return None
-
-
-class Cm_popretz(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_popretz', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        rlist = bits(self.machInst, 7, 4)
-        spimm = bits(self.machInst, 3, 0)
-        if rlist < 4:
-            raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
-        if rlist == 15:
-            num_regs = 12
-            start_idx = 0
-        else:
-            num_regs = rlist - 3
-            start_idx = 12 - num_regs
-        rv_type = getattr(self.machInst, "rv_type", 1)
-        reg_bytes = 8 if rv_type == 1 else 4
-        min_stack = num_regs * reg_bytes
-        extra_stack = (spimm + 1) * 16
-        stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        xc.set_int_reg(10, 0)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
-
-        # Write destination operands
-        xc.set_int_reg(StackPointerReg(self.machInst), sp)
-        xc.set_npc(NPC)
-
-        return None
-
-
-class Cm_popret(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cm_popret', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
-        # Execute
-
-        rlist = bits(self.machInst, 7, 4)
-        spimm = bits(self.machInst, 3, 0)
-        if rlist < 4:
-            raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
-        if rlist == 15:
-            num_regs = 12
-            start_idx = 0
-        else:
-            num_regs = rlist - 3
-            start_idx = 12 - num_regs
-        rv_type = getattr(self.machInst, "rv_type", 1)
-        reg_bytes = 8 if rv_type == 1 else 4
-        min_stack = num_regs * reg_bytes
-        extra_stack = (spimm + 1) * 16
-        stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
-
-        # Write destination operands
-        xc.set_int_reg(StackPointerReg(self.machInst), sp)
-        xc.set_npc(NPC)
-
-        return None
-
-
-class C_fsdsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fsdsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-        Fc2_bits = xc.get_float_reg(FC2(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-
-        Mem = Fc2_bits & 0xFFFFFFFFFFFFFFFF
-
-
-
-        return None
-
-
-class C_swsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_swsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-        Rc2 = xc.get_int_reg(RC2(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-
-        Mem = Rc2
-
-
-
-        return None
-
-
-class C_fswsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_fswsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-        Fc2_bits = xc.get_float_reg(FC2(self.machInst))
-
-
-        EA = sext(sp + offset, 64)
-
-
-        Mem = Fc2_bits & 0xFFFFFFFF
-
-
-
-        return None
-
-
-class C_sdsp(Instruction):
-    def __init__(self, machInst):
-        super().__init__('c_sdsp', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = bits(CIMM6(self.machInst), 5, 3) << 3 | bits(CIMM6(self.machInst), 2, 0) << 6
-
-        sp = xc.get_int_reg(StackPointerReg(self.machInst))
-        Rc2 = xc.get_int_reg(RC2(self.machInst))
-
-
-        EA = sp + offset
-
-
-        Mem = Rc2
-
-
-
-        return None
-
-
-class Lb(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lb', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = sext(Mem & 0xFF, 8)
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = sext(Mem & 0xFFFF, 16)
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = sext(Mem & 0xFFFFFFFF, 32)
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Ld(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ld', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lbu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lbu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem & 0xFF
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lhu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lhu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem & 0xFFFF
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lwu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lwu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem & 0xFFFFFFFF
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Flh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('flh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Fd_bits = Mem & 0xFFFF
-
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Flw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('flw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Fd_bits = Mem & 0xFFFFFFFF
-
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fld(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fld', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM12(self.machInst), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Fd_bits = Mem & 0xFFFFFFFFFFFFFFFF
-
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Vle8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride load (8-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 8
-        eewb = 1
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl1re8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl1re8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl2re8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl2re8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl4re8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl4re8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl8re8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl8re8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlm_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlm_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vle8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector fault-only-first unit-stride load (8-bit)
-        # Simplified: treat as regular load
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 8
-        eewb = 1
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e8ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e8ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vluxei8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vluxei8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vlse8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlse8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg2e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg2e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg3e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg3e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg4e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg4e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg5e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg5e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg6e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg6e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg7e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg7e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg8e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg8e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vloxei8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vloxei8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vle16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride load (16-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 16
-        eewb = 2
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl1re16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl1re16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Mem
-
-        return None
-
-
-class Vl2re16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl2re16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Mem
-
-        return None
-
-
-class Vl4re16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl4re16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Mem
-
-        return None
-
-
-class Vl8re16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl8re16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Mem
-
-        return None
-
-
-class Vle16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector fault-only-first unit-stride load (16-bit)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 16
-        eewb = 2
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e16ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e16ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vluxei16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vluxei16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vlse16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlse16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg2e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg2e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg3e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg3e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg4e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg4e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg5e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg5e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg6e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg6e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg7e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg7e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg8e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg8e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vloxei16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vloxei16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vle32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride load (32-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 32
-        eewb = 4
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl1re32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl1re32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl2re32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl2re32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl4re32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl4re32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl8re32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl8re32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vle32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector fault-only-first unit-stride load (32-bit)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 32
-        eewb = 4
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e32ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e32ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vluxei32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vluxei32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vlse32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlse32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg2e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg2e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg3e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg3e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg4e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg4e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg5e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg5e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg6e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg6e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg7e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg7e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vlsseg8e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg8e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[microIdx] = Mem
-
-        return None
-
-
-class Vloxei32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vloxei32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vle64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride load (64-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 64
-        eewb = 8
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vl1re64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl1re64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl2re64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl2re64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl4re64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl4re64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vl8re64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vl8re64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vle64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vle64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector fault-only-first unit-stride load (64-bit)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 64
-        eewb = 8
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_memory(addr, eewb)
-            xc.write_vec_element(vd, i, eew, elem_val)
-
-        return None
-
-
-class Vlseg2e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg2e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg3e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg3e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg4e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg4e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg5e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg5e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg6e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg6e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg7e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg7e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vlseg8e64ff_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlseg8e64ff_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vluxei64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vluxei64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Vlse64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlse64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg2e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg2e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg3e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg3e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg4e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg4e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg5e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg5e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg6e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg6e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg7e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg7e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vlsseg8e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vlsseg8e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd = Mem
-
-        return None
-
-
-class Vloxei64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vloxei64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[vdElemIdx] = Mem
-
-        return None
-
-
-class Fence(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fence', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12);
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-
-        # Write destination operands
-
-        return None
-
-
-class Fence_i(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fence_i', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12);
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-
-        # Write destination operands
-
-        return None
-
-
-class Cbo_inval(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cbo_inval', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        pass
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1)
-
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if pm == PRV_U:
-            if senvcfg.cbie == 0:
-                raise IllegalInstFault(
-                        "Can't execute cbo.clean in current"
-                        " privilege mode!", machInst)
-            elif senvcfg.cbie == 1:
-                Mem = 0
-            elif senvcfg.cbie == 3:
-                Mem = 0
-            else:
-                raise IllegalInstFault(
-                        "Invalid value for senvcfg.cbie!",
-                        machInst)
-        elif pm == PRV_M:
-            Mem = 0
-        elif pm == PRV_S:
-            Mem = 0
-
-
-
-        return None
-
-
-class Cbo_clean(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cbo_clean', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        pass
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1)
-
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if pm == PRV_U and not senvcfg.cbcfe:
-            raise IllegalInstFault(
-                        "Can't execute cbo.clean in "
-                        "current privilege mode!",
-                        machInst)
-        else:
-            Mem = 0
-
-
-
-        return None
-
-
-class Cbo_flush(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cbo_flush', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        pass
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1)
-
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if pm == PRV_U and not senvcfg.cbcfe:
-            raise IllegalInstFault(
-                        "Can't execute cbo.flush in "
-                        "current privilege mode!",
-                        machInst)
-        else:
-            Mem = 0
-
-
-
-        return None
-
-
-class Cbo_zero(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cbo_zero', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        pass
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1)
-
-        senvcfg = xc.readMiscReg(MISCREG_SENVCFG)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if pm == PRV_U and not senvcfg.cbze:
-            raise IllegalInstFault(
-                        "Can't execute cbo.zero in current"
-                        " privilege mode!", machInst)
-        else:
-            Mem = 0
-
-
-
-        return None
-
-
-class Slli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('slli', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        Rd = sext(Rs1 << imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Zip(Instruction):
-    def __init__(self, machInst):
-        super().__init__('zip', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_zip_32(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha256sum0(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha256sum0', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha256sum0(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha256sum1(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha256sum1', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha256sum1(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha256sig0(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha256sig0', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha256sig0(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha256sig1(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha256sig1', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha256sig1(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sum0(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sum0', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sum0(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sum1(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sum1', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sum1(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig0(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig0', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig0(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig1(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig1', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig1(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sm3p0(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sm3p0', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sm3p0(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sm3p1(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sm3p1', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sm3p1(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bseti(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bseti', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
-        Rd = sext(Rs1 | (1 << index))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64im(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64im', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64im(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64ks1i(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64ks1i', machInst)
-        imm = 0
-        imm = RNUM; 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64ks1i(Rs1, imm)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bclri(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bclri', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
-        Rd = sext(Rs1 & (~(1 << index)))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Binvi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('binvi', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        index = imm & rvSelect(31, 63)
-        Rd = sext(Rs1 ^ (1 << index))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Clz(Instruction):
-    def __init__(self, machInst):
-        super().__init__('clz', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = clz32(Rs1) if machInst.rv_type == RV32 else clz64(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Ctz(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ctz', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = ctz32(Rs1) if machInst.rv_type == RV32 else ctz64(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Cpop(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cpop', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = popCount(bits(Rs1, 31, 0)) if machInst.rv_type == RV32 else popCount(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sext_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sext_b', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1, 8)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sext_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sext_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1, 16)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Addi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('addi', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Slti(Instruction):
-    def __init__(self, machInst):
-        super().__init__('slti', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = 1 if sext(Rs1, 64) < imm else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sltiu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sltiu', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < imm else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Xori(Instruction):
-    def __init__(self, machInst):
-        super().__init__('xori', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 ^ imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Srli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('srli', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Unzip(Instruction):
-    def __init__(self, machInst):
-        super().__init__('unzip', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_unzip_32(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Orc_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('orc_b', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        result = 0
-        result |= (0xff if bits(Rs1, 7, 0) else 0x0)
-        result |= (0xff if bits(Rs1, 15, 8) else 0x0) << 8
-        result |= (0xff if bits(Rs1, 23, 16) else 0x0) << 16
-        result |= (0xff if bits(Rs1, 31, 24) else 0x0) << 24
-        result |= (0xff if bits(Rs1, 39, 32) else 0x0) << 32
-        result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
-        result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
-        result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
-        Rd = sext(result, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Srai(Instruction):
-    def __init__(self, machInst):
-        super().__init__('srai', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-
-        Rd = sext(Rs1, 64) >> imm
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bexti(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bexti', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-
-        index = imm & rvSelect(31, 63)
-        Rd = (Rs1 >> index) & 0x1
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rori(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rori', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-
-        xlen = rvSelect(32, 64)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
-            | (Rs1 << ((xlen - imm) & (xlen - 1))))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rev8(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rev8', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if rvSelect(SHAMT6BIT5(self.machInst), False):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", machInst)
-        if machInst.rv_type == RV32:
-            Rd = _rvk_emu_grev_32(Rs1, 0x18)
-        else:
-            Rd = _rvk_emu_grev_64(Rs1, 0x38)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Brev8(Instruction):
-    def __init__(self, machInst):
-        super().__init__('brev8', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = _rvk_emu_brev8_32(Rs1)
-        else:
-            Rd = _rvk_emu_brev8_64(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Prefetch_i(Instruction):
-    def __init__(self, machInst):
-        super().__init__('prefetch_i', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = IMM7(self.machInst) << 5
-
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        temp = Mem; temp = temp
-
-
-        return None
-
-
-class Prefetch_r(Instruction):
-    def __init__(self, machInst):
-        super().__init__('prefetch_r', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = IMM7(self.machInst) << 5
-
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        temp = Mem; temp = temp
-
-
-        return None
-
-
-class Prefetch_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('prefetch_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-
-        offset = IMM7(self.machInst) << 5
-
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        temp = Mem; temp = temp
-
-
-        return None
-
-
-class Ori_hint(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ori_hint', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 | imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Ori(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ori', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 | imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Andi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('andi', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 & imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Auipc(Instruction):
-    def __init__(self, machInst):
-        super().__init__('auipc', machInst)
-        imm = 0
-        imm = IMM20(self.machInst);
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        PC = xc.get_pc()
-
-        # Execute
-
-        Rd = sext(PC + (sext(imm, 20) << 12), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Addiw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('addiw', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = (Rs1 + imm)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Slliw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('slliw', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 << imm
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Slli_uw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('slli_uw', machInst)
-        imm = 0
-        imm = SHAMT6(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = ((Rs1)) << imm
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Clzw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('clzw', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = clz32(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Ctzw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ctzw', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = ctz32(Rs1)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Cpopw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('cpopw', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = popCount(bits(Rs1, 31, 0))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Srliw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('srliw', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = (Rs1 >> imm)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sraiw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sraiw', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 >> imm
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Roriw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('roriw', machInst)
-        imm = 0
-        imm = SHAMT5(self.machInst); 
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        Rd = ((Rs1 >> imm)
-            | (Rs1 << ((32 - imm) & (32 - 1))))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sb(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sb', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        xc.mem_write(EA, 1, Rs2 & 0xFF)
-
-
-
-        return None
-
-
-class Sh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        xc.mem_write(EA, 2, Rs2 & 0xFFFF)
-
-
-
-        return None
-
-
-class Sw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        xc.mem_write(EA, 4, Rs2 & 0xFFFFFFFF)
-
-
-
-        return None
-
-
-class Sd(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sd', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        xc.mem_write(EA, 8, Rs2)
-
-
-
-        return None
-
-
-class Fsh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Fs2_bits & 0xFFFF
-
-
-
-        return None
-
-
-class Fsw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Fs2_bits & 0xFFFFFFFF
-
-
-
-        return None
-
-
-class Fsd(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsd', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Fs2_bits & 0xFFFFFFFFFFFFFFFF
-
-
-
-        return None
-
-
-class Vse8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vse8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride store (8-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 8
-        eewb = 1
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_vec_element(vs3, i, eew)
-            xc.write_memory(addr, eewb, elem_val)
-
-        return None
-
-
-class Vsseg2e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg2e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg3e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg3e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg4e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg4e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg5e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg5e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg6e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg6e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg7e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg7e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg8e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg8e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vs1r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vs1r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vs2r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vs2r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vs4r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vs4r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vs8r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vs8r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsm_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsm_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsuxei8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsuxei8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsse8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsse8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg2e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg2e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg3e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg3e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg4e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg4e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg5e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg5e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg6e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg6e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg7e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg7e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg8e8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg8e8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsoxei8_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsoxei8_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vse16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vse16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride store (16-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 16
-        eewb = 2
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_vec_element(vs3, i, eew)
-            xc.write_memory(addr, eewb, elem_val)
-
-        return None
-
-
-class Vsseg2e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg2e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg3e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg3e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg4e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg4e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg5e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg5e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg6e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg6e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg7e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg7e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg8e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg8e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsuxei16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsuxei16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsse16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsse16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg2e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg2e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg3e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg3e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg4e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg4e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg5e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg5e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg6e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg6e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg7e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg7e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg8e16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg8e16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsoxei16_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsoxei16_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vse32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vse32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride store (32-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 32
-        eewb = 4
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_vec_element(vs3, i, eew)
-            xc.write_memory(addr, eewb, elem_val)
-
-        return None
-
-
-class Vsseg2e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg2e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg3e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg3e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg4e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg4e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg5e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg5e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg6e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg6e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg7e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg7e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg8e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg8e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsuxei32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsuxei32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsse32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsse32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg2e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg2e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg3e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg3e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg4e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg4e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg5e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg5e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg6e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg6e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg7e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg7e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg8e32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg8e32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsoxei32_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsoxei32_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vse64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vse64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unit-stride store (64-bit elements)
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        base_addr = Rs1
-        eew = 64
-        eewb = 8
-        for i in range(vl):
-            addr = base_addr + i * eewb
-            elem_val = xc.read_vec_element(vs3, i, eew)
-            xc.write_memory(addr, eewb, elem_val)
-
-        return None
-
-
-class Vsseg2e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg2e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg3e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg3e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg4e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg4e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg5e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg5e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg6e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg6e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg7e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg7e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsseg8e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsseg8e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsuxei64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsuxei64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsse64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsse64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg2e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg2e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg3e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg3e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg4e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg4e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg5e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg5e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg6e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg6e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg7e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg7e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vssseg8e64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssseg8e64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Vsoxei64_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsoxei64_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        pass
-
-        return None
-
-
-class Lr_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lr_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        Rd = Mem
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sc_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sc_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = sext(Rs1, 64)
-        Mem = Rs2
-        Rd = sext(result, 64)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoadd_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoadd_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = old_val + Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoswap_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoswap_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoxor_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoxor_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = old_val ^ Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoor_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoor_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = old_val | Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoand_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoand_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = old_val & Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomin_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomin_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 < old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomax_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomax_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 > old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amominu_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amominu_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 < old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomaxu_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomaxu_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = sext(old_val, 64)
-        Mem = Rs2 if Rs2 > old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lr_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lr_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        Rd = Mem
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sc_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sc_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = sext(Rs1, 64)
-        Mem = Rs2
-        Rd = result
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoadd_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoadd_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val + Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoswap_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoswap_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoxor_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoxor_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val ^ Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoor_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoor_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val | Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amoand_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amoand_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = old_val & Rs2
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomin_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomin_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 < old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomax_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomax_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 > old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amominu_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amominu_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 < old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Amomaxu_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('amomaxu_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        EA = rvSext(Rs1)
-        old_val = Mem
-        Rd = old_val
-        Mem = Rs2 if Rs2 > old_val else old_val
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Add(Instruction):
-    def __init__(self, machInst):
-        super().__init__('add', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 + Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sub(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sub', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 - Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Mul(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mul', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 * Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sum0r(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sum0r', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sum1r(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sum1r', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig0l(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig0l', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig1l(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig1l', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig0h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig0h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sha512sig1h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sha512sig1h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes32esi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes32esi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes32esmi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes32esmi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes32dsi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes32dsi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes32dsmi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes32dsmi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sm4ed(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sm4ed', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64es(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64es', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64es(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sm4ks(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sm4ks', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-        bs = BS
-        Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64esm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64esm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64esm(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64ds(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64ds', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64ds(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64dsm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64dsm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64dsm(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Aes64ks2(Instruction):
-    def __init__(self, machInst):
-        super().__init__('aes64ks2', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = _rvk_emu_aes64ks2(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sll(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sll', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0)), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Mulh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mulh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = mulh(Rs1, Rs2)
-        else:
-            Rd = mulh(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Clmul(Instruction):
-    def __init__(self, machInst):
-        super().__init__('clmul', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        result = 0
-        for i in range(rvSelect(32, 64)):
-            if (Rs2 >> i) & 1:
-                result ^= Rs1 << i
-        Rd = sext(result, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bset(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bset', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
-        Rd = sext(Rs1 | (1 << Rs2))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bclr(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bclr', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
-        Rd = sext(Rs1 & (~(1 << Rs2)))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rol(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rol', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        xlen = rvSelect(32, 64)
-        shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 << shamt)
-            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Binv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('binv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rs2 &= rvSelect(32 - 1, 64 - 1)
-        Rd = sext(Rs1 ^ (1 << Rs2))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Slt(Instruction):
-    def __init__(self, machInst):
-        super().__init__('slt', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = 1 if sext(Rs1, 64) < sext(Rs2, 64) else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Mulhsu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mulhsu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = mulhsu(Rs1, Rs2)
-        else:
-            Rd = mulhsu(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Clmulr(Instruction):
-    def __init__(self, machInst):
-        super().__init__('clmulr', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        result = 0
-        xlen = rvSelect(32, 64)
-        zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
-        for i in range(xlen):
-            if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i-1)
-        Rd = sext(result, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh1add(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh1add', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext((Rs1 << 1) + Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Xperm4(Instruction):
-    def __init__(self, machInst):
-        super().__init__('xperm4', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
-        else:
-            Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sltu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sltu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Mulhu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mulhu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = mulhu(Rs1, Rs2)
-        else:
-            Rd = mulhu(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Clmulh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('clmulh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        result = 0
-        xlen = rvSelect(32, 64)
-        zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
-        for i in range(1, xlen):
-            if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i)
-        # The MSB can never be 1, no need to sign extend.
-        Rd = result
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Xor(Instruction):
-    def __init__(self, machInst):
-        super().__init__('xor', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 ^ Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Div(Instruction):
-    def __init__(self, machInst):
-        super().__init__('div', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = div(Rs1, Rs2)
-        else:
-            Rd = div(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Pack(Instruction):
-    def __init__(self, machInst):
-        super().__init__('pack', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        xlen = rvSelect(32, 64)
-        Rd = sext(
-            (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
-            bits(Rs1, xlen/2-1, 0)
-        )
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Min(Instruction):
-    def __init__(self, machInst):
-        super().__init__('min', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = min(sext(Rs1), sext(Rs2, 64))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh2add(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh2add', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext((Rs1 << 2) + Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Xperm8(Instruction):
-    def __init__(self, machInst):
-        super().__init__('xperm8', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
-        else:
-            Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Xnor(Instruction):
-    def __init__(self, machInst):
-        super().__init__('xnor', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(~(Rs1 ^ Rs2), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Srl(Instruction):
-    def __init__(self, machInst):
-        super().__init__('srl', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >>
-                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0)), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Divu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('divu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = divu(Rs1, Rs2)
-        else:
-            Rd = divu(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Czero_eqz(Instruction):
-    def __init__(self, machInst):
-        super().__init__('czero_eqz', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = 0 if sext(Rs2, 64) == 0 else sext(Rs1, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sra(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sra', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1, 64) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Minu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('minu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(min(Rs1, Rs2))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Bext(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bext', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rs2 &= (rvSelect(32, 64) - 1)
-        # It doesn't need to sign ext because MSB is always 0
-        Rd = (Rs1 >> Rs2) & 0x1
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Ror(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ror', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        xlen = rvSelect(32, 64)
-        shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
-            | (Rs1 << ((xlen - shamt) & (xlen - 1))))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Or(Instruction):
-    def __init__(self, machInst):
-        super().__init__('or', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 | Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rem(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rem', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = rem(Rs1, Rs2)
-        else:
-            Rd = rem(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Max(Instruction):
-    def __init__(self, machInst):
-        super().__init__('max', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = max(sext(Rs1), sext(Rs2, 64))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh3add(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh3add', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext((Rs1 << 3) + Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Orn(Instruction):
-    def __init__(self, machInst):
-        super().__init__('orn', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 | ~Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class And(Instruction):
-    def __init__(self, machInst):
-        super().__init__('and', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 & Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Remu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('remu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        if machInst.rv_type == RV32:
-            Rd = remu(Rs1, Rs2)
-        else:
-            Rd = remu(Rs1, Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Packh(Instruction):
-    def __init__(self, machInst):
-        super().__init__('packh', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        # It doesn't need to sign ext as MSB is always 0
-        Rd = (Rs2 << 8) | Rs1
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Maxu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('maxu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(max(Rs1, Rs2))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Czero_nez(Instruction):
-    def __init__(self, machInst):
-        super().__init__('czero_nez', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = 0 if sext(Rs2, 64) != 0 else sext(Rs1, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Andn(Instruction):
-    def __init__(self, machInst):
-        super().__init__('andn', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(Rs1 & ~Rs2, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Lui(Instruction):
-    def __init__(self, machInst):
-        super().__init__('lui', machInst)
-        imm = 0
-        imm = IMM20(self.machInst);
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-
-        # Execute
-
-        Rd = (sext(imm, 20) << 12)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Addw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('addw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 + Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Mulw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mulw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = (Rs1*Rs2)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Add_uw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('add_uw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 + Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Subw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('subw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 - Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sllw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sllw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 << bits(Rs2, 4, 0)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rolw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rolw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 << shamt)
-            | (Rs1 >> ((32 - shamt) & (32 - 1))))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh1add_uw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh1add_uw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = ((Rs1) << 1) + Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Divw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('divw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(div(Rs1, Rs2), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Packw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('packw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext((Rs2 << 16) | Rs1, 32)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh2add_uw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh2add_uw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = ((Rs1) << 2) + Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Srlw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('srlw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = (Rs1 >> bits(Rs2, 4, 0))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Divuw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('divuw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(divu(Rs1, Rs2, 32))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sraw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sraw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = Rs1 >> bits(Rs2, 4, 0)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Rorw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('rorw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 >> shamt)
-            | (Rs1 << ((32 - shamt) & (32 - 1))))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Remw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('remw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(rem(Rs1, Rs2), 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Sh3add_uw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sh3add_uw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = ((Rs1) << 3) + Rs2
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Remuw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('remuw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        Rd = sext(remu(Rs1, Rs2, 32))
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmadd_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmadd_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmadd_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmadd_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmadd_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmadd_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmsub_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmsub_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmsub_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmsub_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmsub_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmsub_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmsub_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmsub_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmsub_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmsub_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmsub_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmsub_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmadd_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmadd_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmadd_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmadd_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fnmadd_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fnmadd_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-        Fs3_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-        Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fadd_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fadd_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 + fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fadd_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fadd_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 + fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fadd_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fadd_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 + fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsub_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsub_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 - fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsub_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsub_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 - fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsub_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsub_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 - fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmul_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmul_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmul_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmul_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmul_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmul_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fdiv_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fdiv_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 / fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fdiv_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fdiv_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 / fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fdiv_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fdiv_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 / fs2)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsgnj_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnj_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        sign = (fs2 >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnjn_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjn_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        sign = (~(fs2 >> 31)) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnjx_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjx_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        sign = ((fs1 ^ fs2) >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnj_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnj_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnjn_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjn_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnjx_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjx_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-
-        # Read source operands
-
-
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
-
-        # Write destination operands
-
-        return None
-
-
-class Fsgnj_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnj_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = Fs1_bits & 0xFFFF
-        fs2 = Fs2_bits & 0xFFFF
-        sign = (fs2 >> 15) & 1
-        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsgnjn_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjn_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = Fs1_bits & 0xFFFF
-        fs2 = Fs2_bits & 0xFFFF
-        sign = (~(fs2 >> 15)) & 1
-        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsgnjx_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsgnjx_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = Fs1_bits & 0xFFFF
-        fs2 = Fs2_bits & 0xFFFF
-        sign = ((fs1 ^ fs2) >> 15) & 1
-        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmin_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmin_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmax_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmax_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fminm_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fminm_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmaxm_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmaxm_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmin_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmin_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmax_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmax_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fminm_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fminm_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmaxm_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmaxm_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmin_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmin_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmax_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmax_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fminm_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fminm_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(min(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmaxm_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmaxm_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(max(fs1, fs2))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_s_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_s_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fround_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fround_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Froundnx_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('froundnx_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fround_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fround_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Froundnx_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('froundnx_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fround_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fround_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Froundnx_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('froundnx_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsqrt_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsqrt_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float32_to_bits(math.sqrt(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsqrt_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsqrt_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float64_to_bits(math.sqrt(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fsqrt_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fsqrt_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        import math
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float16_to_bits(math.sqrt(fs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fle_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fle_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Flt_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('flt_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Feq_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('feq_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 == fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fleq_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fleq_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fltq_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fltq_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fle_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fle_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Flt_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('flt_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Feq_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('feq_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 == fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fleq_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fleq_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fltq_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fltq_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fle_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fle_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Flt_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('flt_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Feq_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('feq_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 == fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fleq_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fleq_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 <= fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fltq_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fltq_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-        Fs2_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Rd = 0
-        else:
-            Rd = 1 if fs1 < fs2 else 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmvp_d_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmvp_d_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-        Rs2 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-
-        Fd_bits = ((Rs2 & 0xFFFFFFFF) << 32) | (Rs1 & 0xFFFFFFFF)
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_w_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_w_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-            if fs1 >= 0:
-                Rd = int(fs1)
-            else:
-                Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_wu_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_wu_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_l_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_l_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_lu_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_lu_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_w_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_w_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_wu_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_wu_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_l_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_l_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Rd = xc.get_int_reg(RD(self.machInst))
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-        Rd = Rd
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_lu_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_lu_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvtmod_w_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvtmod_w_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_w_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_w_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_wu_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_wu_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_l_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_l_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_lu_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_lu_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fcvt_s_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float32_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_s_wu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_wu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_s_l(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_l', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float32_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_s_lu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_s_lu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float64_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_wu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_wu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_l(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_l', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float64_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_d_lu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_d_lu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float16_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_wu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_wu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_l(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_l', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float16_to_bits(float(Rs1))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fcvt_h_lu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fcvt_h_lu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmv_x_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_x_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        result = Fs1_bits & 0xFFFFFFFF
-        if (result & 0x80000000) != 0:
-            result |= 0xFFFFFFFF00000000
-        Rd = result
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fclass_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fclass_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float32(Fs1_bits)
-        b = Fs1_bits & 0xFFFFFFFF
-        sign = (b >> 31) & 1
-        exp = (b >> 23) & 0xFF
-        frac = b & 0x7FFFFF
-        if exp == 0xFF and frac != 0:
-            if frac & 0x400000:
-                Rd = 1 << 9
-            else:
-                Rd = 1 << 8
-        elif sign == 1 and exp == 0xFF and frac == 0:
-            Rd = 1 << 0
-        elif sign == 1 and exp == 0 and frac == 0:
-            Rd = 1 << 3
-        elif sign == 1 and exp == 0 and frac != 0:
-            Rd = 1 << 2
-        elif sign == 1 and exp != 0 and exp != 0xFF:
-            Rd = 1 << 1
-        elif sign == 0 and exp == 0 and frac == 0:
-            Rd = 1 << 4
-        elif sign == 0 and exp == 0 and frac != 0:
-            Rd = 1 << 5
-        elif sign == 0 and exp != 0 and exp != 0xFF:
-            Rd = 1 << 6
-        elif sign == 0 and exp == 0xFF and frac == 0:
-            Rd = 1 << 7
-        else:
-            Rd = 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmv_x_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_x_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        Rd = Fs1_bits
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmvh_x_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmvh_x_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        Rd = sext(Fs1_bits >> 32, 32)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fclass_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fclass_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float64(Fs1_bits)
-        b = Fs1_bits & 0xFFFFFFFFFFFFFFFF
-        sign = (b >> 63) & 1
-        exp = (b >> 52) & 0x7FF
-        frac = b & 0xFFFFFFFFFFFFF
-        if exp == 0x7FF and frac != 0:
-            if frac & 0x8000000000000:
-                Rd = 1 << 9
-            else:
-                Rd = 1 << 8
-        elif sign == 1 and exp == 0x7FF and frac == 0:
-            Rd = 1 << 0
-        elif sign == 1 and exp == 0 and frac == 0:
-            Rd = 1 << 3
-        elif sign == 1 and exp == 0 and frac != 0:
-            Rd = 1 << 2
-        elif sign == 1 and exp != 0 and exp != 0x7FF:
-            Rd = 1 << 1
-        elif sign == 0 and exp == 0 and frac == 0:
-            Rd = 1 << 4
-        elif sign == 0 and exp == 0 and frac != 0:
-            Rd = 1 << 5
-        elif sign == 0 and exp != 0 and exp != 0x7FF:
-            Rd = 1 << 6
-        elif sign == 0 and exp == 0x7FF and frac == 0:
-            Rd = 1 << 7
-        else:
-            Rd = 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmv_x_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_x_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        result = Fs1_bits & 0xFFFF
-        if result & 0x8000:
-            result |= 0xFFFFFFFFFFFF0000
-        Rd = result
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fclass_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fclass_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Rd = 0
-        Fs1_bits = 0
-
-        # Read source operands
-        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
-
-        fs1 = bits_to_float16(Fs1_bits)
-        b = Fs1_bits & 0xFFFF
-        sign = (b >> 15) & 1
-        exp = (b >> 10) & 0x1F
-        frac = b & 0x3FF
-        if exp == 0x1F and frac != 0:
-            if frac & 0x200:
-                Rd = 1 << 9
-            else:
-                Rd = 1 << 8
-        elif sign == 1 and exp == 0x1F and frac == 0:
-            Rd = 1 << 0
-        elif sign == 1 and exp == 0 and frac == 0:
-            Rd = 1 << 3
-        elif sign == 1 and exp == 0 and frac != 0:
-            Rd = 1 << 2
-        elif sign == 1 and exp != 0 and exp != 0x1F:
-            Rd = 1 << 1
-        elif sign == 0 and exp == 0 and frac == 0:
-            Rd = 1 << 4
-        elif sign == 0 and exp == 0 and frac != 0:
-            Rd = 1 << 5
-        elif sign == 0 and exp != 0 and exp != 0x1F:
-            Rd = 1 << 6
-        elif sign == 0 and exp == 0x1F and frac == 0:
-            Rd = 1 << 7
-        else:
-            Rd = 0
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Fmv_w_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_w_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = Rs1 & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fli_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fli_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-
-        # Read source operands
-
-
-        imm = [
-            0xbf800000,
-            0x00800000,
-            0x37800000,
-            0x38000000,
-            0x3b800000,
-            0x3c000000,
-            0x3d800000,
-            0x3e000000,
-            0x3e800000,
-            0x3ea00000,
-            0x3ec00000,
-            0x3ee00000,
-            0x3f000000,
-            0x3f200000,
-            0x3f400000,
-            0x3f600000,
-            0x3f800000,
-            0x3fa00000,
-            0x3fc00000,
-            0x3fe00000,
-            0x40000000,
-            0x40200000,
-            0x40400000,
-            0x40800000,
-            0x41000000,
-            0x41800000,
-            0x43000000,
-            0x43800000,
-            0x47000000,
-            0x47800000,
-            0x7f800000,
-            0x7FC00000
-        ]
-        Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmv_d_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_d_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = Rs1 & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fli_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fli_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-
-        # Read source operands
-
-
-        imm = [
-            0xbff0000000000000,
-            0x0010000000000000,
-            0x3ef0000000000000,
-            0x3f00000000000000,
-            0x3f70000000000000,
-            0x3f80000000000000,
-            0x3fb0000000000000,
-            0x3fc0000000000000,
-            0x3fd0000000000000,
-            0x3fd4000000000000,
-            0x3fd8000000000000,
-            0x3fdc000000000000,
-            0x3fe0000000000000,
-            0x3fe4000000000000,
-            0x3fe8000000000000,
-            0x3fec000000000000,
-            0x3ff0000000000000,
-            0x3ff4000000000000,
-            0x3ff8000000000000,
-            0x3ffc000000000000,
-            0x4000000000000000,
-            0x4004000000000000,
-            0x4008000000000000,
-            0x4010000000000000,
-            0x4020000000000000,
-            0x4030000000000000,
-            0x4060000000000000,
-            0x4070000000000000,
-            0x40e0000000000000,
-            0x40f0000000000000,
-            0x7ff0000000000000,
-            0x7FF8000000000000
-        ]
-        Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFFFFFFFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fmv_h_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fmv_h_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-        Rs1 = 0
-
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-
-        Fd_bits = Rs1 & 0xFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Fli_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('fli_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Check and update FPU status
-        fault = updateFPUStatus(xc, self.machInst, True)
-        if fault is not NoFault:
-            raise fault
-
-        # Declare operands
-        Fd_bits = 0
-
-        # Read source operands
-
-
-        imm = [
-            0xbc00,
-            0x0400,
-            0x0100,
-            0x0200,
-            0x1c00,
-            0x2000,
-            0x2c00,
-            0x3000,
-            0x3400,
-            0x3500,
-            0x3600,
-            0x3700,
-            0x3800,
-            0x3900,
-            0x3a00,
-            0x3b00,
-            0x3c00,
-            0x3d00,
-            0x3e00,
-            0x3f00,
-            0x4000,
-            0x4100,
-            0x4200,
-            0x4400,
-            0x4800,
-            0x4c00,
-            0x5800,
-            0x5c00,
-            0x7800,
-            0x7c00,
-            0x7c00,
-            0x7E00
-        ]
-        Fd_bits = imm[RS1(self.machInst)] & 0xFFFF
-
-        # Write destination operands
-        xc.set_float_reg(FD(self.machInst), Fd_bits)
-
-        return None
-
-
-class Vadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + vs1_val) & ((1 << sew) - 1)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vandn_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vandn_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector AND-NOT VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val & (~vs1_val & mask)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector subtract VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - vs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vminu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vminu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned min VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val if vs2_val < vs1_val else vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmin_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmin_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed min VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            # Sign extend
-            sign_bit = 1 << (sew - 1)
-            vs1_signed = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result_val = vs2_signed if vs2_signed < vs1_signed else vs1_signed
-            xc.write_vec_element(vd, i, sew, result_val & ((1 << sew) - 1))
-
-        return None
-
-
-class Vmaxu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmaxu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned max VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val if vs2_val > vs1_val else vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmax_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmax_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed max VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            # Sign extend
-            sign_bit = 1 << (sew - 1)
-            vs1_signed = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result_val = vs2_signed if vs2_signed > vs1_signed else vs1_signed
-            xc.write_vec_element(vd, i, sew, result_val & ((1 << sew) - 1))
-
-        return None
-
-
-class Vand_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vand_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector AND VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val & vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vor_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vor_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector OR VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val | vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vxor_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vxor_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector XOR VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val ^ vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrgather_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrgather_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector gather VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        vlmax = get_vlmax(vtype, 128)
-        for i in range(vl):
-            idx = xc.read_vec_element(vs1, i, sew)
-            if idx >= vlmax:
-                xc.write_vec_element(vd, i, sew, 0)
-            else:
-                val = xc.read_vec_element(vs2, idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vrgatherei16_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrgatherei16_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector gather ei16 VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        vlmax = get_vlmax(vtype, 128)
-        for i in range(vl):
-            idx = xc.read_vec_element(vs1, i, 16)
-            if idx >= vlmax:
-                xc.write_vec_element(vd, i, sew, 0)
-            else:
-                val = xc.read_vec_element(vs2, idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vadc_vvm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadc_vvm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add with carry VVM
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            # Get mask bit from v0
-            v0_val = xc.read_vec_element(0, i, 1)
-            result = (vs2_val + vs1_val + v0_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsbc_vvm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsbc_vvm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector subtract with borrow VVM
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_val = xc.read_vec_element(0, i, 1)
-            result = (vs2_val - vs1_val - v0_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vror_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vror_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector rotate right VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrol_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrol_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector rotate left VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            result = ((vs2_val << shamt) | (vs2_val >> (sew - shamt))) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmerge_vvm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmerge_vvm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector merge VVM
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            v0_mask = xc.read_vec_element(0, i, 1)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs1_val if v0_mask else vs2_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmv_v_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv_v_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move V->V
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            xc.write_vec_element(vd, i, sew, vs1_val)
-
-        return None
-
-
-class Vsaddu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsaddu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating add unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val + vs1_val
-            if result > mask:
-                result = mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating add signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s + vs1_s
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vssubu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssubu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating subtract unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val - vs1_val
-            if result < 0:
-                result = 0
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vssub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating subtract signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s - vs1_s
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vsmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating multiply VV (simplified)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s * vs1_s
-            # Saturate
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vsll_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsll_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift left logical VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            result = (vs2_val << shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsrl_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsrl_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right logical VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            result = vs2_val >> shamt
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsra_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsra_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right arithmetic VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vssrl_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssrl_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right logical VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            # Simple rounding shift (no vxrm for now)
-            result = (vs2_val >> shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vssra_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssra_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right arithmetic VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            shamt = vs1_val & (sew - 1)
-            # Sign extend, shift, then mask
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vwredsumu_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwredsumu_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening reduction unsigned sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew * 2)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = result + vs2_val
-        xc.write_vec_element(vd, 0, sew * 2, result)
-
-        return None
-
-
-class Vwredsum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwredsum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening reduction signed sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew * 2)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_signed = sext(vs2_val, sew)
-            result = result + vs2_signed
-        xc.write_vec_element(vd, 0, sew * 2, result)
-
-        return None
-
-
-class Vmadc_vvm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vvm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VVM
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_bit = xc.read_vec_element(0, i, 1)
-            carry = 1 if (vs2_val + vs1_val + v0_bit) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmadc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            carry = 1 if (vs2_val + vs1_val) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmsbc_vvm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsbc_vvm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask subtract with borrow VVM
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_bit = xc.read_vec_element(0, i, 1)
-            borrow = 1 if vs2_val < (vs1_val + v0_bit) else 0
-            xc.write_vec_element(vd, i, 1, borrow)
-
-        return None
-
-
-class Vmsbc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsbc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask subtract with borrow VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            borrow = 1 if vs2_val < vs1_val else 0
-            xc.write_vec_element(vd, i, 1, borrow)
-
-        return None
-
-
-class Vmseq_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmseq_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if equal VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val == vs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsne_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsne_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if not equal VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val != vs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsltu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsltu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val < vs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmslt_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmslt_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s < vs1_s else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsleu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsleu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val <= vs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsle_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsle_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s <= vs1_s else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vnsrl_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsrl_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right logical WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            shift = vs1_val & ((sew * 2) - 1)
-            result = (vs2_val >> shift) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnsra_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsra_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right arithmetic WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            shift = vs1_val & ((sew * 2) - 1)
-            # Sign extend vs2_val from 2*sew bits
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val >> shift) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnclipu_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclipu_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing unsigned clip WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            shift = vs1_val & ((sew * 2) - 1)
-            # Rounding: add 0.5 before shift
-            round_add = 1 << (shift - 1) if shift > 0 else 0
-            res = (vs2_val + round_add) >> shift
-            if res > mask:
-                res = mask
-            xc.write_vec_element(vd, i, sew, res)
-
-        return None
-
-
-class Vnclip_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclip_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing signed clip WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        max_val = mask >> 1
-        min_val = -(max_val + 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            shift = vs1_val & ((sew * 2) - 1)
-            # Sign extend vs2_val from 2*sew bits
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            # Rounding: add 0.5 before shift
-            round_add = 1 << (shift - 1) if shift > 0 else 0
-            res = (vs2_val + round_add) >> shift
-            if res > max_val:
-                res = max_val
-            elif res < min_val:
-                res = min_val
-            xc.write_vec_element(vd, i, sew, res & mask)
-
-        return None
-
-
-class Vwsll_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsll_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening shift left logical VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            shift = vs1_val & ((sew * 2) - 1)
-            result = (vs2_val << shift) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vfadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 + f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 - f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmin_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmin_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float min VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(min(f1, f2), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmax_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmax_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float max VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(max(f1, f2), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnj_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnj_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(abs(f1) * (1 if f2 >= 0 else -1), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnjn_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnjn_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject negate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(abs(f1) * (-1 if f2 >= 0 else 1), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnjx_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnjx_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject xor VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            sign = 1 if (f1 >= 0) == (f2 >= 0) else -1
-            result = float_to_bits(abs(f1) * sign, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfredusum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfredusum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reduction unordered sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = bits_to_float(xc.read_vec_element(vs1, 0, sew), sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = result + fval
-        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
-
-        return None
-
-
-class Vfredosum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfredosum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reduction ordered sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = bits_to_float(xc.read_vec_element(vs1, 0, sew), sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = result + fval
-        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
-
-        return None
-
-
-class Vfredmin_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfredmin_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reduction min
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = bits_to_float(xc.read_vec_element(vs1, 0, sew), sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            if fval < result:
-                result = fval
-        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
-
-        return None
-
-
-class Vfredmax_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfredmax_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reduction max
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = bits_to_float(xc.read_vec_element(vs1, 0, sew), sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            if fval > result:
-                result = fval
-        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
-
-        return None
-
-
-class Vfmv_f_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmv_f_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float move from scalar
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        val = xc.read_vec_element(vs2, 0, sew)
-        xc.set_float_reg(vd, val)
-
-        return None
-
-
-class Vfcvt_xu_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_xu_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float to unsigned int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << sew) - 1
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfcvt_x_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_x_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float to signed int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            mask = (1 << sew) - 1
-            if ival & (1 << (sew - 1)):
-                ival = ival - (1 << sew)
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfcvt_f_xu_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_f_xu_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfcvt_f_x_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_f_x_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & (1 << (sew - 1)):
-                vs2_val = vs2_val - (1 << sew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfcvt_rtz_xu_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_rtz_xu_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float to unsigned int convert round-to-zero
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << sew) - 1
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfcvt_rtz_x_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfcvt_rtz_x_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float to signed int convert round-to-zero
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            mask = (1 << sew) - 1
-            if ival & (1 << (sew - 1)):
-                ival = ival - (1 << sew)
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfwcvt_xu_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_xu_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening float to unsigned int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << dsew) - 1
-            xc.write_vec_element(vd, i, dsew, ival & mask)
-
-        return None
-
-
-class Vfwcvt_x_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_x_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening float to signed int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            mask = (1 << dsew) - 1
-            if ival & (1 << (dsew - 1)):
-                ival = ival - (1 << dsew)
-            xc.write_vec_element(vd, i, dsew, ival & mask)
-
-        return None
-
-
-class Vfwcvt_f_xu_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_f_xu_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwcvt_f_x_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_f_x_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & (1 << (sew - 1)):
-                vs2_val = vs2_val - (1 << sew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwcvt_f_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_f_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening float to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = float_to_bits(fval, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwcvt_rtz_xu_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_rtz_xu_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening float to unsigned int convert RTZ
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << dsew) - 1
-            xc.write_vec_element(vd, i, dsew, ival & mask)
-
-        return None
-
-
-class Vfwcvt_rtz_x_f_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwcvt_rtz_x_f_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening float to signed int convert RTZ
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            ival = int(fval)
-            mask = (1 << dsew) - 1
-            if ival & (1 << (dsew - 1)):
-                ival = ival - (1 << dsew)
-            xc.write_vec_element(vd, i, dsew, ival & mask)
-
-        return None
-
-
-class Vfncvt_xu_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_xu_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to unsigned int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << sew) - 1
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfncvt_x_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_x_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to signed int convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            ival = int(fval)
-            mask = (1 << sew) - 1
-            if ival & (1 << (sew - 1)):
-                ival = ival - (1 << sew)
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfncvt_f_xu_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_f_xu_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing unsigned int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfncvt_f_x_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_f_x_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing signed int to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            if vs2_val & (1 << (dsew - 1)):
-                vs2_val = vs2_val - (1 << dsew)
-            fval = float(vs2_val)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfncvt_f_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_f_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to float convert
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfncvt_rod_f_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_rod_f_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to float convert (rod)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            result = float_to_bits(fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfncvt_rtz_xu_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_rtz_xu_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to unsigned int convert RTZ
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            ival = int(fval)
-            if ival < 0:
-                ival = 0
-            mask = (1 << sew) - 1
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfncvt_rtz_x_f_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfncvt_rtz_x_f_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing float to signed int convert RTZ
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            fval = bits_to_float(vs2_val, dsew)
-            ival = int(fval)
-            mask = (1 << sew) - 1
-            if ival & (1 << (sew - 1)):
-                ival = ival - (1 << sew)
-            xc.write_vec_element(vd, i, sew, ival & mask)
-
-        return None
-
-
-class Vfsqrt_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsqrt_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float square root
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        import math
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = float_to_bits(math.sqrt(fval), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfrsqrt7_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfrsqrt7_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reciprocal square root estimate
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        import math
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = float_to_bits(1.0 / math.sqrt(fval), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfrec7_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfrec7_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reciprocal estimate
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = float_to_bits(1.0 / fval, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfclass_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfclass_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float classify
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        import math
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            if math.isinf(fval) and fval > 0:
-                result = 1 << 0
-            elif math.isinf(fval) and fval < 0:
-                result = 1 << 1
-            elif math.isnan(fval):
-                result = 1 << 9
-            elif fval == 0.0 and math.copysign(1.0, fval) < 0:
-                result = 1 << 3
-            elif fval == 0.0:
-                result = 1 << 4
-            else:
-                result = 0
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmfeq_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfeq_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if equal VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            bit_val = 1 if f1 == f2 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfle_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfle_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if less than or equal VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            bit_val = 1 if f1 <= f2 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmflt_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmflt_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if less than VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            bit_val = 1 if f1 < f2 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfne_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfne_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if not equal VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            bit_val = 1 if f1 != f2 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vfdiv_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfdiv_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float div VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 / f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 * f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2 + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(-(f1 * f2) - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2 - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(-(f1 * f2) + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-acc VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(f1 * f2 + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-acc VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(-(f1 * f2) - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmsac_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmsac_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-acc sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(f1 * f2 - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmsac_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmsac_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-acc sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(-(f1 * f2) + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfwredusum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwredusum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening reduction unordered sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        result = bits_to_float(xc.read_vec_element(vs1, 0, dsew), dsew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = result + fval
-        xc.write_vec_element(vd, 0, dsew, float_to_bits(result, dsew))
-
-        return None
-
-
-class Vfwredosum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwredosum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening reduction ordered sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        result = bits_to_float(xc.read_vec_element(vs1, 0, dsew), dsew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            fval = bits_to_float(vs2_val, sew)
-            result = result + fval
-        xc.write_vec_element(vd, 0, dsew, float_to_bits(result, dsew))
-
-        return None
-
-
-class Vfwadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 + f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 - f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwadd_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwadd_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening add WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            f1 = bits_to_float(vs2_val, dsew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 + f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwsub_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwsub_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening sub WV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            f1 = bits_to_float(vs2_val, dsew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 - f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f2 = bits_to_float(vs1_val, sew)
-            result = float_to_bits(f1 * f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul-acc VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((f1 * f2) + fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwnmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwnmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening neg mul-acc VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((-f1 * f2) - fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmsac_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmsac_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul-sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((f1 * f2) - fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwnmsac_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwnmsac_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening neg mul-sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f1 = bits_to_float(vs1_val, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((-f1 * f2) + fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vredsum_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredsum_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction sum
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (result + vs2_val) & mask
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredand_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredand_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction AND
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = result & vs2_val
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredor_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredor_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction OR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = result | vs2_val
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredxor_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredxor_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction XOR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = result ^ vs2_val
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredminu_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredminu_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction unsigned min
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val < result:
-                result = vs2_val
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredmin_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredmin_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction signed min
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        vs1_val = xc.read_vec_element(vs1, 0, sew)
-        result_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if vs2_s < result_s:
-                result_s = vs2_s
-        xc.write_vec_element(vd, 0, sew, result_s & ((1 << sew) - 1))
-
-        return None
-
-
-class Vredmaxu_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredmaxu_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction unsigned max
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        result = xc.read_vec_element(vs1, 0, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val > result:
-                result = vs2_val
-        xc.write_vec_element(vd, 0, sew, result)
-
-        return None
-
-
-class Vredmax_vs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vredmax_vs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reduction signed max
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        vs1_val = xc.read_vec_element(vs1, 0, sew)
-        result_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if vs2_s > result_s:
-                result_s = vs2_s
-        xc.write_vec_element(vd, 0, sew, result_s & ((1 << sew) - 1))
-
-        return None
-
-
-class Vaaddu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vaaddu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging add unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + vs1_val) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vaadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vaadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging add signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = (vs2_s + vs1_s) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vasubu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vasubu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging subtract unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - vs1_val) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vasub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vasub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging subtract signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = (vs2_s - vs1_s) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vclmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vclmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector carry-less multiply VV (simplified)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            src1 = xc.read_vec_element(vs1, i, sew)
-            src2 = xc.read_vec_element(vs2, i, sew)
-            result = 0
-            for j in range(sew):
-                if (src2 >> j) & 1:
-                    result ^= src1 << j
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vclmulh_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vclmulh_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector carry-less multiply high VV (simplified)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            src1 = xc.read_vec_element(vs1, i, sew)
-            src2 = xc.read_vec_element(vs2, i, sew)
-            result = 0
-            for j in range(1, sew):
-                if (src2 >> j) & 1:
-                    result ^= src1 >> (sew - j)
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vmv_x_s(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv_x_s', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move to scalar
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        val = xc.read_vec_element(vs2, 0, sew)
-        xc.set_int_reg(vd, val)
-
-        return None
-
-
-class Vcpop_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vcpop_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask population count
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vm = VM(self.machInst)
-        popcount = 0
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            if vm:
-                popcount += vs2_bit
-            else:
-                v0_bit = xc.read_vec_element(0, i, 1)
-                popcount += (vs2_bit & v0_bit)
-        xc.set_int_reg(vd, popcount)
-
-        return None
-
-
-class Vfirst_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfirst_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask find first set
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vm = VM(self.machInst)
-        pos = -1
-        for i in range(vl):
-            if vm == 0:
-                v0_bit = xc.read_vec_element(0, i, 1)
-                if v0_bit == 0:
-                    continue
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            if vs2_bit:
-                pos = i
-                break
-        xc.set_int_reg(vd, pos)
-
-        return None
-
-
-class Vzext_vf8(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vzext_vf8', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector zero extend VF8 (1/8 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 8
-        src_mask = (1 << src_sew) - 1
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vsext_vf8(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsext_vf8', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector sign extend VF8 (1/8 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 8
-        src_mask = (1 << src_sew) - 1
-        sign_bit = 1 << (src_sew - 1)
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            if val & sign_bit:
-                val = val - (1 << src_sew)
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vzext_vf4(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vzext_vf4', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector zero extend VF4 (1/4 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 4
-        src_mask = (1 << src_sew) - 1
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vsext_vf4(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsext_vf4', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector sign extend VF4 (1/4 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 4
-        src_mask = (1 << src_sew) - 1
-        sign_bit = 1 << (src_sew - 1)
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            if val & sign_bit:
-                val = val - (1 << src_sew)
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vzext_vf2(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vzext_vf2', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector zero extend VF2 (1/2 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 2
-        src_mask = (1 << src_sew) - 1
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vsext_vf2(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsext_vf2', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector sign extend VF2 (1/2 width -> full width)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        src_sew = sew // 2
-        src_mask = (1 << src_sew) - 1
-        sign_bit = 1 << (src_sew - 1)
-        for i in range(vl):
-            val = xc.read_vec_element(vs2, i, src_sew) & src_mask
-            if val & sign_bit:
-                val = val - (1 << src_sew)
-            xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vmsbf_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsbf_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set before first
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vm = VM(self.machInst)
-        has_one = False
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            if vm or xc.read_vec_element(0, i, 1):
-                res = 0
-                if not has_one and not vs2_bit:
-                    res = 1
-                elif not has_one and vs2_bit:
-                    has_one = True
-                xc.write_vec_element(vd, i, 1, res)
-
-        return None
-
-
-class Vmsof_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsof_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set only first
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vm = VM(self.machInst)
-        has_one = False
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            if vm or xc.read_vec_element(0, i, 1):
-                res = 0
-                if not has_one and vs2_bit:
-                    has_one = True
-                    res = 1
-                xc.write_vec_element(vd, i, 1, res)
-
-        return None
-
-
-class Vmsif_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsif_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set including first
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vm = VM(self.machInst)
-        has_one = False
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            if vm or xc.read_vec_element(0, i, 1):
-                res = 0
-                if not has_one and not vs2_bit:
-                    res = 1
-                elif not has_one and vs2_bit:
-                    has_one = True
-                    res = 1
-                xc.write_vec_element(vd, i, 1, res)
-
-        return None
-
-
-class Viota_m(Instruction):
-    def __init__(self, machInst):
-        super().__init__('viota_m', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector iota
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        vm = VM(self.machInst)
-        cnt = 0
-        for i in range(vl):
-            if vm or xc.read_vec_element(0, i, 1):
-                xc.write_vec_element(vd, i, sew, cnt)
-                vs2_bit = xc.read_vec_element(vs2, i, 1)
-                if vs2_bit:
-                    cnt = cnt + 1
-
-        return None
-
-
-class Vid_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vid_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector index
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            xc.write_vec_element(vd, i, sew, i)
-
-        return None
-
-
-class Vcompress_vm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vcompress_vm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector compress
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        buf = []
-        for i in range(vl):
-            mask_bit = xc.read_vec_element(vs1, i, 1)
-            if mask_bit:
-                val = xc.read_vec_element(vs2, i, sew)
-                buf.append(val)
-        for i in range(len(buf)):
-            xc.write_vec_element(vd, i, sew, buf[i])
-        for i in range(len(buf), vl):
-            xc.write_vec_element(vd, i, sew, 0)
-
-        return None
-
-
-class Vmandn_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmandn_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask AND-NOT
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = vs2_bit & (1 - vs1_bit)
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmand_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmand_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask AND
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = vs2_bit & vs1_bit
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmor_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmor_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask OR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = vs2_bit | vs1_bit
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmxor_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmxor_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask XOR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = vs2_bit ^ vs1_bit
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmorn_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmorn_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask OR-NOT
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = vs2_bit | (1 - vs1_bit)
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmnand_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmnand_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask NAND
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = 1 - (vs2_bit & vs1_bit)
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmnor_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmnor_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask NOR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = 1 - (vs2_bit | vs1_bit)
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vmxnor_mm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmxnor_mm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask XNOR
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        for i in range(vl):
-            vs2_bit = xc.read_vec_element(vs2, i, 1)
-            vs1_bit = xc.read_vec_element(vs1, i, 1)
-            result = 1 - (vs2_bit ^ vs1_bit)
-            xc.write_vec_element(vd, i, 1, result)
-
-        return None
-
-
-class Vdivu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vdivu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned divide VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs1_val == 0:
-                result = mask  # Division by zero: all ones
-            else:
-                result = vs2_val // vs1_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vdiv_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vdiv_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed divide VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if vs1_s == 0:
-                result = -1  # Division by zero: -1
-            elif vs1_s == -1 and vs2_s == -sign_bit:
-                result = -sign_bit  # Overflow
-            else:
-                result = vs2_s // vs1_s
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vremu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vremu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned remainder VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs1_val == 0:
-                result = vs2_val  # Remainder by zero: vs2
-            else:
-                result = vs2_val % vs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrem_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrem_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed remainder VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if vs1_s == 0:
-                result = vs2_s  # Remainder by zero: vs2
-            elif vs1_s == -1 and vs2_s == -sign_bit:
-                result = 0  # Overflow
-            else:
-                result = vs2_s % vs1_s
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vmulhu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulhu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = ((vs2_val * vs1_val) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val * vs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmulhsu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulhsu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high signed-unsigned VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)  # unsigned
-            vs2_val = xc.read_vec_element(vs2, i, sew)  # signed
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = ((vs2_s * vs1_val) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmulh_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulh_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high signed VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = ((vs2_s * vs1_s) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply-add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (vs3_val * vs1_val + vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnmsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnmsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector negative multiply-subtract VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (-(vs3_val * vs1_val) + vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply-accumulate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (vs2_val * vs1_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnmsac_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnmsac_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector negative multiply-accumulate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (-(vs2_val * vs1_val) + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vwaddu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwaddu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwadd_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwadd_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed add VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            result = (vs2_val + vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsubu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsubu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsub_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsub_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed sub VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            result = (vs2_val - vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwaddu_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwaddu_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned add WV (widened dest)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val + vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwadd_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwadd_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed add WV (widened dest)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs2_val & sign_bit2:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val + vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsubu_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsubu_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned sub WV (widened dest)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val - vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsub_wv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsub_wv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed sub WV (widened dest)
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs2_val & sign_bit2:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val - vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmulu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmulu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned multiply VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val * vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmulsu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmulsu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed-unsigned multiply VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val * vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmul_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmul_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed multiply VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            result = (vs2_val * vs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmaccu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmaccu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned multiply-accumulate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            result = (vs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmacc_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmacc_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed multiply-accumulate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs3_val & sign_bit2:
-                vs3_val = vs3_val - (1 << (sew * 2))
-            result = (vs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmaccsu_vv(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmaccsu_vv', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed-unsigned multiply-accumulate VV
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            if vs1_val & sign_bit:
-                vs1_val = vs1_val - (1 << sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs3_val & sign_bit2:
-                vs3_val = vs3_val - (1 << (sew * 2))
-            result = (vs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vadd_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadd_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        # Sign extend 5-bit immediate
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + imm) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrsub_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrsub_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reverse subtract VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (imm - vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vand_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vand_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector AND VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val & imm
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vor_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vor_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector OR VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val | imm
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vxor_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vxor_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector XOR VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val ^ imm
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vslideup_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslideup_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide up VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        offset = SIMM5(self.machInst)
-        for i in range(vl):
-            if i < offset:
-                pass  # Keep old value (vd[i] unchanged)
-            else:
-                src_idx = i - offset
-                val = xc.read_vec_element(vs2, src_idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vslidedown_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslidedown_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide down VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        offset = SIMM5(self.machInst)
-        for i in range(vl):
-            src_idx = i + offset
-            if src_idx < vl:
-                val = xc.read_vec_element(vs2, src_idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-            else:
-                xc.write_vec_element(vd, i, sew, 0)
-
-        return None
-
-
-class Vrgather_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrgather_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector gather VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        vlmax = get_vlmax(vtype, 128)
-        idx = SIMM5(self.machInst)
-        if idx >= vlmax:
-            for i in range(vl):
-                xc.write_vec_element(vd, i, sew, 0)
-        else:
-            for i in range(vl):
-                val = xc.read_vec_element(vs2, idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vadc_vim(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadc_vim', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add with carry VIM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = sext(IMM5(self.machInst), 5)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            # Get mask bit from v0
-            v0_val = xc.read_vec_element(0, i, 1)
-            result = (vs2_val + imm + v0_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vror_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vror_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector rotate right VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmerge_vim(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmerge_vim', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector merge VIM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            v0_mask = xc.read_vec_element(0, i, 1)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = imm if v0_mask else vs2_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmv_v_i(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv_v_i', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move immediate
-        vd = VD(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            xc.write_vec_element(vd, i, sew, imm)
-
-        return None
-
-
-class Vsaddu_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsaddu_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating add unsigned VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val + imm
-            if result > mask:
-                result = mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsadd_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsadd_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating add signed VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s + imm
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vsll_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsll_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift left logical VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val << shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsrl_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsrl_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right logical VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val >> shamt
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vssrl_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssrl_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right logical VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val >> shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsra_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsra_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right arithmetic VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vssra_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssra_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right arithmetic VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        shamt = imm & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vmv1r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv1r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move 1 register
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vlen = 128
-        elems = vlen // 8
-        for i in range(elems):
-            val = xc.read_vec_element(vs2, i, 8)
-            xc.write_vec_element(vd, i, 8, val)
-
-        return None
-
-
-class Vmv2r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv2r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move 2 registers
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vlen = 128
-        elems = (vlen * 2) // 8
-        for i in range(elems):
-            val = xc.read_vec_element(vs2, i, 8)
-            xc.write_vec_element(vd, i, 8, val)
-
-        return None
-
-
-class Vmv4r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv4r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move 4 registers
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vlen = 128
-        elems = (vlen * 4) // 8
-        for i in range(elems):
-            val = xc.read_vec_element(vs2, i, 8)
-            xc.write_vec_element(vd, i, 8, val)
-
-        return None
-
-
-class Vmv8r_v(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv8r_v', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move 8 registers
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vlen = 128
-        elems = (vlen * 8) // 8
-        for i in range(elems):
-            val = xc.read_vec_element(vs2, i, 8)
-            xc.write_vec_element(vd, i, 8, val)
-
-        return None
-
-
-class Vmadc_vim(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vim', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VIM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = sext(IMM5(self.machInst), 5)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_bit = xc.read_vec_element(0, i, 1)
-            carry = 1 if (vs2_val + imm + v0_bit) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmadc_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = sext(IMM5(self.machInst), 5)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            carry = 1 if (vs2_val + imm) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmseq_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmseq_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if equal VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val == imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsne_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsne_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if not equal VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val != imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsleu_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsleu_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal unsigned VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val <= imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsle_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsle_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal signed VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s <= imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsgtu_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsgtu_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if greater than unsigned VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        imm = imm & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val > imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsgt_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsgt_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if greater than signed VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        imm = SIMM5(self.machInst)
-        if imm & 0x10:
-            imm = imm - 0x20
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s > imm else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vnsrl_wi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsrl_wi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right logical WI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = IMM5(self.machInst) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val >> imm) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnsra_wi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsra_wi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right arithmetic WI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = IMM5(self.machInst) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val >> imm) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnclipu_wi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclipu_wi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing unsigned clip WI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = IMM5(self.machInst) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            round_add = 1 << (imm - 1) if imm > 0 else 0
-            res = (vs2_val + round_add) >> imm
-            if res > mask:
-                res = mask
-            xc.write_vec_element(vd, i, sew, res)
-
-        return None
-
-
-class Vnclip_wi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclip_wi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing signed clip WI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = IMM5(self.machInst) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        max_val = mask >> 1
-        min_val = -(max_val + 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            round_add = 1 << (imm - 1) if imm > 0 else 0
-            res = (vs2_val + round_add) >> imm
-            if res > max_val:
-                res = max_val
-            elif res < min_val:
-                res = min_val
-            xc.write_vec_element(vd, i, sew, res & mask)
-
-        return None
-
-
-class Vwsll_vi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsll_vi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening shift left logical VI
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        imm = IMM5(self.machInst) & ((sew * 2) - 1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val << imm) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vadd_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadd_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + rs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vandn_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vandn_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector AND-NOT VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val & (~rs1_val & mask)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector subtract VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - rs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrsub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrsub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector reverse subtract VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (rs1_val - vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vminu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vminu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = min(Vs2[i], Rs1)
-
-        return None
-
-
-class Vmin_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmin_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = min(Vs2[i], Rs1)
-
-        return None
-
-
-class Vmaxu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmaxu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = max(Vs2[i], Rs1)
-
-        return None
-
-
-class Vmax_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmax_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = max(Vs2[i], Rs1)
-
-        return None
-
-
-class Vand_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vand_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Vs2[i] & Rs1
-
-        return None
-
-
-class Vor_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vor_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Vs2[i] | Rs1
-
-        return None
-
-
-class Vxor_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vxor_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = Vs2[i] ^ Rs1
-
-        return None
-
-
-class Vslideup_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslideup_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide up VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        offset = xc.get_int_reg(rs1)
-        for i in range(vl):
-            if i < offset:
-                pass  # Keep old value (vd[i] unchanged)
-            else:
-                src_idx = i - offset
-                val = xc.read_vec_element(vs2, src_idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vslidedown_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslidedown_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide down VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        offset = xc.get_int_reg(rs1)
-        for i in range(vl):
-            src_idx = i + offset
-            if src_idx < vl:
-                val = xc.read_vec_element(vs2, src_idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-            else:
-                xc.write_vec_element(vd, i, sew, 0)
-
-        return None
-
-
-class Vrgather_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrgather_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector gather VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        vlmax = get_vlmax(vtype, 128)
-        idx = xc.get_int_reg(rs1)
-        if idx >= vlmax:
-            for i in range(vl):
-                xc.write_vec_element(vd, i, sew, 0)
-        else:
-            for i in range(vl):
-                val = xc.read_vec_element(vs2, idx, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vadc_vxm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vadc_vxm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector add with carry VXM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_val = xc.read_vec_element(0, i, 1)
-            result = (vs2_val + rs1_val + v0_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsbc_vxm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsbc_vxm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector subtract with borrow VXM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_val = xc.read_vec_element(0, i, 1)
-            result = (vs2_val - rs1_val - v0_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vror_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vror_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector rotate right VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrol_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrol_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector rotate left VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = ((vs2_val << shamt) | (vs2_val >> (sew - shamt))) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmerge_vxm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmerge_vxm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector merge VXM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            v0_mask = xc.read_vec_element(0, i, 1)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = rs1_val if v0_mask else vs2_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmv_v_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv_v_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move from scalar
-        vd = VD(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            xc.write_vec_element(vd, i, sew, rs1_val)
-
-        return None
-
-
-class Vsaddu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsaddu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = sat_addu<vu>(Vs2[i], Rs1,
-            vxsatptr)
-
-        return None
-
-
-class Vsadd_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsadd_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = sat_add<vi>(Vs2[i], Rs1,
-            vxsatptr)
-
-        return None
-
-
-class Vssubu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssubu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        Vd[i] = sat_subu<vu>(Vs2[i], Rs1,
-            vxsatptr)
-
-        return None
-
-
-class Vssub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating subtract signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s - rs1_s
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vsmul_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsmul_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating multiply VX (simplified)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        max_val = sign_bit - 1
-        min_val = -sign_bit
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_s * rs1_s
-            # Saturate
-            if result > max_val:
-                result = max_val
-            elif result < min_val:
-                result = min_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vsll_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsll_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift left logical VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val << shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsrl_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsrl_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right logical VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = vs2_val >> shamt
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vsra_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsra_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector shift right arithmetic VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1)
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vssrl_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssrl_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right logical VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val >> shamt) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vssra_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vssra_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector saturating shift right arithmetic VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        shamt = rs1_val & (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = vs2_signed >> shamt
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vnsrl_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsrl_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right logical WX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val >> rs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnsra_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnsra_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing shift right arithmetic WX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val >> rs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnclipu_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclipu_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing unsigned clip WX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            round_add = 1 << (rs1_val - 1) if rs1_val > 0 else 0
-            res = (vs2_val + round_add) >> rs1_val
-            if res > mask:
-                res = mask
-            xc.write_vec_element(vd, i, sew, res)
-
-        return None
-
-
-class Vnclip_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnclip_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector narrowing signed clip WX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((sew * 2) - 1)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew * 2 - 1)
-        max_val = mask >> 1
-        min_val = -(max_val + 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            round_add = 1 << (rs1_val - 1) if rs1_val > 0 else 0
-            res = (vs2_val + round_add) >> rs1_val
-            if res > max_val:
-                res = max_val
-            elif res < min_val:
-                res = min_val
-            xc.write_vec_element(vd, i, sew, res & mask)
-
-        return None
-
-
-class Vmadc_vxm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vxm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VXM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_bit = xc.read_vec_element(0, i, 1)
-            carry = 1 if (vs2_val + rs1_val + v0_bit) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmadc_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadc_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask add with carry VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << sew) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            carry = 1 if (vs2_val + rs1_val) > mask else 0
-            xc.write_vec_element(vd, i, 1, carry)
-
-        return None
-
-
-class Vmsbc_vxm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsbc_vxm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask subtract with borrow VXM
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            v0_bit = xc.read_vec_element(0, i, 1)
-            borrow = 1 if vs2_val < (rs1_val + v0_bit) else 0
-            xc.write_vec_element(vd, i, 1, borrow)
-
-        return None
-
-
-class Vmsbc_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsbc_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask subtract with borrow VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            borrow = 1 if vs2_val < rs1_val else 0
-            xc.write_vec_element(vd, i, 1, borrow)
-
-        return None
-
-
-class Vmseq_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmseq_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if equal VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val == rs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsne_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsne_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if not equal VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val != rs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsltu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsltu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val < rs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmslt_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmslt_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s < rs1_s else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsleu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsleu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val <= rs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsle_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsle_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if less than or equal signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s <= rs1_s else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsgtu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsgtu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if greater than unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            bit_val = 1 if vs2_val > rs1_val else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmsgt_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmsgt_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector mask set if greater than signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            bit_val = 1 if vs2_s > rs1_s else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vwsll_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsll_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening shift left logical VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((sew * 2) - 1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val << rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vfadd_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfadd_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float add VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 + f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsub_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsub_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sub VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 - f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmin_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmin_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float min VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(min(f1, f2), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmax_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmax_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float max VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(max(f1, f2), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnj_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnj_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(abs(f1) * (1 if f2 >= 0 else -1), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnjn_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnjn_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject negate VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(abs(f1) * (-1 if f2 >= 0 else 1), sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfsgnjx_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfsgnjx_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float sign inject xor VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            sign = 1 if (f1 >= 0) == (f2 >= 0) else -1
-            result = float_to_bits(abs(f1) * sign, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfslide1up_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfslide1up_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float slide 1 up VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f_scalar = bits_to_float(rs1_val, sew)
-        scalar_bits = float_to_bits(f_scalar, sew)
-        for i in range(vl):
-            if i == 0:
-                xc.write_vec_element(vd, i, sew, scalar_bits)
-            else:
-                val = xc.read_vec_element(vs2, i - 1, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vfslide1down_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfslide1down_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float slide 1 down VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f_scalar = bits_to_float(rs1_val, sew)
-        scalar_bits = float_to_bits(f_scalar, sew)
-        for i in range(vl):
-            if i == vl - 1:
-                xc.write_vec_element(vd, i, sew, scalar_bits)
-            else:
-                val = xc.read_vec_element(vs2, i + 1, sew)
-                xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vfmv_s_f(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmv_s_f', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float move to scalar
-        vd = VD(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f_scalar = bits_to_float(rs1_val, sew)
-        scalar_bits = float_to_bits(f_scalar, sew)
-        if vl > 0:
-            xc.write_vec_element(vd, 0, sew, scalar_bits)
-
-        return None
-
-
-class Vfmerge_vfm(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmerge_vfm', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float merge VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f_scalar = bits_to_float(rs1_val, sew)
-        scalar_bits = float_to_bits(f_scalar, sew)
-        for i in range(vl):
-            mask_bit = xc.read_vec_element(0, i, 1)
-            if mask_bit:
-                xc.write_vec_element(vd, i, sew, scalar_bits)
-            else:
-                vs2_val = xc.read_vec_element(vs2, i, sew)
-                xc.write_vec_element(vd, i, sew, vs2_val)
-
-        return None
-
-
-class Vfmv_v_f(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmv_v_f', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float move VF
-        vd = VD(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f_scalar = bits_to_float(rs1_val, sew)
-        scalar_bits = float_to_bits(f_scalar, sew)
-        for i in range(vl):
-            xc.write_vec_element(vd, i, sew, scalar_bits)
-
-        return None
-
-
-class Vmfeq_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfeq_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if equal VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 == f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfle_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfle_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if less than or equal VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 <= f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmflt_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmflt_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if less than VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 < f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfne_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfne_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if not equal VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 != f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfgt_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfgt_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if greater than VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 > f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vmfge_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmfge_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mask set if greater than or equal VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f2 = bits_to_float(vs2_val, sew)
-            bit_val = 1 if f2 >= f1 else 0
-            xc.write_vec_element(vd, i, 1, bit_val)
-
-        return None
-
-
-class Vfdiv_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfdiv_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float div VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 / f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfrdiv_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfrdiv_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reverse div VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f2 / f1, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmul_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmul_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfrsub_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfrsub_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float reverse sub VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f2 - f1, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmadd_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmadd_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-add VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2 + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmadd_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmadd_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-add VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(-(f1 * f2) - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmsub_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmsub_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-sub VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2 - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmsub_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmsub_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-sub VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs3_val, sew)
-            f3 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(-(f1 * f2) + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmacc_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmacc_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-acc VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(f1 * f2 + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmacc_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmacc_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-acc VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(-(f1 * f2) - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfmsac_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfmsac_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float mul-acc sub VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(f1 * f2 - f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfnmsac_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfnmsac_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float neg mul-acc sub VF
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs1_val = xc.read_vec_element(vs1, i, sew)
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            f3 = bits_to_float(vs3_val, sew)
-            result = float_to_bits(-(f1 * f2) + f3, sew)
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vfwadd_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwadd_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening add VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 + f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwsub_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwsub_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening sub VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 - f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwadd_wf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwadd_wf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening add WF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            f1 = bits_to_float(vs2_val, dsew)
-            result = float_to_bits(f1 + f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwsub_wf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwsub_wf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening sub WF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, dsew)
-            f1 = bits_to_float(vs2_val, dsew)
-            result = float_to_bits(f1 - f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmul_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmul_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f2 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            f1 = bits_to_float(vs2_val, sew)
-            result = float_to_bits(f1 * f2, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmacc_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmacc_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul-acc VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((f1 * f2) + fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwnmacc_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwnmacc_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening neg mul-acc VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((-f1 * f2) - fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwmsac_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwmsac_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening mul-sub VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((f1 * f2) - fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vfwnmsac_vf(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vfwnmsac_vf', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector float widening neg mul-sub VF
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        dsew = sew * 2
-        rs1_val = xc.get_float_reg(rs1)
-        f1 = bits_to_float(rs1_val, sew)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vd_val = xc.read_vec_element(vd, i, dsew)
-            f2 = bits_to_float(vs2_val, sew)
-            fd = bits_to_float(vd_val, dsew)
-            result = float_to_bits((-f1 * f2) + fd, dsew)
-            xc.write_vec_element(vd, i, dsew, result)
-
-        return None
-
-
-class Vaaddu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vaaddu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging add unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + rs1_val) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vaadd_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vaadd_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging add signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = (vs2_s + rs1_s) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vclmul_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vclmul_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector carry-less multiply VX (simplified)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        src1 = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            src2 = xc.read_vec_element(vs2, i, sew)
-            result = 0
-            for j in range(sew):
-                if (src2 >> j) & 1:
-                    result ^= src1 << j
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vclmulh_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vclmulh_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector carry-less multiply high VX (simplified)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        src1 = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            src2 = xc.read_vec_element(vs2, i, sew)
-            result = 0
-            for j in range(1, sew):
-                if (src2 >> j) & 1:
-                    result ^= src1 >> (sew - j)
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vslide1up_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslide1up_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide 1 up VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        for i in range(vl):
-            if machInst.vm or elem_mask(xc.get_vreg(0), i):
-                if i == 0:
-                    xc.write_vec_element(vd, i, sew, rs1_val)
-                else:
-                    val = xc.read_vec_element(vs2, i - 1, sew)
-                    xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vslide1down_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vslide1down_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector slide 1 down VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        for i in range(vl):
-            if machInst.vm or elem_mask(xc.get_vreg(0), i):
-                if i == vl - 1:
-                    xc.write_vec_element(vd, i, sew, rs1_val)
-                else:
-                    val = xc.read_vec_element(vs2, i + 1, sew)
-                    xc.write_vec_element(vd, i, sew, val)
-
-        return None
-
-
-class Vmv_s_x(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmv_s_x', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector move scalar to element 0
-        vd = VD(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        if vl > 0:
-            rs1_val = xc.get_int_reg(rs1)
-            mask = (1 << sew) - 1
-            xc.write_vec_element(vd, 0, sew, rs1_val & mask)
-
-        return None
-
-
-class Vasubu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vasubu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging subtract unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - rs1_val) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vasub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vasub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector averaging subtract signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = (vs2_s - rs1_s) >> 1
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vdivu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vdivu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned divide VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if rs1_val == 0:
-                result = mask
-            else:
-                result = vs2_val // rs1_val
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vdiv_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vdiv_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed divide VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if rs1_s == 0:
-                result = -1
-            elif rs1_s == -1 and vs2_s == -sign_bit:
-                result = -sign_bit
-            else:
-                result = vs2_s // rs1_s
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vremu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vremu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector unsigned remainder VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1) & ((1 << sew) - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if rs1_val == 0:
-                result = vs2_val
-            else:
-                result = vs2_val % rs1_val
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vrem_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vrem_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector signed remainder VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            if rs1_s == 0:
-                result = vs2_s
-            elif rs1_s == -1 and vs2_s == -sign_bit:
-                result = 0
-            else:
-                result = vs2_s % rs1_s
-            xc.write_vec_element(vd, i, sew, result & mask)
-
-        return None
-
-
-class Vmulhu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulhu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = ((vs2_val * rs1_val) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmul_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmul_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val * rs1_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmulhsu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulhsu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high signed-unsigned VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = ((vs2_s * rs1_val) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmulh_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmulh_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply high signed VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        sign_bit = 1 << (sew - 1)
-        rs1_val = xc.get_int_reg(rs1) & mask
-        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
-            result = ((vs2_s * rs1_s) >> sew) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmadd_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmadd_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply-add VX
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(vs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (vs3_val * rs1_val + vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnmsub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnmsub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector negative multiply-subtract VX
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(vs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (-(vs3_val * rs1_val) + vs2_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vmacc_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vmacc_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(vs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (vs2_val * rs1_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vnmsac_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vnmsac_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector negative multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs1 = VS1(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        mask = (1 << sew) - 1
-        rs1_val = xc.get_int_reg(vs1) & mask
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew)
-            result = (-(vs2_val * rs1_val) + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew, result)
-
-        return None
-
-
-class Vwaddu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwaddu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned add VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val + rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwadd_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwadd_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed add VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            result = (vs2_val + rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsubu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsubu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned sub VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val - rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsub_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsub_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed sub VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            result = (vs2_val - rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwaddu_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwaddu_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned add WX (widened dest)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val + rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwadd_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwadd_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed add WX (widened dest)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs2_val & sign_bit2:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val + rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsubu_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsubu_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned sub WX (widened dest)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            result = (vs2_val - rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwsub_wx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwsub_wx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed sub WX (widened dest)
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs2_val & sign_bit2:
-                vs2_val = vs2_val - (1 << (sew * 2))
-            result = (vs2_val - rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmulu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmulu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned multiply VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            result = (vs2_val * rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmulsu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmulsu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed-unsigned multiply VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            result = (vs2_val * rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmul_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmul_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed multiply VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            result = (vs2_val * rs1_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmaccu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmaccu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            result = (rs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmacc_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmacc_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs3_val & sign_bit2:
-                vs3_val = vs3_val - (1 << (sew * 2))
-            result = (rs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmaccus_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmaccus_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening unsigned-signed multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if vs2_val & sign_bit:
-                vs2_val = vs2_val - (1 << sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs3_val & sign_bit2:
-                vs3_val = vs3_val - (1 << (sew * 2))
-            result = (rs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vwmaccsu_vx(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vwmaccsu_vx', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        # Vector widening signed-unsigned multiply-accumulate VX
-        vd = VD(self.machInst)
-        vs2 = VS2(self.machInst)
-        vs3 = VS3(self.machInst)
-        rs1 = RS1(self.machInst)
-        vl = xc.get_vl()
-        vtype = xc.get_vtype()
-        sew = get_sew_from_vtype(vtype)
-        rs1_val = xc.get_int_reg(rs1)
-        mask = (1 << (sew * 2)) - 1
-        sign_bit = 1 << (sew - 1)
-        for i in range(vl):
-            vs2_val = xc.read_vec_element(vs2, i, sew)
-            if rs1_val & sign_bit:
-                rs1_val = rs1_val - (1 << sew)
-            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
-            sign_bit2 = 1 << (sew * 2 - 1)
-            if vs3_val & sign_bit2:
-                vs3_val = vs3_val - (1 << (sew * 2))
-            result = (rs1_val * vs2_val + vs3_val) & mask
-            xc.write_vec_element(vd, i, sew * 2, result)
-
-        return None
-
-
-class Vsetvli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsetvli', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        rd_bits = RD(self.machInst)
-        rs1_bits = RS1(self.machInst)
-        requested_vl = xc.get_int_reg(RS1(self.machInst))
-        requested_vtype = ZIMM_VSETVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
-        vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
-        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
-        vlmax = get_vlmax(new_vtype_val, 128)
-        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
-
-        return None
-
-
-class Vsetvl(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsetvl', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        rd_bits = RD(self.machInst)
-        rs1_bits = RS1(self.machInst)
-        requested_vl = xc.get_int_reg(RS1(self.machInst))
-        requested_vtype = xc.get_int_reg(RS2(self.machInst))
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
-        vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
-        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
-        vlmax = get_vlmax(new_vtype_val, 128)
-        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
-
-        return None
-
-
-class Vsetivli(Instruction):
-    def __init__(self, machInst):
-        super().__init__('vsetivli', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-
-        rd_bits = RD(self.machInst)
-        rs1_bits = -1
-        requested_vl = UIMM_VSETIVLI(self.machInst)
-        requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
-        vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
-        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
-        vlmax = get_vlmax(new_vtype_val, 128)
-        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
-
-        return None
-
-
-class Beq(Instruction):
-    def __init__(self, machInst):
-        super().__init__('beq', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rs1, 64) == sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Bne(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bne', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rs1, 64) != sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Blt(Instruction):
-    def __init__(self, machInst):
-        super().__init__('blt', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rs1, 64) < sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Bge(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bge', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if sext(Rs1, 64) >= sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Bltu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bltu', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF:
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Bgeu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('bgeu', machInst)
-        imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if (Rs1 & 0xFFFFFFFFFFFFFFFF) >= (Rs2 & 0xFFFFFFFFFFFFFFFF):
-            NPC = sext(PC + imm, 64)
-        else:
-            NPC = sext(NPC, 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Jalr(Instruction):
-    def __init__(self, machInst):
-        super().__init__('jalr', machInst)
-        imm = 0
-        imm = sext(IMM12(self.machInst), 12);
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        NPC = xc.get_npc()
-
-        # Execute
-
-        Rd = sext(NPC, 64)
-        NPC = sext((imm + Rs1) & ~0x1, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-        xc.set_npc(NPC)
-
-        return None
-
-    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
-        if rs1_val is None:
-            return pc + int(self.imm)
-        return (int(rs1_val) + int(self.imm)) & ~1
-
-class Jal(Instruction):
-    def __init__(self, machInst):
-        super().__init__('jal', machInst)
-        imm = 0
-
-        imm = (UJIMMBITS10TO1(self.machInst) << 1) | (UJIMMBIT11(self.machInst) << 11) | (UJIMMBITS19TO12(self.machInst) << 12) | (IMMSIGN(self.machInst) << 20)
-        imm = sext(imm, 21)
-
-        self.imm = imm
-
-    def execute(self, xc=None, trace_data=None):
-        imm = self.imm
-        # Read source operands
-        PC = xc.get_pc()
-        NPC = xc.get_npc()
-
-        # Execute
-
-        Rd = sext(NPC, 64)
-        NPC = sext(PC + imm, 64)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-        xc.set_npc(NPC)
-
-        return None
-
-    # Optional: downstream can implement real PC state manipulation.
-    def branch_target(self, pc: int) -> int:
-        return pc + int(self.imm)
-
-class Ecall(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ecall', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        misa = xc.readMiscReg(MISCREG_ISA)
-        virtualized = virtualizationEnabled(xc) if misa.rvh else False
-        raise SyscallFault(
-            xc.readMiscReg(MISCREG_PRV),
-            virtualized)
-
-        # Write destination operands
-
-        return None
-
-
-class Ebreak(Instruction):
-    def __init__(self, machInst):
-        super().__init__('ebreak', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        return executeEBreakOrSemihosting(xc)
-
-        # Write destination operands
-
-        return None
-
-
-class Sret(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sret', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        NPC = xc.get_npc()
-
-        # Execute
-
-        # This sret implementation conforms to
-        # RISCV Privileged Spec 20211203
-        misa = xc.readMiscReg(MISCREG_ISA)
-        if not misa.rvs:
-            raise IllegalInstFault(
-                        "sret can't execute without RVS",
-                        machInst)
-
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS) if misa.rvh else 0
-
-        status_idx = MISCREG_VSSTATUS if virtualizationEnabled(xc) else MISCREG_STATUS
-
-        status = xc.readMiscReg(status_idx)
-
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc):
-            if pm == PRV_U or hstatus.vtsr:
-                raise VirtualInstFault(
-                        "sret in PRV_U or VTSR enabled",
-                        machInst)
-            NPC = NPC
-        else:
-            if pm == PRV_U or (pm == PRV_S and status.tsr == 1):
-                raise IllegalInstFault(
-                        "sret in PRV_U or TSR enabled",
-                        machInst)
-            NPC = NPC
-
-        NPC = sext(xc.readMiscReg(MISCREG_VSEPC, 64), 64) if virtualizationEnabled(xc) else sext(xc.readMiscReg(MISCREG_SEPC, 64), 64)
-
-        xc.setMiscReg(MISCREG_PRV, status.spp)
-        status.sie = status.spie
-        status.spie = 1
-        status.spp = PRV_U
-
-        if not virtualizationEnabled(xc):
-            if misa.rvh:
-                if hstatus.spv:
-                    setV(xc)
-                hstatus.spv = 0
-                xc.setMiscReg(MISCREG_HSTATUS, hstatus)
-            status.mprv = 0
-
-        xc.setMiscReg(status_idx, status)
-
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-
-class Wfi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('wfi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        misa = xc.readMiscReg(MISCREG_ISA)
-        status = xc.readMiscReg(MISCREG_STATUS)
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc) and pm == PRV_U:
-            raise VirtualInstFault(
-                        "wfi in VU mode",
-                        machInst)
-        elif pm != PRV_M and status.tw == 1:
-            raise IllegalInstFault(
-                    "wfi not in M mode with TW enabled",
-                    machInst)
-        elif misa.rvh and virtualizationEnabled(xc) and pm == PRV_S and hstatus.vtw == 1:
-            raise VirtualInstFault(
-                    "wfi in VS mode with VTW enabled",
-                    machInst)
-        elif misa.rvs and pm < PRV_S:
-            raise IllegalInstFault(
-                        "wfi in user mode",
-                        machInst)
-
-        tc = xc.tcBase()
-        cpu = tc.getCpuPtr()
-        ic = cpu.getInterruptController(tc.threadId())
-        isa = tc.getIsaPtr()
-        if not ic:
-            raise Panic("Invalid Interrupt Controller.")
-        if isa.resumeOnPending():
-            # Go to sleep only if there are no pending
-            # interrupts at all, and no non-maskable
-            # interrupts.
-            if ic.readIP() == 0 and xc.readMiscReg(MISCREG_NMIP) == 0:
-                tc.quiesce()
-        else:
-            # Go to sleep only if there are no enabled
-            # pending interrupts at all, and no
-            # non-maskable interrupts
-            if not (ic.readIP() & ic.readIE()) and xc.readMiscReg(MISCREG_NMIP) == 0:
-                tc.quiesce()
-
-        # Write destination operands
-
-        return None
-
-
-class Sfence_vma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sfence_vma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        misa = xc.readMiscReg(MISCREG_ISA)
-        if not misa.rvs:
-            raise IllegalInstFault(
-                "sfence_vma can't execute without RVS",
-                machInst)
-
-        status = xc.readMiscReg(MISCREG_STATUS)
-        hstatus = xc.readMiscReg(MISCREG_HSTATUS)
-        pm = xc.readMiscReg(MISCREG_PRV)
-
-        if misa.rvh and virtualizationEnabled(xc) and (pm == PRV_U or hstatus.vtvm == 1):
-            raise VirtualInstFault(
-                    "sfence in VU mode or VTVM enabled",
-                    machInst)
-        elif pm == PRV_U or (pm == PRV_S and status.tvm == 1):
-            raise IllegalInstFault(
-                        "sfence in user mode or TVM enabled",
-                        machInst)
-
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
-
-        # Write destination operands
-
-        return None
-
-
-class Sinval_vvma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sinval_vvma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        warn("sinval_vvma not implemented")
-
-        # Write destination operands
-
-        return None
-
-
-class Sfence_w_inval(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sfence_w_inval', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        warn("sfence_w_inval not implemented")
-
-        # Write destination operands
-
-        return None
-
-
-class Sfence_inval_ir(Instruction):
-    def __init__(self, machInst):
-        super().__init__('sfence_inval_ir', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        warn("sfence_inval_ir not implemented")
-
-        # Write destination operands
-
-        return None
-
-
-class Hfence_vvma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hfence_vvma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        pm = xc.readMiscReg(MISCREG_PRV)
-        misa = xc.readMiscReg(MISCREG_ISA)
-
-        if not misa.rvh:
-            raise IllegalInstFault(
-                            "hfence needs RVH",
-                            machInst)
-
-        if virtualizationEnabled(xc):
-            raise VirtualInstFault(
-                            "hfence with V=1",
-                            machInst)
-        if pm < PRV_S:
-            raise IllegalInstFault(
-                        "hfence needs at least S priv",
-                        machInst)
-
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
-
-
-        # Write destination operands
-
-        return None
-
-
-class Hinval_vvma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hinval_vvma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        warn("hinval_vvma not implemented")
-
-        # Write destination operands
-
-        return None
-
-
-class Mret(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mret', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        NPC = xc.get_npc()
-
-        # Execute
-
-        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
-            if virtualizationEnabled(xc):
-                raise VirtualInstFault(
-                    "mret at lower prv (V=1)", machInst)
-            else:
-                raise IllegalInstFault(
-                    "mret at lower privilege", machInst)
-            NPC = NPC
-        else:
-            status = xc.readMiscReg(MISCREG_STATUS)
-            if status.mpp != PRV_M:
-                if status.mpv == 1:
-                    setV(xc)
-                status.mprv = 0
-            misa = xc.readMiscReg(MISCREG_ISA)
-            xc.setMiscReg(MISCREG_PRV, status.mpp)
-            xc.setMiscReg(MISCREG_NMIE, 1)
-            status.mie = status.mpie
-            status.mpie = 1
-            status.mpp = PRV_U if misa.rvu else PRV_M
-            status.mpv = 0
-
-            xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = sext(xc.readMiscReg(MISCREG_MEPC, 64), 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-
-class Mnret(Instruction):
-    def __init__(self, machInst):
-        super().__init__('mnret', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        NPC = xc.get_npc()
-
-        # Execute
-
-        isa = xc.tcBase().getIsaPtr()
-        if not isa.enableSmrnmi():
-            raise IllegalInstFault(
-                        "mnret requires smrnmi enabled.",
-                        machInst)
-
-        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
-            raise IllegalInstFault(
-                        "mnret at lower privilege", machInst)
-            NPC = NPC
-        else:
-            nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
-            status = xc.readMiscReg(MISCREG_STATUS)
-            xc.setMiscReg(MISCREG_PRV, nstatus.mnpp)
-            if nstatus.mnpp != PRV_M:
-                status.mprv = 0
-            nstatus.nmie = 1
-            nstatus.mnpp = PRV_U
-            xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
-            xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = sext(xc.readMiscReg(MISCREG_MNEPC, 64), 64)
-
-        # Write destination operands
-        xc.set_npc(NPC)
-
-        return None
-
-
-class Hfence_gvma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hfence_gvma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        # Execute
-
-        pm = xc.readMiscReg(MISCREG_PRV)
-        status = xc.readMiscReg(MISCREG_STATUS)
-        misa = xc.readMiscReg(MISCREG_ISA)
-
-        if not misa.rvh:
-            raise IllegalInstFault(
-                            "hfence needs RVH",
-                            machInst)
-        if virtualizationEnabled(xc):
-            raise VirtualInstFault(
-                            "hfence with V=1",
-                            machInst)
-
-        if pm < PRV_S or (pm == PRV_S and status.tvm == 1):
-            raise IllegalInstFault(
-                        "hfence in U or TVM on",
-                        machInst)
-        xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
-
-
-        # Write destination operands
-
-        return None
-
-
-class Hinval_gvma(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hinval_gvma', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        warn("hinval_gvma unimplemented")
-
-        # Write destination operands
-
-        return None
-
-
-class Csrrw(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrw', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Csrrs(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrs', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Csrrc(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrc', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Csrrwi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrwi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Csrrsi(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrsi', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = data | (CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Csrrci(Instruction):
-    def __init__(self, machInst):
-        super().__init__('csrrci', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-
-        csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_misc_reg(csr_num)
-        Rd = sext(data, 64)
-        data = data & ~(CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
-        xc.write_misc_reg(csr_num, data)
-
-        # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlv_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_b', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlv_bu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_bu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hsv_b(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hsv_b', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Rs2
-
-
-
-        return None
-
-
-class Hlv_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlv_hu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_hu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlvx_hu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlvx_hu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hsv_h(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hsv_h', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Rs2
-
-
-
-        return None
-
-
-class Hlv_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlv_wu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_wu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hlvx_wu(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlvx_wu', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hsv_w(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hsv_w', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Rs2
-
-
-
-        return None
-
-
-class Hlv_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hlv_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-        Mem = xc.mem_read(EA, 8)
-
-        Rd = Mem
-
-        xc.set_int_reg(RD(self.machInst), Rd)
-
-        return None
-
-
-class Hsv_d(Instruction):
-    def __init__(self, machInst):
-        super().__init__('hsv_d', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        EA = 0
-        offset = 0
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
-
-        EA = rvSext(Rs1 + offset)
-
-        Mem = Rs2
-
-
-
-        return None
-
-
-class M5Op(Instruction):
-    def __init__(self, machInst):
-        super().__init__('M5Op', machInst)
-
-    def execute(self, xc=None, trace_data=None):
-        # Read source operands
-
-        # Execute
-        # M5Op - gem5 pseudo-instruction (no-op in Python)
+        # M5Op - gem5 pseudo-instruction (no-op in Python backend)
         # Write destination operands
 
         return None

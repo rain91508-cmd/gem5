@@ -8,6 +8,15 @@ with the PyMTL3 cycle-level model through pybind11.
 import os
 import sys
 
+# Add pyisa paths before any other imports
+# This must happen before importing riscv_executor_pyisa
+_pymtl3_dir = os.path.dirname(__file__)
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+if _pyisa_out_path not in sys.path:
+    sys.path.insert(0, _pyisa_out_path)
+
 from .pl2_cache import PyO3PL2CacheCL
 
 # Import PyMTL3 model
