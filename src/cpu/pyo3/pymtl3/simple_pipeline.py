@@ -114,10 +114,27 @@ class SimplePipelineCL(Component):
         s.ifetch_pending = False
         s.dmem_pending = False
 
+        # Split fetch state for unaligned 32-bit instructions
+        s.split_fetch_upper = 0  # Upper 16 bits of unaligned instruction
+        s.split_fetch_pc = 0     # PC of unaligned instruction
+        s.split_fetch_pending = False
+
         # Load/Store state
         s.load_pending = False
         s.load_rd = 0
         s.store_pending = False
+
+        # Saved trace state for deferred stores
+        s.store_trace_pc = 0
+        s.store_trace_inst = 0
+        s.store_trace_opcode = 0
+        s.store_trace_rs1 = 0
+        s.store_trace_rs2 = 0
+        s.store_trace_funct3 = 0
+        s.store_trace_funct7 = 0
+        s.store_trace_rs1_val = 0
+        s.store_trace_rs2_val = 0
+        s.store_trace_is_compressed = False
 
         # System call state
         s.syscall_pending = False
@@ -145,6 +162,7 @@ class SimplePipelineCL(Component):
         s.trace_branch_taken = False
         s.trace_branch_target = 0
         s.trace_pending = False
+        s.trace_is_store = False  # Track if current instruction is a store
 
         # Instruction executor - use PyISA generated decoder
         unified_print("Using PyISA generated decoder and executor")
@@ -208,7 +226,8 @@ class SimplePipelineCL(Component):
             # Generate trace packet for committed instruction
             # Skip load/store instructions - they generate trace in handle_dmem_response
             # when memory operation completes (to include correct data/fault status)
-            if not s.trace_mem_access:
+            # Also skip stores which generate trace when deferred
+            if not s.trace_mem_access and not s.trace_is_store:
                 s.generate_trace_packet()
 
             s.wb_valid = False
@@ -331,6 +350,7 @@ class SimplePipelineCL(Component):
             s.trace_is_branch = False
             s.trace_branch_taken = False
             s.trace_branch_target = 0
+            s.trace_is_store = False
 
             # Get opcode for instruction type detection
             opcode = decoded["opcode"]
@@ -358,6 +378,7 @@ class SimplePipelineCL(Component):
             # Both standard (0x03/0x23) and compressed (c_ldsp, c_sdsp, etc.) use this path
             is_load = (opcode == 0x03) or (s.trace_mem_access and not s.trace_mem_access.is_write)
             is_store = (opcode == 0x23) or (s.trace_mem_access and s.trace_mem_access.is_write)
+            s.trace_is_store = is_store
 
             if is_load and s.trace_mem_access:
                 # Save load state for completion when response arrives
@@ -380,19 +401,40 @@ class SimplePipelineCL(Component):
                 return
 
             elif is_store and s.trace_mem_access:
+                # Save store info before generating trace (which clears trace_mem_access)
+                store_addr = s.trace_mem_access.addr
+                store_data = s.trace_mem_access.data
+                store_size = s.trace_mem_access.size
+
                 # Save store state for completion when response arrives
                 s.store_pending = True
-                s.store_addr = s.trace_mem_access.addr
-                s.store_data = s.trace_mem_access.data
-                s.store_size = s.trace_mem_access.size
+                s.store_addr = store_addr
+                s.store_data = store_data
+                s.store_size = store_size
+
+                # Save trace state for later trace generation
+                s.store_trace_pc = s.trace_pc
+                s.store_trace_inst = s.trace_inst
+                s.store_trace_opcode = s.trace_opcode
+                s.store_trace_rs1 = s.trace_rs1
+                s.store_trace_rs2 = s.trace_rs2
+                s.store_trace_funct3 = s.trace_funct3
+                s.store_trace_funct7 = s.trace_funct7
+                s.store_trace_rs1_val = s.trace_rs1_val
+                s.store_trace_rs2_val = s.trace_rs2_val
+                s.store_trace_is_compressed = s.is_compressed_inst
 
                 # Send request through gem5 memory port
                 s._send_store_request(s.trace_mem_access)
 
+                # Generate and send trace immediately for store
+                # (unlike loads, we know all info at issue time)
+                s._generate_and_send_trace_for_store()
+
                 # Advance PC - store will complete when response arrives
                 s.pc = pc + pc_increment
                 s.decode_valid = False
-                unified_print(f"DEFERRED STORE: pc={pc:x} addr={s.trace_mem_access.addr:x} data={s.trace_mem_access.data:x}")
+                unified_print(f"DEFERRED STORE: pc={pc:x} addr={store_addr:x} data={store_data:x}")
                 return
 
             # Capture branch information
@@ -1147,6 +1189,18 @@ class SimplePipelineCL(Component):
 
     def stage_fetch(s):
         """Fetch stage - request instruction from memory"""
+        # Handle split fetch for unaligned 32-bit instructions
+        if s.split_fetch_pending and not s.ifetch_pending and not s.decode_valid:
+            # Request the second half of the unaligned instruction
+            if s.ifetch_request.rdy():
+                fetch_addr = (s.split_fetch_pc + 4) & ~0x3
+                req = {"addr": fetch_addr}
+                s.ifetch_request(req)
+                s.ifetch_pending = True
+                s.fetch_pc = s.split_fetch_pc
+                s.fetch_valid = True
+            return
+
         if not s.ifetch_pending and not s.decode_valid:
             # Request next instruction
             if s.ifetch_request.rdy():
@@ -1171,27 +1225,44 @@ class SimplePipelineCL(Component):
             s.ifetch_pending = False
             return
 
-        # Check if PC is 2-byte aligned but not 4-byte aligned
-        # In this case, we need to extract the upper 2 bytes of the 4-byte word
-        if pc & 0x2:
+        # Check if this is completing a split fetch for unaligned 32-bit instruction
+        if s.split_fetch_pending and pc == s.split_fetch_pc:
+            # We have the lower 16 bits (bytes 0-1) from the next word
+            # Combine with upper 16 bits (bytes 2-3) saved earlier
+            # Note: In little-endian, bytes 0-1 are the lower half, bytes 2-3 are the upper half
+            # So the instruction is: [bytes 2-3][bytes 0-1] = (inst_lower << 16) | inst_upper
+            inst_lower = data & 0xFFFF  # Bytes 0-1 of next word = bytes 4-5 of instruction
+            inst = (inst_lower << 16) | s.split_fetch_upper
+            is_compressed = False
+            s.split_fetch_pending = False
+            s.split_fetch_upper = 0
+        elif pc & 0x2:
             # PC is 2-byte aligned but not 4-byte aligned
             # Extract the upper 2 bytes (bits 16-31)
-            inst = (data >> 16) & 0xFFFF
+            inst_upper = (data >> 16) & 0xFFFF
+
+            # Check if this is a compressed instruction
+            is_compressed = (inst_upper & 0x3) != 0x3
+
+            if is_compressed:
+                # Compressed instruction - only 16 bits needed
+                inst = inst_upper
+            else:
+                # Standard 32-bit instruction at offset 2
+                # Save upper 16 bits and request lower 16 bits from next word
+                s.split_fetch_upper = inst_upper
+                s.split_fetch_pc = pc
+                s.split_fetch_pending = True
+                s.ifetch_pending = False
+                unified_print(f"SPLIT FETCH: PC={pc:x} upper=0x{inst_upper:04x}")
+                return
         else:
             # PC is 4-byte aligned
-            # Use the lower 2 or 4 bytes
             inst = data & 0xFFFFFFFF
+            is_compressed = (inst & 0x3) != 0x3
 
-        # Check if instruction is compressed (opcode bits 0-1 != 0b11)
-        # Compressed instructions are 16-bit, standard instructions are 32-bit
-        is_compressed = (inst & 0x3) != 0x3
-        if is_compressed:
-            # Only use the first 2 bytes for compressed instructions
-            s.decode_inst = inst & 0xFFFF
-            s.is_compressed_inst = True
-        else:
-            s.decode_inst = inst
-            s.is_compressed_inst = False
+        s.is_compressed_inst = is_compressed
+        s.decode_inst = inst & 0xFFFF if is_compressed else inst
 
         s.decode_pc = pc
         s.decode_valid = True
@@ -1309,13 +1380,6 @@ class SimplePipelineCL(Component):
                 f"STORE RESP: addr={addr:x} completed"
             )
 
-            # Update trace memory access
-            if s.trace_mem_access is not None and s.trace_mem_access.is_write:
-                s.trace_mem_access.data = data
-
-            # Generate and send trace packet
-            s._generate_and_send_trace_for_store()
-
             s.store_pending = False
 
     def _generate_and_send_trace_for_load(
@@ -1397,20 +1461,32 @@ class SimplePipelineCL(Component):
 
     def _generate_and_send_trace_for_store(s, fault=False, fault_type=""):
         """Generate and send trace packet for store instruction"""
+        # Use saved trace state for deferred stores
+        trace_pc = s.store_trace_pc
+        trace_inst = s.store_trace_inst
+        trace_opcode = s.store_trace_opcode
+        trace_rs1 = s.store_trace_rs1
+        trace_rs2 = s.store_trace_rs2
+        trace_funct3 = s.store_trace_funct3
+        trace_funct7 = s.store_trace_funct7
+        trace_rs1_val = s.store_trace_rs1_val
+        trace_rs2_val = s.store_trace_rs2_val
+        trace_is_compressed = s.store_trace_is_compressed
+
         # Create GPR accesses list
         gpr_accesses = []
 
         # Add source register reads (rs1 = base address, rs2 = data to store)
-        if s.trace_rs1 != 0:
+        if trace_rs1 != 0:
             gpr_accesses.append(
                 GPRAccess(
-                    reg_idx=s.trace_rs1, value=s.trace_rs1_val, is_write=False
+                    reg_idx=trace_rs1, value=trace_rs1_val, is_write=False
                 )
             )
-        if s.trace_rs2 != 0:
+        if trace_rs2 != 0:
             gpr_accesses.append(
                 GPRAccess(
-                    reg_idx=s.trace_rs2, value=s.trace_rs2_val, is_write=False
+                    reg_idx=trace_rs2, value=trace_rs2_val, is_write=False
                 )
             )
 
@@ -1421,14 +1497,14 @@ class SimplePipelineCL(Component):
 
         # Create trace packet with fault information
         packet = TracePacket(
-            pc=s.trace_pc,
-            inst=s.trace_inst,
-            opcode=s.trace_opcode,
+            pc=trace_pc,
+            inst=trace_inst,
+            opcode=trace_opcode,
             rd=0,  # Stores don't write to GPR
-            rs1=s.trace_rs1,
-            rs2=s.trace_rs2,
-            funct3=s.trace_funct3,
-            funct7=s.trace_funct7,
+            rs1=trace_rs1,
+            rs2=trace_rs2,
+            funct3=trace_funct3,
+            funct7=trace_funct7,
             gpr_accesses=gpr_accesses,
             fpr_accesses=[],
             csr_accesses=[],
@@ -1442,7 +1518,7 @@ class SimplePipelineCL(Component):
             is_branch=False,
             branch_taken=False,
             branch_target=0,
-            is_compressed=s.is_compressed_inst,
+            is_compressed=trace_is_compressed,
             cycle=0,
         )
 
@@ -1451,11 +1527,11 @@ class SimplePipelineCL(Component):
             s.trace_request(packet.to_dict())
             if fault:
                 unified_print(
-                    f"TRACE STORE FAULT: pc={s.trace_pc:x} fault={fault_type}"
+                    f"TRACE STORE FAULT: pc={trace_pc:x} fault={fault_type}"
                 )
             else:
                 unified_print(
-                    f"TRACE STORE: pc={s.trace_pc:x} addr={s.store_addr:x}"
+                    f"TRACE STORE: pc={trace_pc:x} addr={s.store_addr:x}"
                 )
 
         # Clear trace state

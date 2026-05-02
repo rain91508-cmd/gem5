@@ -372,7 +372,7 @@ class C_addi4spn(Instruction):
 
         if imm == 0:
             raise IllegalInstFault("immediate = 0", self.machInst)
-        Rp2 = sext(sp + imm, 64)
+        Rp2 = rvSext(sp + imm)
 
         # Write destination operands
         xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
@@ -397,7 +397,7 @@ class C_fld(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 8)
 
@@ -424,7 +424,7 @@ class C_lw(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 4)
 
@@ -452,7 +452,7 @@ class C_flw(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 4)
 
@@ -506,7 +506,7 @@ class C_lbu(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 1)
 
@@ -533,7 +533,7 @@ class C_lhu(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 2)
 
@@ -560,7 +560,7 @@ class C_lh(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
         Mem = xc.mem_read(EA, 2)
 
@@ -589,7 +589,7 @@ class C_sb(Instruction):
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
 
         Mem = Rp2
@@ -618,7 +618,7 @@ class C_sh(Instruction):
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
 
         Mem = Rp2
@@ -648,7 +648,7 @@ class C_fsd(Instruction):
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
 
         Mem = Fp2_bits & 0xFFFFFFFFFFFFFFFF
@@ -677,7 +677,7 @@ class C_sw(Instruction):
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
 
         Mem = Rp2
@@ -707,7 +707,7 @@ class C_fsw(Instruction):
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
 
 
-        EA = sext(Rp1 + offset, 64)
+        EA = rvSext(Rp1 + offset)
 
 
         Mem = Fp2_bits & 0xFFFFFFFF
@@ -771,7 +771,7 @@ class C_addi(Instruction):
                 pass  # imm != 0 is HINT
             else:
                 pass  # imm == 0 is HINT
-        Rc1 = sext(Rc1 + imm, 64)
+        Rc1 = rvSext(Rc1 + imm)
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -810,8 +810,8 @@ class C_jal(Instruction):
 
         # Execute
 
-        ra = sext(NPC, 64)
-        NPC = sext(PC + imm, 64)
+        ra = rvSext(NPC)
+        NPC = rvSext(PC + imm)
 
         # Write destination operands
         xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
@@ -888,7 +888,7 @@ class C_addi16sp(Instruction):
         super().__init__('c_addi16sp', machInst)
         imm = 0
 
-        imm = sext((CIMM5(self.machInst) << 4) | (CIMM1(self.machInst) << 9), 10)
+        imm = sext(((CIMM5(self.machInst) & (1 << 4)) >> 0) | ((CIMM5(self.machInst) & (1 << 0)) << 5) | ((CIMM5(self.machInst) & (1 << 3)) << 3) | ((CIMM5(self.machInst) & (0x3 << 1)) << 6) | (CIMM1(self.machInst) << 9), 10)
 
         self.imm = imm
 
@@ -902,7 +902,7 @@ class C_addi16sp(Instruction):
         if imm == 0:
             raise IllegalInstFault(
                     "immediate = 0", self.machInst)
-        sp = sext(sp + imm, 64)
+        sp = rvSext(sp + imm)
 
         # Write destination operands
         xc.set_int_reg(StackPointerReg(self.machInst), sp)
@@ -997,7 +997,7 @@ class C_srai(Instruction):
                     "shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRAI64, HINT for RV32/RV64
-        Rp1 = sext(Rp1, 64) >> imm
+        Rp1 = rvSext(Rp1) >> imm
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1026,7 +1026,7 @@ class C_andi(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 & imm, 64)
+        Rp1 = rvSext(Rp1 & imm)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1048,7 +1048,7 @@ class C_sub(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 - Rp2, 64)
+        Rp1 = rvSext(Rp1 - Rp2)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1070,7 +1070,7 @@ class C_xor(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 ^ Rp2, 64)
+        Rp1 = rvSext(Rp1 ^ Rp2)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1092,7 +1092,7 @@ class C_or(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 | Rp2, 64)
+        Rp1 = rvSext(Rp1 | Rp2)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1114,7 +1114,7 @@ class C_and(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 & Rp2, 64)
+        Rp1 = rvSext(Rp1 & Rp2)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1180,7 +1180,7 @@ class C_mul(Instruction):
 
         # Execute
 
-        Rp1 = sext(Rp1 * Rp2, 64)
+        Rp1 = rvSext(Rp1 * Rp2)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
@@ -1342,7 +1342,7 @@ class C_j(Instruction):
 
         # Execute
 
-        NPC = sext(PC + imm, 64)
+        NPC = rvSext(PC + imm)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -1381,8 +1381,8 @@ class C_beqz(Instruction):
 
         # Execute
 
-        if sext(Rp1, 64) == 0:
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rp1) == 0:
+            NPC = rvSext(PC + imm)
         else:
             NPC = NPC
 
@@ -1423,8 +1423,8 @@ class C_bnez(Instruction):
 
         # Execute
 
-        if sext(Rp1, 64) != 0:
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rp1) != 0:
+            NPC = rvSext(PC + imm)
         else:
             NPC = NPC
 
@@ -1462,7 +1462,7 @@ class C_slli(Instruction):
         if imm == 0:
             pass  # C.SLLI64, HINT for RV32/RV64
         # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc1 << imm, 64)
+        Rc1 = rvSext(Rc1 << imm)
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1487,7 +1487,7 @@ class C_fldsp(Instruction):
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
         Mem = xc.mem_read(EA, 8)
 
@@ -1514,7 +1514,7 @@ class C_lwsp(Instruction):
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
         Mem = xc.mem_read(EA, 4)
 
@@ -1545,7 +1545,7 @@ class C_flwsp(Instruction):
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
         Mem = xc.mem_read(EA, 4)
 
@@ -1609,7 +1609,7 @@ class C_jr(Instruction):
         if RC1(self.machInst) == 0:
             raise IllegalInstFault(
                     "source reg x0", self.machInst)
-        NPC = sext(Rc1 & ~0x1, 64)
+        NPC = rvSext(Rc1 & ~0x1)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -1637,7 +1637,7 @@ class C_mv(Instruction):
         # Execute
 
         # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc2, 64)
+        Rc1 = rvSext(Rc2)
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1691,8 +1691,8 @@ class C_jalr(Instruction):
 
         # Execute
 
-        ra = sext(NPC, 64)
-        NPC = sext(Rc1 & ~0x1, 64)
+        ra = rvSext(NPC)
+        NPC = rvSext(Rc1 & ~0x1)
 
         # Write destination operands
         xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
@@ -1722,7 +1722,7 @@ class C_add(Instruction):
         # Execute
 
         # RC1(self.machInst) == 0 is HINT
-        Rc1 = sext(Rc1 + Rc2, 64)
+        Rc1 = rvSext(Rc1 + Rc2)
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1751,7 +1751,7 @@ class Cm_jt(Instruction):
         jvt = xc.read_misc_reg(MISCREG_JVT)
         base = bits(jvt, 63, 6) << 6
         imm = JTINDEX(self.machInst) << 3
-        NPC = sext((base + imm) & ~0x1, 64)
+        NPC = rvSext((base + imm) & ~0x1)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -1789,8 +1789,8 @@ class Cm_jalt(Instruction):
         jvt = xc.read_misc_reg(MISCREG_JVT)
         base = bits(jvt, 63, 6) << 6
         imm = JTINDEX(self.machInst) << 3
-        ra = sext(NPC, 64)
-        NPC = sext((base + imm) & ~0x1, 64)
+        ra = rvSext(NPC)
+        NPC = rvSext((base + imm) & ~0x1)
 
         # Write destination operands
         xc.set_int_reg(ReturnAddrReg(self.machInst), ra)
@@ -2066,7 +2066,7 @@ class C_fsdsp(Instruction):
         Fc2_bits = xc.get_float_reg(FC2(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
 
         Mem = Fc2_bits & 0xFFFFFFFFFFFFFFFF
@@ -2095,7 +2095,7 @@ class C_swsp(Instruction):
         Rc2 = xc.get_int_reg(RC2(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
 
         Mem = Rc2
@@ -2125,7 +2125,7 @@ class C_fswsp(Instruction):
         Fc2_bits = xc.get_float_reg(FC2(self.machInst))
 
 
-        EA = sext(sp + offset, 64)
+        EA = rvSext(sp + offset)
 
 
         Mem = Fc2_bits & 0xFFFFFFFF
@@ -4425,7 +4425,7 @@ class Slli(Instruction):
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
-        Rd = sext(Rs1 << imm, 64)
+        Rd = rvSext(Rs1 << imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4967,7 +4967,7 @@ class Addi(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 + imm, 64)
+        Rd = rvSext(Rs1 + imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4992,7 +4992,7 @@ class Slti(Instruction):
 
         # Execute
 
-        Rd = 1 if sext(Rs1, 64) < imm else 0
+        Rd = 1 if rvSext(Rs1) < imm else 0
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5042,7 +5042,7 @@ class Xori(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 ^ imm, 64)
+        Rd = rvSext(Rs1 ^ imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5071,7 +5071,7 @@ class Srli(Instruction):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
 
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm, 64)
+        Rd = rvSext(Rs1 >> imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5130,7 +5130,7 @@ class Orc_b(Instruction):
         result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
         result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
         result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
-        Rd = sext(result, 64)
+        Rd = rvSext(result)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5159,7 +5159,7 @@ class Srai(Instruction):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
 
-        Rd = sext(Rs1, 64) >> imm
+        Rd = rvSext(Rs1) >> imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5371,7 +5371,7 @@ class Ori_hint(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 | imm, 64)
+        Rd = rvSext(Rs1 | imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5396,7 +5396,7 @@ class Ori(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 | imm, 64)
+        Rd = rvSext(Rs1 | imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5421,7 +5421,7 @@ class Andi(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 & imm, 64)
+        Rd = rvSext(Rs1 & imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7029,7 +7029,7 @@ class Amoadd_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7051,7 +7051,7 @@ class Amoswap_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7073,7 +7073,7 @@ class Amoxor_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7095,7 +7095,7 @@ class Amoor_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7117,7 +7117,7 @@ class Amoand_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7139,7 +7139,7 @@ class Amomin_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7161,7 +7161,7 @@ class Amomax_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7183,7 +7183,7 @@ class Amominu_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7205,7 +7205,7 @@ class Amomaxu_w(Instruction):
         # Execute
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
-        Rd = sext(old_val, 64)
+        Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -7457,7 +7457,7 @@ class Add(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 + Rs2, 64)
+        Rd = rvSext(Rs1 + Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7479,7 +7479,7 @@ class Sub(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 - Rs2, 64)
+        Rd = rvSext(Rs1 - Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7501,7 +7501,7 @@ class Mul(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 * Rs2, 64)
+        Rd = rvSext(Rs1 * Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -7942,7 +7942,7 @@ class Clmul(Instruction):
         for i in range(rvSelect(32, 64, xc.isa.rv_type)):
             if (Rs2 >> i) & 1:
                 result ^= Rs1 << i
-        Rd = sext(result, 64)
+        Rd = rvSext(result)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8058,7 +8058,7 @@ class Slt(Instruction):
 
         # Execute
 
-        Rd = 1 if sext(Rs1, 64) < sext(Rs2, 64) else 0
+        Rd = 1 if rvSext(Rs1) < rvSext(Rs2) else 0
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8111,7 +8111,7 @@ class Clmulr(Instruction):
         for i in range(xlen):
             if (Rs2 >> i) & 1:
                 result ^= zextRs1 >> (xlen-i-1)
-        Rd = sext(result, 64)
+        Rd = rvSext(result)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8133,7 +8133,7 @@ class Sh1add(Instruction):
 
         # Execute
 
-        Rd = sext((Rs1 << 1) + Rs2, 64)
+        Rd = rvSext((Rs1 << 1) + Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8256,7 +8256,7 @@ class Xor(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 ^ Rs2, 64)
+        Rd = rvSext(Rs1 ^ Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8329,7 +8329,7 @@ class Min(Instruction):
 
         # Execute
 
-        Rd = min(sext(Rs1), sext(Rs2, 64))
+        Rd = minrvSext(sext(Rs1), (Rs2))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8351,7 +8351,7 @@ class Sh2add(Instruction):
 
         # Execute
 
-        Rd = sext((Rs1 << 2) + Rs2, 64)
+        Rd = rvSext((Rs1 << 2) + Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8398,7 +8398,7 @@ class Xnor(Instruction):
 
         # Execute
 
-        Rd = sext(~(Rs1 ^ Rs2), 64)
+        Rd = rvSext(~(Rs1 ^ Rs2))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8468,7 +8468,7 @@ class Czero_eqz(Instruction):
 
         # Execute
 
-        Rd = 0 if sext(Rs2, 64) == 0 else sext(Rs1, 64)
+        Rd = 0 if rvSext(Rs2) == 0 else rvSext(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8490,7 +8490,7 @@ class Sra(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1, 64) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
+        Rd = rvSext(Rs1) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8583,7 +8583,7 @@ class Or(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 | Rs2, 64)
+        Rd = rvSext(Rs1 | Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8630,7 +8630,7 @@ class Max(Instruction):
 
         # Execute
 
-        Rd = max(sext(Rs1), sext(Rs2, 64))
+        Rd = maxrvSext(sext(Rs1), (Rs2))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8652,7 +8652,7 @@ class Sh3add(Instruction):
 
         # Execute
 
-        Rd = sext((Rs1 << 3) + Rs2, 64)
+        Rd = rvSext((Rs1 << 3) + Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8674,7 +8674,7 @@ class Orn(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 | ~Rs2, 64)
+        Rd = rvSext(Rs1 | ~Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8696,7 +8696,7 @@ class And(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 & Rs2, 64)
+        Rd = rvSext(Rs1 & Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8788,7 +8788,7 @@ class Czero_nez(Instruction):
 
         # Execute
 
-        Rd = 0 if sext(Rs2, 64) != 0 else sext(Rs1, 64)
+        Rd = 0 if rvSext(Rs2) != 0 else rvSext(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -8810,7 +8810,7 @@ class Andn(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 & ~Rs2, 64)
+        Rd = rvSext(Rs1 & ~Rs2)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -11915,7 +11915,7 @@ class Fcvt_l_s(Instruction):
         elif fs1 < -0x8000000000000000:
             Rd = 0x7FFFFFFFFFFFFFFF
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -11953,7 +11953,7 @@ class Fcvt_lu_s(Instruction):
         elif fs1 < 0:
             Rd = 0
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12068,7 +12068,7 @@ class Fcvt_l_d(Instruction):
         elif fs1 < -0x8000000000000000:
             Rd = 0x7FFFFFFFFFFFFFFF
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
         Rd = Rd
 
         # Write destination operands
@@ -12107,7 +12107,7 @@ class Fcvt_lu_d(Instruction):
         elif fs1 < 0:
             Rd = 0
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12259,7 +12259,7 @@ class Fcvt_l_h(Instruction):
         elif fs1 < -0x8000000000000000:
             Rd = 0x7FFFFFFFFFFFFFFF
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12297,7 +12297,7 @@ class Fcvt_lu_h(Instruction):
         elif fs1 < 0:
             Rd = 0
         else:
-            Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+            Rd = intrvSext(fs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -22395,10 +22395,10 @@ class Beq(Instruction):
 
         # Execute
 
-        if sext(Rs1, 64) == sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rs1) == rvSext(Rs2):
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22433,10 +22433,10 @@ class Bne(Instruction):
 
         # Execute
 
-        if sext(Rs1, 64) != sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rs1) != rvSext(Rs2):
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22471,10 +22471,10 @@ class Blt(Instruction):
 
         # Execute
 
-        if sext(Rs1, 64) < sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rs1) < rvSext(Rs2):
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22509,10 +22509,10 @@ class Bge(Instruction):
 
         # Execute
 
-        if sext(Rs1, 64) >= sext(Rs2, 64):
-            NPC = sext(PC + imm, 64)
+        if rvSext(Rs1) >= rvSext(Rs2):
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22548,9 +22548,9 @@ class Bltu(Instruction):
         # Execute
 
         if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF:
-            NPC = sext(PC + imm, 64)
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22586,9 +22586,9 @@ class Bgeu(Instruction):
         # Execute
 
         if (Rs1 & 0xFFFFFFFFFFFFFFFF) >= (Rs2 & 0xFFFFFFFFFFFFFFFF):
-            NPC = sext(PC + imm, 64)
+            NPC = rvSext(PC + imm)
         else:
-            NPC = sext(NPC, 64)
+            NPC = rvSext(NPC)
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -22621,8 +22621,8 @@ class Jalr(Instruction):
 
         # Execute
 
-        Rd = sext(NPC, 64)
-        NPC = sext((imm + Rs1) & ~0x1, 64)
+        Rd = rvSext(NPC)
+        NPC = rvSext((imm + Rs1) & ~0x1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -22662,8 +22662,8 @@ class Jal(Instruction):
 
         # Execute
 
-        Rd = sext(NPC, 64)
-        NPC = sext(PC + imm, 64)
+        Rd = rvSext(NPC)
+        NPC = rvSext(PC + imm)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -22957,7 +22957,7 @@ class Mnret(Instruction):
             nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
             xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = sext(xc.readMiscReg(MISCREG_MNEPC), 64)
+            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
 
         # Write destination operands
         xc.set_npc(NPC)
@@ -23046,7 +23046,7 @@ class Csrrw(Instruction):
         csr_num = bits(self.machInst, 31, 20)
         # Read CSR with validation (checks privilege, existence, etc.)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
+        Rd = rvSext(data)
         data = Rs1 & 0xFFFFFFFFFFFFFFFF
         # Write CSR with validation
         xc.write_csr(csr_num, data)
@@ -23074,7 +23074,7 @@ class Csrrs(Instruction):
 
         csr_num = bits(self.machInst, 31, 20)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
+        Rd = rvSext(data)
         data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
         xc.write_csr(csr_num, data)
 
@@ -23101,7 +23101,7 @@ class Csrrc(Instruction):
 
         csr_num = bits(self.machInst, 31, 20)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
+        Rd = rvSext(data)
         data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
         xc.write_csr(csr_num, data)
 
@@ -23127,8 +23127,8 @@ class Csrrwi(Instruction):
 
         csr_num = bits(self.machInst, 31, 20)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
-        data = CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF
+        Rd = rvSext(data)
+        data = CSRIMMrvSext(self.machInst)
         xc.write_csr(csr_num, data)
 
         # Write destination operands
@@ -23153,8 +23153,8 @@ class Csrrsi(Instruction):
 
         csr_num = bits(self.machInst, 31, 20)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
-        data = data | (CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
+        Rd = rvSext(data)
+        data = data | rvSext(CSRIMM(self.machInst))
         xc.write_csr(csr_num, data)
 
         # Write destination operands
@@ -23179,8 +23179,8 @@ class Csrrci(Instruction):
 
         csr_num = bits(self.machInst, 31, 20)
         data = xc.read_csr(csr_num)
-        Rd = sext(data, 64)
-        data = data & ~(CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
+        Rd = rvSext(data)
+        data = data & ~rvSext(CSRIMM(self.machInst))
         xc.write_csr(csr_num, data)
 
         # Write destination operands

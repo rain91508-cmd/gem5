@@ -47,7 +47,7 @@ decode QUADRANT default Unknown::unknown() {
         }}, {{
             if imm == 0:
                 raise IllegalInstFault("immediate = 0", self.machInst)
-            Rp2 = sext(sp + imm, 64)
+            Rp2 = rvSext(sp + imm)
         }}, uint64_t);
         format CompressedLoad {
             0x1: decode ENABLE_ZCD {
@@ -56,7 +56,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Fp2_bits = Mem & 0xFFFFFFFFFFFFFFFF
                 }}, {{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }}, mem_flags=['DoubleWord']);
             }
             0x2: c_lw({{
@@ -64,7 +64,7 @@ decode QUADRANT default Unknown::unknown() {
             }}, {{
                 Rp2_sd = Mem_sw
             }}, {{
-                EA = sext(Rp1 + offset, 64)
+                EA = rvSext(Rp1 + offset)
             }}, mem_flags=['Word']);
             0x3: decode RVTYPE {
                 0x0: c_flw({{
@@ -72,7 +72,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Fp2_bits = Mem_uw & 0xFFFFFFFF
                 }}, {{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }}, mem_flags=['Word']);
                 0x1: c_ld({{
                     offset = CIMM3 << 3 | CIMM2 << 6
@@ -90,7 +90,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Rp2 = Mem_ub
                 }}, {{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }}, mem_flags=['Byte']);
                 0x1: decode CFUNCT1BIT6 {
                     0x0: c_lhu({{
@@ -98,14 +98,14 @@ decode QUADRANT default Unknown::unknown() {
                     }}, {{
                         Rp2 = Mem_uh
                     }}, {{
-                        EA = sext(Rp1 + offset, 64)
+                        EA = rvSext(Rp1 + offset)
                     }}, mem_flags=['HalfWord']);
                     0x1: c_lh({{
                         offset = CIMM2<0:0> << 1
                     }}, {{
                         Rp2_sd = Mem_sh
                     }}, {{
-                        EA = sext(Rp1 + offset, 64)
+                        EA = rvSext(Rp1 + offset)
                     }}, mem_flags=['HalfWord']);
                 }
             }
@@ -115,14 +115,14 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Mem_ub = Rp2_ub
                 }}, ea_code={{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }});
                 0x3: c_sh({{
                     offset = (CIMM2<0:0> << 1)
                 }}, {{
                     Mem_uh = Rp2_uh
                 }}, ea_code={{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }});
             }
         }
@@ -133,7 +133,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Mem = Fp2_bits & 0xFFFFFFFFFFFFFFFF
                 }}, {{
-                    EA = sext(Rp1 + offset, 64)
+                    EA = rvSext(Rp1 + offset)
                 }});
             }
             0x6: c_sw({{
@@ -141,7 +141,7 @@ decode QUADRANT default Unknown::unknown() {
             }}, {{
                 Mem_uw = Rp2_uw
             }}, {{
-                EA = sext(Rp1 + offset, 64)
+                EA = rvSext(Rp1 + offset)
             }});
             0x7: decode RVTYPE {
                 0x0: c_fsw({{
@@ -149,7 +149,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Mem_uw = Fp2_bits & 0xFFFFFFFF
                 }}, {{
-                    EA = sext(Rp1_uw + offset, 64)
+                    EA = rvSext(Rp1_uw + offset)
                 }});
                 0x1: c_sd({{
                     offset = CIMM3 << 3 | CIMM2 << 6
@@ -170,12 +170,12 @@ decode QUADRANT default Unknown::unknown() {
                     pass  # imm != 0 is HINT
                 else:
                     pass  # imm == 0 is HINT
-            Rc1_sd = sext(Rc1_sd + imm, 64)
+            Rc1_sd = rvSext(Rc1_sd + imm)
         }});
         0x1: decode RVTYPE {
             0x0: CJOp::c_jal({{
-                ra = sext(NPC, 64)
-                NPC = sext(PC + imm, 64)
+                ra = rvSext(NPC)
+                NPC = rvSext(PC + imm)
             }}, IsDirectControl, IsUncondControl, IsCall);
             0x1: CIOp::c_addiw({{
                 imm = sext(CIMM5 | (CIMM1 << 5), 6)
@@ -199,7 +199,7 @@ decode QUADRANT default Unknown::unknown() {
                 if imm == 0:
                     raise IllegalInstFault(
                             "immediate = 0", self.machInst)
-                sp = sext(sp + imm, 64)
+                sp = rvSext(sp + imm)
             }});
             default: CIOp::c_lui({{
                 imm = sext(CIMM5 | (CIMM1 << 5), 6) << 12
@@ -232,30 +232,30 @@ decode QUADRANT default Unknown::unknown() {
                                 "shmat[5] != 0", self.machInst)
                     if imm == 0:
                         pass  # C.SRAI64, HINT for RV32/RV64
-                    Rp1 = sext(Rp1, 64) >> imm
+                    Rp1 = rvSext(Rp1) >> imm
                 }}, uint64_t);
                 0x2: c_andi({{
                     imm = CIMM5
                     if CIMM1 > 0:
                         imm |= ~(0x1F)
                 }}, {{
-                    Rp1 = sext(Rp1 & imm, 64)
+                    Rp1 = rvSext(Rp1 & imm)
                 }}, uint64_t);
             }
             format CompressedROp {
                 0x3: decode CFUNCT1 {
                     0x0: decode CFUNCT2LOW {
                         0x0: c_sub({{
-                            Rp1 = sext(Rp1 - Rp2, 64)
+                            Rp1 = rvSext(Rp1 - Rp2)
                         }});
                         0x1: c_xor({{
-                            Rp1 = sext(Rp1 ^ Rp2, 64)
+                            Rp1 = rvSext(Rp1 ^ Rp2)
                         }});
                         0x2: c_or({{
-                            Rp1 = sext(Rp1 | Rp2, 64)
+                            Rp1 = rvSext(Rp1 | Rp2)
                         }});
                         0x3: c_and({{
-                            Rp1 = sext(Rp1 & Rp2, 64)
+                            Rp1 = rvSext(Rp1 & Rp2)
                         }});
                     }
                     0x1: decode CFUNCT2LOW {
@@ -270,7 +270,7 @@ decode QUADRANT default Unknown::unknown() {
                             }});
                         }
                         0x2: c_mul({{
-                            Rp1_sd = sext(Rp1_sd * Rp2_sd, 64)
+                            Rp1_sd = rvSext(Rp1_sd * Rp2_sd)
                         }}, IntMultOp);
                         0x3: decode RP2 {
                             0x0: c_zext_b({{
@@ -299,18 +299,18 @@ decode QUADRANT default Unknown::unknown() {
             }
         }
         0x5: CJOp::c_j({{
-            NPC = sext(PC + imm, 64)
+            NPC = rvSext(PC + imm)
         }}, IsDirectControl, IsUncondControl);
         format CBOp {
             0x6: c_beqz({{
-                if sext(Rp1, 64) == 0:
-                    NPC = sext(PC + imm, 64)
+                if rvSext(Rp1) == 0:
+                    NPC = rvSext(PC + imm)
                 else:
                     NPC = NPC
             }}, IsDirectControl, IsCondControl);
             0x7: c_bnez({{
-                if sext(Rp1, 64) != 0:
-                    NPC = sext(PC + imm, 64)
+                if rvSext(Rp1) != 0:
+                    NPC = rvSext(PC + imm)
                 else:
                     NPC = NPC
             }}, IsDirectControl, IsCondControl);
@@ -326,7 +326,7 @@ decode QUADRANT default Unknown::unknown() {
             if imm == 0:
                 pass  # C.SLLI64, HINT for RV32/RV64
             # RC1 == 0 is HINT
-            Rc1 = sext(Rc1 << imm, 64)
+            Rc1 = rvSext(Rc1 << imm)
         }}, uint64_t);
         format CompressedLoad {
             0x1: decode ENABLE_ZCD {
@@ -335,7 +335,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Fc1_bits = Mem & 0xFFFFFFFFFFFFFFFF
                 }}, {{
-                    EA = sext(sp + offset, 64)
+                    EA = rvSext(sp + offset)
                 }}, mem_flags=['DoubleWord']);
             }
             0x2: c_lwsp({{
@@ -346,7 +346,7 @@ decode QUADRANT default Unknown::unknown() {
                             "source reg x0", self.machInst)
                 Rc1 = Mem
             }}, {{
-                EA = sext(sp + offset, 64)
+                EA = rvSext(sp + offset)
             }}, mem_flags=['Word']);
             0x3: decode RVTYPE {
                 0x0: c_flwsp({{
@@ -354,7 +354,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Fc1_bits = Mem_uw & 0xFFFFFFFF
                 }}, {{
-                    EA = sext(sp_uw + offset, 64)
+                    EA = rvSext(sp_uw + offset)
                 }}, mem_flags=['Word']);
                 0x1: c_ldsp({{
                     offset = CIMM5<4:2> << 3 | CIMM2<1:0> << 6
@@ -374,11 +374,11 @@ decode QUADRANT default Unknown::unknown() {
                     if RC1 == 0:
                         raise IllegalInstFault(
                                 "source reg x0", self.machInst)
-                    NPC = sext(Rc1 & ~0x1, 64)
+                    NPC = rvSext(Rc1 & ~0x1)
                 }}, IsIndirectControl, IsUncondControl);
                 default: CROp::c_mv({{
                     # RC1 == 0 is HINT
-                    Rc1 = sext(Rc2, 64)
+                    Rc1 = rvSext(Rc2)
                 }});
             }
             0x1: decode RC2 {
@@ -391,13 +391,13 @@ decode QUADRANT default Unknown::unknown() {
                         raise BreakpointFault(xc.pcState(), virtualized)
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: CJump::c_jalr({{
-                        ra = sext(NPC, 64)
-                        NPC = sext(Rc1 & ~0x1, 64)
+                        ra = rvSext(NPC)
+                        NPC = rvSext(Rc1 & ~0x1)
                     }}, IsIndirectControl, IsUncondControl, IsCall);
                 }
                 default: CompressedROp::c_add({{
                     # RC1 == 0 is HINT
-                    Rc1_sd = sext(Rc1_sd + Rc2_sd, 64)
+                    Rc1_sd = rvSext(Rc1_sd + Rc2_sd)
                 }});
             }
         }
@@ -409,14 +409,14 @@ decode QUADRANT default Unknown::unknown() {
                             jvt = xc.read_misc_reg(MISCREG_JVT)
                             base = bits(jvt, 63, 6) << 6
                             imm = JTINDEX(self.machInst) << 3
-                            NPC = sext((base + imm) & ~0x1, 64)
+                            NPC = rvSext((base + imm) & ~0x1)
                         }}, IsIndirectControl, IsUncondControl);
                         default: CmJalt::cm_jalt({{
                             jvt = xc.read_misc_reg(MISCREG_JVT)
                             base = bits(jvt, 63, 6) << 6
                             imm = JTINDEX(self.machInst) << 3
-                            ra = sext(NPC, 64)
-                            NPC = sext((base + imm) & ~0x1, 64)
+                            ra = rvSext(NPC)
+                            NPC = rvSext((base + imm) & ~0x1)
                         }}, IsIndirectControl, IsUncondControl, IsCall);
                     }
                     0x3: decode CFUNCT2LOW {
@@ -437,7 +437,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Mem_ud = Fc2_bits & 0xFFFFFFFFFFFFFFFF
                 }}, {{
-                    EA = sext(sp + offset, 64)
+                    EA = rvSext(sp + offset)
                 }});
             }
             0x6: c_swsp({{
@@ -445,7 +445,7 @@ decode QUADRANT default Unknown::unknown() {
             }}, {{
                 Mem_uw = Rc2_uw
             }}, {{
-                EA = sext(sp + offset, 64)
+                EA = rvSext(sp + offset)
             }});
             0x7: decode RVTYPE {
                 0x0: c_fswsp({{
@@ -453,7 +453,7 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{
                     Mem_uw = Fc2_bits & 0xFFFFFFFF
                 }}, {{
-                    EA = sext(sp_uw + offset, 64)
+                    EA = rvSext(sp_uw + offset)
                 }});
                 0x1: c_sdsp({{
                     offset = CIMM6<5:3> << 3 | CIMM6<2:0> << 6
@@ -1159,7 +1159,7 @@ decode QUADRANT default Unknown::unknown() {
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
-                        Rd = sext(Rs1 << imm, 64)
+                        Rd = rvSext(Rs1 << imm)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x01: decode RVTYPE {
                         0x0: zip({{
@@ -1263,16 +1263,16 @@ decode QUADRANT default Unknown::unknown() {
 
             format IOp {
                 0x0: addi({{
-                    Rd = sext(Rs1_sd + imm, 64)
+                    Rd = rvSext(Rs1_sd + imm)
                 }});
                 0x2: slti({{
-                    Rd = 1 if sext(Rs1_sd, 64) < imm else 0
+                    Rd = 1 if rvSext(Rs1_sd) < imm else 0
                 }});
                 0x3: sltiu({{
                     Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < imm else 0
                 }}, uint64_t, imm_code = {{ imm = sext(IMM12 & 0xFFFFFFFFFFFFFFFF, 12); }});
                 0x4: xori({{
-                    Rd = sext(Rs1 ^ imm, 64)
+                    Rd = rvSext(Rs1 ^ imm)
                 }}, uint64_t);
                 0x5: decode FS3 {
                     0x0: srli({{
@@ -1280,7 +1280,7 @@ decode QUADRANT default Unknown::unknown() {
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
 
-                        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm, 64)
+                        Rd = rvSext(Rs1 >> imm)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x1: decode RVTYPE {
                         0x0: unzip({{
@@ -1297,14 +1297,14 @@ decode QUADRANT default Unknown::unknown() {
                         result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
                         result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
                         result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
-                        Rd = sext(result, 64)
+                        Rd = rvSext(result)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x8: srai({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
 
-                        Rd = sext(Rs1_sd, 64) >> imm
+                        Rd = rvSext(Rs1_sd) >> imm
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x9: bexti({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
@@ -1366,15 +1366,15 @@ decode QUADRANT default Unknown::unknown() {
                         );
                         // Remaining ori instruction coding space
                         default: ori_hint({{
-                            Rd = sext(Rs1 | imm, 64)
+                            Rd = rvSext(Rs1 | imm)
                         }}, uint64_t);
                     }
                     default: ori({{
-                        Rd = sext(Rs1 | imm, 64)
+                        Rd = rvSext(Rs1 | imm)
                     }}, uint64_t);
                 }
                 0x7: andi({{
-                    Rd = sext(Rs1 & imm, 64)
+                    Rd = rvSext(Rs1 & imm)
                 }}, uint64_t);
             }
         }
@@ -1813,39 +1813,39 @@ decode QUADRANT default Unknown::unknown() {
                 }}, {{ }}, mem_flags=LLSC);
                 0x0: AtomicMemOp::amoadd_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x1: AtomicMemOp::amoswap_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x4: AtomicMemOp::amoxor_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x8: AtomicMemOp::amoor_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0xc: AtomicMemOp::amoand_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x10: AtomicMemOp::amomin_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x14: AtomicMemOp::amomax_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x18: AtomicMemOp::amominu_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
                 0x1c: AtomicMemOp::amomaxu_w({{
                     old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
-                    Rd = sext(old_val, 64)
+                    Rd = rvSext(old_val)
                 }}, {{ }}, mem_flags=ATOMIC_RETURN_OP);
             }
             0x3: decode RVTYPE {
@@ -1892,15 +1892,15 @@ decode QUADRANT default Unknown::unknown() {
                 0x0: decode KFUNCT5 {
                     0x00: decode BS {
                         0x0: add({{
-                            Rd = sext(Rs1_sd + Rs2_sd, 64)
+                            Rd = rvSext(Rs1_sd + Rs2_sd)
                         }});
                         0x1: sub({{
-                            Rd = sext(Rs1_sd - Rs2_sd, 64)
+                            Rd = rvSext(Rs1_sd - Rs2_sd)
                         }});
                     }
                     0x01: decode BS {
                         0x0: mul({{
-                            Rd = sext(Rs1_sd * Rs2_sd, 64)
+                            Rd = rvSext(Rs1_sd * Rs2_sd)
                         }}, IntMultOp);
                     }
                     0x08: decode BS {
@@ -2020,7 +2020,7 @@ decode QUADRANT default Unknown::unknown() {
                         for i in range(rvSelect(32, 64, xc.isa.rv_type)):
                             if (Rs2 >> i) & 1:
                                 result ^= Rs1 << i
-                        Rd = sext(result, 64)
+                        Rd = rvSext(result)
                     }});
                     0x14: bset({{
                         Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
@@ -2043,7 +2043,7 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x2: decode FUNCT7 {
                     0x0: slt({{
-                        Rd = 1 if sext(Rs1_sd, 64) < sext(Rs2_sd, 64) else 0
+                        Rd = 1 if rvSext(Rs1_sd) < rvSext(Rs2_sd) else 0
                     }});
                     0x1: mulhsu({{
                         if machInst.rv_type == RV32:
@@ -2058,10 +2058,10 @@ decode QUADRANT default Unknown::unknown() {
                         for i in range(xlen):
                             if (Rs2 >> i) & 1:
                                 result ^= zextRs1 >> (xlen-i-1)
-                        Rd = sext(result, 64)
+                        Rd = rvSext(result)
                     }});
                     0x10: sh1add({{
-                        Rd = sext((Rs1 << 1) + Rs2, 64)
+                        Rd = rvSext((Rs1 << 1) + Rs2)
                     }});
                     0x14: xperm4({{
                         if machInst.rv_type == RV32:
@@ -2093,7 +2093,7 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x4: decode FUNCT7 {
                     0x0: xor({{
-                        Rd = sext(Rs1 ^ Rs2, 64)
+                        Rd = rvSext(Rs1 ^ Rs2)
                     }});
                     0x1: div({{
                         if machInst.rv_type == RV32:
@@ -2109,10 +2109,10 @@ decode QUADRANT default Unknown::unknown() {
                         )
                     }});
                     0x5: min({{
-                        Rd = min(sext(Rs1_sd), sext(Rs2_sd, 64))
+                        Rd = minrvSext(sext(Rs1_sd), (Rs2_sd))
                     }});
                     0x10: sh2add({{
-                        Rd = sext((Rs1 << 2) + Rs2, 64)
+                        Rd = rvSext((Rs1 << 2) + Rs2)
                     }});
                     0x14: xperm8({{
                         if machInst.rv_type == RV32:
@@ -2121,7 +2121,7 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
                     }});
                     0x20: xnor({{
-                        Rd = sext(~(Rs1 ^ Rs2), 64)
+                        Rd = rvSext(~(Rs1 ^ Rs2))
                     }});
                 }
                 0x5: decode FUNCT7 {
@@ -2136,10 +2136,10 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = divu(Rs1, Rs2)
                     }}, IntDivOp);
                     0x7: czero_eqz({{
-                        Rd = 0 if sext(Rs2, 64) == 0 else sext(Rs1, 64)
+                        Rd = 0 if rvSext(Rs2) == 0 else rvSext(Rs1)
                     }});
                     0x20: sra({{
-                        Rd = sext(Rs1_sd, 64) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
+                        Rd = rvSext(Rs1_sd) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
                     }});
                     0x5: minu({{
                         Rd = sext(min(Rs1, Rs2))
@@ -2158,7 +2158,7 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x6: decode FUNCT7 {
                     0x0: or({{
-                        Rd = sext(Rs1 | Rs2, 64)
+                        Rd = rvSext(Rs1 | Rs2)
                     }});
                     0x1: rem({{
                         if machInst.rv_type == RV32:
@@ -2167,18 +2167,18 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = rem(Rs1, Rs2)
                     }}, IntDivOp);
                     0x5: max({{
-                        Rd = max(sext(Rs1_sd), sext(Rs2_sd, 64))
+                        Rd = maxrvSext(sext(Rs1_sd), (Rs2_sd))
                     }});
                     0x10: sh3add({{
-                        Rd = sext((Rs1 << 3) + Rs2, 64)
+                        Rd = rvSext((Rs1 << 3) + Rs2)
                     }});
                     0x20: orn({{
-                        Rd = sext(Rs1 | ~Rs2, 64)
+                        Rd = rvSext(Rs1 | ~Rs2)
                     }});
                 }
                 0x7: decode FUNCT7 {
                     0x0: and({{
-                        Rd = sext(Rs1 & Rs2, 64)
+                        Rd = rvSext(Rs1 & Rs2)
                     }});
                     0x1: remu({{
                         if machInst.rv_type == RV32:
@@ -2194,10 +2194,10 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = sext(max(Rs1, Rs2))
                     }});
                     0x7: czero_nez({{
-                        Rd = 0 if sext(Rs2, 64) != 0 else sext(Rs1, 64)
+                        Rd = 0 if rvSext(Rs2) != 0 else rvSext(Rs1)
                     }});
                     0x20: andn({{
-                        Rd = sext(Rs1 & ~Rs2, 64)
+                        Rd = rvSext(Rs1 & ~Rs2)
                     }});
                 }
             }
@@ -2839,7 +2839,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < -0x8000000000000000:
                                 Rd = 0x7FFFFFFFFFFFFFFF
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
@@ -2852,7 +2852,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < 0:
                                 Rd = 0
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                         }}, FloatCvtOp);
                     }
                 }
@@ -2889,7 +2889,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < -0x8000000000000000:
                                 Rd = 0x7FFFFFFFFFFFFFFF
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                             Rd = Rd
                         }}, FloatCvtOp);
                     }
@@ -2903,7 +2903,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < 0:
                                 Rd = 0
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                         }}, FloatCvtOp);
                     }
                     0x8: fcvtmod_w_d({{
@@ -2951,7 +2951,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < -0x8000000000000000:
                                 Rd = 0x7FFFFFFFFFFFFFFF
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
@@ -2964,7 +2964,7 @@ decode QUADRANT default Unknown::unknown() {
                             elif fs1 < 0:
                                 Rd = 0
                             else:
-                                Rd = int(fs1) & 0xFFFFFFFFFFFFFFFF
+                                Rd = intrvSext(fs1)
                         }}, FloatCvtOp);
                     }
                 }
@@ -8870,54 +8870,54 @@ decode QUADRANT default Unknown::unknown() {
         0x18: decode FUNCT3 {
             format BOp {
                 0x0: beq({{
-                    if sext(Rs1, 64) == sext(Rs2, 64):
-                        NPC = sext(PC + imm, 64)
+                    if rvSext(Rs1) == rvSext(Rs2):
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
                 0x1: bne({{
-                    if sext(Rs1, 64) != sext(Rs2, 64):
-                        NPC = sext(PC + imm, 64)
+                    if rvSext(Rs1) != rvSext(Rs2):
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
                 0x4: blt({{
-                    if sext(Rs1_sd, 64) < sext(Rs2_sd, 64):
-                        NPC = sext(PC + imm, 64)
+                    if rvSext(Rs1_sd) < rvSext(Rs2_sd):
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
                 0x5: bge({{
-                    if sext(Rs1_sd, 64) >= sext(Rs2_sd, 64):
-                        NPC = sext(PC + imm, 64)
+                    if rvSext(Rs1_sd) >= rvSext(Rs2_sd):
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
                 0x6: bltu({{
                     if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF:
-                        NPC = sext(PC + imm, 64)
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
                 0x7: bgeu({{
                     if (Rs1 & 0xFFFFFFFFFFFFFFFF) >= (Rs2 & 0xFFFFFFFFFFFFFFFF):
-                        NPC = sext(PC + imm, 64)
+                        NPC = rvSext(PC + imm)
                     else:
-                        NPC = sext(NPC, 64)
+                        NPC = rvSext(NPC)
                 }}, IsDirectControl, IsCondControl);
             }
         }
 
         0x19: decode FUNCT3 {
             0x0: Jump::jalr({{
-                Rd = sext(NPC, 64)
-                NPC = sext((imm + Rs1) & ~0x1, 64)
+                Rd = rvSext(NPC)
+                NPC = rvSext((imm + Rs1) & ~0x1)
             }}, IsIndirectControl, IsUncondControl);
         }
 
         0x1b: JOp::jal({{
-            Rd = sext(NPC, 64)
-            NPC = sext(PC + imm, 64)
+            Rd = rvSext(NPC)
+            NPC = rvSext(PC + imm)
         }}, IsDirectControl, IsUncondControl);
 
         0x1c: decode FUNCT3 {
@@ -9006,7 +9006,7 @@ decode QUADRANT default Unknown::unknown() {
                             nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
                             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
                             xc.setMiscReg(MISCREG_STATUS, status)
-                            NPC = sext(xc.readMiscReg(MISCREG_MNEPC), 64)
+                            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
                     }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
 
                     0x31: decode FUNCT3 {
@@ -9047,7 +9047,7 @@ decode QUADRANT default Unknown::unknown() {
                     csr_num = bits(self.machInst, 31, 20)
                     # Read CSR with validation (checks privilege, existence, etc.)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
+                    Rd = rvSext(data)
                     data = Rs1 & 0xFFFFFFFFFFFFFFFF
                     # Write CSR with validation
                     xc.write_csr(csr_num, data)
@@ -9056,7 +9056,7 @@ decode QUADRANT default Unknown::unknown() {
                 0x2: csrrs({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
+                    Rd = rvSext(data)
                     data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
                     xc.write_csr(csr_num, data)
                 }}, 'true', 'RS1 != 0'
@@ -9064,7 +9064,7 @@ decode QUADRANT default Unknown::unknown() {
                 0x3: csrrc({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
+                    Rd = rvSext(data)
                     data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
                     xc.write_csr(csr_num, data)
                 }}, 'true', 'RS1 != 0'
@@ -9072,24 +9072,24 @@ decode QUADRANT default Unknown::unknown() {
                 0x5: csrrwi({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
-                    data = CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF
+                    Rd = rvSext(data)
+                    data = CSRIMMrvSext(self.machInst)
                     xc.write_csr(csr_num, data)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x6: csrrsi({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
-                    data = data | (CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
+                    Rd = rvSext(data)
+                    data = data | rvSext(CSRIMM(self.machInst))
                     xc.write_csr(csr_num, data)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = xc.read_csr(csr_num)
-                    Rd = sext(data, 64)
-                    data = data & ~(CSRIMM(self.machInst) & 0xFFFFFFFFFFFFFFFF)
+                    Rd = rvSext(data)
+                    data = data & ~rvSext(CSRIMM(self.machInst))
                     xc.write_csr(csr_num, data)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);

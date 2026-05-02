@@ -38,10 +38,21 @@ def rvSelect(rv32_val, rv64_val, rv_type=None):
     return rv64_val if (rv_type is None or rv_type == 1) else rv32_val
 
 
-def rvSext(x: int) -> int:
-    """RISC-V sign extension helper - extends based on XLEN."""
-    # For now, assume 64-bit; downstream can override
-    return x if x & (1 << 63) == 0 else x - (1 << 64)
+def rvSext(x: int, xlen: int = 64) -> int:
+    """RISC-V sign extension helper - extends based on XLEN.
+    
+    Matches C++ implementation:
+    - For RV64: returns x unchanged (just masks to 64 bits)
+    - For RV32: sign-extends from 32 bits to 64 bits
+    """
+    x = int(x) & 0xFFFFFFFFFFFFFFFF  # Ensure 64-bit value
+    if xlen == 32:
+        # Sign extend from 32 bits
+        if x & (1 << 31):
+            return x | 0xFFFFFFFF00000000
+        return x & 0xFFFFFFFF
+    # For RV64 (and default), just return masked 64-bit value
+    return x
 
 
 def zext(x: int, width: int) -> int:
