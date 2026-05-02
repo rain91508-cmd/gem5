@@ -1567,7 +1567,7 @@ class C_ldsp(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
+        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
 

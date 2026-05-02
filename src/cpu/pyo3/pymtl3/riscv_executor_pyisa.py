@@ -75,11 +75,127 @@ class RISCVExecutorPyISA:
         
         # Extract fields from instruction for compatibility
         opcode = inst & 0x7F
-        rd = (inst >> 7) & 0x1F
-        rs1 = (inst >> 15) & 0x1F
-        rs2 = (inst >> 20) & 0x1F
         funct3 = (inst >> 12) & 0x7
         funct7 = (inst >> 25) & 0x7F
+        
+        # Check if this is a compressed instruction (lowest 2 bits != 0b11)
+        is_compressed = (inst & 0x3) != 0x3
+        
+        if is_compressed:
+            # Compressed instruction register field extraction
+            # Need to determine format based on opcode bits
+            copcode = (inst >> 13) & 0x7  # Bits [15:13]
+            cfunct3 = (inst >> 10) & 0x7  # Bits [12:10] for some formats
+            
+            # Quadrant 0 (00) - Load/Store formats
+            # Quadrant 1 (01) - ALU/Branch/Jump formats  
+            # Quadrant 2 (10) - Load/Store SP/Jump formats
+            quadrant = inst & 0x3
+            
+            if quadrant == 0:  # CL/CS formats (loads/stores with x8-x15)
+                # c_lw, c_ld, c_sw, c_sd, c_lbu, c_lhu, c_sb, c_sh
+                # rd/rs2 = RP2 (bits [4:2]) + 8
+                # rs1 = RP1 (bits [9:7]) + 8
+                rd = ((inst >> 2) & 0x7) + 8   # RP2 + 8
+                rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
+                rs2 = ((inst >> 2) & 0x7) + 8  # RP2 + 8
+            elif quadrant == 1:
+                # CI format for c_addi, c_addiw, c_li, c_lui
+                # CR format for c_mv, c_add, c_jr, c_jalr
+                # CB format for c_beqz, c_bnez
+                if copcode == 0:  # c_addi, c_nop
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = (inst >> 7) & 0x1F  # RC1 (source same as dest)
+                    rs2 = 0
+                elif copcode == 1:  # c_addiw
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = (inst >> 7) & 0x1F  # RC1
+                    rs2 = 0
+                elif copcode == 2:  # c_li
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = 0  # x0
+                    rs2 = 0
+                elif copcode == 3:  # c_lui
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = 0
+                    rs2 = 0
+                elif copcode == 4:  # c_srli, c_srai, c_andi, c_sub, c_xor, c_or, c_and
+                    rd = ((inst >> 7) & 0x7) + 8  # RC1[2:0] + 8 (x8-x15)
+                    rs1 = ((inst >> 7) & 0x7) + 8  # Same as rd
+                    rs2 = ((inst >> 2) & 0x7) + 8  # RC2[2:0] + 8 for c_sub etc.
+                elif copcode == 5:  # c_j
+                    rd = 0  # No destination
+                    rs1 = 0
+                    rs2 = 0
+                elif copcode == 6:  # c_beqz
+                    rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
+                    rd = 0
+                    rs2 = 0
+                elif copcode == 7:  # c_bnez
+                    rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
+                    rd = 0
+                    rs2 = 0
+                else:
+                    rd = (inst >> 7) & 0x1F
+                    rs1 = (inst >> 7) & 0x1F
+                    rs2 = (inst >> 2) & 0x1F
+            elif quadrant == 2:
+                # CI format for c_slli
+                # CSS format for c_swsp, c_sdsp  
+                # CI format for c_lwsp, c_ldsp
+                # CR format for c_mv, c_add, c_jr, c_jalr
+                if copcode == 0:  # c_slli
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = (inst >> 7) & 0x1F  # RC1
+                    rs2 = 0
+                elif copcode == 2:  # c_lwsp
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = 2  # x2 (sp)
+                    rs2 = 0
+                elif copcode == 3:  # c_ldsp
+                    rd = (inst >> 7) & 0x1F  # RC1
+                    rs1 = 2  # x2 (sp)
+                    rs2 = 0
+                elif copcode == 4:  # c_jr, c_jalr, c_mv, c_add, c_ebreak
+                    # Check bit 12 to distinguish
+                    if (inst >> 12) & 1:
+                        # c_jalr or c_add
+                        rd = (inst >> 7) & 0x1F  # RC1
+                        rs1 = (inst >> 7) & 0x1F  # RC1
+                        rs2 = (inst >> 2) & 0x1F  # RC2
+                    else:
+                        # c_jr or c_mv
+                        if ((inst >> 2) & 0x1F) == 0:
+                            # c_jr
+                            rd = 0
+                            rs1 = (inst >> 7) & 0x1F  # RC1
+                            rs2 = 0
+                        else:
+                            # c_mv
+                            rd = (inst >> 7) & 0x1F  # RC1
+                            rs1 = 0
+                            rs2 = (inst >> 2) & 0x1F  # RC2
+                elif copcode == 6:  # c_swsp
+                    rd = 0  # No destination
+                    rs1 = 2  # x2 (sp)
+                    rs2 = (inst >> 2) & 0x1F  # RC2
+                elif copcode == 7:  # c_sdsp
+                    rd = 0  # No destination
+                    rs1 = 2  # x2 (sp)
+                    rs2 = (inst >> 2) & 0x1F  # RC2
+                else:
+                    rd = (inst >> 7) & 0x1F
+                    rs1 = (inst >> 7) & 0x1F
+                    rs2 = 0
+            else:
+                rd = (inst >> 7) & 0x1F
+                rs1 = (inst >> 15) & 0x1F
+                rs2 = (inst >> 20) & 0x1F
+        else:
+            # Standard 32-bit instruction
+            rd = (inst >> 7) & 0x1F
+            rs1 = (inst >> 15) & 0x1F
+            rs2 = (inst >> 20) & 0x1F
 
         # Sign-extended immediate values
         imm_i = self.sext((inst >> 20) & 0xFFF, 12)

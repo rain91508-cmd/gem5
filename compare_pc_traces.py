@@ -45,6 +45,9 @@ def extract_pyo3_traces(log_file: str) -> List[TraceEntry]:
     trace_pattern = re.compile(
         r'(\d+): .*\[PyMTL3\] TRACE: pc=([0-9a-fA-F]+)'
     )
+    store_trace_pattern = re.compile(
+        r'(\d+): .*\[PyMTL3\] TRACE STORE: pc=([0-9a-fA-F]+)'
+    )
     fault_pattern = re.compile(
         r'(\d+): .*\[PyMTL3\] TRACE FAULT: pc=([0-9a-fA-F]+)'
     )
@@ -58,42 +61,47 @@ def extract_pyo3_traces(log_file: str) -> List[TraceEntry]:
     )
     load_data_pattern = re.compile(r'load_data=([0-9a-fA-F]+)')
 
-    # First pass: collect memory accesses by PC
-    mem_accesses: Dict[int, MemAccess] = {}
-    last_pyisa_pc = None  # Track PC from PYISA EXEC lines
+    # Collect memory accesses in order of occurrence
+    # Use list of (tick, pc, mem_access) to handle loops with same PC
+    mem_access_list: List[Tuple[int, int, MemAccess]] = []
 
     with open(log_file, 'r') as f:
         for line in f:
             line = line.strip()
 
-            # Track PC from PYISA EXEC lines for compressed instructions
-            # Format: "PYISA EXEC: pc=102b2 inst=00006582 c_ldsp"
-            pyisa_match = re.search(r'PYISA EXEC: pc=([0-9a-fA-F]+)', line)
-            if pyisa_match:
-                last_pyisa_pc = int(pyisa_match.group(1), 16)
-                continue
-
             # Deferred load operation (unified for standard and compressed)
             match = deferred_load_pattern.search(line)
             if match:
+                tick = int(match.group(1))
                 pc = int(match.group(2), 16)
                 rd = int(match.group(3))
                 addr = int(match.group(4), 16)
-                mem_accesses[pc] = MemAccess(
+                mem_access_list.append((tick, pc, MemAccess(
                     is_write=False, addr=addr, size=8  # Default to 8 bytes
-                )
+                )))
                 continue
 
             # Deferred store operation (unified for standard and compressed)
             match = deferred_store_pattern.search(line)
             if match:
+                tick = int(match.group(1))
                 pc = int(match.group(2), 16)
                 addr = int(match.group(3), 16)
                 data = int(match.group(4), 16)
-                mem_accesses[pc] = MemAccess(
+                mem_access_list.append((tick, pc, MemAccess(
                     is_write=True, addr=addr, data=data, size=8
-                )
+                )))
                 continue
+
+    # Create a dictionary to track which mem_access index to use for each PC
+    pc_mem_indices: Dict[int, List[int]] = {}
+    for i, (tick, pc, mem) in enumerate(mem_access_list):
+        if pc not in pc_mem_indices:
+            pc_mem_indices[pc] = []
+        pc_mem_indices[pc].append(i)
+    
+    # Track next index to use for each PC
+    pc_next_index: Dict[int, int] = {}
 
     # Second pass: collect traces and match with memory accesses
     with open(log_file, 'r') as f:
@@ -106,13 +114,40 @@ def extract_pyo3_traces(log_file: str) -> List[TraceEntry]:
                 tick = int(match.group(1))
                 pc = int(match.group(2), 16)
 
-                # Check for memory access by PC
-                mem_access = mem_accesses.get(pc)
+                # Get the next memory access for this PC (if any)
+                mem_access = None
+                if pc in pc_mem_indices:
+                    next_idx = pc_next_index.get(pc, 0)
+                    if next_idx < len(pc_mem_indices[pc]):
+                        mem_idx = pc_mem_indices[pc][next_idx]
+                        mem_access = mem_access_list[mem_idx][2]
+                        pc_next_index[pc] = next_idx + 1
+                
                 if mem_access and not mem_access.is_write:
                     # For loads, get data from trace line if available
                     data_match = load_data_pattern.search(line)
                     if data_match:
                         mem_access.data = int(data_match.group(1), 16)
+
+                traces.append(TraceEntry(
+                    tick=tick, pc=pc, line=line, mem_access=mem_access
+                ))
+                continue
+
+            # Store trace
+            match = store_trace_pattern.search(line)
+            if match:
+                tick = int(match.group(1))
+                pc = int(match.group(2), 16)
+
+                # Get the next memory access for this PC (if any)
+                mem_access = None
+                if pc in pc_mem_indices:
+                    next_idx = pc_next_index.get(pc, 0)
+                    if next_idx < len(pc_mem_indices[pc]):
+                        mem_idx = pc_mem_indices[pc][next_idx]
+                        mem_access = mem_access_list[mem_idx][2]
+                        pc_next_index[pc] = next_idx + 1
 
                 traces.append(TraceEntry(
                     tick=tick, pc=pc, line=line, mem_access=mem_access
