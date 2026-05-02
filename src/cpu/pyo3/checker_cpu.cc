@@ -9,6 +9,8 @@
 #include "cpu/pyo3/checker_cpu.hh"
 #include "params/PyO3CheckerCPU.hh"
 
+#include <vector>
+
 #include "arch/generic/pcstate.hh"
 #include "arch/riscv/decoder.hh"
 #include "arch/riscv/isa.hh"
@@ -179,6 +181,28 @@ PyO3CheckerCPU::dictToTracePacket(const pybind11::dict &trace_dict)
     trace.mem_data = trace_dict.contains("mem_data")
                          ? trace_dict["mem_data"].cast<uint64_t>()
                          : 0;
+
+    // Extract memory access info from mem_accesses list if available
+    if (trace_dict.contains("mem_accesses")) {
+        pybind11::list mem_accesses = trace_dict["mem_accesses"].cast<pybind11::list>();
+        if (mem_accesses.size() > 0) {
+            pybind11::dict mem_access = mem_accesses[0].cast<pybind11::dict>();
+            if (mem_access.contains("addr")) {
+                trace.mem_addr = mem_access["addr"].cast<uint64_t>();
+            }
+            if (mem_access.contains("size")) {
+                trace.mem_size = mem_access["size"].cast<uint8_t>();
+            }
+            if (mem_access.contains("data")) {
+                trace.mem_data = mem_access["data"].cast<uint64_t>();
+            }
+            if (mem_access.contains("is_write")) {
+                bool is_write = mem_access["is_write"].cast<bool>();
+                trace.is_load = !is_write;
+                trace.is_store = is_write;
+            }
+        }
+    }
     trace.result = trace_dict.contains("result")
                        ? trace_dict["result"].cast<uint64_t>()
                        : 0;
@@ -200,6 +224,12 @@ PyO3CheckerCPU::dictToTracePacket(const pybind11::dict &trace_dict)
     trace.exception_code = trace_dict.contains("exception_code")
                                ? trace_dict["exception_code"].cast<uint32_t>()
                                : 0;
+    trace.fault = trace_dict.contains("fault")
+                      ? trace_dict["fault"].cast<bool>()
+                      : false;
+    trace.fault_type = trace_dict.contains("fault_type")
+                           ? trace_dict["fault_type"].cast<std::string>()
+                           : "";
     trace.valid = true;
 
     return trace;
@@ -208,11 +238,26 @@ PyO3CheckerCPU::dictToTracePacket(const pybind11::dict &trace_dict)
 void
 PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
 {
+    std::vector<std::string> all_mismatches;
+
+    // Reset memory validation state for this instruction
+    pendingMemValid = false;
+    pendingMemAddr = 0;
+    pendingMemSize = 0;
+
+    // Check if trace indicates a fault
+    if (trace.fault) {
+        inform("CheckerCPU: Verifying FAULT trace pc=%#x fault=%s",
+               trace.pc, trace.fault_type);
+    } else {
+        inform("CheckerCPU: Verifying trace pc=%#x inst=%#x opcode=%#x rd=%d",
+               trace.pc, trace.inst, trace.opcode, trace.rd);
+    }
+
     // Step 1: Fetch instruction from memory (like O3 checker)
     uint32_t fetched_inst = 0;
     if (!fetchInstruction(trace.pc, fetched_inst)) {
-        DPRINTF(PyMTL3, "CheckerCPU: Failed to fetch instruction at pc=%#x\n",
-                trace.pc);
+        inform("CheckerCPU: Failed to fetch instruction at pc=%#x", trace.pc);
         return;
     }
 
@@ -220,6 +265,7 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
     if (!validateInst(trace)) {
         numMismatches++;
         lastMismatch = csprintf("Instruction mismatch at pc=%#x", trace.pc);
+        inform("CheckerCPU: MISMATCH - %s", lastMismatch);
 
         const PyO3CheckerCPUParams *p =
             dynamic_cast<const PyO3CheckerCPUParams *>(&params());
@@ -228,17 +274,69 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
                         false);
         }
         return;
+    }
+
+    if (trace.fault) {
+        inform("CheckerCPU: Faulty instruction validated at pc=%#x", trace.pc);
+    } else {
+        inform("CheckerCPU: Instruction validated at pc=%#x", trace.pc);
     }
 
     // Step 3: Execute instruction using StaticInst infrastructure
-    if (!executeInstruction(fetched_inst, trace.pc, trace)) {
-        DPRINTF(PyMTL3, "CheckerCPU: Execution failed at pc=%#x\n", trace.pc);
-        return;
+    bool exec_success = executeInstruction(fetched_inst, trace.pc, trace);
+
+    // Step 4: Validate execution results (always run to collect all mismatches)
+    bool validation_passed = validateExecution(trace, all_mismatches);
+
+    // Check fault match - add as one of the mismatches if applicable
+    if (trace.fault) {
+        if (exec_success) {
+            // Trace faulted but checker succeeded - record mismatch
+            // Include memory address for load/store instructions
+            if (trace.is_load || trace.is_store) {
+                all_mismatches.push_back(
+                    csprintf("Fault mismatch: trace faulted (%s) but checker succeeded "
+                             "at %s addr=%#x",
+                             trace.fault_type,
+                             trace.is_load ? "load" : "store",
+                             trace.mem_addr));
+            } else {
+                all_mismatches.push_back(
+                    csprintf("Fault mismatch: trace faulted (%s) but checker succeeded",
+                             trace.fault_type));
+            }
+        } else {
+            // Both faulted - check if it's actually the expected fault
+            inform("CheckerCPU: Both trace and checker faulted at pc=%#x",
+                   trace.pc);
+        }
+    } else if (!exec_success) {
+        // No fault in trace but checker faulted - record mismatch
+        // Include memory address for load/store instructions
+        if (trace.is_load || trace.is_store) {
+            all_mismatches.push_back(
+                csprintf("Fault mismatch: checker faulted but trace succeeded "
+                         "at %s addr=%#x",
+                         trace.is_load ? "load" : "store",
+                         trace.mem_addr));
+        } else {
+            all_mismatches.push_back(
+                csprintf("Fault mismatch: checker faulted but trace succeeded"));
+        }
     }
 
-    // Step 4: Validate execution results
-    if (!validateExecution(trace)) {
+    // Print all mismatches
+    if (!all_mismatches.empty()) {
         numMismatches++;
+        std::string full_mismatch_msg = csprintf("MISMATCHES at pc=%#x:", trace.pc);
+        for (size_t i = 0; i < all_mismatches.size(); i++) {
+            full_mismatch_msg += "\n  [" + std::to_string(i+1) + "/" + 
+                std::to_string(all_mismatches.size()) + "] " + all_mismatches[i];
+            inform("CheckerCPU: MISMATCH [%lu/%lu] at pc=%#x: %s",
+                   (unsigned long)(i+1), (unsigned long)all_mismatches.size(),
+                   trace.pc, all_mismatches[i]);
+        }
+        lastMismatch = full_mismatch_msg;
 
         const PyO3CheckerCPUParams *p =
             dynamic_cast<const PyO3CheckerCPUParams *>(&params());
@@ -246,9 +344,13 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
             exitSimLoop("Checker CPU detected mismatch", 1, curTick(), 0,
                         false);
         }
+    } else {
+        inform("CheckerCPU: Execution validated at pc=%#x", trace.pc);
     }
 
     numChecked++;
+    inform("CheckerCPU: Check complete. Total checked=%d, mismatches=%d",
+           numChecked, numMismatches);
 }
 
 bool
@@ -374,26 +476,36 @@ PyO3CheckerCPU::executeInstruction(uint32_t inst, Addr pc,
 bool
 PyO3CheckerCPU::validateExecution(const TracePacket &trace)
 {
-    bool mismatch = false;
-    std::string mismatch_reason = "";
+    std::vector<std::string> mismatches;
+    return validateExecution(trace, mismatches);
+}
 
-    // Check register result
-    if (trace.has_result && trace.rd != 0) {
-        uint64_t checker_result =
-            thread->getReg(RiscvISA::intRegClass[trace.rd]);
-        if (checker_result != trace.result) {
-            mismatch = true;
-            mismatch_reason =
-                csprintf("Reg x%d mismatch: checker=%#x trace=%#x", trace.rd,
-                         checker_result, trace.result);
+bool
+PyO3CheckerCPU::validateExecution(const TracePacket &trace,
+                                   std::vector<std::string> &mismatches)
+{
+    // Check register write index (rd)
+    // The trace records which register was written, verify checker wrote to same reg
+    if (trace.rd != 0) {
+        // Note: We need to track which register was actually written by checker
+        // For now, we check if the trace's rd register has the expected value
+        uint64_t checker_reg_val = thread->getReg(RiscvISA::intRegClass[trace.rd]);
+        if (trace.has_result && checker_reg_val != trace.result) {
+            mismatches.push_back(
+                csprintf("Reg x%d data mismatch: checker=%#x trace=%#x",
+                         trace.rd, checker_reg_val, trace.result));
         }
     }
 
     // Check PC
-    // For non-branch instructions, PC should be sequential
+    // For non-branch instructions, PC should be sequential (unless fault occurred)
     // For branch instructions, PC should be branch_target (if taken) or sequential (if not taken)
+    // When a fault occurs, PC should NOT advance
     uint64_t expected_pc;
-    if (trace.is_branch) {
+    if (trace.fault) {
+        // If trace indicates a fault, PC should stay at the faulting instruction
+        expected_pc = trace.pc;
+    } else if (trace.is_branch) {
         expected_pc = trace.branch_taken ? trace.branch_target :
                       trace.pc + (trace.is_compressed ? 2 : 4);
     } else {
@@ -401,10 +513,24 @@ PyO3CheckerCPU::validateExecution(const TracePacket &trace)
     }
     
     if (thread->pcState().instAddr() != expected_pc) {
-        mismatch = true;
-        mismatch_reason =
+        mismatches.push_back(
             csprintf("PC mismatch: checker=%#x expected=%#x",
-                     thread->pcState().instAddr(), expected_pc);
+                     thread->pcState().instAddr(), expected_pc));
+    }
+
+    // Check load/store address
+    if (trace.is_load || trace.is_store) {
+        // Compare the checker's calculated address with the trace's address
+        if (trace.mem_addr == 0) {
+            mismatches.push_back(
+                csprintf("Memory address is zero for %s at pc=%#x",
+                         trace.is_load ? "load" : "store", trace.pc));
+        } else if (pendingMemValid && pendingMemAddr != trace.mem_addr) {
+            // The checker calculated a different address than the trace
+            mismatches.push_back(
+                csprintf("Load/store address mismatch: checker=%#x trace=%#x",
+                         pendingMemAddr, trace.mem_addr));
+        }
     }
 
     // Check memory data for loads
@@ -413,21 +539,32 @@ PyO3CheckerCPU::validateExecution(const TracePacket &trace)
         memcpy(&checker_mem_data, pendingMemData,
                std::min((size_t)trace.mem_size, sizeof(checker_mem_data)));
         if (checker_mem_data != trace.mem_data) {
-            mismatch = true;
-            mismatch_reason =
-                csprintf("Load data mismatch at %#x: checker=%#x trace=%#x",
-                         trace.mem_addr, checker_mem_data, trace.mem_data);
+            mismatches.push_back(
+                csprintf("Load data mismatch at addr=%#x: checker=%#x trace=%#x",
+                         trace.mem_addr, checker_mem_data, trace.mem_data));
         }
     }
 
-    if (mismatch) {
-        lastMismatch = mismatch_reason;
-        DPRINTF(PyMTL3, "CheckerCPU: MISMATCH - %s\n", mismatch_reason);
-        return false;
+    // Check store data (if available in trace)
+    if (trace.is_store && trace.mem_data != 0) {
+        // For stores, we could verify the data was written correctly
+        // This would require reading back from memory
+        // For now, just check that store address is valid
+        if (trace.mem_addr == 0) {
+            mismatches.push_back(
+                csprintf("Store address is zero at pc=%#x", trace.pc));
+        }
     }
 
-    DPRINTF(PyMTL3, "CheckerCPU: Verification PASSED for pc=%#x\n", trace.pc);
-    return true;
+    // Check fault information
+    if (trace.fault) {
+        // If trace indicates a fault but checker didn't record one,
+        // this is a mismatch (though handled separately in caller)
+        inform("CheckerCPU: Trace indicates fault (%s) at pc=%#x",
+               trace.fault_type, trace.pc);
+    }
+
+    return mismatches.empty();
 }
 
 // ExecContext method implementations
@@ -483,20 +620,40 @@ PyO3CheckerCPU::readMem(Addr addr, uint8_t *data, unsigned size,
                         Request::Flags flags,
                         const std::vector<bool> &byte_enable)
 {
-    // Use CheckerCPU's readMem functionality
-    // For now, just return the data from the trace
+    // Use memPort directly instead of CheckerCPU's dcachePort
+    // The dcachePort is not connected in our configuration
+
+    Fault fault = NoFault;
+
+    // Create a request for memory access with virtual address
+    // This constructor properly initializes the request with a valid VADDR
+    RequestPtr req = std::make_shared<Request>(
+        addr, size, flags, requestorId, 0, 0);
+
+    // Translate virtual to physical address
+    fault = mmu->translateFunctional(req, tc, BaseMMU::Read);
+
+    if (fault == NoFault) {
+        // Create packet for reading
+        PacketPtr pkt = Packet::createRead(req);
+        pkt->dataStatic(data);
+
+        // Use memPort for functional access
+        memPort.sendFunctional(pkt);
+
+        delete pkt;
+    }
+
+    // Record the memory access attempt for validation
     if (traceValid && currentTrace.is_load && currentTrace.mem_addr == addr) {
-        memcpy(data, &currentTrace.mem_data, size);
         pendingMemValid = true;
         pendingMemAddr = addr;
         pendingMemSize = size;
-        memcpy(pendingMemData, &currentTrace.mem_data,
+        memcpy(pendingMemData, data,
                std::min((size_t)size, sizeof(pendingMemData)));
-        return NoFault;
     }
 
-    // Fall back to functional memory access
-    return CheckerCPU::readMem(addr, data, size, flags, byte_enable);
+    return fault;
 }
 
 Fault
@@ -504,8 +661,36 @@ PyO3CheckerCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
                          Request::Flags flags, uint64_t *res,
                          const std::vector<bool> &byte_enable)
 {
-    // Use CheckerCPU's writeMem functionality
-    return CheckerCPU::writeMem(data, size, addr, flags, res, byte_enable);
+    // Capture store address for validation before attempting access
+    if (traceValid && currentTrace.is_store) {
+        pendingMemValid = true;
+        pendingMemAddr = addr;
+        pendingMemSize = size;
+        memcpy(pendingMemData, data, std::min((size_t)size, sizeof(pendingMemData)));
+    }
+
+    // Use memPort directly instead of CheckerCPU's dcachePort
+    Fault fault = NoFault;
+
+    // Create a request for memory access with virtual address
+    RequestPtr req = std::make_shared<Request>(
+        addr, size, flags, requestorId, 0, 0);
+
+    // Translate virtual to physical address
+    fault = mmu->translateFunctional(req, tc, BaseMMU::Write);
+
+    if (fault == NoFault) {
+        // Create packet for writing
+        PacketPtr pkt = Packet::createWrite(req);
+        pkt->dataStatic(data);
+
+        // Use memPort for functional access
+        memPort.sendFunctional(pkt);
+
+        delete pkt;
+    }
+
+    return fault;
 }
 
 // Memory port implementations

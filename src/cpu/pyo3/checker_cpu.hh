@@ -9,6 +9,9 @@
 #ifndef __CPU_PYO3_CHECKER_CPU_HH__
 #define __CPU_PYO3_CHECKER_CPU_HH__
 
+#include <string>
+#include <vector>
+
 #include "cpu/checker/cpu.hh"
 #include "debug/PyMTL3.hh"
 #include "params/PyO3CheckerCPU.hh"
@@ -42,6 +45,8 @@ struct TracePacket
     bool is_csr;
     bool exception;
     uint32_t exception_code;
+    bool fault;
+    std::string fault_type;
     bool valid;
 
     TracePacket()
@@ -71,6 +76,8 @@ struct TracePacket
           is_csr(false),
           exception(false),
           exception_code(0),
+          fault(false),
+          fault_type(""),
           valid(false)
     {}
 };
@@ -212,6 +219,12 @@ class PyO3CheckerCPU : public CheckerCPU
      * Validate execution results match
      */
     bool validateExecution(const TracePacket &trace);
+
+    /**
+     * Validate execution results and collect all mismatches
+     */
+    bool validateExecution(const TracePacket &trace,
+                           std::vector<std::string> &mismatches);
 
     /**
      * Fetch instruction from memory at given PC

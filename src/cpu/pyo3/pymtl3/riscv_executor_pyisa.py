@@ -26,8 +26,8 @@ from pyisa.riscv.runtime import (
 from riscv.decoder import Decoder as PyISADecoder
 from riscv.isa_header import *
 
-from .trace_packet import MemAccess
 from .pyisa_exec_context import PipelineExecContext
+from .trace_packet import MemAccess
 
 # Import unified_print from utils for debug output
 from .utils import unified_print
@@ -179,28 +179,71 @@ class RISCVExecutorPyISA:
                 # Set NPC before execution
                 self.xc.set_npc(next_pc)
                 
+                # Clear any previous memory access record
+                self.xc.clear_last_mem_access()
+                
+                # Check if this is a load/store instruction that needs split-phase execution
+                # This includes standard loads/stores and compressed loads/stores
+                is_load = (opcode == 0x03) or getattr(decoded_inst, 'IsLoad', False)
+                is_store = (opcode == 0x23) or getattr(decoded_inst, 'IsStore', False)
+                
+                if is_load or is_store:
+                    # Enable deferred mode for split-phase execution
+                    # The instruction will calculate address but not access memory
+                    self.xc.set_deferred_mode(True)
+                    unified_print(f"  Deferred mode enabled for {mnemonic}")
+                
                 # Execute the instruction
                 decoded_inst.execute(self.xc)
                 
-                # Get result from execution context
-                # For instructions that write to rd, the value should be
-                # captured from the execution context
-                result = self.xc.get_int_reg(decoded["rd"])
-                
-                # Check if branch was taken by comparing NPC
-                actual_npc = self.xc.get_npc()
-                if actual_npc != next_pc:
-                    next_pc = actual_npc
-                    branch_taken = True
-                
-                # Update register file from execution context
-                for i in range(32):
-                    reg_file[i] = self.xc.get_int_reg(i)
-                
-                unified_print(f"  Executed: {mnemonic} -> x{decoded['rd']}={result:x}")
+                # Check if a deferred request was generated
+                deferred_request = self.xc.get_deferred_request()
+                if deferred_request:
+                    addr, size, is_write, data = deferred_request
+                    mem_access = MemAccess(addr=addr, size=size, data=data, is_write=is_write)
+                    unified_print(f"  Deferred {('STORE' if is_write else 'LOAD')}: addr={addr:x} size={size}")
+                    
+                    # For deferred loads, don't update register file yet
+                    # The pipeline will handle the async request and complete later
+                    if is_write:
+                        # For stores, we can update the register file (no dest register)
+                        for i in range(32):
+                            reg_file[i] = self.xc.get_int_reg(i)
+                    else:
+                        # For loads, only copy non-destination registers
+                        # Destination register will be written when response arrives
+                        for i in range(32):
+                            if i != decoded["rd"]:
+                                reg_file[i] = self.xc.get_int_reg(i)
+                        # Result is temporary (0) - will be updated when response arrives
+                        result = 0
+                else:
+                    # Normal execution (no deferred request)
+                    # Get result from execution context
+                    result = self.xc.get_int_reg(decoded["rd"])
+                    
+                    # Check if branch was taken by comparing NPC
+                    actual_npc = self.xc.get_npc()
+                    if actual_npc != next_pc:
+                        next_pc = actual_npc
+                        branch_taken = True
+                    
+                    # Update register file from execution context
+                    for i in range(32):
+                        reg_file[i] = self.xc.get_int_reg(i)
+                    
+                    # Get memory access info from execution context
+                    mem_access = self.xc.get_last_mem_access()
+                    if mem_access:
+                        op_type = "STORE" if mem_access.is_write else "LOAD"
+                        unified_print(f"  Executed: {mnemonic} -> {op_type} addr={mem_access.addr:x}")
+                    else:
+                        unified_print(f"  Executed: {mnemonic} -> x{decoded['rd']}={result:x}")
                 
             except Exception as e:
                 unified_print(f"  Execution error: {e}")
+                import traceback
+                unified_print(traceback.format_exc())
                 # Fall back to manual execution for unsupported instructions
                 result, next_pc, branch_taken, mem_access = self.fallback_execute(
                     inst, decoded, pc, reg_file
@@ -265,10 +308,10 @@ class RISCVExecutorPyISA:
                 result = rs1_val & decoded["imm_i"]
         
         elif opcode == 0x03:  # Loads
-            mem_access = self.execute_load(funct3, rs1_val, decoded["imm_i"], rd)
+            mem_access = self.execute_load(funct3, rs1_val, decoded["imm_i"], rd, pc)
         
         elif opcode == 0x23:  # Stores
-            mem_access = self.execute_store(funct3, rs1_val, rs2_val, decoded["imm_s"])
+            mem_access = self.execute_store(funct3, rs1_val, rs2_val, decoded["imm_s"], pc)
         
         elif opcode == 0x63:  # Branches
             next_pc, branch_taken = self.execute_branch(
@@ -293,37 +336,6 @@ class RISCVExecutorPyISA:
             result = pc + decoded["imm_u"]
         
         return result, next_pc, branch_taken, mem_access
-
-    def execute_load(self, funct3, rs1_val, imm, rd):
-        """Execute load instruction - returns memory access info"""
-        addr = (rs1_val + imm) & 0xFFFFFFFFFFFFFFFF
-
-        size_map = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1, 5: 2}
-        size = size_map.get(funct3, 8)
-
-        unified_print(
-            f"LOAD: rs1_val={rs1_val:x} imm={imm:x} addr={addr:x} size={size} rd={rd}"
-        )
-
-        return MemAccess(
-            addr=addr,
-            size=size,
-            data=0,
-            is_write=False,
-        )
-
-    def execute_store(self, funct3, rs1_val, rs2_val, imm):
-        """Execute store instruction - returns memory access info"""
-        addr = (rs1_val + imm) & 0xFFFFFFFFFFFFFFFF
-
-        size_map = {0: 1, 1: 2, 2: 4, 3: 8}
-        size = size_map.get(funct3, 8)
-
-        data = rs2_val & ((1 << (size * 8)) - 1)
-
-        unified_print(f"STORE: addr={addr:x} size={size} data={data:x}")
-
-        return MemAccess(addr=addr, size=size, data=data, is_write=True)
 
     def execute_branch(self, funct3, rs1_val, rs2_val, pc, imm):
         """Execute branch instruction"""

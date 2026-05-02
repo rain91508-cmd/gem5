@@ -206,7 +206,10 @@ class SimplePipelineCL(Component):
                 unified_print(f"WB: x{s.wb_rd} = {s.wb_result:x}")
 
             # Generate trace packet for committed instruction
-            s.generate_trace_packet()
+            # Skip load/store instructions - they generate trace in handle_dmem_response
+            # when memory operation completes (to include correct data/fault status)
+            if not s.trace_mem_access:
+                s.generate_trace_packet()
 
             s.wb_valid = False
 
@@ -329,45 +332,68 @@ class SimplePipelineCL(Component):
             s.trace_branch_taken = False
             s.trace_branch_target = 0
 
-            # Handle loads and stores specially (they need memory access)
+            # Get opcode for instruction type detection
             opcode = decoded["opcode"]
 
             # Determine PC increment based on instruction type
             pc_increment = 2 if s.is_compressed_inst else 4
 
-            if opcode == 0x03:  # Loads
-                s.trace_mem_access = s.executor.execute_load(
-                    decoded["funct3"],
-                    s.trace_rs1_val,
-                    decoded["imm_i"],
-                    decoded["rd"],
-                )
-                s._send_load_request(s.trace_mem_access)
-                # Advance PC for load instruction (PC was captured in s.trace_pc)
-                s.pc = pc + pc_increment
-                s.decode_valid = False
-                return
-
-            elif opcode == 0x23:  # Stores
-                s.trace_mem_access = s.executor.execute_store(
-                    decoded["funct3"],
-                    s.trace_rs1_val,
-                    s.trace_rs2_val,
-                    decoded["imm_s"],
-                )
-                s._send_store_request(s.trace_mem_access)
-                # Advance PC for store instruction (PC was captured in s.trace_pc)
-                s.pc = pc + pc_increment
-                s.decode_valid = False
-                return
-
             # Execute the instruction using PyISA executor
             # PyISA supports both standard (32-bit) and compressed (16-bit) instructions
+            # including loads, stores, branches, etc.
             if s.is_compressed_inst:
                 unified_print(
                     f"COMPRESSED: pc={pc:x} inst={inst:04x} - executing via PyISA"
                 )
+
             exec_result = s.executor.execute(inst, pc, s.reg_file)
+
+            # Capture memory access information from execution context
+            # This works for all instructions including compressed (c_ldsp, c_sdsp)
+            # and standard loads/stores
+            if exec_result.get("mem_access"):
+                s.trace_mem_access = exec_result["mem_access"]
+
+            # Unified memory access handling for ALL loads and stores
+            # Both standard (0x03/0x23) and compressed (c_ldsp, c_sdsp, etc.) use this path
+            is_load = (opcode == 0x03) or (s.trace_mem_access and not s.trace_mem_access.is_write)
+            is_store = (opcode == 0x23) or (s.trace_mem_access and s.trace_mem_access.is_write)
+
+            if is_load and s.trace_mem_access:
+                # Save load state for completion when response arrives
+                s.load_pending = True
+                s.load_rd = decoded["rd"]
+                # Determine funct3 based on size for compressed instructions
+                # Standard loads use decoded funct3, compressed use size-based mapping
+                size_to_funct3 = {1: 0, 2: 1, 4: 2, 8: 3}  # LB, LH, LW, LD
+                s.load_funct3 = size_to_funct3.get(s.trace_mem_access.size, 3)
+                s.load_addr = s.trace_mem_access.addr
+                s.load_pc = pc  # For potential rollback on fault
+
+                # Send request through gem5 memory port
+                s._send_load_request(s.trace_mem_access, pc)
+
+                # Advance PC - load will complete when response arrives
+                s.pc = pc + pc_increment
+                s.decode_valid = False
+                unified_print(f"DEFERRED LOAD: pc={pc:x} rd={decoded['rd']} addr={s.trace_mem_access.addr:x}")
+                return
+
+            elif is_store and s.trace_mem_access:
+                # Save store state for completion when response arrives
+                s.store_pending = True
+                s.store_addr = s.trace_mem_access.addr
+                s.store_data = s.trace_mem_access.data
+                s.store_size = s.trace_mem_access.size
+
+                # Send request through gem5 memory port
+                s._send_store_request(s.trace_mem_access)
+
+                # Advance PC - store will complete when response arrives
+                s.pc = pc + pc_increment
+                s.decode_valid = False
+                unified_print(f"DEFERRED STORE: pc={pc:x} addr={s.trace_mem_access.addr:x} data={s.trace_mem_access.data:x}")
+                return
 
             # Capture branch information
             # Standard branches: BEQ, BNE, etc (0x63), JAL (0x6F), JALR (0x67)
@@ -412,8 +438,8 @@ class SimplePipelineCL(Component):
 
             s.decode_valid = False
 
-    def _send_load_request(s, mem_access):
-        """Send load request to memory"""
+    def _send_load_request(s, mem_access, load_pc):
+        """Send load request to memory port"""
         if s.dmem_request.rdy():
             req = {
                 "addr": mem_access.addr,
@@ -422,13 +448,10 @@ class SimplePipelineCL(Component):
                 "data": 0,
             }
             s.dmem_request(req)
-            s.load_pending = True
-            s.load_rd = s.trace_rd
-            s.load_funct3 = s.trace_funct3
-            s.load_addr = mem_access.addr
+            # Note: load state (load_rd, load_funct3, etc.) is set by caller
 
     def _send_store_request(s, mem_access):
-        """Send store request to memory"""
+        """Send store request to memory port"""
         if s.dmem_request.rdy():
             req = {
                 "addr": mem_access.addr,
@@ -437,7 +460,7 @@ class SimplePipelineCL(Component):
                 "data": mem_access.data,
             }
             s.dmem_request(req)
-            s.store_pending = True
+            # Note: store state is set by caller
 
     def execute_r_type(s, funct3, funct7, rs1_val, rs2_val):
         """Execute R-type ALU instruction"""
@@ -543,7 +566,7 @@ class SimplePipelineCL(Component):
         size = size_map.get(funct3, 8)
 
         unified_print(
-            f"LOAD: rs1_val={rs1_val:x} imm={imm:x} addr={addr:x} size={size} rd={rd}"
+            f"LOAD: pc={s.trace_pc:x} rs1_val={rs1_val:x} imm={imm:x} addr={addr:x} size={size} rd={rd}"
         )
 
         # Record memory access for trace (will be updated with data when response arrives)
@@ -573,7 +596,7 @@ class SimplePipelineCL(Component):
         # Mask and align data
         data = rs2_val & ((1 << (size * 8)) - 1)
 
-        unified_print(f"STORE: addr={addr:x} size={size} data={data:x}")
+        unified_print(f"STORE: pc={s.trace_pc:x} addr={addr:x} size={size} data={data:x}")
 
         # Record memory access for trace
         s.trace_mem_access = MemAccess(
@@ -1140,6 +1163,14 @@ class SimplePipelineCL(Component):
         data = resp_dict.get("data", 0)
         pc = s.fetch_pc
 
+        # Check if this fetch was invalidated (e.g., due to a fault)
+        if not s.fetch_valid:
+            unified_print(
+                f"FETCH DISCARDED: response for pc={pc:x} discarded (fetch was invalidated)"
+            )
+            s.ifetch_pending = False
+            return
+
         # Check if PC is 2-byte aligned but not 4-byte aligned
         # In this case, we need to extract the upper 2 bytes of the 4-byte word
         if pc & 0x2:
@@ -1170,11 +1201,40 @@ class SimplePipelineCL(Component):
         )
 
     def handle_dmem_response(s, resp_dict):
-        """Handle data memory response"""
+        """Handle data memory response - writeback and trace immediately"""
         data = resp_dict.get("data", 0)
         addr = resp_dict.get("addr", 0)
+        error = resp_dict.get("error", False)
+        fault = resp_dict.get("fault", "")
 
         if s.load_pending:
+            # Check if this is an error response (MMU fault)
+            if error:
+                # Record fault in trace
+                fault_type = fault if fault else "memory_fault"
+                unified_print(
+                    f"LOAD FAULT: addr={addr:x} fault={fault_type}"
+                )
+                # Generate trace with fault information
+                s._generate_and_send_trace_for_load(
+                    s.load_rd, 0, fault=True, fault_type=fault_type
+                )
+                # Roll back PC to the faulting instruction
+                # The instruction did not complete, so PC should not advance
+                s.pc = s.load_pc
+                unified_print(
+                    f"PC ROLLBACK: fault at addr={addr:x}, PC rolled back to {s.load_pc:x}"
+                )
+                # Invalidate any fetched instruction - the fault makes it stale
+                # The fetch may complete but should not be decoded
+                if s.ifetch_pending or s.fetch_valid:
+                    s.fetch_valid = False
+                    unified_print(
+                        f"FETCH INVALIDATED: pending fetch marked stale due to fault"
+                    )
+                s.load_pending = False
+                return
+
             # Sign-extend based on funct3
             funct3 = s.load_funct3
             result = 0
@@ -1200,10 +1260,13 @@ class SimplePipelineCL(Component):
                 half_offset = (addr & 0x6) >> 1
                 result = (data >> (half_offset * 16)) & 0xFFFF
 
-            s.wb_rd = s.load_rd
-            s.wb_result = result & 0xFFFFFFFFFFFFFFFF
-            s.wb_valid = True
-            s.load_pending = False
+            result = result & 0xFFFFFFFFFFFFFFFF
+            rd = s.load_rd
+
+            # Write to register file immediately
+            if rd != 0:
+                s.reg_file[rd] = result
+                unified_print(f"WB: x{rd} = {result:x}")
 
             # Update trace memory access with loaded data
             if (
@@ -1212,9 +1275,191 @@ class SimplePipelineCL(Component):
             ):
                 s.trace_mem_access.data = result
 
+            # Generate and send trace packet immediately with load data
+            s._generate_and_send_trace_for_load(rd, result)
+
+            s.load_pending = False
+
             unified_print(
                 f"LOAD RESP: addr={addr:x} data={data:x} result={result:x}"
             )
+
+        elif s.store_pending:
+            # Check if this is an error response (MMU fault)
+            if error:
+                # Record fault in trace
+                fault_type = fault if fault else "store_fault"
+                unified_print(
+                    f"STORE FAULT: addr={addr:x} fault={fault_type}"
+                )
+                # Generate trace with fault information
+                s._generate_and_send_trace_for_store(
+                    fault=True, fault_type=fault_type
+                )
+                # Roll back PC to the faulting instruction
+                s.pc = s.load_pc  # Note: stores also save pc in load_pc for now
+                unified_print(
+                    f"PC ROLLBACK: store fault at addr={addr:x}"
+                )
+                s.store_pending = False
+                return
+
+            # Store completed successfully
+            unified_print(
+                f"STORE RESP: addr={addr:x} completed"
+            )
+
+            # Update trace memory access
+            if s.trace_mem_access is not None and s.trace_mem_access.is_write:
+                s.trace_mem_access.data = data
+
+            # Generate and send trace packet
+            s._generate_and_send_trace_for_store()
+
+            s.store_pending = False
+
+    def _generate_and_send_trace_for_load(
+        s, rd, result, fault=False, fault_type=""
+    ):
+        """Generate and send trace packet for load instruction immediately"""
+        # Create GPR accesses list
+        gpr_accesses = []
+
+        # Add source register reads
+        if s.trace_rs1 != 0:
+            gpr_accesses.append(
+                GPRAccess(
+                    reg_idx=s.trace_rs1, value=s.trace_rs1_val, is_write=False
+                )
+            )
+        if s.trace_rs2 != 0:
+            gpr_accesses.append(
+                GPRAccess(
+                    reg_idx=s.trace_rs2, value=s.trace_rs2_val, is_write=False
+                )
+            )
+
+        # Add destination register write (only if no fault)
+        if not fault and rd != 0:
+            gpr_accesses.append(
+                GPRAccess(reg_idx=rd, value=result, is_write=True)
+            )
+
+        # Create memory accesses list with loaded data
+        mem_accesses = []
+        if s.trace_mem_access is not None:
+            mem_accesses.append(s.trace_mem_access)
+
+        # Create trace packet with fault information
+        packet = TracePacket(
+            pc=s.trace_pc,
+            inst=s.trace_inst,
+            opcode=s.trace_opcode,
+            rd=rd,
+            rs1=s.trace_rs1,
+            rs2=s.trace_rs2,
+            funct3=s.trace_funct3,
+            funct7=s.trace_funct7,
+            gpr_accesses=gpr_accesses,
+            fpr_accesses=[],  # No FPR support yet
+            csr_accesses=[],  # No CSR tracing yet
+            mem_accesses=mem_accesses,
+            fault=fault,
+            fault_type=fault_type,
+            is_syscall=False,
+            syscall_num=0,
+            syscall_args=[],
+            syscall_result=0,
+            is_branch=False,
+            branch_taken=False,
+            branch_target=0,
+            is_compressed=s.is_compressed_inst,
+            cycle=0,  # Will be filled by bridge
+        )
+
+        # Send trace packet through interface
+        if s.trace_request.rdy():
+            s.trace_request(packet.to_dict())
+            if fault:
+                unified_print(
+                    f"TRACE FAULT: pc={s.trace_pc:x} op={s.trace_opcode:02x} "
+                    f"fault={fault_type}"
+                )
+            else:
+                unified_print(
+                    f"TRACE: pc={s.trace_pc:x} op={s.trace_opcode:02x} rd={rd} "
+                    f"load_data={result:x}"
+                )
+
+        # Clear trace state for load instruction
+        s.trace_mem_access = None
+        s.trace_is_syscall = False
+
+    def _generate_and_send_trace_for_store(s, fault=False, fault_type=""):
+        """Generate and send trace packet for store instruction"""
+        # Create GPR accesses list
+        gpr_accesses = []
+
+        # Add source register reads (rs1 = base address, rs2 = data to store)
+        if s.trace_rs1 != 0:
+            gpr_accesses.append(
+                GPRAccess(
+                    reg_idx=s.trace_rs1, value=s.trace_rs1_val, is_write=False
+                )
+            )
+        if s.trace_rs2 != 0:
+            gpr_accesses.append(
+                GPRAccess(
+                    reg_idx=s.trace_rs2, value=s.trace_rs2_val, is_write=False
+                )
+            )
+
+        # Create memory accesses list
+        mem_accesses = []
+        if s.trace_mem_access is not None:
+            mem_accesses.append(s.trace_mem_access)
+
+        # Create trace packet with fault information
+        packet = TracePacket(
+            pc=s.trace_pc,
+            inst=s.trace_inst,
+            opcode=s.trace_opcode,
+            rd=0,  # Stores don't write to GPR
+            rs1=s.trace_rs1,
+            rs2=s.trace_rs2,
+            funct3=s.trace_funct3,
+            funct7=s.trace_funct7,
+            gpr_accesses=gpr_accesses,
+            fpr_accesses=[],
+            csr_accesses=[],
+            mem_accesses=mem_accesses,
+            fault=fault,
+            fault_type=fault_type,
+            is_syscall=False,
+            syscall_num=0,
+            syscall_args=[],
+            syscall_result=0,
+            is_branch=False,
+            branch_taken=False,
+            branch_target=0,
+            is_compressed=s.is_compressed_inst,
+            cycle=0,
+        )
+
+        # Send trace packet through interface
+        if s.trace_request.rdy():
+            s.trace_request(packet.to_dict())
+            if fault:
+                unified_print(
+                    f"TRACE STORE FAULT: pc={s.trace_pc:x} fault={fault_type}"
+                )
+            else:
+                unified_print(
+                    f"TRACE STORE: pc={s.trace_pc:x} addr={s.store_addr:x}"
+                )
+
+        # Clear trace state
+        s.trace_mem_access = None
 
     def sext(s, val, bits):
         """Sign-extend a value to 64 bits"""

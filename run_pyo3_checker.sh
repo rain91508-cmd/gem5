@@ -19,7 +19,6 @@ source .venv/bin/activate
 ./build/RISCV/gem5.debug \
     --debug-flags=PyMTL3 \
     configs/example/pyo3_with_checker.py \
-    --no-checker \
     -c tests/test-progs/hello/bin/riscv/linux/hello \
     2>&1 | tee "${LOG_FILE}"
 

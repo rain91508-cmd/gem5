@@ -310,6 +310,7 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
 
     // Use MMU to translate virtual address to physical address
     // This is necessary for SE mode where virtual addresses are mapped
+    Fault fault = NoFault;
     if (threadContexts.size() > 0) {
         ThreadContext *tc = threadContexts[0];
         BaseMMU *mmu = tc->getMMUPtr();
@@ -318,27 +319,14 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
             if (!is_write) {
                 mode = BaseMMU::Execute; // Instruction fetch
             }
-            Fault fault = mmu->translateAtomic(req, tc, mode);
+            fault = mmu->translateAtomic(req, tc, mode);
             if (fault != NoFault) {
                 DPRINTF(PyMTL3, "MMU translation failed: %s\n", fault->name());
-                // In SE mode, try to fix up the fault (e.g., stack growth)
-                if (!FullSystem) {
-                    fault->invoke(tc, nullptr);
-                    // Retry translation after fixup
-                    fault = mmu->translateAtomic(req, tc, mode);
-                }
-                if (fault != NoFault) {
-                    DPRINTF(PyMTL3,
-                            "MMU translation still failed after fixup: %s\n",
-                            fault->name());
-                    // Fall back to using virtual address as physical address
-                    req->setPaddr(addr);
-                } else {
-                    DPRINTF(
-                        PyMTL3,
-                        "MMU translated after fixup: vaddr=%#x -> paddr=%#x\n",
-                        addr, req->getPaddr());
-                }
+                // Return error response to pipeline instead of trying to fixup
+                // This allows the pipeline to handle the fault gracefully
+                // without causing a panic
+                sendErrorResponseToPipeline(addr, size, fault->name());
+                return true; // Request "handled" (with error)
             } else {
                 DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
                         addr, req->getPaddr());
@@ -385,6 +373,34 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
 
     DPRINTF(PyMTL3, "Memory request sent successfully\n");
     return true;
+}
+
+void
+PyO3CPU::sendErrorResponseToPipeline(uint64_t addr, uint64_t size,
+                                      const std::string &fault_name)
+{
+    DPRINTF(PyMTL3, "Sending error response to pipeline for addr=%#x, fault=%s\n",
+            addr, fault_name);
+
+    // Pass error response to Python bridge
+    if (pyBridgeInitialized) {
+        try {
+            pybind11::object handle_resp_fn =
+                pyBridge.attr("handle_mem_response");
+            pybind11::dict resp;
+            resp["addr"] = addr & 0xFFFFFFFFFFFFFFFF;
+            resp["data"] = 0;
+            resp["size"] = size;
+            resp["latency"] = 1;
+            resp["error"] = true;
+            resp["fault"] = fault_name;
+            handle_resp_fn(resp);
+            DPRINTF(PyMTL3, "Error response sent to Python: fault=%s\n", fault_name);
+        } catch (const pybind11::error_already_set &e) {
+            DPRINTF(PyMTL3, "Failed to pass error response to Python: %s\n",
+                    e.what());
+        }
+    }
 }
 
 void

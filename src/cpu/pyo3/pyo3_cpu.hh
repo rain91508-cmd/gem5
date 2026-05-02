@@ -69,6 +69,10 @@ class PyO3CPU : public BaseCPU
     bool sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
                         uint64_t data);
 
+    // Send error response to pipeline (for MMU faults)
+    void sendErrorResponseToPipeline(uint64_t addr, uint64_t size,
+                                      const std::string &fault_name);
+
     // Handle memory response from gem5 (called by MemPort)
     void handleMemResponse(PacketPtr pkt);
 

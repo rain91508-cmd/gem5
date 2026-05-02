@@ -73,6 +73,57 @@ class PipelineExecContext(BaseExecContext):
         self._vtype = 0
         self._vlenb = 16  # Default VLEN/8
         
+        # Memory access tracking for trace generation
+        self._last_mem_access = None
+        
+        # Deferred execution mode for split-phase memory operations
+        # When enabled, mem_read/mem_write return immediately without accessing memory
+        # and store the request info for the pipeline to handle asynchronously
+        self._deferred_mode = False
+        self._deferred_request = None  # Stores (addr, size, is_write, data)
+        
+    def set_deferred_mode(self, enabled: bool):
+        """Enable/disable deferred execution mode for split-phase memory ops."""
+        self._deferred_mode = enabled
+        if not enabled:
+            self._deferred_request = None
+            
+    def is_deferred_mode(self) -> bool:
+        """Check if deferred execution mode is enabled."""
+        return self._deferred_mode
+        
+    def get_deferred_request(self):
+        """Get the deferred memory request (addr, size, is_write, data)."""
+        return self._deferred_request
+        
+    def clear_deferred_request(self):
+        """Clear the deferred request after pipeline handles it."""
+        self._deferred_request = None
+        
+    def complete_deferred_load(self, data: int):
+        """Complete a deferred load operation with the read data."""
+        if self._deferred_request and not self._deferred_request[2]:  # is_write=False
+            addr, size, _, _ = self._deferred_request
+            # Cache the data
+            for i in range(size):
+                byte_addr = addr + i
+                byte_val = (data >> (i * 8)) & 0xFF
+                self._memory[byte_addr] = byte_val
+            # Also record as last access
+            self._last_mem_access = MemAccess(
+                addr=addr, size=size, data=data, is_write=False
+            )
+            return data
+        return 0
+        
+    def get_last_mem_access(self):
+        """Get the last memory access for trace generation."""
+        return self._last_mem_access
+        
+    def clear_last_mem_access(self):
+        """Clear the last memory access record."""
+        self._last_mem_access = None
+        
     def _access_gem5_memory(self, addr: int, size: int, is_write: bool, data: int = 0) -> int:
         """
         Unified memory access method that tries gem5 memory system first.
@@ -90,11 +141,9 @@ class PipelineExecContext(BaseExecContext):
         addr = addr & 0xFFFFFFFFFFFFFFFF
         
         # Method 1: Try bridge's direct memory access (highest priority - gem5)
-        # NOTE: Currently disabled due to unmapped stack addresses in SE mode
-        # The functional memory access via PortProxy fails for stack addresses
-        # that are not backed by physical memory in the gem5 memory system.
-        # TODO: Re-enable once memory mapping is properly configured
-        if False and self._bridge is not None and hasattr(self._bridge, 'pybind_bridge'):
+        # Uses functional/timing memory access via gem5 bridge
+        # NOTE: For stack addresses in SE mode, may need proper memory mapping
+        if self._bridge is not None and hasattr(self._bridge, 'pybind_bridge'):
             try:
                 import sys
                 pybind = sys.modules.get("pyo3_cpu_pybind")
@@ -171,16 +220,56 @@ class PipelineExecContext(BaseExecContext):
     def mem_read(self, addr: int, size: int) -> int:
         """
         Read from memory using unified access method.
-        Tries gem5 memory system first, then falls back to local cache.
+        
+        In normal mode: Tries gem5 memory system first, then falls back to local cache.
+        In deferred mode: Stores request info and returns 0 immediately.
+                          The pipeline will handle the async request and call
+                          complete_deferred_load() when data arrives.
         """
-        return self._access_gem5_memory(addr, size, is_write=False)
+        # Check if we're in deferred mode (split-phase execution)
+        if self._deferred_mode:
+            # Store the request for the pipeline to handle
+            self._deferred_request = (addr & 0xFFFFFFFFFFFFFFFF, size, False, 0)
+            # Record as last access (data will be filled in later)
+            self._last_mem_access = MemAccess(
+                addr=addr, size=size, data=0, is_write=False
+            )
+            # Return 0 - actual data will come from async response
+            return 0
+        
+        # Normal mode: access memory immediately
+        result = self._access_gem5_memory(addr, size, is_write=False)
+        # Record memory access for trace
+        self._last_mem_access = MemAccess(
+            addr=addr, size=size, data=result, is_write=False
+        )
+        return result
     
     def mem_write(self, addr: int, size: int, value: int) -> None:
         """
         Write to memory using unified access method.
-        Writes to both gem5 memory and local cache.
+        
+        In normal mode: Writes to both gem5 memory and local cache.
+        In deferred mode: Stores request info and returns immediately.
+                          The pipeline will handle the async request.
         """
+        # Check if we're in deferred mode (split-phase execution)
+        if self._deferred_mode:
+            # Store the request for the pipeline to handle
+            self._deferred_request = (addr & 0xFFFFFFFFFFFFFFFF, size, True, value & 0xFFFFFFFFFFFFFFFF)
+            # Record as last access
+            self._last_mem_access = MemAccess(
+                addr=addr, size=size, data=value, is_write=True
+            )
+            # Return immediately - write will happen async
+            return
+        
+        # Normal mode: access memory immediately
         self._access_gem5_memory(addr, size, is_write=True, data=value)
+        # Record memory access for trace
+        self._last_mem_access = MemAccess(
+            addr=addr, size=size, data=value, is_write=True
+        )
     
     def read_memory(self, addr: int, size: int) -> int:
         """Alias for mem_read - used by generated code."""

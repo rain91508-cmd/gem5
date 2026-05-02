@@ -197,14 +197,20 @@ class TraceRequestHandler:
         # Add cycle information to trace packet
         trace_dict["cycle"] = cycle
 
-        # Log the trace
-        if self.bridge.debug:
-            pc = trace_dict.get("pc", 0)
-            opcode = trace_dict.get("opcode", 0)
-            rd = trace_dict.get("rd", 0)
-            self.bridge.unified_print(
-                f"[PyMTL3->trace] cycle={cycle}, pc={pc:x}, op={opcode:02x}, rd={rd}"
-            )
+        # Log the trace (always show when checker is connected)
+        pc = trace_dict.get("pc", 0)
+        opcode = trace_dict.get("opcode", 0)
+        rd = trace_dict.get("rd", 0)
+        mem_accesses = trace_dict.get("mem_accesses", [])
+        load_data_str = ""
+        if mem_accesses and not mem_accesses[0].get("is_write", False):
+            load_data = mem_accesses[0].get("data", 0)
+            load_data_str = f" load_data={load_data:x}"
+        
+        checker_status = "[CHECKER]" if self.checker_cpu is not None else ""
+        self.bridge.unified_print(
+            f"[PyMTL3->trace] cycle={cycle}, pc={pc:x}, op={opcode:02x}, rd={rd}{load_data_str} {checker_status}"
+        )
 
         # Buffer the trace packet
         self.trace_buffer.append(trace_dict)
@@ -213,11 +219,13 @@ class TraceRequestHandler:
         if self.checker_cpu is not None:
             try:
                 self.checker_cpu.process_trace_packet(trace_dict)
+                self.bridge.unified_print(
+                    f"[PyMTL3->trace] Checker comparison DONE for pc={pc:x}"
+                )
             except Exception as e:
-                if self.bridge.debug:
-                    self.bridge.unified_print(
-                        f"[PyMTL3->trace] Error forwarding to checker: {e}"
-                    )
+                self.bridge.unified_print(
+                    f"[PyMTL3->trace] ERROR forwarding to checker: {e}"
+                )
 
         return True
 
@@ -234,17 +242,22 @@ class TraceRequestHandler:
         """
         # Wrap the checker CPU to provide process_trace_packet method
         self.checker_cpu = CheckerCPUWrapper(checker_cpu)
+        self.bridge.unified_print(
+            f"[PyMTL3->trace] Checker CPU connected: {checker_cpu}"
+        )
 
         # Process any buffered trace packets
         if self.trace_buffer:
+            self.bridge.unified_print(
+                f"[PyMTL3->trace] Processing {len(self.trace_buffer)} buffered traces"
+            )
             for trace_dict in self.trace_buffer:
                 try:
                     self.checker_cpu.process_trace_packet(trace_dict)
                 except Exception as e:
-                    if self.bridge.debug:
-                        self.bridge.unified_print(
-                            f"[PyMTL3->trace] Error forwarding buffered trace: {e}"
-                        )
+                    self.bridge.unified_print(
+                        f"[PyMTL3->trace] Error forwarding buffered trace: {e}"
+                    )
             self.trace_buffer = []
 
     def get_trace_buffer(self):
