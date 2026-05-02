@@ -457,6 +457,11 @@ class SimplePipelineCL(Component):
                 s.syscall_rd = decoded["rd"]
                 s.syscall_pending = True
                 s.halted = exec_result["halted"]
+
+                # Advance PC past ecall instruction (matching C++ SyscallFault::invokeSE)
+                # ecall is always 4 bytes
+                s.pc = (pc + 4) & 0xFFFFFFFFFFFFFFFF
+
                 s.decode_valid = False
                 return
 
