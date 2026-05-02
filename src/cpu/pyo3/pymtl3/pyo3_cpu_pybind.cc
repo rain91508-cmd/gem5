@@ -187,6 +187,20 @@ PyO3CPUPyBindBridge::connectCheckerCPU(pybind11::object checker_cpu)
     }
 }
 
+pybind11::dict
+PyO3CPUPyBindBridge::executeSyscall(uint64_t syscall_num, pybind11::dict reg_file)
+{
+    if (cpu) {
+        return cpu->executeSyscall(syscall_num, reg_file);
+    }
+    pybind11::dict result;
+    result["result"] = static_cast<uint64_t>(-1);
+    result["halted"] = false;
+    result["next_pc"] = static_cast<uint64_t>(0);
+    result["updated_regs"] = reg_file;
+    return result;
+}
+
 // Helper function to connect checker CPU to PyO3CPU
 // This is called from Python after m5.instantiate()
 void
@@ -244,7 +258,10 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
         .def("get_reg", &PyO3CPUPyBindBridge::getReg)
         .def("set_reg", &PyO3CPUPyBindBridge::setReg)
         .def("connect_checker_cpu", &PyO3CPUPyBindBridge::connectCheckerCPU,
-             "Connect a checker CPU to receive trace packets");
+             "Connect a checker CPU to receive trace packets")
+        .def("execute_syscall", &PyO3CPUPyBindBridge::executeSyscall,
+             "Execute a syscall by delegating to C++ workload implementation",
+             pybind11::arg("syscall_num"), pybind11::arg("reg_file"));
 
     // Expose the helper function to connect checker CPU
     m.def("connect_py_o3_checker_cpu", &connectPyO3CheckerCPU,

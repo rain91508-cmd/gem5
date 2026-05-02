@@ -63,6 +63,11 @@ class PyO3CPUPyBindBridge
     // Connect checker CPU to receive trace packets
     void connectCheckerCPU(pybind11::object checker_cpu);
 
+    // Execute syscall by delegating to C++ workload implementation
+    // Synchronizes register state between Python and C++ sides
+    pybind11::dict executeSyscall(uint64_t syscall_num,
+                                   pybind11::dict reg_file);
+
   private:
     PyO3CPU *cpu;
 };

@@ -284,7 +284,7 @@ class RISCVExecutorPyISA:
                 # ECALL
                 is_syscall = True
                 syscall_num = reg_file[17]  # a7
-                result, halted = self.execute_ecall(reg_file)
+                result, halted = self.execute_ecall(reg_file, self.bridge)
             elif funct3 == 0 and funct7 == 1:
                 # EBREAK
                 unified_print(f"EBREAK at pc={pc:x}")
@@ -477,8 +477,47 @@ class RISCVExecutorPyISA:
         else:
             return pc + 4, False
 
-    def execute_ecall(self, reg_file):
-        """Execute ECALL instruction - system call"""
+    def execute_ecall(self, reg_file, gem5_bridge=None):
+        """Execute ECALL instruction - system call
+        
+        Tries to delegate to C++ workload implementation first.
+        Falls back to Python-only implementation if C++ is not available.
+        """
+        # Try to delegate to C++ if bridge is available
+        if gem5_bridge and hasattr(gem5_bridge, 'execute_syscall'):
+            try:
+                # Convert reg_file list to dict format expected by C++
+                reg_dict = {str(i): val for i, val in enumerate(reg_file)}
+                
+                # Call C++ implementation
+                result_dict = gem5_bridge.execute_syscall(
+                    reg_file[17],  # syscall number in a7
+                    reg_dict
+                )
+                
+                # Update Python registers with C++ results
+                updated_regs = result_dict["updated_regs"]
+                for i in range(32):
+                    reg_file[i] = updated_regs[str(i)]
+                
+                halted = result_dict["halted"]
+                result = result_dict["result"]
+                
+                # Log the syscall for debugging
+                syscall_num = reg_file[17]
+                a0 = reg_file[10]
+                a1 = reg_file[11]
+                a2 = reg_file[12]
+                unified_print(
+                    f"ECALL (C++): syscall={syscall_num} a0={a0:x} a1={a1:x} a2={a2:x} result={result:x} halted={halted}"
+                )
+                
+                return result, halted
+            except Exception as e:
+                unified_print(f"C++ syscall delegation failed: {e}, falling back to Python")
+                # Fall through to Python-only implementation below
+        
+        # Fallback: Python-only syscall handling
         syscall_num = reg_file[17]  # a7
         a0 = reg_file[10]  # arg0
         a1 = reg_file[11]  # arg1

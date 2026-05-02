@@ -92,6 +92,11 @@ class PyO3CPU : public BaseCPU
     // Check if the CPU is halted (e.g., after sys_exit syscall)
     bool isHalted() const;
 
+    // Execute a syscall by delegating to C++ workload implementation
+    // Synchronizes register state between Python and C++ sides
+    pybind11::dict executeSyscall(uint64_t syscall_num,
+                                   pybind11::dict reg_file);
+
   private:
     class MemPort : public RequestPort
     {

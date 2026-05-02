@@ -1,9 +1,12 @@
 #include "cpu/pyo3/pyo3_cpu.hh"
 
+#include "arch/riscv/pcstate.hh"
+#include "arch/riscv/regs/int.hh"
 #include "cpu/thread_context.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
 #include "pybind11/embed.h"
+#include "pybind11/stl.h"
 #include "sim/faults.hh"
 #include "sim/full_system.hh"
 #include "sim/process.hh"
@@ -523,6 +526,74 @@ PyO3CPU::executeInstruction(uint64_t inst, uint64_t pc)
 
     DPRINTF(PyMTL3, "Instruction execution delegated to Python\n");
     return result;
+}
+
+pybind11::dict
+PyO3CPU::executeSyscall(uint64_t syscall_num, pybind11::dict reg_file)
+{
+    DPRINTF(PyMTL3, "Executing syscall: num=%lu\n", syscall_num);
+
+    if (threadContexts.empty()) {
+        DPRINTF(PyMTL3, "Error: No thread contexts available\n");
+        pybind11::dict err_result;
+        err_result["result"] = static_cast<uint64_t>(-1);
+        err_result["halted"] = false;
+        err_result["next_pc"] = static_cast<uint64_t>(0);
+        return err_result;
+    }
+
+    ThreadContext *tc = threadContexts[0];
+
+    // 1. SYNC: Copy Python registers to C++ ThreadContext
+    for (int i = 0; i < 32; i++) {
+        std::string key = std::to_string(i);
+        if (reg_file.contains(key.c_str())) {
+            uint64_t val = reg_file[key.c_str()].cast<uint64_t>();
+            tc->setReg(RiscvISA::intRegClass[i], val);
+        }
+    }
+
+    // 2. Set syscall number in a7 (x17)
+    tc->setReg(RiscvISA::intRegClass[17], syscall_num);
+
+    // 3. CALL: Use existing EmuLinux::syscall implementation
+    // This handles all syscalls through the workload's syscall handler
+    try {
+        tc->getSystemPtr()->workload->syscall(tc);
+    } catch (const std::exception &e) {
+        DPRINTF(PyMTL3, "Syscall execution failed: %s\n", e.what());
+        pybind11::dict err_result;
+        err_result["result"] = static_cast<uint64_t>(-1);
+        err_result["halted"] = false;
+        err_result["next_pc"] = static_cast<uint64_t>(0);
+        return err_result;
+    }
+
+    // 4. GET: Return value from a0 (x10)
+    uint64_t result = tc->getReg(RiscvISA::intRegClass[10]);
+
+    // 5. Check if process halted
+    bool halted = (tc->status() == ThreadContext::Halted);
+
+    // 6. Get next PC
+    uint64_t next_pc = tc->pcState().instAddr();
+
+    // 7. SYNC BACK: Copy all registers back to Python
+    pybind11::dict updated_regs;
+    for (int i = 0; i < 32; i++) {
+        std::string key = std::to_string(i);
+        updated_regs[key.c_str()] = tc->getReg(RiscvISA::intRegClass[i]);
+    }
+
+    DPRINTF(PyMTL3, "Syscall %lu completed: result=%#lx, halted=%d, next_pc=%#lx\n",
+            syscall_num, result, halted, next_pc);
+
+    pybind11::dict res;
+    res["result"] = result;
+    res["halted"] = halted;
+    res["next_pc"] = next_pc;
+    res["updated_regs"] = updated_regs;
+    return res;
 }
 
 bool
