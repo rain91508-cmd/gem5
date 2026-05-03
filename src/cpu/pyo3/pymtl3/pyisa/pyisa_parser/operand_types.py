@@ -249,6 +249,23 @@ class RegValOperand(RegOperand):
         # reg_spec could be like "RD", "RS1", "10", "RP1 + 8", etc.
         idx = self._process_reg_spec(self.reg_spec)
 
+        # For signed ctypes, convert the unsigned register value to a Python
+        # signed integer so that comparisons and arithmetic work correctly.
+        # In C++, the type system handles this (e.g., int64_t vs uint64_t),
+        # but Python integers are arbitrary precision and always non-negative
+        # when stored as unsigned.
+        signed_cast = ""
+        if self.ctype in ("sd", "int64_t"):
+            signed_cast = "signed_dword"
+        elif self.ctype in ("sw", "int32_t"):
+            signed_cast = "signed_word"
+        elif self.ctype in ("sh", "int16_t"):
+            signed_cast = "signed_half"
+        elif self.ctype in ("sb", "int8_t"):
+            signed_cast = "signed_byte"
+
+        if signed_cast:
+            return f"        {self.base_name} = {signed_cast}(xc.{method}({idx}))\n"
         return f"        {self.base_name} = xc.{method}({idx})\n"
 
     def makeWrite(self):
@@ -280,6 +297,17 @@ class RegValOperand(RegOperand):
             method = ctype_to_method.get(self.ctype, "set_int_reg")
 
         idx = self._process_reg_spec(self.reg_spec)
+
+        # For signed ctypes, mask the value back to unsigned before writing
+        # to the register file, since registers store unsigned 64-bit values.
+        if self.ctype in ("sd", "int64_t"):
+            return f"        xc.{method}({idx}, {self.base_name} & 0xFFFFFFFFFFFFFFFF)\n"
+        elif self.ctype in ("sw", "int32_t"):
+            return f"        xc.{method}({idx}, {self.base_name} & 0xFFFFFFFF)\n"
+        elif self.ctype in ("sh", "int16_t"):
+            return f"        xc.{method}({idx}, {self.base_name} & 0xFFFF)\n"
+        elif self.ctype in ("sb", "int8_t"):
+            return f"        xc.{method}({idx}, {self.base_name} & 0xFF)\n"
 
         return f"        xc.{method}({idx}, {self.base_name})\n"
 

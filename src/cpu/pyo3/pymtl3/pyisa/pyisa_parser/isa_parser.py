@@ -659,6 +659,7 @@ class ISAParser(Grammar):
             f.write(
                 "from pyisa.riscv.runtime import (\n"
                 "    Instruction, bits, sext, rvSext, rvSelect,\n"
+                "    signed_byte, signed_half, signed_word, signed_dword,\n"
                 "    StackPointerReg, ReturnAddrReg,\n"
                 "    IllegalInstFault, NoFault,\n"
                 "    updateFPUStatus,\n"

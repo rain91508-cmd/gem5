@@ -4,6 +4,7 @@
 
 from pyisa.riscv.runtime import (
     Instruction, bits, sext, rvSext, rvSelect,
+    signed_byte, signed_half, signed_word, signed_dword,
     StackPointerReg, ReturnAddrReg,
     IllegalInstFault, NoFault,
     updateFPUStatus,
@@ -421,7 +422,7 @@ class C_lw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -432,7 +433,7 @@ class C_lw(Instruction):
 
         Rp2 = Mem
 
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
+        xc.set_int_reg(RP2(self.machInst) + 8, Rp2 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -449,7 +450,7 @@ class C_flw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -487,7 +488,7 @@ class C_ld(Instruction):
 
         Rp2 = Mem
 
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
+        xc.set_int_reg(RP2(self.machInst) + 8, Rp2 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -568,7 +569,7 @@ class C_lh(Instruction):
 
         Rp2 = Mem
 
-        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
+        xc.set_int_reg(RP2(self.machInst) + 8, Rp2 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -673,7 +674,7 @@ class C_sw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
@@ -703,7 +704,7 @@ class C_fsw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
@@ -764,7 +765,7 @@ class C_addi(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
+        Rc1 = signed_dword(xc.get_int_reg(RC1(self.machInst)))
 
         # Execute
 
@@ -776,7 +777,7 @@ class C_addi(Instruction):
         Rc1 = rvSext(Rc1 + imm)
 
         # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
+        xc.set_int_reg(RC1(self.machInst), Rc1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -877,7 +878,7 @@ class C_li(Instruction):
         Rc1 = imm
 
         # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
+        xc.set_int_reg(RC1(self.machInst), Rc1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -1133,15 +1134,15 @@ class C_subw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
+        Rp1 = signed_dword(xc.get_int_reg(RP1(self.machInst) + 8))
+        Rp2 = signed_word(xc.get_int_reg(RP2(self.machInst) + 8))
 
         # Execute
 
         Rp1 = Rp1 - Rp2
 
         # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
+        xc.set_int_reg(RP1(self.machInst) + 8, Rp1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -1155,15 +1156,15 @@ class C_addw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
+        Rp1 = signed_dword(xc.get_int_reg(RP1(self.machInst) + 8))
+        Rp2 = signed_word(xc.get_int_reg(RP2(self.machInst) + 8))
 
         # Execute
 
         Rp1 = Rp1 + Rp2
 
         # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
+        xc.set_int_reg(RP1(self.machInst) + 8, Rp1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -1177,15 +1178,15 @@ class C_mul(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-        Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
+        Rp1 = signed_dword(xc.get_int_reg(RP1(self.machInst) + 8))
+        Rp2 = signed_dword(xc.get_int_reg(RP2(self.machInst) + 8))
 
         # Execute
 
         Rp1 = rvSext(Rp1 * Rp2)
 
         # Write destination operands
-        xc.set_int_reg(RP1(self.machInst) + 8, Rp1)
+        xc.set_int_reg(RP1(self.machInst) + 8, Rp1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -1718,8 +1719,8 @@ class C_add(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rc1 = xc.get_int_reg(RC1(self.machInst))
-        Rc2 = xc.get_int_reg(RC2(self.machInst))
+        Rc1 = signed_dword(xc.get_int_reg(RC1(self.machInst)))
+        Rc2 = signed_dword(xc.get_int_reg(RC2(self.machInst)))
 
         # Execute
 
@@ -1727,7 +1728,7 @@ class C_add(Instruction):
         Rc1 = rvSext(Rc1 + Rc2)
 
         # Write destination operands
-        xc.set_int_reg(RC1(self.machInst), Rc1)
+        xc.set_int_reg(RC1(self.machInst), Rc1 & 0xFFFFFFFFFFFFFFFF)
 
         return None
 
@@ -4448,14 +4449,14 @@ class Zip(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_zip_32(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4473,14 +4474,14 @@ class Sha256sum0(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha256sum0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4498,14 +4499,14 @@ class Sha256sum1(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha256sum1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4523,14 +4524,14 @@ class Sha256sig0(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha256sig0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4548,14 +4549,14 @@ class Sha256sig1(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha256sig1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4573,7 +4574,7 @@ class Sha512sum0(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4598,7 +4599,7 @@ class Sha512sum1(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4623,7 +4624,7 @@ class Sha512sig0(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4648,7 +4649,7 @@ class Sha512sig1(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4673,14 +4674,14 @@ class Sm3p0(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sm3p0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4698,14 +4699,14 @@ class Sm3p1(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sm3p1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -4752,7 +4753,7 @@ class Aes64im(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4777,7 +4778,7 @@ class Aes64ks1i(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4965,7 +4966,7 @@ class Addi(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -4990,7 +4991,7 @@ class Slti(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -5094,14 +5095,14 @@ class Unzip(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_unzip_32(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -5153,7 +5154,7 @@ class Srai(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -5469,14 +5470,14 @@ class Addiw(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
         Rd = (Rs1 + imm)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -5494,7 +5495,7 @@ class Slliw(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -5644,7 +5645,7 @@ class Sraiw(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
         # Execute
 
@@ -6977,7 +6978,6 @@ class Vsoxei64_v(Instruction):
 class Lr_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
 
     def __init__(self, machInst):
         super().__init__('lr_w', machInst)
@@ -6998,7 +6998,6 @@ class Lr_w(Instruction):
 class Sc_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('sc_w', machInst)
@@ -7021,8 +7020,6 @@ class Sc_w(Instruction):
 class Amoadd_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoadd_w', machInst)
@@ -7045,8 +7042,6 @@ class Amoadd_w(Instruction):
 class Amoswap_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoswap_w', machInst)
@@ -7069,8 +7064,6 @@ class Amoswap_w(Instruction):
 class Amoxor_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoxor_w', machInst)
@@ -7093,8 +7086,6 @@ class Amoxor_w(Instruction):
 class Amoor_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoor_w', machInst)
@@ -7117,8 +7108,6 @@ class Amoor_w(Instruction):
 class Amoand_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoand_w', machInst)
@@ -7141,8 +7130,6 @@ class Amoand_w(Instruction):
 class Amomin_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomin_w', machInst)
@@ -7165,8 +7152,6 @@ class Amomin_w(Instruction):
 class Amomax_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomax_w', machInst)
@@ -7189,8 +7174,6 @@ class Amomax_w(Instruction):
 class Amominu_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amominu_w', machInst)
@@ -7213,8 +7196,6 @@ class Amominu_w(Instruction):
 class Amomaxu_w(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomaxu_w', machInst)
@@ -7237,7 +7218,6 @@ class Amomaxu_w(Instruction):
 class Lr_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
 
     def __init__(self, machInst):
         super().__init__('lr_d', machInst)
@@ -7258,7 +7238,6 @@ class Lr_d(Instruction):
 class Sc_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('sc_d', machInst)
@@ -7281,8 +7260,6 @@ class Sc_d(Instruction):
 class Amoadd_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoadd_d', machInst)
@@ -7304,8 +7281,6 @@ class Amoadd_d(Instruction):
 class Amoswap_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoswap_d', machInst)
@@ -7327,8 +7302,6 @@ class Amoswap_d(Instruction):
 class Amoxor_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoxor_d', machInst)
@@ -7350,8 +7323,6 @@ class Amoxor_d(Instruction):
 class Amoor_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoor_d', machInst)
@@ -7373,8 +7344,6 @@ class Amoor_d(Instruction):
 class Amoand_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoand_d', machInst)
@@ -7396,8 +7365,6 @@ class Amoand_d(Instruction):
 class Amomin_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomin_d', machInst)
@@ -7419,8 +7386,6 @@ class Amomin_d(Instruction):
 class Amomax_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomax_d', machInst)
@@ -7442,8 +7407,6 @@ class Amomax_d(Instruction):
 class Amominu_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amominu_d', machInst)
@@ -7465,8 +7428,6 @@ class Amominu_d(Instruction):
 class Amomaxu_d(Instruction):
     # Instruction flags
     IsInteger = True
-    IsLoad = True
-    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomaxu_d', machInst)
@@ -7494,8 +7455,8 @@ class Add(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7516,8 +7477,8 @@ class Sub(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7538,8 +7499,8 @@ class Mul(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7560,15 +7521,15 @@ class Sha512sum0r(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7582,15 +7543,15 @@ class Sha512sum1r(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7604,15 +7565,15 @@ class Sha512sig0l(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7626,15 +7587,15 @@ class Sha512sig1l(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7648,15 +7609,15 @@ class Sha512sig0h(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7670,15 +7631,15 @@ class Sha512sig1h(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7692,14 +7653,14 @@ class Aes32esi(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7713,14 +7674,14 @@ class Aes32esmi(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7734,14 +7695,14 @@ class Aes32dsi(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7755,14 +7716,14 @@ class Aes32dsmi(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7776,14 +7737,14 @@ class Sm4ed(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7797,8 +7758,8 @@ class Aes64es(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7819,14 +7780,14 @@ class Sm4ks(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd)
+        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
 
         return None
 
@@ -7840,8 +7801,8 @@ class Aes64esm(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7862,8 +7823,8 @@ class Aes64ds(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7884,8 +7845,8 @@ class Aes64dsm(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -7906,8 +7867,8 @@ class Aes64ks2(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8095,8 +8056,8 @@ class Slt(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8366,8 +8327,8 @@ class Min(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8527,7 +8488,7 @@ class Sra(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
@@ -8667,8 +8628,8 @@ class Max(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8893,8 +8854,8 @@ class Addw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8915,8 +8876,8 @@ class Mulw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8959,8 +8920,8 @@ class Subw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -8981,7 +8942,7 @@ class Sllw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
@@ -9049,8 +9010,8 @@ class Divw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -9159,7 +9120,7 @@ class Sraw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
@@ -9205,8 +9166,8 @@ class Remw(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_word(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -12366,7 +12327,7 @@ class Fcvt_s_w(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
 
         Fd_bits = float32_to_bits(float(Rs1))
@@ -12486,7 +12447,7 @@ class Fcvt_d_w(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
 
         Fd_bits = float64_to_bits(float(Rs1))
@@ -12546,7 +12507,7 @@ class Fcvt_d_l(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
 
         Fd_bits = float64_to_bits(float(Rs1))
@@ -12606,7 +12567,7 @@ class Fcvt_h_w(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
 
         Fd_bits = float16_to_bits(float(Rs1))
@@ -22506,8 +22467,8 @@ class Blt(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
         PC = xc.get_pc()
         NPC = xc.get_npc()
 
@@ -22544,8 +22505,8 @@ class Bge(Instruction):
     def execute(self, xc=None, trace_data=None):
         imm = self.imm
         # Read source operands
-        Rs1 = xc.get_int_reg(RS1(self.machInst))
-        Rs2 = xc.get_int_reg(RS2(self.machInst))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
         PC = xc.get_pc()
         NPC = xc.get_npc()
 

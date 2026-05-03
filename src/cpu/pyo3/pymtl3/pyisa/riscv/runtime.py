@@ -40,18 +40,53 @@ def rvSelect(rv32_val, rv64_val, rv_type=None):
 
 def rvSext(x: int, xlen: int = 64) -> int:
     """RISC-V sign extension helper - extends based on XLEN.
-    
-    Matches C++ implementation:
-    - For RV64: returns x unchanged (just masks to 64 bits)
+
+    Matches C++ implementation where rvSext returns int64_t:
+    - For RV64: masks to 64 bits and returns as signed Python integer
     - For RV32: sign-extends from 32 bits to 64 bits
+
+    Always returns a signed Python integer so that comparisons like
+    `rvSext(Rs1_sd) < rvSext(Rs2_sd)` work correctly (matching C++
+    int64_t comparison semantics).
     """
-    x = int(x) & 0xFFFFFFFFFFFFFFFF  # Ensure 64-bit value
     if xlen == 32:
-        # Sign extend from 32 bits
+        x = int(x) & 0xFFFFFFFF
         if x & (1 << 31):
-            return x | 0xFFFFFFFF00000000
-        return x & 0xFFFFFFFF
-    # For RV64 (and default), just return masked 64-bit value
+            return x - 0x100000000
+        return x
+    # For RV64: mask to 64 bits and interpret as signed
+    return signed_dword(x)
+
+
+def signed_byte(x: int) -> int:
+    """Convert unsigned 8-bit value to Python signed integer (int8_t)."""
+    x = int(x) & 0xFF
+    if x & 0x80:
+        return x - 0x100
+    return x
+
+
+def signed_half(x: int) -> int:
+    """Convert unsigned 16-bit value to Python signed integer (int16_t)."""
+    x = int(x) & 0xFFFF
+    if x & 0x8000:
+        return x - 0x10000
+    return x
+
+
+def signed_word(x: int) -> int:
+    """Convert unsigned 32-bit value to Python signed integer (int32_t)."""
+    x = int(x) & 0xFFFFFFFF
+    if x & 0x80000000:
+        return x - 0x100000000
+    return x
+
+
+def signed_dword(x: int) -> int:
+    """Convert unsigned 64-bit value to Python signed integer (int64_t)."""
+    x = int(x) & 0xFFFFFFFFFFFFFFFF
+    if x & 0x8000000000000000:
+        return x - 0x10000000000000000
     return x
 
 
