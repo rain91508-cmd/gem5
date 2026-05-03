@@ -54,6 +54,9 @@ class RISCVExecutorPyISA:
         
         # Create execution context (will be refreshed per instruction)
         self.xc = None
+        
+        # Persist LR reservation across instructions (for LR/SC atomic operations)
+        self.lr_reservation = None
 
     def decode_instruction(self, inst):
         """
@@ -217,6 +220,9 @@ class RISCVExecutorPyISA:
         self.xc = PipelineExecContext(self.pipeline, self.isa, self.bridge)
         self.xc.set_pc(pc)
         
+        # Persist LR reservation from previous instructions
+        self.xc.lr_reservation = self.lr_reservation
+        
         # Copy register file to execution context
         for i in range(32):
             self.xc.set_int_reg(i, reg_file[i])
@@ -324,6 +330,9 @@ class RISCVExecutorPyISA:
                 result, next_pc, branch_taken, mem_access = self.fallback_execute(
                     inst, decoded, pc, reg_file
                 )
+        
+        # Save LR reservation back to executor for persistence across instructions
+        self.lr_reservation = self.xc.lr_reservation
         
         return {
             "result": result,
