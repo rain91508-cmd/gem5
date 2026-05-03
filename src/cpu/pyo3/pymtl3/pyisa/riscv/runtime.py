@@ -3235,6 +3235,9 @@ class RiscvISA:
         self.float_regs = [0.0] * 32
         self.vec_regs = [bytes(16) for _ in range(32)]
         self.pc = 0
+        self.memory = {}
+        # LR/SC reservation tracking
+        self.lr_reservation = None
         self._csrs = {}
         # Initialize privilege mode (start in Machine mode)
         self._csrs[self.MISCREG_PRV] = self.PRV_M
@@ -3441,26 +3444,21 @@ class ExecContext:
         if isa is None:
             isa = RiscvISA(RV64)
         self.isa = isa
-        self.int_regs = [0] * 32
-        self.float_regs = [0.0] * 32
-        # Initialize vector registers with size from VLENB CSR
+        # Initialize vector registers with size from VLENB CSR if needed
         vlenb = isa.read_misc_reg(MISCREG_VLENB)
-        self.vec_regs = [bytes(vlenb) for _ in range(32)]
-        self.pc = 0
-        self.memory = {}
-        # LR/SC reservation tracking
-        self.lr_reservation = None
+        if len(isa.vec_regs[0]) != vlenb:
+            isa.vec_regs = [bytes(vlenb) for _ in range(32)]
 
     def get_int_reg(self, idx: int) -> int:
         """Read integer register."""
         if idx == 0:
             return 0
-        return self.int_regs[idx] & 0xFFFFFFFFFFFFFFFF
+        return self.isa.int_regs[idx] & 0xFFFFFFFFFFFFFFFF
 
     def set_int_reg(self, idx: int, value: int) -> None:
         """Write integer register."""
         if idx != 0:
-            self.int_regs[idx] = value & 0xFFFFFFFFFFFFFFFF
+            self.isa.int_regs[idx] = value & 0xFFFFFFFFFFFFFFFF
 
     def get_float_reg(self, idx: int) -> int:
         """Read float register as raw bit pattern (integer).
@@ -3470,7 +3468,7 @@ class ExecContext:
         """
         import struct
 
-        val = self.float_regs[idx]
+        val = self.isa.float_regs[idx]
         return struct.unpack(">Q", struct.pack(">d", val))[0]
 
     def set_float_reg(self, idx: int, value) -> None:
@@ -3482,28 +3480,28 @@ class ExecContext:
 
         if isinstance(value, int):
             # Convert bit pattern to float
-            self.float_regs[idx] = struct.unpack(
+            self.isa.float_regs[idx] = struct.unpack(
                 ">d", struct.pack(">Q", value)
             )[0]
         else:
-            self.float_regs[idx] = float(value)
+            self.isa.float_regs[idx] = float(value)
 
     def get_float_reg_bits(self, idx: int) -> int:
         """Read float register as raw bit pattern (integer)."""
         import struct
 
-        val = self.float_regs[idx]
+        val = self.isa.float_regs[idx]
         return struct.unpack(">Q", struct.pack(">d", val))[0]
 
     def set_float_reg_bits(self, idx: int, bits: int) -> None:
         """Write float register from raw bit pattern (integer)."""
         import struct
 
-        self.float_regs[idx] = struct.unpack(">d", struct.pack(">Q", bits))[0]
+        self.isa.float_regs[idx] = struct.unpack(">d", struct.pack(">Q", bits))[0]
 
     def get_vec_reg(self, idx: int) -> bytes:
         """Read vector register."""
-        return self.vec_regs[idx]
+        return self.isa.vec_regs[idx]
 
     def get_vreg(self, idx: int) -> bytes:
         """Read vector register (alias for get_vec_reg).
@@ -3514,7 +3512,7 @@ class ExecContext:
 
     def set_vec_reg(self, idx: int, value: bytes) -> None:
         """Write vector register."""
-        self.vec_regs[idx] = value
+        self.isa.vec_regs[idx] = value
 
     def read_vec_element(self, idx: int, ei: int, sew: int):
         """Read element ei from vector register idx.
@@ -3623,7 +3621,7 @@ class ExecContext:
         """Read memory."""
         value = 0
         for i in range(size):
-            value |= self.memory.get(addr + i, 0) << (8 * i)
+            value |= self.isa.memory.get(addr + i, 0) << (8 * i)
         return value
 
     def mem_write(self, addr: int, size: int, value: int) -> None:
@@ -3632,12 +3630,12 @@ class ExecContext:
         Also clears any LR reservation on the same cache line (64-byte aligned).
         """
         for i in range(size):
-            self.memory[addr + i] = (value >> (8 * i)) & 0xFF
+            self.isa.memory[addr + i] = (value >> (8 * i)) & 0xFF
         # Clear LR reservation if writing to the same cache line
-        if self.lr_reservation is not None:
+        if self.isa.lr_reservation is not None:
             cache_line = addr & ~0x3F
-            if cache_line == self.lr_reservation:
-                self.lr_reservation = None
+            if cache_line == self.isa.lr_reservation:
+                self.isa.lr_reservation = None
 
     def read_memory(self, addr: int, size: int) -> int:
         """Read memory (alias for mem_read)."""
@@ -3664,7 +3662,7 @@ class ExecContext:
         value = self.mem_read(addr, size)
         # Set reservation on the cache line (aligned to 64 bytes)
         cache_line = addr & ~0x3F
-        self.lr_reservation = cache_line
+        self.isa.lr_reservation = cache_line
         return value
 
     def store_conditional(self, addr: int, size: int, value: int) -> bool:
@@ -3683,11 +3681,11 @@ class ExecContext:
         """
         # Check if reservation is valid for this cache line
         cache_line = addr & ~0x3F
-        if self.lr_reservation == cache_line:
+        if self.isa.lr_reservation == cache_line:
             # Reservation valid, perform the store
             self.mem_write(addr, size, value)
             # Clear the reservation
-            self.lr_reservation = None
+            self.isa.lr_reservation = None
             return True
         # Reservation lost, store fails
         return False
@@ -3755,8 +3753,8 @@ class ExecContext:
         # Write new value (also clears any LR reservation on this cache line)
         self.mem_write(addr, size, new_val)
         cache_line = addr & ~0x3F
-        if self.lr_reservation == cache_line:
-            self.lr_reservation = None
+        if self.isa.lr_reservation == cache_line:
+            self.isa.lr_reservation = None
 
         return old_val
 
@@ -3813,7 +3811,7 @@ class ExecContext:
                 self.pc = pc
                 self.npc = npc
 
-        return PCState(self.pc, self.get_npc())
+        return PCState(self.isa.pc, self.get_npc())
 
     def enableSmrnmi(self):
         """Check if Smrnmi extension is enabled (for C++ API compatibility)."""
@@ -3861,30 +3859,30 @@ class ExecContext:
         self.isa.write_misc_reg(MISCREG_VLENB, value)
         # Resize existing vector registers
         new_regs = []
-        for reg in self.vec_regs:
+        for reg in self.isa.vec_regs:
             if len(reg) < value:
                 # Extend with zeros
                 new_regs.append(reg + bytes(value - len(reg)))
             else:
                 # Truncate
                 new_regs.append(reg[:value])
-        self.vec_regs = new_regs
+        self.isa.vec_regs = new_regs
 
     def get_pc(self):
         """Get program counter."""
-        return self.pc
+        return self.isa.pc
 
     def set_pc(self, value):
         """Set program counter."""
-        self.pc = value & 0xFFFFFFFFFFFFFFFF
+        self.isa.pc = value & 0xFFFFFFFFFFFFFFFF
 
     def get_npc(self):
         """Get next program counter."""
-        return self.pc + 4
+        return self.isa.pc + 4
 
     def set_npc(self, value):
         """Set next program counter."""
-        self.pc = value & 0xFFFFFFFFFFFFFFFF
+        self.isa.pc = value & 0xFFFFFFFFFFFFFFFF
 
     def get_fcsr(self):
         """Get floating-point control and status register (fcsr)."""
@@ -4022,7 +4020,7 @@ class ExecContext:
         else:  # PRV_U
             cause = 8  # Environment call from U-mode
         # Set MEPC to current PC
-        self.isa.write_misc_reg(self.isa.MISCREG_MEPC, self.pc)
+        self.isa.write_misc_reg(self.isa.MISCREG_MEPC, self.isa.pc)
         # Set MCAUSE
         self.isa.write_misc_reg(self.isa.MISCREG_MCAUSE, cause)
         # Get trap vector base
@@ -4042,7 +4040,7 @@ class ExecContext:
         """
         cause = 3  # Breakpoint
         # Set MEPC to current PC
-        self.isa.write_misc_reg(self.isa.MISCREG_MEPC, self.pc)
+        self.isa.write_misc_reg(self.isa.MISCREG_MEPC, self.isa.pc)
         # Set MCAUSE
         self.isa.write_misc_reg(self.isa.MISCREG_MCAUSE, cause)
         # Get trap vector base
