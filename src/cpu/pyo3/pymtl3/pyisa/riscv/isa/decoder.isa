@@ -1124,7 +1124,7 @@ decode QUADRANT default Unknown::unknown() {
                             # Cache Block Invalidate - simplified for Python
                             # In real hardware, invalidates cache line
                             pm = xc.readMiscReg(MISCREG_PRV)
-                            if pm == PRV_U:
+                            if pm == RiscvISA.PRV_U:
                                 # User mode needs senvcfg.cbie check
                                 # Simplified: assume allowed
                                 pass
@@ -1134,7 +1134,7 @@ decode QUADRANT default Unknown::unknown() {
                         0x1: cbo_clean({{
                             # Cache Block Clean - simplified for Python
                             pm = xc.readMiscReg(MISCREG_PRV)
-                            if pm == PRV_U:
+                            if pm == RiscvISA.PRV_U:
                                 # User mode needs senvcfg.cbcfe check
                                 pass
                             Mem = 0
@@ -1142,7 +1142,7 @@ decode QUADRANT default Unknown::unknown() {
                         0x2: cbo_flush({{
                             # Cache Block Flush - simplified for Python
                             pm = xc.readMiscReg(MISCREG_PRV)
-                            if pm == PRV_U:
+                            if pm == RiscvISA.PRV_U:
                                 # User mode needs senvcfg.cbcfe check
                                 pass
                             Mem = 0
@@ -1150,7 +1150,7 @@ decode QUADRANT default Unknown::unknown() {
                         0x4: cbo_zero({{
                             # Cache Block Zero - simplified for Python
                             pm = xc.readMiscReg(MISCREG_PRV)
-                            if pm == PRV_U:
+                            if pm == RiscvISA.PRV_U:
                                 # User mode needs senvcfg.cbze check
                                 pass
                             Mem = 0
@@ -1251,13 +1251,13 @@ decode QUADRANT default Unknown::unknown() {
                 format ROp {
                     0x0c: decode RS2 {
                         0x00: clz({{
-                            Rd = clz32(Rs1) if self.machInst.rv_type == RV32 else clz64(Rs1)
+                            Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
                         }});
                         0x01: ctz({{
-                            Rd = ctz32(Rs1) if self.machInst.rv_type == RV32 else ctz64(Rs1)
+                            Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
                         }});
                         0x02: cpop({{
-                            Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RV32 else popCount(Rs1)
+                            Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
                         }});
                         0x04: sext_b({{
                             Rd = sext(Rs1_ub, 8)
@@ -1336,13 +1336,13 @@ decode QUADRANT default Unknown::unknown() {
                             if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                                 raise IllegalInstFault(
                                         "shmat[5] != 0", self.machInst)
-                            if self.machInst.rv_type == RV32:
+                            if self.machInst.rv_type == RiscvISA.RV32:
                                 Rd = _rvk_emu_grev_32(Rs1, 0x18)
                             else:
                                 Rd = _rvk_emu_grev_64(Rs1, 0x38)
                         }});
                         0x07: ROp::brev8({{
-                            if self.machInst.rv_type == RV32:
+                            if self.machInst.rv_type == RiscvISA.RV32:
                                 Rd = _rvk_emu_brev8_32(Rs1)
                             else:
                                 Rd = _rvk_emu_brev8_64(Rs1)
@@ -2018,7 +2018,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
                     }});
                     0x1: mulh({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = mulh(Rs1, Rs2)
                         else:
                             Rd = mulh(Rs1, Rs2)
@@ -2054,7 +2054,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = 1 if rvSext(Rs1_sd) < rvSext(Rs2_sd) else 0
                     }});
                     0x1: mulhsu({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = mulhsu(Rs1, Rs2)
                         else:
                             Rd = mulhsu(Rs1, Rs2)
@@ -2072,7 +2072,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext((Rs1 << 1) + Rs2)
                     }});
                     0x14: xperm4({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
                         else:
                             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
@@ -2083,7 +2083,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF else 0
                     }});
                     0x1: mulhu({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = mulhu(Rs1, Rs2)
                         else:
                             Rd = mulhu(Rs1, Rs2)
@@ -2104,7 +2104,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 ^ Rs2)
                     }});
                     0x1: div({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = div(Rs1, Rs2)
                         else:
                             Rd = div(Rs1, Rs2)
@@ -2123,7 +2123,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext((Rs1 << 2) + Rs2)
                     }});
                     0x14: xperm8({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
                         else:
                             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
@@ -2138,7 +2138,7 @@ decode QUADRANT default Unknown::unknown() {
                                     rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
                     }});
                     0x1: divu({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = divu(Rs1, Rs2)
                         else:
                             Rd = divu(Rs1, Rs2)
@@ -2169,7 +2169,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 | Rs2)
                     }});
                     0x1: rem({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = rem(Rs1, Rs2)
                         else:
                             Rd = rem(Rs1, Rs2)
@@ -2189,7 +2189,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 & Rs2)
                     }});
                     0x1: remu({{
-                        if self.machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RiscvISA.RV32:
                             Rd = remu(Rs1, Rs2)
                         else:
                             Rd = remu(Rs1, Rs2)
@@ -8995,7 +8995,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x38: mnret({{
                         # MNRET - Return from Machine Non-Maskable Interrupt
                         # Simplified for Python backend (smrnmi extension assumed enabled)
-                        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
+                        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
                             raise IllegalInstFault(
                                         "mnret at lower privilege", self.machInst)
                         else:
@@ -9006,12 +9006,12 @@ decode QUADRANT default Unknown::unknown() {
                             mnpv = (nstatus >> 2) & 0x1
                             # Update PRV to mnpp
                             xc.setMiscReg(MISCREG_PRV, mnpp)
-                            if mnpp != PRV_M:
+                            if mnpp != RiscvISA.PRV_M:
                                 # Clear MPRV in STATUS if returning to lower privilege
                                 status = status & ~(1 << 17)
                             # Set NMIE=1, MNPP=PRV_U (0)
                             nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
-                            nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
+                            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
                             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
                             xc.setMiscReg(MISCREG_STATUS, status)
                             NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))

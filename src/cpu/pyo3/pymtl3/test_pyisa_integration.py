@@ -26,8 +26,9 @@ def test_pyisa_decoder():
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'pyisa'))
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'pyisa', 'out'))
         
-        from pyisa.riscv.runtime import RiscvISA, RV64
+        from pyisa.riscv.runtime import RiscvISA
         from riscv.decoder import Decoder
+        RV64 = RiscvISA.RV64  # Use class constant instead of module-level constant
         print("  ✓ PyISA modules imported successfully")
     except Exception as e:
         print(f"  ✗ Failed to import PyISA modules: {e}")
@@ -99,7 +100,8 @@ def test_pyisa_execution_context():
     print("\nTest 1: Import execution context")
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'pyisa'))
-        from pyisa.riscv.runtime import ExecContext, RiscvISA, RV64
+        from pyisa.riscv.runtime import ExecContext, RiscvISA
+        RV64 = RiscvISA.RV64  # Use class constant instead of module-level constant
         print("  ✓ Execution context imported")
     except Exception as e:
         print(f"  ✗ Failed to import execution context: {e}")

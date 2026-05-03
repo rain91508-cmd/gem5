@@ -19,7 +19,6 @@ if _pyisa_path not in sys.path:
 from pyisa.riscv.runtime import (
     ExecContext as BaseExecContext,
     RiscvISA,
-    RV64,
     sext,
     bits,
 )
@@ -49,7 +48,7 @@ class PipelineExecContext(BaseExecContext):
             bridge: Gem5PyO3CPUBridge instance for direct gem5 memory access (optional)
         """
         self.pipeline = pipeline
-        self._isa = isa or RiscvISA(RV64)
+        self._isa = isa or RiscvISA(RiscvISA.RV64)
         self._bridge = bridge  # Reference to gem5 bridge for memory access
         
         # Local memory cache - serves as fallback for reads

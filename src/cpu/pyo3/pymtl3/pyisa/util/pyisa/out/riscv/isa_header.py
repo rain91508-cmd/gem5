@@ -3,6 +3,7 @@
 #   riscv/isa/main.isa
 
 from pyisa.riscv.runtime import (
+    RiscvISA,
     Instruction, bits, sext, rvSext, rvSelect,
     signed_byte, signed_half, signed_word, signed_dword,
     StackPointerReg, ReturnAddrReg,
@@ -20,10 +21,6 @@ from pyisa.riscv.runtime import (
     MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,
     MISCREG_NMIE, MISCREG_NMIP,
     MISCREG_JVT, MISCREG_FFLAGS_EXE,
-    # RV type constants
-    RV32, RV64,
-    # Privilege levels
-    PRV_M,
     # Bit manipulation functions (Zbb)
     clz32, clz64, ctz32, ctz64, popCount,
     # Division/remainder functions (M extension)
@@ -4317,7 +4314,7 @@ class Cbo_inval(Instruction):
         # Cache Block Invalidate - simplified for Python
         # In real hardware, invalidates cache line
         pm = xc.readMiscReg(MISCREG_PRV)
-        if pm == PRV_U:
+        if pm == RiscvISA.PRV_U:
             # User mode needs senvcfg.cbie check
             # Simplified: assume allowed
             pass
@@ -4347,7 +4344,7 @@ class Cbo_clean(Instruction):
 
         # Cache Block Clean - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
-        if pm == PRV_U:
+        if pm == RiscvISA.PRV_U:
             # User mode needs senvcfg.cbcfe check
             pass
         Mem = 0
@@ -4376,7 +4373,7 @@ class Cbo_flush(Instruction):
 
         # Cache Block Flush - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
-        if pm == PRV_U:
+        if pm == RiscvISA.PRV_U:
             # User mode needs senvcfg.cbcfe check
             pass
         Mem = 0
@@ -4405,7 +4402,7 @@ class Cbo_zero(Instruction):
 
         # Cache Block Zero - simplified for Python
         pm = xc.readMiscReg(MISCREG_PRV)
-        if pm == PRV_U:
+        if pm == RiscvISA.PRV_U:
             # User mode needs senvcfg.cbze check
             pass
         Mem = 0
@@ -4869,7 +4866,7 @@ class Clz(Instruction):
 
         # Execute
 
-        Rd = clz32(Rs1) if self.machInst.rv_type == RV32 else clz64(Rs1)
+        Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4890,7 +4887,7 @@ class Ctz(Instruction):
 
         # Execute
 
-        Rd = ctz32(Rs1) if self.machInst.rv_type == RV32 else ctz64(Rs1)
+        Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4911,7 +4908,7 @@ class Cpop(Instruction):
 
         # Execute
 
-        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RV32 else popCount(Rs1)
+        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5255,7 +5252,7 @@ class Rev8(Instruction):
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
             Rd = _rvk_emu_grev_64(Rs1, 0x38)
@@ -5279,7 +5276,7 @@ class Brev8(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_brev8_32(Rs1)
         else:
             Rd = _rvk_emu_brev8_64(Rs1)
@@ -7924,7 +7921,7 @@ class Mulh(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = mulh(Rs1, Rs2)
         else:
             Rd = mulh(Rs1, Rs2)
@@ -8091,7 +8088,7 @@ class Mulhsu(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = mulhsu(Rs1, Rs2)
         else:
             Rd = mulhsu(Rs1, Rs2)
@@ -8166,7 +8163,7 @@ class Xperm4(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
@@ -8213,7 +8210,7 @@ class Mulhu(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = mulhu(Rs1, Rs2)
         else:
             Rd = mulhu(Rs1, Rs2)
@@ -8289,7 +8286,7 @@ class Div(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = div(Rs1, Rs2)
         else:
             Rd = div(Rs1, Rs2)
@@ -8384,7 +8381,7 @@ class Xperm8(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
@@ -8454,7 +8451,7 @@ class Divu(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = divu(Rs1, Rs2)
         else:
             Rd = divu(Rs1, Rs2)
@@ -8616,7 +8613,7 @@ class Rem(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = rem(Rs1, Rs2)
         else:
             Rd = rem(Rs1, Rs2)
@@ -8729,7 +8726,7 @@ class Remu(Instruction):
 
         # Execute
 
-        if self.machInst.rv_type == RV32:
+        if self.machInst.rv_type == RiscvISA.RV32:
             Rd = remu(Rs1, Rs2)
         else:
             Rd = remu(Rs1, Rs2)
@@ -22949,7 +22946,7 @@ class Mnret(Instruction):
 
         # MNRET - Return from Machine Non-Maskable Interrupt
         # Simplified for Python backend (smrnmi extension assumed enabled)
-        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
+        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
             raise IllegalInstFault(
                         "mnret at lower privilege", self.machInst)
         else:
@@ -22960,12 +22957,12 @@ class Mnret(Instruction):
             mnpv = (nstatus >> 2) & 0x1
             # Update PRV to mnpp
             xc.setMiscReg(MISCREG_PRV, mnpp)
-            if mnpp != PRV_M:
+            if mnpp != RiscvISA.PRV_M:
                 # Clear MPRV in STATUS if returning to lower privilege
                 status = status & ~(1 << 17)
             # Set NMIE=1, MNPP=PRV_U (0)
             nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
-            nstatus = (nstatus & ~0x3) | PRV_U  # mnpp = PRV_U
+            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
             xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
             xc.setMiscReg(MISCREG_STATUS, status)
             NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))

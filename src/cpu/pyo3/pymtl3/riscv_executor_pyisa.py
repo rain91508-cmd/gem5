@@ -20,7 +20,6 @@ if _pyisa_out_path not in sys.path:
 
 from pyisa.riscv.runtime import (
     RiscvISA,
-    RV64,
     MachInstWrapper,
 )
 from riscv.decoder import Decoder as PyISADecoder
@@ -50,7 +49,7 @@ class RISCVExecutorPyISA:
         self.pipeline = pipeline
         self.bridge = bridge  # Reference to gem5 bridge for memory access
         self.decoder = PyISADecoder()
-        self.isa = RiscvISA(RV64)
+        self.isa = RiscvISA(RiscvISA.RV64)
         
         # Create execution context (will be refreshed per instruction)
         self.xc = None

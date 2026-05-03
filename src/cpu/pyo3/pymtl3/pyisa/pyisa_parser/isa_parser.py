@@ -658,6 +658,7 @@ class ISAParser(Grammar):
         if filename == "isa_header.py":
             f.write(
                 "from pyisa.riscv.runtime import (\n"
+                "    RiscvISA,\n"
                 "    Instruction, bits, sext, rvSext, rvSelect,\n"
                 "    signed_byte, signed_half, signed_word, signed_dword,\n"
                 "    StackPointerReg, ReturnAddrReg,\n"
@@ -675,10 +676,6 @@ class ISAParser(Grammar):
                 "    MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,\n"
                 "    MISCREG_NMIE, MISCREG_NMIP,\n"
                 "    MISCREG_JVT, MISCREG_FFLAGS_EXE,\n"
-                "    # RV type constants\n"
-                "    RV32, RV64,\n"
-                "    # Privilege levels\n"
-                "    PRV_M,\n"
                 "    # Bit manipulation functions (Zbb)\n"
                 "    clz32, clz64, ctz32, ctz64, popCount,\n"
                 "    # Division/remainder functions (M extension)\n"

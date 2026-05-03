@@ -1399,11 +1399,6 @@ def mask(hi, lo):
     return ((1 << (hi - lo + 1)) - 1) << lo
 
 
-# Privilege levels
-PRV_U = 0
-PRV_S = 1
-PRV_M = 3
-
 # Misc register indices (stubs)
 MISCREG_ISA = 0
 MISCREG_PRV = 1
@@ -3147,16 +3142,6 @@ def _rvk_emu_xperm8_64(rs1, rs2):
     return result & 0xFFFFFFFFFFFFFFFF
 
 
-# Architecture constants
-RV32 = 0
-RV64 = 1
-
-# Privilege levels
-PRV_U = 0
-PRV_S = 1
-PRV_M = 3
-
-
 class RiscvISA:
     """RISC-V ISA constants and helpers."""
 
@@ -3229,7 +3214,7 @@ class RiscvISA:
     FFLAG_UF = 0x02  # Underflow
     FFLAG_NX = 0x01  # Inexact
 
-    def __init__(self, rv_type=RV64):
+    def __init__(self, rv_type=1):  # Default to RV64 (1)
         self.rv_type = rv_type
         self.int_regs = [0] * 32
         self.float_regs = [0.0] * 32
@@ -3328,41 +3313,41 @@ class RiscvISA:
     # CSR VALIDATION
     # =========================================================================
     # CSR metadata: (min_priv, read_only, rv32_only, rv64_only, virtual)
-    # min_priv: minimum privilege level (PRV_U, PRV_S, PRV_M)
+    # min_priv: minimum privilege level (RiscvISA.PRV_U, PRV_S, PRV_M)
     # read_only: True if CSR is read-only
     # rv32_only: True if CSR only exists in RV32
     # rv64_only: True if CSR only exists in RV64
     # virtual: True if CSR is virtualized (V-mode)
     _CSR_INFO = {
         # User-level CSRs
-        CSR_FFLAGS: (PRV_U, False, False, False, False),
-        CSR_FRM: (PRV_U, False, False, False, False),
-        CSR_FCSR: (PRV_U, False, False, False, False),
+        CSR_FFLAGS: (0, False, False, False, False),  # PRV_U
+        CSR_FRM: (0, False, False, False, False),  # PRV_U
+        CSR_FCSR: (0, False, False, False, False),  # PRV_U
         # Machine-level CSRs
-        CSR_MSTATUS: (PRV_M, False, False, False, False),
-        CSR_MISA: (PRV_M, True, False, False, False),  # Read-only
-        CSR_MEDELEG: (PRV_M, False, False, False, False),
-        CSR_MIDELEG: (PRV_M, False, False, False, False),
-        CSR_MIE: (PRV_M, False, False, False, False),
-        CSR_MTVEC: (PRV_M, False, False, False, False),
-        CSR_MCOUNTEREN: (PRV_M, False, False, False, False),
-        CSR_MSTATUSH: (PRV_M, False, True, False, False),  # RV32 only
-        CSR_MSCRATCH: (PRV_M, False, False, False, False),
-        CSR_MEPC: (PRV_M, False, False, False, False),
-        CSR_MCAUSE: (PRV_M, False, False, False, False),
-        CSR_MTVAL: (PRV_M, False, False, False, False),
-        CSR_MIP: (PRV_M, False, False, False, False),
+        CSR_MSTATUS: (3, False, False, False, False),  # PRV_M
+        CSR_MISA: (3, True, False, False, False),  # PRV_M, Read-only
+        CSR_MEDELEG: (3, False, False, False, False),  # PRV_M
+        CSR_MIDELEG: (3, False, False, False, False),  # PRV_M
+        CSR_MIE: (3, False, False, False, False),  # PRV_M
+        CSR_MTVEC: (3, False, False, False, False),  # PRV_M
+        CSR_MCOUNTEREN: (3, False, False, False, False),  # PRV_M
+        CSR_MSTATUSH: (3, False, True, False, False),  # PRV_M, RV32 only
+        CSR_MSCRATCH: (3, False, False, False, False),  # PRV_M
+        CSR_MEPC: (3, False, False, False, False),  # PRV_M
+        CSR_MCAUSE: (3, False, False, False, False),  # PRV_M
+        CSR_MTVAL: (3, False, False, False, False),  # PRV_M
+        CSR_MIP: (3, False, False, False, False),  # PRV_M
         # Supervisor-level CSRs
-        CSR_SSTATUS: (PRV_S, False, False, False, False),
-        CSR_SIE: (PRV_S, False, False, False, False),
-        CSR_STVEC: (PRV_S, False, False, False, False),
-        CSR_SCOUNTEREN: (PRV_S, False, False, False, False),
-        CSR_SSCRATCH: (PRV_S, False, False, False, False),
-        CSR_SEPC: (PRV_S, False, False, False, False),
-        CSR_SCAUSE: (PRV_S, False, False, False, False),
-        CSR_STVAL: (PRV_S, False, False, False, False),
-        CSR_SIP: (PRV_S, False, False, False, False),
-        CSR_SATP: (PRV_S, False, False, False, False),
+        CSR_SSTATUS: (1, False, False, False, False),  # PRV_S
+        CSR_SIE: (1, False, False, False, False),  # PRV_S
+        CSR_STVEC: (1, False, False, False, False),  # PRV_S
+        CSR_SCOUNTEREN: (1, False, False, False, False),  # PRV_S
+        CSR_SSCRATCH: (1, False, False, False, False),  # PRV_S
+        CSR_SEPC: (1, False, False, False, False),  # PRV_S
+        CSR_SCAUSE: (1, False, False, False, False),  # PRV_S
+        CSR_STVAL: (1, False, False, False, False),  # PRV_S
+        CSR_SIP: (1, False, False, False, False),  # PRV_S
+        CSR_SATP: (1, False, False, False, False),  # PRV_S
     }
 
     def validate_csr_access(self, csr: int, is_write: bool) -> tuple:
