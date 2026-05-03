@@ -281,9 +281,10 @@ class MachInstWrapper:
             # This ensures compressed FP double instructions and other common
             # extensions decode correctly by default
             enabled_extensions = {
-                # Note: enable_zcd is NOT enabled by default because Zcmp and Zcd
-                # share the same encoding space and are mutually exclusive.
-                # Enable one or the other based on your needs.
+                # Note: enable_zcd and enable_zcmp are mutually exclusive
+                # as they share the same encoding space. We enable zcd by
+                # default for standard RISC-V tests.
+                "enable_zcd",  # Compressed FP double (Zcd)
                 "enable_f",  # Single-precision FP
                 "enable_d",  # Double-precision FP
                 "enable_zfh",  # Half-precision FP

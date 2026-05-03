@@ -185,12 +185,21 @@ def extract_atomic_traces(trace_file: str) -> List[TraceEntry]:
     memwrite_pattern = re.compile(
         r'MemWrite\s*:\s*D=(0x[0-9a-fA-F]+)\s+A=(0x[0-9a-fA-F]+)'
     )
-    # Detect fence micro-ops (part of lr_aq/sc_aq expansion)
+    # Detect fence micro-ops (part of lr_aq/sc_aq/amo expansion)
     fence_pattern = re.compile(r'fence\s*:.*No_OpClass')
     # Detect actual lr/sc micro-ops (the ones with memory access)
     lr_sc_micro_pattern = re.compile(r'\b(lr_[wd]|sc_[wd])\b')
     # Detect lr/sc macro-ops (like lr_w_aq, sc_w_aq - these have no mem access)
     lr_sc_macro_pattern = re.compile(r'\b(lr_[wd]_aq|sc_[wd]_aq|lr_[wd]_rl|sc_[wd]_rl)\b')
+    # Detect AMO macro-ops (like amoswap_w_rl, amoadd_d - these have no mem access)
+    # These are the macro-op lines that get expanded into micro-ops
+    amo_macro_pattern = re.compile(
+        r'\b(amo(?:swap|add|and|or|xor|max|min)[ _][wd](?:_aq|_rl)?)\b'
+    )
+    # Detect actual AMO micro-ops (the ones with [l] suffix and memory access)
+    amo_micro_pattern = re.compile(
+        r'\b(amo(?:swap|add|and|or|xor|max|min)[ _][wd])\[l\]\b'
+    )
 
     with open(trace_file, 'r') as f:
         for line in f:
@@ -224,15 +233,25 @@ def extract_atomic_traces(trace_file: str) -> List[TraceEntry]:
                 is_lr_sc_macro = lr_sc_macro_pattern.search(line) is not None
                 # Check if this is an actual lr/sc micro-op (with mem access)
                 is_lr_sc = lr_sc_micro_pattern.search(line) is not None
+                # Check if this is an AMO macro-op without memory access (skip)
+                is_amo_macro = amo_macro_pattern.search(line) is not None
+                # Check if this is an actual AMO micro-op (with mem access)
+                is_amo_micro = amo_micro_pattern.search(line) is not None
 
                 if is_fence:
-                    # Skip fence micro-ops - they are part of lr_aq/sc_aq
+                    # Skip fence micro-ops - they are part of lr_aq/sc_aq/amo
                     # expansion and don't exist in PyO3 traces
                     continue
 
                 if is_lr_sc_macro and mem_access is None:
                     # Skip lr/sc macro-op lines that don't have memory access
                     # The actual memory access is in the micro-op line
+                    continue
+
+                if is_amo_macro and not is_amo_micro and mem_access is None:
+                    # Skip AMO macro-op lines that don't have memory access
+                    # These get expanded into micro-ops (fence + actual op)
+                    # The actual memory access is in the micro-op line with [l]
                     continue
 
                 traces.append(TraceEntry(

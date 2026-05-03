@@ -247,17 +247,17 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
 
     // Check if trace indicates a fault
     if (trace.fault) {
-        inform("CheckerCPU: Verifying FAULT trace pc=%#x fault=%s",
+        DPRINTF(PyMTL3, "CheckerCPU: Verifying FAULT trace pc=%#x fault=%s",
                trace.pc, trace.fault_type);
     } else {
-        inform("CheckerCPU: Verifying trace pc=%#x inst=%#x opcode=%#x rd=%d",
+        DPRINTF(PyMTL3, "CheckerCPU: Verifying trace pc=%#x inst=%#x opcode=%#x rd=%d",
                trace.pc, trace.inst, trace.opcode, trace.rd);
     }
 
     // Step 1: Fetch instruction from memory (like O3 checker)
     uint32_t fetched_inst = 0;
     if (!fetchInstruction(trace.pc, fetched_inst)) {
-        inform("CheckerCPU: Failed to fetch instruction at pc=%#x", trace.pc);
+        DPRINTF(PyMTL3, "CheckerCPU: Failed to fetch instruction at pc=%#x", trace.pc);
         return;
     }
 
@@ -277,9 +277,9 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
     }
 
     if (trace.fault) {
-        inform("CheckerCPU: Faulty instruction validated at pc=%#x", trace.pc);
+        DPRINTF(PyMTL3, "CheckerCPU: Faulty instruction validated at pc=%#x", trace.pc);
     } else {
-        inform("CheckerCPU: Instruction validated at pc=%#x", trace.pc);
+        DPRINTF(PyMTL3, "CheckerCPU: Instruction validated at pc=%#x", trace.pc);
     }
 
     // Step 3: Execute instruction using StaticInst infrastructure
@@ -307,7 +307,7 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
             }
         } else {
             // Both faulted - check if it's actually the expected fault
-            inform("CheckerCPU: Both trace and checker faulted at pc=%#x",
+            DPRINTF(PyMTL3, "CheckerCPU: Both trace and checker faulted at pc=%#x",
                    trace.pc);
         }
     } else if (!exec_success) {
@@ -345,11 +345,11 @@ PyO3CheckerCPU::verifyTracePacket(const TracePacket &trace)
                         false);
         }
     } else {
-        inform("CheckerCPU: Execution validated at pc=%#x", trace.pc);
+        DPRINTF(PyMTL3, "CheckerCPU: Execution validated at pc=%#x", trace.pc);
     }
 
     numChecked++;
-    inform("CheckerCPU: Check complete. Total checked=%d, mismatches=%d",
+    DPRINTF(PyMTL3, "CheckerCPU: Check complete. Total checked=%d, mismatches=%d",
            numChecked, numMismatches);
 }
 
@@ -593,7 +593,7 @@ PyO3CheckerCPU::validateExecution(const TracePacket &trace,
     if (trace.fault) {
         // If trace indicates a fault but checker didn't record one,
         // this is a mismatch (though handled separately in caller)
-        inform("CheckerCPU: Trace indicates fault (%s) at pc=%#x",
+        DPRINTF(PyMTL3, "CheckerCPU: Trace indicates fault (%s) at pc=%#x",
                trace.fault_type, trace.pc);
     }
 

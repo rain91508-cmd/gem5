@@ -422,7 +422,9 @@ class C_lw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -450,7 +452,9 @@ class C_flw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -674,7 +678,9 @@ class C_sw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
@@ -704,7 +710,9 @@ class C_fsw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
@@ -968,7 +976,7 @@ class C_srli(Instruction):
         if imm == 0:
             pass  # C.SRLI64, HINT for RV32/RV64
         # The MSB can never be 1, hence no need to sign ext.
-        Rp1 = Rp1 & 0xFFFFFFFFFFFFFFFF >> imm
+        Rp1 = (Rp1 & 0xFFFFFFFFFFFFFFFF) >> imm
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1)

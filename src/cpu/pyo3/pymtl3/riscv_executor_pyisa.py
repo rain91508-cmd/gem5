@@ -117,6 +117,26 @@ class RISCVExecutorPyISA:
                     rd = RC1(machInst)
                     rs1 = 2
                     rs2 = 0
+                elif copcode == 4:
+                    cfunct2high = CFUNCT2HIGH(machInst)
+                    if cfunct2high in (0, 1, 2):
+                        # c_srli, c_srai, c_andi (quadrant 2)
+                        # These use RP1+8 (x8-x15), not RC1
+                        rd = RP1(machInst) + 8
+                        rs1 = RP1(machInst) + 8
+                        rs2 = 0
+                    else:
+                        # cfunct2high == 3: c_subw/c_addw (RV64 only)
+                        if CFUNCT1(machInst):
+                            # c_addw
+                            rd = RC1(machInst)
+                            rs1 = RC1(machInst)
+                            rs2 = RC2(machInst)
+                        else:
+                            # c_subw
+                            rd = RC1(machInst)
+                            rs1 = RC1(machInst)
+                            rs2 = RC2(machInst)
                 elif copcode in (6, 7):
                     rd = 0
                     rs1 = 2
@@ -128,19 +148,25 @@ class RISCVExecutorPyISA:
             else:
                 copcode = COPCODE(machInst)
                 if copcode == 4:
-                    if CFUNCT1(machInst):
-                        rd = RC1(machInst)
-                        rs1 = RC1(machInst)
-                        rs2 = RC2(machInst)
+                    cfunct2high = CFUNCT2HIGH(machInst)
+                    if cfunct2high in (0, 1, 2):
+                        # c_srli, c_srai, c_andi
+                        # These use RP1+8 (x8-x15), not RC1
+                        rd = RP1(machInst) + 8
+                        rs1 = RP1(machInst) + 8
+                        rs2 = 0
                     else:
-                        if RC2(machInst) == 0:
-                            rd = 0
-                            rs1 = RC1(machInst)
-                            rs2 = 0
-                        else:
+                        # cfunct2high == 3: c_sub/c_xor/c_or/c_and vs c_subw/c_addw
+                        if CFUNCT1(machInst):
+                            # c_subw, c_addw (RV64)
                             rd = RC1(machInst)
-                            rs1 = 0
+                            rs1 = RC1(machInst)
                             rs2 = RC2(machInst)
+                        else:
+                            # c_sub, c_xor, c_or, c_and
+                            rd = RP1(machInst) + 8
+                            rs1 = RP1(machInst) + 8
+                            rs2 = RP2(machInst) + 8
                 elif copcode in (6, 7):
                     rs1 = RP1(machInst) + 8
                     rd = 0
@@ -232,7 +258,10 @@ class RISCVExecutorPyISA:
         unified_print(f"PYISA EXEC: pc={pc:x} inst={inst:08x} {mnemonic}")
         
         result = 0
-        next_pc = (pc + 4) & 0xFFFFFFFFFFFFFFFF
+        # Determine next PC based on instruction type (compressed = +2, standard = +4)
+        is_compressed = (inst & 0x3) != 0x3
+        pc_increment = 2 if is_compressed else 4
+        next_pc = (pc + pc_increment) & 0xFFFFFFFFFFFFFFFF
         branch_taken = False
         mem_access = None
         is_syscall = False

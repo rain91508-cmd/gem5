@@ -60,7 +60,9 @@ decode QUADRANT default Unknown::unknown() {
                 }}, mem_flags=['DoubleWord']);
             }
             0x2: c_lw({{
-                offset = CIMM3 << 3 | CIMM2 << 6
+                offset = (CIMM2<1:1> << 2 |
+                         CIMM3 << 3 |
+                         CIMM2<0:0> << 6)
             }}, {{
                 Rp2_sd = Mem_sw
             }}, {{
@@ -68,7 +70,9 @@ decode QUADRANT default Unknown::unknown() {
             }}, mem_flags=['Word']);
             0x3: decode RVTYPE {
                 0x0: c_flw({{
-                    offset = CIMM3 << 3 | CIMM2 << 6
+                    offset = (CIMM2<1:1> << 2 |
+                             CIMM3 << 3 |
+                             CIMM2<0:0> << 6)
                 }}, {{
                     Fp2_bits = Mem_uw & 0xFFFFFFFF
                 }}, {{
@@ -137,7 +141,9 @@ decode QUADRANT default Unknown::unknown() {
                 }});
             }
             0x6: c_sw({{
-                offset = CIMM3 << 3 | CIMM2 << 6
+                offset = (CIMM2<1:1> << 2 |
+                         CIMM3 << 3 |
+                         CIMM2<0:0> << 6)
             }}, {{
                 Mem_uw = Rp2_uw
             }}, {{
@@ -145,7 +151,9 @@ decode QUADRANT default Unknown::unknown() {
             }});
             0x7: decode RVTYPE {
                 0x0: c_fsw({{
-                    offset = CIMM3 << 3 | CIMM2 << 6
+                    offset = (CIMM2<1:1> << 2 |
+                             CIMM3 << 3 |
+                             CIMM2<0:0> << 6)
                 }}, {{
                     Mem_uw = Fp2_bits & 0xFFFFFFFF
                 }}, {{
@@ -222,7 +230,7 @@ decode QUADRANT default Unknown::unknown() {
                     if imm == 0:
                         pass  # C.SRLI64, HINT for RV32/RV64
                     # The MSB can never be 1, hence no need to sign ext.
-                    Rp1 = Rp1 & 0xFFFFFFFFFFFFFFFF >> imm
+                    Rp1 = (Rp1 & 0xFFFFFFFFFFFFFFFF) >> imm
                 }}, uint64_t);
                 0x1: c_srai({{
                     imm = CIMM5 | (CIMM1 << 5)

@@ -128,6 +128,7 @@ class SimplePipelineCL(Component):
         s.store_trace_pc = 0
         s.store_trace_inst = 0
         s.store_trace_opcode = 0
+        s.store_trace_rd = 0
         s.store_trace_rs1 = 0
         s.store_trace_rs2 = 0
         s.store_trace_funct3 = 0
@@ -416,6 +417,7 @@ class SimplePipelineCL(Component):
                 s.store_trace_pc = s.trace_pc
                 s.store_trace_inst = s.trace_inst
                 s.store_trace_opcode = s.trace_opcode
+                s.store_trace_rd = decoded["rd"]
                 s.store_trace_rs1 = s.trace_rs1
                 s.store_trace_rs2 = s.trace_rs2
                 s.store_trace_funct3 = s.trace_funct3
@@ -477,9 +479,13 @@ class SimplePipelineCL(Component):
             s.wb_valid = True
 
             # Update PC
-            # For compressed instructions, adjust next_pc if it's pc+4
+            # For compressed instructions, if branch was NOT taken and next_pc
+            # is incorrectly pc+4, adjust it to pc+2. Only do this for non-branch
+            # or not-taken branches to avoid corrupting actual branch targets.
             next_pc = exec_result["next_pc"]
-            if s.is_compressed_inst and next_pc == pc + 4:
+            is_branch_instr = (opcode == 0x63 or opcode == 0x6F or opcode == 0x67 or
+                              (s.is_compressed_inst and exec_result["branch_taken"]))
+            if s.is_compressed_inst and not is_branch_instr and next_pc == pc + 4:
                 next_pc = pc + 2
             s.pc = next_pc
 
@@ -819,11 +825,13 @@ class SimplePipelineCL(Component):
             mem_accesses.append(s.trace_mem_access)
 
         # Create trace packet with fault information
+        # For SC instructions, rd contains the success/failure indicator
+        trace_rd = s.store_trace_rd
         packet = TracePacket(
             pc=trace_pc,
             inst=trace_inst,
             opcode=trace_opcode,
-            rd=0,  # Stores don't write to GPR
+            rd=trace_rd,  # SC instructions write to rd (success/failure)
             rs1=trace_rs1,
             rs2=trace_rs2,
             funct3=trace_funct3,

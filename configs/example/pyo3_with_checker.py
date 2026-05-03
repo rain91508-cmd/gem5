@@ -118,7 +118,7 @@ if args.checker and checker_cpu:
     print(f"Checker CPU: {checker_cpu}")
 
 # Run simulation with periodic checks for CPU halt
-max_ticks = 100000000
+max_ticks = 1000000000
 check_interval = 100000  # Check every 100k ticks
 
 print("Running simulation...")
