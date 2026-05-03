@@ -67,137 +67,97 @@ class RISCVExecutorPyISA:
                    instruction object from the generated decoder, and
                    decoded_fields is a dict with instruction fields
         """
-        # Use rv_type=1 for RV64 (PyISA encoding)
         rv_type = 1
-        
-        # Decode using the PyISA generated decoder
+
         decoded_inst = self.decoder.decode_inst(inst, rv_type)
-        
-        # Extract fields from instruction for compatibility
-        opcode = inst & 0x7F
-        funct3 = (inst >> 12) & 0x7
-        funct7 = (inst >> 25) & 0x7F
-        
-        # Check if this is a compressed instruction (lowest 2 bits != 0b11)
+
+        machInst = decoded_inst.machInst
         is_compressed = (inst & 0x3) != 0x3
-        
+
+        mnemonic = decoded_inst.mnemonic
+
+        funct3_map = {
+            'lb': 0, 'lh': 1, 'lw': 2, 'ld': 3,
+            'lbu': 4, 'lhu': 5, 'lwu': 6,
+            'sb': 0, 'sh': 1, 'sw': 2, 'sd': 3,
+            'flw': 2, 'fld': 3, 'fsw': 2, 'fsd': 3,
+            'c_lw': 2, 'c_ld': 3, 'c_lbu': 4, 'c_lhu': 5,
+            'c_sw': 2, 'c_sd': 3, 'c_sb': 0, 'c_sh': 1,
+            'c_lwsp': 2, 'c_ldsp': 3,
+            'c_swsp': 2, 'c_sdsp': 3,
+            'c_flwsp': 2, 'c_fldsp': 3,
+            'c_fswsp': 2, 'c_fsdsp': 3,
+        }
+
+        opcode_map = {
+            'lb': 0x03, 'lh': 0x03, 'lw': 0x03, 'ld': 0x03,
+            'lbu': 0x03, 'lhu': 0x03, 'lwu': 0x03,
+            'sb': 0x23, 'sh': 0x23, 'sw': 0x23, 'sd': 0x23,
+            'flw': 0x07, 'fld': 0x07, 'fsw': 0x27, 'fsd': 0x27,
+            'c_lw': 0x03, 'c_ld': 0x03, 'c_lbu': 0x03, 'c_lhu': 0x03,
+            'c_sw': 0x23, 'c_sd': 0x23, 'c_sb': 0x23, 'c_sh': 0x23,
+            'c_lwsp': 0x03, 'c_ldsp': 0x03,
+            'c_swsp': 0x23, 'c_sdsp': 0x23,
+            'c_flwsp': 0x07, 'c_fldsp': 0x07,
+            'c_fswsp': 0x27, 'c_fsdsp': 0x27,
+        }
+
         if is_compressed:
-            # Compressed instruction register field extraction
-            # Need to determine format based on opcode bits
-            copcode = (inst >> 13) & 0x7  # Bits [15:13]
-            cfunct3 = (inst >> 10) & 0x7  # Bits [12:10] for some formats
-            
-            # Quadrant 0 (00) - Load/Store formats
-            # Quadrant 1 (01) - ALU/Branch/Jump formats  
-            # Quadrant 2 (10) - Load/Store SP/Jump formats
-            quadrant = inst & 0x3
-            
-            if quadrant == 0:  # CL/CS formats (loads/stores with x8-x15)
-                # c_lw, c_ld, c_sw, c_sd, c_lbu, c_lhu, c_sb, c_sh
-                # rd/rs2 = RP2 (bits [4:2]) + 8
-                # rs1 = RP1 (bits [9:7]) + 8
-                rd = ((inst >> 2) & 0x7) + 8   # RP2 + 8
-                rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
-                rs2 = ((inst >> 2) & 0x7) + 8  # RP2 + 8
-            elif quadrant == 1:
-                # CI format for c_addi, c_addiw, c_li, c_lui
-                # CR format for c_mv, c_add, c_jr, c_jalr
-                # CB format for c_beqz, c_bnez
-                if copcode == 0:  # c_addi, c_nop
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = (inst >> 7) & 0x1F  # RC1 (source same as dest)
-                    rs2 = 0
-                elif copcode == 1:  # c_addiw
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = (inst >> 7) & 0x1F  # RC1
-                    rs2 = 0
-                elif copcode == 2:  # c_li
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = 0  # x0
-                    rs2 = 0
-                elif copcode == 3:  # c_lui
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = 0
-                    rs2 = 0
-                elif copcode == 4:  # c_srli, c_srai, c_andi, c_sub, c_xor, c_or, c_and
-                    rd = ((inst >> 7) & 0x7) + 8  # RC1[2:0] + 8 (x8-x15)
-                    rs1 = ((inst >> 7) & 0x7) + 8  # Same as rd
-                    rs2 = ((inst >> 2) & 0x7) + 8  # RC2[2:0] + 8 for c_sub etc.
-                elif copcode == 5:  # c_j
-                    rd = 0  # No destination
-                    rs1 = 0
-                    rs2 = 0
-                elif copcode == 6:  # c_beqz
-                    rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
-                    rd = 0
-                    rs2 = 0
-                elif copcode == 7:  # c_bnez
-                    rs1 = ((inst >> 7) & 0x7) + 8  # RP1 + 8
-                    rd = 0
-                    rs2 = 0
-                else:
-                    rd = (inst >> 7) & 0x1F
-                    rs1 = (inst >> 7) & 0x1F
-                    rs2 = (inst >> 2) & 0x1F
+            quadrant = QUADRANT(machInst)
+            if quadrant == 0:
+                rd = RP2(machInst) + 8
+                rs1 = RP1(machInst) + 8
+                rs2 = RP2(machInst) + 8
             elif quadrant == 2:
-                # CI format for c_slli
-                # CSS format for c_swsp, c_sdsp  
-                # CI format for c_lwsp, c_ldsp
-                # CR format for c_mv, c_add, c_jr, c_jalr
-                if copcode == 0:  # c_slli
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = (inst >> 7) & 0x1F  # RC1
+                copcode = COPCODE(machInst)
+                if copcode in (2, 3):
+                    rd = RC1(machInst)
+                    rs1 = 2
                     rs2 = 0
-                elif copcode == 2:  # c_lwsp
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = 2  # x2 (sp)
-                    rs2 = 0
-                elif copcode == 3:  # c_ldsp
-                    rd = (inst >> 7) & 0x1F  # RC1
-                    rs1 = 2  # x2 (sp)
-                    rs2 = 0
-                elif copcode == 4:  # c_jr, c_jalr, c_mv, c_add, c_ebreak
-                    # Check bit 12 to distinguish
-                    if (inst >> 12) & 1:
-                        # c_jalr or c_add
-                        rd = (inst >> 7) & 0x1F  # RC1
-                        rs1 = (inst >> 7) & 0x1F  # RC1
-                        rs2 = (inst >> 2) & 0x1F  # RC2
-                    else:
-                        # c_jr or c_mv
-                        if ((inst >> 2) & 0x1F) == 0:
-                            # c_jr
-                            rd = 0
-                            rs1 = (inst >> 7) & 0x1F  # RC1
-                            rs2 = 0
-                        else:
-                            # c_mv
-                            rd = (inst >> 7) & 0x1F  # RC1
-                            rs1 = 0
-                            rs2 = (inst >> 2) & 0x1F  # RC2
-                elif copcode == 6:  # c_swsp
-                    rd = 0  # No destination
-                    rs1 = 2  # x2 (sp)
-                    rs2 = (inst >> 2) & 0x1F  # RC2
-                elif copcode == 7:  # c_sdsp
-                    rd = 0  # No destination
-                    rs1 = 2  # x2 (sp)
-                    rs2 = (inst >> 2) & 0x1F  # RC2
+                elif copcode in (6, 7):
+                    rd = 0
+                    rs1 = 2
+                    rs2 = RC2(machInst)
                 else:
-                    rd = (inst >> 7) & 0x1F
-                    rs1 = (inst >> 7) & 0x1F
+                    rd = RC1(machInst)
+                    rs1 = RC1(machInst)
                     rs2 = 0
             else:
-                rd = (inst >> 7) & 0x1F
-                rs1 = (inst >> 15) & 0x1F
-                rs2 = (inst >> 20) & 0x1F
-        else:
-            # Standard 32-bit instruction
-            rd = (inst >> 7) & 0x1F
-            rs1 = (inst >> 15) & 0x1F
-            rs2 = (inst >> 20) & 0x1F
+                copcode = COPCODE(machInst)
+                if copcode == 4:
+                    if CFUNCT1(machInst):
+                        rd = RC1(machInst)
+                        rs1 = RC1(machInst)
+                        rs2 = RC2(machInst)
+                    else:
+                        if RC2(machInst) == 0:
+                            rd = 0
+                            rs1 = RC1(machInst)
+                            rs2 = 0
+                        else:
+                            rd = RC1(machInst)
+                            rs1 = 0
+                            rs2 = RC2(machInst)
+                elif copcode in (6, 7):
+                    rs1 = RP1(machInst) + 8
+                    rd = 0
+                    rs2 = 0
+                else:
+                    rd = RC1(machInst)
+                    rs1 = RC1(machInst)
+                    rs2 = 0
 
-        # Sign-extended immediate values
+            funct3 = funct3_map.get(mnemonic, 0)
+            funct7 = 0
+            opcode = opcode_map.get(mnemonic, 0x02 | (quadrant >> 1))
+        else:
+            rd = RD(machInst)
+            rs1 = RS1(machInst)
+            rs2 = RS2(machInst)
+            funct3 = FUNCT3(machInst)
+            funct7 = FUNCT7(machInst)
+            opcode = inst & 0x7F
+
         imm_i = self.sext((inst >> 20) & 0xFFF, 12)
         imm_s = self.sext(((inst >> 25) << 5) | ((inst >> 7) & 0x1F), 12)
         imm_b = self.sext(

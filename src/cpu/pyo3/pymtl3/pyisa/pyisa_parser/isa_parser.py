@@ -680,6 +680,8 @@ class ISAParser(Grammar):
                 "    PRV_M,\n"
                 "    # Bit manipulation functions (Zbb)\n"
                 "    clz32, clz64, ctz32, ctz64, popCount,\n"
+                "    # Division/remainder functions (M extension)\n"
+                "    div, divu, rem, remu,\n"
                 "    # Crypto functions (Zkn, Zks)\n"
                 "    _rvk_emu_zip_32, _rvk_emu_unzip_32,\n"
                 "    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,\n"

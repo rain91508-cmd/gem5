@@ -88,12 +88,13 @@ class MemRequestHandler:
         addr = req_dict.get("addr", 0)
         size = req_dict.get("size", 4)
         is_write = req_dict.get("is_write", False)
+        is_fetch = req_dict.get("is_fetch", False)
         data = req_dict.get("data", 0)
 
         # Log the call
         if self.bridge.debug:
             self.bridge.unified_print(
-                f"[PyMTL3->mem_request] cycle={cycle}, addr={addr:x}, size={size}, is_write={is_write}"
+                f"[PyMTL3->mem_request] cycle={cycle}, addr={addr:x}, size={size}, is_write={is_write}, is_fetch={is_fetch}"
             )
 
         # Call C++ to send the memory request via pybind11 bridge
@@ -118,6 +119,7 @@ class MemRequestHandler:
                 req.addr = addr_u64
                 req.size = size
                 req.is_write = is_write
+                req.is_fetch = is_fetch
                 req.data = data_u64
                 req.flags = 0
 
@@ -383,6 +385,24 @@ class Gem5PyO3CPUBridge:
             # Verify x2 was set
             x2_val = self.pybind_bridge.get_reg(2)
             self.unified_print(f"Verified x2 in ThreadContext: {x2_val:x}")
+
+    def execute_syscall(self, syscall_num, reg_file):
+        """Execute a syscall by delegating to C++ workload implementation.
+
+        Synchronizes register state between Python and C++ sides,
+        calls the existing EmuLinux syscall handler, and returns
+        the results back to Python.
+
+        Args:
+            syscall_num: The syscall number (from a7 register)
+            reg_file: Dictionary mapping register indices to values
+
+        Returns:
+            Dictionary with keys: result, halted, next_pc, updated_regs
+        """
+        if self.pybind_bridge and hasattr(self.pybind_bridge, 'execute_syscall'):
+            return self.pybind_bridge.execute_syscall(syscall_num, reg_file)
+        return None
 
     def tick(self, gem5_tick):
         """

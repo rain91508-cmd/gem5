@@ -285,57 +285,69 @@ PyO3CPU::tick()
 
 bool
 PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
-                        uint64_t data)
+                        uint64_t data, bool is_fetch)
 {
     DPRINTF(PyMTL3,
-            "Sending memory request: addr=%#x, size=%lu, is_write=%d\n", addr,
-            size, is_write);
+            "Sending memory request: addr=%#x, size=%lu, is_write=%d, "
+            "is_fetch=%d\n", addr, size, is_write, is_fetch);
 
-    // Create a request with proper flags
-    // For instruction fetch, we need to set the INST_FETCH flag
     Request::FlagsType flags = 0;
-    if (!is_write) {
-        // This is an instruction fetch
+    if (is_fetch) {
         flags |= Request::INST_FETCH;
     }
 
-    // Create request using setVirt which is the proper way for SE mode
+    RequestorID req_id = is_fetch ? instRequestorId() : dataRequestorId();
+
     RequestPtr req = std::make_shared<Request>();
     req->taskId(taskId());
     if (threadContexts.size() > 0) {
         req->setContext(threadContexts[0]->contextId());
     }
 
-    // Set up virtual address
-    // Use proper requestor ID for instruction or data fetches
-    RequestorID req_id = is_write ? dataRequestorId() : instRequestorId();
     req->setVirt(addr, size, flags, req_id, addr);
 
-    // Use MMU to translate virtual address to physical address
-    // This is necessary for SE mode where virtual addresses are mapped
     Fault fault = NoFault;
     if (threadContexts.size() > 0) {
         ThreadContext *tc = threadContexts[0];
         BaseMMU *mmu = tc->getMMUPtr();
         if (mmu) {
-            BaseMMU::Mode mode = is_write ? BaseMMU::Write : BaseMMU::Read;
-            if (!is_write) {
-                mode = BaseMMU::Execute; // Instruction fetch
+            BaseMMU::Mode mode;
+            if (is_write) {
+                mode = BaseMMU::Write;
+            } else if (is_fetch) {
+                mode = BaseMMU::Execute;
+            } else {
+                mode = BaseMMU::Read;
             }
+
             fault = mmu->translateAtomic(req, tc, mode);
             if (fault != NoFault) {
-                DPRINTF(PyMTL3, "MMU translation failed: %s\n", fault->name());
-                // Return error response to pipeline instead of trying to fixup
-                // This allows the pipeline to handle the fault gracefully
-                // without causing a panic
-                sendErrorResponseToPipeline(addr, size, fault->name());
-                return true; // Request "handled" (with error)
-            } else {
-                DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
-                        addr, req->getPaddr());
+                DPRINTF(PyMTL3, "MMU translation failed: %s\n",
+                        fault->name());
+
+                if (!FullSystem) {
+                    Process *p = tc->getProcessPtr();
+                    bool handled = p->fixupFault(addr);
+                    if (handled) {
+                        DPRINTF(PyMTL3,
+                                "Page fault fixed for addr=%#x, "
+                                "retrying translation\n", addr);
+                        fault = mmu->translateAtomic(req, tc, mode);
+                    }
+                }
+
+                if (fault != NoFault) {
+                    DPRINTF(PyMTL3,
+                            "MMU translation still failed after fixup: %s\n",
+                            fault->name());
+                    sendErrorResponseToPipeline(addr, size, fault->name());
+                    return true;
+                }
             }
+
+            DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
+                    addr, req->getPaddr());
         } else {
-            // No MMU, use virtual address as physical address
             req->setPaddr(addr);
         }
     } else {

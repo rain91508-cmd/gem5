@@ -538,6 +538,39 @@ PyO3CheckerCPU::validateExecution(const TracePacket &trace,
         uint64_t checker_mem_data = 0;
         memcpy(&checker_mem_data, pendingMemData,
                std::min((size_t)trace.mem_size, sizeof(checker_mem_data)));
+
+        DPRINTF(PyMTL3, "Checker validate: pc=%#x addr=%#x mem_size=%u "
+                "funct3=%u checker_raw=%#x trace_data=%#x\n",
+                trace.pc, trace.mem_addr, trace.mem_size, trace.funct3,
+                checker_mem_data, trace.mem_data);
+
+        // Sign-extend checker data based on load type (funct3)
+        // RISC-V load funct3: 0=lb, 1=lh, 2=lw, 3=ld, 4=lbu, 5=lhu, 6=lwu
+        switch (trace.funct3) {
+          case 0: // lb: sign-extend byte
+            checker_mem_data = (uint64_t)(int64_t)(int8_t)checker_mem_data;
+            break;
+          case 1: // lh: sign-extend halfword
+            checker_mem_data = (uint64_t)(int64_t)(int16_t)checker_mem_data;
+            break;
+          case 2: // lw: sign-extend word
+            checker_mem_data = (uint64_t)(int64_t)(int32_t)checker_mem_data;
+            break;
+          case 3: // ld: no extension needed
+            break;
+          case 4: // lbu: zero-extend byte
+            checker_mem_data &= 0xFF;
+            break;
+          case 5: // lhu: zero-extend halfword
+            checker_mem_data &= 0xFFFF;
+            break;
+          case 6: // lwu: zero-extend word
+            checker_mem_data &= 0xFFFFFFFF;
+            break;
+          default:
+            break;
+        }
+
         if (checker_mem_data != trace.mem_data) {
             mismatches.push_back(
                 csprintf("Load data mismatch at addr=%#x: checker=%#x trace=%#x",
@@ -633,6 +666,13 @@ PyO3CheckerCPU::readMem(Addr addr, uint8_t *data, unsigned size,
     // Translate virtual to physical address
     fault = mmu->translateFunctional(req, tc, BaseMMU::Read);
 
+    if (fault != NoFault && !FullSystem) {
+        Process *p = tc->getProcessPtr();
+        if (p && p->fixupFault(addr)) {
+            fault = mmu->translateFunctional(req, tc, BaseMMU::Read);
+        }
+    }
+
     if (fault == NoFault) {
         // Create packet for reading
         PacketPtr pkt = Packet::createRead(req);
@@ -640,6 +680,18 @@ PyO3CheckerCPU::readMem(Addr addr, uint8_t *data, unsigned size,
 
         // Use memPort for functional access
         memPort.sendFunctional(pkt);
+
+        DPRINTF(PyMTL3, "Checker readMem: addr=%#x size=%u data="
+                "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                addr, size,
+                size > 0 ? data[0] : 0,
+                size > 1 ? data[1] : 0,
+                size > 2 ? data[2] : 0,
+                size > 3 ? data[3] : 0,
+                size > 4 ? data[4] : 0,
+                size > 5 ? data[5] : 0,
+                size > 6 ? data[6] : 0,
+                size > 7 ? data[7] : 0);
 
         delete pkt;
     }
@@ -678,6 +730,13 @@ PyO3CheckerCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
 
     // Translate virtual to physical address
     fault = mmu->translateFunctional(req, tc, BaseMMU::Write);
+
+    if (fault != NoFault && !FullSystem) {
+        Process *p = tc->getProcessPtr();
+        if (p && p->fixupFault(addr)) {
+            fault = mmu->translateFunctional(req, tc, BaseMMU::Write);
+        }
+    }
 
     if (fault == NoFault) {
         // Create packet for writing

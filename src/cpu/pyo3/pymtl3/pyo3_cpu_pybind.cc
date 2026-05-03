@@ -36,7 +36,8 @@ PyO3CPUPyBindBridge::handleMemRequest(const MemReq &req)
         // Send the request to gem5's memory system
         // The response will come back asynchronously through
         // PyO3CPU::recvTimingResp -> handleMemResponse
-        cpu->sendMemRequest(req.addr, req.size, req.is_write, req.data);
+        cpu->sendMemRequest(req.addr, req.size, req.is_write, req.data,
+                            req.is_fetch);
     } else {
         resp.error = true;
     }
@@ -231,6 +232,7 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
         .def_readwrite("data", &PyO3CPUPyBindBridge::MemReq::data)
         .def_readwrite("size", &PyO3CPUPyBindBridge::MemReq::size)
         .def_readwrite("is_write", &PyO3CPUPyBindBridge::MemReq::is_write)
+        .def_readwrite("is_fetch", &PyO3CPUPyBindBridge::MemReq::is_fetch)
         .def_readwrite("flags", &PyO3CPUPyBindBridge::MemReq::flags);
 
     // Bind MemResp struct

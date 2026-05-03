@@ -1243,13 +1243,13 @@ decode QUADRANT default Unknown::unknown() {
                 format ROp {
                     0x0c: decode RS2 {
                         0x00: clz({{
-                            Rd = clz32(Rs1) if machInst.rv_type == RV32 else clz64(Rs1)
+                            Rd = clz32(Rs1) if self.machInst.rv_type == RV32 else clz64(Rs1)
                         }});
                         0x01: ctz({{
-                            Rd = ctz32(Rs1) if machInst.rv_type == RV32 else ctz64(Rs1)
+                            Rd = ctz32(Rs1) if self.machInst.rv_type == RV32 else ctz64(Rs1)
                         }});
                         0x02: cpop({{
-                            Rd = popCount(bits(Rs1, 31, 0)) if machInst.rv_type == RV32 else popCount(Rs1)
+                            Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RV32 else popCount(Rs1)
                         }});
                         0x04: sext_b({{
                             Rd = sext(Rs1_ub, 8)
@@ -1328,13 +1328,13 @@ decode QUADRANT default Unknown::unknown() {
                             if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                                 raise IllegalInstFault(
                                         "shmat[5] != 0", self.machInst)
-                            if machInst.rv_type == RV32:
+                            if self.machInst.rv_type == RV32:
                                 Rd = _rvk_emu_grev_32(Rs1, 0x18)
                             else:
                                 Rd = _rvk_emu_grev_64(Rs1, 0x38)
                         }});
                         0x07: ROp::brev8({{
-                            if machInst.rv_type == RV32:
+                            if self.machInst.rv_type == RV32:
                                 Rd = _rvk_emu_brev8_32(Rs1)
                             else:
                                 Rd = _rvk_emu_brev8_64(Rs1)
@@ -2010,7 +2010,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
                     }});
                     0x1: mulh({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = mulh(Rs1, Rs2)
                         else:
                             Rd = mulh(Rs1, Rs2)
@@ -2046,7 +2046,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = 1 if rvSext(Rs1_sd) < rvSext(Rs2_sd) else 0
                     }});
                     0x1: mulhsu({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = mulhsu(Rs1, Rs2)
                         else:
                             Rd = mulhsu(Rs1, Rs2)
@@ -2064,7 +2064,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext((Rs1 << 1) + Rs2)
                     }});
                     0x14: xperm4({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
                         else:
                             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
@@ -2075,7 +2075,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF else 0
                     }});
                     0x1: mulhu({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = mulhu(Rs1, Rs2)
                         else:
                             Rd = mulhu(Rs1, Rs2)
@@ -2096,7 +2096,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 ^ Rs2)
                     }});
                     0x1: div({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = div(Rs1, Rs2)
                         else:
                             Rd = div(Rs1, Rs2)
@@ -2115,7 +2115,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext((Rs1 << 2) + Rs2)
                     }});
                     0x14: xperm8({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
                         else:
                             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
@@ -2130,7 +2130,7 @@ decode QUADRANT default Unknown::unknown() {
                                     rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
                     }});
                     0x1: divu({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = divu(Rs1, Rs2)
                         else:
                             Rd = divu(Rs1, Rs2)
@@ -2161,7 +2161,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 | Rs2)
                     }});
                     0x1: rem({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = rem(Rs1, Rs2)
                         else:
                             Rd = rem(Rs1, Rs2)
@@ -2181,7 +2181,7 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1 & Rs2)
                     }});
                     0x1: remu({{
-                        if machInst.rv_type == RV32:
+                        if self.machInst.rv_type == RV32:
                             Rd = remu(Rs1, Rs2)
                         else:
                             Rd = remu(Rs1, Rs2)
@@ -8236,7 +8236,7 @@ decode QUADRANT default Unknown::unknown() {
                     sew = get_sew_from_vtype(vtype)
                     rs1_val = xc.get_int_reg(rs1)
                     for i in range(vl):
-                        if machInst.vm or elem_mask(xc.get_vreg(0), i):
+                        if self.machInst.vm or elem_mask(xc.get_vreg(0), i):
                             if i == 0:
                                 xc.write_vec_element(vd, i, sew, rs1_val)
                             else:
@@ -8253,7 +8253,7 @@ decode QUADRANT default Unknown::unknown() {
                     sew = get_sew_from_vtype(vtype)
                     rs1_val = xc.get_int_reg(rs1)
                     for i in range(vl):
-                        if machInst.vm or elem_mask(xc.get_vreg(0), i):
+                        if self.machInst.vm or elem_mask(xc.get_vreg(0), i):
                             if i == vl - 1:
                                 xc.write_vec_element(vd, i, sew, rs1_val)
                             else:

@@ -113,6 +113,7 @@ class PyO3PL2CacheCL(Component):
                 "addr": addr,
                 "size": 4,  # 4 bytes for instruction
                 "is_write": False,
+                "is_fetch": True,
                 "data": 0,
                 "flags": 0,
             }
@@ -153,6 +154,7 @@ class PyO3PL2CacheCL(Component):
                 "addr": addr,
                 "size": size,
                 "is_write": is_write,
+                "is_fetch": False,
                 "data": data,
                 "flags": 0,
             }

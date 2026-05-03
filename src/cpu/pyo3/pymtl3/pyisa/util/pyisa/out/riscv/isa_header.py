@@ -25,6 +25,8 @@ from pyisa.riscv.runtime import (
     PRV_M,
     # Bit manipulation functions (Zbb)
     clz32, clz64, ctz32, ctz64, popCount,
+    # Division/remainder functions (M extension)
+    div, divu, rem, remu,
     # Crypto functions (Zkn, Zks)
     _rvk_emu_zip_32, _rvk_emu_unzip_32,
     _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,
@@ -419,7 +421,7 @@ class C_lw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -447,7 +449,7 @@ class C_flw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
 
@@ -671,7 +673,7 @@ class C_sw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
@@ -701,7 +703,7 @@ class C_fsw(Instruction):
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+        offset = bits(CIMM2(self.machInst), 1, 1) << 2 | CIMM3(self.machInst) << 3 | bits(CIMM2(self.machInst), 0, 0) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
@@ -4858,7 +4860,7 @@ class Clz(Instruction):
 
         # Execute
 
-        Rd = clz32(Rs1) if machInst.rv_type == RV32 else clz64(Rs1)
+        Rd = clz32(Rs1) if self.machInst.rv_type == RV32 else clz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4879,7 +4881,7 @@ class Ctz(Instruction):
 
         # Execute
 
-        Rd = ctz32(Rs1) if machInst.rv_type == RV32 else ctz64(Rs1)
+        Rd = ctz32(Rs1) if self.machInst.rv_type == RV32 else ctz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4900,7 +4902,7 @@ class Cpop(Instruction):
 
         # Execute
 
-        Rd = popCount(bits(Rs1, 31, 0)) if machInst.rv_type == RV32 else popCount(Rs1)
+        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RV32 else popCount(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5244,7 +5246,7 @@ class Rev8(Instruction):
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
             Rd = _rvk_emu_grev_64(Rs1, 0x38)
@@ -5268,7 +5270,7 @@ class Brev8(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = _rvk_emu_brev8_32(Rs1)
         else:
             Rd = _rvk_emu_brev8_64(Rs1)
@@ -6975,6 +6977,7 @@ class Vsoxei64_v(Instruction):
 class Lr_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
 
     def __init__(self, machInst):
         super().__init__('lr_w', machInst)
@@ -6995,6 +6998,7 @@ class Lr_w(Instruction):
 class Sc_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('sc_w', machInst)
@@ -7017,6 +7021,8 @@ class Sc_w(Instruction):
 class Amoadd_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoadd_w', machInst)
@@ -7039,6 +7045,8 @@ class Amoadd_w(Instruction):
 class Amoswap_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoswap_w', machInst)
@@ -7061,6 +7069,8 @@ class Amoswap_w(Instruction):
 class Amoxor_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoxor_w', machInst)
@@ -7083,6 +7093,8 @@ class Amoxor_w(Instruction):
 class Amoor_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoor_w', machInst)
@@ -7105,6 +7117,8 @@ class Amoor_w(Instruction):
 class Amoand_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoand_w', machInst)
@@ -7127,6 +7141,8 @@ class Amoand_w(Instruction):
 class Amomin_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomin_w', machInst)
@@ -7149,6 +7165,8 @@ class Amomin_w(Instruction):
 class Amomax_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomax_w', machInst)
@@ -7171,6 +7189,8 @@ class Amomax_w(Instruction):
 class Amominu_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amominu_w', machInst)
@@ -7193,6 +7213,8 @@ class Amominu_w(Instruction):
 class Amomaxu_w(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomaxu_w', machInst)
@@ -7215,6 +7237,7 @@ class Amomaxu_w(Instruction):
 class Lr_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
 
     def __init__(self, machInst):
         super().__init__('lr_d', machInst)
@@ -7235,6 +7258,7 @@ class Lr_d(Instruction):
 class Sc_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('sc_d', machInst)
@@ -7257,6 +7281,8 @@ class Sc_d(Instruction):
 class Amoadd_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoadd_d', machInst)
@@ -7278,6 +7304,8 @@ class Amoadd_d(Instruction):
 class Amoswap_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoswap_d', machInst)
@@ -7299,6 +7327,8 @@ class Amoswap_d(Instruction):
 class Amoxor_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoxor_d', machInst)
@@ -7320,6 +7350,8 @@ class Amoxor_d(Instruction):
 class Amoor_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoor_d', machInst)
@@ -7341,6 +7373,8 @@ class Amoor_d(Instruction):
 class Amoand_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amoand_d', machInst)
@@ -7362,6 +7396,8 @@ class Amoand_d(Instruction):
 class Amomin_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomin_d', machInst)
@@ -7383,6 +7419,8 @@ class Amomin_d(Instruction):
 class Amomax_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomax_d', machInst)
@@ -7404,6 +7442,8 @@ class Amomax_d(Instruction):
 class Amominu_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amominu_d', machInst)
@@ -7425,6 +7465,8 @@ class Amominu_d(Instruction):
 class Amomaxu_d(Instruction):
     # Instruction flags
     IsInteger = True
+    IsLoad = True
+    IsStore = True
 
     def __init__(self, machInst):
         super().__init__('amomaxu_d', machInst)
@@ -7913,7 +7955,7 @@ class Mulh(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = mulh(Rs1, Rs2)
         else:
             Rd = mulh(Rs1, Rs2)
@@ -8080,7 +8122,7 @@ class Mulhsu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = mulhsu(Rs1, Rs2)
         else:
             Rd = mulhsu(Rs1, Rs2)
@@ -8155,7 +8197,7 @@ class Xperm4(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
@@ -8202,7 +8244,7 @@ class Mulhu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = mulhu(Rs1, Rs2)
         else:
             Rd = mulhu(Rs1, Rs2)
@@ -8278,7 +8320,7 @@ class Div(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = div(Rs1, Rs2)
         else:
             Rd = div(Rs1, Rs2)
@@ -8373,7 +8415,7 @@ class Xperm8(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
@@ -8443,7 +8485,7 @@ class Divu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = divu(Rs1, Rs2)
         else:
             Rd = divu(Rs1, Rs2)
@@ -8605,7 +8647,7 @@ class Rem(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = rem(Rs1, Rs2)
         else:
             Rd = rem(Rs1, Rs2)
@@ -8718,7 +8760,7 @@ class Remu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if self.machInst.rv_type == RV32:
             Rd = remu(Rs1, Rs2)
         else:
             Rd = remu(Rs1, Rs2)
@@ -21382,7 +21424,7 @@ class Vslide1up_vx(Instruction):
         sew = get_sew_from_vtype(vtype)
         rs1_val = xc.get_int_reg(rs1)
         for i in range(vl):
-            if machInst.vm or elem_mask(xc.get_vreg(0), i):
+            if self.machInst.vm or elem_mask(xc.get_vreg(0), i):
                 if i == 0:
                     xc.write_vec_element(vd, i, sew, rs1_val)
                 else:
@@ -21410,7 +21452,7 @@ class Vslide1down_vx(Instruction):
         sew = get_sew_from_vtype(vtype)
         rs1_val = xc.get_int_reg(rs1)
         for i in range(vl):
-            if machInst.vm or elem_mask(xc.get_vreg(0), i):
+            if self.machInst.vm or elem_mask(xc.get_vreg(0), i):
                 if i == vl - 1:
                     xc.write_vec_element(vd, i, sew, rs1_val)
                 else:

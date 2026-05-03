@@ -492,10 +492,10 @@ class SimplePipelineCL(Component):
                 "addr": mem_access.addr,
                 "size": mem_access.size,
                 "is_write": False,
+                "is_fetch": False,
                 "data": 0,
             }
             s.dmem_request(req)
-            # Note: load state (load_rd, load_funct3, etc.) is set by caller
 
     def _send_store_request(s, mem_access):
         """Send store request to memory port"""
@@ -504,10 +504,10 @@ class SimplePipelineCL(Component):
                 "addr": mem_access.addr,
                 "size": mem_access.size,
                 "is_write": True,
+                "is_fetch": False,
                 "data": mem_access.data,
             }
             s.dmem_request(req)
-            # Note: store state is set by caller
 
     def stage_fetch(s):
         """Fetch stage - request instruction from memory"""
@@ -516,7 +516,7 @@ class SimplePipelineCL(Component):
             # Request the second half of the unaligned instruction
             if s.ifetch_request.rdy():
                 fetch_addr = (s.split_fetch_pc + 4) & ~0x3
-                req = {"addr": fetch_addr}
+                req = {"addr": fetch_addr, "is_fetch": True, "is_write": False, "size": 4, "data": 0}
                 s.ifetch_request(req)
                 s.ifetch_pending = True
                 s.fetch_pc = s.split_fetch_pc
@@ -528,7 +528,7 @@ class SimplePipelineCL(Component):
             if s.ifetch_request.rdy():
                 # Align fetch address to 4 bytes (for compressed instruction support)
                 fetch_addr = s.pc & ~0x3
-                req = {"addr": fetch_addr}
+                req = {"addr": fetch_addr, "is_fetch": True, "is_write": False, "size": 4, "data": 0}
                 s.ifetch_request(req)
                 s.ifetch_pending = True
                 s.fetch_pc = s.pc

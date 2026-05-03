@@ -28,6 +28,7 @@ class PyO3CPUPyBindBridge
         uint64_t data;
         uint8_t size;
         bool is_write;
+        bool is_fetch;
         uint16_t flags;
     };
 

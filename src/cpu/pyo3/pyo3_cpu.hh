@@ -67,7 +67,7 @@ class PyO3CPU : public BaseCPU
     // Send memory request from Python to gem5 memory system
     // Returns true if request was sent successfully
     bool sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
-                        uint64_t data);
+                        uint64_t data, bool is_fetch = false);
 
     // Send error response to pipeline (for MMU faults)
     void sendErrorResponseToPipeline(uint64_t addr, uint64_t size,

@@ -82,6 +82,9 @@ class PipelineExecContext(BaseExecContext):
         self._deferred_mode = False
         self._deferred_request = None  # Stores (addr, size, is_write, data)
         
+        # LR/SC reservation tracking
+        self.lr_reservation = None
+        
     def set_deferred_mode(self, enabled: bool):
         """Enable/disable deferred execution mode for split-phase memory ops."""
         self._deferred_mode = enabled
@@ -253,6 +256,12 @@ class PipelineExecContext(BaseExecContext):
         In deferred mode: Stores request info and returns immediately.
                           The pipeline will handle the async request.
         """
+        # Clear LR reservation if writing to the same cache line
+        if self.lr_reservation is not None:
+            cache_line = addr & ~0x3F
+            if cache_line == self.lr_reservation:
+                self.lr_reservation = None
+
         # Check if we're in deferred mode (split-phase execution)
         if self._deferred_mode:
             # Store the request for the pipeline to handle
@@ -278,6 +287,75 @@ class PipelineExecContext(BaseExecContext):
     def write_memory(self, addr: int, size: int, value: int) -> None:
         """Alias for mem_write - used by generated code."""
         self.mem_write(addr, size, value)
+
+    def load_reserved(self, addr: int, size: int) -> int:
+        """Load with reservation (LR instruction).
+
+        Reads memory and sets a reservation on the cache line.
+        In deferred mode, the load is deferred like a normal mem_read.
+        """
+        value = self.mem_read(addr, size)
+        cache_line = addr & ~0x3F
+        self.lr_reservation = cache_line
+        return value
+
+    def store_conditional(self, addr: int, size: int, value: int) -> bool:
+        """Store conditional (SC instruction).
+
+        Stores only if the reservation is still valid.
+        In deferred mode, the store is deferred like a normal mem_write.
+
+        Returns:
+            True if store succeeded, False otherwise
+        """
+        cache_line = addr & ~0x3F
+        if self.lr_reservation == cache_line:
+            self.mem_write(addr, size, value)
+            self.lr_reservation = None
+            return True
+        self.lr_reservation = None
+        return False
+
+    def atomic_rmw(self, addr: int, size: int, value: int, op: str) -> int:
+        """Atomic read-modify-write operation."""
+        old_val = self.mem_read(addr, size)
+
+        if size == 4:
+            old_val_signed = old_val & 0xFFFFFFFF
+            if old_val_signed & 0x80000000:
+                old_val_signed |= ~0xFFFFFFFF
+            value_signed = value & 0xFFFFFFFF
+            if value_signed & 0x80000000:
+                value_signed |= ~0xFFFFFFFF
+        else:
+            old_val_signed = old_val
+            value_signed = value
+
+        if op == 'add':
+            new_val = (old_val_signed + value_signed) & 0xFFFFFFFFFFFFFFFF
+        elif op == 'swap':
+            new_val = value_signed
+        elif op == 'xor':
+            new_val = old_val_signed ^ value_signed
+        elif op == 'or':
+            new_val = old_val_signed | value_signed
+        elif op == 'and':
+            new_val = old_val_signed & value_signed
+        elif op == 'min':
+            new_val = min(old_val_signed, value_signed)
+        elif op == 'max':
+            new_val = max(old_val_signed, value_signed)
+        elif op == 'minu':
+            new_val = min(old_val_signed & 0xFFFFFFFFFFFFFFFF,
+                         value_signed & 0xFFFFFFFFFFFFFFFF)
+        elif op == 'maxu':
+            new_val = max(old_val_signed & 0xFFFFFFFFFFFFFFFF,
+                         value_signed & 0xFFFFFFFFFFFFFFFF)
+        else:
+            new_val = old_val_signed
+
+        self.mem_write(addr, size, new_val)
+        return old_val
     
     def get_int_reg(self, idx: int) -> int:
         """Read integer register."""
