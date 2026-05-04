@@ -78,13 +78,6 @@ class RiscvISA:
     CSR_SIP = 0x144
     CSR_SATP = 0x180
 
-    # FP exception flags (fflags CSR bits)
-    FFLAG_NV = 0x10  # Invalid operation
-    FFLAG_DZ = 0x08  # Divide by zero
-    FFLAG_OF = 0x04  # Overflow
-    FFLAG_UF = 0x02  # Underflow
-    FFLAG_NX = 0x01  # Inexact
-
     def __init__(self, rv_type=1):  # Default to RV64 (1)
         self.rv_type = rv_type
         self.int_regs = [0] * 32
