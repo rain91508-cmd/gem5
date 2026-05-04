@@ -588,7 +588,7 @@ def test_integer_execution():
     for encoding, setup, check, desc in test_cases:
         try:
             # Create fresh context
-            isa = RiscvISA(RV64)
+            isa = RiscvISA(RiscvISA.RV64)
             xc = ExecContext(isa)
             setup(xc)
 
@@ -739,7 +739,7 @@ def test_load_store_execution():
     for encoding, setup, check, desc in test_cases:
         try:
             # Create fresh context
-            isa = RiscvISA(RV64)
+            isa = RiscvISA(RiscvISA.RV64)
             xc = ExecContext(isa)
             setup(xc)
 
@@ -829,7 +829,7 @@ def test_branch_execution():
 
     for encoding, setup, check, desc in test_cases:
         try:
-            isa = RiscvISA(RV64)
+            isa = RiscvISA(RiscvISA.RV64)
             xc = ExecContext(isa)
             setup(xc)
 
@@ -901,7 +901,7 @@ def test_jump_execution():
 
     for encoding, setup, check, desc in test_cases:
         try:
-            isa = RiscvISA(RV64)
+            isa = RiscvISA(RiscvISA.RV64)
             xc = ExecContext(isa)
             if setup:
                 setup(xc)
@@ -1009,7 +1009,7 @@ def test_vector_config_execution():
 
     for encoding, setup, check, desc in test_cases:
         try:
-            isa = RiscvISA(RV64)
+            isa = RiscvISA(RiscvISA.RV64)
             xc = ExecContext(isa)
             if setup:
                 setup(xc)
@@ -1092,7 +1092,7 @@ def test_vector_load_store_execution():
 
     # Test vle8.v
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         # Set vector config: SEW=8, LMUL=1, VL=4
         vsetvli_inst = decoder.decode_inst(
@@ -1133,7 +1133,7 @@ def test_vector_load_store_execution():
 
     # Test vse8.v
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         # Set vector config: SEW=8, LMUL=1, VL=4
         vsetvli_inst = decoder.decode_inst(
@@ -1175,7 +1175,7 @@ def test_vector_load_store_execution():
 
     # Test vle32.v
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         # Set vector config: SEW=32, LMUL=1, VL=2
         # zimm11 for SEW=32 (vsew=2), LMUL=1 (vlmul=0) -> (2 << 3) | 0 = 0x10
@@ -1304,7 +1304,7 @@ def test_vector_arith_execution():
 
     # Test vadd.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)  # SEW=8, LMUL=1, VL=4
 
@@ -1338,7 +1338,7 @@ def test_vector_arith_execution():
 
     # Test vsub.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1369,7 +1369,7 @@ def test_vector_arith_execution():
 
     # Test vand.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1400,7 +1400,7 @@ def test_vector_arith_execution():
 
     # Test vor.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1431,7 +1431,7 @@ def test_vector_arith_execution():
 
     # Test vxor.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1462,7 +1462,7 @@ def test_vector_arith_execution():
 
     # Test vmul.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1504,7 +1504,7 @@ def test_vector_arith_execution():
 
     # Test vmseq.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1546,7 +1546,7 @@ def test_vector_arith_execution():
 
     # Test vmsltu.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1638,7 +1638,7 @@ def test_vector_widening_execution():
 
     # Test vwaddu.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)  # SEW=8, LMUL=1, VL=4
 
@@ -1672,7 +1672,7 @@ def test_vector_widening_execution():
 
     # Test vwmulu.vv
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1776,7 +1776,7 @@ def test_vector_reduction_execution():
 
     # Test vredsum.vs
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1802,7 +1802,7 @@ def test_vector_reduction_execution():
 
     # Test vredand.vs
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1830,7 +1830,7 @@ def test_vector_reduction_execution():
 
     # Test vredor.vs
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1858,7 +1858,7 @@ def test_vector_reduction_execution():
 
     # Test vredxor.vs
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -1934,7 +1934,7 @@ def test_vector_extension_execution():
 
     # Test vzext.vf2 (zero extend from 8-bit to 16-bit)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 16, 1, 4, 1, 0)  # SEW=16, LMUL=1, VL=4
 
@@ -1969,7 +1969,7 @@ def test_vector_extension_execution():
 
     # Test vsext.vf2 (sign extend from 8-bit to 16-bit)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 16, 1, 4, 1, 0)  # SEW=16, LMUL=1, VL=4
 
@@ -2052,7 +2052,7 @@ def test_vector_slide_execution():
 
     # Test vslideup.vi
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -2089,7 +2089,7 @@ def test_vector_slide_execution():
 
     # Test vslidedown.vi
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 8, 1, 4, 0, 0)
 
@@ -2190,7 +2190,7 @@ def test_vector_float_execution():
 
     # Test vfadd.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)  # SEW=32, LMUL=1, VL=4
 
@@ -2232,7 +2232,7 @@ def test_vector_float_execution():
 
     # Test vfsub.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2270,7 +2270,7 @@ def test_vector_float_execution():
 
     # Test vfmul.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2308,7 +2308,7 @@ def test_vector_float_execution():
 
     # Test vfdiv.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2346,7 +2346,7 @@ def test_vector_float_execution():
 
     # Test vmfeq.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2394,7 +2394,7 @@ def test_vector_float_execution():
 
     # Test vmflt.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2442,7 +2442,7 @@ def test_vector_float_execution():
 
     # Test vfcvt_xu_f_v (SEW=32) - float to unsigned int
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2489,7 +2489,7 @@ def test_vector_float_execution():
 
     # Test vfredusum.vs (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2536,7 +2536,7 @@ def test_vector_float_execution():
 
     # Test vfslide1up.vf (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2585,7 +2585,7 @@ def test_vector_float_execution():
 
     # Test vfslide1down.vf (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2660,7 +2660,7 @@ def test_vector_compress_gather_execution():
 
     # Test vcompress.vm (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2703,7 +2703,7 @@ def test_vector_compress_gather_execution():
 
     # Test vrgather.vv (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2746,7 +2746,7 @@ def test_vector_compress_gather_execution():
 
     # Test vrgather.vi (SEW=32)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2816,7 +2816,7 @@ def test_vector_mask_execution():
 
     # Test vmand.mm (SEW=1, mask reg)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2859,7 +2859,7 @@ def test_vector_mask_execution():
 
     # Test vmxor.mm (SEW=1, mask reg)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2902,7 +2902,7 @@ def test_vector_mask_execution():
 
     # Test vcpop.m
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2936,7 +2936,7 @@ def test_vector_mask_execution():
 
     # Test vfirst.m
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -2970,7 +2970,7 @@ def test_vector_mask_execution():
 
     # Test viota.m
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -3012,7 +3012,7 @@ def test_vector_mask_execution():
 
     # Test vid.v
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         setup_vconfig(xc, 32, 1, 4, 2, 0)
 
@@ -3114,7 +3114,7 @@ def test_zcmp_execution():
 
     # Test cm_push
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
 
         # Setup registers
@@ -3142,7 +3142,7 @@ def test_zcmp_execution():
 
     # Test cm_pop
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
 
         # Setup stack
@@ -3170,7 +3170,7 @@ def test_zcmp_execution():
     # Test cm_mvsa01 (move a0/a1 to x1/s3)
     # rdrs1=1 (x1/ra), rdrs2=3 (s3/x11) - valid encodings (cannot be 0 or 2)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
 
         xc.set_int_reg(10, 0x12345678)  # a0
@@ -3198,7 +3198,7 @@ def test_zcmp_execution():
     # Test cm_mva01s (move x1/s3 to a0/a1)
     # rdrs1=1 (x1/ra), rdrs2=3 (s3/x11) - valid encodings (cannot be 0 or 2)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
 
         xc.set_int_reg(1, 0x55555555)  # x1/ra
@@ -3304,7 +3304,7 @@ def test_zcd_execution():
 
     # Test c.fld (compressed FP double load)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3343,7 +3343,7 @@ def test_zcd_execution():
 
     # Test c.fsd (compressed FP double store)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3385,7 +3385,7 @@ def test_zcd_execution():
     # (compressed register index) but the code uses it directly without adding 8
     # to get the actual register number. So we check register 0 instead of 8.
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3425,7 +3425,7 @@ def test_zcd_execution():
     # Test c.fsdsp (compressed FP double store to stack pointer)
     # NOTE: Same bug as above - using register 0 instead of 8
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3476,7 +3476,7 @@ def test_scalar_float_execution():
 
     # Test fadd.s (single-precision float add)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3515,7 +3515,7 @@ def test_scalar_float_execution():
 
     # Test fsub.s (single-precision float sub)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3554,7 +3554,7 @@ def test_scalar_float_execution():
 
     # Test fmul.s (single-precision float mul)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3593,7 +3593,7 @@ def test_scalar_float_execution():
 
     # Test fdiv.s (single-precision float div)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3632,7 +3632,7 @@ def test_scalar_float_execution():
 
     # Test fmin.s (single-precision float min)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3671,7 +3671,7 @@ def test_scalar_float_execution():
 
     # Test fmax.s (single-precision float max)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3710,7 +3710,7 @@ def test_scalar_float_execution():
 
     # Test fsqrt.s (single-precision float sqrt)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3741,7 +3741,7 @@ def test_scalar_float_execution():
 
     # Test fcvt.s.d (double to single conversion)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3779,7 +3779,7 @@ def test_scalar_float_execution():
 
     # Test fsgnj.s (sign injection)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3818,7 +3818,7 @@ def test_scalar_float_execution():
 
     # Test feq.s (float equal)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3856,7 +3856,7 @@ def test_scalar_float_execution():
 
     # Test flt.s (float less than)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3894,7 +3894,7 @@ def test_scalar_float_execution():
 
     # Test fle.s (float less than or equal)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3932,7 +3932,7 @@ def test_scalar_float_execution():
 
     # Test fcvt.w.s (float to signed int)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -3969,7 +3969,7 @@ def test_scalar_float_execution():
 
     # Test fcvt.s.w (signed int to float)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4007,7 +4007,7 @@ def test_scalar_float_execution():
 
     # Test fmv.x.w (move float bits to int)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4051,7 +4051,7 @@ def test_scalar_float_execution():
 
     # Test fmv.w.x (move int bits to float)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4090,7 +4090,7 @@ def test_scalar_float_execution():
 
     # Test fclass.s (float classify)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4128,7 +4128,7 @@ def test_scalar_float_execution():
 
     # Test fmadd.s (fused multiply-add)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4169,7 +4169,7 @@ def test_scalar_float_execution():
 
     # Test fadd.h (half-precision float add)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4208,7 +4208,7 @@ def test_scalar_float_execution():
 
     # Test fcvt_h_s (single to half conversion)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 
@@ -4252,7 +4252,7 @@ def test_scalar_float_execution():
 
     # Test fclass.h (half-precision classify)
     try:
-        isa = RiscvISA(RV64)
+        isa = RiscvISA(RiscvISA.RV64)
         xc = ExecContext(isa)
         enable_fpu(xc)
 

@@ -3,6 +3,7 @@
 #   riscv/isa/main.isa
 
 from pyisa.riscv.runtime import (
+    RiscvISA,
     Instruction, bits, sext, rvSext, rvSelect,
     StackPointerReg, ReturnAddrReg,
     IllegalInstFault, NoFault,
@@ -12,17 +13,6 @@ from pyisa.riscv.runtime import (
     bits_to_float, float_to_bits,
     bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,
     bits_to_float16, float16_to_bits,
-    MISCREG_VL, MISCREG_VTYPE, MISCREG_VLENB,
-    MISCREG_PRV, MISCREG_ISA, MISCREG_STATUS,
-    MISCREG_HSTATUS, MISCREG_SENVCFG,
-    MISCREG_SEPC, MISCREG_VSEPC,
-    MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,
-    MISCREG_NMIE, MISCREG_NMIP,
-    MISCREG_JVT, MISCREG_FFLAGS_EXE,
-    # RV type constants
-    RV32, RV64,
-    # Privilege levels
-    PRV_M,
     # Bit manipulation functions (Zbb)
     clz32, clz64, ctz32, ctz64, popCount,
     # Crypto functions (Zkn, Zks)
@@ -4305,7 +4295,7 @@ class Cbo_inval(Instruction):
 
         # Cache Block Invalidate - simplified for Python
         # In real hardware, invalidates cache line
-        pm = xc.readMiscReg(MISCREG_PRV)
+        pm = xc.readMiscReg(RiscvISA.MISCREG_PRV)
         if pm == PRV_U:
             # User mode needs senvcfg.cbie check
             # Simplified: assume allowed
@@ -4335,7 +4325,7 @@ class Cbo_clean(Instruction):
         EA = rvSext(Rs1)
 
         # Cache Block Clean - simplified for Python
-        pm = xc.readMiscReg(MISCREG_PRV)
+        pm = xc.readMiscReg(RiscvISA.MISCREG_PRV)
         if pm == PRV_U:
             # User mode needs senvcfg.cbcfe check
             pass
@@ -4364,7 +4354,7 @@ class Cbo_flush(Instruction):
         EA = rvSext(Rs1)
 
         # Cache Block Flush - simplified for Python
-        pm = xc.readMiscReg(MISCREG_PRV)
+        pm = xc.readMiscReg(RiscvISA.MISCREG_PRV)
         if pm == PRV_U:
             # User mode needs senvcfg.cbcfe check
             pass
@@ -4393,7 +4383,7 @@ class Cbo_zero(Instruction):
         EA = rvSext(Rs1)
 
         # Cache Block Zero - simplified for Python
-        pm = xc.readMiscReg(MISCREG_PRV)
+        pm = xc.readMiscReg(RiscvISA.MISCREG_PRV)
         if pm == PRV_U:
             # User mode needs senvcfg.cbze check
             pass
@@ -4858,7 +4848,7 @@ class Clz(Instruction):
 
         # Execute
 
-        Rd = clz32(Rs1) if machInst.rv_type == RV32 else clz64(Rs1)
+        Rd = clz32(Rs1) if machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4879,7 +4869,7 @@ class Ctz(Instruction):
 
         # Execute
 
-        Rd = ctz32(Rs1) if machInst.rv_type == RV32 else ctz64(Rs1)
+        Rd = ctz32(Rs1) if machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -4900,7 +4890,7 @@ class Cpop(Instruction):
 
         # Execute
 
-        Rd = popCount(bits(Rs1, 31, 0)) if machInst.rv_type == RV32 else popCount(Rs1)
+        Rd = popCount(bits(Rs1, 31, 0)) if machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -5244,7 +5234,7 @@ class Rev8(Instruction):
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
             raise IllegalInstFault(
                     "shmat[5] != 0", self.machInst)
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
             Rd = _rvk_emu_grev_64(Rs1, 0x38)
@@ -5268,7 +5258,7 @@ class Brev8(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_brev8_32(Rs1)
         else:
             Rd = _rvk_emu_brev8_64(Rs1)
@@ -7913,7 +7903,7 @@ class Mulh(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = mulh(Rs1, Rs2)
         else:
             Rd = mulh(Rs1, Rs2)
@@ -8080,7 +8070,7 @@ class Mulhsu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = mulhsu(Rs1, Rs2)
         else:
             Rd = mulhsu(Rs1, Rs2)
@@ -8155,7 +8145,7 @@ class Xperm4(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
@@ -8202,7 +8192,7 @@ class Mulhu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = mulhu(Rs1, Rs2)
         else:
             Rd = mulhu(Rs1, Rs2)
@@ -8278,7 +8268,7 @@ class Div(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = div(Rs1, Rs2)
         else:
             Rd = div(Rs1, Rs2)
@@ -8373,7 +8363,7 @@ class Xperm8(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
         else:
             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
@@ -8443,7 +8433,7 @@ class Divu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = divu(Rs1, Rs2)
         else:
             Rd = divu(Rs1, Rs2)
@@ -8605,7 +8595,7 @@ class Rem(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = rem(Rs1, Rs2)
         else:
             Rd = rem(Rs1, Rs2)
@@ -8718,7 +8708,7 @@ class Remu(Instruction):
 
         # Execute
 
-        if machInst.rv_type == RV32:
+        if machInst.rv_type == RiscvISA.RV32:
             Rd = remu(Rs1, Rs2)
         else:
             Rd = remu(Rs1, Rs2)
@@ -22306,15 +22296,15 @@ class Vsetvli(Instruction):
         rs1_bits = RS1(self.machInst)
         requested_vl = xc.get_int_reg(RS1(self.machInst))
         requested_vtype = ZIMM_VSETVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
@@ -22332,15 +22322,15 @@ class Vsetvl(Instruction):
         rs1_bits = RS1(self.machInst)
         requested_vl = xc.get_int_reg(RS1(self.machInst))
         requested_vtype = xc.get_int_reg(RS2(self.machInst))
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
@@ -22358,15 +22348,15 @@ class Vsetivli(Instruction):
         rs1_bits = -1
         requested_vl = UIMM_VSETIVLI(self.machInst)
         requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
@@ -22938,7 +22928,7 @@ class Mnret(Instruction):
 
         # MNRET - Return from Machine Non-Maskable Interrupt
         # Simplified for Python backend (smrnmi extension assumed enabled)
-        if xc.readMiscReg(MISCREG_PRV) != PRV_M:
+        if xc.readMiscReg(RiscvISA.MISCREG_PRV) != RiscvISA.PRV_M:
             raise IllegalInstFault(
                         "mnret at lower privilege", self.machInst)
         else:
@@ -22948,8 +22938,8 @@ class Mnret(Instruction):
             mnpp = nstatus & 0x3
             mnpv = (nstatus >> 2) & 0x1
             # Update PRV to mnpp
-            xc.setMiscReg(MISCREG_PRV, mnpp)
-            if mnpp != PRV_M:
+            xc.setMiscReg(RiscvISA.MISCREG_PRV, mnpp)
+            if mnpp != RiscvISA.PRV_M:
                 # Clear MPRV in STATUS if returning to lower privilege
                 status = status & ~(1 << 17)
             # Set NMIE=1, MNPP=PRV_U (0)
@@ -22983,7 +22973,7 @@ class Hfence_gvma(Instruction):
 
         # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
         # Simplified for Python backend (no MMU demapPage)
-        pm = xc.readMiscReg(MISCREG_PRV)
+        pm = xc.readMiscReg(RiscvISA.MISCREG_PRV)
         status = xc.readMiscReg(MISCREG_STATUS)
         misa = xc.readMiscReg(MISCREG_ISA)
 

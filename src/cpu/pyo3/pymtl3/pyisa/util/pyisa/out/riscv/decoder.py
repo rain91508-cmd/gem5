@@ -3,19 +3,13 @@
 #   riscv/isa/main.isa
 
 from pyisa.riscv.runtime import (
+    RiscvISA,
     Instruction, Fault, IllegalInstFault, BreakpointFault,
     VTYPE, get_vflmul, get_sew, get_sew_from_vtype, get_vlmax, get_new_vtype, get_new_vl,
     elem_mask, read_vec_element, write_vec_element,
     bits_to_float, float_to_bits,
     bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,
     bits_to_float16, float16_to_bits,
-    MISCREG_VL, MISCREG_VTYPE, MISCREG_VLENB,
-    MISCREG_PRV, MISCREG_ISA, MISCREG_STATUS,
-    MISCREG_HSTATUS, MISCREG_SENVCFG,
-    MISCREG_SEPC, MISCREG_VSEPC,
-    MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,
-    MISCREG_NMIE, MISCREG_NMIP,
-    MISCREG_JVT, MISCREG_FFLAGS_EXE,
 )
 from .isa_header import *
 

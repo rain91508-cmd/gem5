@@ -420,9 +420,9 @@ class InstructionWithExecute(Instruction):
         self._exec_code = exec_code
 
 
-class ExecContext:
+class AbstractExecContext:
     """
-    Execution context interface expected by generated RISC-V code.
+    Abstract execution context interface expected by generated RISC-V code.
 
     Downstream can provide a real implementation; this exists so the generated
     code can run/compile without gem5's C++ runtime.
@@ -598,29 +598,7 @@ def _f64_float_to_bits(f):
     return struct.unpack(">Q", struct.pack(">d", f))[0]
 
 
-# FP exception flag bits (match RiscvISA definitions)
-FFLAG_NV = 0x10  # Invalid operation
-FFLAG_DZ = 0x08  # Divide by zero
-FFLAG_OF = 0x04  # Overflow
-FFLAG_UF = 0x02  # Underflow
-FFLAG_NX = 0x01  # Inexact
-
-
 # FP exception detection helpers
-def _is_nan_f32(bits):
-    """Check if f32 bits represent NaN."""
-    exp = (bits >> 23) & 0xFF
-    frac = bits & 0x7FFFFF
-    return exp == 0xFF and frac != 0
-
-
-def _is_nan_f64(bits):
-    """Check if f64 bits represent NaN."""
-    exp = (bits >> 52) & 0x7FF
-    frac = bits & 0xFFFFFFFFFFFFF
-    return exp == 0x7FF and frac != 0
-
-
 def _is_inf_f32(bits):
     """Check if f32 bits represent infinity."""
     exp = (bits >> 23) & 0xFF
@@ -670,13 +648,13 @@ def _detect_fp_exceptions(
         # NaN from operation (not from NaN input)
         if original_a is not None and original_b is not None:
             a_nan = (
-                _is_nan_f32(original_a) if is_f32 else _is_nan_f64(original_a)
+                isNaNF32UI(original_a) if is_f32 else isNaNF64UI(original_a)
             )
             b_nan = (
-                _is_nan_f32(original_b) if is_f32 else _is_nan_f64(original_b)
+                isNaNF32UI(original_b) if is_f32 else isNaNF64UI(original_b)
             )
             if not a_nan and not b_nan:
-                flags |= FFLAG_NV
+                flags |= RiscvISA.FFLAG_NV
 
     # Check for infinity results that indicate overflow
     if math.isinf(result):
@@ -698,20 +676,20 @@ def _detect_fp_exceptions(
                 )
             # Inf result without inf inputs = overflow
             if not a_inf and not b_inf:
-                flags |= FFLAG_OF
+                flags |= RiscvISA.FFLAG_OF
 
     # Check for divide by zero
     if op == "div" and math.isinf(result):
         a_zero = (original_a == 0) if original_a is not None else False
         b_zero = (original_b == 0) if original_b is not None else False
         if not a_zero and b_zero:
-            flags |= FFLAG_DZ
+            flags |= RiscvISA.FFLAG_DZ
 
     # Check for underflow (result too small to represent as normal)
     if result != 0 and abs(result) < (
         1.17549435e-38 if is_f32 else 2.2250738585072014e-308
     ):
-        flags |= FFLAG_UF
+        flags |= RiscvISA.FFLAG_UF
 
     # Check for inexact (almost all operations are inexact)
     # We check if result is a "nice" number that would be exact
@@ -719,7 +697,7 @@ def _detect_fp_exceptions(
         # Simple heuristic: if result is not integer and not simple fraction
         # This is a simplification - full IEEE 754 would check rounding
         if op in ("add", "sub", "mul", "div", "sqrt"):
-            flags |= FFLAG_NX
+            flags |= RiscvISA.FFLAG_NX
 
     return flags
 
@@ -886,52 +864,40 @@ def f16_to_f64(f):
 
 
 # Integer to float conversion stubs
-def i32_to_f32(i):
+# Note: These are simplified stubs that don't perform proper signed/unsigned conversion.
+# All variants for each float width have identical implementations.
+
+
+def _int_to_f32(i):
+    """Convert integer to f32 - simplified stub."""
     return freg(int(i) & 0xFFFFFFFF).v
 
 
-def ui32_to_f32(i):
-    return freg(int(i) & 0xFFFFFFFF).v
-
-
-def i64_to_f32(i):
-    return freg(int(i) & 0xFFFFFFFF).v
-
-
-def ui64_to_f32(i):
-    return freg(int(i) & 0xFFFFFFFF).v
-
-
-def i32_to_f64(i):
+def _int_to_f64(i):
+    """Convert integer to f64 - simplified stub."""
     return freg(int(i)).v
 
 
-def ui32_to_f64(i):
-    return freg(int(i)).v
-
-
-def i64_to_f64(i):
-    return freg(int(i)).v
-
-
-def ui64_to_f64(i):
-    return freg(int(i)).v
-
-
-def i32_to_f16(i):
+def _int_to_f16(i):
+    """Convert integer to f16 - simplified stub."""
     return freg(int(i) & 0xFFFF).v
 
 
-def ui32_to_f16(i):
-    return freg(int(i) & 0xFFFF).v
+# Aliases for API compatibility
+i32_to_f32 = _int_to_f32
+ui32_to_f32 = _int_to_f32
+i64_to_f32 = _int_to_f32
+ui64_to_f32 = _int_to_f32
 
+i32_to_f64 = _int_to_f64
+ui32_to_f64 = _int_to_f64
+i64_to_f64 = _int_to_f64
+ui64_to_f64 = _int_to_f64
 
-def i64_to_f16(i):
-    return freg(int(i) & 0xFFFF).v
-
-
-def ui64_to_f16(i):
-    return freg(int(i) & 0xFFFF).v
+i32_to_f16 = _int_to_f16
+ui32_to_f16 = _int_to_f16
+i64_to_f16 = _int_to_f16
+ui64_to_f16 = _int_to_f16
 
 
 # Rounding modes
@@ -1246,6 +1212,35 @@ defaultNaNF64UI = 0x7FF8000000000000
 defaultNaNF16UI = 0x7E00
 
 
+def _apply_rounding_mode(val, rm):
+    """Apply rounding mode to float value and return rounded integer result.
+
+    Args:
+        val: Float value to round
+        rm: Rounding mode (RM_RNE, RM_RTZ, RM_RDN, RM_RUP, RM_RMM)
+
+    Returns:
+        Rounded integer value
+    """
+    import math
+
+    if rm == RM_RNE:
+        return round(val)
+    elif rm == RM_RTZ:
+        return int(val)
+    elif rm == RM_RDN:
+        return math.floor(val)
+    elif rm == RM_RUP:
+        return math.ceil(val)
+    elif rm == RM_RMM:
+        if val >= 0:
+            return math.floor(val + 0.5)
+        else:
+            return math.ceil(val - 0.5)
+    else:
+        return int(val)
+
+
 # Round-to-int functions
 def f32_roundToInt(f, rm, exact):
     """Round f32 to integer value (still as float)."""
@@ -1256,22 +1251,7 @@ def f32_roundToInt(f, rm, exact):
     if math.isnan(val) or math.isinf(val):
         return f
 
-    # Apply rounding mode
-    if rm == RM_RNE:
-        result = round(val)
-    elif rm == RM_RTZ:
-        result = int(val)
-    elif rm == RM_RDN:
-        result = math.floor(val)
-    elif rm == RM_RUP:
-        result = math.ceil(val)
-    elif rm == RM_RMM:
-        if val >= 0:
-            result = math.floor(val + 0.5)
-        else:
-            result = math.ceil(val - 0.5)
-    else:
-        result = int(val)
+    result = _apply_rounding_mode(val, rm)
 
     # Convert back to freg
     import struct
@@ -1289,21 +1269,7 @@ def f64_roundToInt(f, rm, exact):
     if math.isnan(val) or math.isinf(val):
         return f
 
-    if rm == RM_RNE:
-        result = round(val)
-    elif rm == RM_RTZ:
-        result = int(val)
-    elif rm == RM_RDN:
-        result = math.floor(val)
-    elif rm == RM_RUP:
-        result = math.ceil(val)
-    elif rm == RM_RMM:
-        if val >= 0:
-            result = math.floor(val + 0.5)
-        else:
-            result = math.ceil(val - 0.5)
-    else:
-        result = int(val)
+    result = _apply_rounding_mode(val, rm)
 
     import struct
 
@@ -1320,21 +1286,7 @@ def f16_roundToInt(f, rm, exact):
     if math.isnan(val) or math.isinf(val):
         return f
 
-    if rm == RM_RNE:
-        result = round(val)
-    elif rm == RM_RTZ:
-        result = int(val)
-    elif rm == RM_RDN:
-        result = math.floor(val)
-    elif rm == RM_RUP:
-        result = math.ceil(val)
-    elif rm == RM_RMM:
-        if val >= 0:
-            result = math.floor(val + 0.5)
-        else:
-            result = math.ceil(val - 0.5)
-    else:
-        result = int(val)
+    result = _apply_rounding_mode(val, rm)
 
     # Convert result back to f16
     return _float_to_f16(result)
@@ -1379,12 +1331,6 @@ def _float_to_f16(val):
         return freg((sign << 15) | (exp_biased << 10) | mant_val)
 
 
-# FPU status update stub
-def updateFPUStatus(xc, machInst, set_dirty):
-    """Update FPU status - stub for now."""
-    return None  # NoFault
-
-
 # Softfloat exception flags
 softfloat_flag_inexact = 1
 softfloat_flag_underflow = 2
@@ -1397,21 +1343,6 @@ softfloat_flag_invalid = 16
 def mask(hi, lo):
     """Create a mask with bits [hi:lo] set."""
     return ((1 << (hi - lo + 1)) - 1) << lo
-
-
-# Misc register indices (stubs)
-MISCREG_ISA = 0
-MISCREG_PRV = 1
-MISCREG_STATUS = 2
-MISCREG_HSTATUS = 3
-MISCREG_VSSTATUS = 4
-MISCREG_VSEPC = 5
-MISCREG_SEPC = 6
-MISCREG_MEPC = 7
-MISCREG_MNSTATUS = 8
-MISCREG_MNEPC = 9
-MISCREG_NMIE = 10
-MISCREG_NMIP = 11
 
 
 # FPU status field values (in mstatus.fs)
@@ -1444,7 +1375,7 @@ def updateFPUStatus(xc, machInst, set_dirty):
     """
     # Read mstatus register
     try:
-        status = xc.read_csr(MISCREG_STATUS)
+        status = xc.read_csr(RiscvISA.MISCREG_STATUS)
     except (NotImplementedError, AttributeError):
         # If CSR not implemented, assume FPU is enabled
         return NoFault
@@ -1461,7 +1392,7 @@ def updateFPUStatus(xc, machInst, set_dirty):
         # Set FS to DIRTY (3)
         status = (status & ~FS_MASK) | (FPUStatus.DIRTY << FS_OFFSET)
         try:
-            xc.write_csr(MISCREG_STATUS, status)
+            xc.write_csr(RiscvISA.MISCREG_STATUS, status)
         except (NotImplementedError, AttributeError):
             pass  # Ignore if CSR write not implemented
 
@@ -1537,24 +1468,6 @@ def elem_mask(v0, ei):
     Returns:
         True if the element should be processed (mask bit is 1)
     """
-    return bool((v0 >> ei) & 1)
-
-
-def elem_mask_vseg(v0, ei, nf):
-    """Check if element ei is active for segmented operations.
-
-    For segmented loads/stores, the mask is applied per segment.
-    The element index ei is already adjusted for the field position within segment.
-
-    Args:
-        v0: Mask register value (v0)
-        ei: Element index (adjusted for field position within segment)
-        nf: Number of fields (segments)
-
-    Returns:
-        True if the element should be processed (mask bit is 1)
-    """
-    # For segmented operations, check the mask at the adjusted index
     return bool((v0 >> ei) & 1)
 
 
@@ -2046,18 +1959,6 @@ def _sm4_tau(input_bytes):
         byte_val = (input_bytes >> (i * 8)) & 0xFF
         result |= _SM4_SBOX[byte_val] << (i * 8)
     return result
-
-
-def _sm4_ldiff(input_bytes):
-    """SM4 linear diffusion function L."""
-    x = input_bytes
-    return (
-        x
-        ^ ((x << 2) | (x >> 30))
-        ^ ((x << 10) | (x >> 22))
-        ^ ((x << 18) | (x >> 14))
-        ^ ((x << 24) | (x >> 8))
-    )
 
 
 def _sm4_L(b):
@@ -2849,41 +2750,13 @@ def _aes_shiftrows_64(state):
 
 
 def _aes_invshiftrows_64(state):
-    """Apply AES inverse ShiftRows to 64-bit state."""
-    s0 = (state >> 56) & 0xFF
-    s1 = (state >> 48) & 0xFF
-    s2 = (state >> 40) & 0xFF
-    s3 = (state >> 32) & 0xFF
-    s4 = (state >> 24) & 0xFF
-    s5 = (state >> 16) & 0xFF
-    s6 = (state >> 8) & 0xFF
-    s7 = state & 0xFF
+    """Apply AES inverse ShiftRows to 64-bit state.
 
-    # Inverse ShiftRows:
-    # Row 0: no change
-    # Row 1: shift right by 1 (s5, s1 -> s1, s5)
-    # Row 2: shift right by 2 (s6, s2 -> s2, s6)
-    # Row 3: shift right by 3 (s7, s3 -> s3, s7)
-
-    new_s0 = s0
-    new_s1 = s5
-    new_s2 = s6
-    new_s3 = s7
-    new_s4 = s4
-    new_s5 = s1
-    new_s6 = s2
-    new_s7 = s3
-
-    return (
-        (new_s0 << 56)
-        | (new_s1 << 48)
-        | (new_s2 << 40)
-        | (new_s3 << 32)
-        | (new_s4 << 24)
-        | (new_s5 << 16)
-        | (new_s6 << 8)
-        | new_s7
-    )
+    For 64-bit AES (2 columns), ShiftRows is self-inverse because
+    shifting left by N positions in a 2-element row is equivalent to
+    shifting right by N positions. Thus we delegate to _aes_shiftrows_64.
+    """
+    return _aes_shiftrows_64(state)
 
 
 def _aes_subbytes_64(state):
@@ -3430,7 +3303,7 @@ class ExecContext:
             isa = RiscvISA(RV64)
         self.isa = isa
         # Initialize vector registers with size from VLENB CSR if needed
-        vlenb = isa.read_misc_reg(MISCREG_VLENB)
+        vlenb = isa.read_misc_reg(RiscvISA.MISCREG_VLENB)
         if len(isa.vec_regs[0]) != vlenb:
             isa.vec_regs = [bytes(vlenb) for _ in range(32)]
 
@@ -3828,7 +3701,7 @@ class ExecContext:
 
     def get_vlenb(self):
         """Get vector register length in bytes (VLENB)."""
-        return self.isa.read_misc_reg(MISCREG_VLENB)
+        return self.isa.read_misc_reg(RiscvISA.MISCREG_VLENB)
 
     def set_vlenb(self, value):
         """Set vector register length in bytes (VLENB) and resize registers.
@@ -3841,7 +3714,7 @@ class ExecContext:
         # Round up to next power of 2 if not already
         if value & (value - 1):
             value = 1 << (value - 1).bit_length()
-        self.isa.write_misc_reg(MISCREG_VLENB, value)
+        self.isa.write_misc_reg(RiscvISA.MISCREG_VLENB, value)
         # Resize existing vector registers
         new_regs = []
         for reg in self.isa.vec_regs:
@@ -3908,13 +3781,13 @@ class ExecContext:
 
         # Check for NaN inputs (always produces NaN)
         if is_f32:
-            a_nan = _is_nan_f32(a_bits)
-            b_nan = _is_nan_f32(b_bits) if b_bits is not None else False
-            c_nan = _is_nan_f32(c_bits) if c_bits is not None else False
+            a_nan = isNaNF32UI(a_bits)
+            b_nan = isNaNF32UI(b_bits) if b_bits is not None else False
+            c_nan = isNaNF32UI(c_bits) if c_bits is not None else False
         else:
-            a_nan = _is_nan_f64(a_bits)
-            b_nan = _is_nan_f64(b_bits) if b_bits is not None else False
-            c_nan = _is_nan_f64(c_bits) if c_bits is not None else False
+            a_nan = isNaNF64UI(a_bits)
+            b_nan = isNaNF64UI(b_bits) if b_bits is not None else False
+            c_nan = isNaNF64UI(c_bits) if c_bits is not None else False
 
         if a_nan or b_nan or c_nan:
             # Propagate NaN
@@ -3941,10 +3814,10 @@ class ExecContext:
             )
         elif op == "div":
             if fb == 0.0:
-                flags |= FFLAG_DZ
+                flags |= RiscvISA.FFLAG_DZ
                 if fa == 0.0:
                     result = float("nan")  # 0/0 = NaN
-                    flags |= FFLAG_NV
+                    flags |= RiscvISA.FFLAG_NV
                 elif fa > 0:
                     result = float("inf")
                 else:
@@ -3957,7 +3830,7 @@ class ExecContext:
         elif op == "sqrt":
             if fa < 0.0:
                 result = float("nan")
-                flags |= FFLAG_NV
+                flags |= RiscvISA.FFLAG_NV
             else:
                 result = math.sqrt(fa)
                 flags = _detect_fp_exceptions(
@@ -3969,7 +3842,7 @@ class ExecContext:
                 result, a_bits, b_bits, "mul", is_f32
             )
             # FMA also has inexact flag
-            flags |= FFLAG_NX
+            flags |= RiscvISA.FFLAG_NX
 
         # Update fflags CSR
         if flags:
@@ -4304,55 +4177,6 @@ def get_new_vtype(old_vtype, new_vtype, elen=None):
 def get_new_vl(avl, vlmax, vtype, rd_bits=None, rs1_bits=None):
     """Get new vector length."""
     return VTYPE.get_new_vl(avl, vlmax, vtype, rd_bits, rs1_bits)
-
-
-# Additional MISCREG constants for generated code
-MISCREG_SENVCFG = 0x10A
-MISCREG_HSTATUS = 0x600
-MISCREG_VSEPC = 0x245
-MISCREG_JVT = 0x17
-MISCREG_FFLAGS_EXE = 0x001
-
-# Module-level aliases for vector CSRs (for imports)
-MISCREG_VL = 0xC20
-MISCREG_VTYPE = 0xC21
-MISCREG_VLENB = 0xC22
-MISCREG_PRV = 1
-MISCREG_ISA = 0
-MISCREG_STATUS = 2
-
-# Additional CSR constants for backward compatibility
-CSR_SSTATUS = 0x100
-CSR_SIE = 0x104
-CSR_STVEC = 0x105
-CSR_SSCRATCH = 0x140
-CSR_SEPC = 0x141
-CSR_SCAUSE = 0x142
-CSR_STVAL = 0x143
-CSR_SIP = 0x144
-CSR_SATP = 0x180
-CSR_MVENDORID = 0xF11
-CSR_MARCHID = 0xF12
-CSR_MIMPID = 0xF13
-CSR_MHARTID = 0xF14
-CSR_MSTATUS = 0x300
-CSR_MISA = 0x301
-CSR_MEDELEG = 0x302
-CSR_MIDELEG = 0x303
-CSR_MIE = 0x304
-CSR_MTVEC = 0x305
-CSR_MSCRATCH = 0x340
-CSR_MEPC = 0x341
-CSR_MCAUSE = 0x342
-CSR_MTVAL = 0x343
-CSR_MIP = 0x344
-CSR_MCOUNTEREN = 0x306
-CSR_PMPCFG0 = 0x3A0
-CSR_PMPADDR00 = 0x3B0
-CSR_MCYCLE = 0xB00
-CSR_MINSTRET = 0xB02
-CSR_VSTART = 0x008
-CSR_JVT = 0x017
 
 
 # Float conversion helpers

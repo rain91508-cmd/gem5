@@ -14,13 +14,6 @@ from pyisa.riscv.runtime import (
     bits_to_float, float_to_bits,
     bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,
     bits_to_float16, float16_to_bits,
-    MISCREG_VL, MISCREG_VTYPE, MISCREG_VLENB,
-    MISCREG_PRV, MISCREG_ISA, MISCREG_STATUS,
-    MISCREG_HSTATUS, MISCREG_SENVCFG,
-    MISCREG_SEPC, MISCREG_VSEPC,
-    MISCREG_MEPC, MISCREG_MNSTATUS, MISCREG_MNEPC,
-    MISCREG_NMIE, MISCREG_NMIP,
-    MISCREG_JVT, MISCREG_FFLAGS_EXE,
     # Bit manipulation functions (Zbb)
     clz32, clz64, ctz32, ctz64, popCount,
     # Division/remainder functions (M extension)
@@ -22314,15 +22307,15 @@ class Vsetvli(Instruction):
         rs1_bits = RS1(self.machInst)
         requested_vl = xc.get_int_reg(RS1(self.machInst))
         requested_vtype = ZIMM_VSETVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
@@ -22340,15 +22333,15 @@ class Vsetvl(Instruction):
         rs1_bits = RS1(self.machInst)
         requested_vl = xc.get_int_reg(RS1(self.machInst))
         requested_vtype = xc.get_int_reg(RS2(self.machInst))
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
@@ -22366,15 +22359,15 @@ class Vsetivli(Instruction):
         rs1_bits = -1
         requested_vl = UIMM_VSETIVLI(self.machInst)
         requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(MISCREG_VTYPE)
+        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(MISCREG_VL)
+        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
         xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(MISCREG_VL, new_vl)
-        xc.write_misc_reg(MISCREG_VTYPE, new_vtype_val)
+        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
 
