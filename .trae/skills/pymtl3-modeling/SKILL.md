@@ -1,0 +1,504 @@
+---
+name: pymtl3-modeling
+description: "\"PyMTL3硬件建模代码生成指南。用于生成RTL(寄存器传输级)、CL(周期级)、FL(功能级)三个抽象级别的硬件组件代码。 涵盖: Bits/BitStruct数据类型、Wire/InPort/OutPort信号、@update/@update_ff/@update_once装饰器、 CL/FL接口(CalleeIfcCL/CallerIfcCL/CalleeIfcFL/CallerIfcFL)、参数化组件(construct(s, nbits, ...))、跨层级桥接、仿真测试。 关键规则: 1) RTL用@update/@update_ff, CL混合@update_once(接口)+@update_ff(状态), FL无装饰器 2) RTL赋值<<=/@=, CL/FL用= 3) 跨层级手动桥接,无通用适配器 4) 参数化用construct(s, ...)而非__init__, 使用mk_bits(n)动态创建位宽 5) RTL可综合: +,-,*,&,|,^,~,<<,>>,concat,sext,zext; 禁止/,%,动态内存\""
+---
+
+# PyMTL3 代码生成指南
+
+## 核心规则
+
+```python
+from pymtl3 import *
+from pymtl3.stdlib.stream.ifcs import RecvIfcRTL, SendIfcRTL  # RTL接口
+
+class MyComp(Component):
+    def construct(s, param=default):
+        # 1. 端口 2. 内部信号 3. 子组件 4. 连接 5. 更新块
+```
+
+- 命名: 类`CamelCase`, 端口/信号`snake_case`, 使用`s`而非`self`
+- 端口命名: 用`in_`而非`in`(Python关键字)
+- 隐式端口: 所有组件都有`clk`和`reset`
+
+---
+
+## 抽象级别
+
+| 需求 | 级别 | 装饰器 | 赋值 | 接口 |
+|------|------|--------|------|------|
+| 可综合硬件 | RTL | @update, @update_ff | <<=, @= | RecvIfcRTL/SendIfcRTL |
+| 架构探索 | CL | @update_once, @update_ff | = | CalleeIfcCL/CallerIfcCL |
+| 算法验证 | FL | 无 | = | CalleeIfcFL/CallerIfcFL |
+
+### CL装饰器分工
+
+| 逻辑 | 装饰器 | 说明 |
+|------|--------|------|
+| 检查rdy()/调用method | @update_once | 接口逻辑,即时响应 |
+| 纯组合计算 | @update_once | 无状态 |
+| Buffer操作/计数器/FSM | @update_ff | 状态更新,时钟触发 |
+| reset处理 | @update_ff | 同步复位 |
+
+**关键区别**:
+- @update_once: 信号触发,可能多次执行/周期,用于组合逻辑,比@update快2-5x
+- @update_ff: 时钟触发,每周期一次,用于状态管理
+
+---
+
+## 数据类型
+
+### Bits
+- 预定义: `Bits1`-`Bits255`, `Bits384`, `Bits512`; 简写: `b1`-`b255`
+- 动态: `mk_bits(n)` 运行时位宽
+
+```python
+s.out @= s.a + s.b                    # 算术(模运算,结果宽度=max)
+s.out @= s.a & s.b | s.c              # 位运算
+s.is_eq @= s.a == s.b                 # 比较 → Bits1
+msb = s.data[31:24]                   # 切片 MSB:LSB
+s.out @= concat(s.a, s.b)            # 拼接
+s.out @= sext(s.a, 16)               # 符号扩展到16位
+s.out @= zext(s.a, 16)               # 零扩展
+```
+
+### BitStruct
+
+```python
+@bitstruct
+class Point:
+    x: Bits8
+    y: Bits8
+
+# 嵌套
+@bitstruct
+class Line:
+    start: Point
+    end: Point
+
+# 使用
+s.pt = Wire(Point)
+s.out @= Point(s.in_.x + 1, s.in_.y + 2)   # @update
+s.reg <<= Point(0, 0)                        # @update_ff
+pt.to_bits()           # → Bits
+Point.from_bits(bits)  # → Point
+```
+
+### Nested BitStruct
+
+```python
+@bitstruct
+class Line:
+    start: Point
+    end: Point
+
+@update
+def up_nested():
+    # 访问嵌套字段
+    mid_x = (s.in_line.start.x + s.in_line.end.x) >> 1
+    mid_y = (s.in_line.start.y + s.in_line.end.y) >> 1
+    s.out_mid @= Point(mid_x, mid_y)
+```
+
+---
+
+## 信号类型
+
+| 类型 | 声明 | @update | @update_ff | 用途 |
+|------|------|:-------:|:----------:|------|
+| Wire | Wire(BitsN) | @= | <<= | 内部信号(不暴露) |
+| InPort | InPort(BitsN) | 读 | 读 | 输入(只读) |
+| OutPort | OutPort(BitsN) | @= | <<= | 输出(可外部连接) |
+
+**Wire vs OutPort**: Wire内部使用; OutPort可被外部连接
+
+---
+
+## RTL建模
+
+### 更新块
+
+```python
+@update              # 组合逻辑 - 运行到收敛; 不能读s.reset
+def up_comb():
+    s.out @= s.in_ + 1           # 阻塞赋值
+
+@update_ff           # 时序逻辑 - 每周期一次; 唯一可读s.reset的地方
+def up_seq():
+    if s.reset:
+        s.reg <<= 0              # 非阻塞赋值
+    else:
+        s.reg <<= s.in_
+```
+
+### 连接
+
+```python
+s.sub.in_ //= s.in_port          # 信号到信号
+connect(s.recv, s.in_q.enq)      # 接口到接口
+```
+
+### 接口与队列
+
+```python
+s.recv = RecvIfcRTL(Bits128)     # .msg, .val, .rdy
+s.send = SendIfcRTL(Bits32)
+s.q = PipeQueueRTL(Bits32, num_entries=2)
+
+# 多接口
+class RouterRTL(Component):
+    def construct(s):
+        s.in_ = RecvIfcRTL(Bits32)
+        s.out0 = SendIfcRTL(Bits32)
+        s.out1 = SendIfcRTL(Bits32)
+
+# 接口数组
+s.in_ = [RecvIfcRTL(Bits32) for _ in range(n)]
+
+# 连接
+s.q.enq //= s.recv
+s.send //= s.q.deq
+```
+
+### 可综合约束
+
+**允许**: `+`, `-`, `*`, `&`, `|`, `^`, `~`, `<<`, `>>`, `==`/`!=`/`<`/`>`/`<=`/`>=`, `concat`, `sext`, `zext`, `reduce_and/or/xor`, `if-else`(无变量边界循环)
+
+**禁止**: `/`, `%`, 动态内存, Python变量边界循环
+
+### RTL模板
+
+```python
+class {Name}RTL(Component):
+    def construct(s, nbits={default}):
+        s.in_ = InPort(mk_bits(nbits))
+        s.out = OutPort(mk_bits(nbits))
+        
+        @update_ff
+        def up_seq():
+            if s.reset:
+                s.out <<= 0
+            else:
+                s.out <<= {logic}
+```
+
+### 参数化组件模板
+
+```python
+class {Name}(Component):
+    def construct(s, nbits=32, num_entries=8):
+        # 使用参数定义端口
+        s.in_ = InPort(mk_bits(nbits))
+        s.out = OutPort(mk_bits(nbits))
+        s.addr = InPort(mk_bits(max(1, (num_entries-1).bit_length())))
+        
+        # 使用参数创建信号数组
+        s.regs = [Wire(mk_bits(nbits)) for _ in range(num_entries)]
+        
+        # 参数用于比较时需转换为Bits类型
+        max_addr = mk_bits(s.addr.dtype.nbits)(num_entries - 1)
+        
+        @update_ff
+        def up_logic():
+            if s.reset:
+                for i in range(num_entries):
+                    s.regs[i] <<= 0
+            elif s.addr <= max_addr:
+                s.out <<= s.regs[s.addr]
+
+# 实例化
+dut = {Name}(nbits=16, num_entries=4)
+```
+
+---
+
+## CL建模
+
+### 接口
+
+```python
+s.recv = CalleeIfcCL(Type=Bits128)   # 被调用; Type=None支持Python对象
+s.send = CallerIfcCL(Type=Bits32)    # 调用他人
+
+# 多接口
+class ArbitratorCL(Component):
+    def construct(s):
+        s.recv0 = CalleeIfcCL(Type=Bits32)
+        s.recv1 = CalleeIfcCL(Type=Bits32)
+        s.send = CallerIfcCL(Type=Bits32)
+
+# 接口数组
+s.recv = [CalleeIfcCL(Type=Bits32) for _ in range(n)]
+
+# 队列连接
+s.in_q = PipeQueueCL(Type=Bits32, num_entries=2)
+s.in_q.enq //= s.recv
+
+# 必须检查rdy()
+@update_once
+def up_cl():
+    if s.in_q.deq.rdy() and s.send.rdy():
+        s.send(process(s.in_q.deq()))
+```
+
+### Python对象
+
+```python
+s.queue = []     # Python list - 用=赋值
+s.counter = 0    # Python int
+
+@update_ff
+def up_seq():
+    if s.reset: 
+        s.queue = []; s.counter = 0
+    else:
+        if s.queue: 
+            s.queue.pop(0)
+            s.counter += 1
+```
+
+**警告**: 非Bits类型不能转RTL; PyMTL3不能追踪Python对象内部 - 用@update_ff或@update_once而非@update
+
+### CL模板 (混合使用)
+
+```python
+class {Name}CL(Component):
+    def construct(s):
+        s.queue = []
+        s.send_en = False
+        
+        def {method}({args}):
+            return {result}
+        
+        def {method}_rdy():
+            return {condition}
+        
+        s.{ifc} = CalleeIfcCL(method={method}, rdy={method}_rdy)
+        
+        @update_once
+        def up_interface():
+            if s.{ifc}.rdy() and s.queue:
+                s.{ifc}()
+                s.send_en = True
+            else:
+                s.send_en = False
+        
+        @update_ff
+        def up_state():
+            if s.reset:
+                s.queue = []
+            elif s.send_en and s.queue:
+                s.queue.pop(0)
+```
+
+### CL纯组合模板
+
+```python
+class {Name}CL(Component):
+    def construct(s):
+        def {method}({args}):
+            {logic}
+            return {result}
+        
+        s.{ifc} = CalleeIfcCL(method={method})
+        # 纯组合只用@update_once,无需@update_ff
+```
+
+---
+
+## FL建模
+
+- 零延迟 - 立即执行,无需`sim_tick()`
+- 任意Python类型
+- 无需`rdy()`检查
+
+```python
+class AdderFL(Component):
+    def construct(s):
+        s.add = CalleeIfcFL(method=lambda a, b: a + b)
+
+dut = AdderFL()
+dut.elaborate()
+dut.apply(DefaultPassGroup())
+result = dut.add(10, 20)   # → 30
+```
+
+### 多FL接口
+
+```python
+class MemFL(Component):
+    def construct(s):
+        s.mem = {}
+        s.read = CalleeIfcFL(method=lambda a: s.mem.get(a, 0))
+        s.write = CalleeIfcFL(method=lambda a, v: s.mem.update({a: v}) or True)
+```
+
+### 连接FL组件
+
+```python
+class PipelineFL(Component):
+    def construct(s):
+        s.src = ProducerFL()
+        s.dst = ConsumerFL()
+        s.get = CallerIfcFL()
+        s.push = CallerIfcFL()
+        s.get //= s.src.produce
+        s.push //= s.dst.consume
+
+    @update_once
+    def up_pipe():
+        s.push(s.get())
+```
+
+### FL接口总结
+
+| 元素 | 语法 | 说明 |
+|------|------|------|
+| Callee | `s.p = CalleeIfcFL(method=func)` | method=关键字必需 |
+| Caller | `s.p = CallerIfcFL()` | 无函数参数 |
+| 连接 | `s.caller //= s.callee` | 用//=而非// |
+| 调用 | `result = dut.port(args)` | 如Python函数 |
+
+---
+
+## 跨层级连接
+
+**无通用CL2RTL_Adapter或RTL2CL_Adapter**
+
+| From | To | 方法 |
+|------|-----|------|
+| RTL | RTL | `s.a //= s.b` |
+| CL | CL | `s.a //= s.b` |
+| FL | FL | `s.a //= s.b` |
+| CL | RTL | 手动@update_once桥接 |
+| FL | CL | 手动桥接(检查rdy()) |
+
+### CL→RTL桥接
+
+```python
+@update_once
+def up_bridge():
+    if s.cl_src.gen.rdy():
+        s.rtl_dst.recv.msg @= s.cl_src.gen()
+        s.rtl_dst.recv.val @= 1
+    else:
+        s.rtl_dst.recv.val @= 0
+```
+
+---
+
+## 参数化与结构组合
+
+```python
+class RegFile(Component):
+    def construct(s, nbits=32, num_entries=8):
+        addr_bits = max(1, (num_entries - 1).bit_length())
+        s.addr = InPort(mk_bits(addr_bits))
+        s.regs = [Wire(mk_bits(nbits)) for _ in range(num_entries)]
+        
+        max_addr = mk_bits(addr_bits)(num_entries - 1)  # Bits与int比较需转换
+        
+        @update_ff
+        def up_rf():
+            if s.reset:
+                for i in range(num_entries): s.regs[i] <<= 0
+            elif s.addr <= max_addr:
+                s.out <<= s.regs[s.addr]
+
+# 结构连接
+class Top(Component):
+    def construct(s):
+        s.sub = SubComp()
+        s.sub.in_ //= s.in_
+        s.out //= s.sub.out
+```
+
+每组唯一参数生成独立Verilog模块(如`Adder__nbits_8`)
+
+---
+
+## 仿真与测试
+
+### 基本周期
+
+```python
+dut = MyComponent()
+dut.apply(DefaultPassGroup())
+dut.sim_reset()        # reset=1一周期,然后reset=0
+
+dut.in_ @= value       # tick前应用输入
+dut.sim_tick()         # 推进一周期(RTL/CL; FL无需tick)
+assert dut.out == expected
+```
+
+### 调试选项
+
+```python
+dut.apply(DefaultPassGroup(linetrace=True))       # 每周期线迹
+dut.apply(DefaultPassGroup(vcdwave="wave"))       # VCD波形
+dut.apply(DefaultPassGroup(textwave=True))        # 文本波形
+dut.print_textwave()                               # 仿真后打印
+
+# 自定义线迹
+class MyComp(Component):
+    def line_trace(s):
+        return f"{s.in_} > ({s.reg}) > {s.out}"
+```
+
+### Pytest模板
+
+```python
+def test_comp(cmdline_opts):
+    dut = config_model_with_cmdline_opts(MyComponent(), cmdline_opts)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    dut.in_ @= 0x01; dut.sim_tick()
+    assert dut.out == 0x02
+```
+
+---
+
+## 常见错误
+
+| # | 错误 | 修正 |
+|---|------|------|
+| 1 | CL方法在@update_ff中 | 用@update_once |
+| 2 | 在@update中读s.reset | 只在@update_ff中读 |
+| 3 | <<=/@=用于Python变量 | Python变量用= |
+| 4 | @update用于Python对象 | 用@update_ff或@update_once |
+| 5 | Bits与Python int直接比较 | 转换: `mk_bits(n)(value)` |
+| 6 | //而非//=连接FL | 用//= |
+| 7 | FL组件调用sim_tick() | FL零延迟,无需tick |
+| 8 | 跨层级直接//=连接 | 手动桥接 |
+| 9 | @update_ff输出延迟困惑 | @update_ff结果**下周期**可见 |
+| 10 | 有状态CL只用@update_once | 混合@update_once(接口)+@update_ff(状态) |
+
+### 错误详情
+
+**Bits vs int (错误5)**:
+```python
+# 错误
+if s.addr < num_entries: ...
+# 正确
+if s.addr <= mk_bits(addr_bits)(num_entries - 1): ...
+```
+
+**跨层级连接 (错误8)**:
+```python
+# 错误
+s.fl.out //= s.cl.in_
+# 正确 - 在@update_once中手动桥接
+```
+
+---
+
+## 快速参考
+
+| 方面 | RTL | CL | FL |
+|------|-----|-----|-----|
+| 装饰器 | @update, @update_ff | @update_once, @update_ff | 无 |
+| 赋值 | <<=, @= | = | = |
+| 接口 | RecvIfcRTL/SendIfcRTL | CalleeIfcCL/CallerIfcCL | CalleeIfcFL/CallerIfcFL |
+| 数据类型 | Bits | Bits + Python | 任意Python |
+| 时序 | 周期精确 | 周期近似 | 无定时 |
+| 可综合 | 是 | 否 | 否 |
+| 用途 | 实现 | 架构探索 | 算法验证 |
