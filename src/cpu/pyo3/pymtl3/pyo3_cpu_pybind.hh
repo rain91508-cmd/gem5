@@ -39,10 +39,28 @@ class PyO3CPUPyBindBridge
         bool error;
     };
 
+    struct TlbReq
+    {
+        uint64_t vaddr;
+        uint64_t size;
+        bool is_write;
+        bool is_fetch;
+    };
+
+    struct TlbResp
+    {
+        uint64_t paddr;
+        bool fault;
+        std::string fault_name;
+    };
+
     // Memory interface methods (called from PyMTL3)
     MemResp handleMemRequest(const MemReq &req);
     MemResp handleFunctionalMemRequest(const MemReq &req);
     bool memRequestReady() const;
+
+    // Address translation (called from PyMTL3 MMU component)
+    TlbResp translateAddress(const TlbReq &req);
 
     // Instruction fetch interface (placeholder)
     uint64_t fetchInstruction(uint64_t pc);

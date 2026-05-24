@@ -8,17 +8,19 @@ through pybind11 callbacks.
 
 import os
 import sys
+
 # Add pyisa paths before any imports
 _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
-_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+_pyisa_out_path = os.path.join(_pymtl3_dir, "pyisa", "out")
 if _pyisa_out_path not in sys.path:
     sys.path.insert(0, _pyisa_out_path)
 
 from pymtl3 import *
 
 from .pl2_cache import PyO3PL2CacheCL
+from .pyo3_mmu_cl import PyO3MMUCL
 from .simple_pipeline import SimplePipelineCL
 
 
@@ -28,35 +30,32 @@ class PyO3CPUCL(Component):
 
     This model provides:
     - SimplePipelineCL subcomponent for CPU pipeline
+    - PyO3MMUCL subcomponent for virtual-to-physical address translation
     - PyO3PL2CacheCL subcomponent for memory interface
     - Trace interface for checker CPU
-    - Connection between pipeline and memory
+    - Connection between pipeline, MMU, and memory
     """
 
     def construct(s, bridge=None):
-        """Initialize CPU CL model with pipeline and memory interface
-        
-        Args:
-            bridge: Gem5PyO3CPUBridge instance for gem5 memory access (optional)
-        """
-        # Simple pipeline CPU subcomponent (with bridge for gem5 memory access)
         s.core = SimplePipelineCL(bridge=bridge)
 
-        # Memory port subcomponent (L2 cache interface)
+        s.mmu = PyO3MMUCL(bridge=bridge)
+
         s.pl2 = PyO3PL2CacheCL()
 
-        # Connect pipeline instruction fetch to pl2
-        # Pipeline ifetch_request -> PL2 ifetch_request
-        s.core.ifetch_request //= s.pl2.ifetch_request
+        # Core → MMU (virtual address translation requests)
+        # MMU → Core (translation responses, via separate response interface)
+        s.core.mmu_ifetch_request //= s.mmu.ifetch_request
+        s.mmu.ifetch_response //= s.core.mmu_ifetch_response
 
-        # PL2 ifetch_response -> Pipeline ifetch_response
+        s.core.mmu_dmem_request //= s.mmu.dmem_request
+        s.mmu.dmem_response //= s.core.mmu_dmem_response
+
+        # Core → PL2 (physical address memory requests)
+        s.core.ifetch_request //= s.pl2.ifetch_request
         s.pl2.ifetch_response //= s.core.ifetch_response
 
-        # Connect pipeline data access to pl2
-        # Pipeline dmem_request -> PL2 dmem_request
         s.core.dmem_request //= s.pl2.dmem_request
-
-        # PL2 dmem_response -> Pipeline dmem_response
         s.pl2.dmem_response //= s.core.dmem_response
 
         # Trace interface - exposed for checker CPU connection

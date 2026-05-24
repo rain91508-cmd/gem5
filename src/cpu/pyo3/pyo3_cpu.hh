@@ -14,6 +14,13 @@ namespace gem5
 class PyO3CPU : public BaseCPU
 {
   public:
+    struct TranslateResult
+    {
+        uint64_t paddr;
+        bool fault;
+        std::string fault_name;
+    };
+
     PyO3CPU(const BasePyO3CPUParams &params);
     ~PyO3CPU();
 
@@ -65,9 +72,14 @@ class PyO3CPU : public BaseCPU
     pybind11::dict executeInstruction(uint64_t inst, uint64_t pc);
 
     // Send memory request from Python to gem5 memory system
-    // Returns true if request was sent successfully
+    // addr is expected to be a physical address (MMU translation done in
+    // Python)
     bool sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
                         uint64_t data, bool is_fetch = false);
+
+    // Translate a virtual address to physical using the MMU
+    TranslateResult translateAddress(uint64_t vaddr, uint64_t size,
+                                     bool is_write, bool is_fetch);
 
     // Send error response to pipeline (for MMU faults)
     void sendErrorResponseToPipeline(uint64_t addr, uint64_t size,

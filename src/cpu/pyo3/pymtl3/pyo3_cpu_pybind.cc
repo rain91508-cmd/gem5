@@ -22,6 +22,28 @@ PyO3CPUPyBindBridge::PyO3CPUPyBindBridge(PyO3CPU *_cpu) : cpu(_cpu)
 PyO3CPUPyBindBridge::~PyO3CPUPyBindBridge()
 {}
 
+PyO3CPUPyBindBridge::TlbResp
+PyO3CPUPyBindBridge::translateAddress(const TlbReq &req)
+{
+    TlbResp resp;
+    resp.paddr = req.vaddr;
+    resp.fault = false;
+    resp.fault_name = "";
+
+    if (cpu) {
+        PyO3CPU::TranslateResult result = cpu->translateAddress(
+            req.vaddr, req.size, req.is_write, req.is_fetch);
+        resp.paddr = result.paddr;
+        resp.fault = result.fault;
+        resp.fault_name = result.fault_name;
+    } else {
+        resp.fault = true;
+        resp.fault_name = "NoCPU";
+    }
+
+    return resp;
+}
+
 PyO3CPUPyBindBridge::MemResp
 PyO3CPUPyBindBridge::handleMemRequest(const MemReq &req)
 {
@@ -242,6 +264,22 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
         .def_readwrite("latency", &PyO3CPUPyBindBridge::MemResp::latency)
         .def_readwrite("error", &PyO3CPUPyBindBridge::MemResp::error);
 
+    // Bind TlbReq struct
+    pybind11::class_<PyO3CPUPyBindBridge::TlbReq>(m, "TlbReq")
+        .def(pybind11::init<>())
+        .def_readwrite("vaddr", &PyO3CPUPyBindBridge::TlbReq::vaddr)
+        .def_readwrite("size", &PyO3CPUPyBindBridge::TlbReq::size)
+        .def_readwrite("is_write", &PyO3CPUPyBindBridge::TlbReq::is_write)
+        .def_readwrite("is_fetch", &PyO3CPUPyBindBridge::TlbReq::is_fetch);
+
+    // Bind TlbResp struct
+    pybind11::class_<PyO3CPUPyBindBridge::TlbResp>(m, "TlbResp")
+        .def(pybind11::init<>())
+        .def_readwrite("paddr", &PyO3CPUPyBindBridge::TlbResp::paddr)
+        .def_readwrite("fault", &PyO3CPUPyBindBridge::TlbResp::fault)
+        .def_readwrite("fault_name",
+                       &PyO3CPUPyBindBridge::TlbResp::fault_name);
+
     // Bind PyO3CPUPyBindBridge class
     pybind11::class_<PyO3CPUPyBindBridge>(m, "PyO3CPUPyBindBridge")
         .def(pybind11::init<PyO3CPU *>())
@@ -249,6 +287,8 @@ pyo3_cpu_pybind_init(pybind11::module_ &m)
         .def("handle_functional_mem_request",
              &PyO3CPUPyBindBridge::handleFunctionalMemRequest,
              "Synchronous functional memory access for PyISA executor")
+        .def("translate_address", &PyO3CPUPyBindBridge::translateAddress,
+             "Translate virtual address to physical via MMU")
         .def("mem_request_ready", &PyO3CPUPyBindBridge::memRequestReady)
         .def("fetch_instruction", &PyO3CPUPyBindBridge::fetchInstruction)
         .def("fetch_ready", &PyO3CPUPyBindBridge::fetchReady)

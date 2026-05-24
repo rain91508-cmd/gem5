@@ -283,13 +283,85 @@ PyO3CPU::tick()
     }
 }
 
+PyO3CPU::TranslateResult
+PyO3CPU::translateAddress(uint64_t vaddr, uint64_t size, bool is_write,
+                          bool is_fetch)
+{
+    TranslateResult result;
+    result.paddr = vaddr;
+    result.fault = false;
+    result.fault_name = "";
+
+    if (threadContexts.size() == 0) {
+        return result;
+    }
+
+    ThreadContext *tc = threadContexts[0];
+    BaseMMU *mmu = tc->getMMUPtr();
+    if (!mmu) {
+        return result;
+    }
+
+    BaseMMU::Mode mode;
+    if (is_write) {
+        mode = BaseMMU::Write;
+    } else if (is_fetch) {
+        mode = BaseMMU::Execute;
+    } else {
+        mode = BaseMMU::Read;
+    }
+
+    Request::FlagsType flags = 0;
+    if (is_fetch) {
+        flags |= Request::INST_FETCH;
+    }
+
+    RequestorID req_id = is_fetch ? instRequestorId() : dataRequestorId();
+
+    RequestPtr req = std::make_shared<Request>();
+    req->taskId(taskId());
+    req->setContext(threadContexts[0]->contextId());
+    req->setVirt(vaddr, size, flags, req_id, vaddr);
+
+    Fault fault = mmu->translateAtomic(req, tc, mode);
+    if (fault != NoFault) {
+        DPRINTF(PyMTL3, "MMU translation failed: %s\n", fault->name());
+
+        if (!FullSystem) {
+            Process *p = tc->getProcessPtr();
+            bool handled = p->fixupFault(vaddr);
+            if (handled) {
+                DPRINTF(PyMTL3,
+                        "Page fault fixed for addr=%#x, "
+                        "retrying translation\n",
+                        vaddr);
+                fault = mmu->translateAtomic(req, tc, mode);
+            }
+        }
+
+        if (fault != NoFault) {
+            DPRINTF(PyMTL3, "MMU translation still failed after fixup: %s\n",
+                    fault->name());
+            result.fault = true;
+            result.fault_name = fault->name();
+            return result;
+        }
+    }
+
+    result.paddr = req->getPaddr();
+    DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n", vaddr,
+            result.paddr);
+    return result;
+}
+
 bool
 PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
                         uint64_t data, bool is_fetch)
 {
     DPRINTF(PyMTL3,
-            "Sending memory request: addr=%#x, size=%lu, is_write=%d, "
-            "is_fetch=%d\n", addr, size, is_write, is_fetch);
+            "Sending memory request: paddr=%#x, size=%lu, is_write=%d, "
+            "is_fetch=%d\n",
+            addr, size, is_write, is_fetch);
 
     Request::FlagsType flags = 0;
     if (is_fetch) {
@@ -305,57 +377,10 @@ PyO3CPU::sendMemRequest(uint64_t addr, uint64_t size, bool is_write,
     }
 
     req->setVirt(addr, size, flags, req_id, addr);
+    req->setPaddr(addr);
 
-    Fault fault = NoFault;
-    if (threadContexts.size() > 0) {
-        ThreadContext *tc = threadContexts[0];
-        BaseMMU *mmu = tc->getMMUPtr();
-        if (mmu) {
-            BaseMMU::Mode mode;
-            if (is_write) {
-                mode = BaseMMU::Write;
-            } else if (is_fetch) {
-                mode = BaseMMU::Execute;
-            } else {
-                mode = BaseMMU::Read;
-            }
-
-            fault = mmu->translateAtomic(req, tc, mode);
-            if (fault != NoFault) {
-                DPRINTF(PyMTL3, "MMU translation failed: %s\n",
-                        fault->name());
-
-                if (!FullSystem) {
-                    Process *p = tc->getProcessPtr();
-                    bool handled = p->fixupFault(addr);
-                    if (handled) {
-                        DPRINTF(PyMTL3,
-                                "Page fault fixed for addr=%#x, "
-                                "retrying translation\n", addr);
-                        fault = mmu->translateAtomic(req, tc, mode);
-                    }
-                }
-
-                if (fault != NoFault) {
-                    DPRINTF(PyMTL3,
-                            "MMU translation still failed after fixup: %s\n",
-                            fault->name());
-                    sendErrorResponseToPipeline(addr, size, fault->name());
-                    return true;
-                }
-            }
-
-            DPRINTF(PyMTL3, "MMU translated: vaddr=%#x -> paddr=%#x\n",
-                    addr, req->getPaddr());
-        } else {
-            req->setPaddr(addr);
-        }
-    } else {
-        req->setPaddr(addr);
-    }
-
-    DPRINTF(PyMTL3, "Request created: vaddr=%#x, paddr=%#x, size=%u\n",
-            req->getVaddr(), req->getPaddr(), req->getSize());
+    DPRINTF(PyMTL3, "Request created: paddr=%#x, size=%u\n", req->getPaddr(),
+            req->getSize());
 
     // Create a packet
     MemCmd cmd = is_write ? MemCmd::WriteReq : MemCmd::ReadReq;
