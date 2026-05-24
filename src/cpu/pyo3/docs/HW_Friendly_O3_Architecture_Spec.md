@@ -55,7 +55,7 @@ signals to redirect the frontend.
 
 ### 2.2 FTQ — Fetch Target Queue
 **Function:** Per-thread queue holding predicted fetch targets (start PC, end PC,
-predicted target, branch flags). Decouples branch prediction from instruction
+predicted target, branch flags). Decouples branch prediction from instruction 
 fetch. Supports squash, lock, and invalidate operations.
 
 ### 2.3 Fetch
@@ -92,9 +92,7 @@ rename history for squash/commit recovery. Handles serializing instructions.
   - **Barriers** (read/write) → IQ only (via `instQueue.insertBarrier()`).
   - **Non-speculative non-memory ops** → IQ non-speculative
     (via `instQueue.insertNonSpec()`).
-  - **NOPs** → Bypass IQ insertion but register as producers in the IQ
-    dependency graph (via `instQueue.recordProducer()`), since NOPs can have
-    destination registers that consumers depend on.
+  - **NOPs** → Bypass IQ insertion. `instQueue.recordProducer()` is called as a safety measure, but in practice gem5 NOPs have `numDestRegs() == 0`, so the `addToProducers()` loop ([inst_queue.cc:1509](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1509)) never executes — the call is effectively a no-op. NOPs are marked issued/executed/can-commit immediately at dispatch, and since they bypass IQ insertion (`add_to_iq = false` at [iew.cc:1062](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1062)), they never go through the `writebackInsts()` path that calls `wakeDependents()` and `scoreboard->setReg()`.
   ROB entries are allocated by the Commit stage (see Section 3.3.12), which
   reads renamed instructions from the same `rename_to_iew` pipeline that feeds
   IEW — **not** from the `iew_to_commit` interface (which only carries
@@ -221,19 +219,22 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > **HW Design Note:** In gem5, `FetchTarget::bpuHistory` is a
 > `BPredUnit::PredictorHistory*` — a pointer to a struct
 > ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363))
-> containing branch predictor metadata: direction predictions (`predTaken`,
-> `condPred`), BTB hit info (`btbHit`, `targetProvider`), actual resolution
-> outcomes (`actuallyTaken`, `mispredict`), the predicted target
-> (`std::unique_ptr<PCStateBase> target`), and opaque pointers to
-> sub-predictor state (`bpHistory`, `indirectHistory`, `rasHistory`). It is
-> a plain struct with **no** linked-list pointers (`next`/`prev`); the BPU
-> manages `PredictorHistory` objects in its own internal container. It is
-> **not** a simple fixed-width history register. The `HistWidth`
-> signal above is a simplification. A hardware implementation must decide how
-> to encode this state: options include (1) reconstructing from the BPU's
-> internal speculative history per FT entry, (2) encoding as a variable-length
-> structure in the FTQ, or (3) keeping the history in the BPU itself with the
-> FTQ entry carrying only an anchor/index pointer.
+> containing branch predictor metadata. Key prediction-related fields include
+> direction predictions (`predTaken`, `condPred`), BTB hit info (`btbHit`,
+> `targetProvider`), actual resolution outcomes (`actuallyTaken`,
+> `mispredict`), the predicted target (`std::unique_ptr<PCStateBase> target`),
+> and opaque pointers to sub-predictor state (`bpHistory`, `indirectHistory`,
+> `rasHistory`). Additional fields include instruction identity (`seqNum`,
+> `tid`, `pc`, `inst`), branch classification (`type`, `call`, `uncond`), and
+> a `resteered` flag indicating whether the branch was redirected by a
+> different predictor. It is a plain struct with **no** linked-list pointers
+> (`next`/`prev`); the BPU manages `PredictorHistory` objects in its own
+> internal container. It is **not** a simple fixed-width history register.
+> The `HistWidth` signal above is a simplification. A hardware implementation
+> must decide how to encode this state: options include (1) reconstructing
+> from the BPU's internal speculative history per FT entry, (2) encoding as a
+> variable-length structure in the FTQ, or (3) keeping the history in the BPU
+> itself with the FTQ entry carrying only an anchor/index pointer.
 
 #### 3.1.2 FTQ → Fetch: `ftq_to_fetch`
 | Signal | Width | Description |
@@ -340,6 +341,16 @@ signals are direct members of `TimeStruct` (not nested), and squash/free-entries
 broadcast from `CommitComm` / `IewComm`. Below we organize signals by consumer stage
 with annotations showing their gem5 origin.
 
+> **HW Design Note:** There is a design asymmetry in gem5's `TimeStruct`
+> block signal nesting:
+> - **Fetch:** block/squash signals are nested inside `FetchComm`
+>   ([comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121)):
+>   `fetchInfo[tid].block`, `fetchInfo[tid].squash`
+> - **Decode/Rename/IEW:** `decodeBlock[]`, `renameBlock[]`, `iewBlock[]` are
+>   flat `TimeStruct` members
+>   ([comm.hh:233-238](file:///home/cp/gem5/src/cpu/o3/comm.hh#L233-L238)).
+> A hardware implementation should normalize this to a consistent convention.
+
 #### 3.2.1 `backward_control`
 
 **Fetch section** (consumed by BAC/Fetch, sourced from `FetchComm.block/squash/nextPC`
@@ -347,7 +358,7 @@ and various `CommitComm` fields):
 
 | Signal | Width | Description | gem5 Origin |
 |--------|-------|-------------|-------------|
-| `bc_fetch_block[MaxThreads]` | MaxThreads | Block fetch for this thread | `FetchComm.block` |
+| `bc_fetch_block[MaxThreads]` | MaxThreads | Block fetch for this thread (**unused in gem5**: field declared but never written or read) | `FetchComm.block` |
 | `bc_fetch_squash[MaxThreads]` | MaxThreads | Squash and redirect frontend | `FetchComm.squash` |
 | `bc_fetch_next_pc[MaxThreads]` | AddrWidth | New PC after squash/redirect (from BAC redirect) | `FetchComm.nextPC` |
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after mispredict/squash. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW. | `CommitComm.pc` (*F) |
@@ -554,6 +565,15 @@ locally within the IQ:
   register has become ready between dispatch and IQ insertion, the consumer
   is immediately marked ready instead of being added to the dependency graph
   ([inst_queue.cc:L1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1475)).
+
+> **ISA Note:** Both the main Scoreboard and the IQ internal scoreboard
+> respect `isAlwaysReady()` semantics, which can be overridden per-ISA. On
+> ARM, certain `MiscRegClass` registers (e.g., NZCV condition flags) are
+> **non-serializing** (`isAlwaysReady() == false`) despite being in a
+> non-renameable register class. These registers are tracked in the scoreboard
+> and dependency graph like renameable registers. A hardware implementation
+> must ensure the scoreboard logic correctly handles the ISA-specific
+> `isAlwaysReady()` classification.
 
 For the hardware-friendly design, this internal scoreboard is updated by
 **two independent sources**:
@@ -1168,7 +1188,9 @@ Source: [free_list.hh:L162](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L162)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `fl_alloc_req_valid` | 1 | Request physical register allocation |
-| `fl_alloc_reg_class` | RegClassWidth | Register class (Int, Float, Vec, VecElem, VecPred, Mat, CC, Misc) |
+| `fl_alloc_reg_class` | RegClassWidth | Register class (Int, Float, Vec, VecElem, VecPred, Mat, CC) |
+
+> **Note:** `MiscRegClass` is **not** a valid value for `fl_alloc_reg_class`. The `UnifiedFreeList::freeLists` array is declared as `std::array<SimpleFreeList, CCRegClass + 1>` ([free_list.hh:132](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L132)), which covers indices 0 through `CCRegClass` only. `MiscRegClass` (value 7) is beyond this range — accessing `freeLists[MiscRegClass]` would be an out-of-bounds access. Furthermore, `MiscRegClass` is non-renameable ([reg_class.hh:143](file:///home/cp/gem5/src/cpu/reg_class.hh#L143)) and uses a fixed architectural-to-physical mapping, so FreeList allocation is never needed for misc registers.
 
 **Response (FreeList → Rename):**
 
@@ -1315,11 +1337,9 @@ Source: [inst_queue.hh:L285](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L285)
 
 Source: [inst_queue.hh:L307](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L307)
 
-Used for NOPs that bypass IQ insertion but have destination registers that
-consumers may depend on. The instruction is **not** inserted into the IQ
-scheduler; only its producer entry is registered in the dependency graph so
-that dependent instructions can be woken when the NOP "completes" (NOPs are
-marked issued/executed/can-commit immediately at dispatch — see Section 2.6).
+Used for NOPs that bypass IQ insertion. Calls `addToProducers()` ([inst_queue.cc:1500](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1500)), which iterates over `numDestRegs()`. In practice, gem5 NOPs have `numDestRegs() == 0`, so the loop never executes — this call is effectively a no-op (a safety measure). NOPs are marked issued/executed/can-commit immediately at dispatch (see Section 2.6) and never go through the writeback path, so they never trigger `wakeDependents()` or `scoreboard->setReg()`.
+
+> **Note:** If a NOP-like instruction with destination registers (`numDestRegs() > 0`) were introduced, the current dispatch bypass path would need modification — the instruction would need to go through the writeback path to call `wakeDependents()` and `scoreboard->setReg()`, otherwise any consumer waiting on the NOP's destination register would deadlock.
 
 **Request (IEW/Dispatch → IQ):**
 
@@ -1661,8 +1681,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
    follows: non-memory ops → IQ; loads → LSQ + IQ; stores → LSQ + IQ
    (store conditionals → LSQ + IQ non-speculative); atomics → LSQ (as stores)
    + IQ non-speculative; barriers → IQ (via insertBarrier); non-speculative
-   non-memory ops → IQ non-speculative; NOPs register as producers in the
-   IQ dependency graph but bypass IQ scheduling insertion.
+   non-memory ops → IQ non-speculative; NOPs call `recordProducer()` (effectively a no-op, see Section 2.6) but bypass IQ scheduling insertion.
 
 6. **Commit (ROB Insertion)** reads the `rename_to_commit` instruction stream
    (the same Rename→IEW pipeline that feeds dispatch; see Section 3.1.6). It
