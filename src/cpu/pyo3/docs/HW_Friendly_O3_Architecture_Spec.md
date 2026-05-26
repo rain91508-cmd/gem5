@@ -55,7 +55,7 @@ signals to redirect the frontend.
 
 ### 2.2 FTQ — Fetch Target Queue
 **Function:** Per-thread queue holding predicted fetch targets (start PC, end PC,
-predicted target, branch flags). Decouples branch prediction from instruction 
+predicted target, branch flags). Decouples branch prediction from instruction
 fetch. Supports squash, lock, and invalidate operations.
 
 ### 2.3 Fetch
@@ -143,13 +143,20 @@ recovery (`setReg`) for all squashed registers — although renameable registers
 are unreachable until recycled (so the set is redundant for them), the code
 unconditionally calls `setReg` for every squashed register.
 `setReg()` internally short-circuits for `isAlwaysReady()` registers
-([scoreboard.hh:114-117](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L114-L117)),
+([scoreboard.hh:114-119](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L114-L119)),
 so the squash recovery `setReg` call has **no effect** on serializing
 fixed-mapping registers (the default for `MiscRegClass` — e.g., most control
 registers on x86/RISC-V). The call only meaningfully affects **non-serializing
-fixed-mapping registers** (e.g., ARM condition flags like NZCV, where
-`isAlwaysReady()` returns `false` despite belonging to `MiscRegClass`; see
-[ARM serializing() override](file:///home/cp/gem5/src/arch/arm/regs/misc_info.hh#L595-L599)).
+fixed-mapping registers** (e.g., ARM read-only ID registers like `ID_PFR0_EL1`,
+where `isAlwaysReady()` returns `false` despite belonging to `MiscRegClass`;
+see [ARM serializing() override](file:///home/cp/gem5/src/arch/arm/regs/misc_info.hh#L595-L599)
+and ID register `.serializing(false)` declarations at
+[misc.cc:5573+](file:///home/cp/gem5/src/arch/arm/regs/misc.cc#L5573)).
+Note that ARM condition flags like NZCV are **not** an example of this — NZCV
+retains the default `serializing(true)` set by the `MiscRegLUTEntryInitializer`
+([misc_info.hh:574](file:///home/cp/gem5/src/arch/arm/regs/misc_info.hh#L574)),
+so `isAlwaysReady()` returns `true` for NZCV and the squash recovery `setReg`
+call has no effect on it.
 For renameable registers, the `setReg` call is technically redundant since the
 physical register is unreachable until recycled (it will be marked busy on next
 allocation anyway).
@@ -378,8 +385,8 @@ and various `CommitComm` fields):
 > **Note on `doneSeqNum` consumers:** The gem5 code's own annotation at
 > [comm.hh:202](file:///home/cp/gem5/src/cpu/o3/comm.hh#L202) says
 > `// *F, I` (omitting Rename), but Rename **does** consume `doneSeqNum`:
-> at [rename.cc:458](file:///home/cp/gem5/src/cpu/o3/rename.cc#L458) for
-> `removeFromHistory()` → `freeList->addReg()` register reclamation, and at
+> at [rename.cc:462](file:///home/cp/gem5/src/cpu/o3/rename.cc#L462) for
+`removeFromHistory()` → `freeList->addReg()` register reclamation, and at
 > [rename.cc:1363](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1363) for
 > squash sequencing. The `(*F, R, I)` annotation above is therefore more
 > accurate than the code's own annotation.
@@ -568,9 +575,11 @@ locally within the IQ:
 
 > **ISA Note:** Both the main Scoreboard and the IQ internal scoreboard
 > respect `isAlwaysReady()` semantics, which can be overridden per-ISA. On
-> ARM, certain `MiscRegClass` registers (e.g., NZCV condition flags) are
-> **non-serializing** (`isAlwaysReady() == false`) despite being in a
-> non-renameable register class. These registers are tracked in the scoreboard
+> ARM, certain `MiscRegClass` registers (e.g., read-only ID registers like
+> `ID_PFR0_EL1`) are **non-serializing** (`isAlwaysReady() == false`) despite
+> being in a non-renameable register class (see `.serializing(false)`
+> declarations at [misc.cc:5573+](file:///home/cp/gem5/src/arch/arm/regs/misc.cc#L5573)).
+> These registers are tracked in the scoreboard
 > and dependency graph like renameable registers. A hardware implementation
 > must ensure the scoreboard logic correctly handles the ISA-specific
 > `isAlwaysReady()` classification.
@@ -1132,7 +1141,7 @@ RenameMap update.
 
 #### `renameMap->lookup(arch_reg)` → returns `phys_reg`
 
-Source: [rename_map.hh:L122](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L122)
+Source: [rename_map.hh:L121](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L121)
 
 **Request (Rename → RenameMap):**
 
@@ -1260,7 +1269,7 @@ Source: [scoreboard.hh:L112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112)
 
 #### `scoreboard->getReg(phys_reg)` → returns `bool`
 
-Source: [scoreboard.hh:L94](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L94). Called by Rename (source readiness check). The IQ uses its own internal scoreboard (see Section 3.3.6) rather than querying the main Scoreboard.
+Source: [scoreboard.hh:L95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95). Called by Rename (source readiness check). The IQ uses its own internal scoreboard (see Section 3.3.6) rather than querying the main Scoreboard.
 
 **Request (Stage → Scoreboard):**
 
