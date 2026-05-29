@@ -1,0 +1,201 @@
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
+from ..params import O3Params as P
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u48,
+    _u64,
+)
+
+
+@dataclass
+class CommitToROBReq:
+    """Commit → ROB request (Section 3.3.12)"""
+
+    rob_read_head_req: bool = False
+    rob_read_head_thread: int = 0
+    rob_retire_req: bool = False
+    rob_retire_thread: int = 0
+    rob_squash_req: bool = False
+    rob_squash_seqnum: int = 0
+    rob_squash_thread: int = 0
+    rob_find_req: bool = False
+    rob_find_thread: int = 0
+    rob_find_seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rob_read_head_req": bool(self.rob_read_head_req),
+            "rob_read_head_thread": self.rob_read_head_thread,
+            "rob_retire_req": bool(self.rob_retire_req),
+            "rob_retire_thread": self.rob_retire_thread,
+            "rob_squash_req": bool(self.rob_squash_req),
+            "rob_squash_seqnum": _u48(self.rob_squash_seqnum),
+            "rob_squash_thread": self.rob_squash_thread,
+            "rob_find_req": bool(self.rob_find_req),
+            "rob_find_thread": self.rob_find_thread,
+            "rob_find_seqnum": _u48(self.rob_find_seqnum),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CommitToROBReq":
+        return cls(
+            rob_read_head_req=d.get("rob_read_head_req", False),
+            rob_read_head_thread=d.get("rob_read_head_thread", 0),
+            rob_retire_req=d.get("rob_retire_req", False),
+            rob_retire_thread=d.get("rob_retire_thread", 0),
+            rob_squash_req=d.get("rob_squash_req", False),
+            rob_squash_seqnum=d.get("rob_squash_seqnum", 0),
+            rob_squash_thread=d.get("rob_squash_thread", 0),
+            rob_find_req=d.get("rob_find_req", False),
+            rob_find_thread=d.get("rob_find_thread", 0),
+            rob_find_seqnum=d.get("rob_find_seqnum", 0),
+        )
+
+
+@dataclass
+class ROBHeadInst:
+    """ROB head instruction fields (Section 3.4.15)"""
+
+    robhi_seqnum: int = 0
+    robhi_tid: int = 0
+    robhi_pc: int = 0
+    robhi_fault: FaultInfo = field(default_factory=FaultInfo)
+    robhi_can_commit: bool = False
+    robhi_num_dests: int = 0
+    robhi_flat_dest_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxDestRegs
+    )
+    robhi_phys_dest_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )
+    robhi_prev_phys_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )
+    robhi_is_store: bool = False
+    robhi_num_misc_dests: int = 0
+    robhi_dest_misc_reg_idx: List[int] = field(
+        default_factory=lambda: [0] * P.MaxMiscRegs
+    )
+    robhi_dest_misc_reg_val: List[int] = field(
+        default_factory=lambda: [0] * P.MaxMiscRegs
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "robhi_seqnum": _u48(self.robhi_seqnum),
+            "robhi_tid": self.robhi_tid,
+            "robhi_pc": _u64(self.robhi_pc),
+            "robhi_fault": self.robhi_fault.to_dict(),
+            "robhi_can_commit": bool(self.robhi_can_commit),
+            "robhi_num_dests": self.robhi_num_dests,
+            "robhi_flat_dest_reg": [
+                r.to_dict() for r in self.robhi_flat_dest_reg
+            ],
+            "robhi_phys_dest_reg": [
+                r.to_dict() for r in self.robhi_phys_dest_reg
+            ],
+            "robhi_prev_phys_reg": [
+                r.to_dict() for r in self.robhi_prev_phys_reg
+            ],
+            "robhi_is_store": bool(self.robhi_is_store),
+            "robhi_num_misc_dests": self.robhi_num_misc_dests,
+            "robhi_dest_misc_reg_idx": self.robhi_dest_misc_reg_idx,
+            "robhi_dest_misc_reg_val": [
+                _u64(v) for v in self.robhi_dest_misc_reg_val
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBHeadInst":
+        return cls(
+            robhi_seqnum=d.get("robhi_seqnum", 0),
+            robhi_tid=d.get("robhi_tid", 0),
+            robhi_pc=d.get("robhi_pc", 0),
+            robhi_fault=FaultInfo.from_dict(
+                d.get("robhi_fault", FaultInfo().to_dict())
+            ),
+            robhi_can_commit=d.get("robhi_can_commit", False),
+            robhi_num_dests=d.get("robhi_num_dests", 0),
+            robhi_flat_dest_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "robhi_flat_dest_reg", [RegId().to_dict()] * P.MaxDestRegs
+                )
+            ],
+            robhi_phys_dest_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "robhi_phys_dest_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            robhi_prev_phys_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "robhi_prev_phys_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            robhi_is_store=d.get("robhi_is_store", False),
+            robhi_num_misc_dests=d.get("robhi_num_misc_dests", 0),
+            robhi_dest_misc_reg_idx=d.get(
+                "robhi_dest_misc_reg_idx", [0] * P.MaxMiscRegs
+            ),
+            robhi_dest_misc_reg_val=d.get(
+                "robhi_dest_misc_reg_val", [0] * P.MaxMiscRegs
+            ),
+        )
+
+
+@dataclass
+class ROBToCommitResp:
+    """ROB → Commit response (Section 3.3.12)"""
+
+    rob_head_inst: ROBHeadInst = field(default_factory=ROBHeadInst)
+    rob_head_ready: bool = False
+    rob_head_valid: bool = False
+    rob_retire_ack: bool = False
+    rob_squash_ack: bool = False
+    rob_find_inst: ROBHeadInst = field(default_factory=ROBHeadInst)
+    rob_can_commit: bool = False
+    rob_free_entries: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rob_head_inst": self.rob_head_inst.to_dict(),
+            "rob_head_ready": bool(self.rob_head_ready),
+            "rob_head_valid": bool(self.rob_head_valid),
+            "rob_retire_ack": bool(self.rob_retire_ack),
+            "rob_squash_ack": bool(self.rob_squash_ack),
+            "rob_find_inst": self.rob_find_inst.to_dict(),
+            "rob_can_commit": bool(self.rob_can_commit),
+            "rob_free_entries": self.rob_free_entries,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBToCommitResp":
+        return cls(
+            rob_head_inst=ROBHeadInst.from_dict(
+                d.get("rob_head_inst", ROBHeadInst().to_dict())
+            ),
+            rob_head_ready=d.get("rob_head_ready", False),
+            rob_head_valid=d.get("rob_head_valid", False),
+            rob_retire_ack=d.get("rob_retire_ack", False),
+            rob_squash_ack=d.get("rob_squash_ack", False),
+            rob_find_inst=ROBHeadInst.from_dict(
+                d.get("rob_find_inst", ROBHeadInst().to_dict())
+            ),
+            rob_can_commit=d.get("rob_can_commit", False),
+            rob_free_entries=d.get("rob_free_entries", 0),
+        )

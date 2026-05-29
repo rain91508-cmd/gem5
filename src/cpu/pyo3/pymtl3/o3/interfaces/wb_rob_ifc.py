@@ -1,0 +1,141 @@
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
+from ..params import O3Params as P
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u48,
+    _u64,
+)
+
+
+@dataclass
+class WBToROBUpdate:
+    """WB → ROB update (Section 3.3.22)"""
+
+    wb_rob_update_valid: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxWidth
+    )
+    wb_rob_update_seqnum: List[int] = field(
+        default_factory=lambda: [0] * P.MaxWidth
+    )
+    wb_rob_update_dest_reg: List[List[PhysRegId]] = field(
+        default_factory=lambda: [
+            [PhysRegId()] * P.MaxDestRegs for _ in range(P.MaxWidth)
+        ]
+    )
+    wb_rob_update_result: List[List[int]] = field(
+        default_factory=lambda: [
+            [0] * P.MaxDestRegs for _ in range(P.MaxWidth)
+        ]
+    )
+    wb_rob_update_fault: List[FaultInfo] = field(
+        default_factory=lambda: [FaultInfo() for _ in range(P.MaxWidth)]
+    )
+    wb_rob_update_set_completed: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxWidth
+    )
+    wb_rob_update_set_can_commit: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxWidth
+    )
+    wb_rob_update_branch_taken: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxWidth
+    )
+    wb_rob_update_branch_mispredict: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxWidth
+    )
+    wb_rob_update_effective_addr: List[int] = field(
+        default_factory=lambda: [0] * P.MaxWidth
+    )
+    wb_rob_update_size: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "wb_rob_update_valid": [bool(v) for v in self.wb_rob_update_valid],
+            "wb_rob_update_seqnum": [
+                _u48(v) for v in self.wb_rob_update_seqnum
+            ],
+            "wb_rob_update_dest_reg": [
+                [r.to_dict() for r in regs]
+                for regs in self.wb_rob_update_dest_reg
+            ],
+            "wb_rob_update_result": [
+                [_u64(v) for v in row] for row in self.wb_rob_update_result
+            ],
+            "wb_rob_update_fault": [
+                f.to_dict() for f in self.wb_rob_update_fault
+            ],
+            "wb_rob_update_set_completed": [
+                bool(v) for v in self.wb_rob_update_set_completed
+            ],
+            "wb_rob_update_set_can_commit": [
+                bool(v) for v in self.wb_rob_update_set_can_commit
+            ],
+            "wb_rob_update_branch_taken": [
+                bool(v) for v in self.wb_rob_update_branch_taken
+            ],
+            "wb_rob_update_branch_mispredict": [
+                bool(v) for v in self.wb_rob_update_branch_mispredict
+            ],
+            "wb_rob_update_effective_addr": [
+                _u64(v) for v in self.wb_rob_update_effective_addr
+            ],
+            "wb_rob_update_size": self.wb_rob_update_size,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "WBToROBUpdate":
+        return cls(
+            wb_rob_update_valid=d.get(
+                "wb_rob_update_valid", [False] * P.MaxWidth
+            ),
+            wb_rob_update_seqnum=d.get(
+                "wb_rob_update_seqnum", [0] * P.MaxWidth
+            ),
+            wb_rob_update_dest_reg=[
+                [PhysRegId.from_dict(r) for r in regs]
+                for regs in d.get(
+                    "wb_rob_update_dest_reg",
+                    [
+                        [PhysRegId().to_dict()] * P.MaxDestRegs
+                        for _ in range(P.MaxWidth)
+                    ],
+                )
+            ],
+            wb_rob_update_result=d.get(
+                "wb_rob_update_result",
+                [[0] * P.MaxDestRegs for _ in range(P.MaxWidth)],
+            ),
+            wb_rob_update_fault=[
+                FaultInfo.from_dict(f)
+                for f in d.get(
+                    "wb_rob_update_fault",
+                    [FaultInfo().to_dict() for _ in range(P.MaxWidth)],
+                )
+            ],
+            wb_rob_update_set_completed=d.get(
+                "wb_rob_update_set_completed", [False] * P.MaxWidth
+            ),
+            wb_rob_update_set_can_commit=d.get(
+                "wb_rob_update_set_can_commit", [False] * P.MaxWidth
+            ),
+            wb_rob_update_branch_taken=d.get(
+                "wb_rob_update_branch_taken", [False] * P.MaxWidth
+            ),
+            wb_rob_update_branch_mispredict=d.get(
+                "wb_rob_update_branch_mispredict", [False] * P.MaxWidth
+            ),
+            wb_rob_update_effective_addr=d.get(
+                "wb_rob_update_effective_addr", [0] * P.MaxWidth
+            ),
+            wb_rob_update_size=d.get("wb_rob_update_size", 0),
+        )

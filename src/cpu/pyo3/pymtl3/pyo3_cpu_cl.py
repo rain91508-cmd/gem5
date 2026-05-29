@@ -19,6 +19,7 @@ if _pyisa_out_path not in sys.path:
 
 from pymtl3 import *
 
+from .o3 import O3CoreCL
 from .pl2_cache import PyO3PL2CacheCL
 from .pyo3_mmu_cl import PyO3MMUCL
 from .simple_pipeline import SimplePipelineCL
@@ -36,8 +37,11 @@ class PyO3CPUCL(Component):
     - Connection between pipeline, MMU, and memory
     """
 
-    def construct(s, bridge=None):
-        s.core = SimplePipelineCL(bridge=bridge)
+    def construct(s, bridge=None, use_o3=False):
+        if use_o3:
+            s.core = O3CoreCL(bridge=bridge)
+        else:
+            s.core = SimplePipelineCL(bridge=bridge)
 
         s.mmu = PyO3MMUCL(bridge=bridge)
 

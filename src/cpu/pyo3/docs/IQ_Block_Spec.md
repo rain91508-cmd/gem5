@@ -1,0 +1,597 @@
+# IQ — Instruction Queue: Block-Level Specification
+
+## 1. Block Overview
+
+The Instruction Queue (IQ) sits between the Dispatch (within IEW) and Execute stages of the O3 pipeline. It is the **scheduling engine** of the out-of-order core: every instruction that has been renamed and dispatched enters the IQ, which tracks operand dependencies, wakes consumers when producers complete, selects the oldest ready instructions per operation class, allocates functional units, and issues instructions to Execute.
+
+**Primary responsibilities:**
+
+1. **Dependency tracking** — Maintain a producer-consumer dependency graph keyed by physical register. When a producer completes, the IQ walks the graph to wake all dependents.
+2. **Wakeup and select scheduling** — Age-ordered priority queues per operation class. Each cycle, the IQ selects the globally oldest ready instruction(s) subject to FU availability and issue-width constraints.
+3. **Internal regScoreboard** — A shadow of the main Scoreboard, maintained locally so that dispatch-time source-operand readiness checks and writeback-time wakeup both operate without external Scoreboard reads on the critical path.
+4. **Non-speculative / barrier scheduling** — Certain instructions (e.g., fences, system operations) must not issue until explicitly released by Commit via `iq_non_spec_seqnum`. Barriers additionally insert into the MemDepUnit.
+5. **Memory replay coordination** — Four distinct replay paths (reschedule, replay, retry, block) for memory instructions that encounter TLB misses, cache misses, or cache blocking.
+6. **FU allocation** — Request functional units from the FUPool, track pipelined vs. non-pipelined occupancy, and free units on completion.
+7. **Commit notification** — Free IQ entries for committed instructions.
+8. **Squash handling** — Invalidate all entries younger than the squash point; the internal regScoreboard is implicitly corrected.
+
+The IQ occupies the position shown in the top-level architecture spec Section 2.9.
+
+---
+
+## 2. Detailed Functionality
+
+### 2.1 Instruction Insertion
+
+The IQ receives dispatched instructions via the `iq_insert_valid` / `iq_insert_inst` / `iq_insert_qualifier` interface (Section 3.3.5 of the top-level spec). The 2-bit `iq_insert_qualifier` encodes three insertion modes:
+
+| Qualifier | Meaning | Behavior |
+|-----------|---------|----------|
+| `00` | Normal speculative | Full insert: `addToDependents` + `addToProducers` + memory-dependency or `addIfReady` |
+| `01` | Non-speculative | Skip `addToDependents`, skip `addIfReady`; add to `nonSpecInsts` map; wait for `iq_non_spec_seqnum` |
+| `10` | Barrier | Same as non-spec (`01`) + `memDepUnit.insertBarrier()` |
+| `11` | Reserved | — |
+
+#### 2.1.1 Normal Insertion (qualifier = `00`)
+
+1. **Allocate entry** — `IQUnit::insert(inst)` decrements `_freeEntries`, increments per-thread count.
+2. **addToDependents(inst)** — For each source physical register not yet ready (per `iqii_src_ready[i]`): check internal `regScoreboard` to see if the register became ready while the instruction was in flight between Rename and Dispatch. If still not ready, insert the instruction as a consumer into the dependency graph at that register's index. If the regScoreboard shows it is now ready, mark the source ready immediately (`markSrcRegReady`).
+3. **addToProducers(inst)** — For each destination physical register: assert the dependency graph entry is empty (**double-produce invariant** — see Section 2.1.6), set the producing instruction in the dependency graph head node, and clear `regScoreboard[dest_reg] = false` (register is now busy).
+4. **MemDepUnit or addIfReady** — If the instruction is a memory reference (`isMemRef`): call `memDepUnit[tid].insert(inst)`. Otherwise: call `addIfReady(inst)`.
+
+#### 2.1.2 Non-Speculative Insertion (qualifier = `01`)
+
+1. **Allocate entry** — Same as normal.
+2. **Add to nonSpecInsts map** — `nonSpecInsts[seqNum] = inst`. This map is keyed by sequence number so that `scheduleNonSpec(seqNum)` can find the instruction when Commit signals readiness.
+3. **addToProducers(inst)** — Same as normal: register destination registers as producers and mark them busy in regScoreboard.
+4. **Skip addToDependents** — Non-speculative instructions do **not** register source-operand dependency edges. They will not be woken by producer completion through the normal wakeup path.
+5. **Skip addIfReady** — Even if all sources are already ready, the instruction is not eligible for issue until explicitly released.
+6. **MemDepUnit** — If memory reference: call `memDepUnit[tid].insertNonSpec(inst)`.
+
+#### 2.1.3 Barrier Insertion (qualifier = `10`)
+
+Barrier insertion is a **superset** of non-speculative insertion:
+
+1. **memDepUnit[tid].insertBarrier(inst)** — Register the barrier in the memory dependence unit first.
+2. **Non-speculative insert** — Delegate to the non-speculative path (Section 2.1.2) for all remaining steps.
+
+Barriers are always non-speculative. The 2-bit encoding (`10`) encodes this relationship: asserting barrier without non-speculative is architecturally impossible.
+
+#### 2.1.4 `addIfReady(inst)`
+
+After all dependencies are checked, if `inst->readyToIssue()` (all source registers ready):
+
+- **Non-memory instructions**: Push onto `readyInsts[op_class]` priority queue. Update the global age-ordered `listOrder` if this instruction is older than the current head of its op-class queue.
+- **Memory instructions**: Call `memDepUnit[tid].regsReady(inst)` to notify the MemDepUnit that register operands are resolved. The MemDepUnit will push the instruction into the ready queue (via `addReadyMemInst`) once memory ordering dependencies are also satisfied.
+
+#### 2.1.5 `recordProducer(inst)`
+
+Called **only for NOPs** that bypass IQ insertion (`add_to_iq = false` in IEW dispatch). Simply calls `addToProducers(inst)` to register destination registers in the dependency graph without inserting the instruction into the IQ. In hardware, this is implicit in the insert operation — no separate signal is needed.
+
+#### 2.1.6 Double-Produce Invariant
+
+In `addToProducers()`, the IQ panics if the dependency graph entry for a destination physical register is already occupied ([inst_queue.cc:1521-1526](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1521)). Two in-flight instructions must never claim the same physical destination register. A hardware implementation must treat a double-produce as a **fatal error** — the dependency graph entry for a destination register must be empty when an instruction is inserted as a producer.
+
+---
+
+### 2.2 Dependency Graph
+
+The dependency graph is an **array of singly-linked lists**, one per physical register. Each list's head node holds the producer instruction; subsequent nodes hold consumer instructions waiting for that register.
+
+**Operations:**
+
+| Operation | When | Effect |
+|-----------|------|--------|
+| `setInst(idx, inst)` | `addToProducers` (dispatch) | Set head node to producing instruction |
+| `clearInst(idx)` | `wakeDependents` (writeback) or squash | Clear head node |
+| `insert(idx, inst)` | `addToDependents` (dispatch) | Insert consumer at head of consumer chain |
+| `pop(idx)` | `wakeDependents` (writeback) | Remove and return newest consumer |
+| `remove(idx, inst)` | Squash handling | Remove a specific consumer from the chain |
+| `empty(idx)` | `addToProducers` (assert), `wakeDependents` (assert) | Check if consumer chain is empty |
+
+In hardware, this maps to:
+- A **producer CAM** indexed by physical register, holding the producer instruction pointer (or simply a "produced" bit).
+- A **consumer list per register** (implemented as a compact linked-list SRAM or CAM), where each entry holds a consumer instruction pointer.
+
+The graph is cleared implicitly: `pop()` drains consumers at writeback time; `clearInst()` is called after all consumers are woken.
+
+---
+
+### 2.3 Internal regScoreboard
+
+The IQ maintains `regScoreboard[NumPhysRegs]` — a **write-through shadow** of the main Scoreboard. It avoids querying the main Scoreboard on the critical scheduling path.
+
+**Update semantics:**
+
+| Event | Action | Location |
+|-------|--------|----------|
+| `addToProducers` (dispatch) | `regScoreboard[dest_reg] = false` (busy) | [inst_queue.cc:1531](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1531) |
+| `wakeDependents` (writeback) | `regScoreboard[dest_reg] = true` (ready) | [inst_queue.cc:1168](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1168) |
+
+**Dispatch-time usage:** In `addToDependents`, for each source register not yet ready per `iqii_src_ready[i]`, the IQ checks `regScoreboard[src_reg]`. If the register became ready while the instruction was in flight between Rename and Dispatch, the IQ marks the source ready immediately rather than inserting a dependency edge.
+
+**Squash behavior:** The regScoreboard does **not** need explicit rollback on squash. It is implicitly corrected:
+1. Squashed instructions' destination registers are removed from the IQ, so their `regScoreboard` entries (set to `false`/busy in `addToProducers`) become stale but harmless — the physical registers will be reclaimed and eventually re-allocated, at which point `addToProducers` will set them busy again.
+2. The main Scoreboard's squash recovery `setReg` calls (Section 3.3.3 of the top-level spec) restore correct readiness state for non-squashed producers.
+
+This means the regScoreboard is always locally consistent with the main Scoreboard's events (producer dispatch clears, writeback sets), so no separate IQ-side recovery pass is needed.
+
+---
+
+### 2.4 Wakeup
+
+Wakeup is triggered by the `iq_wakeup_valid` / `iq_wakeup_inst` interface when a producer instruction completes execution (writeback).
+
+**`wakeDependents(completed_inst)` process:**
+
+1. If the instruction is a memory reference: notify `memDepUnit[tid].completeInst(inst)` and mark `clearInIQ()` + `memOpDone(true)`.
+2. For each destination physical register of the completed instruction:
+   a. Skip if `isAlwaysReady()` (fixed-mapping registers).
+   b. Decrement pinned-write counter; skip if pinned writes remain.
+   c. **CAM match**: Walk the consumer chain in the dependency graph at `dest_reg->flatIndex()` via `dependGraph.pop()`. For each consumer: call `markSrcRegReady()` (sets the appropriate source-ready bit) and call `addIfReady()` to potentially enqueue the consumer into the ready priority queue.
+   d. After draining all consumers: `dependGraph.clearInst(dest_reg->flatIndex())` (clear head node).
+   e. Set `regScoreboard[dest_reg->flatIndex()] = true`.
+3. Return the count of dependents woken (`iq_wake_count`).
+
+In hardware, the wakeup is a **CAM match** of the producer's destination physical register(s) against all consumers' source physical register(s) stored in the dependency graph. This is typically implemented as a content-addressable memory where each consumer entry's source register tags are compared against the completing producer's destination register tag.
+
+---
+
+### 2.5 Select
+
+The select logic picks the oldest ready instruction(s) per operation class, subject to FU availability and issue-width limits.
+
+**Data structures:**
+
+- `readyInsts[Num_OpClasses]` — Per-op-class **age-ordered priority queues** (min-heap by sequence number). Instructions enter via `addIfReady()` or `addReadyMemInst()`.
+- `listOrder` — A **global age-ordered list** of op-class queues. Each entry `{queueType, oldestInst}` is sorted by the oldest instruction's sequence number across all op-classes. This enables **round-robin across classes** for multi-issue: the IQ iterates `listOrder` front-to-back, issuing from the globally oldest class first, then the next oldest, etc.
+
+**`scheduleReadyInsts()` process:**
+
+1. Drain deferred memory instructions: for each `deferredMemInsts` entry where `translationCompleted()` or `isSquashed()`, call `addReadyMemInst()`.
+2. Drain retry/blocked memory instructions: for each `retryMemInsts` entry, call `addReadyMemInst()`.
+3. Iterate `listOrder` from oldest to youngest, up to `totalWidth` (issue width) issues:
+   a. Pop the oldest instruction from `readyInsts[op_class]`.
+   b. If squashed: discard, update age ordering, continue.
+   c. **FU allocation**: Call `fu_pool->getUnit(op_class)`. Three outcomes:
+      - `NoNeedFU` (e.g., NOP): proceed without FU.
+      - `NoCapableFU`: instruction type not supported; mark fault.
+      - `NoFreeFU`: all FUs of this class are busy; skip this instruction (try next in round-robin).
+      - Valid `fu_idx`: FU allocated.
+   d. **Issue**:
+      - If `op_latency == 1`: push instruction into `instsToExecute` immediately; free FU next cycle (`freeUnitNextCycle`).
+      - If `op_latency > 1`: schedule a `FUCompletion` event at `curTick + op_latency - 1` cycles. For non-pipelined FUs, set `freeFU = true` (freed on completion). For pipelined FUs, free next cycle.
+   e. Mark instruction as issued (`setIssued()`). For non-memory instructions: `clearInIQ()`. For memory instructions: notify `memDepUnit[tid].issue(inst)`.
+   f. Update age ordering: if the op-class queue still has instructions, call `moveToYoungerInst()` to reposition in `listOrder`.
+4. Sample `numIssuedDist` statistic.
+
+**Selection policy:** Global age ordering across op-classes ensures fairness — the IQ does not starve any op-class. Within an op-class, the min-heap ensures FIFO ordering by sequence number.
+
+---
+
+### 2.6 Issue
+
+Issued instructions are placed onto the `issueToExecuteQueue` (`TimeBuffer<IssueStruct>`) which connects to the Execute stage. The `iq_issue_valid[MaxWidth]`, `iq_issue_insts[MaxWidth]`, and `iq_issue_size` signals convey the issued instructions.
+
+Each issued instruction carries the allocated `fu_idx` so Execute knows which FU to route to. The instruction remains in the IQ's `instList` until it completes (for memory instructions) or until commit (for non-memory instructions, which are removed at issue via `clearInIQ()`).
+
+---
+
+### 2.7 Non-Speculative Scheduling
+
+When Commit signals `iq_non_spec_seqnum` (via `scheduleNonSpec(seqNum)`):
+
+1. Look up `nonSpecInsts[seqNum]`.
+2. Set `setAtCommit()` and `setCanIssue()` on the instruction.
+3. If non-memory: call `addIfReady()` — the instruction is now eligible for the normal select path.
+4. If memory: call `memDepUnit[tid].nonSpecInstReady(inst)` — the MemDepUnit will release it when memory ordering permits.
+5. Remove from `nonSpecInsts` map.
+
+---
+
+### 2.8 Memory Replay
+
+The IQ handles four distinct memory replay paths:
+
+| Path | Entry point | Behavior |
+|------|-------------|----------|
+| **Reschedule** | `rescheduleMemInst(inst)` | Called when a memory instruction encounters a TLB miss or translation fault. Resets translation state (`translationStarted = false`, `translationCompleted = false`), clears `canIssue`, and calls `memDepUnit[tid].reschedule(inst)`. The instruction re-enters the MemDepUnit's scheduling pipeline. |
+| **Replay** | `replayMemInst(inst)` | Calls `memDepUnit[tid].replay()`. Triggers the MemDepUnit to re-evaluate all pending memory instructions for readiness. Used after a store completes and may have unblocked dependent loads. |
+| **Retry** | `retryMemInst(inst)` | Pushes instruction onto `retryMemInsts` list. On the next `scheduleReadyInsts()` cycle, `getBlockedMemInstToExecute()` drains `retryMemInsts` and calls `addReadyMemInst()` for each. Used when a cache miss resolves. |
+| **Block** | `blockMemInst(inst)` | Clears `issued` and `canIssue` flags, pushes onto `blockedMemInsts` list. These instructions are held until `cacheUnblocked()` is called, which splices all `blockedMemInsts` into `retryMemInsts` for the next scheduling cycle. |
+
+**Deferred memory instructions** (`deferMemInst`): When a memory instruction's DTLB translation requires a hardware page table walk, the instruction is pushed onto `deferredMemInsts`. During `scheduleReadyInsts()`, `getDeferredMemInstToExecute()` checks each entry: if `translationCompleted()` or `isSquashed()`, the instruction is moved to `addReadyMemInst()`.
+
+**Blocked memory instructions** (`blockMemInst`): When the cache is blocked (e.g., MSHR full), the instruction is held on `blockedMemInsts`. When `cacheUnblocked()` is called, all blocked instructions are moved to `retryMemInsts` and the CPU is woken.
+
+---
+
+### 2.9 Deferred / Blocked Memory Instruction Output
+
+The IQ exposes deferred and blocked memory instructions to IEW via dedicated signals:
+
+- `iq_deferred_mem_valid` / `iq_deferred_mem_inst` — A deferred memory instruction whose translation has completed.
+- `iq_blocked_mem_valid` / `iq_blocked_mem_inst` — A blocked memory instruction that can now be retried.
+
+These are drained during `scheduleReadyInsts()` before the main select loop, ensuring memory instructions get priority in re-entering the scheduling pipeline.
+
+---
+
+### 2.10 Commit Notification
+
+`commit(seqNum, tid)` frees IQ entries for instructions up to and including `seqNum`:
+
+1. Walk `instList[tid]` from the front (oldest).
+2. Pop and discard all entries with `seqNum <= committed_seqNum`.
+
+This is a bookkeeping operation — the actual instruction resources (FU, dependency graph) have already been freed at writeback/issue time. The `instList` is a tracking list used for squash handling and commit cleanup.
+
+---
+
+### 2.11 Squash Handling
+
+`squash(tid)` is triggered by the backward time buffer (`fromCommit->commitInfo[tid].doneSeqNum`):
+
+1. Record `squashedSeqNum[tid]`.
+2. Call `doSquash(tid)`:
+   a. Walk `instList[tid]` from the **tail** (youngest) toward the head.
+   b. For each instruction with `seqNum > squashedSeqNum[tid]`:
+      - If already squashed in IQ or wrong thread: skip.
+      - If not issued, or is an incomplete memory op:
+        - **Remove from dependency graph**: For each source register that was not ready, call `dependGraph.remove(src_reg, inst)`. This removes the consumer edge.
+        - **Clear dependency graph heads**: For each destination register, assert consumer chain is empty, then `clearInst(dest_reg)` to release the head node.
+        - **Remove from nonSpecInsts**: If the instruction was non-speculative, erase from the `nonSpecInsts` map.
+        - Mark as squashed in IQ (`setSquashedInIQ`), set issued + canCommit flags, clear `inIQ`.
+      - Erase from `instList[tid]`.
+3. Call `memDepUnit[tid].squash(squashedSeqNum, tid)`.
+
+**regScoreboard on squash:** No explicit rollback needed (Section 2.3). The regScoreboard is implicitly corrected: squashed producers' dest regs were marked busy in `addToProducers` but are now stale; the main Scoreboard's squash recovery restores the correct state, and when those physical registers are re-allocated, `addToProducers` will overwrite the stale entries.
+
+---
+
+### 2.12 Violation Notification
+
+`violation(store, faulting_load)` forwards the store-load pair to `memDepUnit[tid].violation(store, faulting_load)` to update the StoreSet memory dependence predictor. This is independent of the squash path (which is handled by IEW/Commit).
+
+---
+
+## 3. Interfaces
+
+### 3.1 IEW → IQ (Insert / Commit / Wake)
+
+All signals are defined in Section 3.3.5 of the top-level spec.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `iq_insert_valid` | 1 | IEW → IQ | Dispatch cycle | Assert to insert a new instruction |
+| `iq_insert_inst` | DynInstWidth | IEW → IQ | Dispatch cycle | Instruction payload (see Section 3.4.7 for fields) |
+| `iq_insert_qualifier[1:0]` | 2 | IEW → IQ | Dispatch cycle | `00` = normal, `01` = non-spec, `10` = barrier, `11` = reserved |
+| `iq_wakeup_valid` | 1 | IEW → IQ | Writeback cycle | Assert when a producer completes |
+| `iq_wakeup_inst` | DynInstWidth | IEW → IQ | Writeback cycle | Completed instruction (see Section 3.4.8 for fields) |
+| `iq_commit_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle | Commit all instructions ≤ this seqNum |
+| `iq_commit_thread` | ThreadIdWidth | IEW → IQ | Commit cycle | Thread to commit for |
+| `iq_non_spec_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle | Release non-speculative instruction at this seqNum |
+| `iq_non_spec_thread` | ThreadIdWidth | IEW → IQ | Commit cycle | Thread for non-spec scheduling |
+
+### 3.2 IQ → IEW (Response / Issue / Status)
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `iq_insert_ack` | 1 | IQ → IEW | Dispatch cycle | Insertion acknowledged |
+| `iq_insert_full` | 1 | IQ → IEW | Dispatch cycle | IQ is full; insertion rejected |
+| `iq_issue_valid[MaxWidth]` | MaxWidth | IQ → IEW | Issue cycle | Per-slot issue valid |
+| `iq_issue_insts[MaxWidth]` | DynInstWidth each | IQ → IEW | Issue cycle | Issued instruction payload (see Section 3.4.9 for fields) |
+| `iq_issue_size` | log2(MaxWidth+1) | IQ → IEW | Issue cycle | Number of instructions issued this cycle |
+| `iq_wake_count` | log2(MaxWidth+1) | IQ → IEW | Writeback cycle | Number of dependents woken |
+| `iq_free_entries` | log2(IQSize+1) | IQ → IEW | Every cycle | Available IQ entries |
+| `iq_has_ready` | 1 | IQ → IEW | Every cycle | At least one ready instruction exists |
+| `iq_deferred_mem_valid` | 1 | IQ → IEW | Issue cycle | Deferred memory instruction ready |
+| `iq_deferred_mem_inst` | DynInstWidth | IQ → IEW | Issue cycle | Deferred mem instruction (see Section 3.4.10) |
+| `iq_blocked_mem_valid` | 1 | IQ → IEW | Issue cycle | Blocked memory instruction ready |
+| `iq_blocked_mem_inst` | DynInstWidth | IQ → IEW | Issue cycle | Blocked mem instruction (see Section 3.4.10) |
+
+### 3.3 IQ ↔ Scoreboard (Dispatch-Time Initialization)
+
+See Section 3.3.6 of the top-level spec.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `sb_query_valid` | 1 | IQ → Scoreboard | Dispatch cycle | Query register readiness (one-time at dispatch) |
+| `sb_query_phys_reg` | PhysRegIdWidth | IQ → Scoreboard | Dispatch cycle | Physical register to check |
+| `sb_query_ready` | 1 | Scoreboard → IQ | Dispatch cycle (combinational) | Register is ready |
+
+**Note:** In practice, the IQ may receive initial ready bits from Rename along with the renamed instruction (via `iqii_src_ready[i]`) rather than issuing separate Scoreboard queries. The internal `regScoreboard` then handles any readiness changes between Rename and Dispatch. See Section 2.3.
+
+### 3.4 IQ → FUPool (FU Allocation / Completion / Free)
+
+See Section 3.3.7 of the top-level spec.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `fu_alloc_req_valid` | 1 | IQ → FUPool | Issue cycle | Request functional unit |
+| `fu_alloc_op_class` | OpClassWidth | IQ → FUPool | Issue cycle | Operation class needed |
+| `fu_alloc_resp_valid` | 1 | FUPool → IQ | Issue cycle (combinational) | Allocation result valid |
+| `fu_alloc_fu_idx` | FUIdxWidth | FUPool → IQ | Issue cycle | Allocated FU index |
+| `fu_alloc_no_need` | 1 | FUPool → IQ | Issue cycle | Instruction does not need an FU |
+| `fu_alloc_no_capable` | 1 | FUPool → IQ | Issue cycle | No FU provides this capability |
+| `fu_alloc_busy` | 1 | FUPool → IQ | Issue cycle | All FUs of this class are busy |
+| `fu_op_latency` | LatencyWidth | FUPool → IQ | Issue cycle | Operation latency for allocated FU |
+| `fu_op_pipelined` | 1 | FUPool → IQ | Issue cycle | FU is pipelined |
+| `fu_free_req_valid` | 1 | IQ → FUPool | Issue + 1 cycle | Free a functional unit |
+| `fu_free_fu_idx` | FUIdxWidth | IQ → FUPool | Issue + 1 cycle | FU index to free |
+| `fu_free_next_cycle` | 1 | IQ → FUPool | Issue + 1 cycle | Free starting next cycle (pipelined) |
+| `fu_complete_valid` | 1 | FUPool → IQ | Completion cycle | FU operation completed |
+| `fu_complete_fu_idx` | FUIdxWidth | FUPool → IQ | Completion cycle | Index of completed FU |
+| `fu_complete_inst_seqnum` | SeqNumWidth | FUPool → IQ | Completion cycle | SeqNum of completed instruction |
+| `fu_complete_free_fu` | 1 | FUPool → IQ | Completion cycle | Free FU on completion (non-pipelined only) |
+
+### 3.5 IQ ↔ MemDepUnit
+
+See Section 3.3.15 of the top-level spec.
+
+#### IQ → MemDepUnit
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `mdu_insert_load_req` | 1 | IQ → MDU | Dispatch cycle | Insert load into dependence predictor |
+| `mdu_insert_load_inst` | DynInstWidth | IQ → MDU | Dispatch cycle | Load instruction |
+| `mdu_insert_store_req` | 1 | IQ → MDU | Dispatch cycle | Insert store into dependence predictor |
+| `mdu_insert_store_inst` | DynInstWidth | IQ → MDU | Dispatch cycle | Store instruction |
+| `mdu_insert_non_spec_req` | 1 | IQ → MDU | Dispatch cycle | Insert non-spec mem instruction |
+| `mdu_insert_non_spec_inst` | DynInstWidth | IQ → MDU | Dispatch cycle | Non-speculative memory instruction |
+| `mdu_insert_barrier_req` | 1 | IQ → MDU | Dispatch cycle | Insert memory barrier |
+| `mdu_insert_barrier_inst` | DynInstWidth | IQ → MDU | Dispatch cycle | Barrier instruction |
+| `mdu_ready_query_req` | 1 | IQ → MDU | Select cycle | Query if instruction is ready (deps resolved) |
+| `mdu_ready_query_inst` | DynInstWidth | IQ → MDU | Select cycle | Instruction to query |
+| `mdu_violation_valid` | 1 | IQ → MDU | Execute cycle | Memory ordering violation detected |
+| `mdu_violation_store_inst` | DynInstWidth | IQ → MDU | Execute cycle | Store that caused violation |
+| `mdu_violation_load_inst` | DynInstWidth | IQ → MDU | Execute cycle | Load that was violated |
+| `mdu_issue_notify` | 1 | IQ → MDU | Issue cycle | Memory instruction has issued |
+| `mdu_issue_inst` | DynInstWidth | IQ → MDU | Issue cycle | Issued instruction |
+| `mdu_complete_notify` | 1 | IQ → MDU | Writeback cycle | Memory instruction has completed |
+| `mdu_complete_inst` | DynInstWidth | IQ → MDU | Writeback cycle | Completed instruction |
+| `mdu_non_spec_ready_notify` | 1 | IQ → MDU | Commit cycle | Non-spec instruction ready to issue |
+| `mdu_non_spec_inst` | DynInstWidth | IQ → MDU | Commit cycle | Non-spec instruction now ready |
+
+#### MemDepUnit → IQ
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `mdu_ready_resp` | 1 | MDU → IQ | Select cycle (combinational) | Instruction is ready (all memory deps satisfied) |
+
+---
+
+## 4. Timing
+
+### 4.1 Wakeup-Select Critical Path
+
+The wakeup (CAM match of producer destination regs against consumer source regs) and select (age-ordered priority arbiter per op-class) constitute the IQ's critical timing path.
+
+**Design parameter:** `IQ_WAKE_SELECT_CYCLES`
+
+| Value | Behavior | Trade-off |
+|-------|----------|-----------|
+| `1` (default) | Combined wakeup+select in same cycle. Writeback sets ready bits via CAM; select arbiter runs on updated ready bits; issue happens in the same cycle. | Tighter timing; lower latency |
+| `2` | Pipelined: wakeup in cycle N, select in cycle N+1. | Relaxed timing; +1 cycle issue latency for wake-and-issue sequences |
+
+In gem5, this maps to the sequential calls to `wakeDependents()` then `scheduleReadyInsts()` within the same `IEW::tick()` ([iew.cc:1455-1463](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1455-L1463)). Note that gem5's comment at [iew.cc:1461-1462](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1461) states that `scheduleReadyInsts()` schedules "for instructions that will be executed next cycle" — woken dependents are picked up by `executeInsts()` in the **next** cycle's `tick()` call.
+
+### 4.2 Per-Cycle Tick Ordering
+
+Within a single cycle (when `IQ_WAKE_SELECT_CYCLES = 1`):
+
+1. **Writeback wakeup** — `wakeDependents(completed_inst)`: CAM match, set ready bits, call `addIfReady` for each consumer.
+2. **Deferred/blocked drain** — `getDeferredMemInstToExecute()` + `getBlockedMemInstToExecute()`: move resolved memory instructions to ready queues.
+3. **Select** — `scheduleReadyInsts()`: iterate `listOrder`, pop from `readyInsts[op_class]`, allocate FU, issue.
+4. **Issue** — Push issued instructions to `issueToExecuteQueue`.
+5. **Commit notification** — `commit(seqNum, tid)`: free entries from `instList`.
+
+### 4.3 Latency Components
+
+| Operation | Latency | Notes |
+|-----------|---------|-------|
+| CAM match (wakeup) | 1 cycle (combinational within wake-select cycle) | Match producer dest regs against consumer src regs in dependency graph |
+| Select arbiter | 1 cycle (combinational within wake-select cycle) | Age-ordered priority queue lookup + round-robin across classes |
+| FU allocation | 0 cycles (combinational) | `FUPool::getUnit()` is same-cycle |
+| Issue to Execute | 1 cycle | Via `issueToExecuteQueue` TimeBuffer |
+| FU completion | `op_latency` cycles | From issue to completion event; `FUCompletion` scheduled at `curTick() + op_latency - 1` |
+| MemDepUnit query | 0 cycles (combinational) | `mdu_ready_resp` available same cycle as `mdu_ready_query_req` |
+
+---
+
+## 5. Data Structures
+
+### 5.1 Dependency Graph
+
+`DependencyGraph<DynInstPtr>` — Array of singly-linked lists, one per physical register.
+
+```
+dependGraph[NumPhysRegs]:
+  [idx].inst   → DynInstPtr  (producer instruction / head node)
+  [idx].next   → DepEntry*   (head of consumer chain)
+```
+
+Each `DepEntry`:
+```
+DepEntry:
+  inst  → DynInstPtr  (consumer instruction)
+  next  → DepEntry*   (next consumer in chain)
+```
+
+**Hardware mapping:** SRAM array indexed by physical register flat index. Head node stores the producer; consumer chain stored as a linked list in SRAM (or equivalently, a compact array with next-pointers).
+
+### 5.2 Per-Op-Class Ready Priority Queues
+
+```
+readyInsts[Num_OpClasses]:
+  Each is a min-heap (priority queue) ordered by sequence number (oldest first).
+  Type: priority_queue<DynInstPtr, vector<DynInstPtr>, PqCompare>
+```
+
+`PqCompare`: `lhs->seqNum > rhs->seqNum` (min-heap: smaller seqNum = higher priority).
+
+**Hardware mapping:** Age-ordered comparators per op-class. For small queue depths, a content-addressable structure with a leading-one detector on the age comparator outputs suffices. For larger depths, a heap or sorted circular buffer.
+
+### 5.3 Global Age-Ordered List
+
+```
+listOrder: list<ListOrderEntry>
+  ListOrderEntry:
+    queueType  → OpClass
+    oldestInst → InstSeqNum  (seqNum of the oldest instruction in that op-class queue)
+```
+
+Sorted by `oldestInst` ascending (oldest first). Updated on every `addReadyInst` or instruction issue.
+
+**Hardware mapping:** A sorted list of `{OpClass, oldest_seqNum}` entries, maintained by insertion sort. Max length = `Num_OpClasses`.
+
+### 5.4 Internal regScoreboard
+
+```
+regScoreboard[NumPhysRegs]: bool
+  false = busy (producer not yet completed)
+  true  = ready (value available)
+```
+
+Initialized to `false` (all busy) at reset. Updated at `addToProducers` (clear) and `wakeDependents` (set).
+
+**Hardware mapping:** Single-bit register file, `NumPhysRegs` entries. Single write port (shared between dispatch-clear and writeback-set, but non-overlapping in practice). Single read port per dispatched source register (used in `addToDependents`).
+
+### 5.5 Non-Speculative Tracking Map
+
+```
+nonSpecInsts: map<InstSeqNum, DynInstPtr>
+```
+
+Keyed by sequence number. Entries are inserted at non-spec/barrier dispatch and removed at `scheduleNonSpec()` or squash.
+
+**Hardware mapping:** CAM indexed by sequence number. Entry count bounded by the number of in-flight non-speculative instructions (typically small).
+
+### 5.6 Per-Entry State
+
+Each IQ entry (one per in-flight instruction in the IQ) holds:
+
+| Field | Width | Description |
+|-------|-------|-------------|
+| `valid` | 1 | Entry is occupied |
+| `seqNum` | SeqNumWidth | Global instruction sequence number |
+| `tid` | ThreadIdWidth | Thread ID |
+| `op_class` | OpClassWidth | Operation class |
+| `num_srcs` | log2(MaxSrcRegs+1) | Number of source registers |
+| `num_dests` | log2(MaxDestRegs+1) | Number of destination registers |
+| `phys_src_reg[MaxSrcRegs]` | PhysRegIdWidth | Physical source registers |
+| `phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Physical destination registers |
+| `src_ready[MaxSrcRegs]` | 1 each | Per-source register ready bit |
+| `is_mem_ref` | 1 | Memory reference |
+| `is_load` | 1 | Load |
+| `is_store` | 1 | Store |
+| `is_non_spec` | 1 | Non-speculative instruction |
+| `is_barrier` | 1 | Memory barrier |
+| `fu_idx` | FUIdxWidth | Allocated FU index (after issue) |
+| `issued` | 1 | Instruction has been issued |
+| `squashed` | 1 | Instruction has been squashed |
+| `can_issue` | 1 | Instruction eligible for issue (non-spec released) |
+| `at_commit` | 1 | Non-spec instruction reached commit |
+
+### 5.7 Memory Replay Lists
+
+```
+instList[MaxThreads]:        list<DynInstPtr>  — all instructions in the IQ per thread
+instsToExecute:              list<DynInstPtr>  — issued instructions pending Execute
+deferredMemInsts:            list<DynInstPtr>  — instructions waiting for TLB translation
+blockedMemInsts:             list<DynInstPtr>  — instructions blocked on cache
+retryMemInsts:               list<DynInstPtr>  — blocked instructions ready to retry
+```
+
+---
+
+## 6. Design Parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `IQSize` (numEntries) | int | Configurable | Total number of IQ entries |
+| `MaxWidth` | int | Configurable | Maximum instructions dispatched per cycle (dispatch width) |
+| `IssueWidth` (totalWidth) | int | Configurable | Maximum instructions issued per cycle |
+| `MaxSrcRegs` | int | Architecture-defined | Maximum source registers per instruction |
+| `MaxDestRegs` | int | Architecture-defined | Maximum destination registers per instruction |
+| `IQ_WAKE_SELECT_CYCLES` | int | 1 | Wakeup-select pipeline depth (1 = combined, 2 = pipelined) |
+| `MaxThreads` | int | Architecture-defined | Maximum number of SMT threads |
+| `NumOpClasses` | int | Architecture-defined | Number of operation classes (determines ready queue count) |
+| `NumPhysRegs` | int | Configurable | Total physical registers (int + FP + vec + vec-pred + mat + CC + misc) |
+| `commitToIEWDelay` | Cycles | Configurable | Delay from Commit to IEW backward bus |
+| `smtIQPolicy` | enum | Configurable | SMT sharing policy: Dynamic, Partitioned, Threshold |
+| `smtIQThreshold` | int | Configurable | Threshold percentage for Threshold policy |
+
+---
+
+## 7. gem5 Deviations
+
+This section documents intentional deviations from the gem5 C++ implementation, made for hardware efficiency or clarity.
+
+### 7.1 Query Model for MemDepUnit Readiness
+
+**gem5 behavior:** The MemDepUnit uses a **push/callback model**. When an instruction's registers become ready, the IQ calls `memDepUnit.regsReady(inst)`, and the MemDepUnit proactively calls `iqPtr->addReadyMemInst()` to push the instruction into the IQ's ready queue ([mem_dep_unit.cc:603-612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)).
+
+**This spec:** Uses a **query model** (`mdu_ready_query_req` / `mdu_ready_resp`) where the IQ polls the MemDepUnit for memory-dependence readiness during the select phase. The response is combinational (same-cycle).
+
+**Rationale:** The query model is more natural for hardware, where the IQ's select logic needs to check both register readiness (local) and memory-dependence readiness (MemDepUnit) in the same cycle before issuing. The push model requires the MemDepUnit to have a write port into the IQ's ready queue, which complicates the select arbiter's timing.
+
+**Impact:** The query model changes timing — the IQ polls instead of receiving proactive wakeups. Hardware implementations may add a `mdu_regs_ready_notify` signal alongside the query if proactive notification is needed for timing closure.
+
+### 7.2 Unified Insert Interface with 2-bit Qualifier
+
+**gem5 behavior:** Three separate methods: `insert(inst)`, `insertNonSpec(inst)`, `insertBarrier(inst)`.
+
+**This spec:** A single insert interface with a 2-bit `iq_insert_qualifier` encoding (`00` = normal, `01` = non-spec, `10` = barrier).
+
+**Rationale:** Reduces wire count while maintaining identical semantics. The encoding captures the semantic relationship that barrier implies non-speculative. See Section 3.3.5 of the top-level spec for the encoding rationale note.
+
+### 7.3 regScoreboard Squash Behavior
+
+**gem5 behavior:** The IQ's `regScoreboard` is maintained identically — cleared in `addToProducers`, set in `wakeDependents`. On squash, gem5 does not explicitly roll back the regScoreboard.
+
+**This spec:** Same behavior, but explicitly documents the implicit correction mechanism:
+1. Squashed producers' dest regs were marked busy at dispatch; they are now stale but harmless.
+2. The main Scoreboard's squash recovery restores correct readiness state.
+3. Re-allocation of those physical registers will overwrite stale entries.
+
+**Rationale:** A hardware implementation does not need a separate squash-recovery pass for the IQ's regScoreboard, which simplifies the squash datapath. The write-through shadow semantics ensure that the IQ's view is always consistent with the events that drive the main Scoreboard.
+
+---
+
+## 8. gem5 Source References
+
+| Item | File | Line(s) |
+|------|------|---------|
+| IQ class declaration | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L82-636 |
+| `insert()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L669-705 |
+| `insertNonSpec()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L707-745 |
+| `insertBarrier()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L747-753 |
+| `addToDependents()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1453-1498 |
+| `addToProducers()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1500-1533 |
+| `addIfReady()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1535-1574 |
+| `wakeDependents()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1073-1171 |
+| `scheduleReadyInsts()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L848-1029 |
+| `scheduleNonSpec()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1031-1056 |
+| `commit()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1058-1071 |
+| `squash()` / `doSquash()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1293-1444 |
+| `addReadyMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1173-1195 |
+| `rescheduleMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1197-1208 |
+| `replayMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1210-1214 |
+| `deferMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1216-1220 |
+| `blockMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1222-1231 |
+| `retryMemInst()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1233-1237 |
+| `cacheUnblocked()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1239-1247 |
+| `violation()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1275-1281 |
+| `processFUCompletion()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L822-843 |
+| `FUCompletion` class | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L185-213 |
+| `DependencyGraph` class | [dep_graph.hh](file:///home/cp/gem5/src/cpu/o3/dep_graph.hh) | L76-142 |
+| `regScoreboard` declaration | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L533 |
+| `readyInsts` (priority queues) | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L453 |
+| `nonSpecInsts` map | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L462 |
+| `listOrder` age-ordered list | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L480 |
+| `PqCompare` comparator | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1446-1451 |
+| `IQUnit` (SMT partitioning) | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L82-159 |
+| `MemDepUnit` class | [mem_dep_unit.hh](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh) | — |
+| `FUPool::getUnit()` | [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh) | — |
+| Wakeup-select timing note | [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) | L1455-1463 |
