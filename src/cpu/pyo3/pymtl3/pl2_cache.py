@@ -8,6 +8,11 @@ It multiplexes instruction fetch and data access into a single memory interface.
 
 from pymtl3 import *
 
+from .simple_pipeline_types import (
+    MemRequest,
+    MemResponse,
+)
+
 
 class PyO3PL2CacheCL(Component):
     """
@@ -32,8 +37,8 @@ class PyO3PL2CacheCL(Component):
 
         # Instruction fetch interfaces (from SimplePipelineCL)
         # Callee - Pipeline calls PL2 to request instruction fetch
-        def ifetch_req_method(req_dict):
-            s.handle_ifetch_request(req_dict)
+        def ifetch_req_method(req):
+            s.handle_ifetch_request(req)
 
         def ifetch_req_rdy():
             return s.ifetch_req_ready
@@ -43,12 +48,12 @@ class PyO3PL2CacheCL(Component):
         )
 
         # Caller - PL2 calls pipeline with instruction response
-        s.ifetch_response = CallerIfcCL(Type=None)  # arg: resp_dict
+        s.ifetch_response = CallerIfcCL(Type=None)
 
         # Data memory interfaces (from SimplePipelineCL)
         # Callee - Pipeline calls PL2 to request data access
-        def dmem_req_method(req_dict):
-            s.handle_dmem_request(req_dict)
+        def dmem_req_method(req):
+            s.handle_dmem_request(req)
 
         def dmem_req_rdy():
             return s.dmem_req_ready
@@ -56,17 +61,15 @@ class PyO3PL2CacheCL(Component):
         s.dmem_request = CalleeIfcCL(method=dmem_req_method, rdy=dmem_req_rdy)
 
         # Caller - PL2 calls pipeline with data response
-        s.dmem_response = CallerIfcCL(Type=None)  # arg: resp_dict
+        s.dmem_response = CallerIfcCL(Type=None)
 
         # External memory interfaces (to gem5)
         # Caller - PL2 calls gem5 to initiate memory request
-        s.mem_request = CallerIfcCL(
-            Type=None
-        )  # arg: req_dict, returns: resp_dict
+        s.mem_request = CallerIfcCL(Type=None)
 
         # Callee - gem5 calls PL2 with memory response
-        def mem_resp_method(resp_dict):
-            s.handle_mem_response(resp_dict)
+        def mem_resp_method(resp):
+            s.handle_mem_response(resp)
 
         def mem_resp_rdy():
             return s.mem_resp_ready
@@ -94,51 +97,47 @@ class PyO3PL2CacheCL(Component):
                 s.mem_resp_ready = True
                 s.last_served = "ifetch"
 
-    def handle_ifetch_request(s, req_dict):
+    def handle_ifetch_request(s, req):
         """
         Handle instruction fetch request from pipeline.
         Called by SimplePipelineCL through CalleeIfcCL.
 
         Args:
-            req_dict: dict with keys 'addr'
+            req: MemRequest dataclass
         """
-        addr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
+        addr = int(req.addr) & 0xFFFFFFFFFFFFFFFF
 
         # Always add to pending first (so we know how to route the response)
         s.pending_requests[addr] = {"type": "ifetch", "addr": addr}
 
         # Forward to gem5 memory
         if s.mem_request.rdy():
-            mem_req = {
-                "addr": addr,
-                "size": 4,  # 4 bytes for instruction
-                "is_write": False,
-                "is_fetch": True,
-                "data": 0,
-                "flags": 0,
-            }
+            mem_req = MemRequest(
+                addr=addr,
+                size=4,
+                is_write=False,
+                is_fetch=True,
+                data=0,
+                flags=0,
+            )
             resp = s.mem_request(mem_req)
-            # If request was not accepted (needs retry), keep it in pending
-            # Response will come back async via handle_mem_response
-            if resp.get("error", False):
-                # Request needs retry - will be retried
+            if isinstance(resp, MemResponse) and resp.error:
                 pass
-        else:
-            # Memory not ready - will be retried
-            pass
+            elif isinstance(resp, dict) and resp.get("error", False):
+                pass
 
-    def handle_dmem_request(s, req_dict):
+    def handle_dmem_request(s, req):
         """
         Handle data memory request from pipeline.
         Called by SimplePipelineCL through CalleeIfcCL.
 
         Args:
-            req_dict: dict with keys 'addr', 'is_write', 'data', 'size'
+            req: MemRequest dataclass
         """
-        addr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
-        is_write = req_dict.get("is_write", False)
-        data = req_dict.get("data", 0)
-        size = req_dict.get("size", 8)  # Default 8 bytes
+        addr = int(req.addr) & 0xFFFFFFFFFFFFFFFF
+        is_write = req.is_write
+        data = req.data
+        size = req.size
 
         # Always add to pending first (so we know how to route the response)
         s.pending_requests[addr] = {
@@ -150,33 +149,32 @@ class PyO3PL2CacheCL(Component):
 
         # Forward to gem5 memory
         if s.mem_request.rdy():
-            mem_req = {
-                "addr": addr,
-                "size": size,
-                "is_write": is_write,
-                "is_fetch": False,
-                "data": data,
-                "flags": 0,
-            }
+            mem_req = MemRequest(
+                addr=addr,
+                size=size,
+                is_write=is_write,
+                is_fetch=False,
+                data=data,
+                flags=0,
+            )
             resp = s.mem_request(mem_req)
-            # If request was not accepted (needs retry), keep it in pending
-            # Response will come back async via handle_mem_response
-            if resp.get("error", False):
-                # Request needs retry - will be retried
+            if isinstance(resp, MemResponse) and resp.error:
                 pass
-        else:
-            # Memory not ready - will be retried
-            pass
+            elif isinstance(resp, dict) and resp.get("error", False):
+                pass
 
-    def handle_mem_response(s, resp_dict):
+    def handle_mem_response(s, resp):
         """
         Handle memory response from gem5 C++.
         Called by gem5 through CalleeIfcCL.
 
         Args:
-            resp_dict: dict with keys 'addr', 'data', 'latency', 'error'
+            resp: MemResponse dataclass (or dict for backward compat)
         """
-        addr = int(resp_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
+        if isinstance(resp, MemResponse):
+            addr = int(resp.addr) & 0xFFFFFFFFFFFFFFFF
+        else:
+            addr = int(resp.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
 
         # Find and remove pending request
         pending = s.pending_requests.pop(addr, None)
@@ -187,15 +185,19 @@ class PyO3PL2CacheCL(Component):
 
         req_type = pending.get("type", "ifetch")
 
+        # Ensure response is a MemResponse dataclass
+        if not isinstance(resp, MemResponse):
+            resp = MemResponse.from_dict(resp)
+
         # Route response to appropriate interface
         if req_type == "ifetch":
             # Send instruction to pipeline
             if s.ifetch_response.rdy():
-                s.ifetch_response(resp_dict)
+                s.ifetch_response(resp)
         else:  # dmem
             # Send data to pipeline
             if s.dmem_response.rdy():
-                s.dmem_response(resp_dict)
+                s.dmem_response(resp)
 
     def mem_response_rdy(s):
         """

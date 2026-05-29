@@ -14,6 +14,10 @@ requests, enabling future multi-cycle translation (TLB misses).
 
 from pymtl3 import *
 
+from .simple_pipeline_types import (
+    TranslateRequest,
+    TranslateResponse,
+)
 from .utils import unified_print
 
 
@@ -31,8 +35,8 @@ class PyO3MMUCL(Component):
     def construct(s, bridge=None):
         s.bridge = bridge
 
-        def ifetch_req_method(req_dict):
-            s.handle_ifetch_translation(req_dict)
+        def ifetch_req_method(req):
+            s.handle_ifetch_translation(req)
 
         def ifetch_req_rdy():
             return s.ifetch_req_ready
@@ -43,8 +47,8 @@ class PyO3MMUCL(Component):
 
         s.ifetch_response = CallerIfcCL(Type=None)
 
-        def dmem_req_method(req_dict):
-            s.handle_dmem_translation(req_dict)
+        def dmem_req_method(req):
+            s.handle_dmem_translation(req)
 
         def dmem_req_rdy():
             return s.dmem_req_ready
@@ -97,10 +101,10 @@ class PyO3MMUCL(Component):
             unified_print(f"[PyO3MMUCL] translate_address error: {e}")
             return {"paddr": vaddr, "fault": True, "fault_name": str(e)}
 
-    def handle_ifetch_translation(s, req_dict):
-        vaddr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
-        size = int(req_dict.get("size", 4))
-        seqnum = int(req_dict.get("seqnum", 0))
+    def handle_ifetch_translation(s, req):
+        vaddr = int(req.addr) & 0xFFFFFFFFFFFFFFFF
+        size = int(req.size)
+        seqnum = int(req.seqnum)
 
         unified_print(
             f"[PyO3MMUCL] ifetch translate: vaddr={vaddr:x} seq={seqnum}"
@@ -121,19 +125,19 @@ class PyO3MMUCL(Component):
 
         if s.ifetch_response.rdy():
             s.ifetch_response(
-                {
-                    "paddr": result["paddr"],
-                    "fault": result["fault"],
-                    "fault_name": result["fault_name"],
-                    "seqnum": seqnum,
-                }
+                TranslateResponse(
+                    paddr=result["paddr"],
+                    fault=result["fault"],
+                    fault_name=result["fault_name"],
+                    seqnum=seqnum,
+                )
             )
 
-    def handle_dmem_translation(s, req_dict):
-        vaddr = int(req_dict.get("addr", 0)) & 0xFFFFFFFFFFFFFFFF
-        size = int(req_dict.get("size", 8))
-        is_write = bool(req_dict.get("is_write", False))
-        seqnum = int(req_dict.get("seqnum", 0))
+    def handle_dmem_translation(s, req):
+        vaddr = int(req.addr) & 0xFFFFFFFFFFFFFFFF
+        size = int(req.size)
+        is_write = bool(req.is_write)
+        seqnum = int(req.seqnum)
 
         unified_print(
             f"[PyO3MMUCL] dmem translate: vaddr={vaddr:x} "
@@ -155,10 +159,10 @@ class PyO3MMUCL(Component):
 
         if s.dmem_response.rdy():
             s.dmem_response(
-                {
-                    "paddr": result["paddr"],
-                    "fault": result["fault"],
-                    "fault_name": result["fault_name"],
-                    "seqnum": seqnum,
-                }
+                TranslateResponse(
+                    paddr=result["paddr"],
+                    fault=result["fault"],
+                    fault_name=result["fault_name"],
+                    seqnum=seqnum,
+                )
             )

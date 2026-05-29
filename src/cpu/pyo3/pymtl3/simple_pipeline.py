@@ -25,6 +25,12 @@ if _pyisa_out_path not in sys.path:
 from pymtl3 import *
 
 from .riscv_executor_pyisa import RISCVExecutorPyISA
+from .simple_pipeline_types import (
+    MemRequest,
+    MemResponse,
+    TranslateRequest,
+    TranslateResponse,
+)
 from .trace_packet import (
     GPRAccess,
     MemAccess,
@@ -64,8 +70,8 @@ class SimplePipelineCL(Component):
         # Instruction fetch interfaces (to PL2, with physical address)
         s.ifetch_request = CallerIfcCL(Type=None)
 
-        def ifetch_resp_method(resp_dict):
-            s.handle_ifetch_response(resp_dict)
+        def ifetch_resp_method(resp):
+            s.handle_ifetch_response(resp)
 
         def ifetch_resp_rdy():
             return s.ifetch_resp_ready
@@ -77,8 +83,8 @@ class SimplePipelineCL(Component):
         # Data memory interfaces (to PL2, with physical address)
         s.dmem_request = CallerIfcCL(Type=None)
 
-        def dmem_resp_method(resp_dict):
-            s.handle_dmem_response(resp_dict)
+        def dmem_resp_method(resp):
+            s.handle_dmem_response(resp)
 
         def dmem_resp_rdy():
             return s.dmem_resp_ready
@@ -90,8 +96,8 @@ class SimplePipelineCL(Component):
         # MMU translation interfaces (to PyO3MMUCL, with virtual address)
         s.mmu_ifetch_request = CallerIfcCL(Type=None)
 
-        def mmu_ifetch_resp_method(resp_dict):
-            s.handle_mmu_ifetch_response(resp_dict)
+        def mmu_ifetch_resp_method(resp):
+            s.handle_mmu_ifetch_response(resp)
 
         def mmu_ifetch_resp_rdy():
             return s.mmu_ifetch_resp_ready
@@ -102,8 +108,8 @@ class SimplePipelineCL(Component):
 
         s.mmu_dmem_request = CallerIfcCL(Type=None)
 
-        def mmu_dmem_resp_method(resp_dict):
-            s.handle_mmu_dmem_response(resp_dict)
+        def mmu_dmem_resp_method(resp):
+            s.handle_mmu_dmem_response(resp)
 
         def mmu_dmem_resp_rdy():
             return s.mmu_dmem_resp_ready
@@ -560,13 +566,13 @@ class SimplePipelineCL(Component):
             s.dmem_translating_mem_access = mem_access
             s.dmem_translating_load_pc = load_pc
             s.mmu_dmem_request(
-                {
-                    "addr": mem_access.addr,
-                    "size": mem_access.size,
-                    "is_write": False,
-                    "is_fetch": False,
-                    "seqnum": s.dmem_translating_seqnum,
-                }
+                TranslateRequest(
+                    addr=mem_access.addr,
+                    size=mem_access.size,
+                    is_write=False,
+                    is_fetch=False,
+                    seqnum=s.dmem_translating_seqnum,
+                )
             )
 
     def _send_store_request(s, mem_access):
@@ -579,13 +585,13 @@ class SimplePipelineCL(Component):
             s.dmem_translating_mem_access = mem_access
             s.dmem_translating_load_pc = 0
             s.mmu_dmem_request(
-                {
-                    "addr": mem_access.addr,
-                    "size": mem_access.size,
-                    "is_write": True,
-                    "is_fetch": False,
-                    "seqnum": s.dmem_translating_seqnum,
-                }
+                TranslateRequest(
+                    addr=mem_access.addr,
+                    size=mem_access.size,
+                    is_write=True,
+                    is_fetch=False,
+                    seqnum=s.dmem_translating_seqnum,
+                )
             )
 
     def stage_fetch(s):
@@ -602,12 +608,12 @@ class SimplePipelineCL(Component):
                 s.ifetch_translating_pc = s.split_fetch_pc
                 s.ifetch_translating_seqnum = s.translation_seqnum
                 s.mmu_ifetch_request(
-                    {
-                        "addr": fetch_addr,
-                        "size": 4,
-                        "is_fetch": True,
-                        "seqnum": s.ifetch_translating_seqnum,
-                    }
+                    TranslateRequest(
+                        addr=fetch_addr,
+                        size=4,
+                        is_fetch=True,
+                        seqnum=s.ifetch_translating_seqnum,
+                    )
                 )
             return
 
@@ -619,44 +625,43 @@ class SimplePipelineCL(Component):
                 s.ifetch_translating_pc = s.pc
                 s.ifetch_translating_seqnum = s.translation_seqnum
                 s.mmu_ifetch_request(
-                    {
-                        "addr": fetch_addr,
-                        "size": 4,
-                        "is_fetch": True,
-                        "seqnum": s.ifetch_translating_seqnum,
-                    }
+                    TranslateRequest(
+                        addr=fetch_addr,
+                        size=4,
+                        is_fetch=True,
+                        seqnum=s.ifetch_translating_seqnum,
+                    )
                 )
 
-    def handle_mmu_ifetch_response(s, resp_dict):
-        seqnum = resp_dict.get("seqnum", 0)
+    def handle_mmu_ifetch_response(s, resp):
+        seqnum = resp.seqnum
         if not s.ifetch_translating or seqnum != s.ifetch_translating_seqnum:
             return
 
         s.ifetch_translating = False
 
-        if resp_dict.get("fault"):
+        if resp.fault:
             unified_print(
-                f"IFETCH MMU FAULT: fault={resp_dict['fault_name']} "
-                f"seq={seqnum}"
+                f"IFETCH MMU FAULT: fault={resp.fault_name} " f"seq={seqnum}"
             )
             return
 
-        paddr = resp_dict["paddr"]
+        paddr = resp.paddr
         if s.ifetch_request.rdy():
-            req = {
-                "addr": paddr,
-                "is_fetch": True,
-                "is_write": False,
-                "size": 4,
-                "data": 0,
-            }
+            req = MemRequest(
+                addr=paddr,
+                is_fetch=True,
+                is_write=False,
+                size=4,
+                data=0,
+            )
             s.ifetch_request(req)
             s.ifetch_pending = True
             s.fetch_pc = s.ifetch_translating_pc
             s.fetch_valid = True
 
-    def handle_mmu_dmem_response(s, resp_dict):
-        seqnum = resp_dict.get("seqnum", 0)
+    def handle_mmu_dmem_response(s, resp):
+        seqnum = resp.seqnum
         if not s.dmem_translating or seqnum != s.dmem_translating_seqnum:
             return
 
@@ -667,8 +672,8 @@ class SimplePipelineCL(Component):
         load_pc = s.dmem_translating_load_pc
         s.dmem_translating_mem_access = None
 
-        if resp_dict.get("fault"):
-            fault_name = resp_dict["fault_name"]
+        if resp.fault:
+            fault_name = resp.fault_name
             if req_type == "load":
                 unified_print(
                     f"LOAD MMU FAULT: fault={fault_name} seq={seqnum}"
@@ -690,20 +695,20 @@ class SimplePipelineCL(Component):
                 s.store_pending = False
             return
 
-        paddr = resp_dict["paddr"]
+        paddr = resp.paddr
         if s.dmem_request.rdy():
-            req = {
-                "addr": paddr,
-                "size": mem_access.size,
-                "is_write": (req_type == "store"),
-                "is_fetch": False,
-                "data": mem_access.data if req_type == "store" else 0,
-            }
+            req = MemRequest(
+                addr=paddr,
+                size=mem_access.size,
+                is_write=(req_type == "store"),
+                is_fetch=False,
+                data=mem_access.data if req_type == "store" else 0,
+            )
             s.dmem_request(req)
 
-    def handle_ifetch_response(s, resp_dict):
+    def handle_ifetch_response(s, resp):
         """Handle instruction fetch response from memory"""
-        data = resp_dict.get("data", 0)
+        data = resp.data
         pc = s.fetch_pc
 
         # Check if this fetch was invalidated (e.g., due to a fault)
@@ -764,12 +769,12 @@ class SimplePipelineCL(Component):
             f"FETCH: pc={pc:x} inst={s.decode_inst:08x} compressed={is_compressed}"
         )
 
-    def handle_dmem_response(s, resp_dict):
+    def handle_dmem_response(s, resp):
         """Handle data memory response - writeback and trace immediately"""
-        data = resp_dict.get("data", 0)
-        addr = resp_dict.get("addr", 0)
-        error = resp_dict.get("error", False)
-        fault = resp_dict.get("fault", "")
+        data = resp.data
+        addr = resp.addr
+        error = resp.error
+        fault = resp.fault
 
         if s.load_pending:
             # Check if this is an error response (MMU fault)

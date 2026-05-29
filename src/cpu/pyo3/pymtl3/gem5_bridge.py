@@ -13,7 +13,7 @@ import sys
 _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
-_pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
+_pyisa_out_path = os.path.join(_pymtl3_dir, "pyisa", "out")
 if _pyisa_out_path not in sys.path:
     sys.path.insert(0, _pyisa_out_path)
 
@@ -21,9 +21,16 @@ from .pl2_cache import PyO3PL2CacheCL
 
 # Import PyMTL3 model
 from .pyo3_cpu_cl import PyO3CPUCL
+from .simple_pipeline_types import (
+    MemRequest,
+    MemResponse,
+)
 
 # Import shared utilities
-from .utils import unified_print, set_global_bridge
+from .utils import (
+    set_global_bridge,
+    unified_print,
+)
 
 
 class CheckerCPUWrapper:
@@ -82,14 +89,14 @@ class MemRequestHandler:
         # Queue for pending memory responses (from C++)
         self.pending_responses = []
 
-    def __call__(self, req_dict):
+    def __call__(self, req):
         """Handle memory request from PyMTL3"""
         cycle = self.bridge.tick_count
-        addr = req_dict.get("addr", 0)
-        size = req_dict.get("size", 4)
-        is_write = req_dict.get("is_write", False)
-        is_fetch = req_dict.get("is_fetch", False)
-        data = req_dict.get("data", 0)
+        addr = req.addr
+        size = req.size
+        is_write = req.is_write
+        is_fetch = req.is_fetch
+        data = req.data
 
         # Log the call
         if self.bridge.debug:
@@ -115,27 +122,26 @@ class MemRequestHandler:
                 addr_u64 = int(addr) & 0xFFFFFFFFFFFFFFFF
                 data_u64 = int(data) & 0xFFFFFFFFFFFFFFFF
 
-                req = pybind.MemReq()
-                req.addr = addr_u64
-                req.size = size
-                req.is_write = is_write
-                req.is_fetch = is_fetch
-                req.data = data_u64
-                req.flags = 0
+                cpp_req = pybind.MemReq()
+                cpp_req.addr = addr_u64
+                cpp_req.size = size
+                cpp_req.is_write = is_write
+                cpp_req.is_fetch = is_fetch
+                cpp_req.data = data_u64
+                cpp_req.flags = 0
 
                 # Send async request to gem5 memory system
                 # Response will come back via handle_mem_response
-                self.bridge.pybind_bridge.handle_mem_request(req)
+                self.bridge.pybind_bridge.handle_mem_request(cpp_req)
             except Exception as e:
                 if self.bridge.debug:
                     self.bridge.unified_print(
                         f"[PyMTL3->mem_request] Error: {e}"
                     )
-                # Return error response on exception
-                return {"addr": addr, "data": 0, "latency": 1, "error": True}
+                return MemResponse(addr=addr, data=0, latency=1, error=True)
 
         # Return immediate dummy response (actual response comes async)
-        return {"addr": addr, "data": 0, "latency": 1, "error": False}
+        return MemResponse(addr=addr, data=0, latency=1, error=False)
 
     def rdy(self):
         """Check if ready to accept requests"""
@@ -143,7 +149,10 @@ class MemRequestHandler:
 
     def add_response(self, resp_dict):
         """Add a memory response from C++ to be processed"""
-        self.pending_responses.append(resp_dict)
+        if isinstance(resp_dict, MemResponse):
+            self.pending_responses.append(resp_dict)
+        else:
+            self.pending_responses.append(MemResponse.from_dict(resp_dict))
 
     def process_pending_responses(self):
         """Process pending memory responses and send to pipeline"""
@@ -154,7 +163,7 @@ class MemRequestHandler:
         for resp in self.pending_responses:
             if self.bridge.debug:
                 self.bridge.unified_print(
-                    f"[PyMTL3->mem_response] addr={resp['addr']:x}, data={resp['data']:08x}"
+                    f"[PyMTL3->mem_response] addr={resp.addr:x}, data={resp.data:08x}"
                 )
             # Call the pl2's response handler (which routes to the pipeline)
             if self.bridge.pymtl3_model and hasattr(
@@ -208,7 +217,7 @@ class TraceRequestHandler:
         if mem_accesses and not mem_accesses[0].get("is_write", False):
             load_data = mem_accesses[0].get("data", 0)
             load_data_str = f" load_data={load_data:x}"
-        
+
         checker_status = "[CHECKER]" if self.checker_cpu is not None else ""
         self.bridge.unified_print(
             f"[PyMTL3->trace] cycle={cycle}, pc={pc:x}, op={opcode:02x}, rd={rd}{load_data_str} {checker_status}"
@@ -307,14 +316,14 @@ class Gem5PyO3CPUBridge:
         """Create and return the PyMTL3 CL model with wrapped interfaces"""
         # Add pyisa parent path to sys.path before creating the model
         # Note: We need the PARENT of pyisa, not pyisa itself
-        import sys
         import os
-        
+        import sys
+
         pymtl3_dir = os.path.dirname(__file__)
         if pymtl3_dir not in sys.path:
             sys.path.insert(0, pymtl3_dir)
             self.unified_print(f"Added pymtl3 path: {pymtl3_dir}")
-        
+
         # Create the pybind11 bridge to C++
         if self.gem5_cpu:
             try:
@@ -400,7 +409,9 @@ class Gem5PyO3CPUBridge:
         Returns:
             Dictionary with keys: result, halted, next_pc, updated_regs
         """
-        if self.pybind_bridge and hasattr(self.pybind_bridge, 'execute_syscall'):
+        if self.pybind_bridge and hasattr(
+            self.pybind_bridge, "execute_syscall"
+        ):
             return self.pybind_bridge.execute_syscall(syscall_num, reg_file)
         return None
 
@@ -461,14 +472,20 @@ class Gem5PyO3CPUBridge:
         Called by gem5, queues response to be processed on next tick.
 
         Args:
-            resp_dict: dict with keys 'addr', 'data', 'latency', 'error'
+            resp_dict: dict from C++ pybind11 with keys 'addr', 'data', 'latency', 'error'
         """
+        # Convert dict to MemResponse dataclass
+        if isinstance(resp_dict, MemResponse):
+            resp = resp_dict
+        else:
+            resp = MemResponse.from_dict(resp_dict)
+
         # Queue the response in the mem_request handler
         # It will be processed on the next tick
         if self.pymtl3_model and hasattr(self.pymtl3_model, "pl2"):
             mem_handler = self.pymtl3_model.pl2.mem_request
             if isinstance(mem_handler, MemRequestHandler):
-                mem_handler.add_response(resp_dict)
+                mem_handler.add_response(resp)
 
     def set_pc(self, pc):
         """
