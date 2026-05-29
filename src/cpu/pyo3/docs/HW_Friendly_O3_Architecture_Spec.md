@@ -203,8 +203,9 @@ rename history for squash/commit recovery. Handles serializing instructions.
 > not-ready state until the signal is deasserted. When the `SerializeAfter`
 > instruction commits, Commit deasserts the signal and the IQ releases the
 > held instructions for scheduling. The `bc_serialize_after_active` signal is
-> defined in the IEW section of the backward control bus (Section 3.2.1) because
-> its consumer (IQ) is within the IEW block; it is produced by Commit.
+> defined in the Rename section of the backward control bus (Section 3.2.1) because
+> it is grouped with other Commit→Rename signals; it is produced by Commit and
+> consumed by IQ.
 >
 > **Note on gem5's `SerializeAfter` handling (different from this spec):**
 > In gem5, `SerializeAfter` is **not** handled via a Commit→IQ signal. Instead,
@@ -399,7 +400,7 @@ allocation anyway).
 > call.
 
 Queried at rename (source readiness check) to determine if source operands
-are already available. Note: the IQ maintains its own internal scoreboard
+are already available. **Note:** the IQ maintains its own internal scoreboard
 (see Section 3.3.6) for dependency tracking within the IQ; it does not
 directly query the main Scoreboard.
 
@@ -576,7 +577,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 **In this spec**, Rename inserts directly into the ROB (Section 3.3.4),
 eliminating the Commit read path — see Section 3.1.6 for rationale.
 
-#### 3.1.6 Rename → Commit: `rename_to_commit` — **SUPERSeded / NOT USED**
+#### 3.1.6 Rename → Commit: `rename_to_commit` — **SUPERSEDED / NOT USED**
 
 > **This interface is superseded by the Rename→ROB direct insertion interface
 > (Section 3.3.4).** In gem5, Commit reads `fromRename` to call
@@ -700,7 +701,7 @@ stages. This replaces gem5's `TimeBuffer<TimeStruct>`.
 > consumer-based pattern uniformly (e.g., `bc_decode_branch_mispredict_to_bac`)
 > if preferred.
 
-Note: In gem5 `TimeStruct`, `RenameComm` is an empty struct. The Rename block/unblock
+**Note:** In gem5 `TimeStruct`, `RenameComm` is an empty struct. The Rename block/unblock
 signals are direct members of `TimeStruct` (not nested), and squash/free-entries are
 broadcast from `CommitComm` / `IewComm`. Below we organize signals by consumer stage
 with annotations showing their gem5 origin.
@@ -835,7 +836,7 @@ and `IewComm`/`CommitComm`):
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Entries dispatched to LQ this cycle | `IewComm.dispatchedToLQ` (*R) |
 | `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Entries dispatched to SQ this cycle | `IewComm.dispatchedToSQ` (*R) |
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Available ROB entries | `CommitComm.freeROBEntries` (*R) |
-| `bc_rob_empty[MaxThreads]` | MaxThreads | ROB is empty — used by Rename to resolve `SerializeStall` (see [Section 2.5](#25-rename)). The four-way conjunction condition (`checkEmptyROB` AND `rob->isEmpty` AND `!hasStoresToWB` AND `!committedStores`) and `checkEmptyROB` gating mechanism are described in detail in Section 2.7. **Note:** This signal depends on IEW state (`bc_iew_has_stores_to_wb` — see IEW section below) and Commit state (`committedStores[tid]`) in addition to ROB emptiness — a hardware implementation must route the store-writeback-pending status from IEW to the Commit stage to compute this signal. For SMT commit arbitration signals (`cmt_thread_select`, `cmt_thread_ready`, `cmt_thread_rob_empty`), see Section 6.3. | `CommitComm.emptyROB` (*R) |
+| `bc_rob_empty[MaxThreads]` | MaxThreads | ROB is empty — used by Rename to resolve `SerializeStall` (see Section 2.5). This is a four-way conjunction signal — see Section 2.7 for the full definition (`checkEmptyROB` AND `rob->isEmpty` AND `!hasStoresToWB` AND `!committedStores`). Do not confuse with the simple `rob_is_empty` (Section 3.3.4), which is a direct structural query without the store-writeback guards. For SMT commit arbitration signals (`cmt_thread_select`, `cmt_thread_ready`, `cmt_thread_rob_empty`), see Section 6.3. | `CommitComm.emptyROB` (*R) |
 | `bc_used_rob[MaxThreads]` | MaxThreads | ROB entries consumed this cycle | `CommitComm.usedROB` (*R) |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | A `SerializeAfter` instruction is in-flight but not yet committed. **Produced by Commit, consumed by IQ.** IQ must hold younger instructions until this signal is deasserted. See Section 2.5 HW Implementation Note on `SerializeAfter`. | Commit (new signal, no gem5 equivalent — gem5 handles this via instruction flags and `SerializeBefore` conversion on the next instruction at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)) |
 
@@ -874,7 +875,7 @@ and `IewComm`/`CommitComm`):
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is in squash mode | `CommitComm.robSquashing` (*I) |
 | `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Non-speculative instruction seqNum — triggers scheduling of non-speculative instructions held in the IQ. In gem5, this signal is asserted when **(a)** no instructions have been committed yet this cycle (`inst_num == 0` — where `inst_num` counts already-committed instructions in the current `commitInsts()` loop) **and (b)** there are no stores pending writeback (`!iewStage->hasStoresToWB(tid)`), at [commit.cc:1133](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1133). Both conditions must hold: condition (a) avoids live-lock (the non-speculative instruction itself is **not** committed — it is scheduled for execution via `scheduleNonSpec()` and the `commitHead()` function returns `false`), and condition (b) ensures memory ordering correctness — non-speculative instructions must not be scheduled for execution until all prior stores have completed writeback. **Note on dual guard reuse:** The same two-condition guard (no-commits-yet-this-cycle + no-stores-pending-WB) appears at [commit.cc:1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1189), but there it gates **fault handling** (whether to process a faulting instruction's exception), not non-speculative scheduling. The guard ensures fault processing does not proceed while stores from earlier committed instructions are still in flight to the D-cache. The two uses share the same condition pattern but serve distinct purposes. | `CommitComm.nonSpecSeqNum` (*I) |
-| `bc_strictly_ordered_load[MaxThreads]` | DynInstWidth | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` (*I) |
+| `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly ordered load to replay (narrower than full `DynInstWidth` — see Section 3.4.6 for sub-field breakdown: `bc_sol_inst_seqnum` + `bc_sol_inst_tid` + `bc_sol_inst_pc`) | `CommitComm.strictlyOrderedLoad` (*I) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) | IQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1516](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1516)) | `IewComm.iqCount` (→Fetch) |
 | `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | LSQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) | `IewComm.ldstqCount` (→Fetch) |
@@ -1851,11 +1852,11 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > `begin()` points to the newest entry), removing entries with
 > `instSeqNum > squashed_seq_num`, and calling
 > `renameMap[tid]->setEntry(hb_it->archReg, hb_it->prevPhysReg)` to restore
-> old mappings. Note that gem5 does **not** immediately free squashed physical
-> registers — it places them in `freeingInProgress[tid]`
-> ([rename.cc:966](file:///home/cp/gem5/src/cpu/o3/rename.cc#L966)) for delayed
-> reclamation after the squash is confirmed, to avoid ownership hazards with
-> still-executing instructions in IEW.
+> old mappings. This spec replaces the history buffer with ROB-based recovery —
+> see the proposed algorithm below and the recommended `freeingInProgress`
+> hardware mechanism (which handles the delayed reclamation that gem5's
+> `doSquash()` performs via `freeingInProgress[tid]` at
+> [rename.cc:966](file:///home/cp/gem5/src/cpu/o3/rename.cc#L966)).
 >
 > **Proposed ROB-based squash recovery algorithm:** In this hardware-friendly
 > spec, the ROB replaces the Rename history buffer as the data source for squash
@@ -3226,9 +3227,9 @@ The commit arbiter evaluates `cmt_thread_ready` using the selected policy (Round
 A hardware implementation must define the sharing policy for each resource.
 The IQ and ROB partitioning policies are particularly important: they affect
 how many instructions each thread can have in-flight, which directly impacts
-> single-thread performance in mixed workloads. The FU pool's thread-agnostic
-> design means thread fairness depends entirely on the IQ scheduling order
-> (oldest-first per op-class priority queue at [inst_queue.cc:849](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L849)).
+single-thread performance in mixed workloads. The FU pool's thread-agnostic
+design means thread fairness depends entirely on the IQ scheduling order
+(oldest-first per op-class priority queue at [inst_queue.cc:849](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L849)).
 
 ### 6.4 Decoupled Frontend Mode
 
@@ -3267,18 +3268,22 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | Commit | RenameMap | `commit_to_rmap` + `rmap_to_commit` | `renameMap->setEntry()` (commit update) | Bidirectional |
 | Commit | FreeList | `commit_to_freelist` | `freeList->addReg()` (in gem5, called by Rename's `removeFromHistory()`; in this spec, called directly by Commit — see Section 3.3.14) | Forward |
 | IQ | MemDepUnit | `iq_to_mdu` + `mdu_to_iq` | `memDepUnit->insert/ready()` | Bidirectional |
+| Fetch | ITLB | `itlb_req` + `itlb_resp` | `cpu->mmu->translateTiming()` (async callback) | Bidirectional |
+| Fetch | I-Cache | `icache_req` + `icache_resp` | `sendTimingReq()` / `recvTimingResp()` via `RequestPort` | Bidirectional |
+| LSQ | DTLB | `dtlb_req` + `dtlb_resp` | `LSQRequest` translation (async callback) | Bidirectional |
+| D-Cache | LSQ | `snoop_inv` + `snoop_resp` | `checkSnoop()` snoop invalidation path | Bidirectional |
+| D-Cache | LSQ | `dcache_load_ports_free` + `dcache_store_ports_free` | `cacheLoadPorts` / `cacheStorePorts` port availability | Forward |
+| BAC | BPredUnit | `bpu_predict` + `bpu_update` + `bpu_squash` | `bpu->predict()`, `bpu->update()`, `bpu->squash()`, `BTBValid()`, `BTBGetInst()` | Bidirectional |
 | IEW | BAC | Via `backward_control` | Redirect signals | Backward |
 | Commit | Exception Handler | (out of scope) | `generateTrapEvent()` / `handleInterrupt()` — ISA-specific, see Section 3.3.23 | Forward |
 | D-Cache | Coherence Controller | (out of scope) | L2/memory bus interface — coherence-protocol-specific, see Section 3.3.24 | Bidirectional |
 | Commit | ThreadContext (CSR) | (out of scope) | `updateMiscRegs()` — ISA-specific, see Section 3.3.25 | Forward |
 
-> **Note on `bc_serialize_after_active`:** This signal is listed in the IEW
+> **Note on `bc_serialize_after_active`:** This signal is listed in the Rename
 > section of the backward control bus (Section 3.2.1) but is produced by Commit
-> and consumed by IQ. It is a new signal with no gem5 equivalent — gem5 handles
-> `SerializeAfter` by converting it to `SerializeBefore` on the next instruction
-> at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
-> This signal's placement in the backward bus table reflects its routing through
-> the shared backward control bus, not its producer/consumer relationship.
+> and consumed by IQ. Its placement in the backward bus table reflects routing
+> through the shared bus, not its producer/consumer relationship. See Section 2.5
+> for the full `SerializeAfter` mechanism and the rationale for this deviation.
 
 ---
 
@@ -3288,18 +3293,14 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 
 ## Appendix A: Superseded Interface Reference
 
-### A.1 `rename_to_commit` (Superseded — see Section 3.1.6 for rationale, Section 3.3.4 for replacement)
+### A.1 `rename_to_commit` (Superseded)
 
-This interface is **not present** in this hardware-friendly design. In gem5, it
-is a `TimeBuffer<RenameStruct>` wire carrying `rc_valid[MaxWidth]`,
-`rc_insts[MaxWidth]`, and `rc_size` that Commit reads for ROB insertion. In this
-spec, Rename inserts directly into the ROB (Section 3.3.4), eliminating the need
-for this forward path. See Section 3.1.6 for rationale.
+This interface is **not present** in this hardware-friendly design. See Section 3.1.6 for the authoritative rationale and Section 3.3.4 for the replacement (Rename→ROB direct insertion).
 
 ### A.2 Dead Code Omissions from Backward Control Bus
 
 The following gem5 `TimeStruct` fields are **omitted** from this spec's backward
-control bus (Section 3.2.1) because they are dead code in gem5 — declared but
+control bus (Section 3.2.1) because they are **dead code** in gem5 — declared but
 never written to a meaningful value, or written but never consumed:
 
 | Signal | gem5 Origin | Status |
@@ -3312,6 +3313,6 @@ never written to a meaningful value, or written but never consumed:
 | `bc_decode_branch_count[MaxThreads]` | `DecodeComm.branchCount` | Never written or read |
 
 Additionally, `IEWStruct.branchMispredict[MaxThreads]` and
-`IEWStruct.mispredPC[MaxThreads]` are dead code — they are only ever cleared
+`IEWStruct.mispredPC[MaxThreads]` are **dead code** — they are only ever cleared
 to `false`/`0` during thread cleanup and never set to meaningful values. These
 are already omitted from the `iew_to_commit` interface (Section 3.1.7).
