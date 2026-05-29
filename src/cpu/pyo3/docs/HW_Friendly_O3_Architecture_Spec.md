@@ -609,7 +609,7 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request flag (gem5: `squash`) — valid flag for any IEW-initiated squash (branch mispredict or memory violation) |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation). Gem5: `mispredictInst` — discriminates between branch mispredict and memory violation squashes. **Note:** Only branch-specific fields are needed (see §3.4.5) — narrower than full `DynInstWidth`. |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation). Gem5: `mispredictInst` — discriminates between branch mispredict and memory violation squashes. **Note:** Only branch-specific fields are needed (see Section 3.4.5) — narrower than full `DynInstWidth`. |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC state after mispredict (gem5: `pc`). **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum (gem5: `squashedSeqNum`) |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction in squash (gem5: `includeSquashInst`) |
@@ -739,7 +739,7 @@ with annotations showing their gem5 origin.
 | `bc_fetch_squash[MaxThreads]` | MaxThreads | Squash and redirect frontend. **Note:** This signal originates from Fetch's `bacResteer()` (not from IEW directly). IEW-originated squashes reach BAC via `bc_commit_pc` and the Commit-originated squash path. | `FetchComm.squash` |
 | `bc_fetch_next_pc[MaxThreads]` | PCStateWidth | New PC after Fetch-initiated redirect. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `FetchComm.nextPC` |
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after mispredict/squash. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW. | `CommitComm.pc` (*F) |
-| `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (branch mispredict — `mispredictInst != null` indicates the squash is due to a branch mispredict; the mispredicting instruction is **excluded** from the squash: `includeSquashInst = false`). **Note:** Only branch-specific fields are needed (see §3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.mispredictInst` (*F) |
+| `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (branch mispredict — `mispredictInst != null` indicates the squash is due to a branch mispredict; the mispredicting instruction is **excluded** from the squash: `includeSquashInst = false`). **Note:** Only branch-specific fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.mispredictInst` (*F) |
 | `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction causing non-mispredict squash (trap, TC write, `squashAfter` — `squashInst != null` indicates a non-branch squash; the squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally; for traps/TC writes, the faulting instruction itself is also squashed). **Note:** Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum (consumed by Fetch and IEW; Rename uses separate `bc_rename_commit_seqnum`/`bc_rename_squash_seqnum` derived signals — see Rename section below) | `CommitComm.doneSeqNum` (*F, I, R) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Branch actually taken (only meaningful when accompanied by a branch mispredict squash) | `CommitComm.branchTaken` (*F) |
@@ -1164,7 +1164,7 @@ comment at [iew.cc:1461-1462](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1461)
 states that `scheduleReadyInsts()` schedules "for instructions that will be
 executed next cycle" — the woken dependents are picked up by `executeInsts()`
 in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if timing cannot close — this adds 1
-> cycle of issue latency but relaxes the critical path. See §5.6 for timing
+> cycle of issue latency but relaxes the critical path. See Section 5.6 for timing
 > analysis.
 
 ##### IEW → IQ (insert / commit / wake)
@@ -1996,7 +1996,7 @@ but Commit only drives the free path.
 > violations are **detected by the LSQ** (not the MemDepUnit). The violation
 > signal flows through **two separate paths** from the same detection event:
 > 1. **Squash path**: LSQ detects violation → IEW generates backward bus squash
->    (`bc_mem_violation`, `ic_squash`, `ic_squashed_seqnum`, `ic_include_squash_inst=true`)
+>    (`bc_mem_violation`, `ic_squash`, `ic_squash_seqnum`, `ic_include_squash_inst=true`)
 >    → Commit receives squash → global pipeline squash initiated.
 > 2. **StoreSet update path**: LSQ detects violation → IEW calls
 >    `instQueue.violation(store, load)` → IQ forwards to
@@ -2304,7 +2304,7 @@ following hardware signals:
 
 #### 3.3.22 WB → ROB Interface
 
-> **Note on WB→ROB data path:** See §3.1.7 HW Deviation Note for the design
+> **Note on WB→ROB data path:** See Section 3.1.7 HW Deviation Note for the design
 > decision that eliminates the instruction bundle from `iew_to_commit` and routes
 > completion status via the WB→ROB direct update path instead. In gem5, writeback
 > communicates result status via shared `DynInstPtr` (pointer sharing makes
@@ -2420,7 +2420,7 @@ its constituent signals per interface. Other compound types (`PhysRegIdWidth`,
 > - `ROBInsertInstWidth` — only the ~15 fields in Section 3.4.16
 > - `WBUpdateInstWidth` — only the ~5 fields needed for WB→ROB completion
 >
-> Each sub-section below (3.4.1–3.4.16) defines the exact field set for its
+> Each sub-section below (3.4.1–3.4.17) defines the exact field set for its
 > interface. Use these field sets as the width definitions for hardware signal
 > bundles, not the full `DynInstWidth`.
 >
@@ -2703,8 +2703,8 @@ Carried in `rename_to_rob` for ROB entry allocation (Section 3.3.4). This is the
 >
 > **Note on squash recovery atomicity:** In gem5, `Rename::doSquash()` walks the
 > history buffer in a single software loop (unbounded). In hardware, the ROB
-> walk during squash recovery has a fixed per-cycle bandwidth — typically one
-> ROB entry per cycle. The rename map is updated incrementally as the ROB walk
+> walk during squash recovery has a fixed per-cycle bandwidth — `SquashWidth`
+> entries per cycle (Section 3.3.4, Section 5.1). The rename map is updated incrementally as the ROB walk
 > proceeds. While the squash is in progress, the rename map is in a partially
 > restored state; the Rename stage must be stalled until the walk completes.
 > Alternatively, a bulk-restore can accumulate `prevPhysReg` values during the
@@ -2888,8 +2888,8 @@ This parameter must be defined alongside `MaxWidth`, `ROBSize`, `IQSize`, etc.
 
 > **Critical concern: ROB walk for squash recovery.** This spec replaces the
 > Rename history buffer with ROB walking for squash recovery (Section 3.3.14).
-> With a 1-entry/cycle ROB walk bandwidth, a full 256-entry ROB squash takes
-> 256 cycles — unacceptable for a high-performance O3 core. A hardware
+> With a 1-entry/cycle ROB walk bandwidth (without checkpointing), a full
+> 256-entry ROB squash takes 256 cycles — unacceptable for a high-performance O3 core. A hardware
 > implementation **must** address this with one of:
 >
 > 1. **Rename map checkpointing (recommended)** — snapshot the rename map at
@@ -2922,9 +2922,9 @@ This parameter must be defined alongside `MaxWidth`, `ROBSize`, `IQSize`, etc.
 > **This spec's requirement: Option 3 (hybrid) is mandatory** for any ROB
 > larger than 64 entries. Pure ROB walking (Option 2) without checkpointing is
 > **non-viable** for production designs — a 256-entry ROB with 1-entry/cycle walk
-> takes 256 cycles to recover, during which the entire pipeline is stalled. For
-> small ROBs (≤64 entries), Option 2 with `SquashWidth = 4–8` is acceptable but
-> still suboptimal. The hybrid approach decouples the critical rename-map restore
+> takes 256 cycles to recover (with `SquashWidth=1`), during which the entire
+> pipeline is stalled. For small ROBs (≤64 entries), Option 2 with
+> `SquashWidth = 4–8` is acceptable but still suboptimal. The hybrid approach decouples the critical rename-map restore
 > (needed before Rename can resume) from the non-critical `freeingInProgress`
 > register identification (can lag behind). The `SquashWidth` parameter applies
 > to both the structure invalidation (IQ, LSQ) and the `freeingInProgress` drain.
@@ -3029,7 +3029,8 @@ before beginning RTL design.
 
 | Parameter | Description | Typical Value | Referenced In |
 |-----------|-------------|---------------|---------------|
-| `MaxWidth` | Maximum fetch/decode/rename/issue width (instructions per cycle) | 4–8 | Sections 3.1.2–3.1.5, 3.2.1 |
+| `MaxWidth` | Maximum fetch/decode/rename width (instructions per cycle) | 4–8 | Sections 3.1.2–3.1.5, 3.2.1 |
+| `IssueWidth` | Maximum issue width (instructions issued per cycle; typically ≤ `MaxWidth`, often 2–4 for 4–8 wide fetch) | 2–4 | Sections 3.3.5, 3.3.7 |
 | `MaxThreads` | Number of hardware threads (SMT) | 1–4 | Throughout |
 | `ROBSize` | Reorder Buffer entries per thread | 128–512 | Sections 3.2.1, 3.3.4, 5.1 |
 | `IQSize` | Instruction Queue entries per thread | 32–128 | Sections 3.2.1, 3.3.5 |
@@ -3224,7 +3225,7 @@ The commit arbiter evaluates `cmt_thread_ready` using the selected policy (Round
 
 A hardware implementation must define the sharing policy for each resource.
 The IQ and ROB partitioning policies are particularly important: they affect
-> how many instructions each thread can have in-flight, which directly impacts
+how many instructions each thread can have in-flight, which directly impacts
 > single-thread performance in mixed workloads. The FU pool's thread-agnostic
 > design means thread fairness depends entirely on the IQ scheduling order
 > (oldest-first per op-class priority queue at [inst_queue.cc:849](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L849)).
@@ -3271,7 +3272,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | D-Cache | Coherence Controller | (out of scope) | L2/memory bus interface — coherence-protocol-specific, see Section 3.3.24 | Bidirectional |
 | Commit | ThreadContext (CSR) | (out of scope) | `updateMiscRegs()` — ISA-specific, see Section 3.3.25 | Forward |
 
-> **Note on `bc_serialize_after_active`:** This signal is listed in the Rename
+> **Note on `bc_serialize_after_active`:** This signal is listed in the IEW
 > section of the backward control bus (Section 3.2.1) but is produced by Commit
 > and consumed by IQ. It is a new signal with no gem5 equivalent — gem5 handles
 > `SerializeAfter` by converting it to `SerializeBefore` on the next instruction
