@@ -139,6 +139,17 @@ I-cache and ITLB to fetch instruction bytes. Pre-decodes instructions, creates
 dynamic instruction entries, and assigns sequence numbers. Manages SMT fetch
 policies.
 
+> **Note on SMT fetch policies:** gem5 supports four `SMTFetchPolicy` modes
+> (defined in [SMT.py:42-43](file:///home/cp/gem5/src/cpu/o3/SMT.py#L42-L43)):
+> `RoundRobin` (default), `Branch` (favor thread with fewest branches),
+> `IQCount` (favor thread with fewest IQ entries), and `LSQCount` (favor
+> thread with fewest LSQ entries). The policy selects which thread to fetch
+> from on each cycle via a thread priority function at
+> [fetch.cc:1443-1454](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1443-L1454).
+> A hardware implementation should support at least `RoundRobin` and make the
+> fetch policy configurable. See Section 6.3 for additional SMT resource
+> sharing policies.
+
 ### 2.4 Decode
 **Function:** Receives fetched instructions, performs lightweight decode, detects
 early control mispredictions. Passes serialization-flagged instructions
@@ -192,11 +203,25 @@ rename history for squash/commit recovery. Handles serializing instructions.
 > instruction commits, Commit deasserts the signal and the IQ releases the
 > held instructions for scheduling.
 >
+> **Note on gem5's `SerializeAfter` handling (different from this spec):**
+> In gem5, `SerializeAfter` is **not** handled via a Commit→IQ signal. Instead,
+> when Rename encounters a `SerializeAfter` instruction, it calls
+> `serializeAfter()` at [rename.cc:733-741](file:///home/cp/gem5/src/cpu/o3/rename.cc#L733-L741),
+> which marks the **next instruction** in the rename queue as `SerializeBefore`
+> via `inst_list.front()->setSerializeBefore()` at
+> [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
+> This converts the `SerializeAfter` into a `SerializeBefore` on the subsequent
+> instruction, which then causes Rename to enter `SerializeStall`. Earlier
+> stages are indirectly stalled through `renameBlock`. This spec's
+> `bc_serialize_after_active` deviation avoids the need to mark the next
+> instruction and allows younger instructions to remain in the IQ (ready to
+> issue immediately once the serializing instruction commits), rather than
+> stalling the entire pipeline in Rename.
+>
 > **HW Implementation Note on `SerializeStall`:** A hardware implementation
 > requires: (1) a per-thread `rename_serialize_stall` state register in Rename,
-> (2) a consumer of `bc_rob_empty` (with its four-way conjunction:
-> `checkEmptyROB` AND ROB empty AND no stores pending WB AND no stores committed
-> this cycle — see Section 2.7), (3) a consumer of `instsInProgress[tid]`
+> (2) a consumer of `bc_rob_empty` (see Section 2.7 for the four-way
+> conjunction definition), (3) a consumer of `instsInProgress[tid]`
 > (a Rename-local counter — see note below), (4) a holding register for the
 > serializing instruction, and (5) a mechanism to re-queue the instruction after
 > the ROB drains. The stall-persistence condition at
@@ -529,8 +554,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 
 **Note:** In gem5, the `renameQueue` TimeBuffer is shared by IEW and Commit.
 **In this spec**, Rename inserts directly into the ROB (Section 3.3.4),
-eliminating the Commit read path — see Section 3.1.6 for the authoritative
-explanation of why `rename_to_commit` is superseded.
+eliminating the Commit read path — see Section 3.1.6 for rationale.
 
 #### 3.1.6 Rename → Commit: `rename_to_commit` — **SUPERSeded / NOT USED**
 
@@ -544,12 +568,10 @@ explanation of why `rename_to_commit` is superseded.
 > sole forward pipeline path from Rename.
 >
 > The gem5 `TimeBuffer<RenameStruct>` wire that Commit reads is **not present**
-> in this hardware-friendly design. Its signal table is documented in
-> Appendix A for reference only.
+> in this hardware-friendly design.
 >
-> **Cross-references:** This is the **authoritative** explanation of why
-> `rename_to_commit` is superseded. Other sections that mention this interface
-> (3.1.5, 3.3.4, 3.4.4) provide context-specific notes but refer back here.
+> **Signal table (for reference):** `rc_valid[MaxWidth]`, `rc_insts[MaxWidth]`,
+> `rc_size` — not used in this design.
 
 #### 3.1.7 IEW → Commit: `iew_to_commit`
 *(Replaces gem5 TimeBuffer\<IEWStruct\>; signal prefix `ic_` = "IEW-to-Commit")*
@@ -647,13 +669,16 @@ explanation of why `rename_to_commit` is superseded.
 A single global backward bus carries control signals from later stages to earlier
 stages. This replaces gem5's `TimeBuffer<TimeStruct>`.
 
-> **Naming convention note:** Backward bus signals use the `bc_` prefix. Most
-> signals follow the pattern `bc_{consumer}_{signal}` (e.g., `bc_rename_squash`
-> = consumed by Rename). Decode-originated signals that target Fetch use the
-> more explicit `bc_decode_{signal}_to_fetch` pattern to clarify the
-> producer→consumer direction, since these are point-to-point signals from
-> Decode to Fetch on the shared backward bus. Both patterns are valid; the
-> `_to_fetch` suffix is used where the producer-based naming adds clarity.
+> **Naming convention note:** Backward bus signals use the `bc_` prefix. The
+> **preferred** pattern is `bc_{consumer}_{signal}` (e.g., `bc_rename_squash`
+> = consumed by Rename). Decode-originated signals that target the frontend
+> use the `bc_decode_{signal}_to_fetch` pattern for historical reasons; note
+> that the `_to_fetch` suffix reflects the backward-bus routing convention, not
+> always the actual consumer — e.g., `bc_decode_branch_mispredict_to_fetch` is
+> consumed by **BAC** (at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347)),
+> not Fetch. A hardware implementation may rename these signals to follow the
+> consumer-based pattern uniformly (e.g., `bc_decode_branch_mispredict_to_bac`)
+> if preferred.
 
 Note: In gem5 `TimeStruct`, `RenameComm` is an empty struct. The Rename block/unblock
 signals are direct members of `TimeStruct` (not nested), and squash/free-entries are
@@ -696,7 +721,7 @@ with annotations showing their gem5 origin.
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after mispredict/squash. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW. | `CommitComm.pc` (*F) |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (branch mispredict — `mispredictInst != null` indicates the squash is due to a branch mispredict; the mispredicting instruction is **excluded** from the squash: `includeSquashInst = false`). **Note:** Only branch-specific fields are needed (see §3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.mispredictInst` (*F) |
 | `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction causing non-mispredict squash (trap, TC write, `squashAfter` — `squashInst != null` indicates a non-branch squash; the squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally; for traps/TC writes, the faulting instruction itself is also squashed). **Note:** Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum (consumed by Fetch and IEW; Rename uses separate `bc_rename_commit_seqnum`/`bc_rename_squash_seqnum` signals) | `CommitComm.doneSeqNum` (*F, I) |
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum (consumed by Fetch and IEW; Rename uses separate `bc_rename_commit_seqnum`/`bc_rename_squash_seqnum` derived signals — see Rename section below) | `CommitComm.doneSeqNum` (*F, I, R) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Branch actually taken (only meaningful when accompanied by a branch mispredict squash) | `CommitComm.branchTaken` (*F) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Interrupt is pending | `CommitComm.interruptPending` (*F) |
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Clear pending interrupt | `CommitComm.clearInterrupt` (*F) |
@@ -792,6 +817,7 @@ and `IewComm`/`CommitComm`):
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Available ROB entries | `CommitComm.freeROBEntries` (*R) |
 | `bc_rob_empty[MaxThreads]` | MaxThreads | ROB is empty — used by Rename to resolve `SerializeStall` (see [Section 2.5](#25-rename)). The four-way conjunction condition (`checkEmptyROB` AND `rob->isEmpty` AND `!hasStoresToWB` AND `!committedStores`) and `checkEmptyROB` gating mechanism are described in detail in Section 2.7. **Note:** This signal depends on IEW state (`bc_iew_has_stores_to_wb` — see IEW section below) and Commit state (`committedStores[tid]`) in addition to ROB emptiness — a hardware implementation must route the store-writeback-pending status from IEW to the Commit stage to compute this signal. | `CommitComm.emptyROB` (*R) |
 | `bc_used_rob[MaxThreads]` | MaxThreads | ROB entries consumed this cycle | `CommitComm.usedROB` (*R) |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | A `SerializeAfter` instruction is in-flight but not yet committed. **Produced by Commit, consumed by IQ.** IQ must hold younger instructions until this signal is deasserted. See Section 2.5 HW Implementation Note on `SerializeAfter`. | Commit (new signal, no gem5 equivalent — gem5 handles this via instruction flags and `SerializeBefore` conversion on the next instruction at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)) |
 
 > **Note on in-flight hazard accounting:** In gem5, Rename tracks
 > `instsInProgress[tid]`, `loadsInProgress[tid]`, and
@@ -832,7 +858,6 @@ and `IewComm`/`CommitComm`):
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) | IQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1516](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1516)) | `IewComm.iqCount` (→Fetch) |
 | `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | LSQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) | `IewComm.ldstqCount` (→Fetch) |
-| `bc_serialize_after_active[MaxThreads]` | MaxThreads | A `SerializeAfter` instruction is in-flight but not yet committed. IQ must hold younger instructions until this signal is deasserted. See Section 2.5 HW Implementation Note on `SerializeAfter`. | Commit (new signal, no gem5 equivalent — gem5 handles this via instruction flags and commit-time checks) |
 
 ### 3.3 Block → Stage Internal Interfaces
 
@@ -879,6 +904,18 @@ Source: [rename.cc](file:///home/cp/gem5/src/cpu/o3/rename.cc), declaration at [
 > through the normal rename path (if they have dedicated physical registers), or
 > (2) bypass rename entirely for misc registers and handle them directly in the
 > commit stage. See [rename_map.hh:208-218](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L208-L218).
+>
+> **Note on pinned-writes bookkeeping for misc registers:** In gem5, when a
+> non-`isAlwaysReady()` misc register is "renamed" (re-mapped to itself), the
+> `UnifiedRenameMap::rename()` function calls
+> `phys_reg->setNumPinnedWrites()` and `phys_reg->setNumPinnedWritesToComplete()`
+> at [rename_map.hh:211-215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215).
+> This bookkeeping is essential for the pinned-writes gating mechanism described
+> in Section 3.3.10 — the Scoreboard is only updated when the last pinned write
+> completes. A hardware implementation must replicate this: when a non-serializing
+> fixed-mapping register is "renamed" (re-mapped to itself), the pinned-writes
+> counters must be incremented so that the writeback path correctly gates the
+> Scoreboard update.
 
 > **Note on WAW hazard detection for non-serializing fixed-mapping registers:**
 > In gem5, `handleMiscRegWaW()` at
@@ -986,10 +1023,10 @@ Source: [free_list.hh:L83](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L83) (`S
 |--------|-------|-------------|
 | `sb_rename_query_ready` | 1 | Register is ready (maps to `scoreboard->getReg()` return value) |
 
-##### Scoreboard → Rename (squash recovery set ready)
+##### Rename → Scoreboard (squash recovery set ready)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_set_req_valid` | 1 | Mark register as ready (squash recovery: restore prev phys reg readiness) |
+| `sb_set_req_valid` | 1 | Request to mark register as ready (squash recovery: Rename calls `scoreboard->setReg()` to restore prev phys reg readiness at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)) |
 | `sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready |
 
 ###### gem5 Function Call Mapping
@@ -1024,6 +1061,7 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 | `rob_insert_req_valid` | 1 | Request to insert instruction (HW deviation: in gem5, Commit inserts, not Rename) |
 | `rob_insert_thread` | ThreadIdWidth | Thread ID |
 | `rob_insert_inst` | DynInstWidth | Instruction to insert (see Section 3.4.16 for sub-field breakdown) |
+| `rob_insert_set_can_commit` | 1 | Mark instruction as commit-ready at insert time (dispatch-time `setCanCommit()`). **Required for non-speculative instructions** that bypass normal writeback: NOPs ([iew.cc:1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1056)), store conditionals (`setCanCommit()` at [iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035), `insertNonSpec()` at [iew.cc:1036](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1036)), barriers (`setCanCommit()` at [iew.cc:1047](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1047), `insertBarrier()` at [iew.cc:1048](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1048)), and general non-speculative ops (`setCanCommit()` at [iew.cc:1073](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1073), `insertNonSpec()` at [iew.cc:1076](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1076)). In gem5, these call `setCanCommit()` at dispatch time rather than waiting for writeback. Without this signal, the ROB entry would never be marked commit-ready since these instructions never go through the WB→ROB update path. |
 | `rob_free_entries_req` | 1 | Query free ROB entries (combinational read) |
 
 ##### ROB → Rename (response)
@@ -1033,6 +1071,37 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries |
 | `rob_is_full` | 1 | ROB is full (per thread or total) |
 | `rob_is_empty` | 1 | ROB is empty (simple structural check — `rob->isEmpty(tid)`). Used by Rename for ROB capacity hazard checking. **Do not confuse with `bc_rob_empty`** (Section 3.2.1), which is the four-way conjunction signal (`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`) used for `SerializeStall` exit detection. The simple `rob_is_empty` is insufficient for `SerializeStall` exit because it does not account for in-flight store writebacks. |
+
+##### Rename → ROB (squash recovery read)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_squash_walk_req` | 1 | Request ROB walk for squash recovery |
+| `rob_squash_walk_thread` | ThreadIdWidth | Thread to walk |
+| `rob_squash_walk_start_seqnum` | SeqNumWidth | Starting sequence number (squash point) |
+
+##### ROB → Rename (squash recovery read response — one entry per cycle)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_squash_walk_valid` | 1 | Walk entry is valid |
+| `rob_squash_walk_seqnum` | SeqNumWidth | Sequence number of current entry |
+| `rob_squash_walk_num_dests` | log2(MaxDestRegs+1) | Number of destination registers |
+| `rob_squash_walk_arch_reg[MaxDestRegs]` | RegIdWidth | Architectural register for rename map restore |
+| `rob_squash_walk_prev_phys_reg[MaxDestRegs]` | PhysRegIdWidth | Previous physical register (for `rmap_set_req`) |
+| `rob_squash_walk_new_phys_reg[MaxDestRegs]` | PhysRegIdWidth | Allocated physical register (for `freeingInProgress`) |
+| `rob_squash_walk_done` | 1 | Walk complete (all entries from start to tail processed) |
+
+> **Note on ROB walk interface purpose:** This interface is required for the
+> ROB-based squash recovery algorithm (Section 3.3.14). In gem5, squash recovery
+> walks the Rename `historyBuffer` (a `std::list<RenameHistory>` at
+> [rename.hh:325](file:///home/cp/gem5/src/cpu/o3/rename.hh#L325)) using
+> `Rename::doSquash()` at [rename.cc:933-988](file:///home/cp/gem5/src/cpu/o3/rename.cc#L933-L988).
+> Since this spec replaces the history buffer with ROB-carried prev-phys-reg
+> arrays, the ROB must provide a sequential read interface for the walk. The walk
+> proceeds from the squash point toward the tail (newer entries) at one entry per
+> cycle. For each entry, Rename issues `rmap_set_req(archReg, prevPhysReg)` to
+> restore the rename map and populates the `freeingInProgress` buffer with the
+> squashed `newPhysReg` values. The walk bandwidth is `SquashWidth` entries per
+> cycle when combined with checkpointing (Section 5.1).
 
 > **Note on ROB insert fields for squash recovery:** Since this spec deviates from
 > gem5 by having Rename insert into the ROB directly (rather than Commit), each
@@ -1411,7 +1480,7 @@ Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing:** For loads, this signal is asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (registered, not combinational — the response arrives asynchronously from the D-cache via `completeAcc()` at [lsq_unit.cc:91](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L91)). For stores, this is asserted in the same cycle as the request (combinational — stores only compute the effective address). Store-to-load forwarding (SQ hit) is also combinational. See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing:** For loads, this signal is asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (registered, not combinational — the response arrives asynchronously from the D-cache via `recvTimingResp()` at [lsq_unit.cc:91](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L91) which triggers `inst->completeAcc()` at [lsq_unit.cc:1116](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1116)). For stores, this is asserted in the same cycle as the request (combinational — stores only compute the effective address). Store-to-load forwarding (SQ hit) is also combinational. See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
 | `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). Distinguishes response semantics: for loads, `lsq_execute_result` carries the loaded data (arriving asynchronously from D-cache via `completeAcc()`); for stores, `lsq_execute_result` is unused and only `lsq_execute_fault` is meaningful (the store computed its effective address but does not return data). AMOs follow the store path but also produce a load-like result (previous memory value) in `lsq_execute_result`. |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid only for loads and AMOs; unused for stores) |
@@ -1778,7 +1847,12 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > 2. **Rename map restoration:** Walk the ROB from the entry with `seqNum = SQ`
 >    **toward the tail** (newer/younger entries, larger seqNums), at
 >    `SquashWidth` entries per cycle. For each entry, issue
->    `rmap_set_req(archReg, prevPhysReg)` for all destination registers.
+>    `rmap_set_req(archReg, prevPhysReg)` for all destination registers
+>    **where `phys_dest_reg != prev_phys_reg`** — this guard skips misc/zero
+>    registers where no actual rename occurred (in gem5,
+>    `Rename::doSquash()` at [rename.cc:957](file:///home/cp/gem5/src/cpu/o3/rename.cc#L957)
+>    has the same guard: `if (hb_it->newPhysReg != hb_it->prevPhysReg)`).
+>    Similarly, only add to `freeingInProgress` entries where this guard holds.
 >    **Note on traversal direction vs. gem5:** This ROB walk traverses from
 >    older toward newer entries (toward the tail), undoing progressively younger
 >    mappings. In contrast, gem5's `Rename::doSquash()` at
@@ -1818,19 +1892,36 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > [rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367), populated
 > during `doSquash()` at [rename.cc:966](file:///home/cp/gem5/src/cpu/o3/rename.cc#L966),
 > and drained in `checkSignalsAndUpdate()` when
-> `!fromCommit->commitInfo[tid].robSquashing`. The mechanism works as a
-> three-phase protocol: **Squash detect → Delayed hold → Safe free**.
+> `!fromCommit->commitInfo[tid].robSquashing`. **In gem5, both the buffer and
+> the drain logic are owned by the Rename stage.** In this spec's deviation
+> where Commit directly frees registers to the FreeList, the ownership model
+> is: **Rename populates the buffer** (during ROB walk for squash recovery),
+> and **Commit drains the buffer** (when `robSquashing` is deasserted). The
+> buffer can be physically located in either Rename or Commit — the key
+> constraint is that Rename writes entries and Commit reads/drains them. A
+> practical hardware choice is to locate the buffer in Commit (since Commit
+> drives the `cmt_fl_free_req` signals to the FreeList), with Rename writing
+> entries via the ROB walk response interface (Section 3.3.4). The mechanism
+> works as a three-phase protocol: **Squash detect → Delayed hold → Safe free**.
 > 1. When a squash occurs, Rename walks the ROB (or history buffer) and
 >    identifies physical registers that were allocated to squashed instructions.
 >    These registers are **not** immediately returned to the FreeList — they are
 >    placed in a per-thread `freeingInProgress` FIFO/buffer.
-> 2. The Commit stage monitors `bc_iew_rob_squashing` (or a dedicated
->    `iew_all_squashed` signal). While squashing is in progress, the registers
->    remain held in `freeingInProgress`.
+> 2. The Commit stage monitors the squash state. While squashing is in progress,
+>    the registers remain held in `freeingInProgress`.
 > 3. Once the ROB confirms that all instructions younger than the squash point
->    have been removed from IEW (i.e., `!fromCommit->commitInfo[tid].robSquashing`),
->    the registers in `freeingInProgress` are safely returned to the FreeList via
->    `cmt_fl_free_req_valid`.
+>    have been removed from IEW, the registers in `freeingInProgress` are safely
+>    returned to the FreeList via `cmt_fl_free_req_valid`.
+>
+> **Note on drain condition for Commit→FreeList model:** In gem5, the
+> `freeingInProgress` drain is gated on
+> `!fromCommit->commitInfo[tid].robSquashing` (read by Rename from the backward
+> bus at [rename.cc:1366](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366)).
+> In this spec's deviation where Commit directly frees registers, Commit must
+> use an **internal** `squash_in_progress[tid]` flag (set when initiating a
+> squash, cleared when the ROB walk completes) rather than reading its own
+> `robSquashing` output from the backward bus. This avoids a circular dependency
+> where Commit would read a signal it produced itself.
 > This avoids the ownership hazard where IEW might still read a physical
 > register that has been reclaimed and reallocated to a newer instruction. The
 > Commit→FreeList reclamation interface (this section, below) provides the
@@ -1844,6 +1935,22 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > `ROBSize × 2` is sufficient for most ISAs. The buffer is drained at up to
 > `MaxDestRegs` entries per cycle (one commit's worth of reclamation per cycle)
 > when `!robSquashing`.
+>
+> **Note on checkpoint restore interface:** Section 5.1 recommends rename map
+> checkpointing (Option 3: hybrid checkpoint + ROB walk) as mandatory for ROBs
+> larger than 64 entries. The checkpoint mechanism is implementation-specific and
+> not part of gem5's O3 model (gem5 uses the history buffer approach exclusively).
+> A hardware implementation using checkpointing needs: (1) a checkpoint save
+> interface (`rmap_checkpoint_save_valid`, `rmap_checkpoint_id`) triggered at
+> branch prediction points, (2) a checkpoint restore interface
+> (`rmap_checkpoint_restore_valid`, `rmap_checkpoint_id`) triggered on squash,
+> which bulk-restores the rename map from the checkpoint SRAM, and (3) a
+> parallel `freeingInProgress` walk of the ROB (between the checkpoint and the
+> squash point) to identify squashed physical registers for delayed reclamation.
+> The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register
+> mappings per checkpoint. These signals are not defined in this spec's interface
+> tables since they are internal to the Rename block and
+> implementation-specific.
 
 ##### Commit → FreeList (reclaim)
 | Signal | Width | Description |
@@ -1932,15 +2039,6 @@ Source: [mem_dep_unit.hh:L130](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 **`memDepUnit->regsReady(inst)`**
 
 Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L133)
-
----
-
-#### 3.3.16 IEW → BAC (Frontend Redirect) — **LOGICAL / CONCEPTUAL**
-
-> This section's logical redirect signals and the physical signal path
-> explanation are now documented in the **§3.1.7 HW Design Note on squash signal
-> flow**, which includes the two-hop path description and the logical redirect
-> signal table. See Section 3.1.7 for the complete treatment.
 
 ---
 
@@ -2060,6 +2158,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `dtlb_resp_valid` | 1 | Translation complete |
 | `dtlb_resp_paddr` | AddrWidth | Translated physical address |
 | `dtlb_resp_fault` | FaultWidth | Translation fault (if any) |
+| `dtlb_resp_miss` | 1 | Translation miss — page table walk required. When asserted, the instruction must be stalled and re-issued after the walk completes. In gem5, this corresponds to `LSQRequest` being in the `Translation` state ([lsq.hh:258](file:///home/cp/gem5/src/cpu/o3/lsq.hh#L258)) with `isTranslationDelayed() == true` ([dyn_inst.hh:446-454](file:///home/cp/gem5/src/cpu/o3/dyn_inst.hh#L446-L454)). The LSQ detects this condition in `executeLoad`/`executeStore` at [lsq_unit.cc:632-633](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L632) and returns early without completing the access. When the page table walk finishes, the DTLB re-asserts `dtlb_resp_valid` with the translated address or a fault. |
 
 ---
 
@@ -2176,29 +2275,34 @@ following hardware signals:
 > checkpoint SRAM within the BPU, not full history structures. The width
 > depends on the BPU's internal history depth (e.g., `log2(MaxHistoryDepth+1)`).
 
+#### 3.3.23 WB → ROB Interface
+
 > **Note on WB→ROB data path:** See §3.1.7 HW Deviation Note for the design
 > decision that eliminates the instruction bundle from `iew_to_commit` and routes
 > completion status via the WB→ROB direct update path instead. In gem5, writeback
 > communicates result status via shared `DynInstPtr` (pointer sharing makes
 > `setExecuted()`/`setCanCommit()` immediately visible to the ROB). In hardware,
-> the ROB is a monolithic register file requiring an explicit write interface. The
-> fields needed from the ROB entry are documented below.
+> the ROB is a monolithic register file requiring an explicit write interface.
+> Additionally, `checkMisprediction()` at [iew.cc:1595-1625](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1595-L1625)
+> is called from `LSQUnit::writeback()` at [lsq_unit.cc:1158](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1158)
+> to detect load-value-dependent branch mispredictions — when a load completes
+> and its data changes the outcome of a dependent branch, the misprediction is
+> caught here and a squash is initiated via `squashDueToBranch()`.
 
-#### 3.3.23 WB → ROB Interface
-
-##### WB → ROB (completion status update)
+##### WB → ROB (completion status update — up to MaxWidth per cycle)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `wb_rob_update_valid` | 1 | Writeback result is valid this cycle |
-| `wb_rob_update_seqnum` | SeqNumWidth | ROB entry to update (sequence number) |
-| `wb_rob_update_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Destination physical register indices |
-| `wb_rob_update_result[MaxDestRegs]` | RegDataWidth | Execution result data |
-| `wb_rob_update_fault` | FaultWidth | Fault encountered during execution (extension width; 0 = no fault) |
-| `wb_rob_update_set_completed` | 1 | Mark instruction as execution-complete (gem5: `setExecuted()`) |
-| `wb_rob_update_set_can_commit` | 1 | Mark instruction as commit-ready (gem5: `setCanCommit()`) |
-| `wb_rob_update_branch_taken` | 1 | Actual branch direction (resolved at execute) |
-| `wb_rob_update_branch_mispredict` | 1 | Branch mispredict detected |
-| `wb_rob_update_effective_addr` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |
+| `wb_rob_update_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals (up to `wbWidth` instructions complete per cycle) |
+| `wb_rob_update_seqnum[MaxWidth]` | SeqNumWidth | ROB entry to update (sequence number) |
+| `wb_rob_update_dest_reg[MaxWidth][MaxDestRegs]` | PhysRegIdWidth | Destination physical register indices |
+| `wb_rob_update_result[MaxWidth][MaxDestRegs]` | RegDataWidth | Execution result data |
+| `wb_rob_update_fault[MaxWidth]` | FaultWidth | Fault encountered during execution (extension width; 0 = no fault) |
+| `wb_rob_update_set_completed[MaxWidth]` | 1 | Mark instruction as execution-complete (gem5: `setExecuted()`) |
+| `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Mark instruction as commit-ready (gem5: `setCanCommit()`) |
+| `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
+| `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
+| `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |
+| `wb_rob_update_size` | log2(MaxWidth+1) | Number of valid updates this cycle |
 
 #### 3.3.24 Commit ↔ Exception Handler / Interrupt Controller Interface — **OUT OF SCOPE**
 
@@ -2548,7 +2652,7 @@ was removed, and Section 3.4.16 documents the rename-time write interface.
 | `robhi_can_commit` | 1 | All results ready, can be committed | WB→ROB update |
 | `robhi_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Rename insert |
 | `robhi_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register IDs | Rename insert |
-| `robhi_phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Committed physical destination regs | Rename insert |
+| `robhi_phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Speculative physical destination regs (committed on retire) | Rename insert |
 | `robhi_prev_phys_reg[MaxDestRegs]` | PhysRegIdWidth | Previous physical regs (to reclaim) | Rename insert |
 | `robhi_is_store` | 1 | Instruction is a store | Rename insert |
 | `robhi_num_misc_dests` | log2(MaxMiscRegs+1) | Number of dest misc registers | Rename insert |
@@ -2676,7 +2780,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
 | WB→Scoreboard | `wb_sb_set_req_*` | **Combinational** (same-cycle) | Enables next-cycle reads to see updated state |
 | WB→ROB | `wb_rob_update_*` | **Combinational** (same-cycle) | Commit must see completion status immediately for cycle-by-cycle commit decisions |
 | IQ→Execute | `ie_valid`, `ie_insts`, `ie_size` | **Registered** (next-cycle) | Pipeline register between issue and execute stages |
-| Rename→ROB insert | `rob_insert_*` | **Combinational** (same-cycle) | Must take effect in same cycle for commit to see the ROB state |
+| Rename→ROB insert | `rob_insert_*` | **Combinational** (same-cycle) | Must take effect in same cycle for commit to see the ROB state. **Timing concern:** If Rename inserts and Commit reads the ROB head in the same cycle, a read-after-write hazard may arise. A hardware implementation may use a half-cycle boundary (Rename writes in first phase, Commit reads in second phase) or register the insertion (visible to Commit next cycle) with a corresponding adjustment to the structural hazard check. |
 | Commit→RenameMap | `cmt_rmap_set_*` | **Combinational** (same-cycle) | Architectural state update must be visible for next fetch/rename cycle |
 | Commit→FreeList | `cmt_fl_free_*` | **Combinational** (same-cycle) | PhysReg reclamation must be visible to Rename in next cycle |
 | BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU) | BPU lookup latency may span multiple cycles; pipeline accordingly |
@@ -2912,6 +3016,7 @@ before beginning RTL design.
 | `NumRegClasses` | Number of register classes (int, float, vec, etc.) | 4–8 | Section 5.5 |
 | `SquashWidth` | Instructions invalidated per cycle during squash | 4–8 | Section 5.1 |
 | `SquashCheckpointInterval` | Instructions between rename map checkpoints | Per-branch or 16–32 | Section 5.1 |
+| `FreeInProgressBufDepth` | Per-thread `freeingInProgress` buffer depth (max squashed phys regs held before safe free) | `ROBSize × 2` | Section 3.3.14 |
 | `FetchQueueDepth` | Per-thread fetch output buffer depth (Fetch→Decode) | 8–16 | Section 3.1.3 |
 | `DCACHE_HIT_CYCLES` | D-cache hit latency in cycles | 1–4 | Section 3.3.9 |
 | `IQ_WAKE_SELECT_CYCLES` | IQ wakeup+select latency (1=same cycle, 2=pipelined) | 1–2 | Section 3.3.5 |
@@ -2919,6 +3024,9 @@ before beginning RTL design.
 | `PCStateWidth` | PC state encoding width (ISA-specific) | 64–96 | Section 5.5 |
 | `LoadPorts` | Number of D-cache load ports | 2–4 | Section 3.3.21 |
 | `StorePorts` | Number of D-cache store ports | 1–2 | Section 3.3.21 |
+| `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries | 32–128 | Section 3.3.22 |
+| `MaxPinnedWrites` | Maximum pinned writes per instruction (multi-register dest) | 2–4 | Section 3.3.10 |
+| `FaultCodeWidth` | Fault type code bit width | 4–8 | Section 3.4.17 |
 
 ---
 
@@ -3068,8 +3176,20 @@ Stage local queues (skid buffers) are per-thread.
 > | **Commit** | RoundRobin (default) or OldestReady | `CommitPolicy` enum at [commit.cc:1449](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1449) | RoundRobin rotates thread priority after each commit; OldestReady picks the thread whose head ROB entry has the smallest seqNum. |
 > | **Fetch** | Per-thread interleaving | Fetch interleaves threads across I-cache accesses | Per-thread fetch state machines are independent (Section 3.3.18) |
 >
-> A hardware implementation must define the sharing policy for each resource.
-> The IQ and ROB partitioning policies are particularly important: they affect
+> Commit in gem5 reads the **CommitPolicy** parameter at startup to determine the scheduling policy ([commit.cc:1449](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1449)). A hardware implementation must replicate this policy selection, typically as a configurable register or compile-time parameter.
+
+A hardware implementation needs the following commit arbitration signals:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `cmt_thread_select[MaxThreads]` | MaxThreads | One-hot thread selection for commit this cycle |
+| `cmt_thread_ready[MaxThreads]` | MaxThreads | Per-thread ROB head is ready to commit |
+| `cmt_thread_rob_empty[MaxThreads]` | MaxThreads | Per-thread ROB is empty |
+
+The commit arbiter evaluates `cmt_thread_ready` using the selected policy (RoundRobin rotates priority after each commit; OldestReady picks the thread whose head ROB entry has the smallest seqNum) and asserts `cmt_thread_select` for exactly one thread per cycle.
+
+A hardware implementation must define the sharing policy for each resource.
+The IQ and ROB partitioning policies are particularly important: they affect
 > how many instructions each thread can have in-flight, which directly impacts
 > single-thread performance in mixed workloads. The FU pool's thread-agnostic
 > design means thread fairness depends entirely on the IQ scheduling order
@@ -3117,6 +3237,14 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | D-Cache | Coherence Controller | (out of scope) | L2/memory bus interface — coherence-protocol-specific, see Section 3.3.25 | Bidirectional |
 | Commit | ThreadContext (CSR) | (out of scope) | `updateMiscRegs()` — ISA-specific, see Section 3.3.26 | Forward |
 
+> **Note on `bc_serialize_after_active`:** This signal is listed in the Rename
+> section of the backward control bus (Section 3.2.1) but is produced by Commit
+> and consumed by IQ. It is a new signal with no gem5 equivalent — gem5 handles
+> `SerializeAfter` by converting it to `SerializeBefore` on the next instruction
+> at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
+> This signal's placement in the backward bus table reflects its routing through
+> the shared backward control bus, not its producer/consumer relationship.
+
 ---
 
 *End of specification.*
@@ -3125,19 +3253,13 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 
 ## Appendix A: Superseded Interface Reference
 
-### A.1 `rename_to_commit` Signal Table (Superseded — see Section 3.1.6 for rationale, Section 3.3.4 for replacement)
+### A.1 `rename_to_commit` (Superseded — see Section 3.1.6 for rationale, Section 3.3.4 for replacement)
 
-This interface is **not present** in this hardware-friendly design. It documents
-the gem5 `TimeBuffer<RenameStruct>` wire that Commit reads for ROB insertion.
-In this spec, Rename inserts directly into the ROB (Section 3.3.4), eliminating
-the need for this forward path. See Section 3.1.6 for the authoritative
-explanation of why this interface is superseded.
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `rc_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `rc_insts[MaxWidth]` | DynInstWidth | Renamed instructions (for ROB insertion) |
-| `rc_size` | log2(MaxWidth+1) | Number of valid instructions |
+This interface is **not present** in this hardware-friendly design. In gem5, it
+is a `TimeBuffer<RenameStruct>` wire carrying `rc_valid[MaxWidth]`,
+`rc_insts[MaxWidth]`, and `rc_size` that Commit reads for ROB insertion. In this
+spec, Rename inserts directly into the ROB (Section 3.3.4), eliminating the need
+for this forward path. See Section 3.1.6 for rationale.
 
 ### A.2 Dead Code Omissions from Backward Control Bus
 
