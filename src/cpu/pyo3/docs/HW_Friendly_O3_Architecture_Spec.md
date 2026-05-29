@@ -96,17 +96,20 @@ Processes squash signals to redirect the frontend.
 > and signal FTQ back-pressure to the BAC prediction logic. `FTQFull` is set
 > when the FTQ cannot accept more entries
 > ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443));
-> `FTQLocked` is set when BAC's pre-decode logic detects a complex instruction
-> that requires FTQ locking — either a branch type mismatch between BPU
-> prediction and the pre-decoded instruction
+> `FTQLocked` is triggered when BAC's pre-decode logic detects a complex
+> instruction that requires FTQ locking — either a branch type mismatch between
+> BPU prediction and the pre-decoded instruction
 > ([bac.cc:808-820](file:///home/cp/gem5/src/cpu/o3/bac.cc#L808-L820)), or a
 > multi-branch microcoded instruction
 > ([bac.cc:833-846](file:///home/cp/gem5/src/cpu/o3/bac.cc#L833-L846)). In both
-> cases, `squashBpuHistories()` is called before `ftq->lock(tid)`, but this is
-> BPU history cleanup within the pre-decode flow, **not** pipeline squash
-> recovery. The FTQ is unlocked when BAC is reset via a `bacResteer()` call from
-> Fetch. `Blocked` is used when the thread is stalled (e.g., by BPU stalls or
-> pipeline backpressure).
+> cases, `squashBpuHistories()` is called before `ftq->lock(tid)`. Note that
+> these lines call `ftq->lock(tid)` which sets the **FTQ's internal locked
+> state**; BAC detects this on the next `checkSignalsAndUpdate()` call and sets
+> its own `bacStatus[tid] = FTQLocked` at
+> [bac.cc:413](file:///home/cp/gem5/src/cpu/o3/bac.cc#L413). The FTQ is
+> unlocked when BAC is reset via a `bacResteer()` call from Fetch. `Blocked`
+> is used when the thread is stalled (e.g., by BPU stalls or pipeline
+> backpressure).
 
 ### 2.2 FTQ — Fetch Target Queue
 **Function:** Per-thread queue holding predicted fetch targets (start PC, end PC,
@@ -178,21 +181,40 @@ rename history for squash/commit recovery. Handles serializing instructions.
 > signal (or equivalent) that gates Rename's output while in `SerializeStall`,
 > preventing any instructions from being emitted until the ROB drains.
 >
+> **HW Implementation Note on `SerializeAfter`:** Unlike `SerializeBefore`
+> (which stalls in Rename), `SerializeAfter` instructions pass through the
+> pipeline but prevent younger instructions from executing until they commit.
+> A hardware implementation needs: (1) a `serialize_after` flag in the ROB entry
+> for the serializing instruction, (2) a `bc_serialize_after_active` signal from
+> Commit to IEW (asserted while a `SerializeAfter` instruction is in-flight but
+> not yet committed), and (3) IQ logic to hold younger instructions in the
+> not-ready state until the signal is deasserted. When the `SerializeAfter`
+> instruction commits, Commit deasserts the signal and the IQ releases the
+> held instructions for scheduling.
+>
 > **HW Implementation Note on `SerializeStall`:** A hardware implementation
 > requires: (1) a per-thread `rename_serialize_stall` state register in Rename,
 > (2) a consumer of `bc_rob_empty` (with its four-way conjunction:
 > `checkEmptyROB` AND ROB empty AND no stores pending WB AND no stores committed
-> this cycle — see Section 2.7), (3)
-> a holding register for the serializing instruction, and (4) a mechanism to
-> re-queue the instruction after the ROB drains. In gem5, the stall condition at
-> [rename.cc:1296](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1296) also checks
-> `instsInProgress[tid] == 0` in addition to `bc_rob_empty` — the instruction
-> must wait until all in-flight instructions (those dispatched but not yet
-> reflected in ROB/IQ/LSQ occupancy counts) have been accounted for. When
-> `bc_rename_serialize_stall` is asserted, Rename stalls and holds the
-> serializing instruction. When `bc_rob_empty` is asserted and `instsInProgress`
-> is zero, Rename transitions out of `SerializeStall`, clears the serializing
-> instruction's `SerializeBefore` flag, and re-queues it for processing.
+> this cycle — see Section 2.7), (3) a consumer of `instsInProgress[tid]`
+> (a Rename-local counter — see note below), (4) a holding register for the
+> serializing instruction, and (5) a mechanism to re-queue the instruction after
+> the ROB drains. The stall-persistence condition at
+> [rename.cc:1295-1296](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1295-L1296)
+> is: `renameStatus[tid] == SerializeStall && (!emptyROB[tid] || instsInProgress[tid])`.
+> This means Rename **keeps stalling** as long as either the ROB is non-empty OR
+> there are still in-flight instructions (dispatched but not yet reflected in
+> ROB/IQ/LSQ occupancy counts). The stall is released only when **both** the ROB
+> is drained **and** `instsInProgress[tid] == 0`.
+>
+> **Important:** `instsInProgress[tid]` is a Rename-local counter
+> ([rename.hh:378-388](file:///home/cp/gem5/src/cpu/o3/rename.hh#L378-L388)),
+> NOT part of the `bc_rob_empty` backward bus signal. It tracks instructions that
+> have been dispatched by Rename but are not yet visible in the ROB/IQ/LSQ
+> occupancy counts (due to pipeline latency). A hardware implementation that uses
+> combinational (same-cycle) occupancy readback (Section 4 timing recommendation)
+> can eliminate this counter entirely, since the ROB/IQ/LSQ free-entry signals
+> already reflect real-time occupancy.
 
 ### 2.6 IEW — Issue / Execute / Writeback
 **Function:**
@@ -810,6 +832,7 @@ and `IewComm`/`CommitComm`):
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) | IQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1516](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1516)) | `IewComm.iqCount` (→Fetch) |
 | `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | LSQ occupancy count (for Fetch/SMT policy; written to `toFetch` at [iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) | `IewComm.ldstqCount` (→Fetch) |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | A `SerializeAfter` instruction is in-flight but not yet committed. IQ must hold younger instructions until this signal is deasserted. See Section 2.5 HW Implementation Note on `SerializeAfter`. | Commit (new signal, no gem5 equivalent — gem5 handles this via instruction flags and commit-time checks) |
 
 ### 3.3 Block → Stage Internal Interfaces
 
@@ -1060,8 +1083,7 @@ in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if tim
 |--------|-------|-------------|
 | `iq_insert_valid` | 1 | Insert instruction into IQ |
 | `iq_insert_inst` | DynInstWidth | Instruction to insert |
-| `iq_insert_non_spec` | 1 | Insert as non-speculative |
-| `iq_insert_barrier` | 1 | Insert memory/write barrier (internally triggers both MemDepUnit barrier insertion and IQ non-speculative insertion — see note below) |
+| `iq_insert_qualifier` | 2 | Insert type qualifier: `00` = normal speculative, `01` = non-speculative, `10` = barrier (implies non-speculative + MemDepUnit barrier insertion). `11` = reserved. See note below on encoding rationale. |
 | `iq_wakeup_valid` | 1 | Wake up dependents |
 | `iq_wakeup_inst` | DynInstWidth | Completed (producer) instruction |
 | `iq_commit_seqnum` | SeqNumWidth | Commit all instructions up to this seqNum (general commit notification; maps to gem5 `IQ::commit(seqNum, tid)`) |
@@ -1095,7 +1117,7 @@ Source: [inst_queue.hh:L277](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L277)
 
 Source: [inst_queue.hh:L280](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L280)
 
-> **Note on interface design:** In gem5, `insertNonSpec()` is a separate method from `insert()`. For hardware efficiency, this spec uses a single insert interface with an `iq_insert_non_spec` qualifier bit rather than separate valid signals. This reduces wire count while maintaining the same semantics.
+> **Note on interface design:** In gem5, `insertNonSpec()` is a separate method from `insert()`. For hardware efficiency, this spec uses a single insert interface with a 2-bit `iq_insert_qualifier` encoding rather than separate valid signals. This reduces wire count while maintaining the same semantics. The encoding uses `00` = normal, `01` = non-speculative, `10` = barrier (which implies non-speculative). In gem5, `insertBarrier()` at [inst_queue.cc:748-753](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L748-L753) calls both `memDepUnit[tid].insertBarrier()` and `insertNonSpec()` internally — a barrier is always non-speculative. The 2-bit encoding captures this semantic relationship: asserting barrier (`10`) without non-speculative (`01`) is an impossible state that the encoding prevents.
 >
 > **Note on `insertNonSpec()` dependency tracking:** In gem5,
 > `insertNonSpec()` ([inst_queue.cc:707-745](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L707))
@@ -1106,17 +1128,17 @@ Source: [inst_queue.hh:L280](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L280)
 > `addIfReady()` — they are not eligible for immediate issue even if sources
 > are ready, but instead wait for an explicit commit signal (`iq_non_spec_seqnum`
 > from the backward bus) to become schedulable via `scheduleNonSpec()`. A
-> hardware implementation using the unified insert interface with an
-> `iq_insert_non_spec` qualifier bit must replicate this behavior: when the
-> qualifier bit is set, do not register source-operand dependency edges.
+> hardware implementation using the `iq_insert_qualifier` encoding must replicate
+> this behavior: when the qualifier is `01` (non-spec) or `10` (barrier), do not
+> register source-operand dependency edges.
 
-> **Note on `iq_insert_barrier` internal behavior:** In gem5, `insertBarrier()`
+> **Note on `iq_insert_qualifier = 10` (barrier) internal behavior:** In gem5, `insertBarrier()`
 > ([inst_queue.cc:748-753](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L748-L753))
 > is a superset of `insertNonSpec()`: it first calls
 > `memDepUnit[tid].insertBarrier(barr_inst)` to register the barrier in the
 > memory dependence unit, then delegates to `insertNonSpec(barr_inst)` for the
 > IQ insertion. A hardware implementation must replicate this two-step behavior:
-> when `iq_insert_barrier` is asserted, the IQ must (1) insert the barrier into
+> when `iq_insert_qualifier = 10` (barrier) is asserted, the IQ must (1) insert the barrier into
 > the MemDepUnit via `mdu_insert_barrier_req` (Section 3.3.15), and (2) insert
 > the instruction into the IQ's non-speculative tracking structure.
 
@@ -1290,6 +1312,45 @@ Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
 > match + size/offset check) is a critical timing path in hardware and typically
 > uses a content-addressable structure in the SQ.
 >
+> **HW Design Note on memory replay/retry paths:** In gem5, there are four
+> distinct paths for handling memory instruction failures, which a hardware
+> implementation must differentiate:
+>
+> 1. **Reschedule** (`rescheduleMemInst()` at [inst_queue.cc:1198-1208](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1198-L1208)):
+>    Marks a memory instruction for later re-issue. Called for: (a) **partial
+>    store-to-load forwarding** — a store partially overlaps the load's address
+>    but does not fully cover it ([lsq_unit.cc:1574](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1574));
+>    (b) **strictly-ordered loads** not yet at commit head
+>    ([lsq_unit.cc:1359](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1359)).
+>    The instruction is marked as needing re-issue but is NOT immediately
+>    scheduled back onto the ready list.
+>
+> 2. **Replay** (`replayMemInst()` at [inst_queue.cc:1211-1214](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1211-L1214)):
+>    Triggers the memory dependence unit to put all previously rescheduled
+>    instructions back onto the ready list. Called when the blocking store
+>    completes ([lsq_unit.cc:1078](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1078),
+>    [lsq_unit.cc:1201](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1201)), or
+>    when a strictly-ordered load is cleared at commit. This is the **second
+>    phase** of the two-phase reschedule→replay protocol.
+>
+> 3. **Retry** (`retryMemInst()` at [inst_queue.cc:1234-1237](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1234-L1237)):
+>    When a D-cache NAK occurs and the cache is NOT blocked, the instruction is
+>    pushed onto a retry list for re-issue next cycle
+>    ([lsq_unit.cc:1625](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1625)).
+>
+> 4. **Block** (`blockMemInst()` at [inst_queue.cc:1223-1231](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1223-L1231)):
+>    When a D-cache NAK occurs and the cache IS blocked, the instruction is
+>    blocked indefinitely until `cacheUnblocked()` is called
+>    ([lsq_unit.cc:1627](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1627)),
+>    which moves all blocked instructions to the retry list.
+>
+> **Note:** Memory ordering violations (store-to-load ordering detected at
+> execute) follow a completely different path: they trigger a **full pipeline
+> squash** via `squashDueToMemOrder()` at [iew.cc:1334-1337](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1334-L1337),
+> not a reschedule. The `lsq_store_violation` signal in this interface triggers
+> the squash path, while the `mdu_violation_valid` signal (Section 3.3.15) trains
+> the StoreSet predictor to avoid future violations.
+>
 > **HW Design Note on LSQ squash handling:** When a squash occurs (signaled via
 > `bc_iew_squash` or `bc_rob_squashing`), the LSQ must invalidate all loads and
 > stores younger than the squash point (`squashedSeqNum`). In gem5, this is done
@@ -1333,13 +1394,24 @@ Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
 > store ports are available, only one store may be outstanding at a time. This
 > constraint does not apply under relaxed memory models (e.g., ARM's weak
 > ordering).
+>
+> **HW Design Note on store writeback pipeline delay:** In gem5,
+> `writebackStores()` is called **before** `commitStores()` within the same
+> IEW tick ([iew.cc:1480](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1480) vs
+> [iew.cc:1494](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494)). This means
+> stores committed in cycle N are not written back to the D-cache until cycle
+> N+1 at the earliest (the writeback uses "leftover bandwidth" from the current
+> tick). A hardware implementation must account for this one-cycle pipeline delay
+> between the commit marking and the actual D-cache writeback. The
+> `lsq_writeback_req` signal above represents the writeback request, which is
+> asserted one or more cycles after the store's commit signal.
 
 ##### LSQ → IEW (response / status)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing:** For loads, this signal is asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (registered, not combinational — the response arrives asynchronously from the D-cache via `completeAcc()` at [lsq_unit.cc:91](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L91)). For stores, this is asserted in the same cycle as the request (combinational — stores only compute the effective address). Store-to-load forwarding (SQ hit) is also combinational. See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
 | `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). Distinguishes response semantics: for loads, `lsq_execute_result` carries the loaded data (arriving asynchronously from D-cache via `completeAcc()`); for stores, `lsq_execute_result` is unused and only `lsq_execute_fault` is meaningful (the store computed its effective address but does not return data). AMOs follow the store path but also produce a load-like result (previous memory value) in `lsq_execute_result`. |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid only for loads and AMOs; unused for stores) |
@@ -1658,6 +1730,28 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > bypassing the need for a history buffer in Rename. The hardware implementation
 > must ensure that the old physical register is only freed after the committing
 > instruction's new mapping has been established in the commit rename map.
+>
+> **Critical distinction — two register reclamation paths:** There are two
+> fundamentally different reclamation paths, and the spec must keep them separate:
+>
+> 1. **Commit-time reclamation (immediate):** When an instruction commits, its
+>    `prevPhysReg` (the old mapping that is now dead because the new mapping has
+>    been committed) is freed **immediately** to the FreeList. This is safe because
+>    no instruction can reference the old mapping after commit. In gem5, this is
+>    done by `Rename::removeFromHistory()` at [rename.cc:1030](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1030):
+>    `freeList->addReg(hb_it->prevPhysReg)`. In this spec, Commit performs this
+>    directly via `cmt_fl_free_req(prevPhysReg)` signals below.
+>
+> 2. **Squash-time reclamation (delayed via `freeingInProgress`):** When a squash
+>    occurs, the squashed instruction's `newPhysReg` (the register that was
+>    **allocated** to it but never committed) goes into a per-thread
+>    `freeingInProgress` buffer for **delayed** reclamation. This is necessary
+>    because the register may still be read by in-flight instructions in IEW that
+>    have not yet been squashed. In gem5, this is done by `Rename::doSquash()` at
+>    [rename.cc:966](file:///home/cp/gem5/src/cpu/o3/rename.cc#L966):
+>    `freeingInProgress[tid].push_back(hb_it->newPhysReg)`. The buffer is drained
+>    to the FreeList only after the squash is confirmed (see the three-phase
+>    protocol below).
 >
 > **Note on squash recovery for the rename map:** Since this spec removes the
 > Rename history buffer, squash recovery for the speculative rename map must
@@ -2150,6 +2244,26 @@ following hardware signals:
 >
 > The CSR register file is architecturally committed state and is **not**
 > subject to speculative rollback — writes occur only at commit time.
+
+#### 3.3.27 Additional Out-of-Scope Items
+
+> **HTM (Hardware Transactional Memory):** gem5 supports HTM via
+> `htmStarts`/`htmStops`/`inHtmTransactionalState()` in the Commit stage and
+> `ldstQueue` HTM state tracking. HTM transaction boundaries affect squash
+> recovery (abort signaling) and memory ordering. This spec does not define HTM
+> interfaces — they are ISA-specific and outside the scope of this
+> microarchitecture spec.
+
+> **Checker CPU interface:** gem5 supports a checker CPU (`cpu->checker`) that
+> verifies committed instructions against a reference model. This is a
+> **simulation artifact** and has no hardware equivalent. A hardware
+> implementation should omit all checker-related logic.
+
+> **Statistics and debug infrastructure:** gem5 has extensive statistics
+> (`CommitStats`, `IEWStats`, etc.) and `DPRINTF` debug infrastructure. These
+> are simulation artifacts and have no hardware equivalent. A hardware
+> implementation should replace these with standard debug/trace interfaces
+> (e.g., ARM CoreSight, RISC-V debug spec).
 
 ### 3.4 Compound Type Sub-Field Breakdowns
 
@@ -2674,10 +2788,15 @@ This parameter must be defined alongside `MaxWidth`, `ROBSize`, `IQSize`, etc.
 >    rename-map restore (needed before Rename can resume) from the non-critical
 >    register reclamation (can lag behind).
 >
-> **This spec's recommendation: Option 3 (hybrid)** for any ROB larger than 64
-> entries. For small ROBs (≤64 entries), Option 2 with `SquashWidth = 4–8` is
-> acceptable. The `SquashWidth` parameter applies to both the structure
-> invalidation (IQ, LSQ) and the ROB walk / `freeingInProgress` drain.
+> **This spec's requirement: Option 3 (hybrid) is mandatory** for any ROB
+> larger than 64 entries. Pure ROB walking (Option 2) without checkpointing is
+> **non-viable** for production designs — a 256-entry ROB with 1-entry/cycle walk
+> takes 256 cycles to recover, during which the entire pipeline is stalled. For
+> small ROBs (≤64 entries), Option 2 with `SquashWidth = 4–8` is acceptable but
+> still suboptimal. The hybrid approach decouples the critical rename-map restore
+> (needed before Rename can resume) from the non-critical `freeingInProgress`
+> register identification (can lag behind). The `SquashWidth` parameter applies
+> to both the structure invalidation (IQ, LSQ) and the `freeingInProgress` drain.
 >
 > **Design parameter: `SquashCheckpointInterval`** — number of instructions
 > between rename map checkpoints. Default: per-branch (every predicted branch
@@ -2770,6 +2889,36 @@ carefully designed for timing closure:
 > consider pipelining (Wakeup=cycle N, Select=cycle N+1) which adds 1 cycle of
 > issue latency for wake-and-issue chains but relieves the CAM/arbiter critical
 > path.
+
+### 5.7 Design Parameter Summary
+
+The following table consolidates all design parameters referenced throughout this
+specification. A hardware implementation must define values for all parameters
+before beginning RTL design.
+
+| Parameter | Description | Typical Value | Referenced In |
+|-----------|-------------|---------------|---------------|
+| `MaxWidth` | Maximum fetch/decode/rename/issue width (instructions per cycle) | 4–8 | Sections 3.1.2–3.1.5, 3.2.1 |
+| `MaxThreads` | Number of hardware threads (SMT) | 1–4 | Throughout |
+| `ROBSize` | Reorder Buffer entries per thread | 128–512 | Sections 3.2.1, 3.3.4, 5.1 |
+| `IQSize` | Instruction Queue entries per thread | 32–128 | Sections 3.2.1, 3.3.5 |
+| `LQSize` | Load Queue entries per thread | 32–64 | Sections 3.2.1, 3.3.8 |
+| `SQSize` | Store Queue entries per thread | 32–64 | Sections 3.2.1, 3.3.8 |
+| `MaxSrcRegs` | Maximum source registers per instruction | 4–8 | Sections 3.4.1, 3.4.7 |
+| `MaxDestRegs` | Maximum destination registers per instruction | 2–4 | Sections 3.4.1, 3.3.14 |
+| `MaxMiscRegs` | Maximum misc register destinations per instruction | 1–2 | Section 3.4.16 |
+| `NumPhysRegs` | Total physical registers per class | 256–512 | Section 3.4.17 |
+| `NumArchRegs` | Architectural registers per class | 32–64 | Section 5.1 |
+| `NumRegClasses` | Number of register classes (int, float, vec, etc.) | 4–8 | Section 5.5 |
+| `SquashWidth` | Instructions invalidated per cycle during squash | 4–8 | Section 5.1 |
+| `SquashCheckpointInterval` | Instructions between rename map checkpoints | Per-branch or 16–32 | Section 5.1 |
+| `FetchQueueDepth` | Per-thread fetch output buffer depth (Fetch→Decode) | 8–16 | Section 3.1.3 |
+| `DCACHE_HIT_CYCLES` | D-cache hit latency in cycles | 1–4 | Section 3.3.9 |
+| `IQ_WAKE_SELECT_CYCLES` | IQ wakeup+select latency (1=same cycle, 2=pipelined) | 1–2 | Section 3.3.5 |
+| `SeqNumWidth` | Sequence number bit width | 48–64 | Throughout |
+| `PCStateWidth` | PC state encoding width (ISA-specific) | 64–96 | Section 5.5 |
+| `LoadPorts` | Number of D-cache load ports | 2–4 | Section 3.3.21 |
+| `StorePorts` | Number of D-cache store ports | 1–2 | Section 3.3.21 |
 
 ---
 
