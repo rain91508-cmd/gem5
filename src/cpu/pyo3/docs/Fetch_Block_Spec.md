@@ -27,6 +27,13 @@
    - 2.11 [Squash Handling](#211-squash-handling)
    - 2.12 [Pipelined I-Cache Access](#212-pipelined-i-cache-access)
    - 2.13 [Fault Handling](#213-fault-handling)
+   - 2.14 [Micro-op ROM (`inRom`) Handling](#214-micro-op-rom-inrom-handling)
+   - 2.15 [`newMacro` Flag and Macroop Transition Logic](#215-newmacro-flag-and-macroop-transition-logic)
+   - 2.16 [`curFT` Lifecycle in the Fetch Loop](#216-curft-lifecycle-in-the-fetch-loop)
+   - 2.17 [`fetchOffset` / `pcOffset` Semantics](#217-fetchoffset--pcoffset-semantics)
+   - 2.18 [`blkOffset` and `numInsts` Calculations](#218-blkoffset-and-numinsts-calculations)
+   - 2.19 [Drain Stall Mechanism](#219-drain-stall-mechanism)
+   - 2.20 [`tick()` Orchestration and Output Structure Management](#220-tick-orchestration-and-output-structure-management)
 3. [Interfaces](#3-interfaces)
    - 3.1 [FTQ → Fetch: `ftq_to_fetch`](#31-ftq--fetch-ftq_to_fetch)
    - 3.2 [Fetch → Decode: `fetch_to_decode`](#32-fetch--decode-fetch_to_decode)
@@ -41,7 +48,7 @@
    - 4.3 [Fetch Queue Drain Timing](#43-fetch-queue-drain-timing)
    - 4.4 [Pipelined I-Cache Prefetch](#44-pipelined-i-cache-prefetch)
 5. [State Machine](#5-state-machine)
-   - 5.1 [Per-Thread Fetch FSM (12 States)](#51-per-thread-fetch-fsm-12-states)
+   - 5.1 [Per-Thread Fetch FSM (11 States)](#51-per-thread-fetch-fsm-11-states)
    - 5.2 [State Transition Table](#52-state-transition-table)
    - 5.3 [Global Fetch Status](#53-global-fetch-status)
 6. [Design Parameters](#6-design-parameters)
@@ -109,12 +116,18 @@ targets sequentially:
 1. **FTQ readiness check** (`ftqReady()`): If `ftq->isHeadReady(tid)` returns
    false, the thread transitions to `FtqWait` and stalls until the FTQ head
    becomes valid. In coupled mode, this function unconditionally returns true.
+   Note: `isHeadReady()` checks whether the head entry is valid and ready for
+   consumption; `isReady()` (used inside the inner fetch loop) additionally
+   checks whether the FTQ has any valid entries at all. A hardware
+   implementation should expose `isHeadReady()` as the primary readiness signal
+   and `isReady()` as a secondary any-valid signal.
 
 2. **Range check**: After reading the FTQ head (`ftq->readHead(tid)`), Fetch
    verifies that the current PC falls within the fetch target's range via
    `curFT->inRange(this_pc.instAddr())`. If the PC is outside the range, Fetch
    calls `bacResteer(this_pc, tid)` to redirect BAC and stalls with
-   `FtqWait` status.
+   `FtqWait` status. The `FtqWait` state increments the `FtqWait` stat counter
+   each cycle the thread spends waiting.
 
 3. **Fetch target consumption**: When the current fetch target is exhausted
    (PC exceeds the target range), Fetch pops the FTQ head via
@@ -161,10 +174,23 @@ outstanding miss** constraint enforced by the global `cacheBlocked` flag:
      packet is saved in `retryPkt`, the thread enters `IcacheWaitRetry`, and
      `cacheBlocked` is set true.
    - If the request succeeds, the thread enters `IcacheWaitResponse`.
+   - **`fetchBufferPC`/`fetchBufferValid` update timing**: `fetchBufferPC[tid]`
+     is set to the fetch buffer block PC at translation completion time (before
+     the I-cache request is sent). `fetchBufferValid[tid]` is set to `false`
+     at this point. It is set to `true` only when `processCacheCompletion()`
+     copies data into `fetchBuffer[tid]`. This ensures that a stale buffer
+     (from a previous fetch target) cannot be used after a new request is
+     issued.
 
 4. **Completion** (`processCacheCompletion()`):
+   - **Stale response discard**: Before accepting the response, Fetch verifies
+     that `fetchStatus[tid] == IcacheWaitResponse` **and**
+     `pkt->req == memReq[tid]`. If either check fails, the response is stale
+     (e.g., from a squashed request) and is silently discarded
+     (stat: `icacheSquashes`), and the packet is deleted.
    - The response packet is copied into `fetchBuffer[tid]` (size =
-     `fetchBufferSize` bytes).
+     `fetchBufferSize` bytes). `fetchBuffer[tid]` is a per-thread buffer;
+     each thread has its own independent fetch buffer.
    - `fetchBufferValid[tid]` is set true.
    - If `checkStall(tid)` is true (drain stall), the thread enters `Blocked`;
      otherwise it enters `IcacheAccessComplete`.
@@ -197,8 +223,11 @@ asynchronously in `finishTranslation()`:
    called with `BaseMMU::Execute` mode. The thread enters `ItlbWait`.
 
 2. **Response**: The `FetchTranslation` callback fires with a `Fault` and
-   `RequestPtr`. If the thread is no longer in `ItlbWait` (squashed), the
-   result is discarded (stat: `tlbSquashes`).
+   `RequestPtr`. **Three-way stale check**: If the thread is no longer in
+   `ItlbWait` **or** `mem_req != memReq[tid]` **or**
+   `mem_req->getVaddr() != memReq[tid]->getVaddr()`, the result is discarded
+   (stat: `tlbSquashes`). This prevents stale translations (from squashed
+   requests or superseded requests) from being applied.
 
 3. **Fault path**: If `fault != NoFault`, Fetch cannot proceed with an
    I-cache access. Instead:
@@ -233,9 +262,11 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
 3. **Variable-width handling**: For ISAs with variable instruction widths
    (e.g., x86), the decoder may request additional bytes. When
    `dec_ptr->needMoreBytes()` is true, `blkOffset`, `fetchAddr`, and
-   `pcOffset` are incremented to consume more bytes from the fetch buffer.
-   The loop continues until the instruction is complete or the fetch buffer
-   is exhausted.
+   `pcOffset` are incremented by `instSize` to consume the next chunk of
+   bytes from the fetch buffer. This increment occurs one `instSize` chunk at
+   a time; the loop re-evaluates `needMoreBytes()` after each chunk until the
+   instruction is complete. The loop continues until the instruction is
+   complete or the fetch buffer is exhausted.
 
 4. **Fixed-width handling**: For fixed-width ISAs (e.g., ARM, RISC-V),
    `instSize` is constant (typically 4 bytes) and each iteration consumes
@@ -286,6 +317,10 @@ The function performs the following:
 7. **Delayed commit tracking**: `delayedCommit[tid]` is set to
    `instruction->isDelayedCommit()` to gate interrupt handling.
 
+8. **Timestamp**: `instruction->fetchTick = curTick()` records the cycle at
+   which the instruction was fetched. This is used for latency tracking and
+   statistics.
+
 The resulting `DynInst` carries the fields listed in Section 3.3.
 
 ### 2.6 Sequence Number Assignment
@@ -312,9 +347,9 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
   The queue is bounded by `fetchQueueSize` (asserted at enqueue time).
 
 - **Dequeue**: In `tick()`, up to `decodeWidth` instructions are drained from
-  the front of the fetch queues into the `toDecode` TimeBuffer. Drain order
-  is round-robin across active, non-stalled threads (random starting thread
-  each cycle).
+   the front of the fetch queues into the `toDecode` TimeBuffer. Drain order
+   is round-robin across active, non-stalled threads (random starting thread
+   each cycle).
 
 - **Depth**: In gem5, the `std::deque` has no hard size limit beyond the
   `fetchQueueSize` parameter. A hardware implementation should size the
@@ -327,8 +362,12 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
 - **Decode backpressure**: When Decode signals `decodeBlock[tid]` via the
   backward bus, Fetch sets `stalls[tid].decode = true` and stops draining
   that thread's queue. When `decodeUnblock[tid]` arrives, the stall is
-  cleared. Note: the decode stall does **not** prevent Fetch from continuing
-  to fill the fetchQueue — it only stops the drain to the TimeBuffer.
+  cleared. **Mutual exclusion**: `decodeBlock` and `decodeUnblock` are never
+  asserted simultaneously in the same cycle. If `decodeUnblock` is asserted,
+  `decodeBlock` is guaranteed to be deasserted (asserted in gem5 via
+  `assert(!fromDecode->decodeBlock[tid])`). Note: the decode stall does
+  **not** prevent Fetch from continuing to fill the fetchQueue — it only
+  stops the drain to the TimeBuffer.
 
 ### 2.8 Instruction Width Handling and Loop Termination
 
@@ -346,8 +385,24 @@ is met:
 | I-cache miss | The fetch buffer is invalid or points to a different cache block, requiring a new I-cache access. |
 | Interrupt pending | `checkInterrupt(pc)` returns true and `delayedCommit[tid]` is false. |
 
+The outer extraction loop condition is:
+```
+while (numInst < fetchWidth && fetchQueue[tid].size() < fetchQueueSize
+       && !predictedBranch && !quiesce)
+```
+
 The inner extraction loop (micro-op extraction from a macro-op or ROM) is
-additionally bounded by `(curMacroop || dec_ptr->instReady())`.
+additionally bounded by `(curMacroop || dec_ptr->instReady())` and the same
+`numInst < fetchWidth` and `fetchQueue[tid].size() < fetchQueueSize` bounds.
+
+**`fetch()` no-op states**: When `fetch()` is called for a thread that is not
+in `Running` or `IcacheAccessComplete`, it returns immediately without
+producing instructions. Specifically, threads in `Idle`, `IcacheWaitResponse`,
+`IcacheWaitRetry`, `ItlbWait`, `Blocked`, `Squashing`, `TrapPending`,
+`QuiescePending`, `FtqWait`, or `NoGoodAddr` do not execute the instruction
+extraction loop. The `Idle` case increments the `Idle` stat counter; other
+wait states are accounted for by their respective stat counters in
+`profileStall()`.
 
 ### 2.9 `bacResteer()` Mechanism
 
@@ -472,7 +527,8 @@ buffer is exhausted:
 
 Faults detected during translation (ITLB page faults, access violations) are
 communicated through the pipeline via **instruction objects**, not sideband
-signals:
+signals. The recommended approach for a hardware implementation is to embed
+the fault in the instruction data (matching gem5 behavior):
 
 1. A NOP `DynInst` is created with `instruction->fault = fault`.
 2. The NOP is marked with `instruction->setNotAnInst()` and
@@ -485,6 +541,220 @@ signals:
 If the fetchQueue is full when the fault occurs, `finishTranslationEvent`
 delays fault injection by one cycle (scheduled via the event queue).
 
+> **Alternative approach:** Sideband fault signals (`fd_fetch_fault`,
+> `fd_fault_seqnum`) may be used instead of embedding the fault in the
+> instruction object. However, this introduces redundancy with the
+> instruction-carried fault field and requires additional wiring. The
+> embedded-fault approach is recommended for consistency with the rest of
+> the pipeline, which reads faults from the instruction object.
+
+### 2.14 Micro-op ROM (`inRom`) Handling
+
+Some ISAs (notably x86) store complex instructions in a micro-op ROM. When
+the current PC's micro-op code point indicates a ROM entry
+(`isRomMicroPC(this_pc.microPC())` returns true), the fetch loop takes a
+different path:
+
+1. **ROM micro-op extraction**: Instead of decoding from the fetch buffer,
+   micro-ops are fetched via `dec_ptr->fetchRomMicroop(this_pc.microPC(),
+   curMacroop)`. This bypasses the I-cache and decoder entirely for the ROM
+   sequence.
+
+2. **`inRom` flag**: The `inRom` boolean is evaluated at the start of each
+   outer loop iteration from `isRomMicroPC(this_pc.microPC())`. When `inRom`
+   is true:
+   - The `needMem` check (whether to fetch bytes from the I-cache) is
+     suppressed — ROM micro-ops do not require instruction bytes.
+   - The `fetchBufferValid` / `fetchBufferPC` comparison is skipped.
+   - The I-cache access guard in `fetch()` (`!inRom && !macroop[tid]`) ensures
+     no I-cache request is issued while executing from ROM.
+
+3. **ROM exit**: When the PC advances past the ROM sequence (the micro-op
+   PC is no longer a ROM micro-op address), `inRom` becomes false and normal
+   fetch buffer / I-cache operation resumes. The `newMacro` flag (Section
+   2.15) handles the transition by recalculating `fetchAddr` and `blkOffset`
+   from the new PC.
+
+4. **Pipelined access suppression**: Pipelined I-cache prefetches are
+   suppressed while `inRom` is true (checked in `pipelineIcacheAccesses()`
+   and in the `issuePipelinedIfetch` guard).
+
+### 2.15 `newMacro` Flag and Macroop Transition Logic
+
+The `newMacro` flag controls transitions between macro-op sequences and
+new instructions within the fetch loop. It is evaluated after each instruction
+is built:
+
+```
+newMacro = staticInst->isLastMicroop()  (if curMacroop or inRom)
+newMacro |= this_pc.instAddr() != next_pc->instAddr()  (always)
+```
+
+When `newMacro` is true:
+
+1. **Recalculate `fetchAddr`**: `fetchAddr = this_pc.instAddr() & pc_mask`.
+   The new instruction may reside at a different cache line or fetch buffer
+   segment.
+
+2. **Recalculate `blkOffset`**: `blkOffset = (fetchAddr - fetchBufferPC[tid])
+   / instSize`. This re-indexes into the fetch buffer at the new PC's
+   position.
+
+3. **Reset `pcOffset`**: `pcOffset = 0`. The byte offset within the current
+   instruction is cleared since a new instruction (not a continuation of a
+   macro-op) is starting.
+
+4. **Clear `curMacroop`**: `curMacroop = NULL`. The macro-op sequence has
+   ended; the next iteration will decode a new instruction from the fetch
+   buffer or ROM.
+
+When `newMacro` is false and the instruction is not a macro-op, `pcOffset`
+is also reset to 0 (the instruction was fully decoded from the current
+decoder state). When `newMacro` is false and the instruction **is** a
+macro-op, `pcOffset` and `blkOffset` are preserved for the next micro-op
+iteration.
+
+### 2.16 `curFT` Lifecycle in the Fetch Loop
+
+In decoupled front-end mode, the `curFT` pointer tracks the current fetch
+target entry from the FTQ. Its lifecycle within the fetch loop is:
+
+1. **Initialization**: `curFT = ftq->readHead(tid)` at the start of `fetch()`,
+   after the `ftqReady()` check passes.
+
+2. **Range check**: Before entering the extraction loop, `curFT->inRange(
+   this_pc.instAddr())` is verified. If the PC is outside the range,
+   `bacResteer()` is called and the function returns.
+
+3. **Range assertion**: Inside the inner loop, `assert(!curFT || curFT->
+   inRange(this_pc.instAddr()))` ensures the PC remains within the target.
+
+4. **Exhaustion**: When the PC advances beyond the fetch target's range
+   (`!curFT->inRange(this_pc.instAddr())`), `curFT` is set to `nullptr`.
+
+5. **FTQ pop and reload**: When `curFT` is null and decoupled mode is active,
+   `ftq->popHead(tid)` is called. If successful and bandwidth limits
+   (`maxFTPerCycle`, `maxTakenPredPerCycle`) allow, `curFT` is reloaded via
+   `ftq->readHead(tid)`. If `popHead()` fails (mispredict), `mispredict`
+   is set and the loop breaks.
+
+6. **Loop termination**: The outer loop also checks `!ftq->isReady(tid) ||
+   !curFT` in decoupled mode, breaking if the FTQ has no more valid entries.
+
+### 2.17 `fetchOffset` / `pcOffset` Semantics
+
+Fetch maintains two related but distinct offset variables:
+
+- **`fetchOffset[tid]`**: A per-thread persistent state variable stored across
+  cycles. It represents the byte offset from the current instruction's PC to
+  the next byte to feed into the decoder. It is:
+  - Reset to 0 on squash (`doSquash()`).
+  - Reset to 0 on thread activation (`clearStates()`).
+  - Updated each cycle by the fetch loop (set to the final `pcOffset` value
+    at the end of `fetch()`).
+  - Used at the start of `fetch()` to compute the initial `fetchAddr`.
+
+- **`pcOffset`**: A local variable within the `fetch()` function. It
+  represents the byte offset from the current instruction's PC to the next
+  byte to feed into the decoder **within the current cycle's fetch loop**. It
+  is:
+  - Initialized from `fetchOffset[tid]` at the start of `fetch()`.
+  - Incremented by `instSize` when `dec_ptr->needMoreBytes()` is true
+    (variable-width ISA requiring more bytes).
+  - Reset to 0 when a new instruction is fully decoded (non-macro-op) or
+    when `newMacro` is true.
+  - Written back to `fetchOffset[tid]` at the end of `fetch()`.
+
+The relationship: `fetchAddr = (this_pc.instAddr() + pcOffset) & pc_mask`.
+This computes the actual memory address from which to fetch the next chunk of
+instruction bytes, accounting for any partial decode from the previous cycle.
+
+### 2.18 `blkOffset` and `numInsts` Calculations
+
+Two key variables index into the fetch buffer:
+
+- **`numInsts`**: `const unsigned numInsts = fetchBufferSize / instSize`.
+  This is the maximum number of instruction-sized chunks that fit in one
+  fetch buffer segment. It defines the upper bound of `blkOffset`.
+
+- **`blkOffset`**: `unsigned blkOffset = (fetchAddr - fetchBufferPC[tid]) /
+  instSize`. This is the index (in instruction-sized chunks) of the current
+  read position within `fetchBuffer[tid]`. It is:
+  - Calculated from `fetchAddr` and `fetchBufferPC[tid]` at the start of the
+    fetch loop.
+  - Incremented by 1 when `dec_ptr->needMoreBytes()` is true (each increment
+    advances by one `instSize` chunk).
+  - Recalculated when `newMacro` is true (the PC has jumped to a new address).
+  - Compared against `numInsts` to detect fetch buffer exhaustion
+    (`blkOffset >= numInsts` causes the loop to break).
+
+Bytes are copied from the fetch buffer at offset `blkOffset * instSize`:
+```
+memcpy(dec_ptr->moreBytesPtr(), fetchBuffer[tid] + blkOffset * instSize, instSize)
+```
+
+### 2.19 Drain Stall Mechanism
+
+The `drainStall()` mechanism allows the CPU to stop fetching from a thread
+that has reached a safe drain point. Key properties:
+
+- **Same-cycle CPU-internal signal**: Unlike other backward bus signals that
+  traverse the TimeBuffer with configurable delays, `drainStall()` is called
+  directly by the CPU's commit stage within the same cycle. It sets
+  `stalls[tid].drain = true` immediately — no pipeline register delay.
+
+- **Check**: `checkStall(tid)` returns true when `stalls[tid].drain` is set.
+  This causes the thread to transition to `Blocked` (unless already in a wait
+  state like `IcacheWaitResponse`, `IcacheWaitRetry`, `ItlbWait`, `FtqWait`,
+  or `QuiescePending`).
+
+- **Release**: `drainResume()` clears `stalls[tid].drain` for all threads,
+  allowing them to resume fetching.
+
+- **Drain sanity**: `isDrained()` verifies that all threads are either `Idle`
+  or `Blocked` with `drain` set, and that no `finishTranslationEvent` is
+  pending.
+
+### 2.20 `tick()` Orchestration and Output Structure Management
+
+The `tick()` function orchestrates the entire fetch stage each cycle:
+
+1. **Reset per-cycle state**: `wroteToTimeBuffer = false`, `numInst = 0`,
+   `issuePipelinedIfetch[i] = false` for all threads.
+
+2. **Check signals**: For each active thread, `checkSignalsAndUpdate(tid)`
+   processes backward bus signals (squash, trap, decode block/unblock, drain
+   stall) and updates `fetchStatus[tid]`.
+
+3. **Interrupt handling** (FullSystem only): `interruptPending` is set/cleared
+   from `fromCommit->commitInfo[0].interruptPending` and
+   `fromCommit->commitInfo[0].clearInterrupt`. See note in Section 3.6.
+
+4. **Fetch loop**: For up to `numFetchingThreads` iterations, `fetch()` is
+   called to perform instruction extraction for the selected thread.
+
+5. **Statistics**: `fetchStats.nisnDist.sample(numInst)` records the number
+   of instructions fetched this cycle.
+
+6. **Status update**: If any status change occurred, `updateFetchStatus()`
+   recalculates the global `Active`/`Inactive` status.
+
+7. **Pipelined I-cache**: For each thread with `issuePipelinedIfetch` set,
+   `pipelineIcacheAccesses()` issues the next I-cache request.
+
+8. **FetchQueue drain to decode**: Up to `decodeWidth` instructions are
+   drained from the per-thread fetchQueues into the `toDecode` TimeBuffer.
+   Round-robin across active, non-stalled threads (random starting thread).
+   Each drained instruction is written to `toDecode->insts[toDecode->size++]`.
+
+9. **Activity tracking**: If `wroteToTimeBuffer` is true (instructions were
+   fetched or drained), `cpu->activityThisCycle()` is called. The
+   `wroteToTimeBuffer` flag is set by `buildInst()` (when instructions are
+   pushed to the fetchQueue) and by the drain loop (when instructions are
+   sent to decode). It is cleared at the start of each cycle.
+
+10. **Reset**: `numInst = 0` at the end of tick.
+
 ---
 
 ## 3. Interfaces
@@ -493,15 +763,17 @@ delays fault injection by one cycle (scheduled via the event queue).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_entries[MaxWidth]` | Struct | Array of FTQ entries (start_pc, end_pc, pred_target, is_branch, taken, hist) |
-| `ftq_entry_count` | log2(MaxWidth+1) | Number of valid entries this cycle |
-| `ftq_empty` | 1 | FTQ is empty (stall fetch) |
+| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, taken, hist) |
+| `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
+| `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
 | `ftq_full[MaxThreads]` | MaxThreads | FTQ is full — back-pressure signal to BAC |
 
 > In gem5, this interface is mediated through the `FTQ` object methods
 > (`isHeadReady()`, `readHead()`, `popHead()`, `isEmpty()`, `isFull()`,
 > `invalidate()`). A hardware implementation should expose these as
-> synchronous read/write ports on the FTQ SRAM.
+> synchronous read/write ports on the FTQ SRAM. The `ftq_head_entry` signal
+> corresponds to the output of a single read port at the head pointer; only
+> one entry is consumed per access (not an array).
 
 ### 3.2 Fetch → Decode: `fetch_to_decode`
 
@@ -510,18 +782,21 @@ delays fault injection by one cycle (scheduled via the event queue).
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, etc.) |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions |
-| `fd_fetch_fault` | FaultWidth | Fault encountered during fetch |
-| `fd_fault_seqnum` | SeqNumWidth | Sequence number of faulting instruction |
+| `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, fault, etc.) |
 
 > **Note:** In gem5, faults are embedded in the instruction object
 > (`instruction->fault`), not in sideband signals. The `FetchStruct`
 > declares `fetchFault`/`fetchFaultSN`/`clearFetchFault` fields, but these
 > are **dead code** — never written or read by any pipeline stage. A
-> hardware implementation may choose either approach (sideband or embedded).
+> hardware implementation should use the embedded-fault approach (fault
+> carried in the instruction data) as the primary mechanism. Sideband fault
+> signals are an alternative but introduce redundancy (see Section 2.13).
 > The `fd_valid[MaxWidth]` per-instruction valid signals are a **HW deviation**
-> from gem5's `size`-only approach.
+> from gem5's `size`-only approach. Note that `fd_size` (the count of valid
+> instructions) is redundant with `fd_valid[MaxWidth]` — a hardware
+> implementation should use one or the other, not both. The per-valid-bit
+> approach is recommended for hardware since it naturally supports
+> non-contiguous valid slots.
 
 ### 3.3 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -540,6 +815,14 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Fetch |
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register indices (allocated from `staticInst` at Fetch; flattened at Rename) | Fetch |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP (derived from `staticInst->isNop()`) | Fetch |
+| `fd_inst_fault` | FaultWidth | Fault encountered during fetch/translation (embedded in instruction; `NoFault` for normal instructions) | Fetch |
+| `fd_inst_not_an_inst` | 1 | Instruction is a fault-carrying NOP, not a real instruction (`instruction->notAnInst`) | Fetch |
+| `fd_inst_cur_macroop` | MacroopIdWidth | Parent macro-op identifier (null/0 if not a micro-op) | Fetch |
+| `fd_inst_is_delayed_commit` | 1 | Instruction has delayed commit semantics (gates interrupt handling) | Fetch |
+| `fd_inst_is_last_microop` | 1 | Instruction is the last micro-op of a macro-op sequence | Fetch |
+| `fd_inst_micro_pc` | MicroPCWidth | Micro-op PC within a macro-op sequence | Fetch |
+| `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs to the faulting PC) | Fetch |
+| `fd_inst_fetch_tick` | TickWidth | Cycle timestamp when instruction was fetched | Fetch |
 
 ### 3.4 Fetch ↔ ITLB
 
@@ -589,6 +872,8 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > retry mechanism is used when the cache NACKs a request (out of MSHRs).
 > A hardware implementation should model the NACK as `icache_resp_retry`
 > and the Fetch stage must hold the request until a retry is granted.
+> The `fetchBuffer[tid]` is per-thread; each thread has its own independent
+> buffer of `fetchBufferSize` bytes.
 
 ### 3.6 Backward Bus Signals Consumed by Fetch
 
@@ -602,8 +887,8 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |
-| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal |
-| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt |
+| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem mode, this signal is ignored) |
+| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt (**FullSystem only**) |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Commit (*C) | Trap is pending; sets `fetchStatus[tid] = TrapPending` |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected squash (redirects Fetch) |
 | `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode (*D) | Decode squash-causing instruction |
@@ -715,11 +1000,12 @@ require a macro-op continuation or ROM execution.
 
 ## 5. State Machine
 
-### 5.1 Per-Thread Fetch FSM (12 States)
+### 5.1 Per-Thread Fetch FSM (11 States)
 
 Each thread maintains an independent state in `fetchStatus[tid]`. The
-following enumerates all 12 operational states (the gem5 `Fetching` state is
-dead code and omitted):
+following enumerates all 11 operational states. The gem5 `Fetching` state is
+dead code (declared in the enum but never assigned or compared) and is
+omitted from the FSM:
 
 ```
                             +-----------+
@@ -778,15 +1064,36 @@ dead code and omitted):
 | `Idle` | 1 | Thread has no work. Transitions to `Running` when activated. |
 | `Squashing` | 2 | Thread is being squashed/redirected. FetchQueue is cleared, decoder is reset. Transitions to `Running` (or `FtqWait`) on the next cycle when squash is resolved. |
 | `Blocked` | 3 | Thread is blocked (drain stall from Commit). No instructions are drained from the fetchQueue. |
-| `Fetching` | 4 | **Dead code** — declared in gem5 enum but never assigned or compared. Hardware should omit. |
 | `TrapPending` | 5 | A fault is pending (ITLB fault or trap). Thread stalls until Commit handles the fault or a squash redirects it. |
 | `QuiescePending` | 6 | A quiesce instruction was detected. Thread enters low-power state. Woken by `wakeFromQuiesce()`. |
 | `ItlbWait` | 7 | ITLB translation in flight. No I-cache request can be issued until translation completes. |
 | `IcacheWaitResponse` | 8 | I-cache request in flight. Thread stalls until `processCacheCompletion()` fires. |
 | `IcacheWaitRetry` | 9 | I-cache NACK'd the request (MSHRs full). `cacheBlocked` is set. Thread stalls until `recvReqRetry()` fires. |
-| `IcacheAccessComplete` | 10 | I-cache data is available in `fetchBuffer[tid]`. Transitions to `Running` at the start of the next `fetch()` call. |
+| `IcacheAccessComplete` | 10 | I-cache data is available in `fetchBuffer[tid]`. Transitions to `Running` at the start of the `fetch()` call (not in `checkSignalsAndUpdate()` — the transition is handled inside `fetch()` itself). |
 | `FtqWait` | 11 | Waiting for FTQ to provide a fetch target (decoupled mode only). Transitions to `Running` when `ftq->isEmpty(tid)` becomes false. |
 | `NoGoodAddr` | 12 | Translated physical address is outside physical memory. Thread stalls until a squash redirects it. |
+
+**State variable initial values** (set in `resetStage()` and `clearStates()`):
+
+| Variable | Initial Value |
+|----------|---------------|
+| `fetchStatus[tid]` | `Running` |
+| `pc[tid]` | `cpu->pcState(tid)` |
+| `fetchOffset[tid]` | 0 |
+| `macroop[tid]` | `NULL` |
+| `delayedCommit[tid]` | `false` |
+| `memReq[tid]` | `NULL` |
+| `stalls[tid].decode` | `false` |
+| `stalls[tid].drain` | `false` |
+| `fetchBufferPC[tid]` | 0 |
+| `fetchBufferValid[tid]` | `false` |
+| `fetchQueue[tid]` | empty |
+| `cacheBlocked` | `false` |
+| `interruptPending` | `false` |
+| `retryPkt` | `NULL` |
+| `retryTid` | `InvalidThreadID` |
+| `wroteToTimeBuffer` | `false` |
+| `_status` | `Inactive` |
 
 ### 5.2 State Transition Table
 
@@ -804,16 +1111,16 @@ dead code and omitted):
 | `IcacheWaitResponse` | `processCacheCompletion()` fires | `IcacheAccessComplete` (or `Blocked` if stalled) | Copy data to `fetchBuffer[tid]` |
 | `IcacheWaitResponse` | Squash arrives | `Squashing` | `memReq[tid]` set to null (miss discarded) |
 | `IcacheWaitRetry` | `recvReqRetry()` fires, request succeeds | `IcacheWaitResponse` | Re-send packet, clear `cacheBlocked` |
-| `IcacheWaitRetry` | Squash arrives | `Squashing` | Delete `retryPkt`, clear `cacheBlocked` |
+| `IcacheWaitRetry` | Squash arrives | `Squashing` | Delete `retryPkt`, set `retryTid = InvalidThreadID`. `cacheBlocked` remains set until `recvReqRetry()` fires and finds `retryPkt == NULL`. |
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
-| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of fetch, data ready |
+| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
 | `TrapPending` | Commit squash arrives | `Squashing` | New squash overrides trap handling |
-| `QuiescePending` | `wakeFromQuiesce()` called | `Running` | Thread resumes |
+| `QuiescePending` | `wakeFromQuiesce()` called | `Running` | Thread resumes. **Note:** `wakeFromQuiesce()` hardcodes thread 0 (`fetchStatus[0] = Running`); multi-thread quiesce wake is unimplemented. |
 | `NoGoodAddr` | Squash arrives | `Squashing` | New PC redirect |
 | `Idle` | Thread activated | `Running` | Via `clearStates()` or `resetStage()` |
 | Any | Commit trap pending (`bc_trap_pending`) | `TrapPending` | Only if not already in a wait state |
@@ -843,6 +1150,8 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `decodeWidth` | unsigned | 8 | Maximum number of instructions drained from fetchQueue to decode per cycle. |
 | `fetchQueueSize` | unsigned | 16 | Per-thread fetchQueue depth in instructions. Recommended: ≥ `2 × MaxWidth`. |
 | `fetchBufferSize` | unsigned | ≤ cacheBlkSize | Size of the fetch buffer in bytes. Must be ≤ cache line size and cache line size must be a multiple of this. |
+| `fetchBufferMask` | Addr | `fetchBufferSize - 1` | Mask derived from `fetchBufferSize` used to align fetch addresses to fetch buffer boundaries via `addr & ~fetchBufferMask`. ISA-independent. |
+| `pcMask` | Addr | ISA-dependent | Address mask applied by the decoder to fetch addresses via `addr & pcMask`. ISA-dependent (e.g., masks off low bits for alignment or high bits for address space). Used in `fetchAddr` calculation. |
 | `numThreads` | ThreadID | 1 | Number of hardware threads. Must be ≤ `MaxThreads`. |
 | `numFetchingThreads` (`smtNumFetchingThreads`) | ThreadID | 1 | Number of threads fetched per cycle. |
 | `fetchPolicy` (`smtFetchPolicy`) | SMTFetchPolicy | RoundRobin | SMT fetch arbitration policy. Options: `RoundRobin`, `IQCount`, `LSQCount`, `Branch` (unimplemented). |
@@ -853,7 +1162,7 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `commitToFetchDelay` | Cycles | 1 | Delay for commit-to-fetch backward signal delivery. |
 | `maxFTPerCycle` | unsigned | 1 | Maximum fetch targets consumed from FTQ per cycle (decoupled mode). |
 | `maxTakenPredPerCycle` | unsigned | 1 | Maximum taken predictions consumed per cycle (decoupled mode). |
-| `instSize` | int | ISA-dependent | Size of one instruction in bytes (derived from `decoder->moreBytesSize()`). Fixed for fixed-width ISAs. |
+| `instSize` | int | ISA-dependent | Size of one instruction chunk in bytes (derived from `decoder->moreBytesSize()`). Fixed for fixed-width ISAs; represents the byte-granularity of decoder feeding, not necessarily the full instruction length for variable-width ISAs. |
 | `cacheBlkSize` | Addr | CPU-configured | I-cache block size in bytes. Must be a multiple of `fetchBufferSize`. |
 | `MaxWidth` | compile-time | 16 | Compiled maximum for `fetchWidth`/`decodeWidth` (limits.hh). |
 | `MaxThreads` | compile-time | 8 | Compiled maximum for `numThreads` (limits.hh). |
@@ -868,15 +1177,15 @@ global status. Transitions from `Inactive` to `Active` trigger
 |------|----------|--------|-----------|
 | `Fetching` state | [fetch.hh:179](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L179) | Dead code: declared in `ThreadStatus` enum but never assigned to `fetchStatus[tid]` or compared in any conditional. | Omit from FSM. |
 | `FetchComm.fetchInfo[tid].block` | [comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121) | Dead code: the `block` field is nested inside `FetchComm` but Fetch never reads or writes it. Fetch uses `TimeStruct.decodeBlock` instead. | Use `decodeBlock`/`decodeUnblock` from `TimeStruct`. |
-| `FetchStruct.fetchFault` / `fetchFaultSN` / `clearFetchFault` | [comm.hh:67-69](file:///home/cp/gem5/src/cpu/o3/comm.hh#L67-L69) | Dead code: declared in `FetchStruct` but never written by Fetch or read by Decode. Faults are carried by the instruction object (`instruction->fault`). | Either embed fault in instruction data (gem5-style) or use sideband `fd_fetch_fault`/`fd_fault_seqnum` signals (spec-style). |
+| `FetchStruct.fetchFault` / `fetchFaultSN` / `clearFetchFault` | [comm.hh:67-69](file:///home/cp/gem5/src/cpu/o3/comm.hh#L67-L69) | Dead code: declared in `FetchStruct` but never written by Fetch or read by Decode. Faults are carried by the instruction object (`instruction->fault`). | Use embedded fault in instruction data (recommended). Sideband signals are an alternative but redundant. |
 | `branchCount()` policy | [fetch.cc:1567-1571](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1567-L1571) | Unimplemented: panics at runtime. | Do not implement unless extending the design. |
 
 ### 7.2 Structural Differences
 
 | Aspect | gem5 | This Spec / HW Recommendation |
 |--------|------|-------------------------------|
-| Fault communication | Faults embedded in `DynInst` objects (`instruction->fault`). No sideband signals. | Sideband signals (`fd_fetch_fault`, `fd_fault_seqnum`) **or** embedded in instruction data — both equivalent. |
-| Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing. |
+| Fault communication | Faults embedded in `DynInst` objects (`instruction->fault`). No sideband signals. | Embedded fault in instruction data (recommended). Sideband signals (`fd_fetch_fault`, `fd_fault_seqnum`) are an alternative but introduce redundancy. |
+| Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing. `fd_size` is redundant with `fd_valid` and should not be implemented alongside it. |
 | fetchQueue buffering | `std::deque<DynInstPtr>` with no hard size limit (bounded by `fetchQueueSize` parameter). | Sized FIFO buffer with explicit depth (`FetchQueueDepth`). Minimum `2 × MaxWidth`. |
 | TimeBuffer communication | gem5 uses `TimeBuffer` with `getWire(delay)` for pipeline register modeling. | Direct register / valid-ready handshake between stages. |
 | Single outstanding miss | Global `bool cacheBlocked` across all threads. | May be relaxed to per-thread or counter-based credit system. |
@@ -885,3 +1194,6 @@ global status. Transitions from `Inactive` to `Active` trigger
 | Instruction size | `decoder->moreBytesSize()` — ISA-dependent constant. | Must be factored into fetch buffer indexing and alignment logic. |
 | `decodeToFetchDelay` etc. | Configurable pipeline register delay in TimeBuffer cycles. | Typically 1 cycle in hardware; configurable for timing exploration. |
 | SMT `priorityList` | `std::list<ThreadID>` with erase/push_back. | Hardware priority encoder or round-robin arbiter. |
+| `drainStall()` | Same-cycle CPU-internal call (no TimeBuffer delay). | Model as same-cycle wire from Commit to Fetch, bypassing the pipeline register. |
+| `wakeFromQuiesce()` | Hardcodes thread 0. | Must be extended for SMT; current implementation only wakes thread 0. |
+| `interruptPending` | Only read in `FullSystem` mode. | Gate with FullSystem flag; ignore in non-FullSystem configurations. |

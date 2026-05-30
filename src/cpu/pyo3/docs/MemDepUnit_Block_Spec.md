@@ -2,7 +2,7 @@
 
 **Block:** MemDepUnit (Memory Dependence Unit)
 **Scope:** Memory dependence prediction for the O3 CPU pipeline
-**Parent Spec:** [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md) (Sections 2.16, 3.3.15, 3.4.13, 3.4.14)
+**Parent Spec:** [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md) (Sections 2.16, 3.3.15, 3.4.13)
 
 ---
 
@@ -10,7 +10,9 @@
 
 The MemDepUnit predicts memory dependencies between loads and stores using a StoreSet predictor. It determines which memory instructions are safe to issue based on predicted dependencies and tracks outstanding memory ordering constraints including barriers.
 
-Each hardware thread has its own MemDepUnit instance. The block is **not** a pipeline stage — it is a shared resource accessed by the Issue Queue (IQ) during instruction dispatch and issue. The IQ queries the MemDepUnit to determine whether a memory instruction's predicted dependencies have been satisfied before issuing it.
+Each hardware thread has its own MemDepUnit instance. The block is **not** a pipeline stage — it is a shared resource accessed by the Issue Queue (IQ) during instruction dispatch and issue. The IQ notifies the MemDepUnit of dispatch and register-readiness events, and the MemDepUnit proactively pushes wakeup signals to the IQ when memory dependencies are resolved.
+
+**Interface model:** The MemDepUnit uses a **proactive push model** with an IQ-internal scoreboard shadow. When a memory instruction is dispatched, the IQ notifies the MemDepUnit via insert signals. When register operands become ready, the IQ notifies the MemDepUnit via `mdu_regs_ready_notify`. When a store completes or a barrier resolves, the MemDepUnit proactively wakes dependent instructions by asserting `mdu_wakeup_valid` with the dependent's sequence number. The IQ maintains a per-entry `mem_deps_ready` scoreboard bit that is set by wakeup signals and checked during the select phase. This model avoids a combinational query path on the critical scheduling path.
 
 The StoreSet predictor (Chrysos & Emer, 1998) maintains two core tables:
 
@@ -38,30 +40,26 @@ insert(inst):
 
     producing_stores ← empty list
 
-    // Check barriers first — barriers override StoreSet prediction
     if (inst.isLoad() or inst.isAtomic()) and hasLoadBarrier():
         producing_stores ← all SNs in loadBarrierSNs
     else if (inst.isStore() or inst.isAtomic()) and hasStoreBarrier():
         producing_stores ← all SNs in storeBarrierSNs
     else:
-        dep ← depPred.checkInst(inst.PC)    // SSIT+LFST lookup
+        dep ← depPred.checkInst(inst.PC)
         if dep != 0:
             producing_stores.append(dep)
 
-    // Resolve producing store references to live MemDepEntries
     store_entries ← empty list
     for each sn in producing_stores:
         if sn in memDepHash:
             store_entries.append(memDepHash[sn])
 
     if store_entries.empty():
-        // No predicted dependency — instruction can issue when regs ready
         entry.memDeps ← 0
         if inst.readyToIssue():
             entry.regsReady ← true
-            moveToReady(entry)
+            pushWakeup(entry.inst.seqNum)
     else:
-        // Predicted dependency exists — chain as dependent
         if inst.readyToIssue():
             entry.regsReady ← true
         inst.clearCanIssue()
@@ -69,17 +67,13 @@ insert(inst):
             store_entry.dependInsts.append(entry)
         entry.memDeps ← count of store_entries
 
-    // Track barriers (load-acquire / store-release also act as barriers)
     insertBarrierSN(inst)
 
-    // Register in StoreSet predictor (updates LFST for stores)
     if inst.isStore() or inst.isAtomic():
         depPred.insertStore(inst.PC, inst.seqNum, inst.tid)
-    // else: loads do not register in the StoreSet predictor.
-    // In gem5, insertLoad() is a no-op (only triggers periodic clear).
-    // Note: periodic clear (Section 2.12) is therefore only triggered
-    // on store/atomic dispatch, not on load dispatch.
 ```
+
+**Atomic instructions:** Atomics act as both load and store. During `insert()`, an atomic checks `hasLoadBarrier()` (same as a load) and is registered in the StoreSet predictor via `insertStore()` (same as a store). During `completeInst()`, an atomic wakes dependents (same as a store).
 
 **Source:** [mem_dep_unit.cc:L192-L300](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L192-L300)
 
@@ -89,11 +83,10 @@ Non-speculative instructions (e.g., from `SerializeBefore` or HTM commit points)
 
 ```
 insertNonSpec(inst):
-    insertBarrier(inst)       // creates entry, tracks barrier SN
+    insertBarrier(inst)
 
     if inst.isStore() or inst.isAtomic():
         depPred.insertStore(inst.PC, inst.seqNum, inst.tid)
-    // else: loads do not register in the StoreSet predictor (same as insert())
 ```
 
 The non-speculative instruction will not be issued until `nonSpecInstReady()` is called (Section 2.8), which happens when the Commit stage signals readiness via `bc_non_spec_seqnum`.
@@ -102,7 +95,7 @@ The non-speculative instruction will not be issued until `nonSpecInstReady()` is
 
 ### 2.3 `insertBarrier()` — Insert Memory Barrier
 
-Creates a `MemDepEntry` for the barrier instruction and tracks its sequence number in the barrier SN sets. Barriers act as synchronization points — loads must wait for prior read barriers, and stores must wait for prior write barriers.
+Creates a `MemDepEntry` for the barrier instruction and tracks its sequence number in the barrier SN sets. Barriers act as synchronization points — all subsequent loads must wait for prior read barriers to complete, and all subsequent stores must wait for prior write barriers to complete.
 
 ```
 insertBarrier(inst):
@@ -123,13 +116,19 @@ insertBarrier(inst):
 | Full memory barrier (both) | Yes | Yes |
 | HTM command (`isHtmCmd()`) | Yes | Yes |
 
-> **Note:** In gem5, `insertBarrierSN()` is called for **every** instruction dispatched via `insert()` (including regular loads and stores), but it only adds to barrier sets for `isReadBarrier()`, `isWriteBarrier()`, and `isHtmCmd()` instructions. For non-barrier instructions, the function is a no-op. On ARM, load-acquire instructions return `isReadBarrier() == true` and store-release instructions return `isWriteBarrier() == true`, so they are handled by the read/write barrier rows above — not as a separate category. The `completeInst()` cleanup (Section 2.7) uses the same `isReadBarrier()` / `isWriteBarrier()` / `isHtmCmd()` checks, so barrier tracking and cleanup are symmetric.
+**Barrier effect on dependent instructions:** When a barrier is inserted, its sequence number is added to the appropriate barrier SN set. On the next `insert()` of a load or atomic (for read barriers) or store or atomic (for write barriers), the barrier SN is returned as a producing store, making the new instruction dependent on the barrier. The dependent instruction will not issue until the barrier completes and `wakeDependents()` is called (Section 2.7).
+
+**Barrier completion:** When a barrier completes, `wakeDependents()` is called before the barrier SN is removed from the barrier set. This ensures that any instructions that were made dependent on the barrier during `insert()` are woken before the barrier SN is erased. After `wakeDependents()`, the barrier SN is removed from `loadBarrierSNs` / `storeBarrierSNs`, so subsequent inserts will no longer see this barrier.
+
+On ARM, load-acquire instructions return `isReadBarrier() == true` and store-release instructions return `isWriteBarrier() == true`, so they are handled by the read/write barrier rows above. The `completeInst()` cleanup (Section 2.7) uses the same `isReadBarrier()` / `isWriteBarrier()` / `isHtmCmd()` checks, so barrier tracking and cleanup are symmetric.
+
+`insertBarrierSN()` is called for **every** instruction dispatched via `insert()` (including regular loads and stores), but it only adds to barrier sets for `isReadBarrier()`, `isWriteBarrier()`, and `isHtmCmd()` instructions. For non-barrier instructions, the function is a no-op.
 
 **Source:** [mem_dep_unit.cc:L325-L344](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L325-L344), [mem_dep_unit.cc:L160-L189](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L160-L189)
 
 ### 2.4 `regsReady()` — Register Operands Ready Notification
 
-Called by the IQ when all register operands of a memory instruction become available. If the instruction also has no outstanding memory dependencies (`memDeps == 0`), it is moved to the ready list for issue.
+Called by the IQ when all register operands of a memory instruction become available. If the instruction also has no outstanding memory dependencies (`memDeps == 0`), a wakeup is pushed to the IQ.
 
 ```
 regsReady(inst):
@@ -137,11 +136,8 @@ regsReady(inst):
     entry.regsReady ← true
 
     if entry.memDeps == 0:
-        moveToReady(entry)
-    // else: instruction waits for memory deps to resolve
+        pushWakeup(entry.inst.seqNum)
 ```
-
-**gem5 deviation:** In gem5, `regsReady()` is a push — MemDepUnit proactively calls `iqPtr->addReadyMemInst()`. The hardware spec uses a query model instead (see Section 5).
 
 **Source:** [mem_dep_unit.cc:L347-L366](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L347-L366)
 
@@ -187,7 +183,7 @@ Called when a memory instruction completes execution. Wakes all dependents of th
 ```
 completeInst(inst):
     wakeDependents(inst)
-    completed(inst)            // remove from memDepHash + instList
+    completed(inst)
 
     if inst.isWriteBarrier() or inst.isHtmCmd():
         storeBarrierSNs.erase(inst.seqNum)
@@ -195,20 +191,20 @@ completeInst(inst):
         loadBarrierSNs.erase(inst.seqNum)
 ```
 
-`wakeDependents()` decrements `memDeps` for each dependent entry. When a dependent's `memDeps` reaches 0 **and** `regsReady` is true **and** the instruction is not squashed, it is moved to the ready list.
+`wakeDependents()` decrements `memDeps` for each dependent entry. When a dependent's `memDeps` reaches 0 **and** `regsReady` is true **and** the instruction is not squashed, a wakeup is pushed to the IQ.
 
 ```
 wakeDependents(inst):
     if not inst.isStore() and not inst.isAtomic() and
        not inst.isReadBarrier() and not inst.isWriteBarrier() and
        not inst.isHtmCmd():
-        return   // only stores, atomics, and barriers have dependents
+        return
 
     entry ← memDepHash[inst.seqNum]
     for each woken in entry.dependInsts:
         woken.memDeps -= 1
         if woken.memDeps == 0 and woken.regsReady and not woken.squashed:
-            moveToReady(woken)
+            pushWakeup(woken.inst.seqNum)
     entry.dependInsts.clear()
 ```
 
@@ -218,12 +214,12 @@ wakeDependents(inst):
 
 ### 2.8 `nonSpecInstReady()` — Non-Speculative Instruction Ready
 
-Called when a non-speculative instruction is cleared to execute (typically signaled by Commit via `bc_non_spec_seqnum`). Moves the instruction directly to the ready list, bypassing the normal `regsReady` + `memDeps == 0` check.
+Called when a non-speculative instruction is cleared to execute (typically signaled by Commit via `bc_non_spec_seqnum`). Pushes a wakeup for the instruction directly, bypassing the normal `regsReady` + `memDeps == 0` check.
 
 ```
 nonSpecInstReady(inst):
     entry ← memDepHash[inst.seqNum]
-    moveToReady(entry)
+    pushWakeup(entry.inst.seqNum)
 ```
 
 **Source:** [mem_dep_unit.cc:L369-L378](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L369-L378)
@@ -234,12 +230,10 @@ Removes all instructions with sequence numbers younger than `squashed_num` for t
 
 ```
 squash(squashed_num, tid):
-    // Remove from replay list
     for each inst in instsToReplay:
         if inst.tid == tid and inst.seqNum > squashed_num:
             remove from instsToReplay
 
-    // Remove from tail of instList (youngest first)
     iter ← tail of instList[tid]
     while instList[tid] not empty and iter.seqNum > squashed_num:
         loadBarrierSNs.erase(iter.seqNum)
@@ -248,17 +242,26 @@ squash(squashed_num, tid):
         memDepHash.erase(iter.seqNum)
         remove iter from instList[tid], advance backwards
 
-    // Notify StoreSet predictor
     depPred.squash(squashed_num, tid)
 ```
 
-The StoreSet `squash()` invalidates LFST entries for stores that were squashed and removes them from the `storeList`.
+**Squash recovery details:**
+
+1. **MemDepEntry cleanup:** Squashed entries are marked `squashed ← true` before removal from `memDepHash`. This prevents `wakeDependents()` from pushing wakeups for already-squashed instructions (the `!woken.squashed` guard in `wakeDependents()`).
+
+2. **Barrier SN cleanup:** All barrier SNs for squashed instructions are removed from `loadBarrierSNs` and `storeBarrierSNs`. This ensures that subsequent inserts (after the squash) do not form dependencies on squashed barriers.
+
+3. **Dependent chain handling:** Squashed entries are not removed from their producers' `dependInsts` vectors. The `wakeDependents()` function handles this by checking `!woken.squashed` before pushing a wakeup. Stale `dependInsts` pointers to squashed entries are harmless — they are skipped during wakeup.
+
+4. **StoreSet predictor recovery:** The StoreSet `squash()` invalidates LFST entries for stores that were squashed and removes them from the `storeList`. This ensures that future `checkInst()` calls do not return sequence numbers of squashed stores.
+
+5. **Replay list cleanup:** Any instructions in `instsToReplay` belonging to the squashed thread and younger than the squash point are removed.
 
 **Source:** [mem_dep_unit.cc:L523-L570](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L523-L570), [store_set.cc:L301-L328](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L301-L328)
 
 ### 2.10 `reschedule()` / `replay()` — Re-execution Support
 
-When a memory instruction must be re-executed (e.g., due to a cache miss replay), `reschedule()` queues it. `replay()` flushes the replay queue by moving all queued entries to the ready list.
+When a memory instruction must be re-executed (e.g., due to a cache miss replay), `reschedule()` queues it. `replay()` flushes the replay queue by pushing a wakeup for each queued entry.
 
 ```
 reschedule(inst):
@@ -268,27 +271,38 @@ replay():
     while instsToReplay not empty:
         inst ← instsToReplay.front()
         entry ← memDepHash[inst.seqNum]
-        moveToReady(entry)
+        pushWakeup(entry.inst.seqNum)
         instsToReplay.pop_front()
 ```
 
 **Source:** [mem_dep_unit.cc:L381-L404](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L381-L404)
 
-### 2.11 `moveToReady()` — Ready List Transition
+### 2.11 `pushWakeup()` — Proactive Wakeup Push
 
-The final common path — signals to the IQ that a memory instruction is ready for issue. In gem5, this calls `iqPtr->addReadyMemInst(inst)`. In the hardware spec, this is the assertion of `mdu_ready_resp` (see Section 3.2).
+The final common path — pushes a wakeup signal to the IQ indicating that a memory instruction is ready for issue. The IQ sets the `mem_deps_ready` scoreboard bit for the indicated sequence number.
 
 ```
-moveToReady(entry):
-    assert(not entry.squashed)
-    iqPtr.addReadyMemInst(entry.inst)
+pushWakeup(seqnum):
+    assert(not memDepHash[seqnum].squashed)
+    pendingWakeups.enqueue(seqnum)
 ```
+
+If multiple instructions become ready in the same cycle (e.g., multiple dependents woken by a single store completion), the MemDepUnit pushes up to `MDU_WakeupWidth` wakeups per cycle, queuing the rest in the `pendingWakeups` buffer.
+
+**Wakeup arbitration:** When multiple events could generate wakeups in the same cycle, the following priority order is used:
+
+1. Wakeups from `completeInst()` (store/barrier completion wakes dependents)
+2. Wakeups from `regsReady()` (register readiness with no memory deps)
+3. Wakeups from `replay()` (re-execution)
+4. Wakeups from `nonSpecInstReady()` (non-speculative instruction ready)
+
+Within each priority level, wakeups are ordered by sequence number (older instructions first). Up to `MDU_WakeupWidth` wakeups are pushed per cycle; excess wakeups are held in `pendingWakeups` and pushed in subsequent cycles.
 
 **Source:** [mem_dep_unit.cc:L603-L612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)
 
 ### 2.12 Periodic Predictor Clear
 
-The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` and `insertLoad()` call.
+The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` call.
 
 ```
 checkClear():
@@ -302,6 +316,16 @@ checkClear():
 
 **Source:** [store_set.cc:L181-L190](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L181-L190), [store_set.cc:L331-L340](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L331-L340)
 
+### 2.13 StoreSet ID Assignment
+
+StoreSet IDs (SSIDs) are assigned to instruction PCs through two mechanisms:
+
+1. **Deterministic allocation (`calcSSID`):** When neither the load nor store PC has an existing SSID during violation training, a new SSID is computed as `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`. This deterministic hash ensures that the same PC always maps to the same SSID in the absence of collisions.
+
+2. **Violation training (Section 2.5):** When a violation is detected, the SSIT is updated to assign SSIDs to the load and store PCs. If one PC already has an SSID, the other inherits it. If both have SSIDs, they are merged (higher SSID updated to lower SSID).
+
+SSIDs are not assigned during `insert()` — the SSIT is only read during dispatch (`checkInst()`). SSID assignment happens exclusively through violation training. A PC with no SSIT entry has no predicted dependency.
+
 ---
 
 ## 3. Interfaces
@@ -311,42 +335,43 @@ checkClear():
 | Signal | Width | Description | gem5 Source |
 |--------|-------|-------------|-------------|
 | `mdu_insert_load_req` | 1 | Insert load into dependence predictor | `insert(inst)` |
-| `mdu_insert_load_inst` | DynInstWidth | Load instruction (fields: see Section 4.1) | |
+| `mdu_insert_load_inst` | DynInstWidth | Load instruction (fields: see Section 4.7.1) | |
 | `mdu_insert_store_req` | 1 | Insert store into dependence predictor | `insert(inst)` |
-| `mdu_insert_store_inst` | DynInstWidth | Store instruction (fields: see Section 4.1) | |
+| `mdu_insert_store_inst` | DynInstWidth | Store instruction (fields: see Section 4.7.1) | |
 | `mdu_insert_non_spec_req` | 1 | Insert non-speculative memory instruction | `insertNonSpec(inst)` at [mem_dep_unit.hh:L127](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L127) |
-| `mdu_insert_non_spec_inst` | DynInstWidth | Non-speculative memory instruction | |
+| `mdu_insert_non_spec_inst` | DynInstWidth | Non-speculative memory instruction (fields: see Section 4.7.1) | |
 | `mdu_insert_barrier_req` | 1 | Insert memory barrier | `insertBarrier(inst)` at [mem_dep_unit.hh:L130](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L130) |
-| `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction | |
-| `mdu_ready_query_req` | 1 | Query if instruction is ready (deps resolved) | `regsReady(inst)` at [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L133) |
-| `mdu_ready_query_inst` | DynInstWidth | Instruction to query (fields: see Section 4.2) | |
-| `mdu_violation_valid` | 1 | Memory ordering violation detected (from LSQ via IQ) | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
-| `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation | |
-| `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated | |
+| `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction (fields: see Section 4.7.2) | |
+| `mdu_regs_ready_notify` | 1 | Register operands ready notification | `regsReady(inst)` at [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L133) |
+| `mdu_regs_ready_inst` | DynInstWidth | Instruction with registers ready (fields: see Section 4.7.3) | |
+| `mdu_violation_valid` | 1 | Memory ordering violation detected (from LSQ via IQ). Asserted for one cycle. Trains the StoreSet predictor to link the violating load and store PCs into the same store set. Does **not** trigger a pipeline squash — that is handled by the separate squash path (`bc_mem_violation`). | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
+| `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation (fields: see Section 4.7.4) | |
+| `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated (fields: see Section 4.7.4) | |
 | `mdu_issue_notify` | 1 | Notify MemDepUnit that memory instruction has issued | `issue(inst)` at [mem_dep_unit.hh:L159](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L159) |
-| `mdu_issue_inst` | DynInstWidth | Issued instruction | |
+| `mdu_issue_inst` | DynInstWidth | Issued instruction (fields: see Section 4.7.5) | |
 | `mdu_complete_notify` | 1 | Notify MemDepUnit that memory instruction has completed | `completeInst(inst)` at [mem_dep_unit.hh:L147](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L147) |
-| `mdu_complete_inst` | DynInstWidth | Completed instruction | |
+| `mdu_complete_inst` | DynInstWidth | Completed instruction (fields: see Section 4.7.6) | |
 | `mdu_non_spec_ready_notify` | 1 | Notify that non-speculative instruction is ready to issue | `nonSpecInstReady(inst)` at [mem_dep_unit.hh:L136](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L136) |
-| `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready | |
+| `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready (fields: see Section 4.7.3) | |
 | `mdu_squash_valid` | 1 | Squash signal for MemDepUnit | `squash(squashed_num, tid)` at [mem_dep_unit.hh:L152](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L152) |
 | `mdu_squash_seqnum` | SeqNumWidth | Squash all younger than this seqNum | |
 | `mdu_squash_tid` | ThreadIdWidth | Thread to squash | |
 | `mdu_reschedule_req` | 1 | Re-queue instruction for replay | `reschedule(inst)` at [mem_dep_unit.hh:L139](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L139) |
-| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule | |
+| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule (fields: see Section 4.7.3) | |
 | `mdu_replay_req` | 1 | Flush replay queue | `replay()` at [mem_dep_unit.hh:L144](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L144) |
 
-### 3.2 MemDepUnit → IQ (Response Signals)
+### 3.2 MemDepUnit → IQ (Wakeup Signals)
 
 | Signal | Width | Description | gem5 Source |
 |--------|-------|-------------|-------------|
-| `mdu_ready_resp` | 1 | Instruction is ready (all memory deps satisfied) | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
+| `mdu_wakeup_valid` | MDU_WakeupWidth | One valid bit per wakeup port | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
+| `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see Section 4.7.7) | |
 
-> **Note:** In the hardware query model, `mdu_ready_resp` is the combinational output of a `mdu_ready_query_req`. The IQ asserts `mdu_ready_query_req` with the candidate instruction, and `mdu_ready_resp` is valid in the same cycle. The two signals form a request/response pair on the critical scheduling path.
+The IQ maintains a per-entry `mem_deps_ready` scoreboard bit. When `mdu_wakeup_valid[i]` is asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` to determine if a memory instruction can be selected for issue.
 
 ### 3.3 Violation Signal Routing
 
-Memory ordering violations follow two independent paths from the same LSQ detection event (see top-level spec Section 3.3.15 note):
+Memory ordering violations follow two independent paths from the same LSQ detection event (see top-level spec Section 3.3.15):
 
 1. **Squash path:** LSQ → IEW backward bus (`bc_mem_violation`) → Commit → global pipeline squash.
 2. **StoreSet training path:** LSQ → IQ (`instQueue.violation(store, load)`) → MemDepUnit (`depPred.violation(store_PC, load_PC)`).
@@ -373,6 +398,8 @@ Each dispatched memory instruction gets a `MemDepEntry` that tracks its readines
 
 An instruction is ready to issue when: `regsReady == true` AND `memDeps == 0` AND `squashed == false`.
 
+**Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `IQSize`.
+
 **Source:** [mem_dep_unit.hh:L182-L218](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L182-L218)
 
 ### 4.2 MemDepHash — Instruction Lookup Table
@@ -383,6 +410,8 @@ Hash map from sequence number to `MemDepEntry`. Used for O(1) lookup when `regsR
 |-------|------|-------------|
 | `memDepHash` | unordered_map\<SeqNum, MemDepEntryPtr\> | Key: sequence number (hashed via `SNHash`), Value: entry pointer |
 
+**Hardware implementation:** Content-addressable memory (CAM) keyed by sequence number, or SRAM with hash-bucket organization. The `SNHash` function (`(((sn >> 14) ^ ((sn >> 2) & 0xffff)) & 0x7FFFFFFF)`) can be simplified to a direct modulo for SRAM indexing. The CAM approach provides single-cycle lookup but scales with entry count; the SRAM approach requires collision handling but is more area-efficient for large pools.
+
 **Source:** [mem_dep_unit.hh:L226-L231](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L226-L231)
 
 ### 4.3 Per-Thread Instruction List
@@ -392,6 +421,8 @@ An ordered linked list per thread, maintained in program order (youngest at tail
 | Field | Type | Description |
 |-------|------|-------------|
 | `instList[MaxThreads]` | list\<DynInstPtr\> | Per-thread ordered instruction list |
+
+**Hardware implementation:** Array of sequence numbers per thread, managed as a circular buffer with head/tail pointers. Squash truncates the buffer at the squash point. Alternative: store the thread's instruction ordering implicitly via sequence number comparison during squash (scan the entry pool for entries with `seqNum > squashed_num` and matching `tid`).
 
 **Source:** [mem_dep_unit.hh:L234](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L234)
 
@@ -404,95 +435,135 @@ Separate sequence number sets for outstanding load and store barriers:
 | `loadBarrierSNs` | unordered_set\<SeqNum\> | Outstanding read barriers / HTM commands |
 | `storeBarrierSNs` | unordered_set\<SeqNum\> | Outstanding write barriers / HTM commands |
 
+**Hardware implementation:** Small CAM or register file per barrier set. Typical barrier depth is shallow (1–4 outstanding barriers). The `hasLoadBarrier()` / `hasStoreBarrier()` checks reduce to a non-empty signal on the CAM. During `insert()`, all SNs in the relevant barrier set are returned as producing stores — this requires reading all valid entries, which is a CAM multi-match operation. For hardware simplicity, the barrier SNs can be OR-reduced into a single "barrier pending" flag per type, and all memory instructions of the appropriate type are made dependent on the oldest outstanding barrier SN only (conservative but simpler).
+
 **Source:** [mem_dep_unit.hh:L247-L250](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L247-L250)
 
-### 4.5 StoreSet Predictor Internal State
+### 4.5 Replay Queue
 
-The StoreSet predictor (`depPred`) maintains three core data structures:
-
-#### 4.5.1 SSIT — Store Set ID Table
-
-Maps instruction PCs to Store Set IDs. Implemented as a set-associative cache.
-
-| Field | Type | Width | Description |
-|-------|------|-------|-------------|
-| `_ssid` | SSID (Addr) | AddrWidth | Store Set ID assigned to this PC |
-| valid bit | bool | 1 | Entry is valid (managed by CacheEntry base class) |
-| tag | Addr | derived from indexing policy | PC tag for set-associative lookup |
-
-- **Size:** `SSITSize` entries (default: 1024), `SSITAssoc`-way set-associative (default: 1 = direct-mapped).
-- **Indexing:** `SetAssociative(size=SSITSize*4, assoc=SSITAssoc, entry_size=4)` — note the 4x overprovisioning in the indexing policy for tag space.
-- **Replacement:** LRU (default: `LRURP`).
-- **SSID allocation:** `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)` — deterministic hash of PC.
-
-**Source:** [store_set.hh:L78-L89](file:///home/cp/gem5/src/cpu/o3/store_set.hh#L78-L89), [store_set.hh:L148-L149](file:///home/cp/gem5/src/cpu/o3/store_set.hh#L148-L149)
-
-#### 4.5.2 LFST — Last Fetched Store Table
-
-Maps each Store Set ID to the sequence number of the most recently dispatched store in that set.
-
-| Field | Type | Width | Description |
-|-------|------|-------|-------------|
-| `LFST[]` | vector\<InstSeqNum\> | SeqNumWidth | Last store SN per SSID |
-| `validLFST[]` | vector\<bool\> | 1 | Validity bit per SSID entry |
-
-- **Size:** `LFSTSize` entries (default: 1024), indexed directly by SSID.
-- **Updated on:** `insertStore()` (writes new store SN), `issued()` (invalidates if store was last entry), `squash()` (invalidates squashed entries).
-
-**Source:** [store_set.hh:L155-L158](file:///home/cp/gem5/src/cpu/o3/store_set.hh#L155-L158)
-
-#### 4.5.3 StoreList — Outstanding Store Tracking
-
-Tracks stores that have been dispatched but not yet issued or squashed. Used by `squash()` and `issued()`.
+Queue of instructions pending replay. Used by `reschedule()` and `replay()`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `storeList` | map\<SeqNum, SSID, ltseqnum\> | Maps store SN → SSID, ordered by descending SN (youngest first) |
+| `instsToReplay` | list\<DynInstPtr\> | Instructions waiting to be replayed |
 
-**Source:** [store_set.hh:L163](file:///home/cp/gem5/src/cpu/o3/store_set.hh#L163)
+**Hardware implementation:** FIFO of sequence numbers, depth bounded by `IQSize`. On `replay()`, entries are dequeued and wakeups are pushed.
 
-### 4.6 DynInst Field Subsets
+**Source:** [mem_dep_unit.hh:L237](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L237)
+
+### 4.6 Pending Wakeup Buffer
+
+Buffer of wakeups waiting to be pushed to the IQ. Used when the number of ready instructions exceeds `MDU_WakeupWidth` in a single cycle.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `pendingWakeups` | FIFO\<SeqNum\> | Sequence numbers of instructions pending wakeup |
+
+**Hardware implementation:** FIFO of sequence numbers, depth sufficient to hold worst-case pending wakeups (bounded by `IQSize`). Drained at `MDU_WakeupWidth` entries per cycle.
+
+### 4.7 DynInst Field Subsets
 
 The full `DynInstWidth` signal carries only the fields needed by the MemDepUnit. The following subsets are defined for each interface direction:
 
-#### 4.6.1 Insert Fields (`mdu_insert_load_inst` / `mdu_insert_store_inst`)
+#### 4.7.1 Insert Fields (`mdu_insert_load_inst` / `mdu_insert_store_inst` / `mdu_insert_non_spec_inst`)
 
-Carried in `iq_to_mdu` (top-level spec Section 3.4.13).
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `mduii_seqnum` | SeqNumWidth | Sequence number |
 | `mduii_tid` | ThreadIdWidth | Thread ID |
 | `mduii_is_load` | 1 | Is a load (1) or store (0) |
+| `mduii_is_atomic` | 1 | Is an atomic (acts as both load and store) |
 | `mduii_pc` | AddrWidth | Instruction PC (for StoreSet SSIT lookup) |
-| `mduii_eff_addr` | AddrWidth | Effective address |
+| `mduii_is_read_barrier` | 1 | Is a read barrier / load-acquire |
+| `mduii_is_write_barrier` | 1 | Is a write barrier / store-release |
+| `mduii_is_htm_cmd` | 1 | Is an HTM command |
+| `mduii_ready_to_issue` | 1 | All register operands are ready at dispatch |
 
-#### 4.6.2 Ready Query Fields (`mdu_ready_query_inst`)
+#### 4.7.2 Barrier Insert Fields (`mdu_insert_barrier_inst`)
 
-Carried in `iq_to_mdu` (top-level spec Section 3.4.14).
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `mduqi_seqnum` | SeqNumWidth | Sequence number of instruction being queried |
-| `mduqi_tid` | ThreadIdWidth | Thread ID |
-| `mduqi_is_load` | 1 | Is a load instruction |
+| `mduii_seqnum` | SeqNumWidth | Sequence number |
+| `mduii_tid` | ThreadIdWidth | Thread ID |
+| `mduii_is_read_barrier` | 1 | Is a read barrier |
+| `mduii_is_write_barrier` | 1 | Is a write barrier |
+| `mduii_is_htm_cmd` | 1 | Is an HTM command |
+
+#### 4.7.3 Regs-Ready / Non-Spec-Ready / Reschedule Fields (`mdu_regs_ready_inst` / `mdu_non_spec_inst` / `mdu_reschedule_inst`)
+
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `mduri_seqnum` | SeqNumWidth | Sequence number of instruction |
+
+#### 4.7.4 Violation Fields (`mdu_violation_store_inst` / `mdu_violation_load_inst`)
+
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `mduvi_pc` | AddrWidth | Instruction PC (for StoreSet SSIT lookup and training) |
+
+#### 4.7.5 Issue Fields (`mdu_issue_inst`)
+
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `mduis_seqnum` | SeqNumWidth | Sequence number of issued instruction |
+| `mduis_pc` | AddrWidth | Instruction PC (for StoreSet SSIT lookup) |
+| `mduis_is_store` | 1 | Is a store instruction |
+
+#### 4.7.6 Complete Fields (`mdu_complete_inst`)
+
+Carried in `iq_to_mdu` (top-level spec Section 3.3.15).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `mduci_seqnum` | SeqNumWidth | Sequence number of completed instruction |
+| `mduci_tid` | ThreadIdWidth | Thread ID |
+| `mduci_is_store` | 1 | Is a store instruction |
+| `mduci_is_atomic` | 1 | Is an atomic instruction |
+| `mduci_is_read_barrier` | 1 | Is a read barrier |
+| `mduci_is_write_barrier` | 1 | Is a write barrier |
+| `mduci_is_htm_cmd` | 1 | Is an HTM command |
+
+#### 4.7.7 Wakeup Output Fields (`mdu_wakeup_seqnum`)
+
+Carried in `mdu_to_iq` (top-level spec Section 3.3.15).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `mduwo_seqnum` | SeqNumWidth | Sequence number of woken instruction |
 
 ---
 
 ## 5. Timing
 
-### 5.1 Ready Query — Combinational (Same Cycle)
+### 5.1 Proactive Wakeup — Next Cycle
 
-The `mdu_ready_query_req` → `mdu_ready_resp` path is **combinational** (same cycle). The IQ queries the MemDepUnit during its select phase; the response is available within the same cycle for the issue decision.
+When a store completes or a barrier resolves, the MemDepUnit pushes a wakeup to the IQ in the **next cycle**. The IQ sets the `mem_deps_ready` scoreboard bit for the woken instruction, making it eligible for selection in the following cycle.
 
 ```
-Cycle N:  IQ asserts mdu_ready_query_req + mdu_ready_query_inst
-          ──► MemDepUnit: memDepHash lookup → check entry.memDeps
-          ──► mdu_ready_resp = (entry.regsReady AND entry.memDeps == 0)
-          IQ uses mdu_ready_resp in select logic
+Cycle N:   mdu_complete_notify asserted for store S
+Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for each dependent D
+           IQ sets mem_deps_ready[D] ← 1
+Cycle N+2: D is eligible for IQ select (if regs_ready == 1)
 ```
 
-> **Timing pressure:** This is on the critical scheduling path. The lookup involves a hash table access (`memDepHash`) and a comparison. If timing cannot close, the query can be **pipelined** (query in cycle N, response in cycle N+1) at the cost of one additional cycle of issue latency for memory instructions.
+Similarly, when `mdu_regs_ready_notify` is asserted and `memDeps == 0`:
+
+```
+Cycle N:   mdu_regs_ready_notify asserted for instruction I
+Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for I
+           IQ sets mem_deps_ready[I] ← 1
+Cycle N+2: I is eligible for IQ select
+```
 
 ### 5.2 Insert — Single Cycle
 
@@ -502,17 +573,23 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 - StoreSet SSIT lookup (`checkInst` or `insertStore`) — single SRAM read
 - Dependency chaining (pointer append)
 
+If the insert finds no predicted dependency and the instruction is ready to issue, a wakeup is pushed in the same cycle (available at the IQ in cycle N+1).
+
 ### 5.3 Violation Training — Single Cycle
 
 `violation()` performs two SSIT lookups (load PC and store PC), potentially two SSIT writes (to assign/merge SSIDs), all in a single cycle. This does not block the pipeline — it runs in parallel with the squash path.
 
-### 5.4 Completion / Wake Dependents — Single Cycle
+### 5.4 Completion / Wake Dependents — Next Cycle
 
-`completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small), decrements `memDeps`, and calls `moveToReady()` for resolved instructions. Each `moveToReady()` adds the instruction to the IQ's ready list.
+`completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small), decrements `memDeps`, and pushes wakeups for resolved instructions. The wakeups are available at the IQ in the next cycle.
 
 ### 5.5 Squash — Proportional to Squashed Instructions
 
-`squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size.
+`squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size. Squash completes in the same cycle it is received; no wakeups are pushed for squashed instructions.
+
+### 5.6 Wakeup Arbitration Timing
+
+When multiple wakeup sources fire in the same cycle, the MemDepUnit processes them in priority order (Section 2.11). Up to `MDU_WakeupWidth` wakeups are pushed per cycle. Excess wakeups are buffered in `pendingWakeups` and pushed in subsequent cycles. The maximum wakeup latency for a buffered wakeup is `ceil(pending_count / MDU_WakeupWidth)` cycles.
 
 ---
 
@@ -526,6 +603,8 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 | `LFSTSize` | unsigned | 1024 | Last Fetched Store Table entries (must be power of 2) | [BaseO3CPU.py:L157](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L157) |
 | `store_set_clear_period` | unsigned | 250000 | Number of memory ops before predictor clear | [BaseO3CPU.py:L152](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L152) |
 | `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Table 5.3 |
+| `MDU_WakeupWidth` | unsigned | 1 | Number of wakeup ports from MDU to IQ per cycle | — |
+| `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
 
@@ -533,16 +612,20 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 
 ## 7. gem5 Deviations
 
-### 7.1 Query Model vs. Push/Callback
+### 7.1 Push Model vs. Query/Callback
 
 **gem5:** `regsReady()` is a notification — the IQ tells the MemDepUnit that registers are ready, and the MemDepUnit proactively pushes instructions to the IQ's ready queue via `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L603-L612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612). This is a **push/callback model**.
 
-**Hardware spec:** Uses a **query model** (`mdu_ready_query_req` / `mdu_ready_resp`) where the IQ polls the MemDepUnit. This is more natural for hardware because:
-- The IQ controls when to check readiness (during its select phase).
-- No need for asynchronous callback wiring.
-- The response is combinational, fitting into the IQ's existing select logic.
+**Hardware spec (previous revision):** Used a **query model** (`mdu_ready_query_req` / `mdu_ready_resp`) where the IQ polls the MemDepUnit. This created an unresolved conflict: `mdu_ready_resp` was used for both query responses and proactive wakeups, which are incompatible patterns. The query model also placed a combinational lookup on the IQ's critical scheduling path.
 
-**Timing impact:** The query model changes when readiness is discovered. In the push model, readiness is detected immediately when registers become available. In the query model, readiness is detected only when the IQ next queries (typically the next select cycle). Hardware implementations may add a `mdu_regs_ready_notify` signal alongside the query if proactive notification is needed for timing closure.
+**Hardware spec (this revision):** Uses a **proactive push model with IQ-internal scoreboard shadow**. The MemDepUnit pushes wakeups via `mdu_wakeup_valid` / `mdu_wakeup_seqnum`, and the IQ maintains a `mem_deps_ready` scoreboard bit per entry. This resolves the query/push conflict:
+
+- **No query path:** The IQ never polls the MemDepUnit. Readiness is communicated exclusively via wakeup pushes.
+- **No combinational critical path:** The wakeup is registered in the IQ's scoreboard in the cycle after the event (completion or regs-ready), avoiding the timing pressure of a same-cycle query.
+- **Register readiness notification:** The IQ notifies the MemDepUnit of register readiness via `mdu_regs_ready_notify`. If the instruction has no memory dependencies (`memDeps == 0`), the MemDepUnit immediately pushes a wakeup.
+- **Arbitration defined:** When multiple wakeup sources fire in the same cycle, priority is: completion > regs-ready > replay > non-spec-ready (Section 2.11). Excess wakeups are buffered.
+
+**Top-level spec deviation:** The top-level spec (Section 3.3.15) defines `mdu_ready_query_req` / `mdu_ready_query_inst` / `mdu_ready_resp` signals for the query model. This block spec replaces them with `mdu_regs_ready_notify` / `mdu_regs_ready_inst` (IQ → MDU) and `mdu_wakeup_valid` / `mdu_wakeup_seqnum` (MDU → IQ). The top-level spec should be updated to match.
 
 ### 7.2 Hardware-Friendly StoreSet Implementation
 
@@ -565,6 +648,12 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 **gem5:** Uses `std::shared_ptr<MemDepEntry>` for reference-counted lifetime management. Entries are created on `insert()` and released when the last shared_ptr goes out of scope.
 
 **Hardware spec:** Use a fixed-size entry pool (SRAM or register file) indexed by a free-list. Entry allocation/deallocation maps to free-list push/pop. The pool size should be at least `IQSize` to handle the worst case where all IQ entries are memory instructions. Alternatively, the MemDepEntry fields can be stored directly in the IQ entry structure, eliminating the need for a separate allocation pool.
+
+### 7.5 Insert Field Subset Changes
+
+**gem5:** The `insert()` function receives the full `DynInstPtr` which contains all instruction fields.
+
+**Hardware spec:** The insert field subset (Section 4.7.1) carries only the fields needed by the MemDepUnit. Compared to the top-level spec Section 3.4.13, this revision adds `mduii_is_atomic`, `mduii_is_read_barrier`, `mduii_is_write_barrier`, `mduii_is_htm_cmd`, and `mduii_ready_to_issue`, and removes `mduii_eff_addr` (not used by the MemDepUnit — effective address handling is the LSQ's responsibility).
 
 ---
 
@@ -593,11 +682,11 @@ The complete StoreSet predictor operation can be summarized as three core algori
 checkInst(PC):
     entry ← SSIT.lookup(PC)
     if not entry.valid:
-        return 0                         // no predicted dependency
+        return 0
     ssid ← entry.ssid
     if not validLFST[ssid]:
-        return 0                         // no outstanding store in this set
-    return LFST[ssid]                    // return SN of last store in set
+        return 0
+    return LFST[ssid]
 ```
 
 ### 9.2 Store Registration (called from `insert()` for stores)
@@ -607,11 +696,11 @@ insertStore(store_PC, store_SN, tid):
     checkClear()
     entry ← SSIT.lookup(store_PC)
     if not entry.valid:
-        return                           // no SSID assigned — nothing to track
+        return
     ssid ← entry.ssid
-    LFST[ssid] ← store_SN               // update last store
+    LFST[ssid] ← store_SN
     validLFST[ssid] ← true
-    storeList[store_SN] ← ssid           // track for squash/issue
+    storeList[store_SN] ← ssid
 ```
 
 ### 9.3 Violation Training (called from `violation()`)
@@ -630,7 +719,6 @@ violation(store_PC, load_PC):
     else if not ld_entry.valid and st_entry.valid:
         SSIT.insert(load_PC, st_entry.ssid)
     else:
-        // both valid — merge: update higher SSID to match lower SSID
         if st_entry.ssid > ld_entry.ssid:
             SSIT.update(store_PC, ld_entry.ssid)
         else:
@@ -664,7 +752,7 @@ Resets all state for CPU takeover (context switch / SMT mode change):
 takeOverFrom():
     loadBarrierSNs.clear()
     storeBarrierSNs.clear()
-    depPred.clear()       // resets SSIT, LFST, storeList
+    depPred.clear()
 ```
 
 **Source:** [mem_dep_unit.cc:L121-L151](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L121-L151)

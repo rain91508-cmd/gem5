@@ -12,11 +12,11 @@ The Scoreboard is a centralized readiness tracker for all physical registers in 
 
 - **`setReg(phys_reg)`** — Mark a register as ready. Driven by Writeback (result available) and Rename squash recovery (restore architectural state).
 - **`unsetReg(phys_reg)`** — Mark a register as not-ready (busy). Driven by Rename when a destination physical register is allocated for a writing instruction.
-- **`getReg(phys_reg)`** — Query whether a register is ready. Driven by Rename (source operand readiness) and IQ (dispatch-time dependency initialization).
+- **`getReg(phys_reg)`** — Query whether a register is ready. Driven by Rename (source operand readiness, WAW hazard detection) and IQ (dispatch-time dependency initialization).
 
-All three operations short-circuit for `isAlwaysReady()` registers, which are always reported as ready and never modified in the storage array (see Section 2.3).
+All three operations short-circuit for `isAlwaysReady()` registers (Section 2.3). Instructions with zero destination registers (e.g., NOPs) never assert `unsetReg` or `setReg` signals for the Scoreboard.
 
-In gem5, the Scoreboard is implemented in [scoreboard.hh](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh) and [scoreboard.cc](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc). It is a simple `std::vector<bool>` with no synchronization logic — inter-stage ordering is handled by the TimeBuffer scheduling model. A hardware implementation must provide explicit write-port arbitration (see Section 2.5).
+For the gem5 software model, see [scoreboard.hh](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh) and [scoreboard.cc](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc). Inter-stage ordering is handled by the TimeBuffer scheduling model; a hardware implementation must provide explicit write-port arbitration (Section 2.5).
 
 ---
 
@@ -38,9 +38,18 @@ The array covers **all** physical register classes (renameable + misc), using th
 [MatRegs 0..N_mat-1] [CCRegs 0..N_cc-1] [MiscRegs 0..N_misc-1]
 ```
 
-The flat index is the same one used by `PhysRegId::flatIndex()` — see [reg_class.hh:493-494](file:///home/cp/gem5/src/cpu/reg_class.hh#L493-L494). The total width `NumPhysRegs` equals the sum of per-class physical register counts (renameable classes) plus the number of misc registers.
+The flat index is the same one used by `PhysRegId::flatIndex()` — see [reg_class.hh:493-494](file:///home/cp/gem5/src/cpu/reg_class.hh#L493-L494).
 
-**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). This matches the architectural reset state: all physical registers that are mapped at reset are ready.
+**`NumPhysRegs` derivation:**
+
+```
+NumPhysRegs = Σ(NumPhysRegs_class)  for class ∈ {IntReg, FloatReg, VecReg,
+              VecElem, VecPred, MatReg, CCReg, MiscReg}
+```
+
+Where `NumPhysRegs_class` for renameable classes equals the per-class physical register count, and `NumPhysRegs_MiscReg` equals the number of misc registers. See parent spec Section 2.12 for the full register class breakdown.
+
+**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). See Section 2.7 for the hardware reset protocol.
 
 ### 2.2 Core Operations
 
@@ -56,8 +65,8 @@ regScoreBoard[phys_reg.flatIndex()] ← true
 
 | Caller | Signal | Context |
 |--------|--------|---------|
-| Writeback | `wb_sb_set_req_valid` | Result written to PhysRegFile; dependent instructions can now read this register. Gated by pinned-writes counter — see Section 2.4. |
-| Rename (squash recovery) | `sb_set_req_valid` | Restores readiness for squashed mappings. For renameable registers this is redundant (unreachable until recycled); for non-`isAlwaysReady()` misc registers it is the only recovery mechanism — see Section 2.3. |
+| Writeback | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` | Result written to PhysRegFile; dependent instructions can now read this register. Gated by pinned-writes counter and writeback preconditions — see Section 2.4. |
+| Rename (squash recovery) | `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` | Restores readiness for squashed mappings. The target register is the squashed instruction's `newPhysReg` (the speculative mapping being rolled back), **not** `prevPhysReg` — see Section 3.4. For renameable registers this is redundant (unreachable until recycled); for non-`isAlwaysReady()` misc registers it is the only recovery mechanism — see Section 2.3. |
 
 **Source:** [scoreboard.hh:L112-L128](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112-L128).
 
@@ -73,7 +82,7 @@ regScoreBoard[phys_reg.flatIndex()] ← false
 
 | Caller | Signal | Context |
 |--------|--------|---------|
-| Rename | `sb_unset_req_valid` | Destination register allocated for a writing instruction. Subsequent `getReg()` queries for this register will return `false` until writeback calls `setReg()`. |
+| Rename | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` | Destination register allocated for a writing instruction. Subsequent `getReg()` queries for this register will return `false` until writeback calls `setReg()`. |
 
 **Source:** [scoreboard.hh:L132-L148](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132-L148).
 
@@ -89,74 +98,66 @@ return regScoreBoard[phys_reg.flatIndex()]
 
 | Caller | Signal Pair | Context |
 |--------|-------------|---------|
-| Rename | `sb_rename_query_valid` / `sb_rename_query_ready` | Source operand readiness check at rename time. Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). |
-| IQ | `sb_query_valid` / `sb_query_ready` | One-time readiness initialization at dispatch time. The IQ uses this to initialize its internal dependency graph — see Section 3.3.6 of the parent spec. |
+| Rename (source readiness) | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` | Source operand readiness check at rename time. Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). |
+| Rename (WAW hazard) | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` | Destination register WAW hazard detection for non-serializing misc registers. If the previous physical mapping for a destination misc register is still busy, the instruction is serialized before rename — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201). Shares the same query port as source readiness checks. |
+| IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` | One-time readiness initialization at dispatch time. The IQ uses this to initialize its internal dependency graph — see parent spec Section 3.3.6. |
 
 **Source:** [scoreboard.hh:L95-L108](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L108).
 
 ### 2.3 `isAlwaysReady()` Short-Circuit
 
-All three Scoreboard operations (`setReg`, `unsetReg`, `getReg`) check `phys_reg.isAlwaysReady()` before accessing the storage array. If the check returns `true`, the operation short-circuits:
+All three Scoreboard operations check `phys_reg.isAlwaysReady()` before accessing the storage array. If the check returns `true`, the operation short-circuits:
 
-- `setReg` / `unsetReg`: No write to storage (the entry is never meaningful).
+- `setReg` / `unsetReg`: No write to storage.
 - `getReg`: Always returns `true` without reading storage.
 
-**`isAlwaysReady()` resolution chain** (in gem5):
-
-```
-PhysRegId::isAlwaysReady()
-  → RegClass::isSerializing(RegId)
-    → RegClassOps::serializing(RegId)
-      → default: !RegId.isRenameable()
-```
-
-Source: [reg_class.hh:488-491](file:///home/cp/gem5/src/cpu/reg_class.hh#L488-L491) (`isAlwaysReady`), [reg_class.hh:186-190](file:///home/cp/gem5/src/cpu/reg_class.hh#L186-L190) (default `serializing`).
+**Resolution chain:** `PhysRegId::isAlwaysReady()` → `RegClass::isSerializing(RegId)` → `RegClassOps::serializing(RegId)` → default: `!RegId.isRenameable()`. Source: [reg_class.hh:488-491](file:///home/cp/gem5/src/cpu/reg_class.hh#L488-L491).
 
 **Per-class behavior summary:**
 
-| Register Class | Renameable | Default `serializing()` | `isAlwaysReady()` | Scoreboard Entry |
-|----------------|------------|------------------------|-------------------|------------------|
-| `IntRegClass` | Yes | `false` | `false` | **Active** — set/unset/get operate on storage |
-| `FloatRegClass` | Yes | `false` | `false` | **Active** |
-| `VecRegClass` | Yes | `false` | `false` | **Active** |
-| `VecElemClass` | Yes | `false` | `false` | **Active** |
-| `VecPredRegClass` | Yes | `false` | `false` | **Active** |
-| `MatRegClass` | Yes | `false` | `false` | **Active** |
-| `CCRegClass` | Yes | `false` | `false` | **Active** |
-| `MiscRegClass` (default) | No | `true` (default) | `true` | **Bypassed** — all ops short-circuit |
-| `MiscRegClass` (non-serializing ISA override) | No | `false` (ISA override) | `false` | **Active** — must track readiness |
+| Register Class | `isAlwaysReady()` | Scoreboard Entry |
+|----------------|-------------------|------------------|
+| Renameable (Int, Float, Vec, VecElem, VecPred, Mat, CC) | `false` | **Active** — set/unset/get operate on storage |
+| `MiscRegClass` (default, serializing) | `true` | **Bypassed** — all ops short-circuit |
+| `MiscRegClass` (non-serializing ISA override) | `false` | **Active** — must track readiness |
 
-The default `serializing()` returns `!id.isRenameable()`, so all misc registers are serializing (`isAlwaysReady() == true`) by default. ISA-specific overrides can change this for individual misc registers — see Section 7 for per-ISA analysis.
+The default `serializing()` returns `!id.isRenameable()`, so all misc registers are serializing by default. ISA-specific overrides can change this for individual misc registers — see Section 7 for per-ISA analysis.
 
 **Hardware implication:** For `isAlwaysReady() == true` registers, the Scoreboard storage entry exists but is never read or written. A hardware implementation may either (a) include the entry and gate access with the `isAlwaysReady` check (gem5's approach), or (b) exclude these registers from the storage entirely and resolve readiness in the combinational `isAlwaysReady` bypass path. Option (b) saves storage bits but requires the flat-index mapping to account for the gap.
 
-### 2.4 Pinned-Writes Gating (Writeback Path)
+### 2.4 Pinned-Writes Gating and Writeback Preconditions (Writeback Path)
 
-The Scoreboard's `setReg()` is **not** called directly by the writeback stage for every completing instruction. Instead, the writeback path gates the `wb_sb_set_req_valid` signal on the instruction's pinned-writes counter:
+The Scoreboard's `setReg()` is **not** called directly by the writeback stage for every completing instruction. The writeback path gates the `wb_sb_set_req_valid` signal on two sets of conditions:
+
+**Writeback preconditions** (from [iew.cc:1405-1406](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1405-L1406)):
+
+1. Instruction must be **non-squashed** (`!inst->isSquashed()`)
+2. Instruction must have **executed** (`inst->isExecuted()`)
+3. Instruction must have **no fault** (`inst->getFault() == NoFault`)
+
+Only when all three preconditions are satisfied does writeback proceed to check the pinned-writes counter and potentially update the Scoreboard.
+
+**Pinned-writes gating:**
 
 ```
 // In writeback logic (IEW stage):
-for each dest_reg_idx in 0..inst.numDestRegs()-1:
-    if inst.renamedDestIdx(dest_reg_idx).numPinnedWritesToComplete == 0:
-        wb_sb_set_req_valid   ← 1
-        wb_sb_set_phys_reg    ← inst.renamedDestIdx(dest_reg_idx)
-    else:
-        wb_sb_set_req_valid   ← 0    // suppress — more pinned writes pending
+for each inst in 0..wbWidth-1:
+    if inst.isSquashed() or !inst.isExecuted() or inst.getFault() != NoFault:
+        skip this instruction
+    instQueue.wakeDependents(inst)          // Phase 1: IQ wakeup
+    for each dest_reg_idx in 0..inst.numDestRegs()-1:
+        if inst.renamedDestIdx(dest_reg_idx).numPinnedWritesToComplete == 0:
+            wb_sb_set_req_valid   ← 1
+            wb_sb_set_phys_reg    ← inst.renamedDestIdx(dest_reg_idx)
+        else:
+            wb_sb_set_req_valid   ← 0    // suppress — more pinned writes pending
 ```
 
 **Pinned writes** are used for multi-register destination instructions (e.g., ARM `LDP` producing two destination registers across two micro-ops). The `numPinnedWritesToComplete` counter is decremented by the IQ's `wakeDependents()` logic on each writeback event; the Scoreboard is updated only when the counter reaches zero (the last pinned write).
 
-**Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts` gating check).
+**Intra-stage phase ordering:** Within the writeback stage, `wakeDependents()` must execute **before** the Scoreboard update check within the same cycle. This is because `wakeDependents()` decrements the pinned-writes counter, and the Scoreboard update decision depends on the counter value. In hardware, `wakeDependents()` (IQ wakeup + counter decrement) must complete in the phase of the cycle that precedes the Scoreboard write port assertion. See parent spec Section 3.3.10 for the full timing analysis.
 
-**Signals:**
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `wb_sb_set_pinned_writes_remaining` | `log2(MaxPinnedWrites+1)` | Remaining pinned writes for this instruction. 0 = last write, Scoreboard update permitted. |
-
-**Timing dependency:** The IQ's `wakeDependents()` must decrement the pinned-writes counter **before** the writeback logic checks it in the same cycle. See Section 3.3.10 of the parent spec for the full timing analysis.
-
-**Source:** Pinned-writes bookkeeping is defined in [rename_map.hh:L211-L215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215). See also the RenameMap block spec Section 2.5 for counter initialization and lifecycle.
+**Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts`). Pinned-writes bookkeeping is defined in [rename_map.hh:L211-L215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215).
 
 ### 2.5 Write-Port Arbitration
 
@@ -166,9 +167,9 @@ The Scoreboard has **three** write sources that share the single-port storage ar
 
 | Priority | Source | Operation | Signal | Origin |
 |----------|--------|-----------|--------|--------|
-| 1 (highest) | Rename squash recovery | `setReg` (set ready) | `sb_set_req_valid` / `sb_set_phys_reg` | Section 3.3.3 of parent spec |
-| 2 | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid` / `sb_unset_phys_reg` | Section 3.3.3 of parent spec |
-| 3 (lowest) | Writeback | `setReg` (set ready) | `wb_sb_set_req_valid` / `wb_sb_set_phys_reg` | Section 3.3.10 of parent spec |
+| 1 (highest) | Rename squash recovery | `setReg` (set ready) | `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` / `sq_sb_set_phys_reg` | Parent spec Section 3.3.3 |
+| 2 | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` / `sb_unset_phys_reg` | Parent spec Section 3.3.3 |
+| 3 (lowest) | Writeback | `setReg` (set ready) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` / `wb_sb_set_phys_reg` | Parent spec Section 3.3.10 |
 
 #### 2.5.2 Arbitration Rules
 
@@ -180,6 +181,8 @@ When a squash redirects Rename while new destinations are being allocated, the s
 
 **Rename allocation vs. Writeback (priority 2 vs. 3):**
 These operations target different bits semantically (`unsetReg` = set busy, `setReg` = set ready) and in normal operation do not conflict (Writeback sets a register that was allocated in an earlier cycle). However, if a register is both being written back and re-allocated in the same cycle (possible with rename width > 1 and writeback occurring simultaneously), the `unsetReg` (new allocation) must take priority: the new producer's result is not yet available, so the register must be busy. This conflict is rare but the hardware must resolve it by favoring `unsetReg`.
+
+**Same-source multi-write invariant:** When multiple signals from the **same** write source target the same Scoreboard entry in the same cycle (e.g., two squash recovery entries for the same physical register), they must agree on the write value. For the Scoreboard's single-bit storage, this means all same-source writes to the same entry must be identical (all `setReg` or all `unsetReg`). Conflicting same-source writes to the same entry in the same cycle indicate a bug in the producer logic.
 
 #### 2.5.3 Arbitration Pseudocode
 
@@ -203,18 +206,52 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 | Consumer | When | Purpose | Signal |
 |----------|------|---------|--------|
-| Rename | Same cycle as instruction rename | Source operand readiness check → populates `_readySrcIdx` in DynInst bundle | `sb_rename_query_valid` / `sb_rename_query_ready` |
-| IQ | Dispatch time (one-time per instruction) | Initializes instruction's dependency graph in the IQ | `sb_query_valid` / `sb_query_ready` |
+| Rename | Same cycle as instruction rename | Source readiness check + WAW hazard detection → populates `_readySrcIdx` in DynInst bundle | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` |
+| IQ | Dispatch time (one-time per instruction) | Initializes instruction's dependency graph in the IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` |
 
 **Port sharing options:**
 
 1. **Shared read port:** If Rename and IQ accesses are non-overlapping in time (e.g., Rename reads in the first half of the cycle, IQ in the second), a single read port suffices. This is feasible when the Rename→IEW pipeline latch separates the two access windows.
 
-2. **Separate read ports:** If Rename and IQ may query in the same cycle (e.g., Rename is processing instruction N while IEW dispatches instruction N-k), the Scoreboard needs two independent read ports. This is the safer design and adds minimal area cost (the storage is a simple register file, not a dense SRAM).
+2. **Separate read ports:** If Rename and IQ may query in the same cycle (e.g., Rename is processing instruction N while IEW dispatches instruction N-k), the Scoreboard needs two independent read ports. This adds minimal area cost (the storage is a simple register file, not a dense SRAM).
 
-3. **Rename-initiated propagation:** An alternative hardware optimization — Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width.
+3. **Rename-initiated propagation:** Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width.
+
+**Recommendation:** Separate read ports (option 2) should be the default approach for a hardware implementation. It avoids timing constraints on access ordering, supports simultaneous Rename and IQ queries, and the area overhead is negligible for a structure of this size. Option 3 (Rename-initiated propagation) is a viable optimization that can be applied later to reduce the IQ read port.
 
 **gem5 behavior:** In gem5, both Rename and IQ access the Scoreboard in the same tick, but through different code paths — Rename in `renameSrcRegs()` and IQ in `addToProducers()`. The TimeBuffer model ensures correct ordering.
+
+### 2.7 Reset and Initialization
+
+The Scoreboard must be initialized to the all-ready state on processor reset. This matches the architectural reset state: all physical registers that are mapped at reset are ready.
+
+**Reset signals:**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `sb_reset_valid` | 1 | CPU control → Scoreboard | Assert to trigger Scoreboard reset |
+| `sb_reset` | 1 | CPU control → Scoreboard | Level-sensitive reset signal. When `sb_reset_valid` is asserted, all `regScoreBoard` entries are set to `true` on the next clock edge. |
+
+**Reset behavior:**
+
+```
+if sb_reset_valid:
+    for each entry e in 0..NumPhysRegs-1:
+        regScoreBoard[e] ← true
+```
+
+**Timing:** Reset takes one cycle. All Scoreboard queries and writes are ignored during the reset cycle. Normal operation resumes the cycle after `sb_reset_valid` is deasserted.
+
+**Source:** gem5 initializes the Scoreboard to all-`true` at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). The hardware reset protocol replicates this behavior.
+
+### 2.8 SMT Considerations
+
+The Scoreboard is a **shared** structure across all hardware threads:
+
+- **Storage array:** The `regScoreBoard` array is shared — all threads' physical registers occupy the same flat index space. There is no per-thread banking or partitioning.
+- **Signal origins:** All interface signals are produced by per-thread pipeline stages. `sb_unset_req_valid`, `sb_rename_query_valid`, and `sq_sb_set_req_valid` originate from each thread's Rename stage; `wb_sb_set_req_valid` originates from each thread's IEW writeback path; `sb_query_valid` originates from each thread's IQ dispatch logic. In a multi-threaded implementation, these signals are multiplexed by thread ID before entering the Scoreboard's arbitration logic.
+- **No cross-thread conflicts:** Because each thread has its own rename map and physical register allocation, two threads never write to the same Scoreboard entry in the same cycle for conflicting purposes. A physical register is owned by exactly one thread at any time. The same-source multi-write invariant (Section 2.5.2) holds across threads.
+- **Squash recovery and `freeingInProgress`:** During squash recovery, gem5 delays the freelist update for squashed physical registers using `freeingInProgress[tid]` ([rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367)) to avoid ownership hazards in SMT configurations — a squashed register may still be in use by an in-flight instruction from another thread's IEW. This delay is a Rename/FreeList concern, not a Scoreboard concern; the Scoreboard's squash recovery `setReg` is applied immediately regardless of `freeingInProgress` status.
 
 ---
 
@@ -224,39 +261,39 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_unset_req_valid` | 1 | Rename → Scoreboard | Assert to mark destination register as not-ready |
-| `sb_unset_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Flat physical register ID of destination being allocated |
+| `sb_unset_req_valid` | `MaxWidth × MaxDestRegs` | Rename → Scoreboard | Assert per-instruction per-destination to mark register as not-ready |
+| `sb_unset_phys_reg` | `MaxWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Flat physical register ID of each destination being allocated |
 
 **Source:** [scoreboard.hh:L132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) (`unsetReg`). Called at Rename when a writing instruction's destination register is allocated.
 
-### 3.2 Rename → Scoreboard (query — source readiness check)
+### 3.2 Rename → Scoreboard (query — source readiness and WAW hazard check)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_rename_query_valid` | 1 | Rename → Scoreboard | Assert to query source register readiness |
-| `sb_rename_query_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Physical register ID to check |
+| `sb_rename_query_valid` | `MaxWidth × MaxSrcRegs` | Rename → Scoreboard | Assert per-instruction per-source to query register readiness |
+| `sb_rename_query_phys_reg` | `MaxWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Physical register ID to check |
 
 ### 3.3 Scoreboard → Rename (readiness response)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_rename_query_ready` | 1 | Scoreboard → Rename | `true` if register is ready (or `isAlwaysReady()`). Combinational read — available same cycle as query. |
+| `sb_rename_query_ready` | `MaxWidth × MaxSrcRegs` | Scoreboard → Rename | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Combinational read — available same cycle as query. |
 
-**Source:** [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97) (`getReg`). Populate `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113).
+**Source:** [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97) (`getReg`). Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). Also used for WAW hazard detection on non-serializing misc registers — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201).
 
 ### 3.4 Rename → Scoreboard (squash recovery set — mark ready)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_set_req_valid` | 1 | Rename → Scoreboard | Assert to mark register as ready during squash recovery |
-| `sb_set_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Physical register to set ready |
+| `sq_sb_set_req_valid` | `SquashWidth × MaxDestRegs` | Rename → Scoreboard | Assert per-squashed-instruction per-destination to mark register as ready during squash recovery |
+| `sq_sb_set_phys_reg` | `SquashWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), **not** `prevPhysReg`. The `newPhysReg` is the register that was allocated by the squashed instruction and needs its readiness restored so that it can be correctly re-used after recycling. See [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976): `scoreboard->setReg(hb_it->newPhysReg)`. |
 
 **Source:** [scoreboard.hh:L112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) (`setReg`). Called during `Rename::doSquash()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) to restore readiness for all squashed registers.
 
 **Effect on different register classes:**
 
-| Register Class | `isAlwaysReady()` | Effect of `sb_set_req_valid` |
-|----------------|-------------------|------------------------------|
+| Register Class | `isAlwaysReady()` | Effect of `sq_sb_set_req_valid` |
+|----------------|-------------------|---------------------------------|
 | Renameable (Int, Float, Vec, etc.) | `false` | Sets bit in storage, but **redundant** — the register is unreachable until recycled and will be marked busy on next allocation. |
 | Misc (serializing, default) | `true` | **No effect** — short-circuits before storage access. |
 | Misc (non-serializing ISA override, e.g., ARM `ID_PFR0_EL1`) | `false` | **Required** — restores readiness since the register is not recycled. Without this, the entry would remain busy indefinitely. |
@@ -265,28 +302,36 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_query_valid` | 1 | IQ → Scoreboard | Assert for each source register at dispatch time |
-| `sb_query_phys_reg` | PhysRegIdWidth | IQ → Scoreboard | Physical register ID to check |
+| `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | IQ → Scoreboard | Assert per-instruction per-source at dispatch time |
+| `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | IQ → Scoreboard | Physical register ID to check |
 
 ### 3.6 Scoreboard → IQ (readiness response)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_query_ready` | 1 | Scoreboard → IQ | `true` if register is ready (or `isAlwaysReady()`). Combinational read. |
+| `sb_query_ready` | `MaxDispatchWidth × MaxSrcRegs` | Scoreboard → IQ | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Combinational read. |
 
-**Source:** IQ dispatch-time initialization — see Section 3.3.6 of the parent spec. The IQ uses this to initialize its internal dependency graph (`regScoreboard` shadow and producer/consumer lists in the `addToProducers()` loop at [inst_queue.cc:1509-1531](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1509-L1531)).
-
-**Note:** After dispatch, the IQ tracks readiness via its own internal `regScoreboard` shadow (see [inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)). The IQ does **not** re-query the main Scoreboard for scheduling decisions — it uses local wakeup from `wakeDependents()`. The IQ's shadow is a write-through copy: cleared in `addToProducers()` on dispatch, set in `wakeDependents()` on producer completion. Squash recovery of the main Scoreboard does not require a separate IQ-side recovery pass (see Section 3.3.6 of the parent spec for the full analysis).
+**Source:** IQ dispatch-time initialization — see parent spec Section 3.3.6. The IQ uses this to initialize its internal dependency graph. After dispatch, the IQ tracks readiness via its own internal `regScoreboard` shadow (see [inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)). The IQ does **not** re-query the main Scoreboard for scheduling decisions — it uses local wakeup from `wakeDependents()`. The IQ's shadow is a write-through copy: cleared in `addToProducers()` on dispatch, set in `wakeDependents()` on producer completion. Squash recovery of the main Scoreboard does not require a separate IQ-side recovery pass (see parent spec Section 3.3.6).
 
 ### 3.7 IEW/Writeback → Scoreboard (set ready on result completion)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `wb_sb_set_req_valid` | 1 | IEW → Scoreboard | Assert when last pinned write completes (see Section 2.4) |
-| `wb_sb_set_phys_reg` | PhysRegIdWidth | IEW → Scoreboard | Physical register whose result is now available |
-| `wb_sb_set_pinned_writes_remaining` | `log2(MaxPinnedWrites+1)` | IEW → Scoreboard | Remaining pinned writes; 0 = safe to update Scoreboard |
+| `wb_sb_set_req_valid` | `wbWidth × MaxDestRegs` | IEW → Scoreboard | Assert per-instruction per-destination when last pinned write completes and writeback preconditions are met (non-squashed, executed, no-fault — see Section 2.4) |
+| `wb_sb_set_phys_reg` | `wbWidth × MaxDestRegs × PhysRegIdWidth` | IEW → Scoreboard | Physical register whose result is now available |
 
-**Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts`). The `wb_sb_set_req_valid` signal must be suppressed (held low) when `pinned_writes_remaining > 0`. The Scoreboard itself does not need to read `wb_sb_set_pinned_writes_remaining` — the gating is performed in the IEW writeback logic before asserting `wb_sb_set_req_valid`. The signal is provided as a sideband for implementation flexibility (e.g., if the Scoreboard performs its own gating as a safety check).
+**Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts`). The `wb_sb_set_req_valid` signal is suppressed when `pinned_writes_remaining > 0` or when writeback preconditions are not met. The pinned-writes gating and precondition checks are performed entirely within the IEW writeback logic before asserting `wb_sb_set_req_valid`; the Scoreboard does not need to read the pinned-writes counter.
+
+**Note on `wb_sb_set_pinned_writes_remaining`:** The pinned-writes remaining counter is internal to the IEW writeback logic. It is **not** part of the Scoreboard interface — the Scoreboard only receives the gated `wb_sb_set_req_valid` signal. The counter width and decrement logic are defined in the IEW block spec.
+
+### 3.8 CPU Control → Scoreboard (reset)
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `sb_reset_valid` | 1 | CPU control → Scoreboard | Assert to trigger Scoreboard reset (all entries → ready) |
+| `sb_reset` | 1 | CPU control → Scoreboard | Level-sensitive reset signal |
+
+See Section 2.7 for reset protocol details.
 
 ---
 
@@ -311,7 +356,7 @@ query_phys_reg ─┤──► [isAlwaysReady bypass?] ──► ready
 
 ### 4.2 Write Path (Registered)
 
-All `setReg` / `unsetReg` operations take effect at the end of the cycle — the storage uses read-before-write (RBW) semantics, so a read in cycle N sees the value from the end of cycle N-1, not any writes asserted in cycle N by a different pipeline stage. In gem5 this RBW ordering is implicit from the TimeBuffer scheduling: Rename reads the Scoreboard before IEW writes to it within the same tick, so Rename naturally sees the pre-tick value.
+All `setReg` / `unsetReg` operations take effect at the end of the cycle. The storage uses read-before-write (RBW) semantics: a read in cycle N observes the value written at the end of cycle N-1 (or the reset value if no prior write), and does **not** observe any writes asserted in cycle N by a different pipeline stage. Writes asserted in cycle N become visible to reads in cycle N+1. In gem5 this RBW ordering is implicit from the TimeBuffer scheduling: Rename reads the Scoreboard before IEW writes to it within the same tick, so Rename naturally sees the pre-tick value.
 
 **Write port latency:** One cycle from write assertion to cross-stage read visibility. Same-stage forwarding (e.g., squash recovery write visible to subsequent Rename read within the same cycle) requires a separate bypass path — see Section 4.4.
 
@@ -341,10 +386,17 @@ In hardware, this is naturally satisfied if the read occurs in the first phase o
 
 | Parameter | Type | Description | Typical Values |
 |-----------|------|-------------|----------------|
-| `NumPhysRegs` | integer | Total number of physical register entries (all classes including misc) | 256–512 (renameable) + ISA-dependent misc count |
+| `NumPhysRegs` | integer | Total number of physical register entries (all classes including misc). Derived as `Σ(NumPhysRegs_class)` — see Section 2.1. | 256–512 (renameable) + ISA-dependent misc count |
 | `NumRegClasses` | integer | Number of register classes (8 in gem5: Int, Float, Vec, VecElem, VecPred, Mat, CC, Misc) | 8 |
 | `PhysRegIdWidth` | `ceil(log2(NumPhysRegs))` | Bit width of the flat physical register index | 8–10 bits |
-| `MaxPinnedWrites` | integer | Maximum number of pinned writes per instruction (determines `wb_sb_set_pinned_writes_remaining` signal width) | ISA-dependent; typically 2–4 for ARM multi-register ops |
+| `MaxWidth` | integer | Maximum pipeline width (rename, fetch, dispatch, issue, writeback). Compile-time limit from [limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49). | 16 |
+| `MaxRenameWidth` | integer | Maximum number of instructions renamed per cycle | 4–8 |
+| `MaxDispatchWidth` | integer | Maximum number of instructions dispatched per cycle | 4–8 |
+| `wbWidth` | integer | Number of writeback slots per cycle | 4–8 |
+| `SquashWidth` | integer | Number of instructions that can be squashed per cycle | 1–8 |
+| `MaxSrcRegs` | integer | Maximum number of source registers per instruction | 3–4 (ISA-dependent) |
+| `MaxDestRegs` | integer | Maximum number of destination registers per instruction | 2–4 (ISA-dependent; includes pinned destinations) |
+| `MaxPinnedWrites` | integer | Maximum number of pinned writes per instruction (determines pinned-writes counter width within IEW) | ISA-dependent; typically 2–4 for ARM multi-register ops |
 | `NumRenameReadPorts` | integer | Number of simultaneous Scoreboard read ports for Rename queries | 1 (minimum) to `MaxRenameWidth` |
 | `NumIQReadPorts` | integer | Number of simultaneous Scoreboard read ports for IQ queries | 1 (minimum) to `MaxDispatchWidth` |
 | `NumWritePorts` | integer | Number of write ports after arbitration (typically 1 with priority mux, or 2–3 if banked) | 1–3 |
@@ -357,9 +409,9 @@ In hardware, this is naturally satisfied if the read occurs in the first phase o
 
 | gem5 Call | gem5 Source | This Spec's Signal | Producer | Consumer |
 |-----------|-----------|-------------------|----------|----------|
-| `scoreboard->setReg(phys_reg)` | [scoreboard.hh:112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) | `wb_sb_set_req_valid` (writeback) or `sb_set_req_valid` (squash) | IEW Writeback / Rename | Scoreboard |
-| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid` | Rename | Scoreboard |
-| `scoreboard->getReg(phys_reg)` | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | `sb_rename_query_ready` (Rename) or `sb_query_ready` (IQ) | Scoreboard | Rename / IQ |
+| `scoreboard->setReg(phys_reg)` | [scoreboard.hh:112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` (writeback) or `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` (squash) | IEW Writeback / Rename | Scoreboard |
+| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` | Rename | Scoreboard |
+| `scoreboard->getReg(phys_reg)` | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` (Rename) or `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` (IQ) | Scoreboard | Rename / IQ |
 
 ---
 
@@ -388,7 +440,7 @@ ARM overrides `serializing()` in [misc_info.hh:L595-L599](file:///home/cp/gem5/s
 
 ### 7.3 Impact on Squash Recovery
 
-The squash recovery `setReg` call at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) iterates over **all** squashed registers (both renameable and misc). The gem5 code's comment ("This is instead required for fixed mapping registers") is misleading — it conflates "fixed mapping" with "non-serializing". Only non-serializing fixed-mapping registers (where `isAlwaysReady() == false` and `isFixedMapping() == true`) actually benefit from the squash recovery `setReg` call. For renameable registers, the call is redundant since the physical register is unreachable until recycled and will be marked busy on next allocation. For serializing misc registers, the call is a no-op (short-circuits on `isAlwaysReady()`).
+The squash recovery `setReg` call at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) iterates over **all** squashed registers (both renameable and misc). The target is always `newPhysReg` (the speculative mapping being rolled back), not `prevPhysReg`. For renameable registers, the call is redundant since the physical register is unreachable until recycled and will be marked busy on next allocation. For serializing misc registers, the call is a no-op (short-circuits on `isAlwaysReady()`). Only non-serializing fixed-mapping registers (where `isAlwaysReady() == false`) actually benefit from the squash recovery `setReg` call. See parent spec Section 2.12 for the full analysis.
 
 ### 7.4 Implication for Hardware `isAlwaysReady` Implementation
 

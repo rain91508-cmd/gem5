@@ -3,7 +3,7 @@
 ## 1. Block Overview
 
 The IEW block is the fourth pipeline stage of the O3 CPU, positioned between
-Rename and Commit. It encompasses three logically distinct sub-stages that
+Rename and Commit. It encompasses four logically distinct sub-stages that
 operate within a single block:
 
 | Sub-stage | Function | Key Structures |
@@ -59,7 +59,8 @@ Section numbers below (e.g., "Section 3.3.5") refer to the top-level spec.
 The dispatch logic reads renamed instructions from the `renameQueue` TimeBuffer
 (via the `fromRename` wire at offset `-renameToIEWDelay`) and routes each
 instruction to one or more internal structures based on its type. The routing
-decision follows a strict priority chain.
+decision is exclusive: the first matching type in the table below determines
+the routing; an instruction matches exactly one row.
 
 For each instruction entering dispatch:
 
@@ -88,6 +89,14 @@ For each instruction entering dispatch:
 > `addToProducers()` (destination register tracking) and wait for an explicit
 > commit trigger.
 
+> **HTM (Hardware Transactional Memory):** The gem5 C++ implementation tracks
+> HTM transactional state at dispatch
+> ([iew.cc:978-987](file:///home/cp/gem5/src/cpu/o3/iew.cc#L978-L987)),
+> setting `htmDepth` and `htmUid` on instructions within a transaction, and
+> clears the state otherwise. HTM handling (transaction abort, rollback,
+> nesting) is out of scope for this spec; only the dispatch-time state tagging
+> is noted here for completeness.
+
 #### 2.1.1 Dispatch Stall Conditions
 
 Dispatch blocks (asserts `bc_iew_block[tid]`) when any of:
@@ -99,10 +108,32 @@ Dispatch blocks (asserts `bc_iew_block[tid]`) when any of:
    `dispatchWidth`
 5. **ROB squashing** — `fromCommit->commitInfo[tid].robSquashing` is true
 
+> **HW note on stall check ordering:** In gem5, `checkStall(tid)`
+> ([iew.cc:702-715](file:///home/cp/gem5/src/cpu/o3/iew.cc#L702-L715)) only
+> checks conditions 1 and 5 (IQ full and robSquashing). Conditions 2–4 (LQ/SQ
+> full, bandwidth exceeded) are checked inline within `dispatchInsts()`
+> ([iew.cc:942-974](file:///home/cp/gem5/src/cpu/o3/iew.cc#L942-L974),
+> [iew.cc:1100-1104](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1100-L1104)).
+> A hardware implementation may consolidate all five checks into a single stall
+> comparator for clarity.
+
 When blocked, the current cycle's incoming instructions are moved into the skid
 buffer (Section 2.7). When the stall clears, dispatch transitions to
 `Unblocking` and drains the skid buffer before accepting new instructions from
 Rename.
+
+**Block/unblock signal guards:**
+
+| Signal | Guard Condition | Rationale |
+|--------|----------------|-----------|
+| `bc_iew_block[tid]` | Asserted only when `dispatchStatus[tid]` is neither `Blocked` nor `Unblocking` | Prevents redundant block signals when already blocked. See [iew.cc:527-531](file:///home/cp/gem5/src/cpu/o3/iew.cc#L527-L531). |
+| `bc_iew_unblock[tid]` | Asserted only when the skid buffer is empty | Ensures all buffered instructions have been dispatched before releasing Rename. See [iew.cc:548-553](file:///home/cp/gem5/src/cpu/o3/iew.cc#L548-L553). |
+
+When dispatch transitions from `Unblocking` back to `Blocked` (skid-buffer
+drain hit a full IQ/LSQ), `bc_iew_unblock[tid]` is explicitly cleared to
+`false` ([iew.cc:951](file:///home/cp/gem5/src/cpu/o3/iew.cc#L951),
+[iew.cc:970](file:///home/cp/gem5/src/cpu/o3/iew.cc#L970)) to avoid
+prematurely releasing Rename.
 
 #### 2.1.2 Squashed Instruction Handling
 
@@ -180,8 +211,9 @@ The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 (`fromIssue` wire at offset `-issueToExecuteDelay`) and processes them:
 
 **Non-memory instructions:**
-- `inst->execute()` is called atomically (reads registers, performs operation,
-  writes result)
+- `inst->execute()` is called (reads source registers, performs the operation,
+  writes the result to the destination register — all within a single function
+  call, modeling zero-latency execution)
 - Instruction is marked `setExecuted()` and sent to writeback via `instToCommit()`
 
 **Memory instructions:**
@@ -200,10 +232,67 @@ The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 the instruction is deferred via `instQueue.deferMemInst(inst)` — a hardware page
 table walk is in progress.
 
+#### 2.3.4 Pre-Execution Fault Handling
+
+If a non-memory instruction already carries a fault before execution (e.g., a
+fault generated during ITLB translation), `inst->execute()` is **skipped** to
+preserve the fault. The instruction is still marked `setExecuted()` and sent to
+commit via `instToCommit()` so that Commit can handle the fault
+([iew.cc:1265-1273](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1265-L1273)).
+Executing the instruction would overwrite the fault with `NoFault`, losing it.
+
+#### 2.3.5 Predicated Instruction Writeback
+
+When a non-memory instruction has a false predicate
+(`!inst->readPredicate()`), the computed result must **not** be committed to
+the architectural state. After `inst->execute()`, if the predicate is false,
+`inst->forwardOldRegs()` is called, which restores the original (pre-rename)
+physical register values as the destination — effectively making the
+instruction a no-op in terms of register state
+([iew.cc:1267-1268](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1267-L1268)).
+The same pattern applies to memory instructions: loads and stores with a false
+predicate call `forwardOldRegs()` and are marked executed without completing
+their memory access
+([lsq_unit.cc:648-654](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L648-L654),
+[lsq_unit.cc:700-703](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L700-L703)).
+
+#### 2.3.6 Store Early Completion
+
+Non-conditional stores that either fault or have a false predicate are marked
+`setExecuted()` and sent to commit immediately via `instToCommit()` at
+execute time
+([iew.cc:1242-1251](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1242-L1251)).
+These stores have completed their address computation but have not written to
+D-cache — that occurs later via the store writeback path (Section 2.7).
+Store conditionals are **not** marked executed here; they wait for their
+writeback event from the LSQ.
+
+#### 2.3.7 Asynchronous Load Writeback
+
+Loads access the D-cache via a timing (non-blocking) request. The response
+arrives asynchronously via `recvTimingResp()`, which schedules a
+`LdWritebackEvent`. When this event fires, `LSQUnit::writeback()` is called
+([lsq_unit.cc:1100-1159](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1100-L1159)),
+which:
+
+1. Marks the instruction `setExecuted()`
+2. Calls `inst->completeAcc(pkt)` to copy load data into the destination
+   register (skipped if a fault is pending, to avoid overwriting it)
+3. Calls `iewStage->instToCommit(inst)` to place the instruction into the
+   `iewQueue` for writeback processing
+4. Calls `iewStage->checkMisprediction(inst)` to detect load-value-dependent
+   branch mispredicts (Section 2.5)
+5. Calls `iewStage->activityThisCycle()` to ensure the CPU ticks
+
+This path is **asynchronous** with respect to `IEW::tick()` — it can fire in
+any cycle when the D-cache response arrives, not just during Phase 4.
+
 ### 2.4 Writeback
 
-The Writeback sub-stage processes completed instructions from the `iewQueue`
-TimeBuffer. For each instruction (up to `wbWidth` per cycle):
+The Writeback sub-stage processes completed instructions from the head of the
+`iewQueue` TimeBuffer (the `toCommit` wire at offset 0). Instructions are
+placed into the iewQueue by `instToCommit()` during execute (Section 2.4.3).
+For each instruction (up to `wbWidth` per cycle):
 
 1. **Wake dependents** — Calls `instQueue.wakeDependents(inst)`, which triggers
    CAM matches in the IQ's dependency graph, setting consumer source operands
@@ -246,10 +335,60 @@ The pinned-write mechanism handles multi-register destination instructions
 > clock domains, the writeback logic must maintain a local copy of the
 > pinned-write counter.
 
+#### 2.4.2 Writeback Filter
+
+Not all instructions reaching the writeback stage are processed. The writeback
+logic applies a three-way filter
+([iew.cc:1405](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1405)):
+
+| Condition | Effect |
+|-----------|--------|
+| `inst->isSquashed()` | Skip — instruction was squashed after being placed in the iewQueue |
+| `!inst->isExecuted()` | Skip — instruction has not completed execution (e.g., strictly ordered loads waiting for commit) |
+| `inst->getFault() != NoFault` | Skip — faulting instructions do not produce valid results; their destination registers must not be marked ready |
+
+Only instructions passing all three checks proceed to wake dependents, update
+the scoreboard, and update the ROB. Filtered instructions still occupy an
+`iewQueue` slot but are silently dropped.
+
+#### 2.4.3 Multi-Cycle Writeback and instToCommit Timing
+
+The `instToCommit()` function
+([iew.cc:593-618](file:///home/cp/gem5/src/cpu/o3/iew.cc#L593-L618))
+places completed instructions into the `iewQueue` TimeBuffer. It uses two
+counters — `wbCycle` (cycle offset) and `wbNumInst` (slot within cycle) — to
+find a free write port. If all `wbWidth` slots in the current cycle are
+occupied, `wbCycle` is incremented and the instruction is scheduled for a
+future iewQueue slot. This means:
+
+- Instructions whose writeback fits within the current cycle's bandwidth are
+  processed by `writebackInsts()` in the **same** `tick()` invocation (Phase 4
+  calls `executeInsts()` → `instToCommit()`, then `writebackInsts()` reads from
+  the same iewQueue wire).
+- Instructions that overflow the current cycle's bandwidth are deferred to a
+  future cycle, adding writeback latency.
+
+The `wbNumInst` counter is reset to 0 at the end of `executeInsts()`
+([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)) so that
+asynchronous load writeback events (Section 2.3.7) can correctly place
+instructions into the iewQueue outside of Phase 4.
+
+Instructions are marked ready for commit when they are placed into the
+`iewQueue` by `instToCommit()`. The `writebackInsts()` function processes them
+by waking dependents and updating the scoreboard; the ROB update via
+`wb_rob_update_*` signals marks them as completed in the ROB. Commit sees the
+instruction as commit-ready after the ROB update — this occurs in the same
+cycle for same-cycle writeback, or in a future cycle for overflow writeback.
+
 ### 2.5 Branch Mispredict Detection
 
 During Execute, after each non-squashed, non-memory-not-yet-executed instruction,
 the IEW checks for misprediction ([iew.cc:1286-1311](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1286-L1311)):
+
+The outer guard `!fetchRedirect[tid] || !toCommit->squash[tid] || toCommit->squashedSeqNum[tid] > inst->seqNum`
+ensures that a new squash is generated only if no redirect has been requested this
+cycle, or if the existing squash targets a younger instruction and should be
+overridden by this older one.
 
 1. If `inst->mispredicted()` and the instruction is not a load that hasn't
    executed yet:
@@ -263,18 +402,33 @@ the IEW checks for misprediction ([iew.cc:1286-1311](file:///home/cp/gem5/src/cp
      - Write `ic_include_squash_inst[tid] = false`
    - Notify `ppMispredict` probe point
 
-**Priority rule (oldest squash wins):** If a squash is already pending for
-this thread and the existing squash targets a **strictly older** instruction
-(`squashedSeqNum < inst->seqNum`), the new mispredict is ignored — the
-existing squash already covers this range. Otherwise (existing squash targets
-a **younger or equal** instruction, i.e., `inst->seqNum <= squashedSeqNum`),
-the new mispredict **overwrites** the existing squash. This ensures the
-**oldest** squash point always takes precedence. The strict `<` comparison
-means that two squash requests at the **same** instruction (`squashedSeqNum ==
-inst->seqNum`) result in the newer request overwriting — this is the normal
-case where a single instruction has both a branch mispredict and a memory
-violation, and the `squashDueToMemOrder` path (Section 2.6) uses a
-non-strict `<=` comparison to take precedence over the branch mispredict path.
+**Squash priority and comparison operators:** Two squash-generating paths exist,
+each using a different comparison to decide whether to overwrite an existing
+pending squash:
+
+| Squash Type | Comparison | Overwrite Condition | `includeSquashInst` | `mispredictInst` |
+|-------------|-----------|--------------------|--------------------|-------------------|
+| Branch mispredict (`squashDueToBranch`) | `inst->seqNum < squashedSeqNum` (strict) | New squash point is **strictly older** | `false` | `inst` (non-null) |
+| Memory violation (`squashDueToMemOrder`) | `inst->seqNum <= squashedSeqNum` (non-strict) | New squash point is **older or equal** | `true` | `NULL` |
+
+The non-strict `<=` in the memory violation path ensures that if a branch
+mispredict and a memory violation are detected at the **same** instruction
+(`inst->seqNum == squashedSeqNum`) in the same cycle, the memory violation
+**overwrites** the branch mispredict. This is correct because the memory
+violation requires the violator itself to be included in the squash
+(`includeSquashInst = true`), while the branch mispredict does not — excluding
+the violator would leave the offending load in the pipeline
+([iew.cc:496-519](file:///home/cp/gem5/src/cpu/o3/iew.cc#L496-L519)).
+
+When no squash is already pending (`!toCommit->squash[tid]`), both paths
+unconditionally write their squash signals.
+
+**Overall priority ordering for simultaneous squashes in the same cycle:**
+
+1. **Memory ordering violation** (highest) — uses `<=`, always wins ties
+2. **Branch mispredict** — uses `<`, loses ties at same seqNum
+3. **Older squash point wins** — for two squashes of the same type, the one
+   targeting the oldest (smallest seqNum) instruction takes precedence
 
 **Load-value-dependent misprediction:** Detected separately via
 `checkMisprediction()` ([iew.cc:1595-1625](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1595-L1625)),
@@ -284,10 +438,16 @@ the outcome of a dependent branch.
 ### 2.6 Memory Ordering Violation Handling
 
 After executing each memory instruction, IEW checks for store-to-load ordering
-violations ([iew.cc:1318-1340](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1318-L1340)):
+violations ([iew.cc:1318-1340](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1318-L1340)).
+The check occurs inside the `executeInsts()` loop, after each memory instruction
+is processed. The violation flag is per-thread and is cleared when
+`getMemDepViolator()` is called, so it is valid for exactly one consumption
+per violation event.
 
 1. If `ldstQueue.violation(tid)` is true:
-   - Get the violator: `ldstQueue.getMemDepViolator(tid)`
+   - Get the violator: `ldstQueue.getMemDepViolator(tid)` — this also clears
+     the violation flag. The violator's sequence number is communicated to IEW
+     via the `lsq_store_violator_seqnum` signal (Section 3.8).
    - Set `fetchRedirect[tid] = true`
    - Notify the IQ: `instQueue.violation(inst, violator)`
    - Call `squashDueToMemOrder(violator, tid)`:
@@ -300,10 +460,14 @@ violations ([iew.cc:1318-1340](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1318-L134
 mispredict; `ic_mispredict_inst == null` signals a memory ordering violation.
 Commit uses this to distinguish squash types and apply the correct recovery.
 
-**Memory violation vs. branch mispredict priority:** If both are detected for
-the same instruction in the same cycle, the memory violation takes precedence
-because it requires the violator itself to be included in the squash
-(`includeSquashInst = true`), while a branch mispredict does not
+**Memory violation vs. branch mispredict priority:** If both are detected in
+the same cycle, the memory violation takes precedence due to its non-strict
+`<=` comparison (Section 2.5). The memory violation requires the violator
+itself to be included in the squash (`includeSquashInst = true`), while a
+branch mispredict does not (`includeSquashInst = false`). A branch mispredict
+at the same seqNum as an existing memory violation squash will **not**
+overwrite it because the branch path uses strict `<`, which is false for equal
+seqNums
 ([iew.cc:496-519](file:///home/cp/gem5/src/cpu/o3/iew.cc#L496-L519)).
 
 ### 2.7 Store Writeback
@@ -428,8 +592,8 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request flag |
 | `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC state after mispredict |
-| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum |
-| `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction |
+| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
+| `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (valid only when `ic_mispredict_inst != null`) |
 
 > **gem5:** `TimeBuffer<IEWStruct> iewQueue` with `iewToCommitDelay = 1`.
@@ -438,7 +602,8 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 
 ### 3.4 Backward Control Bus Signals (IEW section)
 
-Produced by IEW, consumed by Rename and IEW internals (Section 3.2.1).
+Produced by IEW (self-generated) or by Commit (consumed by IEW and Rename).
+Signal source is indicated in the "gem5 Origin" column.
 
 | Signal | Width | Description | gem5 Origin |
 |--------|-------|-------------|-------------|
@@ -452,6 +617,14 @@ Produced by IEW, consumed by Rename and IEW internals (Section 3.2.1).
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` |
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) | IQ occupancy count (for Fetch/SMT policy) | `IewComm.iqCount` |
 | `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | LSQ occupancy count (for Fetch/SMT policy) | `IewComm.ldstqCount` |
+| `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | Number of instructions dispatched this cycle (for Rename's `instsInProgress` tracking — see [rename.cc:469](file:///home/cp/gem5/src/cpu/o3/rename.cc#L469)) | `IewComm.dispatched` |
+| `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Number of loads dispatched to LQ this cycle (for Rename's `loadsInProgress` tracking — see [rename.cc:470](file:///home/cp/gem5/src/cpu/o3/rename.cc#L470)) | `IewComm.dispatchedToLQ` |
+| `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Number of stores dispatched to SQ this cycle (for Rename's `storesInProgress` tracking — see [rename.cc:471](file:///home/cp/gem5/src/cpu/o3/rename.cc#L471)) | `IewComm.dispatchedToSQ` |
+| `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) | Available IQ entries (for Rename's structural hazard check) | `IewComm.freeIQEntries` |
+| `bc_free_lq_entries[MaxThreads]` | log2(LQSize+1) | Available LQ entries (for Rename's structural hazard check) | `IewComm.freeLQEntries` |
+| `bc_free_sq_entries[MaxThreads]` | log2(SQSize+1) | Available SQ entries (for Rename's structural hazard check) | `IewComm.freeSQEntries` |
+| `bc_used_iq[MaxThreads]` | MaxThreads | IQ was used this cycle (Rename should re-read free entries) | `IewComm.usedIQ` |
+| `bc_used_lsq[MaxThreads]` | MaxThreads | LSQ was used this cycle (Rename should re-read free entries) | `IewComm.usedLSQ` |
 
 > **HW Design Note on `bc_iew_block`/`bc_iew_unblock` routing:** These are
 > point-to-point signals (IEW→Rename). A hardware implementation should use
@@ -539,6 +712,7 @@ Produced by IEW, consumed by Rename and IEW internals (Section 3.2.1).
 | `lsq_free_lq_entries` | log2(LQSize+1) | LSQ→IEW | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | LSQ→IEW | Available SQ entries |
 | `lsq_store_violation` | 1 | LSQ→IEW | Memory ordering violation detected |
+| `lsq_store_violator_seqnum` | SeqNumWidth | LSQ→IEW | Sequence number of the violating load instruction (valid when `lsq_store_violation` is asserted). Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. |
 | `lsq_forwarding_data` | DataWidth | LSQ→IEW | Store-to-load forwarded data |
 | `lsq_forwarding_valid` | 1 | LSQ→IEW | Forwarding data is valid |
 | `lsq_writeback_req_to_dcache` | 1 | LSQ→D-Cache | Store writeback packet |
@@ -548,7 +722,8 @@ Produced by IEW, consumed by Rename and IEW internals (Section 3.2.1).
 
 > **Execute response timing:** For loads, `lsq_execute_resp_valid` is asserted
 > `DCACHE_HIT_CYCLES` cycles after the request (registered, via D-cache
-> `recvTimingResp`). For stores, the response is combinational (same cycle —
+> `recvTimingResp`). The full async writeback path is described in
+> Section 2.3.7. For stores, the response is combinational (same cycle —
 > stores only compute effective address). Store-to-load forwarding (SQ hit) is
 > also combinational.
 
@@ -635,7 +810,8 @@ Cycle N:
     │                                    no-op. Squashed instructions are
     │                                    handled individually within
     │                                    executeInsts() and writebackInsts()
-    │                                    via inst->isSquashed() checks.]
+    │                                    via inst->isSquashed() checks.
+    │                                    See Section 5.2 for details.]
     ├── executeInsts()                      [Process FU completions, branch
     │                                       mispredict, memory violations;
     │                                       fills iewQueue for writeback]
@@ -748,6 +924,10 @@ The dispatch sub-stage maintains per-thread state (`dispatchStatus[tid]`).
                    ┌──────────────┐
                    │   Running    │
                    └──────────────┘
+
+        ┌──────────────┐
+        │    Idle      │──── instructions arrive ───► Running
+        └──────────────┘
 ```
 
 > **Note on `squash` vs `robSquashing`:** Two distinct squash-related signals
@@ -765,12 +945,34 @@ The dispatch sub-stage maintains per-thread state (`dispatchStatus[tid]`).
 >
 > Both signals must be deasserted before IEW returns to `Running`.
 
+> **Destination register handling during squash:** IEW does **not** clear
+> destination registers in the physical register file or unset them in the
+> scoreboard during squash. That is Rename's responsibility via its squash
+> recovery path (triggered by `bc_rename_squash`). IEW's squash actions are
+> limited to: (1) invalidating IQ entries, (2) invalidating LSQ entries,
+> (3) clearing the skid buffer, and (4) draining Rename inputs. Squashed
+> instructions that have already reached the writeback stage are filtered out
+> by the writeback filter (Section 2.4.2) — they do not update the scoreboard
+> or wake dependents. Only the **current instruction's** destination registers
+> are affected by squash recovery at Rename, not all in-flight instructions;
+> Rename walks its own history buffer to restore the correct architectural
+> mapping.
+
 | State | Entry Condition | Actions | Exit Condition |
 |-------|----------------|---------|----------------|
 | **Running** | Default; stall cleared | Dispatch from `insts[tid]` (Rename inputs) | Stall or squash |
 | **Blocked** | IQ full, LSQ full, or bandwidth exceeded | Move Rename inputs to skid buffer; assert `bc_iew_block[tid]` | Stall clears → Unblocking |
 | **Unblocking** | Blocked state, stall cleared | Dispatch from `skidBuffer[tid]`; buffer new Rename inputs | Skid buffer empty → Running |
 | **Squashing** | `bc_iew_squash` (initial) or `bc_iew_rob_squashing` (held) | Clear IQ/LSQ entries younger than squash point; clear skid buffer; drain Rename inputs | Both deasserted + no stall → Running; both deasserted + stall → Blocked |
+| **Idle** | No instructions to dispatch and no internal activity | No dispatch; wait for incoming instructions | Instructions arrive from Rename → Running ([iew.cc:1106-1110](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1106-L1110)) |
+
+> **Idle → Running transition:** When `dispatchStatus[tid] == Idle` and
+> `dispatchInsts()` processes at least one instruction (`dis_num_inst > 0`),
+> the status transitions to `Running` and `updatedQueues` is set to true
+> ([iew.cc:1106-1110](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1106-L1110)).
+> The `Idle` state is distinct from `Running` only in that it indicates no
+> prior dispatch activity this cycle; both states allow dispatch to proceed
+> normally (see [iew.cc:854-855](file:///home/cp/gem5/src/cpu/o3/iew.cc#L854-L855)).
 
 ### 5.2 Execute/Writeback Sub-Stage Status
 
@@ -793,8 +995,14 @@ The dispatch sub-stage maintains per-thread state (`dispatchStatus[tid]`).
 > and Scoreboard updates ([iew.cc:1405](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1405)).
 
 The `exeStatus` transitions:
-- **Running → Idle**: When `!instQueue.hasReadyInsts() && !ldstQueue.willWB() && !any_unblocking`
-- **Idle → Running**: When instructions are issued or stores need writeback
+- **Running → Idle**: When `!instQueue.hasReadyInsts() && !ldstQueue.willWB() && !any_unblocking` — no ready instructions, no stores to write back, and no thread is unblocking its dispatch
+- **Idle → Running**: When `instQueue.hasReadyInsts() || ldstQueue.willWB() || any_unblocking` — any of these conditions indicates pending activity
+
+These transitions are evaluated in `updateStatus()` at the end of each `tick()`
+([iew.cc:667-698](file:///home/cp/gem5/src/cpu/o3/iew.cc#L667-L698)). The
+`any_unblocking` condition prevents the IEW from going inactive while a thread
+is still draining its skid buffer, which would cause the CPU to deschedule and
+miss the drain.
 
 ### 5.3 IEW Overall Status
 
@@ -874,6 +1082,8 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 | 6 | **IQ insert qualifier encoding** | Separate `insert()`, `insertNonSpec()`, `insertBarrier()` methods | Single `iq_insert_valid` + 2-bit `iq_insert_qualifier` | Section 3.3.5 |
 | 7 | **Dead code fields omitted** | `IEWStruct.branchMispredict[MaxThreads]` and `IEWStruct.mispredPC[MaxThreads]` declared but never set to meaningful values | Omitted from `iew_to_commit` | Section 3.1.7 |
 | 8 | **Squash latency reduction** | 2 cycles (iew_to_commit register + backward bus register) | 1 cycle recommended (backward bus combinational); 0 cycle optional (direct IEW→BAC bypass) | Section 3.1.7 |
+| 9 | **LSQ violator seqnum signal** | Violator identity obtained via `getMemDepViolator()` cross-stage pointer call returning a `DynInstPtr` | Explicit `lsq_store_violator_seqnum` signal on LSQ→IEW interface | Section 3.8 |
+| 10 | **IEW→Rename accounting signals** | Dispatched counts and free-entry counts communicated via shared `IewComm` struct in `TimeBuffer<TimeStruct>` | Explicit `bc_iq_dispatched`, `bc_dispatched_to_lq/sq`, `bc_free_iq/lq/sq_entries`, `bc_used_iq/lsq` signals | Section 3.4 |
 
 ---
 
@@ -917,6 +1127,8 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |         │  │                                          │                  |
 |         │  │  Branch mispredict → squashDueToBranch   │                  |
 |         │  │  Memory violation → squashDueToMemOrder  │                  |
+|         │  │  Predicated: forwardOldRegs() if !pred   │                  |
+|         │  │  Pre-exec fault: skip execute()          │                  |
 |         │  └──────────────────┬───────────────────────┘                  |
 |         │                     │                                          |
 |         │         iewQueue    │ (registered: iewToCommitDelay=1)         |
@@ -928,11 +1140,14 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |         │  │  scoreboard->setReg()                    │                  |
 |         │  │  wb_rob_update_* → ROB                   │                  |
 |         │  │  rf_write_* → PhysRegFile                │                  |
+|         │  │  WB filter: squash/exec/fault check      │                  |
 |         │  └──────────────────────────────────────────┘                  |
 |         │                                                                 |
 |  ┌──────┴──────────────────────────────────────────────┐                  |
 |  │         Backward Bus Signals (to Rename/Fetch)       │                  |
 |  │  bc_iew_block / bc_iew_unblock (dedicated wires)    │                  |
+|  │  bc_iq_dispatched / bc_dispatched_to_lq / sq        │                  |
+|  │  bc_free_iq/lq/sq_entries (occupancy)               │                  |
 |  │  bc_iq_count / bc_ldstq_count (occupancy)           │                  |
 |  └─────────────────────────────────────────────────────┘                  |
 |                                                                           |
@@ -945,6 +1160,9 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |                                                        v                  |
 |                                                   ┌──────────┐           |
 |                                                   │ D-Cache  │           |
-|                                                   └──────────┘           |
+|                                                   └────┬─────┘           |
+|                                                        │                  |
+|                                          async resp (LdWritebackEvent)    |
+|                                          → instToCommit → checkMispredict |
 +===========================================================================+
 ```

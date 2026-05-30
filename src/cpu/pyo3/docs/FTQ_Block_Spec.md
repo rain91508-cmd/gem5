@@ -28,12 +28,19 @@ allowing BAC to run ahead of Fetch without stalling.
    full invalidation, (b) locked state from complex instruction resteer
    requires squash-and-redirect.
 4. **Squash** — Full invalidation of all fetch targets for a thread, triggered
-   by misprediction recovery. Clears the queue and transitions to Valid state.
-5. **Lock/Unlock** — Partial invalidation for complex instruction handling
+   by BAC during misprediction recovery. Clears the queue and transitions to
+   Valid state.
+5. **Invalidate** — Mark the FTQ as Invalid without clearing entries. Two
+   distinct use cases: (a) called by Fetch's `bacResteer()` to immediately
+   block further consumption after popHead failure or PC out-of-range, (b)
+   called by Fetch's `bacResteer()` as a no-op when FTQ is already Invalid
+   (e.g., after popHead failure on a locked FTQ). BAC later calls `squash()`
+   to clear entries and restore Valid state.
+6. **Lock/Unlock** — Partial invalidation for complex instruction handling
    (branch type mismatch, multi-branch microcoded instructions). The head
    fetch target remains accessible but the queue is blocked from further
    consumption until squash-and-redirect.
-6. **Back-pressure** — Signal `ftq_full[tid]` to BAC when the per-thread queue
+7. **Back-pressure** — Signal `ftq_full[tid]` to BAC when the per-thread queue
    reaches capacity, causing BAC to enter `FTQFull` state and pause prediction.
 
 ### 1.2 Pipeline Position
@@ -42,8 +49,9 @@ allowing BAC to run ahead of Fetch without stalling.
   BAC ──bac_to_ftq──→ [FTQ] ──ftq_to_fetch──→ Fetch
                         ↑
                         │ squash / lock (from BAC)
+                        │ invalidate (from Fetch)
                         │
-  backward_control ─────┘ (mispredict redirect triggers squash)
+  backward_control ─────┘ (mispredict redirect triggers squash via BAC)
 ```
 
 ---
@@ -59,13 +67,13 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `ft_seqnum` | `FTSeqNum` (= `InstSeqNum`) | FTSeqNumWidth | Fetch target sequence number, assigned by BAC at creation |
 | `tid` | `ThreadID` | ThreadIdWidth | Thread this fetch target belongs to |
 | `start_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | Start address of the fetch target (basic block start) |
-| `end_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | End address of the fetch target (exit instruction PC) |
-| `pred_target` | `unique_ptr<PCStateBase>` | PCStateWidth | Predicted target of the exit branch. Only valid when `is_branch == 1`. |
+| `end_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | End address of the fetch target (exit instruction PC). `nullptr` until finalized (see lifecycle step 2). |
+| `pred_target` | `unique_ptr<PCStateBase>` | PCStateWidth | Predicted target of the exit branch. Only valid when `is_branch == 1`. When `is_branch == 0`, this field holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch. |
 | `is_branch` | `bool` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | `bool` | 1 | Whether the exit branch is predicted taken |
 | `bpu_history` | `PredictorHistory*` | HistWidth (see note) | Anchor/index to BPU speculative history. In this spec's HW model (Section 5.3 of parent spec), this is a **checkpoint index** into the BPU's internal history, not the full predictor metadata. On squash, the BPU rewinds to this anchor point. |
 
-> **HW Design Note on `bpu_history`:** In gem5, `bpuHistory` is a raw
+> **HW Design Note on `bpuHistory`:** In gem5, `bpuHistory` is a raw
 > `BPredUnit::PredictorHistory*` — a pointer to a plain struct (no linked-list
 > pointers). The BPU manages `PredictorHistory` objects in its own internal
 > container. The FTQ entry simply holds the pointer as an anchor. In hardware,
@@ -76,16 +84,63 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > `resteered`, `mispredict`, `target`, `bpHistory` (void*), `indirectHistory`
 > (void*), and `rasHistory` (void*). A hardware implementation must decide
 > which of these are checkpointed in the BPU vs. carried in the FTQ entry
-> (see parent spec Section 3.1.1 for the full field list).
+> (see parent spec Section 3.1.1 for the full field list). In the HW model,
+> the FTQ entry carries a `bpu_history_valid` flag (1 bit) alongside the
+> checkpoint index to indicate whether the history anchor is still attached.
+
+**FetchTarget computed properties (used by Fetch):**
+
+These methods on the `FetchTarget` class are used by Fetch to determine how
+instructions map to fetch targets. In hardware, these are combinational logic
+derived from the entry fields.
+
+| Method | Return | Description | gem5 Location |
+|--------|--------|-------------|---------------|
+| `startAddress()` | `Addr` | Start PC as raw address (`startPC->instAddr()`) | [ftq.hh:117-121](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L117-L121) |
+| `endAddress()` | `Addr` | End PC as raw address (`endPC->instAddr()`), or `MaxAddr` if `endPC` is null | [ftq.hh:123-128](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L123-L128) |
+| `size()` | `unsigned` | Byte span from start to end: `endAddress() - startAddress()`. This is the **offset** from start to end, not the inclusive byte count. For a range [S, E] inclusive, the span is E−S and the byte count is E−S+1. See boundary semantics below. | [ftq.hh:130-135](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L130-L135) |
+| `inRange(addr)` | `bool` | Whether `addr` falls within the FT's PC range. **Both bounds inclusive**: `startAddr ≤ addr ≤ endAddr`. See boundary semantics below. | [ftq.hh:137-141](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L137-L141) |
+| `isExitInst(addr)` | `bool` | Whether `addr` is the exit instruction PC (`addr == endAddress()`) | [ftq.hh:143-147](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L143-L147) |
+| `isExitBranch(addr)` | `bool` | Whether `addr` is the exit instruction AND it is a branch (`addr == endAddress() && is_branch`) | [ftq.hh:149-153](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L149-L153) |
+| `hasExceeded(addr)` | `bool` | Whether `addr` has gone past the FT's range (**exclusive upper bound**: `addr > endAddress()`) | [ftq.hh:155-159](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L155-L159) |
+
+**Boundary semantics for `inRange()` and `size()`:**
+
+The FT's PC range is `[startAddress(), endAddress()]` with **both bounds
+inclusive**. This has the following implications:
+
+- `inRange(addr)` returns `true` when `addr == endAddress()` — the exit
+  instruction's PC is considered within range.
+- `size()` returns `endAddress() - startAddress()`, which is the **byte span**
+  (offset from start to end), not the inclusive byte count. For a range
+  [S, E] inclusive covering E−S+1 bytes, `size()` returns E−S. A hardware
+  implementation that needs the inclusive byte count must compute
+  `endAddress() - startAddress() + 1`.
+- `hasExceeded(addr)` uses an **exclusive** upper bound (`addr > endAddress()`),
+  meaning `addr == endAddress()` is still in range but `endAddress() + 1` has
+  exceeded it.
 
 **FetchTarget lifecycle in gem5:**
 
 1. **Created** by BAC via `FetchTarget(tid, start_pc, seqNum)` — constructor
    at [ftq.cc:54-63](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L54-L63).
-   Only `start_pc`, `tid`, `seqNum` are set; `end_pc`, `pred_target` are null.
+   Only `start_pc`, `tid`, `seqNum` are set; `end_pc`, `pred_target` are null;
+   `is_branch` and `taken` default to `false`; `bpuHistory` defaults to `nullptr`.
 2. **Finalized** by BAC via `finalize(exit_pc, is_branch, pred_taken, pred_pc)`
    — [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73).
-   Sets `end_pc`, `pred_target`, `taken`, `is_branch`.
+   Sets `end_pc`, `pred_target`, `taken`, `is_branch`. A fetch target is
+   finalized when one of two conditions is met:
+   - **Branch found:** BAC's BTB lookup detects a branch at `exit_pc`. The FT
+     is finalized with `is_branch = true`, `pred_taken` and `pred_target` set
+     according to the branch prediction.
+   - **Maximum fetch target size reached:** The byte span from `start_pc` to
+     the current search address reaches `fetchTargetWidth`
+     ([bac.cc:653](file:///home/cp/gem5/src/cpu/o3/bac.cc#L653)). The FT is
+     finalized with `is_branch = false`, `branch_taken = false`. The
+     `pred_target` field is set to the next sequential PC (the address
+     immediately after `end_pc`). The next fetch target will start at this
+     next sequential PC. This case occurs when a basic block is longer than
+     `fetchTargetWidth` bytes and contains no BTB-resident branches.
 3. **bpuHistory attached** by BAC after prediction — the `bpuHistory` pointer
    is assigned directly (public field at [ftq.hh:114](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L114)).
 4. **Inserted** into FTQ via `ftq->insert(tid, fetchTarget)`.
@@ -116,6 +171,18 @@ procedure insert(tid, fetchTarget):
 - The entry is not readable by Fetch until it has been finalized (all fields
   populated). In the HW model, the enqueue and finalize happen in the same
   cycle (BAC finalizes before inserting).
+- **HW deviation from gem5:** In gem5, BAC directly calls `ftq->insert()`
+  in the same cycle it produces the fetch target. In the HW model, the
+  `bac_to_ftq` interface uses a registered pipeline register, so the entry
+  is visible to FTQ one cycle after BAC produces it (see Section 4.1).
+- **Full-FTQ insertion attempt:** In gem5, `insert()` contains an assertion
+  (`assert(ftq[tid].size() < numEntries)`) that fires if BAC attempts to
+  insert into a full FTQ. In the HW model, BAC must never attempt insertion
+  when `ftq_full[tid]` is asserted — the `ftq_full` back-pressure signal
+  gates BAC's prediction output, preventing this condition. If a full-FTQ
+  insertion is attempted in hardware (e.g., due to a timing violation), the
+  entry is dropped and the FTQ contents remain unchanged. This is undefined
+  behavior and must be prevented by correct back-pressure flow.
 
 ### 2.3 Dequeue to Fetch (`readHead` + `popHead`)
 
@@ -135,6 +202,10 @@ procedure readHead(tid):
     if ftq[tid].empty():          return nullptr
     return ftq[tid].front()
 ```
+
+> **Note:** When the FTQ is in `Locked` state, `readHead()` returns the head
+> entry (Locked ≠ Invalid). The head entry remains accessible for Fetch to
+> consume.
 
 #### 2.3.2 popHead — Failure Semantics
 
@@ -172,7 +243,8 @@ procedure popHead(tid) -> bool:
 - **Effect on FTQ:** Transitions to `Invalid` state. The head FT is **not**
   removed (early return before `pop_front`). The stale FT remains at the head.
 - **Effect on pipeline:** Fetch sets `mispredict = true`, triggers
-  `bacResteer()` which squashes the FTQ (full invalidation) and redirects BAC.
+  `bacResteer()` which calls `ftq->invalidate(tid)` and signals BAC to squash.
+  BAC then calls `squashBpuHistories()` followed by `ftq->squash(tid)`.
 - **HW implication:** The FTQ entry with attached history is left in place;
   the squash path must clear it along with all other entries.
 
@@ -184,19 +256,55 @@ procedure popHead(tid) -> bool:
 - **Effect on FTQ:** Transitions to `Invalid` state. The head FT **is** popped
   (execution falls through to `pop_front`) but returns `false`.
 - **Effect on pipeline:** Fetch sets `mispredict = true`, triggers
-  `bacResteer()` which squashes the FTQ and redirects BAC.
+  `bacResteer()` which calls `ftq->invalidate(tid)` (no-op, already Invalid)
+  and signals BAC to squash. BAC then calls `squashBpuHistories()` followed
+  by `ftq->squash(tid)`.
 - **HW implication:** The FT is removed but the FTQ state is invalid; a squash
   is required to restore the BPU to a consistent state and resume normal
   operation.
 
 **In both failure cases:** The caller (Fetch) sets `mispredict = true` and
-calls `bacResteer()` to squash the FTQ and redirect BAC to the correct PC.
-A hardware implementation must handle both paths.
+calls `bacResteer()` at [fetch.cc:1380](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1380).
+`bacResteer()` writes a squash signal to the backward bus and calls
+`ftq->invalidate(tid)` (NOT `ftq->squash()`). BAC processes the squash
+signal on the next cycle, calls `squashBpuHistories()` then `ftq->squash(tid)`
+to clear the queue and restore Valid state. A hardware implementation must
+handle both failure paths.
+
+#### 2.3.3 Fetch Consumption Model
+
+Fetch consumes FTQ entries in the following loop (simplified from
+[fetch.cc:1097-1381](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1097-L1381)):
+
+1. **Read head:** `curFT = ftq->readHead(tid)`. If null (FTQ empty or Invalid),
+   Fetch enters `FtqWait` state ([fetch.hh:186](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L186)).
+2. **Check PC in range:** `curFT->inRange(this_pc.instAddr())`. If the current
+   PC is outside the head FT's range, Fetch calls `bacResteer()` to redirect.
+3. **Fetch instructions:** Access I-cache, pre-decode instructions within the
+   FT's PC range. For each instruction:
+   - If the instruction is the exit branch and is predicted taken, set
+     `predictedBranch = true`.
+   - If the instruction exits the FT's range, attempt to advance to the next FT.
+4. **Advance FT:** When all instructions in the current FT's range have been
+   processed, call `ftq->popHead(tid)`:
+   - If `popHead()` returns `true`: Read the next head entry via `readHead()`.
+     Continue fetching if `maxFTPerCycle` and `maxTakenPredPerCycle` limits
+     are not exceeded.
+   - If `popHead()` returns `false`: Set `mispredict = true`. Exit the fetch
+     loop. After the loop, call `bacResteer(this_pc, tid)` which calls
+     `ftq->invalidate(tid)` and signals BAC to squash.
+
+**Bandwidth limits:**
+- `maxFTPerCycle`: Maximum number of fetch targets Fetch can consume per cycle
+  (default: 1–2). Limits how many times `popHead()` is called per cycle.
+- `maxTakenPredPerCycle`: Maximum number of taken-branch predictions consumed
+  per cycle (default: 1). Since a taken branch redirects fetch, consuming
+  multiple taken predictions per cycle may not be beneficial.
 
 ### 2.4 Squash (`squash`)
 
-Full invalidation of all fetch targets for a thread. Called during misprediction
-recovery, typically from `bacResteer()` in Fetch.
+Full invalidation of all fetch targets for a thread. Called by **BAC** (not
+Fetch) during squash signal processing.
 
 **gem5 implementation** at [ftq.cc:199-208](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L199-L208):
 
@@ -220,9 +328,98 @@ procedure squash(tid):
 - The probe point `ppFTQRemove` notifies observers (e.g., FDP prefetcher) for
   each removed entry.
 
-### 2.5 Lock and Unlock
+**Squash sources — all processed by BAC:**
 
-#### 2.5.1 Lock (`lock`)
+| Source | Trigger Path | BAC Handler |
+|--------|-------------|-------------|
+| **Commit squash** (mispredict from IEW) | IEW → Commit → backward bus → BAC `checkAndUpdateBPUSignals()` | BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` at [bac.cc:300-301](file:///home/cp5/gem5/src/cpu/o3/bac.cc#L300) |
+| **Decode squash** (early mispredict) | Decode → backward bus → BAC `checkAndUpdateBPUSignals()` | BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` at [bac.cc:343-344](file:///home/cp5/gem5/src/cpu/o3/bac.cc#L343) |
+| **Fetch squash** (popHead failure / PC out of range) | Fetch `bacResteer()` → backward bus → BAC `checkSignalsAndUpdate()` | Fetch calls `ftq->invalidate(tid)`. BAC later calls `squashBpuHistories(tid)` then `ftq->squash(tid)` at [bac.cc:367-368](file:///home/cp5/gem5/src/cpu/o3/bac.cc#L367) |
+| **Drain** (CPU draining) | BAC `checkSignalsAndUpdate()` | BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` at [bac.cc:388-389](file:///home/cp5/gem5/src/cpu/o3/bac.cc#L388) |
+
+> **Important:** In all cases, `squashBpuHistories()` is called **before**
+> `ftq->squash()`. The ordering is critical because `squash()` asserts that
+> all `bpuHistory` pointers are `nullptr`. `squashBpuHistories()` iterates
+> backward over FTQ entries, calling `bpu->squashHistory()` for each non-null
+> history and setting it to `nullptr` ([bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481)).
+>
+> **Iteration timing:** `squashBpuHistories()` is called in the same BAC cycle
+> as the squash signal processing, immediately before `ftq->squash(tid)`. In
+> gem5, the backward iteration over all FTQ entries completes within the same
+> cycle (functional simulation). In hardware, this iteration takes
+> O(FTQSize) cycles if processed one entry per cycle (see Section 2.10). The
+> total squash latency in HW is therefore 1 + O(FTQSize) cycles: O(FTQSize)
+> cycles for `squashBpuHistories()` plus 1 cycle for `ftq->squash()`. This is
+> off the critical path (non-critical squash/recovery path).
+
+**squashSanityCheck():** A debug-only verification at [ftq.cc:210-216](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L210-L216)
+that asserts all `bpuHistory` pointers in the FTQ are `nullptr`. Called after
+`squashBpuHistories()` to verify the invariant. In hardware, this can be
+omitted or implemented as a debug assertion.
+
+### 2.5 Invalidate (`invalidate`)
+
+Mark the FTQ as `Invalid` without clearing entries. Called by **Fetch** (not
+BAC) to immediately block further consumption while BAC processes the squash.
+
+**gem5 implementation** at [ftq.cc:142-149](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L142-L149):
+
+```
+procedure invalidate(tid):
+    if !ftq[tid].empty():
+        ftqStatus[tid] = Invalid
+```
+
+**Key semantics:**
+- Only transitions to `Invalid` if the queue is **non-empty**. If the queue is
+  empty, `invalidate()` is a no-op (the FTQ remains in its current state).
+- Does **not** clear entries or reset pointers. Entries remain in the queue
+  until BAC calls `squash()`.
+- Does **not** clear `bpuHistory` pointers. BAC must call
+  `squashBpuHistories()` before `squash()`.
+- After invalidation, `readHead()` returns `nullptr` and `isReady()` returns
+  `false`, preventing Fetch from consuming stale entries.
+
+**Two distinct use cases for `invalidate()`:**
+
+| Use Case | Trigger | FTQ State Before | Effect |
+|----------|---------|-------------------|--------|
+| **popHead failure** (Case 1: bpuHistory not null) | Fetch calls `popHead()` → returns `false` → Fetch calls `bacResteer()` | Already `Invalid` (popHead set it) | No-op: FTQ is already Invalid. `bacResteer()` still calls `invalidate()` for uniformity, but the state does not change. |
+| **PC out-of-range or popHead failure** (Case 2: FTQ Valid) | Fetch detects PC outside head FT's range, or popHead failure on Locked FTQ (which already set Invalid) → Fetch calls `bacResteer()` | `Valid` (PC out-of-range) or `Invalid` (Locked popHead) | If `Valid`: transitions to `Invalid`, blocking further Fetch consumption. If already `Invalid`: no-op. |
+
+In both cases, `bacResteer()` unconditionally calls `ftq->invalidate(tid)`.
+The `invalidate()` call is idempotent when the FTQ is already Invalid.
+
+**Relationship between `invalidate()` and `squash()`:**
+
+These are complementary operations with different callers and effects:
+
+| Aspect | `invalidate()` | `squash()` |
+|--------|---------------|------------|
+| **Caller** | Fetch (in `bacResteer()`) | BAC (during squash signal processing) |
+| **Effect on entries** | None — entries remain | All entries cleared |
+| **Effect on status** | → `Invalid` (if non-empty) | → `Valid` |
+| **Effect on bpuHistory** | None | Asserts all are `nullptr` |
+| **Timing** | Immediate (same cycle as `bacResteer()`) | Next cycle (after BAC processes squash signal) |
+| **Purpose** | Quickly block Fetch consumption | Fully clear and restore FTQ |
+
+**Typical recovery flow (Fetch-initiated):**
+
+1. **Cycle N:** Fetch detects `popHead()` failure or PC out of range.
+   Fetch calls `bacResteer()`:
+   - Writes `fetchInfo[tid].squash = true` and `fetchInfo[tid].nextPC` to
+     backward bus ([fetch.cc:766-767](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L766-L767)).
+   - Calls `ftq->invalidate(tid)` ([fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769)).
+   - FTQ transitions to `Invalid`. Fetch cannot consume further entries.
+2. **Cycle N+1:** BAC reads the squash signal from the backward bus.
+   BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)`.
+   FTQ transitions to `Valid` with an empty queue.
+3. **Cycle N+2:** BAC re-enters `Running` state and begins producing new
+   fetch targets from the corrected PC.
+
+### 2.6 Lock and Unlock
+
+#### 2.6.1 Lock (`lock`)
 
 **gem5 implementation** at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161):
 
@@ -253,31 +450,42 @@ Case 2 (locked).
   squashed when the lock resolves.
 - When `popHead()` is called on the locked FTQ, it returns `false` and the
   FTQ transitions to `Invalid`. The head FT **is** removed from the queue.
-- BAC sets its own status to `FTQLocked` upon detecting the lock on the next
-  `checkSignalsAndUpdate()` call ([bac.cc:413](file:///home/cp/gem5/src/cpu/o3/bac.cc#L413)).
+- The lock resolves through the `popHead()` failure path (see Section 2.6.2).
 
-#### 2.5.2 Unlock
+> **Note on BAC `FTQLocked` state:** After BAC calls `ftq->lock(tid)`, BAC
+> detects the lock on the next `checkSignalsAndUpdate()` call: when
+> `bacStatus[tid] == Running && ftq->isLocked(tid)`, BAC transitions to
+> `FTQLocked` state ([bac.cc:410-414](file:///home/cp/gem5/src/cpu/o3/bac.cc#L410-L414)).
+> BAC remains in `FTQLocked` until `!ftq->isLocked(tid)`, at which point it
+> would transition back to `Running` ([bac.cc:416-420](file:///home/cp/gem5/src/cpu/o3/bac.cc#L416-L420)).
+> However, in practice, `popHead()` failure sets the FTQ to `Invalid` (not
+> `Locked`), so BAC will see `!isLocked()` but also `!isReady()`, causing it
+> to enter `Idle` until a squash signal arrives and restores the FTQ to `Valid`.
+
+#### 2.6.2 Unlock
 
 The FTQ is **not explicitly unlocked**. Instead, the lock resolves through
 the `popHead()` failure path:
 
 1. Fetch calls `popHead(tid)` → returns `false`, FTQ → `Invalid`, head FT popped.
 2. Fetch sets `mispredict = true`, calls `bacResteer()`.
-3. `bacResteer()` calls `ftq->squash(tid)` which clears the queue and restores
-   `Valid` state.
-4. BAC restarts from the corrected PC.
+3. `bacResteer()` calls `ftq->invalidate(tid)` (no-op since already Invalid)
+   and writes squash signal to backward bus.
+4. BAC processes the squash signal, calls `ftq->squash(tid)` which clears the
+   queue and restores `Valid` state.
+5. BAC restarts from the corrected PC.
 
-### 2.6 Per-Thread State
+### 2.7 Per-Thread State
 
 The FTQ maintains fully independent per-thread state for SMT support.
 
 | State Variable | Type | Description |
 |----------------|------|-------------|
 | `ftq[tid]` | `list<FetchTargetPtr>` (gem5) / Circular SRAM buffer (HW) | Per-thread queue of fetch targets |
-| `ftqStatus[tid]` | `Status` enum | Per-thread FTQ status (Invalid, Valid, Full, Locked) |
+| `ftqStatus[tid]` | `Status` enum | Per-thread FTQ status (Invalid, Valid, Locked) |
 | `count[tid]` | `unsigned` (implicit in gem5 via `list.size()`) | Number of entries in per-thread queue |
 
-### 2.7 Query Operations
+### 2.8 Query Operations
 
 | Operation | gem5 Method | Description |
 |-----------|-------------|-------------|
@@ -285,11 +493,11 @@ The FTQ maintains fully independent per-thread state for SMT support.
 | Current size | `size(tid)` | Returns `ftq[tid].size()` |
 | Is full | `isFull(tid)` | Returns `ftq[tid].size() >= numEntries` |
 | Is empty | `isEmpty(tid)` | Returns `ftq[tid].empty()` |
-| Is ready | `isReady(tid)` | Returns `ftqStatus[tid] != Invalid` |
-| Is head ready | `isHeadReady(tid)` | Returns `ftqStatus[tid] != Invalid && ftq[tid].size() > 0` |
-| Is locked | `isLocked(tid)` | Returns `ftqStatus[tid] == Locked` |
+| Is ready | `isReady(tid)` | Returns `ftqStatus[tid] != Invalid`. Used by BAC to check if FTQ can accept entries. |
+| Is head ready | `isHeadReady(tid)` | Returns `ftqStatus[tid] != Invalid && ftq[tid].size() > 0`. Primary check used by Fetch before calling `readHead()`. |
+| Is locked | `isLocked(tid)` | Returns `ftqStatus[tid] == Locked`. Used by BAC to detect lock state and transition to `FTQLocked`. |
 
-### 2.8 Reset
+### 2.9 Reset
 
 ```
 procedure resetState(tid):
@@ -297,7 +505,7 @@ procedure resetState(tid):
     ftqStatus[tid] = Valid
 ```
 
-### 2.9 Iterator Operations
+### 2.10 Iterator Operations
 
 The FTQ supports forward and backward iteration over all entries for a given
 thread. These are used by BAC during squash recovery and history management:
@@ -306,7 +514,18 @@ thread. These are used by BAC during squash recovery and history management:
   head to tail.
 - **`forAllBackward(tid, f)`** — Applies function `f` to each entry from
   tail to head. Used by BAC's `squashBpuHistories()` to detach history
-  entries in reverse order (newest first).
+  entries in reverse order (newest first), ensuring correct BPU state
+  rollback ([bac.cc:474-480](file:///home/cp/gem5/src/cpu/o3/bac.cc#L474-L480)).
+
+> **HW note:** In a circular SRAM implementation, forward iteration reads
+> from `head` to `tail` sequentially; backward iteration reads from `tail`
+> to `head`. `squashBpuHistories()` iterates over all entries, which takes
+> O(FTQSize) cycles if done one entry per cycle. This iteration occurs in
+> the same BAC cycle as squash signal processing, immediately before
+> `ftq->squash(tid)`. In hardware, the multi-cycle iteration means the
+> total time from BAC receiving the squash signal to FTQ becoming `Valid`
+> again is O(FTQSize) + 1 cycles. This is off the critical path
+> (non-critical squash/recovery path).
 
 ---
 
@@ -324,59 +543,61 @@ thread. These are used by BAC during squash recovery and history management:
 | `ftq_pred_target` | PCStateWidth | BAC → FTQ | Registered | Predicted target PC. In gem5: `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97). Only valid when `ftq_is_branch == 1`. Requires fixed-width encoding for HW. |
 | `ftq_is_branch` | 1 | BAC → FTQ | Registered | Basic block ends with a branch |
 | `ftq_branch_taken` | 1 | BAC → FTQ | Registered | Branch predicted taken |
-| `ftq_bpred_hist` | HistWidth | BAC → FTQ | Registered | Branch prediction history anchor/index. See Section 5.3 of the parent spec for encoding strategy. In gem5: `PredictorHistory*` at [ftq.hh:114](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L114). |
-
-> **HW Design Note on `bpuHistory`:** In gem5, `FetchTarget::bpuHistory` is a
-> `BPredUnit::PredictorHistory*` — a pointer to a struct
-> ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363))
-> containing 15+ fields including `seqNum`, `tid`, `pc`, `type`, `predTaken`,
-> `actuallyTaken`, `condPred`, `btbHit`, `targetProvider`, `resteered`,
-> `mispredict`, `target`, `bpHistory` (void*), `indirectHistory` (void*),
-> and `rasHistory` (void*). The `HistWidth` signal above is a simplification.
-> This spec adopts Option 1 (Anchor/index) from Section 5.3 of the parent spec:
-> the BPU maintains speculative history internally and the FTQ entry carries
-> only a checkpoint index. On squash, the BPU rewinds to the anchor point.
+| `ftq_bpred_hist` | HistWidth | BAC → FTQ | Registered | Branch prediction history anchor/index. See Section 2.1 HW Design Note and Section 5.3 of the parent spec for encoding strategy. In gem5: `PredictorHistory*` at [ftq.hh:114](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L114). |
 
 ### 3.2 FTQ → Fetch: `ftq_to_fetch`
 
+> **Deviation from top-level spec:** The top-level architecture spec
+> (`HW_Friendly_O3_Architecture_Spec.md`, Section 3.1.2) defines this
+> interface as `ftq_entries[MaxWidth]` (an array of up to MaxWidth entries).
+> This block spec uses `ftq_head_entry` (a single struct) instead, because
+> the FTQ is consumed one entry at a time by Fetch — Fetch reads the head
+> entry, processes all instructions within its PC range, then calls
+> `popHead()` before advancing to the next entry. An array interface would
+> imply multi-entry consumption in a single cycle, which does not match the
+> gem5 consumption model (see Section 2.3.3). The `ftq_head_valid` signal
+> replaces the per-entry valid bits that an array interface would require.
+
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `ftq_entries[MaxWidth]` | Struct array | FTQ → Fetch | Combinational | Array of FTQ entries visible to Fetch (start_pc, end_pc, pred_target, is_branch, taken, hist). Only the head entry is typically consumed per cycle. |
-| `ftq_entry_count` | log2(FTQSize+1) | FTQ → Fetch | Combinational | Number of valid entries this cycle |
+| `ftq_head_entry` | FetchTarget struct | FTQ → Fetch | Combinational | Head fetch target entry. Struct fields: `start_pc` (PCStateWidth), `end_pc` (PCStateWidth), `pred_target` (PCStateWidth), `is_branch` (1), `branch_taken` (1), `bpu_history` (HistWidth). Directly readable by Fetch for I-cache access. Only valid when `ftq_head_valid == 1`. |
+| `ftq_head_valid` | 1 | FTQ → Fetch | Combinational | Head entry is valid and ready for consumption this cycle. Equivalent to `isHeadReady(tid)` for the active thread: `ftqStatus[tid] != Invalid && count[tid] > 0`. Fetch gates all reads of `ftq_head_entry` on this signal. |
+| `ftq_entry_count` | log2(FTQSize+1) | FTQ → Fetch | Combinational | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ → Fetch | Combinational | Per-thread FTQ is empty (stalls Fetch for that thread) |
-| `ftq_full[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is full — back-pressure signal to BAC. BAC checks `ftq->isFull(tid)` and enters `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). |
+| `ftq_head_ready[MaxThreads]` | MaxThreads | FTQ → Fetch | Combinational | Per-thread head entry is ready for consumption (`isHeadReady()`). Fetch uses this as the primary gate before calling `readHead()`. |
 
-> **HW note:** `ftq_full` is logically an FTQ→BAC signal but is grouped here
-> because it is part of the FTQ's output interface bundle. A hardware
-> implementation should route this signal via a dedicated wire from FTQ to BAC,
-> not through Fetch.
-
-### 3.3 Fetch → FTQ: Control Signals (via `bacResteer`)
+### 3.3 Fetch → FTQ: Control Signals
 
 These signals are driven by Fetch when it detects a `popHead()` failure or
-misprediction. They flow indirectly through BAC's `bacResteer()` path.
+misprediction.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `ftq_squash[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Squash all entries for this thread. Asserted after `bacResteer()` processes the misprediction. |
-| `ftq_lock[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Lock the FTQ for this thread. Asserted by BAC's pre-decode logic when a complex instruction is detected. |
+| `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Combinational | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty. Two distinct use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (idempotent no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. |
 
 > **HW note on squash/lock signal source:** In gem5, `ftq->squash(tid)` and
 > `ftq->lock(tid)` are called by BAC (not directly by Fetch). The squash
-> originates from Fetch's `bacResteer()` call which redirects BAC, and BAC
-> then calls `ftq->squash()` during its own squash handling. The lock
-> originates from BAC's pre-decode logic. In hardware, these are combinational
-> control signals from BAC to FTQ.
+> originates from Fetch's `bacResteer()` call which writes a squash signal to
+> the backward bus, and BAC then calls `ftq->squash()` during its own squash
+> handling. The lock originates from BAC's pre-decode logic. In hardware,
+> `ftq_squash` and `ftq_lock` are combinational control signals from BAC to FTQ.
 
-### 3.4 FTQ → BAC: Status Signals
+### 3.4 BAC → FTQ: Control Signals
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `ftq_full[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread queue full (see Section 3.2) |
-| `ftq_ready[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is ready (not in Invalid state). gem5: `isReady(tid)` at [ftq.cc:152-155](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L152-L155). |
-| `ftq_locked[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is in Locked state. gem5: `isLocked(tid)` at [ftq.cc:164-167](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L164-L167). |
+| `ftq_squash[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Squash all entries for this thread. Asserted by BAC after processing squash signals from the backward bus. Clears all entries and restores `Valid` state. |
+| `ftq_lock[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Lock the FTQ for this thread. Asserted by BAC's pre-decode logic when a complex instruction is detected. |
 
-### 3.5 FTQ Internal Probe Points (Observability)
+### 3.5 FTQ → BAC: Status Signals
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `ftq_full[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread queue full. BAC checks `ftq->isFull(tid)` and enters `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). This is the canonical location for this signal — it must be routed via a dedicated wire from FTQ to BAC, not through Fetch. |
+| `ftq_ready[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is ready (not in Invalid state). gem5: `isReady(tid)` at [ftq.cc:152-155](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L152-L155). BAC checks this at [bac.cc:402](file:///home/cp/gem5/src/cpu/o3/bac.cc#L402) — if not ready, BAC enters `Idle`. |
+| `ftq_locked[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is in Locked state. gem5: `isLocked(tid)` at [ftq.cc:164-167](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L164-L167). BAC checks this at [bac.cc:410](file:///home/cp/gem5/src/cpu/o3/bac.cc#L410) — if locked, BAC enters `FTQLocked`. |
+
+### 3.6 FTQ Internal Probe Points (Observability)
 
 | Probe | Direction | Description |
 |-------|-----------|-------------|
@@ -401,34 +622,60 @@ Cycle N+1:  FTQ reads bac_to_ftq, inserts entry into per-thread queue
             When FT is fully consumed:
               Fetch calls popHead(tid)
               If popHead succeeds: FTQ advances head, Fetch reads next FT
-              If popHead fails:    Fetch triggers bacResteer → squash path
+              If popHead fails:    Fetch triggers bacResteer → invalidate path
 Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 ```
+
+> **HW deviation from gem5:** In gem5, BAC directly calls `ftq->insert()` in
+> the same cycle it produces the fetch target — there is no pipeline register
+> between BAC and FTQ. The HW model adds a registered `bac_to_ftq` interface
+> (one-cycle latency) to decouple the stages. This means FTQ entries are
+> visible to Fetch one cycle later than in gem5.
 
 ### 4.2 Signal Timing Classification
 
 | Interface | Signal Group | Timing | Rationale |
 |-----------|-------------|--------|-----------|
 | `bac_to_ftq` (forward) | All `ftq_*` signals | **Registered** | Pipeline register between BAC and FTQ stages |
-| `ftq_to_fetch` (forward) | `ftq_entries`, `ftq_entry_count`, `ftq_empty` | **Combinational** | Fetch reads the FTQ head directly (same-cycle) |
+| `ftq_to_fetch` (forward) | `ftq_head_entry`, `ftq_head_valid`, `ftq_entry_count`, `ftq_empty`, `ftq_head_ready` | **Combinational** | Fetch reads the FTQ head directly (same-cycle) |
 | `ftq_to_bac` (back-pressure) | `ftq_full` | **Combinational** | BAC must see full status immediately to gate prediction |
 | `ftq_to_bac` (status) | `ftq_ready`, `ftq_locked` | **Combinational** | BAC must see status immediately for state transitions |
+| `fetch → ftq` (control) | `ftq_invalidate` | **Combinational** | Invalidate must take effect immediately |
 | `bac → ftq` (control) | `ftq_squash`, `ftq_lock` | **Combinational** | Squash/lock must take effect immediately |
 
-### 4.3 Squash Latency
+### 4.3 Recovery Timing
+
+#### 4.3.1 Squash Latency (BAC-initiated)
 
 | Event | Latency | Description |
 |-------|---------|-------------|
+| `squashBpuHistories()` | O(FTQSize) cycles (HW) | Backward iteration over all FTQ entries; 1 cycle in gem5 (functional simulation) |
 | FTQ squash | 1 cycle | Queue cleared atomically on the cycle `ftq_squash` is asserted |
 | BAC restart | 1+ cycles | BAC re-enters `Running` state and begins producing new fetch targets |
-| Full recovery | 2+ cycles | From misprediction detection (Fetch) to first new FT enqueued in FTQ |
+| Full recovery | O(FTQSize) + 2+ cycles (HW) | From squash signal to first new FT enqueued in FTQ |
+
+#### 4.3.2 Invalidate → Squash Recovery (Fetch-initiated)
+
+This is the recovery path when Fetch detects a `popHead()` failure or PC
+out-of-range condition:
+
+| Cycle | Event | FTQ State |
+|-------|-------|-----------|
+| N | Fetch calls `popHead()` → failure. Fetch calls `bacResteer()`: writes squash signal to backward bus, calls `ftq->invalidate(tid)` | `Invalid` |
+| N+1 | BAC reads squash signal from backward bus. BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` | `Valid` (empty) |
+| N+1+O(FTQSize) | BAC completes `squashBpuHistories()` iteration (HW), calls `ftq->squash(tid)` | `Valid` (empty) |
+| N+2+O(FTQSize) | BAC re-enters `Running`, produces new fetch target | `Valid` (1 entry) |
+
+**Total recovery latency: 2 cycles in gem5** (functional simulation where
+`squashBpuHistories()` completes in 1 cycle). **O(FTQSize) + 2 cycles in
+hardware** due to multi-cycle backward iteration.
 
 ### 4.4 Enqueue/Dequeue Bandwidth
 
 | Operation | Bandwidth | Constraint |
 |-----------|-----------|------------|
 | Enqueue (BAC → FTQ) | 1 FT/cycle | BAC produces at most one fetch target per cycle |
-| Dequeue (FTQ → Fetch) | 1 FT/cycle | Fetch consumes one fetch target at a time (may consume multiple FTs per cycle if `maxFTPerCycle > 1` — see Fetch spec) |
+| Dequeue (FTQ → Fetch) | 1 FT/cycle | Fetch consumes one fetch target at a time (may consume multiple FTs per cycle if `maxFTPerCycle > 1` — see Section 2.3.3) |
 | Squash | All entries in 1 cycle | Atomic full clear |
 
 > **HW note:** gem5's Fetch supports consuming multiple fetch targets per cycle
@@ -444,8 +691,8 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
    The FTQ should be implemented as a register-backed FIFO with the head
    entry directly accessible (not requiring a RAM read).
 
-2. **popHead failure → bacResteer → FTQ squash** — The popHead failure
-   detection, Fetch's mispredict flag, and the squash signal to FTQ/BAC
+2. **popHead failure → bacResteer → FTQ invalidate** — The popHead failure
+   detection, Fetch's mispredict flag, and the invalidate signal to FTQ
    must complete within a single cycle. This is a combinational path within
    Fetch stage logic.
 
@@ -477,9 +724,9 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 |-------|-------------|----------------|
 | **Creating** | BAC has instantiated the FetchTarget with start_pc but not yet finalized it | `finalize()` called by BAC |
 | **Enqueued** | Fully populated and sitting in the FTQ. Fetch can read via `readHead()`. | Fetch consumes all instructions in range → `popHead()` |
-| **Consumed** | Fetch has processed all instructions in the FT's range; awaiting `popHead()` | `popHead()` called |
+| **Consumed** | Fetch has processed all instructions in the FT's range; awaiting `popHead()`. This is a transient state within the same cycle as the `popHead()` call. | `popHead()` called |
 | **Removed** | Successfully dequeued by `popHead()` returning `true` | Entry deallocated |
-| ** Squashed** | Removed by `squash()` before Fetch consumed it | Entry deallocated |
+| **Squashed** | Removed by `squash()` before Fetch consumed it | Entry deallocated |
 
 ### 5.2 Per-Thread FTQ Global State Machine (`ftqStatus[tid]`)
 
@@ -492,18 +739,18 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
     │  Invalid  │        │   Valid  │ ──success──→ │   Valid  │
     └───────────┘        └──────────┘              └──────────┘
          ▲                   │     │
-         │                   │     │ lock
+         │                   │     │ lock (BAC)
          │  popHead()        │     ▼
          │  failure          │  ┌──────────┐
          ├───────────────────┘  │  Locked  │
          │                      └──────────┘
          │  invalidate()            │
-         │  (non-empty)             │ popHead() failure
+         │  (Fetch, non-empty)      │ popHead() failure
          ├──────────────────────────┘
          │
-         │  count >= FTQSize   ┌──────────┐
-         └─────────────────────│   Full   │ (synonym: Valid when full)
-                               └──────────┘
+         │  Note: "Full" is not a separate state — it is Valid
+         │  when count >= FTQSize. See Section 5.3.
+         │
 ```
 
 ### 5.3 State Descriptions
@@ -511,16 +758,16 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 | State | gem5 Enum Value | Description | Entry Condition | Exit Condition |
 |-------|-----------------|-------------|-----------------|----------------|
 | **Invalid** | `0` | FTQ is not ready. Fetch cannot consume entries. Requires squash to recover. | `popHead()` failure (both cases); `invalidate()` on non-empty queue | `squash()` restores to Valid; `resetState()` |
-| **Valid** | `1` | Normal operational state. FTQ has 0 or more entries and can accept/dequeue. | `squash()` or `resetState()` | `isFull()` → Full (conceptual); `lock()` → Locked; `popHead()` failure → Invalid |
-| **Full** | `2` | FTQ has reached capacity. Cannot accept more entries. | `ftq[tid].size() >= numEntries` | `popHead()` reduces count below limit |
+| **Valid** | `1` | Normal operational state. FTQ has 0 or more entries and can accept/dequeue. | `squash()` or `resetState()` | `lock()` → Locked; `popHead()` failure → Invalid; `invalidate()` → Invalid |
 | **Locked** | `3` | Head entry is still accessible but queue is blocked. All non-head entries are stale. | `lock(tid)` called by BAC | `popHead()` → Invalid (then squash recovers) |
 
-> **HW note:** In gem5, the `Full` state is not explicitly assigned in
-> `ftqStatus`. It is defined in the enum but never set — `isFull()` checks
-> `ftq[tid].size() >= numEntries` directly. A hardware implementation may
-> either use a counter comparison (as gem5 does) or track a dedicated `Full`
-> status bit. The `Full` state in the enum appears to be unused/dead code in
-> gem5's current implementation.
+> **HW note on `Full` state:** The gem5 `Status` enum defines `Full = 2` at
+> [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243), but this value
+> is **never assigned** to `ftqStatus` — it is dead code. Instead, `isFull()`
+> checks `ftq[tid].size() >= numEntries` directly. A hardware implementation
+> should not include `Full` in the status enum; use a counter comparison
+> (`count[tid] >= FTQSize`) to detect the full condition. When the FTQ is
+> "full", `ftqStatus` remains `Valid`.
 
 ### 5.4 State Transition Details
 
@@ -529,7 +776,8 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 Triggered when Fetch calls `popHead(tid)` and the head entry's `bpuHistory`
 is not `nullptr`. The head FT is **not** removed.
 
-**Action:** `ftqStatus[tid] = Invalid`. Fetch triggers `bacResteer()`.
+**Action:** `ftqStatus[tid] = Invalid`. Fetch triggers `bacResteer()` →
+`invalidate()` (idempotent, already Invalid) → BAC `squash()`.
 
 #### 5.4.2 Valid → Invalid (popHead failure, FTQ locked)
 
@@ -537,9 +785,17 @@ Triggered when Fetch calls `popHead(tid)` and `ftqStatus[tid] == Locked`.
 The head FT **is** removed (falls through to `pop_front`).
 
 **Action:** `ftqStatus[tid] = Invalid`, head FT popped. Fetch triggers
-`bacResteer()`.
+`bacResteer()` → `invalidate()` (no-op, already Invalid) → BAC `squash()`.
 
-#### 5.4.3 Valid → Locked
+#### 5.4.3 Valid → Invalid (invalidate, Fetch-initiated)
+
+Triggered when Fetch calls `ftq->invalidate(tid)` in `bacResteer()`.
+Only transitions if the queue is non-empty; no-op if empty.
+
+**Action:** `ftqStatus[tid] = Invalid`. No entries are cleared. BAC must
+later call `squash()` to clear entries and restore Valid state.
+
+#### 5.4.4 Valid → Locked
 
 Triggered when BAC detects a complex instruction and calls `ftq->lock(tid)`.
 Before locking, BAC calls `squashBpuHistories()` to clear all `bpuHistory`
@@ -547,13 +803,21 @@ pointers.
 
 **Action:** `ftqStatus[tid] = Locked`. Head entry remains accessible.
 
-#### 5.4.4 * → Valid (squash)
+#### 5.4.5 Locked → Invalid (popHead failure)
+
+Triggered when Fetch calls `popHead(tid)` on a locked FTQ. The head FT is
+popped but `popHead()` returns `false`.
+
+**Action:** `ftqStatus[tid] = Invalid`, head FT popped. Fetch triggers
+`bacResteer()` → BAC `squash()`.
+
+#### 5.4.6 * → Valid (squash)
 
 Triggered by `ftq->squash(tid)`. Clears all entries and restores Valid state.
 
 **Action:** All entries removed, `ftqStatus[tid] = Valid`.
 
-#### 5.4.5 * → Valid (reset)
+#### 5.4.7 * → Valid (reset)
 
 Triggered by `ftq->resetState(tid)`. Same as squash but without probe
 notifications or assert checks.
@@ -568,11 +832,12 @@ notifications or assert checks.
 |-----------|------|-------------|-------------------------|------------|
 | `FTQSize` | unsigned | Number of entries per thread in the FTQ | 8 (gem5 default: `numFTQEntries` at [BaseO3CPU.py:223](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L223)) | `numEntries`, `isFull()`, `numFreeEntries()`, structural sizing |
 | `MaxThreads` | int | Maximum number of hardware threads | 4 ([limits.hh:50](file:///home/cp/gem5/src/cpu/o3/limits.hh#L50)) | Per-thread state arrays (`ftq[MaxThreads]`, `ftqStatus[MaxThreads]`) |
-| `MaxWidth` | int | Maximum fetch width (instructions per cycle) | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | `ftq_entries[MaxWidth]` output array width |
+| `MaxWidth` | int | Maximum fetch width (instructions per cycle) | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Fetch stage internal bandwidth; not directly used by FTQ output interface (which delivers one entry at a time via `ftq_head_entry`) |
 | `PCStateWidth` | int | Fixed-width PC encoding (see Section 5.5 of parent spec) | 64–96 bits | `start_pc`, `end_pc`, `pred_target` fields |
 | `FTSeqNumWidth` | int | Fetch target sequence number width | 48–64 bits | `ft_seqnum` field |
 | `ThreadIdWidth` | int | Thread ID encoding width | 2 bits (for MaxThreads=4) | `tid` field, all per-thread indexed signals |
 | `HistWidth` | int | BPU history anchor/index width | Implementation-dependent | `bpu_history` / `ftq_bpred_hist` field |
+| `fetchTargetWidth` | unsigned | Maximum fetch target size in bytes. When the byte span from `start_pc` to the current search address reaches this limit without encountering a branch, the fetch target is finalized with `is_branch = false` (see Section 2.1, lifecycle step 2). | 64 (gem5 default at [BaseO3CPU.py:224](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L224)) | Determines non-branch finalization threshold. Affects FT entry `size()` upper bound. |
 | `maxFTPerCycle` | int | Maximum fetch targets consumed per cycle by Fetch | 1–2 | Dequeue bandwidth |
 | `maxTakenPredPerCycle` | int | Maximum taken predictions consumed per cycle by Fetch | 1 | Dequeue bandwidth (limits taken-branch FT consumption) |
 
@@ -609,7 +874,7 @@ which iterates backward over all entries is a multi-cycle operation if
 |--------|------|-------------------|
 | Entry type | `FetchTargetPtr` = `std::shared_ptr<FetchTarget>` ([ftq.hh:221](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L221)) | Fixed-width struct stored in SRAM |
 | Lifetime | Reference-counted, shared between BAC/FTQ/Fetch | Implicitly managed by FTQ enqueue/dequeue pointers |
-| `bpuHistory` | Raw pointer (`PredictorHistory*`) — public field, modified externally by BPU | Fixed-width checkpoint index, written by BAC at enqueue, read by BPU on squash |
+| `bpuHistory` | Raw pointer (`PredictorHistory*`) — public field, modified externally by BPU | Fixed-width checkpoint index with `bpu_history_valid` flag, written by BAC at enqueue, read by BPU on squash |
 
 **Rationale:** Hardware cannot use shared pointers. The FetchTarget structure
 becomes a fixed-width entry in the FTQ SRAM. External references (from BAC
@@ -621,7 +886,7 @@ or Fetch) use the `ft_seqnum` as an identifier rather than a pointer.
 |--------|------|-------------------|
 | Storage | `PredictorHistory*` raw pointer in FetchTarget, managed by BPU's internal container | Fixed-width checkpoint index in FTQ entry; BPU maintains checkpoint RAM |
 | Clear on squash | BPU calls `squashBpuHistories()` iterating backward over FTQ, setting each `bpuHistory = nullptr` | BPU rewinds to the checkpoint index stored in the squashed FTQ entry; FTQ entry invalidated |
-| popHead() check | `bpuHistory != nullptr` check ([ftq.cc:241](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L241)) | Check valid bit of checkpoint index or use a dedicated `history_valid` flag in the entry |
+| popHead() check | `bpuHistory != nullptr` check ([ftq.cc:241](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L241)) | Check `bpu_history_valid` flag in the entry |
 
 **Rationale:** The pointer-based approach in gem5 is not synthesizable.
 Option 1 (Anchor/index) from Section 5.3 of the parent spec is adopted: the
@@ -646,6 +911,22 @@ index. On squash, the BPU reads the index from the squashed entry and rewinds.
 **Rationale:** Probe points are gem5's extensibility mechanism for attaching
 observers (e.g., the FDP prefetcher). A hardware implementation may replace
 them with standard debug/trace signals or omit them.
+
+### 7.6 BAC → FTQ Pipeline Register
+
+| Aspect | gem5 | HW Recommendation |
+|--------|------|-------------------|
+| Insert timing | BAC calls `ftq->insert()` directly in the same cycle | Register `bac_to_ftq` signals; FTQ reads and inserts one cycle after BAC produces |
+
+**Rationale:** Adding a pipeline register between BAC and FTQ decouples the
+stages, allowing BAC's prediction logic to run independently of FTQ's write
+port timing. This adds one cycle of latency but simplifies timing closure.
+
+### 7.7 FTQ → Fetch Interface: Single Entry vs. Array
+
+| Aspect | Top-level spec | This block spec | Rationale |
+|--------|---------------|-----------------|-----------|
+| Output structure | `ftq_entries[MaxWidth]` (array) | `ftq_head_entry` (single struct) + `ftq_head_valid` | FTQ is consumed one entry at a time by Fetch. An array interface implies multi-entry consumption, which does not match the gem5 consumption model (see Section 2.3.3). The single-entry interface with a valid signal is sufficient and simpler to implement. |
 
 ---
 
@@ -736,6 +1017,7 @@ procedure lock(tid):
 procedure invalidate(tid):
     if count[tid] > 0:
         ftqStatus[tid] = Invalid
+    // No-op if queue is empty
 ```
 
 ---

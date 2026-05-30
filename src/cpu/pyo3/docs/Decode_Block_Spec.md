@@ -53,12 +53,12 @@ through unchanged; Rename detects them and handles all serialization logic
 Decode maintains independent state for each hardware thread `tid` in
 `0 .. MaxThreads-1`.
 
-| State Element | Type | Description |
-|---------------|------|-------------|
-| `decodeStatus[tid]` | ThreadStatus enum | Current decode state for this thread (see Section 6). |
-| `stalls[tid].rename` | bool | Rename is backpressuring this thread. |
-| `insts[tid]` | FIFO queue of `DynInstPtr` | Incoming instructions from Fetch this cycle, sorted by thread. |
-| `skidBuffer[tid]` | FIFO queue of `DynInstPtr` | Overflow buffer holding instructions that could not be forwarded due to downstream stall. Drained during unblocking. |
+| State Element | Type | Initial Value | Description |
+|---------------|------|---------------|-------------|
+| `decodeStatus[tid]` | ThreadStatus enum | `Idle` | Current decode state for this thread (see Section 6). |
+| `stalls[tid].rename` | bool | `false` | Rename is backpressuring this thread. |
+| `insts[tid]` | FIFO queue of `DynInstPtr` | empty | Incoming instructions from Fetch this cycle, sorted by thread. |
+| `skidBuffer[tid]` | FIFO queue of `DynInstPtr` | empty | Overflow buffer holding instructions that could not be forwarded due to downstream stall. Drained during unblocking. |
 
 **Drained condition:** A thread is fully drained when `insts[tid]` and
 `skidBuffer[tid]` are both empty **and** `decodeStatus[tid]` is `Running`
@@ -76,7 +76,6 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 |--------|-------|-----------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth bits | Input | Per-instruction valid flags |
 | `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Input | Dynamic instruction data (seqNum, PC, staticInst, predicted target, etc.) |
-| `fd_size` | log2(MaxWidth+1) | Input | Number of valid instructions in this bundle |
 
 > **HW Deviation Note:** gem5's `FetchStruct` uses only a scalar `size` field;
 > this spec adds per-instruction valid signals for hardware clarity.
@@ -92,7 +91,6 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 |--------|-------|-----------|-------------|
 | `dr_valid[MaxWidth]` | MaxWidth bits | Output | Per-instruction valid flags |
 | `dr_insts[MaxWidth]` | MaxWidth × DynInstWidth | Output | Dynamic instruction data — nearly identical to `fd_insts` field set (Section 3.4.2 of top-level spec) |
-| `dr_size` | log2(MaxWidth+1) | Output | Number of valid instructions forwarded this cycle |
 
 The `dr_insts` field set mirrors `fd_insts` (see top-level spec Section 3.4.1).
 Decode does **not** add significant new DynInst fields. Two minor modifications
@@ -103,7 +101,35 @@ occur during forwarding:
 | `inst->decodeTick = curTick() - inst->fetchTick` | [decode.cc:703](file:///home/cp/gem5/src/cpu/o3/decode.cc#L703) | Timing measurement; not relevant for hardware. Omit. |
 | `inst->setCanIssue()` for zero-source instructions | [decode.cc:690](file:///home/cp/gem5/src/cpu/o3/decode.cc#L690) | Implicitly captured by Rename stage source-ready flags for zero-source instructions. No explicit action needed. |
 
-### 4.3 Backward Bus — Consumed Signals
+> **Redundancy note:** gem5's `DecodeStruct` carries a scalar `size` field
+> alongside the `insts[]` array. In hardware, `dr_valid[MaxWidth]` encodes
+> the same information — the count of set bits in `dr_valid` equals `size`.
+> A hardware implementation should use `dr_valid[]` exclusively and derive
+> any needed count from it, avoiding a separate `dr_size` signal.
+
+### 4.3 `decodeQueue` Buffering
+
+gem5 uses a `TimeBuffer<DecodeStruct>` called `decodeQueue` to carry
+instructions from Decode to Rename across pipeline stages. This is analogous
+to Fetch's `fetchQueue` (see Fetch Block Spec Section 2.7). The buffer
+introduces `DecodeToRenameDelay` cycles of latency between when Decode writes
+and when Rename reads.
+
+- **Write side:** Decode writes to `decodeQueue[0]` (current cycle slot)
+  via the `toRename` wire. Each instruction is placed at
+  `toRename->insts[toRenameIndex]` and `toRename->size` is incremented.
+- **Read side:** Rename reads from `decodeQueue[-DecodeToRenameDelay]`
+  after the specified latency.
+- **Thread cleanup:** On `clearStates(tid)`, Decode iterates over all
+  `decodeQueue` slots (past through future) and calls
+  `removeCommThreadInsts(tid, slot)` to purge instructions belonging to the
+  cleared thread, adjusting `size` accordingly
+  ([decode.cc:123-127](file:///home/cp/gem5/src/cpu/o3/decode.cc#L123-L127)).
+- **Hardware mapping:** Replace with a simple pipeline register or FIFO of
+  depth `DecodeToRenameDelay + 1`. The `removeCommThreadInsts` cleanup is
+  only needed for thread teardown; normal operation writes only to slot 0.
+
+### 4.4 Backward Bus — Consumed Signals
 
 *(See top-level spec Section 3.2.1.)*
 
@@ -115,7 +141,7 @@ Decode reads the following signals from the backward control bus:
 
 Decode does **not** consume `robSquashing` (only Rename and IEW read it).
 
-### 4.4 Backward Bus — Consumed Signals (from Rename)
+### 4.5 Backward Bus — Consumed Signals (from Rename)
 
 | Signal | Width | Source | gem5 Origin | Usage |
 |--------|-------|--------|-------------|-------|
@@ -126,7 +152,7 @@ Decode does **not** consume `robSquashing` (only Rename and IEW read it).
 > simultaneously asserted for the same thread. A single encoded "rename state"
 > signal is preferred for hardware.
 
-### 4.5 Backward Bus — Produced Signals (to Fetch / BAC)
+### 4.6 Backward Bus — Produced Signals (to Fetch / BAC)
 
 Decode writes the following signals onto the backward control bus for
 consumption by Fetch and BAC:
@@ -141,6 +167,7 @@ consumption by Fetch and BAC:
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeBlock` | Backpressure: tells Fetch to stop sending instructions for `tid`. |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeUnblock` | Resume: tells Fetch to resume sending instructions for `tid`. |
+| `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). For debug and performance monitoring only; does not affect pipeline control. |
 
 > **Dead code note:** gem5's `DecodeComm.mispredictInst` is written at
 > [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never
@@ -155,7 +182,7 @@ consumption by Fetch and BAC:
 
 ### 5.1 Instruction Sorting (`sortInsts`)
 
-At the start of each cycle, Decode reads `fd_insts[0 .. fd_size-1]` from the
+At the start of each cycle, Decode reads `fd_valid[]` / `fd_insts[]` from the
 fetch_to_decode interface and sorts them into per-thread `insts[tid]` FIFOs
 based on each instruction's `threadNumber` field ([decode.cc:484-490](file:///home/cp/gem5/src/cpu/o3/decode.cc#L484-L490)).
 
@@ -225,6 +252,16 @@ The core decode logic per cycle, for each thread:
       squash with `control_miss = true`.
       ([decode.cc:707-717](file:///home/cp/gem5/src/cpu/o3/decode.cc#L707-L717))
 
+      > **HW behavior on control miss:** When a non-control instruction was
+      > incorrectly predicted as taken, the frontend was redirected to a wrong
+      > target. On detection, Decode must redirect the frontend to the
+      > instruction's correct sequential next PC (fallthrough PC). The
+      > `bc_decode_next_pc[tid]` signal on the backward bus should carry this
+      > corrected PC. Since the instruction is not a branch, `branchTarget()`
+      > is architecturally undefined; the hardware implementation must compute
+      > the fallthrough as `inst.pc + inst.size` and drive it onto
+      > `bc_decode_next_pc[tid]`.
+
    e. **Direct branch resolution** — if `inst.isDirectCtrl()` AND
       (`inst.isUncondCtrl()` OR `inst.readPredTaken()`):
       - Compute the actual target: `target = inst.branchTarget()`
@@ -249,7 +286,8 @@ at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) exec
    - `bc_decode_branch_mispredict_to_fetch[tid] = true`
    - `bc_decode_branch_taken_to_fetch[tid] = inst.readPredTaken() || inst.isUncondCtrl()`
    - `bc_decode_done_seqnum_to_fetch[tid] = inst.seqNum`
-   - `bc_decode_next_pc[tid] = inst.branchTarget()`
+   - `bc_decode_next_pc[tid] = inst.branchTarget()` (for `control_miss = false`);
+     for `control_miss = true`, see Section 5.4 step 2d HW behavior note.
 
 2. **Clear backpressure** — if `Blocked` or `Unblocking`, assert
    `bc_decode_unblock_to_fetch[tid]` to prevent Fetch deadlock.
@@ -263,6 +301,18 @@ at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) exec
 
 6. **Pipeline cleanup** — call `cpu->removeInstsUntil(squash_seq_num, tid)`.
 
+> **Squash timing relative to skid buffer:** A decode-initiated squash drains
+> both `insts[tid]` and `skidBuffer[tid]` unconditionally in the same cycle
+> the mispredict is detected. Any instructions that were in the skid buffer
+> from a prior stall are discarded. New Fetch arrivals that were sorted into
+> `insts[tid]` by `sortInsts()` earlier in the same cycle are also discarded
+> (they are in `insts[tid]` at the time of the squash). Instructions still
+> in flight on the `fetch_to_decode` wire (not yet sorted) are marked
+> squashed via the `fromFetch` loop at [decode.cc:347-352](file:///home/cp/gem5/src/cpu/o3/decode.cc#L347-L352).
+> After the squash, the skid buffer is guaranteed empty, so the thread
+> resumes in `Running` state the following cycle with no residual buffered
+> instructions.
+
 ### 5.6 Skid Buffer Protocol
 
 The skid buffer absorbs instruction overflow when Decode is stalled by
@@ -274,6 +324,15 @@ downstream stages.
 | `Unblocking` state entered | Instructions are drained from `skidBuffer[tid]` instead of `insts[tid]`. New arrivals from Fetch land in `insts[tid]` via `sortInsts()` and are immediately moved to `skidBuffer[tid]` via `skidInsert(tid)` ([decode.cc:625-628](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625-L628)). |
 | Skid buffer fully drained | Assert `bc_decode_unblock_to_fetch[tid]`. Transition `Unblocking → Running`. |
 | `Squashing` | Both `insts[tid]` and `skidBuffer[tid]` are unconditionally drained. |
+
+**Skid buffer while Blocked:** When a thread is already in `Blocked` state
+and the rename stall persists, `checkSignalsAndUpdate()` still calls
+`block(tid)` each cycle because `checkStall(tid)` returns true.
+`block(tid)` calls `skidInsert(tid)`, which moves any new Fetch arrivals
+from `insts[tid]` (populated by `sortInsts()` at cycle start) into
+`skidBuffer[tid]`. This ensures no instructions are lost while Blocked —
+every cycle, new arrivals are absorbed into the skid buffer
+([decode.cc:264-290](file:///home/cp/gem5/src/cpu/o3/decode.cc#L264-L290)).
 
 **Capacity:** `SkidBufferMax = (fetchToDecodeDelay + 1) * decodeWidth`.
 The assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436)
@@ -332,9 +391,9 @@ Each thread maintains an independent state machine with the following states:
         │                         │ next cycle             │
         │                         ▼                        │
         │                    ┌─────────┐                   │
-        └────────────────────│  Idle   │───────────────────┘
-         (no instructions)   └─────────┘
-                              (startup / no work)
+        └────────────────────│ Running │───────────────────┘
+                             └─────────┘
+                              (resume normal)
 ```
 
 | State | Encoding | Description | Per-Cycle Behavior |
@@ -343,7 +402,7 @@ Each thread maintains an independent state machine with the following states:
 | **Idle** | 1 | No instructions to process. | Treated identically to `Running` in the decode logic. Transitions to `Running` upon receiving instructions. If squash from Commit, enters `Squashing`. |
 | **StartSquash** | 2 | *Not used.* Reserved by gem5 stats (`"Not Used"` at [decode.cc:77](file:///home/cp/gem5/src/cpu/o3/decode.cc#L77)). | Omit in hardware. |
 | **Squashing** | 3 | Thread is squashing. All queues drained. | No instruction processing. If `bc_decode_squash[tid]` is deasserted, transition to `Running`. |
-| **Blocked** | 4 | Rename backpressure active. Instructions accumulating in skid buffer. | No instruction processing. If stall clears, transition to `Unblocking`. If squash from Commit, transition to `Squashing` and assert unblock. |
+| **Blocked** | 4 | Rename backpressure active. Instructions accumulating in skid buffer. | No instruction forwarding. New Fetch arrivals moved to skid buffer via `skidInsert(tid)` each cycle (see Section 5.6). If stall clears, transition to `Unblocking`. If squash from Commit, transition to `Squashing` and assert unblock. |
 | **Unblocking** | 5 | Draining skid buffer. New Fetch arrivals go to skid buffer. | Consume from `skidBuffer[tid]` (up to `decodeWidth`). Buffer new Fetch arrivals into skid. When skid empty, assert `bc_decode_unblock_to_fetch[tid]`, transition to `Running`. |
 
 ### 6.1 State Transition Table
@@ -356,7 +415,7 @@ Each thread maintains an independent state machine with the following states:
 | Running/Idle | No stall, no instructions | Running | Idle, increment idle stat |
 | Blocked | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch`, drain queues |
 | Blocked | `stalls[tid].rename` cleared | Unblocking | `decodeStatus = Unblocking`, attempt `unblock(tid)` |
-| Blocked | `stalls[tid].rename` still set | Blocked | Stay blocked, no action |
+| Blocked | `stalls[tid].rename` still set | Blocked | Stay blocked; `skidInsert(tid)` moves new arrivals to skid buffer |
 | Unblocking | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch`, drain queues |
 | Unblocking | Skid buffer empty | Running | Assert `bc_decode_unblock_to_fetch[tid]` |
 | Unblocking | Skid buffer not empty | Unblocking | Drain from skid, buffer new Fetch arrivals |
@@ -376,7 +435,7 @@ if bc_decode_squash[tid]:
     return true                            // status changed
 
 if checkStall(tid):
-    return block(tid)                      // may change status
+    return block(tid)                      // may change status; calls skidInsert
 
 if decodeStatus[tid] == Blocked:
     decodeStatus[tid] = Unblocking
@@ -414,12 +473,21 @@ tick():
 
 ([decode.cc:561-589](file:///home/cp/gem5/src/cpu/o3/decode.cc#L561-L589))
 
+The `wroteToTimeBuffer` flag tracks whether Decode produced any output this
+cycle. It is set to `false` at the start of each cycle and set to `true` when:
+- `block(tid)` asserts `bc_decode_block_to_fetch` (writes backward bus)
+- `unblock(tid)` asserts `bc_decode_unblock_to_fetch` (writes backward bus)
+- `decodeInsts(tid)` writes instructions to `toRename` (forward output)
+
+If `wroteToTimeBuffer` is true at the end of the cycle, the CPU is notified
+via `activityThisCycle()` for power management scheduling.
+
 Within `decode(status_change, tid)`:
 
 | Thread Status | Action |
 |---------------|--------|
 | Running / Idle | Call `decodeInsts(tid)` — forward up to `decodeWidth` instructions |
-| Blocked | Increment blocked-cycle stat. No instruction processing. |
+| Blocked | Increment blocked-cycle stat. No instruction forwarding. New Fetch arrivals moved to skid buffer via `skidInsert(tid)` (called from `block(tid)` in `checkSignalsAndUpdate`). |
 | Squashing | Increment squash-cycle stat. No instruction processing. |
 | Unblocking | Call `decodeInsts(tid)` from skid buffer. Buffer new Fetch arrivals via `skidInsert(tid)`. Attempt `unblock(tid)`. |
 
@@ -427,10 +495,60 @@ Within `decode(status_change, tid)`:
 
 ---
 
-## 8. SMT Considerations
+## 8. Timing
+
+### 8.1 Per-Cycle Signal Evaluation Order
+
+Within a single cycle, signals are evaluated in the following order relative
+to the Decode pipeline stage:
+
+| Phase | Action | Signals Read | Signals Written |
+|-------|--------|-------------|-----------------|
+| 1. Reset | Clear `wroteToTimeBuffer`, `toRenameIndex` | — | — |
+| 2. Input sort | `sortInsts()` — partition `fetch_to_decode` into per-thread `insts[tid]` | `fd_valid[]`, `fd_insts[]` | `insts[tid]` (internal) |
+| 3. Signal check (per thread) | `checkSignalsAndUpdate(tid)` — read backward bus, update state machine | `bc_decode_squash[tid]`, `bc_rename_block[tid]`, `bc_rename_unblock[tid]` | `bc_decode_block_to_fetch[tid]`, `bc_decode_unblock_to_fetch[tid]`, `decodeStatus[tid]` |
+| 4. Decode (per thread) | `decode(status_change, tid)` — forward or stall | `decodeStatus[tid]`, `insts[tid]`, `skidBuffer[tid]` | `dr_valid[]`, `dr_insts[]`, `bc_decode_squash_to_fetch[tid]`, `bc_decode_next_pc[tid]`, etc. |
+| 5. Status update | `updateStatus()` — global Active/Inactive | `decodeStatus[]` (all threads) | Global `_status` |
+| 6. Activity check | If `wroteToTimeBuffer`, notify CPU | `wroteToTimeBuffer` | — |
+
+**Key timing constraints:**
+
+- Backward bus signals (`bc_rename_block`, `bc_rename_unblock`,
+  `bc_decode_squash`) are sampled at phase 3. They must be stable before
+  the Decode stage evaluates.
+- Forward output (`dr_valid[]`, `dr_insts[]`) is written at phase 4 and
+  available to Rename on the next cycle (after `DecodeToRenameDelay`).
+- Block/unblock signals to Fetch are written at phase 3–4 and take effect
+  after `DecodeToFetchDelay` cycles.
+- Squash signals to Fetch/BAC are written at phase 4 and take effect after
+  the backward bus latency.
+
+### 8.2 Pipeline Latency Summary
+
+| Path | Latency | Notes |
+|------|---------|-------|
+| Fetch → Decode | `FetchToDecodeDelay` cycles | Instructions written by Fetch arrive at Decode after this delay. |
+| Decode → Rename | `DecodeToRenameDelay` cycles | Instructions written by Decode arrive at Rename after this delay. |
+| Rename → Decode (block/unblock) | `RenameToDecodeDelay` cycles | Stall signals from Rename arrive at Decode after this delay. |
+| Commit → Decode (squash) | `CommitToDecodeDelay` cycles | Squash signals from Commit arrive at Decode after this delay. |
+| Decode → Fetch (squash/redirect) | 1 cycle (same TimeBuffer) | Decode writes to `toFetch` wire (slot 0); Fetch reads at the appropriate backward bus offset. |
+
+### 8.3 Skid Buffer Timing
+
+| Event | Timing | Notes |
+|-------|--------|-------|
+| `block(tid)` → skid buffer fill | Same cycle | `skidInsert(tid)` moves `insts[tid]` to `skidBuffer[tid]` immediately. |
+| Skid buffer drain (Unblocking) | 1 cycle per `decodeWidth` instructions | Up to `decodeWidth` instructions drained per cycle from skid to Rename. |
+| Unblock signal to Fetch | After skid fully drained | `bc_decode_unblock_to_fetch[tid]` is asserted only when `skidBuffer[tid]` is empty. |
+| New arrivals while Blocked | Same cycle | `sortInsts()` → `insts[tid]` → `skidInsert(tid)` → `skidBuffer[tid]` all within one cycle. |
+
+---
+
+## 9. SMT Considerations
 
 - Thread scheduling is determined by the `activeThreads` list, which is
-  managed externally by the CPU.
+  managed externally by the CPU. Decode iterates over threads in the order
+  they appear in `activeThreads`.
 - Each thread has independent state (`decodeStatus`, `stalls`, `insts`,
   `skidBuffer`). Threads do not interfere with each other except through
   shared bandwidth (`decodeWidth` is split across all threads in a single
@@ -438,10 +556,19 @@ Within `decode(status_change, tid)`:
 - The `decodeWidth` limit is **global** (not per-thread): the `toRenameIndex`
   counter is shared across all threads, so total instructions forwarded per
   cycle across all threads cannot exceed `decodeWidth`.
+- **Thread priority:** Unlike Fetch (which has configurable policies such as
+  RoundRobin, IQCount, etc.), Decode does not implement an explicit thread
+  selection policy. Thread processing order is determined solely by the
+  iteration order of `activeThreads`, which is maintained by the CPU. In
+  gem5, this list is updated by `cpu->updateThreadPriority()` which
+  typically rotates thread order for fairness. A hardware implementation
+  should use a round-robin arbitration scheme across active threads to
+  ensure fair sharing of the global `decodeWidth` bandwidth, consistent
+  with the Fetch stage's round-robin drain policy.
 
 ---
 
-## 9. gem5 Deviations and Omissions
+## 10. gem5 Deviations and Omissions
 
 | Item | Status | Rationale |
 |------|--------|-----------|
@@ -458,10 +585,11 @@ Within `decode(status_change, tid)`:
 | `iewToDecodeDelay` wire | **Allocated but unused** | `fromIEW` wire is set up in `setTimeBuffer()` but never read in the current logic. Hardware may omit. |
 | FetchStruct fault fields | **Passthrough** | gem5 embeds faults in instruction objects. A hardware implementation may use sideband signals or embed in instruction data (see top-level spec Section 3.1.3 note). |
 | Per-instruction valid signals | **HW deviation** | gem5 uses only `size` scalar. This spec adds `fd_valid[]` / `dr_valid[]` per-instruction valid bits for hardware interfaces. |
+| `dr_size` / `fd_size` scalar | **Omitted** | Redundant with `dr_valid[]` / `fd_valid[]`. Hardware should derive count from valid bits. |
 
 ---
 
-## 10. Statistics
+## 11. Statistics
 
 | Stat | Type | Description |
 |------|------|-------------|
@@ -474,17 +602,24 @@ Within `decode(status_change, tid)`:
 
 ---
 
-## 11. Hardware Implementation Checklist
+## 12. Hardware Implementation Checklist
 
 - [ ] Implement per-thread skid buffer with capacity `SkidBufferMax`.
 - [ ] Implement per-thread state machine with 5 active states
       (Running, Idle, Squashing, Blocked, Unblocking).
 - [ ] Early mispredict detection for direct branches (unconditional and
       predicted-taken conditional) using target comparison.
+- [ ] Control miss handling: on `readPredTaken() && !isControl()`, redirect
+      frontend to fallthrough PC (`inst.pc + inst.size`).
 - [ ] Squash-from-Commit handling via `bc_decode_squash[tid]`.
 - [ ] Block/unblock signaling to Fetch via backward bus.
 - [ ] Stall detection from Rename via `bc_rename_block[tid]` /
       `bc_rename_unblock[tid]`.
 - [ ] Global `toRenameIndex` counter limits total throughput to `decodeWidth`.
 - [ ] Mutual exclusion between block and unblock for same thread on same cycle.
-- [ ] Omit all dead code listed in Section 9.
+- [ ] Skid buffer absorbs new Fetch arrivals every cycle while Blocked
+      (via `skidInsert` in `block(tid)`).
+- [ ] Round-robin thread arbitration for fair `decodeWidth` sharing.
+- [ ] `dr_stall_cause[MaxThreads]` output for debug/perf monitoring.
+- [ ] Omit all dead code listed in Section 10.
+- [ ] Use `dr_valid[]` / `fd_valid[]` exclusively; derive counts from valid bits.
