@@ -184,10 +184,11 @@ If a snoop hit is detected on an overlapping address, the load is squashed
 |-----------|---------------|----------|
 | **LL execute** | `handleLockedRead()` at [lsq_unit.cc:1387](../../../../src/cpu/o3/lsq_unit.cc#L1387) | Records the linked address in per-thread ISA state. |
 | **SC writeback** | `handleLockedWrite()` at [lsq_unit.cc:891](../../../../src/cpu/o3/lsq_unit.cc#L891) | Checks reservation; if valid, allows store to proceed. If invalid, SC fails — store completes instantly with a failure result written to the destination register. |
-| **Snoop clear** | `handleLockedSnoop()` / `handleLockedSnoopHit()` at [lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454) | Any invalidation matching the linked address clears the reservation. |
+| **Snoop clear** | `handleLockedSnoop()` at [lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454) / `handleLockedSnoopHit()` at [lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473) | Any invalidation matching the linked address clears the reservation. `handleLockedSnoop()` is called for all contexts on every snoop; `handleLockedSnoopHit()` is called on specific LQ entries whose address matches the snoop. |
 
-SC stores are dispatched as non-speculative SQ entries (`insertNonSpec()` for
-IQ insertion). They do not participate in squash recovery.
+SC stores are dispatched as stores to the SQ via `insertStore()` (same as regular
+stores) but use `insertNonSpec()` for IQ insertion, making them non-speculative
+in the issue queue. They do not participate in squash recovery.
 
 ### 2.7 AMO (Atomic Memory Operation)
 

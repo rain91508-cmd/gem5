@@ -507,8 +507,8 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_entries[MaxWidth]` | Struct | Array of FTQ entries (start_pc, end_pc, pred_target, is_branch, taken, hist) |
-| `ftq_entry_count` | log2(MaxWidth+1) | Number of valid entries this cycle |
-| `ftq_empty` | 1 | FTQ is empty (stall fetch) |
+| `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries this cycle |
+| `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty (stall fetch for that thread) |
 | `ftq_full[MaxThreads]` | MaxThreads | FTQ is full — back-pressure signal to BAC. In gem5, BAC checks `ftq->isFull(tid)` and enters the `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). A hardware implementation must route this signal from FTQ to BAC to gate prediction output. |
 
 #### 3.1.3 Fetch → Decode: `fetch_to_decode`
@@ -2042,13 +2042,19 @@ but Commit only drives the free path.
 | `mdu_complete_inst` | DynInstWidth | Completed instruction |
 | `mdu_non_spec_ready_notify` | 1 | Notify that non-speculative instruction is ready to issue |
 | `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready |
+| `mdu_squash_valid` | 1 | Squash signal for MemDepUnit (gem5: `squash(squashed_num, tid)`) |
+| `mdu_squash_seqnum` | SeqNumWidth | Squash all instructions younger than this seqNum |
+| `mdu_squash_tid` | ThreadIdWidth | Thread to squash |
+| `mdu_reschedule_req` | 1 | Re-queue instruction for replay (gem5: `reschedule(inst)`) |
+| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule |
+| `mdu_replay_req` | 1 | Flush replay queue (gem5: `replay()`) |
 
 ##### MemDepUnit → IQ (response)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `mdu_ready_resp` | 1 | Instruction is ready (all memory deps satisfied) |
 
-> **Note on MemDepUnit ↔ StoreSet interface:** In gem5, `MemDepUnit` owns a `StoreSet depPred` ([mem_dep_unit.hh:244](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L244)) which is the actual memory dependence predictor. The StoreSet predictor maps load/store PCs to predicted dependency IDs (Store Set IDs), using a CAM-like structure. Key StoreSet methods include `violation(Addr store_PC, Addr load_PC)`, `insertLoad(Addr load_PC, InstSeqNum)`, `insertStore(Addr store_PC, InstSeqNum, ThreadID)`, and `checkClear()`. For hardware, the StoreSet is typically implemented as a direct-mapped or set-associative table indexed by PC hash, with SSID tags and dependency tracking. This internal interface is not exposed in the spec since it is entirely internal to the MemDepUnit block.
+> **Note on MemDepUnit ↔ StoreSet interface:** In gem5, `MemDepUnit` owns a `StoreSet depPred` ([mem_dep_unit.hh:244](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L244)) which is the actual memory dependence predictor. The StoreSet predictor maps load/store PCs to predicted dependency IDs (Store Set IDs), using a set-associative cache (`AssociativeCache<SSITEntry>`) for the SSIT and direct-indexed arrays for the LFST. Key StoreSet methods include `violation(Addr store_PC, Addr load_PC)`, `insertLoad(Addr load_PC, InstSeqNum)`, `insertStore(Addr store_PC, InstSeqNum, ThreadID)`, and `checkClear()`. For hardware, the SSIT is a direct-mapped or set-associative SRAM indexed by PC hash, with SSID tags and replacement policy. This internal interface is not exposed in the spec since it is entirely internal to the MemDepUnit block (see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) Sections 4.5, 9).
 
 ###### gem5 Function Call Mapping
 

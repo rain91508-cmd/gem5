@@ -64,7 +64,7 @@ Each predicted branch allocates a `PredictorHistory` object that captures the co
 | `tid` | `ThreadID` (const) | Thread ID tag | Thread that owns this entry |
 | `pc` | `Addr` (const) | PC register | PC of the branch instruction |
 | `inst` | `StaticInstPtr` | Opcode/tag bits | Branch instruction object (for type queries and BTB update) |
-| `type` | `BranchType` (const) | 4-bit enum | Branch classification (see BranchType table below) |
+| `type` | `BranchType` (const) | 3-bit enum | Branch classification (see BranchType table below) |
 | `call` | `bool` (const) | 1 bit | Instruction is a call |
 | `uncond` | `bool` (const) | 1 bit | Instruction is unconditional control flow |
 | `predTaken` | `bool` | 1 bit | Final prediction: taken or not-taken |
@@ -72,7 +72,7 @@ Each predicted branch allocates a `PredictorHistory` object that captures the co
 | `condPred` | `bool` | 1 bit | Raw conditional predictor output (before target-provider override) |
 | `btbHit` | `bool` | 1 bit | BTB hit at prediction time |
 | `targetProvider` | `TargetProvider` | 2-bit enum | Which sub-predictor provided the target |
-| `resteered` | `bool` | 1 bit | Prediction overridden by a different predictor |
+| `resteered` | `bool` | 1 bit | Prediction overridden by a different predictor. **Note:** Currently unused in gem5 — initialized to `false` and never set to `true`. Reserved for future use. |
 | `mispredict` | `bool` | 1 bit | Branch was mispredicted (set at squash, read at commit) |
 | `target` | `unique_ptr<PCStateBase>` | PC register | Predicted target PC |
 | `bpHistory` | `void*` | History pointer/index | Opaque pointer to conditional predictor checkpoint state |
@@ -121,20 +121,20 @@ bool predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 
 ```
 predict(inst, seqNum, pc, tid):
-    hist ← new PredictorHistory(tid, seqNum, pc, inst)
+    hist ← new PredictorHistory(tid, seqNum, pc.instAddr(), inst)
 
     // --- Direction Prediction ---
     if hist.uncond:
         hist.condPred ← true
     else:
-        hist.condPred ← cPred->lookup(tid, pc, hist.bpHistory)
+        hist.condPred ← cPred->lookup(tid, pc.instAddr(), hist.bpHistory)
     hist.predTaken ← hist.condPred
 
     // --- Target Resolution ---
     hist.targetProvider ← NoTarget
 
     // BTB lookup (always)
-    btb_target ← btb->lookup(tid, pc, hist.type)
+    btb_target ← btb->lookup(tid, pc.instAddr(), hist.type)
     if btb_target:
         hist.btbHit ← true
         if hist.predTaken:
@@ -147,20 +147,20 @@ predict(inst, seqNum, pc, tid):
     if ras && branch_detected:
         if inst.isCall():
             return_addr ← inst.buildRetPC(pc, pc)
-            ras->push(tid, return_addr, hist.rasHistory)
+            ras->push(tid, *return_addr, hist.rasHistory)
         else if inst.isReturn():
             return_addr ← ras->pop(tid, hist.rasHistory)
             if return_addr:
-                hist.target ← return_addr
+                hist.target ← *return_addr
                 hist.targetProvider ← RAS
 
     // Indirect predictor (not for returns)
     if iPred && hist.predTaken && branch_detected &&
        inst.isIndirectCtrl() && !inst.isReturn():
-        itarget ← iPred->lookup(tid, seqNum, pc, hist.indirectHistory)
+        itarget ← iPred->lookup(tid, seqNum, pc.instAddr(), hist.indirectHistory)
         if itarget:
             hist.targetProvider ← Indirect
-            hist.target ← itarget
+            hist.target ← *itarget
 
     // Fallthrough
     if hist.targetProvider == NoTarget:
@@ -171,9 +171,11 @@ predict(inst, seqNum, pc, tid):
     pc ← hist.target
 
     // --- Speculative History Update ---
-    cPred->updateHistories(tid, pc, uncond, predTaken, target, inst, hist.bpHistory)
+    cPred->updateHistories(tid, hist.pc, hist.uncond, hist.predTaken,
+                           hist.target.instAddr(), hist.inst, hist.bpHistory)
     if iPred:
-        iPred->update(tid, seqNum, pc, false, predTaken, target, type, hist.indirectHistory)
+        iPred->update(tid, seqNum, hist.pc, false, hist.predTaken,
+                      *hist.target, hist.type, hist.indirectHistory)
 
     // Push into per-thread history queue
     predHist[tid].push_front(hist)
@@ -238,7 +240,7 @@ This is the primary squash entry point. It:
 3. Records the correction: `hist.mispredict ← true`, `hist.actuallyTaken ← actually_taken`, `hist.target ← corr_target`.
 4. **Corrects the conditional predictor** via `cPred->update()` with `squash=true` — this restores speculative history state (global/local history registers) to the checkpoint taken at prediction time, then replays the correct direction.
 5. **Corrects the indirect predictor** via `iPred->update()` with `squash=true`.
-6. **Corrects the RAS** — three cases:
+6. **Corrects the RAS** — two cases requiring correction (a third case — actually taken with RAS already modified, or not taken with no RAS modification — requires no correction):
    - Actually taken, no RAS history (call/return was not executed): if return, pop the RAS; if call, push the correct return address.
    - Not taken, but RAS was modified: squash the RAS to undo the incorrect push/pop.
 7. **BTB update at squash** — If `actually_taken && updateBTBAtSquash`, update the BTB immediately instead of waiting for commit. This trades potential BTB pollution (wrong-path branches) for earlier BTB training.
@@ -254,7 +256,7 @@ void squashHistory(ThreadID tid, PredictorHistory* &bpu_history);
 Squashes a single predictor history entry. Reverts all sub-predictor speculative state associated with that entry:
 
 1. If `rasHistory` is non-null → `ras->squash(tid, rasHistory)`.
-2. If `indirectHistory` is non-null → `iPred->squash(tid, seqNum, indirectHistory)`.
+2. If `iPred` is non-null → `iPred->squash(tid, seqNum, indirectHistory)`. Note: the C++ code checks `if (iPred)` rather than `if (indirectHistory)` — it calls `iPred->squash()` even when `indirectHistory` is null, relying on the indirect predictor to handle null pointers gracefully.
 3. Always → `cPred->squash(tid, bpHistory)` (deletes the bpHistory pointer).
 4. Deletes the `PredictorHistory` object and sets the pointer to `nullptr`.
 
@@ -301,7 +303,24 @@ These are thin wrappers around the BTB sub-predictor, used by BAC and Fetch to d
 
 **Source:** [bpred_unit.hh:136-182](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L136-L182).
 
-### 2.10 Speculative History Management
+### 2.10 Internal `updateBTB()` — BTB Update with Branch Metadata
+
+This is an internal (non-public) method used by `commitBranch()` and `squash()` to update the BTB with additional branch metadata. It differs from the public `BTBUpdate()` wrapper by passing branch type and instruction info to the BTB, and by performing statistics tracking and BTB-miss attribution.
+
+```cpp
+void updateBTB(ThreadID tid, PredictorHistory *&bpu_history);
+```
+
+**Behavior** ([bpred_unit.cc:591-615](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L591-L615)):
+
+1. If `!requiresBTBHit`: skip BTB update for returns (RAS handles them) and for indirect branches when an indirect predictor is available.
+2. If `!hist->btbHit`: increment `BTBMispredicted` stat; if also `hist->condPred`, increment `predTakenBTBMiss`.
+3. Call `btb->update(tid, pc, target, type, inst)` — note the 5-parameter overload that includes branch type and instruction metadata, unlike the 3-parameter public `BTBUpdate()`.
+4. Call `btb->incorrectTarget(pc, type)` to track target misprediction.
+
+**Source:** [bpred_unit.hh:401](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L401), [bpred_unit.cc:591-615](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L591-L615).
+
+### 2.11 Speculative History Management
 
 The BPU maintains speculative history state that must be:
 - **Updated speculatively** on every prediction (`cPred->updateHistories()`, `iPred->update()`).
@@ -349,6 +368,7 @@ This interface is defined in Section 3.3.21 of the parent spec. All signals betw
 |--------|-------|-----------|-------------|-------------|
 | `bpu_predict_req_valid` | 1 | **Yes** | Request branch prediction | `predict()` |
 | `bpu_predict_pc` | AddrWidth | **Yes** | PC to predict | `predict()` parameter |
+| `bpu_predict_seqnum` | SeqNumWidth | **Yes** | Instruction sequence number for history tracking | `predict()` parameter |
 | `bpu_predict_tid` | ThreadIdWidth | **Yes** | Thread ID | `predict()` parameter |
 | `bpu_squash_valid` | 1 | No | Squash predictor state | `squash()` |
 | `bpu_squash_tid` | ThreadIdWidth | No | Thread to squash | `squash()` parameter |
@@ -371,6 +391,8 @@ This interface is defined in Section 3.3.21 of the parent spec. All signals betw
 | `bpu_predict_is_branch` | 1 | **Yes** | BTB hit — instruction is a branch | `btbHit` field |
 | `bpu_predict_branch_type` | BranchTypeWidth | **Yes** | Type of branch | `type` field (3 bits) |
 | `bpu_predict_hist` | HistPtrWidth | **Yes** | History anchor/index for rollback | History pointer/index |
+
+> **Note on `HistPtrWidth` vs parent spec's `HistWidth`:** The parent spec ([HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md) Section 3.1.1) uses the generic term `HistWidth` for `ftq_bpred_hist`. This block spec uses `HistPtrWidth` to be explicit about the anchor/index encoding adopted in Section 5.3 of the parent spec (Option 1). `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)` bits. The two terms refer to the same signal; `HistPtrWidth` is the concrete width under the anchor/index encoding choice.
 
 ### 3.2 BTB Lookup Signals
 
@@ -421,16 +443,17 @@ Cycle N:     BAC asserts bpu_predict_req_valid, bpu_predict_pc
              ↓ combinational
 Cycle N:     BPredUnit:
                BTB lookup ──────────────┐
-               cPred->lookup() ─────────┤ (parallel)
-               RAS peek ────────────────┤ (parallel)
-               iPred->lookup() ─────────┘ (parallel)
+               cPred->lookup() ─────────┤ (parallel with BTB)
+               RAS peek ────────────────┤ (parallel only when branch type
+               iPred->lookup() ─────────┘  is known without BTB, e.g.
+                                             requiresBTBHit=false)
                Target mux + direction mux
              ↓
 Cycle N (or N+1): bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
                    visible to BAC / FTQ
 ```
 
-- **Single-cycle implementation:** All sub-predictor lookups and the target mux are combinational within one cycle. This is the critical timing path.
+- **Single-cycle implementation:** When `requiresBTBHit=false`, all sub-predictor lookups (BTB, cPred, RAS, iPred) can proceed in parallel because branch type is known from predecoding. When `requiresBTBHit=true`, RAS and iPred lookups depend on the BTB result (branch type and hit status), so they start after BTB returns; only BTB and cPred lookups are truly parallel. The target mux selects among providers in priority order.
 - **Pipelined implementation:** If sub-predictor lookups cannot close in one cycle, the response is registered (available in cycle N+1). The FTQ absorbs this latency — BAC generates a fetch target one cycle later, but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch.
 - Per Section 4 of the parent spec: "BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU)".
 
@@ -562,9 +585,9 @@ A hardware implementation must deviate from the gem5 software model in the follo
 
 ### 7.5 BTB Update Timing Policy
 
-**gem5 approach:** Configurable via `updateBTBAtSquash` flag. When `false` (default), BTB is updated at commit time. When `true`, BTB is updated at squash time for earlier training.
+**gem5 approach:** Configurable via `updateBTBAtSquash` flag. When `false`, BTB is updated at commit time. When `true` (gem5 default per [BranchPredictor.py:228](file:///home/cp/gem5/src/cpu/pred/BranchPredictor.py#L228)), BTB is updated at squash time for earlier training.
 
-**HW recommendation:** Default to commit-time BTB updates (`updateBTBAtSquash = false`) to avoid wrong-path BTB pollution. The squash-time option should only be used if BTB miss rate is a dominant performance limiter and the branch working set is small enough that occasional pollution is tolerable.
+**HW recommendation:** Default to commit-time BTB updates (`updateBTBAtSquash = false`) to avoid wrong-path BTB pollution. The squash-time option should only be used if BTB miss rate is a dominant performance limiter and the branch working set is small enough that occasional pollution is tolerable. Note that the gem5 default is `True`, which differs from this HW recommendation.
 
 ### 7.6 Sub-Predictor Decoupling
 

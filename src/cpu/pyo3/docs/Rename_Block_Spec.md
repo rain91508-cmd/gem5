@@ -63,7 +63,9 @@ The Rename stage processes one cycle of work in the following order:
    stage-level `Active`/`Inactive` status.
 5. **Process commit notifications** — For each thread: if `doneSeqNum > 0` and
    no squash is in progress, reclaim old physical registers via
-   `removeFromHistory()`.
+   `removeFromHistory()`. (**gem5 flow only** — in this spec's HW deviation,
+   Commit owns register reclamation via `cmt_fl_free_req_*` signals and this
+   step is eliminated. See Section 3.3.14.)
 6. **Update in-flight counters** — For each thread: decrement `instsInProgress`,
    `loadsInProgress`, `storesInProgress` by the number of instructions dispatched
    by IEW this cycle (reported via `bc_iq_dispatched`, `bc_dispatched_to_lq`,
@@ -223,7 +225,10 @@ When an instruction with the `SerializeBefore` flag is encountered:
    `instsInProgress[tid] == 0`.
 5. When the stall resolves, the `SerializeBefore` flag is cleared
    (`inst->clearSerializeBefore()`), and the instruction is re-queued at the
-   front of the rename input (skid buffer or insts queue) for re-processing.
+   front of the rename input for re-processing. If the `skidBuffer[tid]` is
+   non-empty, the instruction is pushed to the front of the skid buffer;
+   otherwise it is pushed to the front of `insts[tid]`
+   ([rename.cc:1435-1438](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1435-L1438)).
 
 **Triggers for `SerializeBefore`:**
 - Explicit serialization instructions (e.g., `mbar`, `sync`).
@@ -292,13 +297,22 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
 4. **Clear per-thread queues** — `insts[tid]` and `skidBuffer[tid]`.
 5. **Walk the ROB** (`doSquash`) — For each ROB entry with
    `seqNum > squash_seq_num`:
-   - For each destination register where `phys_dest_reg != prev_phys_reg`:
-     - Restore the rename map: `renameMap[tid]->setEntry(archReg, prevPhysReg)`
-       → `rmap_set_req_valid` / `rmap_set_arch_reg` / `rmap_set_phys_reg`.
-     - Add `newPhysReg` to `freeingInProgress[tid]`.
-     - Mark the squashed physical register as ready in the Scoreboard:
+   - For each destination register:
+     - If `phys_dest_reg != prev_phys_reg`:
+       - Restore the rename map: `renameMap[tid]->setEntry(archReg, prevPhysReg)`
+         → `rmap_set_req_valid` / `rmap_set_arch_reg` / `rmap_set_phys_reg`.
+       - Add `newPhysReg` to `freeingInProgress[tid]`.
+     - Mark the squashed physical register as ready in the Scoreboard
+       (**unconditional** — applies to all dest regs, not just renamed ones):
        `scoreboard->setReg(newPhysReg)` → `sb_set_req_valid` /
        `sb_set_phys_reg`.
+
+   > **Note:** The `scoreboard->setReg()` call is unconditional because
+   > fixed-mapping registers (misc regs) where `newPhysReg == prevPhysReg`
+   > still need their scoreboard entry cleared. Without this, a subsequent
+   > instruction reading a fixed-mapping register after the squash would see
+   > a stale not-ready state. For renameable registers this is harmless
+   > (the physical register will be marked busy when re-allocated).
 
 > **ROB walk bandwidth:** The walk processes `SquashWidth` entries per cycle.
 > See Section 5.1 of the parent spec for checkpoint-based optimization.
@@ -686,15 +700,18 @@ When Rename blocks:
                     │  ┌──────────────────────┐  ┌────────────┐   │
                     │  │   SerializeStall     │  │ Unblocking │   │
                     │  │  (ROB drain wait)    │  └────────────┘   │
-                    │  └──────────────────────┘        ▲         │
-                    │           │                      │         │
-                    │           │ squash               │         │
-                    │           ▼                      │         │
-                    │  ┌──────────┐  squash done       │         │
-                    │  │Squashing │ ───────────────────┘         │
-                    │  └──────────┘  (or → SerializeStall        │
-                    │       │          if resumeSerialize)       │
-                    │       │ squash done (no resume)            │
+                    │  └──────────────────────┘        ▲    ▲    │
+                    │           │                      │    │    │
+                    │           │ squash               │    │    │
+                    │           ▼                      │    │    │
+                    │  ┌──────────┐  squash done       │    │    │
+                    │  │Squashing │ ───────────────────┘    │    │
+                    │  └──────────┘  (Running; or →         │    │
+                    │       │        SerializeStall         │    │
+                    │       │        if resumeSerialize)    │    │
+                    │       │ squash done (resumeUnblocking)│    │
+                    │       └──────────────────────────────┘    │
+                    │       squash done (no resume)              │
                     │       └────────────────────────────────────┘
                     │
                     └── (Squashing → Running → Idle on empty queue)
@@ -720,9 +737,16 @@ Triggered by `checkStall(tid)`:
 - `calcFreeROBEntries(tid) ≤ 0`
 - `calcFreeIQEntries(tid) ≤ 0`
 - `calcFreeLQEntries(tid) ≤ 0 && calcFreeSQEntries(tid) ≤ 0`
-- `renameStatus[tid] == SerializeStall && (!emptyROB[tid] || instsInProgress[tid])`
 
 On transition: `skidInsert(tid)` captures remaining instructions; `bc_rename_block[tid]` asserted.
+
+> **Note:** `checkStall()` also evaluates
+> `renameStatus[tid] == SerializeStall && (!emptyROB[tid] || instsInProgress[tid])`,
+> but this condition does **not** cause a transition to `Blocked`. When the
+> thread is already in `SerializeStall`, `block()` preserves the
+> `SerializeStall` state (it does not overwrite it with `Blocked` — see
+> [rename.cc:903](file:///home/cp/gem5/src/cpu/o3/rename.cc#L903)). This
+> condition simply keeps the stall active until the ROB drains.
 
 #### 5.3.2 Blocked → Unblocking
 
@@ -745,6 +769,16 @@ is held in `serializeInst[tid]`. `bc_rename_block[tid]` asserted.
 Triggered when `bc_rob_empty[tid]` is asserted AND `instsInProgress[tid] == 0`.
 The `SerializeBefore` flag is cleared on the held instruction, which is
 re-queued at the front of the rename input.
+
+> **Note:** In gem5's implementation
+> ([rename.cc:1418-1446](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1418-L1446)),
+> the transition is `SerializeStall` → `Unblocking`, followed by an immediate
+> call to `unblock(tid)`. If the skid buffer is empty (the common case during
+> `SerializeStall` since no new instructions arrive), `unblock()` immediately
+> transitions to `Running` and asserts `bc_rename_unblock[tid]`. The effective
+> single-cycle path is therefore `SerializeStall` → `Running`. The
+> `Unblocking` intermediate state is only sustained if the skid buffer is
+> non-empty.
 
 #### 5.3.6 Any → Squashing
 
@@ -920,11 +954,14 @@ procedure renameInsts(tid):
     renamed_count = 0
 
     while insts_available > 0 and toIEWIndex < renameWidth:
-        inst = queue.front(); queue.pop_front()
+        inst = queue.front()
 
-        // Per-instruction LQ/SQ check
+        // Per-instruction LQ/SQ check (before pop — if check fails,
+        // inst stays at front of queue for next cycle)
         if inst.isLoad() and calcFreeLQEntries(tid) <= 0: break
         if (inst.isStore() or inst.isAtomic()) and calcFreeSQEntries(tid) <= 0: break
+
+        queue.pop_front()
 
         if inst.isSquashed(): continue
 
@@ -981,8 +1018,9 @@ procedure doSquash(squash_seq_num, tid):
                 renameMap[tid].setEntry(archReg[d], prev_phys_reg[d])
                 // Buffer for delayed free
                 freeingInProgress[tid].append(new_phys_reg[d])
-                // Mark squashed register as ready in scoreboard
-                scoreboard.setReg(new_phys_reg[d])
+            // Unconditional: mark squashed register as ready in scoreboard
+            // (required for fixed-mapping regs where newPhysReg == prevPhysReg)
+            scoreboard.setReg(new_phys_reg[d])
 ```
 
 ---

@@ -24,7 +24,7 @@ The RenameMap block is **not** a pipeline stage — it is a shared resource acce
 
 ### 2.1 Per-Class Rename Maps
 
-The `UnifiedRenameMap` contains `NumRegClasses` independent `SimpleRenameMap` instances, one per register class:
+The `UnifiedRenameMap` contains `CCRegClass + 1` (= 7) independent `SimpleRenameMap` instances — one per **renameable** register class. `MiscRegClass` is excluded because misc registers use a fixed identity mapping (see Section 2.4).
 
 | Index | Class | Enum Value | Renameable | FreeList Backed | Storage |
 |-------|-------|------------|------------|-----------------|---------|
@@ -180,13 +180,13 @@ Before issuing a `rename()` call, the Rename stage checks whether enough free ph
 
 ```
 canRename(inst):
-    for each register class c in 0..NumRegClasses-1:
+    for each renameable register class c in 0..CCRegClass:
         if inst.numDestRegs(c) > renameMaps[c].numFreeEntries():
             return false
     return true
 ```
 
-The check uses `minFreeEntries()` across all classes to guarantee availability regardless of which class is requested. If the check fails, Rename stalls until registers are freed by Commit.
+The check iterates over each renameable register class (`IntRegClass` through `CCRegClass`), comparing the instruction's per-class destination count against the per-class free entry count. `MiscRegClass` is excluded since misc registers are not renamed. Note: `UnifiedRenameMap` also exposes a `minFreeEntries()` method that returns the minimum across all classes, but `canRename()` uses the per-class comparison to avoid false stalls when one class has fewer free entries than others but the instruction does not need registers from that class. If the check fails, Rename stalls until registers are freed by Commit.
 
 **Source:** [rename_map.cc:L119-L129](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L119-L129).
 
@@ -328,9 +328,9 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | gem5 Call | Signals | Source |
 |-----------|---------|--------|
-| `renameMap->rename(arch_reg)` → `{newPhys, prevPhys}` | `rmap_rename_req/resp` | [rename_map.hh:L114](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L114), [rename_map.cc:L71](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L71) |
-| `renameMap->lookup(arch_reg)` → `phys_reg` | `rmap_lookup_req/resp` | [rename_map.hh:L122](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L122) |
-| `renameMap->setEntry(arch_reg, phys_reg)` | `rmap_set_req/resp` | [rename_map.hh:L135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135) |
+| `renameMap->rename(arch_reg)` → `{newPhys, prevPhys}` | `rmap_rename_req/resp` | [rename_map.hh:L205-L222](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L205-L222) (`UnifiedRenameMap::rename()`, inline; delegates to [rename_map.cc:L71-L104](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L71-L104) `SimpleRenameMap::rename()` for renameable regs) |
+| `renameMap->lookup(arch_reg)` → `phys_reg` | `rmap_lookup_req/resp` | [rename_map.hh:L231-L243](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L231-L243) (`UnifiedRenameMap::lookup()`, inline) |
+| `renameMap->setEntry(arch_reg, phys_reg)` | `rmap_set_req/resp` | [rename_map.hh:L253-L267](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L253-L267) (`UnifiedRenameMap::setEntry()`, inline) |
 
 ### 3.2 Commit ↔ RenameMap (Section 3.3.13 of Parent Spec)
 
@@ -412,7 +412,7 @@ Source: gem5's equivalent guard at [rename.cc:957](file:///home/cp/gem5/src/cpu/
 | Operation | Latency | Description |
 |-----------|---------|-------------|
 | **`lookup()`** | Combinational (0 cycles) | SRAM read: `map[arch_reg.index()]`. Result available same cycle. |
-| **`rename()`** | Combinational (0 cycles) | SRAM read (get `prev_reg`) + FreeList pop (combinational) + SRAM write (update `map[arch_reg]`). The read and FreeList pop happen in parallel; the SRAM write is registered (takes effect at cycle boundary). Result available same cycle. |
+| **`rename()`** | Combinational (0 cycles) | The rename response (`new_phys_reg`, `prev_phys_reg`) is available combinationally in the same cycle: SRAM read (get `prev_reg`) and FreeList pop happen in parallel. The SRAM write to update the speculative map (`map[arch_reg] ← new_phys`) is **registered** — it takes effect at the next cycle boundary. This means a subsequent `lookup()` for the same `arch_reg` will not see the new mapping until the following cycle. |
 | **`setEntry()`** | Combinational (0 cycles) | SRAM write. Takes effect same cycle. Used for squash recovery and commit updates. |
 | **`checkpoint_save()`** | 1 cycle (registered) | Copy entire speculative map to checkpoint SRAM. Pipelined — does not stall rename. |
 | **`checkpoint_restore()`** | 1–2 cycles | Copy checkpoint back to speculative map. During this time, Rename is stalled. |

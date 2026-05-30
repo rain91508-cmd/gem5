@@ -159,6 +159,7 @@ procedure popHead(tid) -> bool:
         ftqStatus[tid] = Invalid
         ret_val = false                       // FT is popped but returns false
 
+    ppFTQRemove->notify(ftq[tid].front())     // probe point (FDP prefetcher)
     ftq[tid].pop_front()                      // remove from queue
     stats.removals++
     return ret_val
@@ -483,27 +484,26 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 ### 5.2 Per-Thread FTQ Global State Machine (`ftqStatus[tid]`)
 
 ```
-                       ┌──────────────────────────────────────────────┐
-                       │                                              │
-                       ▼                                              │
-    ┌───────────┐  insert   ┌──────────┐  popHead()  ┌───────────┐  │
-    │  Invalid  │ ────────→ │   Valid  │ ──success─→ │   Valid   │  │
-    └───────────┘           └──────────┘             └───────────┘  │
-         ▲                    │    │    │                           │
-         │                    │    │    │ lock                      │
-         │    popHead()       │    │    ▼                           │
-         │    failure         │    │  ┌──────────┐                  │
-         ├────────────────────┘    │  │  Locked  │                  │
-         │                         │  └──────────┘                  │
-         │    count >= FTQSize     │       │                        │
-         │                         │       │ popHead()              │
-         │                         ▼       │ failure                │
-         │  ┌──────────┐          ▼       │                        │
-         └──│   Full   │←─ (synonym for ──┘                        │
-            └──────────┘   Valid when full)                         │
-                 │                                                  │
-                 │ squash                                           │
-                 └──────────────────────────────────────────────────┘
+    ┌─────────────────────────────────────────────────────────────┐
+    │            squash / resetState (from any state)             │
+    └──────────────────────────┬──────────────────────────────────┘
+                               ▼
+    ┌───────────┐        ┌──────────┐  popHead()   ┌──────────┐
+    │  Invalid  │        │   Valid  │ ──success──→ │   Valid  │
+    └───────────┘        └──────────┘              └──────────┘
+         ▲                   │     │
+         │                   │     │ lock
+         │  popHead()        │     ▼
+         │  failure          │  ┌──────────┐
+         ├───────────────────┘  │  Locked  │
+         │                      └──────────┘
+         │  invalidate()            │
+         │  (non-empty)             │ popHead() failure
+         ├──────────────────────────┘
+         │
+         │  count >= FTQSize   ┌──────────┐
+         └─────────────────────│   Full   │ (synonym: Valid when full)
+                               └──────────┘
 ```
 
 ### 5.3 State Descriptions

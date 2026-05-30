@@ -39,9 +39,9 @@ insert(inst):
     producing_stores ← empty list
 
     // Check barriers first — barriers override StoreSet prediction
-    if inst.isLoad() and hasLoadBarrier():
+    if (inst.isLoad() or inst.isAtomic()) and hasLoadBarrier():
         producing_stores ← all SNs in loadBarrierSNs
-    else if inst.isStore() and hasStoreBarrier():
+    else if (inst.isStore() or inst.isAtomic()) and hasStoreBarrier():
         producing_stores ← all SNs in storeBarrierSNs
     else:
         dep ← depPred.checkInst(inst.PC)    // SSIT+LFST lookup
@@ -75,8 +75,10 @@ insert(inst):
     // Register in StoreSet predictor (updates LFST for stores)
     if inst.isStore() or inst.isAtomic():
         depPred.insertStore(inst.PC, inst.seqNum, inst.tid)
-    else:
-        depPred.insertLoad(inst.PC, inst.seqNum)   // no-op in StoreSet
+    // else: loads do not register in the StoreSet predictor.
+    // In gem5, insertLoad() is a no-op (only triggers periodic clear).
+    // Note: periodic clear (Section 2.12) is therefore only triggered
+    // on store/atomic dispatch, not on load dispatch.
 ```
 
 **Source:** [mem_dep_unit.cc:L192-L300](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L192-L300)
@@ -91,8 +93,7 @@ insertNonSpec(inst):
 
     if inst.isStore() or inst.isAtomic():
         depPred.insertStore(inst.PC, inst.seqNum, inst.tid)
-    else:
-        depPred.insertLoad(inst.PC, inst.seqNum)
+    // else: loads do not register in the StoreSet predictor (same as insert())
 ```
 
 The non-speculative instruction will not be issued until `nonSpecInstReady()` is called (Section 2.8), which happens when the Commit stage signals readiness via `bc_non_spec_seqnum`.
@@ -121,7 +122,8 @@ insertBarrier(inst):
 | Write barrier (`isWriteBarrier()`) | No | Yes |
 | Full memory barrier (both) | Yes | Yes |
 | HTM command (`isHtmCmd()`) | Yes | Yes |
-| Load-acquire / Store-release | Yes (via `insertBarrierSN`) | Yes (via `insertBarrierSN`) |
+
+> **Note:** In gem5, `insertBarrierSN()` is called for **every** instruction dispatched via `insert()` (including regular loads and stores), but it only adds to barrier sets for `isReadBarrier()`, `isWriteBarrier()`, and `isHtmCmd()` instructions. For non-barrier instructions, the function is a no-op. On ARM, load-acquire instructions return `isReadBarrier() == true` and store-release instructions return `isWriteBarrier() == true`, so they are handled by the read/write barrier rows above — not as a separate category. The `completeInst()` cleanup (Section 2.7) uses the same `isReadBarrier()` / `isWriteBarrier()` / `isHtmCmd()` checks, so barrier tracking and cleanup are symmetric.
 
 **Source:** [mem_dep_unit.cc:L325-L344](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L325-L344), [mem_dep_unit.cc:L160-L189](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L160-L189)
 
@@ -159,7 +161,7 @@ The StoreSet `violation()` logic resolves four cases:
 | No | No | Assign a new SSID (from `calcSSID(load_PC)`) to both PCs |
 | Yes | No | Copy load's SSID to store |
 | No | Yes | Copy store's SSID to load |
-| Yes | Yes | Merge: lower-numbered SSID wins; both PCs updated to that SSID |
+| Yes | Yes | Merge: higher SSID updated to lower SSID; lower SSID PC unchanged |
 
 **Source:** [mem_dep_unit.cc:L573-L582](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L573-L582), [store_set.cc:L112-L178](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L112-L178)
 
@@ -331,6 +333,7 @@ checkClear():
 | `mdu_squash_seqnum` | SeqNumWidth | Squash all younger than this seqNum | |
 | `mdu_squash_tid` | ThreadIdWidth | Thread to squash | |
 | `mdu_reschedule_req` | 1 | Re-queue instruction for replay | `reschedule(inst)` at [mem_dep_unit.hh:L139](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L139) |
+| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule | |
 | `mdu_replay_req` | 1 | Flush replay queue | `replay()` at [mem_dep_unit.hh:L144](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L144) |
 
 ### 3.2 MemDepUnit → IQ (Response Signals)
@@ -627,7 +630,7 @@ violation(store_PC, load_PC):
     else if not ld_entry.valid and st_entry.valid:
         SSIT.insert(load_PC, st_entry.ssid)
     else:
-        // both valid — merge to lower SSID
+        // both valid — merge: update higher SSID to match lower SSID
         if st_entry.ssid > ld_entry.ssid:
             SSIT.update(store_PC, ld_entry.ssid)
         else:

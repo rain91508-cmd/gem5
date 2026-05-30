@@ -61,7 +61,7 @@ count[tid] ← count[tid] + 1
 
 - **Bandwidth:** One instruction per cycle per thread (matching Rename output rate). The insert interface carries a single `rob_insert_inst` bundle per cycle.
 - **Ack:** The ROB asserts `rob_insert_ack` in the same cycle if the insert succeeds.
-- **Non-speculative instructions:** NOPs, store conditionals, barriers, and general non-speculative ops set `rob_insert_set_can_commit = 1` at insert time. This is required because these instructions may bypass the normal WB→ROB update path; without this flag, their ROB entry would never become commit-ready.
+- **Non-speculative instructions:** NOPs, store conditionals, barriers, and general non-speculative ops set `rob_insert_set_can_commit = 1` at insert time. In gem5, these instructions have `setCanCommit()` called at dispatch time ([iew.cc:1035-1076](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035-L1076)), but they still go through writeback (which sets `setExecuted()`). The `rob_insert_set_can_commit` flag ensures the ROB entry is marked commit-ready at insert time so that it can commit as soon as execution completes; without this flag, there would be a window where the instruction has executed but the ROB entry is not yet marked commit-ready. Note: these instructions still receive WB→ROB updates (`set_completed`, `set_can_commit`) at writeback time — the insert-time flag is an early enable, not a bypass.
 
 > **gem5 deviation:** In gem5, `rob->insertInst(inst)` is called by **Commit** inside `Commit::getInsts()` ([commit.cc:1314](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1314)), not by Rename. This spec consolidates both the free-entry query and insertion into a single Rename→ROB interface, eliminating one cycle of pipeline latency and the indirection through Commit.
 
@@ -110,13 +110,18 @@ InROB → Executed → ReadyToCommit → [Retired/Squashed]
 
 Additionally, a boolean `can_commit` flag (written by WB→ROB or at insert time for non-speculative instructions) gates the commit eligibility check. The head instruction is commit-eligible when `can_commit == true`.
 
+> **Hardware note on `ReadyToCommit` vs. `can_commit`:** The `ReadyToCommit` status and the `can_commit` flag carry redundant information — both indicate that the instruction is eligible for commit. For a minimal hardware implementation, the `can_commit` flag alone is sufficient to gate commit eligibility, and the status field can be simplified to `{InROB, Executed, Squashed}` (removing `ReadyToCommit`). The `ReadyToCommit` status is retained in this spec for clarity and alignment with gem5's `readyToCommit()` semantics. When `can_commit` is set (by WB→ROB update or at insert time), the status should also be advanced to `ReadyToCommit` for consistency.
+
 ### 2.5 WB→ROB Update
 
 The writeback stage updates up to `MaxWidth` ROB entries per cycle. For each completing instruction, the ROB locates the entry by sequence number and writes:
 
 - `can_commit ← 1` (via `wb_rob_update_set_can_commit`)
 - `fault ← wb_rob_update_fault` (if any)
-- `branch_taken`, `branch_mispredict`, `effective_addr` (for branch/load-store ops)
+- `status ← Executed` (via `wb_rob_update_set_completed`)
+- `dest_misc_reg_val ← wb_rob_update_misc_reg_val` (for misc register destinations)
+
+> **Note on `branch_taken`, `branch_mispredict`, and `effective_addr`:** These signals are carried on the WB→ROB interface bus (Section 3.7) for consumption by other pipeline stages (IEW squash logic, LSQ store forwarding) but are **not** stored in the ROB entry. In this spec's model, branch mispredictions are detected and squashes are initiated at the IEW stage, so the ROB does not need to retain branch resolution outcomes. Store effective addresses are maintained by the LSQ.
 
 The ROB performs an **associative lookup by sequence number** to find the target entry. In a circular SRAM design, this can be implemented as:
 
@@ -136,7 +141,7 @@ Commit queries the head instruction via `rob_read_head_req`:
 entry ← rob_entry[head_ptr[tid]]
 rob_head_inst ← entry              // Full entry fields (Section 3.4.15)
 rob_head_valid ← (count[tid] > 0)
-rob_head_ready ← entry.can_commit && !entry.fault  // Simplified; see note
+rob_head_ready ← entry.can_commit  // Faulted instructions must still be commit-ready so Commit can handle the exception. In gem5, readyToCommit() = CanCommit && Executed; here can_commit subsumes both because it is set only after WB→ROB update (which implies execution completion) or at insert time for non-speculative instructions that bypass execution.
 ```
 
 The response is combinational — Commit can evaluate commit eligibility in the same cycle as the request.
@@ -155,6 +160,8 @@ rob_retire_ack ← 1
 ```
 
 The ROB does not itself update the rename map, free list, or misc register file at retirement — those operations are driven by Commit using the `rob_head_inst` fields. The ROB's responsibility at retire is strictly pointer advancement and count decrement.
+
+> **Squash-status check at commit:** Squashed entries have `can_commit = true` (set during the squash walk per Section 2.7.2 to allow drain). Commit must verify that the head entry's status is not `Squashed` before performing a normal commit — squashed entries are drained (retired without architectural effect) rather than committed. In gem5, `Commit::commit()` checks `inst->isSquashed()` before committing.
 
 ### 2.7 Squash
 
@@ -183,7 +190,7 @@ Each cycle while squashing, the ROB processes up to `SquashWidth` entries starti
 
 ```
 for i in 0 .. SquashWidth-1:
-    if squash_it[tid] == head_ptr[tid] || reached squash_point:
+    if squash_it[tid] == head_ptr[tid] || rob_entry[squash_it[tid]].seqnum <= squashed_seqnum[tid]:
         done_squashing[tid] ← true
         break
     entry ← rob_entry[squash_it[tid]]
@@ -207,6 +214,8 @@ rob_squash_ack ← 1
 
 The `bc_rob_squashing[tid]` signal on the backward control bus remains asserted from squash initiation until `rob_squash_ack`, stalling upstream stages (Rename, Fetch).
 
+> **Ordering dependency with ROB walk for recovery (Section 2.8):** The squash invalidation walk (this section) and the ROB walk for rename map recovery (Section 2.8) operate on overlapping entries. The ROB walk for recovery must complete (or at least read all required entries) before the squash invalidation overwrites those entries' status to `Squashed`. In practice, the rename map recovery walk is initiated by Rename and reads entries from the squash point toward the tail, while the squash invalidation is initiated by Commit and marks entries from the tail toward the head. Since both walks proceed from opposite ends, the recovery walk should be initiated first or concurrently. The `bc_rename_rob_squashing` signal stalls Rename until the recovery walk completes, and the squash invalidation must not destroy recovery-critical data before the walk reads it.
+
 ### 2.8 ROB Walk for Squash Recovery
 
 This spec replaces the Rename history buffer with ROB-based recovery (Section 3.3.14). The ROB provides a sequential read interface that Rename uses to restore the rename map after a squash.
@@ -214,14 +223,14 @@ This spec replaces the Rename history buffer with ROB-based recovery (Section 3.
 #### 2.8.1 Walk Protocol
 
 1. **Trigger:** Rename asserts `rob_squash_walk_req` with `rob_squash_walk_start_seqnum` (the squash point).
-2. **Walk direction:** From the squash point entry toward the tail (younger/newer entries), at `SquashWidth` entries per cycle.
+2. **Walk direction:** From the first entry after the squash point toward the tail (younger/newer entries), at `SquashWidth` entries per cycle. The squash point instruction's rename mapping is kept — only entries with `seqNum > squash_seqnum` are restored. This matches gem5's `Rename::doSquash()` which processes entries with `instSeqNum > squashed_seq_num`.
 3. **Per-cycle response:** The ROB returns up to `SquashWidth` entries via the `rob_squash_walk_*` response bus (Section 3.3.4).
-4. **Completion:** The ROB asserts `rob_squash_walk_done` when all entries from the squash point to the tail have been read.
+4. **Completion:** The ROB asserts `rob_squash_walk_done` when all entries from the first entry after the squash point to the tail have been read.
 
 #### 2.8.2 Walk Iterator
 
 ```
-walk_ptr[tid] ← slot_of(squash_walk_start_seqnum)  // Can use direct index
+walk_ptr[tid] ← (slot_of(squash_walk_start_seqnum) + 1) mod ROBSize  // Start AFTER squash point; squash point entry's mapping is kept. slot_of() uses direct index (Section 2.5).
 for each cycle:
     for i in 0 .. SquashWidth-1:
         if walk_ptr[tid] == tail_ptr[tid]:
@@ -256,10 +265,14 @@ The ROB supports three sharing policies for SMT, configured by `robPolicy`:
 **Free entries calculation:**
 
 ```
+// Partitioned / Threshold policies:
 rob_free_entries[tid] ← maxEntries[tid] - count[tid]
+
+// Dynamic policy (all threads share full capacity):
+rob_free_entries[tid] ← ROBSize - sum(count[tid'] for all active tid')
 ```
 
-For `Dynamic` policy, the global free count is `ROBSize - sum(count[tid] for all active tid)`.
+For `Dynamic` policy, the per-thread free count equals the global free count because all threads compete for the entire ROB capacity. Note that `maxEntries[tid] = ROBSize` for Dynamic, so the formula `maxEntries[tid] - count[tid]` would over-report free entries by ignoring other threads' occupancy — the global sum formula must be used instead.
 
 **Reset on thread change:** When threads are activated/deactivated, `resetEntries()` recomputes `maxEntries[tid]` based on the active thread count and policy.
 
@@ -308,7 +321,7 @@ In a circular SRAM with monotonic sequence numbers, this can be optimized to a d
 |--------|-------|-------------|
 | `rob_insert_ack` | 1 | Insertion acknowledged |
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries for the queried thread |
-| `rob_is_full` | 1 | ROB is full (per thread or total, depending on policy) |
+| `rob_is_full` | 1 | ROB is full. For Partitioned/Threshold policies: per-thread check (`count[tid] == maxEntries[tid]`). For Dynamic policy: global check (`sum(count[tid'] for all active tid') == ROBSize`). |
 | `rob_is_empty` | 1 | ROB is empty for the queried thread. Simple structural check — do not confuse with `bc_rob_empty`. |
 
 ### 3.3 Rename → ROB (Squash Recovery Walk Request)
@@ -444,7 +457,7 @@ This spec removes the Rename history buffer ([rename.hh:325](file:///home/cp/gem
 | N | **Insert** (Rename→ROB) | Up to 1 instruction per thread. Tail pointer advances. |
 | N | **Head read** (Commit←ROB) | Combinational read of head entry. `rob_head_inst` valid same cycle. |
 | N | **WB update** (WB→ROB) | Up to `MaxWidth` entries updated. Associative lookup by `seqNum`. |
-| N | **Free-entry query** (Rename←ROB) | Combinational: `rob_free_entries = maxEntries[tid] - count[tid]`. |
+| N | **Free-entry query** (Rename←ROB) | Combinational: `rob_free_entries` per policy (Section 2.9). |
 | N | **Retire** (Commit→ROB) | Up to 1 instruction per thread. Head pointer advances, count decrements. |
 | N..N+K | **Squash** | `SquashWidth` entries invalidated per cycle. Multi-cycle for large squash ranges. |
 | N..N+M | **ROB walk** | `SquashWidth` entries read per cycle. Rename stage stalled until complete. |
@@ -529,7 +542,7 @@ This spec intentionally deviates from the gem5 C++ implementation in several way
 |--------|------|-----------|
 | Recovery data source | `historyBuffer[tid]` (separate `std::list<RenameHistory>` in Rename) | ROB entries (`robii_prev_phys_reg` arrays) |
 | Walk granularity | One entry per **destination register** | One entry per **instruction** (arrays of dest regs) |
-| Walk direction | Newest→oldest (history buffer uses `push_front`) | Squash point→tail (natural program order) |
+| Walk direction | Newest→oldest (history buffer uses `push_front`) | First entry after squash point→tail (older→newer, natural program order) |
 | Area overhead | Separate history buffer SRAM | Additional fields in each ROB entry |
 
 ### 7.4 Squash Walk Bandwidth
@@ -572,7 +585,7 @@ This spec intentionally deviates from the gem5 C++ implementation in several way
 | `done_squashing[tid]` | 1 | MaxThreads | — | Per-thread squash completion flag |
 | `squashed_seqnum[tid]` | SeqNumWidth | MaxThreads | — | Per-thread squash target sequence number |
 | `squash_it[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread squash walk iterator |
-| `walk_ptr[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread ROB walk iterator (for squash recovery) |
+| `walk_ptr[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread ROB walk iterator (for squash recovery); initialized to slot after squash point |
 
 **Estimated entry width** (typical configuration):
 
@@ -594,3 +607,5 @@ This spec intentionally deviates from the gem5 C++ implementation in several way
 | **Total per entry** | **~636** |
 
 For a 256-entry ROB: ~256 × 636 bits = **~20 KiB** SRAM.
+
+> **Hardware area concern:** The `dest_misc_reg_val[MaxMiscRegs]` field (4 × 64 = 256 bits) accounts for ~40% of the per-entry width. Most instructions have 0 or 1 misc dest regs, making this field largely unused. A hardware optimization is to store misc reg values in a separate smaller SRAM indexed by `(ROB_slot, misc_reg_index)`, or to use a variable-length encoding that only allocates space for the actual number of misc dests (`num_misc_dests`). This could reduce the effective entry width by ~200 bits, saving ~6 KiB for a 256-entry ROB.

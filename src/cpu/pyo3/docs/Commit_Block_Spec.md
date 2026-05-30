@@ -86,8 +86,10 @@ For each committed instruction (`commitHead` at
 #### 2.3.1 Non-Speculative Instruction Handling
 
 If the head instruction has not yet executed (`!head_inst->isExecuted()`), it
-must be non-speculative (barrier, store conditional, atomic, non-speculative
-non-memory op, or strictly-ordered load). Commit signals the IEW stage to
+must be one of: non-speculative (any op class — `isNonSpeculative()` covers
+both memory and non-memory ops), store conditional, read barrier, write
+barrier, atomic, or strictly-ordered load
+([commit.cc:1122-1125](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1122-L1125)). Commit signals the IEW stage to
 schedule this instruction for execution:
 
 - `bc_non_spec_seqnum[tid]` is set to the instruction's seqNum.
@@ -133,7 +135,10 @@ gem5 source: [commit.cc:1160-1247](file:///home/cp/gem5/src/cpu/o3/commit.cc#L11
 
 #### 2.3.3 Normal Commit
 
-For a successfully executed, fault-free instruction:
+For a successfully executed, fault-free instruction. Steps 1–4 execute inside
+`commitHead()` ([commit.cc:1110-1292](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1110-L1292));
+steps 5–8 execute in `commitInsts()` after `commitHead()` returns `true`
+([commit.cc:1013-1043](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013-L1043)):
 
 1. **RenameMap update**: For each destination register `i` (0 to
    `numDestRegs()`), call `renameMap[tid]->setEntry(flattenedDestIdx(i),
@@ -148,35 +153,35 @@ For a successfully executed, fault-free instruction:
    signals. This is the commit-time reclamation path (immediate) — see
    Section 3.3.14.
 
-3. **Misc register update**: `head_inst->updateMiscRegs()` writes misc
-   (control) register values to the `ThreadContext` CSR file.
-
-   gem5 source: [commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025).
-
-4. **ROB retire**: `rob->retireHead(tid)` removes the head entry from the ROB.
+3. **ROB retire**: `rob->retireHead(tid)` removes the head entry from the ROB.
 
    gem5 source: [commit.cc:1274](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1274).
 
-5. **Store commit signaling**: If the instruction is a store or atomic,
+4. **Store commit signaling**: If the instruction is a store or atomic,
    `committedStores[tid]` is set to `true` (cleared at the start of each tick).
 
    gem5 source: [commit.cc:1287-1288](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1287-L1288).
 
-6. **`doneSeqNum` broadcast**: `toIEW->commitInfo[tid].doneSeqNum` is set to
+5. **`doneSeqNum` broadcast**: `toIEW->commitInfo[tid].doneSeqNum` is set to
    the instruction's seqNum. This is broadcast on the backward bus as
    `bc_done_seqnum[tid]`.
 
    gem5 source: [commit.cc:1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013).
 
-7. **squashAfter check**: If the instruction has `isSquashAfter()` flag,
-   `squashAfter(tid, head_inst)` is called — see Section 2.6.
+6. **Misc register update**: `head_inst->updateMiscRegs()` writes misc
+   (control) register values to the `ThreadContext` CSR file.
 
-   gem5 source: [commit.cc:1042-1043](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1042-L1043).
+   gem5 source: [commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025).
 
-8. **PC advance**: `head_inst->staticInst->advancePC(*pc[tid])` updates the
+7. **PC advance**: `head_inst->staticInst->advancePC(*pc[tid])` updates the
    per-thread commit PC.
 
    gem5 source: [commit.cc:1035](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1035).
+
+8. **squashAfter check**: If the instruction has `isSquashAfter()` flag,
+   `squashAfter(tid, head_inst)` is called — see Section 2.6.
+
+   gem5 source: [commit.cc:1042-1043](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1042-L1043).
 
 ### 2.4 Squash Initiation
 
@@ -225,15 +230,16 @@ gem5 source: [commit.cc:786-788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L786-
 3. `youngestSeqNum[tid] = squashed_inst`.
 4. `rob->squash(squashed_inst, tid)` — removes all younger entries.
 5. `doneSeqNum`, `squash`, `robSquashing` signals are set on the backward bus.
-6. For **branch mispredicts** (`fromIEW->mispredictInst[tid] != null`):
+6. `toIEW->commitInfo[tid].squashInst` is set to the instruction found at
+   `rob->findInst(tid, squashed_inst)` — **unconditional**, set for both
+   branch mispredicts and memory violations
+   ([commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)).
+7. For **branch mispredicts** (`fromIEW->mispredictInst[tid] != null`):
    - `toIEW->commitInfo[tid].mispredictInst` is set (carries branch info to
      BAC for predictor update — see `bc_mispredict_inst` on backward bus).
    - `toIEW->commitInfo[tid].branchTaken` is set.
    - If unconditional control, `branchTaken` is forced to `true`.
    - `stats.branchMispredicts++`.
-7. For **memory violations** (`fromIEW->mispredictInst[tid] == null`):
-   - `toIEW->commitInfo[tid].squashInst` is set to the instruction found at
-     `rob->findInst(tid, squashed_inst)`.
 8. `toIEW->commitInfo[tid].pc` is set to `fromIEW->pc[tid]` (corrected PC).
 9. `commitStatus[tid]` transitions to `ROBSquashing`.
 
@@ -484,7 +490,7 @@ Section 4 for timing rationale.
 |--------|-------|-----------|--------|-------------|-------------|
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit → Fetch/BAC | Combinational | Corrected next PC after mispredict/squash | `CommitComm.pc` at [commit.cc:534,844](file:///home/cp/gem5/src/cpu/o3/commit.cc#L534) |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit → Fetch/BAC | Combinational | Mispredicting branch instruction (non-null = branch mispredict; mispredicting instruction **excluded** from squash). Only branch-specific fields needed — narrower than `DynInstWidth`. | `CommitComm.mispredictInst` at [commit.cc:831-832](file:///home/cp/gem5/src/cpu/o3/commit.cc#L831-L832) |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Non-mispredict squash instruction (trap, TC write, squashAfter — squashing instruction **included** in squash). Only minimal identification fields needed. | `CommitComm.squashInst` at [commit.cc:532,581,836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L836) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set to `rob->findInst(tid, squashed_inst)` for **all IEW-originated squashes** (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). For branch mispredicts, `bc_mispredict_inst` carries the branch info; `bc_squash_inst` is still written but redundant. Only minimal identification fields needed. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → Fetch/BAC, IEW | Combinational | Latest retired/squashed seqNum. Consumed by Fetch (BAC for BPU training) and IEW. | `CommitComm.doneSeqNum` at [commit.cc:521,823,1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit → Fetch/BAC | Combinational | Branch actually taken. Only meaningful with branch mispredict squash. | `CommitComm.branchTaken` at [commit.cc:833-834](file:///home/cp/gem5/src/cpu/o3/commit.cc#L833-L834) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit → Fetch/BAC | Combinational | Interrupt is pending | `CommitComm.interruptPending` at [commit.cc:742](file:///home/cp/gem5/src/cpu/o3/commit.cc#L742) |
@@ -633,7 +639,7 @@ When `!squash_in_progress[tid]`:
 | State | Description | gem5 Source |
 |-------|-------------|-------------|
 | **Running** | Normal operation. Commit attempts to retire instructions each cycle. | `Running` at [commit.hh:106](file:///home/cp/gem5/src/cpu/o3/commit.hh#L106) |
-| **Idle** | No instructions are ready to commit in the ROB. Transitions to Running when ROB head becomes ready. | `Idle` at [commit.hh:107](file:///home/cp/gem5/src/cpu/o3/commit.hh#L107) |
+| **Idle** | Initial/reset state. Transitions to `Running` when an ROB squash completes. The commit loop breaks when ROB head is not ready without changing `commitStatus` — the `Idle`/`Running` distinction is primarily used for statistics tracking. | `Idle` at [commit.hh:107](file:///home/cp/gem5/src/cpu/o3/commit.hh#L107) |
 | **ROBSquashing** | ROB is actively squashing younger instructions. No commits allowed. Transitions to Running when `rob->isDoneSquashing(tid)` returns true. During this state, `rob->doSquash(tid)` is called each cycle and `robSquashing` is broadcast. | `ROBSquashing` at [commit.cc:615-626](file:///home/cp/gem5/src/cpu/o3/commit.cc#L615-L626) |
 | **TrapPending** | A trap is being processed. The pipeline is squashed. Commit waits for the trap event to fire (after `trapLatency` cycles). Transitions back via `processTrapEvent()` which sets `trapSquash`. | `TrapPending` at [commit.hh:109](file:///home/cp/gem5/src/cpu/o3/commit.hh#L109) |
 | **FetchTrapPending** | Similar to TrapPending but for fetch-originated traps. Used for exiting threads. | `FetchTrapPending` at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) |
@@ -643,8 +649,7 @@ When `!squash_in_progress[tid]`:
 
 | From | To | Condition |
 |------|----|-----------|
-| Running → Idle | No instructions ready to commit (`!rob->isHeadReady(tid)` or `rob->isEmpty(tid)`) |
-| Idle → Running | ROB head becomes ready |
+| Idle → Running | ROB squash completes (`rob->isDoneSquashing(tid)` returns true in `tick()` — [commit.cc:617-618](file:///home/cp/gem5/src/cpu/o3/commit.cc#L617-L618)) |
 | Running → ROBSquashing | IEW squash (`fromIEW->squash[tid]`), trap squash, TC squash, or squashFromSquashAfter |
 | Running → TrapPending | Fault handled on committing instruction |
 | Running → SquashAfterPending | `squashAfter()` called during `commitInsts()` |
@@ -750,19 +755,13 @@ from the backward bus (which Commit itself produces).
 
 Reference: Section 3.3.14 three-phase protocol.
 
-### 7.4 squashAfter Mechanism Differences
+### 7.4 squashAfter Mechanism
 
 The `squashAfter` two-phase mechanism is functionally identical between gem5
-and this spec. The key difference is in the **triggering context**:
-
-- In gem5, `squashAfter` is triggered by `isSquashAfter()` flag, drain pending
-  state, and quiesce live-lock avoidance — all within `commitInsts()`.
-- In this spec, the same triggers apply, but the Phase 2 squash from
-  `squashFromSquashAfter()` must also account for the `squashAfterInst` being
-  passed to the backward bus as `bc_squash_inst` for frontend re-steer.
-
-Reference: Section 6.1.1, `squashAfter()` at
-[commit.cc:589-597](file:///home/cp/gem5/src/cpu/o3/commit.cc#L589-L597).
+and this spec — see Section 2.6 for the full description, including triggering
+contexts (`isSquashAfter()`, drain pending, quiesce live-lock avoidance),
+the two-phase protocol, and the `squashAfterInst` → `bc_squash_inst` path for
+frontend re-steer.
 
 ### 7.5 getInsts / markCompletedInsts Superseded
 

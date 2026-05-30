@@ -136,11 +136,12 @@ The Scoreboard's `setReg()` is **not** called directly by the writeback stage fo
 
 ```
 // In writeback logic (IEW stage):
-if inst.numPinnedWritesToComplete == 0:
-    wb_sb_set_req_valid   ← 1
-    wb_sb_set_phys_reg    ← inst.physDestReg
-else:
-    wb_sb_set_req_valid   ← 0    // suppress — more pinned writes pending
+for each dest_reg_idx in 0..inst.numDestRegs()-1:
+    if inst.renamedDestIdx(dest_reg_idx).numPinnedWritesToComplete == 0:
+        wb_sb_set_req_valid   ← 1
+        wb_sb_set_phys_reg    ← inst.renamedDestIdx(dest_reg_idx)
+    else:
+        wb_sb_set_req_valid   ← 0    // suppress — more pinned writes pending
 ```
 
 **Pinned writes** are used for multi-register destination instructions (e.g., ARM `LDP` producing two destination registers across two micro-ops). The `numPinnedWritesToComplete` counter is decremented by the IQ's `wakeDependents()` logic on each writeback event; the Scoreboard is updated only when the counter reaches zero (the last pinned write).
@@ -166,19 +167,19 @@ The Scoreboard has **three** write sources that share the single-port storage ar
 | Priority | Source | Operation | Signal | Origin |
 |----------|--------|-----------|--------|--------|
 | 1 (highest) | Rename squash recovery | `setReg` (set ready) | `sb_set_req_valid` / `sb_set_phys_reg` | Section 3.3.3 of parent spec |
-| 2 | Writeback | `setReg` (set ready) | `wb_sb_set_req_valid` / `wb_sb_set_phys_reg` | Section 3.3.10 of parent spec |
-| 3 (lowest) | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid` / `sb_unset_phys_reg` | Section 3.3.3 of parent spec |
+| 2 | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid` / `sb_unset_phys_reg` | Section 3.3.3 of parent spec |
+| 3 (lowest) | Writeback | `setReg` (set ready) | `wb_sb_set_req_valid` / `wb_sb_set_phys_reg` | Section 3.3.10 of parent spec |
 
 #### 2.5.2 Arbitration Rules
 
-**Squash recovery vs. Writeback (priority 1 vs. 2):**
+**Squash recovery vs. Writeback (priority 1 vs. 3):**
 When both target the same entry in the same cycle, squash recovery wins. During a squash, recovery `setReg` calls restore correct architectural state; a concurrent writeback `setReg` from a squashed instruction would be stale and incorrect. In gem5 this priority is implicit — squash recovery runs in Rename before writeback processing in IEW within the same tick — but a hardware implementation with parallel pipelines must make it explicit.
 
-**Squash recovery vs. Rename allocation (priority 1 vs. 3):**
+**Squash recovery vs. Rename allocation (priority 1 vs. 2):**
 When a squash redirects Rename while new destinations are being allocated, the same register could be both allocated (`unsetReg`) and squash-recovered (`setReg`) in the same cycle. Squash recovery must win: the squashed allocation is being rolled back. This is an edge case — in practice, Rename stalls during squash recovery — but the arbitration must handle it correctly.
 
-**Writeback vs. Rename allocation (priority 2 vs. 3):**
-These operations target different bits semantically (`setReg` = set ready, `unsetReg` = set busy) and in normal operation do not conflict (Writeback sets a register that was allocated in an earlier cycle). However, if a register is both being written back and re-allocated in the same cycle (possible with rename width > 1 and writeback occurring simultaneously), the `unsetReg` (new allocation) must take priority: the new producer's result is not yet available, so the register must be busy. This conflict is rare but the hardware must resolve it by favoring `unsetReg`.
+**Rename allocation vs. Writeback (priority 2 vs. 3):**
+These operations target different bits semantically (`unsetReg` = set busy, `setReg` = set ready) and in normal operation do not conflict (Writeback sets a register that was allocated in an earlier cycle). However, if a register is both being written back and re-allocated in the same cycle (possible with rename width > 1 and writeback occurring simultaneously), the `unsetReg` (new allocation) must take priority: the new producer's result is not yet available, so the register must be busy. This conflict is rare but the hardware must resolve it by favoring `unsetReg`.
 
 #### 2.5.3 Arbitration Pseudocode
 
@@ -187,10 +188,10 @@ These operations target different bits semantically (`setReg` = set ready, `unse
 for each entry e in 0..NumPhysRegs-1:
     if squash_set[e]:           // priority 1
         regScoreBoard[e] ← true
-    elif wb_set[e] and not squash_set[e]:   // priority 2
-        regScoreBoard[e] ← true
-    elif unset[e]:              // priority 3
+    elif unset[e]:              // priority 2
         regScoreBoard[e] ← false
+    elif wb_set[e]:             // priority 3
+        regScoreBoard[e] ← true
     // else: no write, retain current value
 ```
 
@@ -310,9 +311,9 @@ query_phys_reg ─┤──► [isAlwaysReady bypass?] ──► ready
 
 ### 4.2 Write Path (Registered)
 
-All `setReg` / `unsetReg` operations take effect on the next read — the storage is a register array with write-before-read semantics (write in cycle N, read sees updated value in cycle N). In gem5 this is implicit from the TimeBuffer ordering.
+All `setReg` / `unsetReg` operations take effect at the end of the cycle — the storage uses read-before-write (RBW) semantics, so a read in cycle N sees the value from the end of cycle N-1, not any writes asserted in cycle N by a different pipeline stage. In gem5 this RBW ordering is implicit from the TimeBuffer scheduling: Rename reads the Scoreboard before IEW writes to it within the same tick, so Rename naturally sees the pre-tick value.
 
-**Write port latency:** One cycle from write assertion to read visibility.
+**Write port latency:** One cycle from write assertion to cross-stage read visibility. Same-stage forwarding (e.g., squash recovery write visible to subsequent Rename read within the same cycle) requires a separate bypass path — see Section 4.4.
 
 ### 4.3 Write-Port Arbitration Timing
 
@@ -328,9 +329,11 @@ In gem5's tick-based model, all three execute in the same tick, with squash reco
 
 ### 4.4 Single-Cycle Write-Read Hazard
 
-If a register is written (`setReg` or `unsetReg`) in cycle N and queried (`getReg`) in cycle N, the read must see the **old** value (not the new write). This is consistent with the pipeline model: Rename reads the Scoreboard for instruction I's sources before Writeback sets the result for instruction I's producer in the same cycle (the producer completed in a previous cycle's execution, but writeback and rename happen in the same pipeline tick with rename reading first).
+If a register is written (`setReg` or `unsetReg`) in cycle N and queried (`getReg`) in cycle N by a **different pipeline stage**, the read must see the **old** value (not the new write). This is consistent with the pipeline model: Rename reads the Scoreboard for instruction I's sources before Writeback sets the result for instruction I's producer in the same cycle (the producer completed in a previous cycle's execution, but writeback and rename happen in the same pipeline tick with rename reading first).
 
 In hardware, this is naturally satisfied if the read occurs in the first phase of the cycle and the write in the second phase, or if the storage uses read-before-write (RBW) semantics for same-cycle conflicts.
+
+**Same-stage forwarding exception:** When squash recovery writes to the Scoreboard in `Rename::doSquash()` and Rename subsequently reads the Scoreboard in `renameSrcRegs()` within the same cycle, the read **must** see the squash recovery write — the recovered readiness state is the correct architectural state for the instructions being renamed after the squash. In gem5, this is naturally satisfied because `doSquash()` executes before `renameSrcRegs()` within the same tick. In hardware, this requires a same-cycle bypass path from the squash recovery write port to the Rename read port, or equivalently, the squash recovery write must be applied in an earlier phase of the clock than the Rename read.
 
 ---
 

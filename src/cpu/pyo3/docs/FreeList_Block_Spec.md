@@ -68,16 +68,16 @@ This spec defines two distinct reclamation paths, both driven by Commit:
 
 #### 2.4.1 Commit-Time Reclamation (Immediate)
 
-When an instruction commits, its `prevPhysReg` (the old mapping now superseded by the committed `newPhysReg`) is immediately freed to the FreeList via:
+When an instruction commits, its `prevPhysReg` (the old mapping now superseded by the committed `newPhysReg`) is freed to the FreeList via:
 
 ```
 cmt_fl_free_req_valid ← 1
 cmt_fl_free_phys_reg  ← committed_inst.prevPhysReg[d]
 ```
 
-for each destination register `d` of the committing instruction. This is safe because no younger instruction can reference the old mapping after commit — the new mapping is now architecturally committed.
+for each destination register `d` of the committing instruction, **only when `newPhysReg[d] != prevPhysReg[d]`**. This guard skips misc/zero registers where no actual rename occurred (the new mapping equals the old one). This is safe because no younger instruction can reference the old mapping after commit — the new mapping is now architecturally committed.
 
-**Source in gem5:** `Rename::removeFromHistory()` at [rename.cc:1030](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1030), which calls `freeList->addReg(hb_it->prevPhysReg)`. In this spec, Commit performs this directly, bypassing the Rename history buffer.
+**Source in gem5:** `Rename::removeFromHistory()` at [rename.cc:1030](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1030), which calls `freeList->addReg(hb_it->prevPhysReg)`. The guard is at [rename.cc:1029](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1029). In this spec, Commit performs this directly, bypassing the Rename history buffer.
 
 #### 2.4.2 Squash-Time Reclamation (Delayed via `freeingInProgress`)
 
@@ -128,15 +128,31 @@ The guard `new_phys_reg != prev_phys_reg` skips misc/zero registers where no act
 
 ### 2.7 Commit-Time Old Mapping Reclamation
 
-At commit time, the ROB provides `prevPhysReg` for each destination register. Commit issues reclamation for each:
+At commit time, the ROB provides `prevPhysReg` and `newPhysReg` for each destination register. Commit issues reclamation for each, guarded by the same `newPhysReg != prevPhysReg` check as Section 2.4.1:
 
 ```
 for d in 0..committed_inst.num_dests-1:
-    cmt_fl_free_req_valid  ← 1
-    cmt_fl_free_phys_reg   ← committed_inst.prevPhysReg[d]
+    if committed_inst.newPhysReg[d] != committed_inst.prevPhysReg[d]:
+        cmt_fl_free_req_valid  ← 1
+        cmt_fl_free_phys_reg   ← committed_inst.prevPhysReg[d]
 ```
 
+Source: guard at [rename.cc:1029](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1029), `freeList->addReg()` at [rename.cc:1030](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1030).
+
 This happens in the same cycle as commit — the reclamation is combinational and visible to Rename in the next cycle.
+
+### 2.8 Initialization
+
+At construction, the `UnifiedFreeList` constructor delegates to `PhysRegFile::initFreeList()` ([regfile.cc:145](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L145)), which bulk-adds **all** physical registers into the per-class free lists:
+
+```
+for each class c in {Int, Float, Vec, VecElem, VecPred, Mat, CC}:
+    freeLists[c].pushAll(physRegFile.regIds[c])
+```
+
+Source: [free_list.cc:49](file:///home/cp/gem5/src/cpu/o3/free_list.cc#L49) (`regFile->initFreeList(this)` in `UnifiedFreeList` constructor).
+
+At boot, every physical register in every renameable class is in the free list. The architectural mappings (e.g., `r0` → `phys_int_0`) are established by the rename map initialization and consume registers from the free list during the first rename pass — the free list itself has no knowledge of reserved registers.
 
 ---
 
@@ -165,7 +181,7 @@ All interfaces are defined in the parent spec. This section consolidates and ann
 
 - **Allocation:** `freeList->getReg(reg_class)` → returns `phys_reg`
   Source: [free_list.hh:L162](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L162) (`UnifiedFreeList::getReg(RegClassType)`)
-  The hardware interface uses the unified form with explicit class selection. In gem5's software implementation, `SimpleRenameMap::rename()` calls the per-class `SimpleFreeList::getReg()` without an explicit parameter.
+  The hardware interface uses the unified form with explicit class selection. In gem5's software implementation, `SimpleRenameMap::rename()` calls the per-class [SimpleFreeList::getReg()](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L95) without an explicit parameter (the class is implicit from the per-class rename map instance).
 
 ### 3.2 Commit → FreeList (Section 3.3.14 of Parent Spec)
 
@@ -234,7 +250,7 @@ The `freeingInProgress` buffer is populated by Rename during the ROB squash walk
 | ROB squash walk completes (`rob_squash_walk_done`) | N | Walk phase ends |
 | `bc_rob_squashing[tid]` deasserted | N or N+1 | Commit clears internal squash flag |
 | Drain begins: Commit pops `freeingInProgress[tid]` entries | N+1 | Issue `cmt_fl_free_req` for each entry |
-| Drain rate | Up to `MaxDestRegs` entries per cycle | One commit-group's worth per cycle |
+| Drain rate | Up to `MaxDestRegs` entries per cycle (HW recommendation) | In gem5, all entries are drained in a single pass ([rename.cc:1371-1377](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1371-L1377)). This spec recommends `MaxDestRegs` per cycle for hardware to bound the Commit→FreeList write port width. |
 | All entries drained | N+1+D where D = ⌈entries / MaxDestRegs⌉ | Worst case: full ROB squash, `ROBSize × MaxDestRegs` entries |
 
 ### 4.4 Timing Summary Table
@@ -343,6 +359,10 @@ freeingInProgress[MaxThreads]:
 |--------|------|-----------|
 | `getReg()` call | `SimpleRenameMap::rename()` calls per-class `SimpleFreeList::getReg()` (no class parameter — implicit from the per-class rename map instance) | `UnifiedFreeList::getReg(RegClassType)` with explicit class selector on the wire (`fl_alloc_reg_class`) |
 | `addReg()` dispatch | `UnifiedFreeList::addReg(PhysRegIdPtr)` at [free_list.hh:173](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L173) dispatches by `classValue()` | Same — class derived from `cmt_fl_free_phys_reg.classValue()` |
+
+### 7.5 Removal of Rename → FreeList Free Path Signals
+
+The parent spec (Section 3.3.2) defines `fl_free_req_valid` and `fl_free_phys_reg` as Rename → FreeList signals for register reclamation, and maps them to `freeList->addReg()` called by Rename's `removeFromHistory()`. This block spec **removes** those signals entirely. All register reclamation flows through the Commit → FreeList interface (`cmt_fl_free_req_valid` / `cmt_fl_free_phys_reg`), consolidating the free path in one block. See Sections 2.4, 2.7, and 7.1.
 
 ---
 

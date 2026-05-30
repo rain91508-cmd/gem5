@@ -103,9 +103,11 @@ On construction, the PhysRegFile:
    - `index()`: index within the class sub-file
    - `flatIndex()`: monotonically increasing flat index across all classes
    (Int → Float → Vec → VecElem → VecPred → Mat → CC → Misc)
-3. Calls `initFreeList()` ([regfile.cc:144-194](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L144-L194))
+3. After construction, the CPU calls `initFreeList()`
+   ([regfile.cc:144-194](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L144-L194))
    to populate the `UnifiedFreeList` with all `PhysRegId` entries from
-   renameable classes (all except Misc).
+   renameable classes (all except Misc). Note: `initFreeList()` is a separate
+   public method, not part of the constructor.
 
 The flat index assignment order is:
 ```
@@ -147,10 +149,10 @@ For wide registers (Vec, VecPred, Mat), `DataWidth` may be extended to
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `rf_write_req_valid` | 1 | Writeback → PhysRegFile | Write request valid |
-| `rf_write_phys_reg` | PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register |
-| `rf_write_data` | DataWidth | Writeback → PhysRegFile | Data to write |
-| `rf_write_reg_class` | RegClassWidth | Writeback → PhysRegFile | Register class (for multi-class RF dispatch) |
+| `rf_write_req_valid[WritebackWidth]` | WritebackWidth × 1 | Writeback → PhysRegFile | Per-writeback-slot write request valid |
+| `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register per slot |
+| `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | Writeback → PhysRegFile | Data to write per slot |
+| `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | Writeback → PhysRegFile | Register class per slot (for multi-class RF dispatch) |
 
 **gem5 mapping:**
 - `cpu->getReg(phys_reg)` → `rf_read_req` + `rf_read_data`
@@ -164,7 +166,7 @@ For wide registers that use multi-beat transfer:
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `rf_write_wide_valid` | 1 | Writeback → PhysRegFile | Wide write in progress |
+| `rf_write_wide_valid` | 1 | Writeback → PhysRegFile | Wide write in progress (one wide write at a time) |
 | `rf_write_wide_beat` | log2(WideBeats) | Writeback → PhysRegFile | Beat index (0 to WideBeats-1) |
 | `rf_write_wide_data` | DataWidth | Writeback → PhysRegFile | Beat data |
 | `rf_write_wide_last` | 1 | Writeback → PhysRegFile | Last beat indicator |
@@ -359,13 +361,13 @@ require timing-driven pipelining.
 
 | Parameter | Description | Typical Value | Derived From |
 |-----------|-------------|---------------|--------------|
-| `NumPhysIntRegs` | Physical integer registers | 128–256 | Top-level spec `NumPhysRegs` per class |
-| `NumPhysFloatRegs` | Physical floating-point registers | 128–256 | Top-level spec `NumPhysRegs` per class |
-| `NumPhysVecRegs` | Physical vector registers | 64–128 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysIntRegs` | Physical integer registers | 256–512 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysFloatRegs` | Physical floating-point registers | 256–512 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysVecRegs` | Physical vector registers | 128–256 | Top-level spec `NumPhysRegs` per class |
 | `NumPhysVecElemRegs` | Physical vector-element registers | `NumPhysVecRegs × ElemsPerVec` | Derived (Section 2.2) |
-| `NumPhysVecPredRegs` | Physical predicate registers | 64–128 | Top-level spec `NumPhysRegs` per class |
-| `NumPhysMatRegs` | Physical matrix registers | 16–64 | Top-level spec `NumPhysRegs` per class |
-| `NumPhysCCRegs` | Physical condition-code registers | 64–128 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysVecPredRegs` | Physical predicate registers | 128–256 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysMatRegs` | Physical matrix registers | 64–128 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysCCRegs` | Physical condition-code registers | 128–256 | Top-level spec `NumPhysRegs` per class |
 | `NumMiscRegs` | Miscellaneous (CSR) registers (ISA-defined) | 256–1024 | ISA-specific; no data in PhysRegFile |
 | `IntDataWidth` | Integer register data width | 64 | Arch-width `RegVal` |
 | `FltDataWidth` | Float register data width | 64 | Arch-width `RegVal` |
@@ -440,8 +442,11 @@ independently via the class selector.
 
 ### 8.4 gem5's `setReg(InvalidRegClass)` No-Op
 
-**gem5 behavior:** `setReg()` silently ignores writes to `InvalidRegClass`
-([regfile.cc:269-270](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L269-L270)).
+**gem5 behavior:** `setReg(PhysRegIdPtr, RegVal)` silently ignores writes
+to `InvalidRegClass`
+([regfile.hh:269-270](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L269-L270));
+however, the `setReg(PhysRegIdPtr, const void*)` overload does **not**
+handle `InvalidRegClass` and would panic if called with that class.
 A hardware implementation should gate `rf_write_req_valid` at the source
 (writeback stage) so that invalid-class writes are never asserted, rather
 than relying on a no-op path inside the PhysRegFile.

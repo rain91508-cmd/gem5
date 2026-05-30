@@ -138,7 +138,7 @@ consumption by Fetch and BAC:
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchMispredict` | Decode-detected branch mispredict flag. BAC uses for branch predictor recovery at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347). |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchTaken` | Branch actually taken flag. BAC uses for branch predictor update at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351). |
 | `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Output | BAC | `DecodeComm.doneSeqNum` | SeqNum of the decode-squashed instruction. BAC uses to squash BP state at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349). |
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch, Decode (self-read) | `DecodeComm.nextPC` | Corrected PC from mispredict. A single wire fanned to BAC (redirect), Fetch (PC update), and Decode itself. |
+| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeBlock` | Backpressure: tells Fetch to stop sending instructions for `tid`. |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeUnblock` | Resume: tells Fetch to resume sending instructions for `tid`. |
 
@@ -148,12 +148,6 @@ consumption by Fetch and BAC:
 > `DecodeComm.controlMispredict` is also written but only consumed through
 > the `mispredictInst` null-check path; the squash instruction itself carries
 > all necessary information.
-
-### 4.6 Backward Bus — Other Consumed Signals
-
-| Signal | Width | Source | gem5 Origin | Usage |
-|--------|-------|--------|-------------|-------|
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (self) | `DecodeComm.nextPC` | Decode reads its own `nextPC` output (used in `squash()` at [decode.cc:322](file:///home/cp/gem5/src/cpu/o3/decode.cc#L322)). |
 
 ---
 
@@ -179,19 +173,28 @@ if bc_rename_unblock[tid]:
 
 The only stall source is Rename. No other stage can stall Decode directly
 ([decode.cc:244-255](file:///home/cp/gem5/src/cpu/o3/decode.cc#L244-L255)).
+The pseudocode above corresponds to `readStallSignals()`
+at [decode.cc:492-503](file:///home/cp/gem5/src/cpu/o3/decode.cc#L492-L503).
 
 ### 5.3 Squash-from-Commit Processing
 
 When `bc_decode_squash[tid]` is asserted (Commit signals a squash), Decode
 enters `Squashing` state for that thread:
 
-1. Assert `bc_decode_unblock_to_fetch[tid]` if currently Blocked/Unblocking
-   (to prevent Fetch deadlock).
+1. Clear backpressure if currently Blocked/Unblocking (to prevent Fetch
+   deadlock). In FullSystem mode, assert `bc_decode_unblock_to_fetch[tid]`
+   unconditionally. In SE (syscall emulation) mode, if a pending
+   `bc_decode_block_to_fetch[tid]` is already set on the same cycle, clear
+   it instead of asserting unblock (to avoid simultaneous block+unblock)
+   ([decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386)).
 2. Set `decodeStatus[tid] = Squashing`.
 3. Mark all instructions in the current fetch bundle belonging to `tid` as
    squashed (`setSquashed()`).
 4. Drain both `insts[tid]` and `skidBuffer[tid]`.
-5. Call `cpu->removeInstsUntil(squash_seq_num, tid)` to squash pipeline state.
+
+> **Note:** Unlike the decode-initiated squash path (Section 5.5),
+> `squash(tid)` does **not** call `cpu->removeInstsUntil()` — the Commit
+> stage itself handles pipeline cleanup when it signals the squash.
 
 This is the `squash(tid)` overload at [decode.cc:368-413](file:///home/cp/gem5/src/cpu/o3/decode.cc#L368-L413).
 
@@ -241,14 +244,12 @@ at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) exec
 
 1. **Signal to frontend** via backward bus:
    - `bc_decode_squash_to_fetch[tid] = true`
-   - `bc_decode_squash_inst_to_fetch[tid] = inst`
-   - `bc_decode_branch_mispredict_to_fetch[tid] = true` (only for target
-     mispredicts, not control mispredicts — but the signal is always set
-     because the squash itself implies a branch issue)
+   - `bc_decode_squash_inst_to_fetch[tid] = inst` (used by BAC for
+     `squashFromDecode` and by Fetch for PC redirect)
+   - `bc_decode_branch_mispredict_to_fetch[tid] = true`
    - `bc_decode_branch_taken_to_fetch[tid] = inst.readPredTaken() || inst.isUncondCtrl()`
    - `bc_decode_done_seqnum_to_fetch[tid] = inst.seqNum`
    - `bc_decode_next_pc[tid] = inst.branchTarget()`
-   - `bc_decode_squash_inst_to_fetch[tid] = inst` (for BAC `squashFromDecode`)
 
 2. **Clear backpressure** — if `Blocked` or `Unblocking`, assert
    `bc_decode_unblock_to_fetch[tid]` to prevent Fetch deadlock.
@@ -270,7 +271,7 @@ downstream stages.
 | Event | Action |
 |-------|--------|
 | `block(tid)` called | All remaining instructions in `insts[tid]` are moved to `skidBuffer[tid]` via `skidInsert(tid)`. Assert `bc_decode_block_to_fetch[tid]` (unless already Blocked). |
-| `Unblocking` state entered | Instructions are drained from `skidBuffer[tid]` instead of `insts[tid]`. New arrivals from Fetch are added to `skidBuffer[tid]` (not `insts[tid]`). |
+| `Unblocking` state entered | Instructions are drained from `skidBuffer[tid]` instead of `insts[tid]`. New arrivals from Fetch land in `insts[tid]` via `sortInsts()` and are immediately moved to `skidBuffer[tid]` via `skidInsert(tid)` ([decode.cc:625-628](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625-L628)). |
 | Skid buffer fully drained | Assert `bc_decode_unblock_to_fetch[tid]`. Transition `Unblocking → Running`. |
 | `Squashing` | Both `insts[tid]` and `skidBuffer[tid]` are unconditionally drained. |
 

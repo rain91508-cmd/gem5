@@ -173,8 +173,11 @@ outstanding miss** constraint enforced by the global `cacheBlocked` flag:
    - When the I-cache port signals a retry, the saved `retryPkt` is
      re-sent. On success, `cacheBlocked` is cleared and the thread
      transitions from `IcacheWaitRetry` to `IcacheWaitResponse`.
-   - If a trap is pending for the retrying thread, the retry packet is
-     discarded instead.
+   - If a trap is pending for the retrying thread (`TrapPending` state),
+     the retry packet is discarded and `cacheBlocked` is cleared.
+   - If the retry packet was already deleted by `doSquash()` during a
+     squash (`retryPkt == NULL` when the retry fires), `cacheBlocked`
+     is cleared and the retry is silently consumed.
 
 **Key constraint:** Only one I-cache miss can be in flight at any time across
 all threads. This is enforced by the `cacheBlocked` flag — while a miss is
@@ -360,9 +363,13 @@ void Fetch::bacResteer(const PCStateBase &new_pc, ThreadID tid)
 ```
 
 This method:
-1. Sets `FetchComm.squash[tid] = true` on the backward time buffer
+1. Sets `toBAC->fetchInfo[tid].squash = true` on the backward time buffer
    (wire index 0, same-cycle delivery to BAC — no delay).
-2. Writes the corrected `nextPC` to `FetchComm.nextPC[tid]`.
+   Maps to the top-level spec signal `bc_fetch_squash[MaxThreads]`
+   (Section 3.2.1).
+2. Writes the corrected `nextPC` to `toBAC->fetchInfo[tid].nextPC`.
+   Maps to the top-level spec signal `bc_fetch_next_pc[MaxThreads]`
+   (Section 3.2.1).
 3. Invalidates the FTQ for this thread, flushing stale fetch targets.
 
 **Trigger conditions:**
@@ -428,7 +435,11 @@ Fetch handles squashes from two sources:
 4. Reset `decoder[tid]`.
 5. If in `IcacheWaitResponse` or `ItlbWait`, null out `memReq[tid]` (the
    outstanding miss will be silently discarded when it returns).
-6. If `retryTid == tid`, delete `retryPkt` and clear the retry state.
+6. If `retryTid == tid`, delete `retryPkt` and clear `retryTid` to
+   `InvalidThreadID`. **Note:** `cacheBlocked` is **not** cleared here — it
+   remains set until `recvReqRetry()` fires and finds `retryPkt == NULL`
+   (at which point it clears `cacheBlocked`). This ensures the I-cache
+   port remains quiescent until the retry callback arrives.
 7. Set `fetchStatus[tid] = Squashing`.
 8. Clear `fetchQueue[tid]`.
 9. Set `delayedCommit[tid] = true` (conservative — prevents interrupt
@@ -454,7 +465,8 @@ buffer is exhausted:
   `fetchCacheLine()`).
 - The pipelined access is suppressed if the thread is in `IcacheWaitResponse`,
   `ItlbWait`, `FtqWait`, `IcacheWaitRetry`, or `QuiescePending`, or if
-  there is a pending macro-op (`curMacroop`).
+  there is a pending macro-op (`curMacroop`), or if the current PC is in
+  micro-op ROM (`isRomMicroPC(this_pc.microPC())`).
 
 ### 2.13 Fault Handling
 
@@ -611,29 +623,40 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 3. **Commit trap pending** — sets `fetchStatus[tid] = TrapPending`. Returns.
 4. **Decode squash** — triggers `squashFromDecode()` unless already
    squashing. Returns.
-5. **Drain stall check** — if `checkStall(tid)` and not in an I-cache/ITLB
-   wait state, transitions to `Blocked`.
+5. **Drain stall check** — if `checkStall(tid)` and the thread is not in
+   `IcacheWaitResponse`, `IcacheWaitRetry`, `ItlbWait`, `FtqWait`, or
+   `QuiescePending`, transitions to `Blocked`.
 6. **Blocked/Squashing → Running** — if no squash/block signal, transitions
    to `Running` (or `FtqWait` if FTQ is empty in decoupled mode).
 7. **FtqWait → Running** — if FTQ becomes non-empty.
 
-### 3.7 BPU Placeholder Signals
+### 3.7 BPU Placeholder Signals (BAC → BPU)
 
-Fetch uses the following signals to interact with the BPU for non-branch
-instruction history management:
+> **Note:** These signals are produced by **BAC** (not Fetch) and consumed by
+> the BPU. They are listed here because they are triggered indirectly by
+> Fetch via `bac->updatePC()` during the instruction extraction loop. The
+> BAC block spec (Section 3.4) is authoritative for these signals.
+
+BAC uses the following signals to interact with the BPU for branch history
+management when a branch instruction was **not detected by the BTB**
+(BTB miss path in `BAC::updatePreDecode()`):
 
 | Signal | Width | Direction | Description | gem5 Method |
 |--------|-------|-----------|-------------|-------------|
-| `bpu_placeholder_valid` | 1 | Fetch→BPU | Allocate a placeholder history entry for a non-branch instruction | `branchPlaceholder(tid, pc, uncond, bpHistory)` at [bpred_unit.cc:618](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L618) |
-| `bpu_placeholder_pc` | AddrWidth | Fetch→BPU | PC of the non-branch instruction | `branchPlaceholder()` parameter |
-| `bpu_placeholder_is_uncond` | 1 | Fetch→BPU | Whether the instruction is unconditional control | `branchPlaceholder()` parameter |
+| `bpu_placeholder_valid` | 1 | BAC→BPU | Allocate a placeholder history entry for a BTB-miss branch | `branchPlaceholder(tid, pc, uncond, bpHistory)` at [bpred_unit.cc:618](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L618) |
+| `bpu_placeholder_pc` | AddrWidth | BAC→BPU | PC of the branch instruction | `branchPlaceholder()` parameter |
+| `bpu_placeholder_is_uncond` | 1 | BAC→BPU | Whether the instruction is unconditional control | `branchPlaceholder()` parameter |
 
 > In gem5, `bac->updatePC()` is called per instruction during the fetch loop.
-> For non-branch instructions, this internally calls
-> `bpred_unit->branchPlaceholder()` to maintain speculative history alignment.
-> A hardware implementation should model this as a per-instruction signal
-> from Fetch to the BPU to maintain history consistency, even for
-> non-branch instructions that consume history entries.
+> For branch instructions, BAC checks the BTB. If the BTB has no entry for
+> the branch (BTB miss), BAC creates a dummy `PredictorHistory` and calls
+> `bpu->branchPlaceholder()` to allocate a placeholder in the BPU's
+> speculative history, assuming the branch is not-taken. If the branch turns
+> out to be taken, the normal squash mechanism will correct the history.
+> For non-branch instructions, `bac->updatePC()` simply advances the PC
+> via `staticInst->advancePC()` without interacting with the BPU.
+> A hardware implementation should model the placeholder as a signal from
+> BAC to the BPU only on BTB-miss branches.
 
 ---
 
@@ -783,6 +806,7 @@ dead code and omitted):
 | `IcacheWaitRetry` | `recvReqRetry()` fires, request succeeds | `IcacheWaitResponse` | Re-send packet, clear `cacheBlocked` |
 | `IcacheWaitRetry` | Squash arrives | `Squashing` | Delete `retryPkt`, clear `cacheBlocked` |
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
+| `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
 | `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of fetch, data ready |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
@@ -815,7 +839,7 @@ global status. Transitions from `Inactive` to `Active` trigger
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `fetchWidth` | unsigned | 8 | Maximum number of instructions fetched per cycle per thread. Must be ≤ `MaxWidth`. |
+| `fetchWidth` | unsigned | 8 | Maximum number of instructions fetched per cycle (shared across all threads fetched that cycle via `numFetchingThreads`). Must be ≤ `MaxWidth`. |
 | `decodeWidth` | unsigned | 8 | Maximum number of instructions drained from fetchQueue to decode per cycle. |
 | `fetchQueueSize` | unsigned | 16 | Per-thread fetchQueue depth in instructions. Recommended: ≥ `2 × MaxWidth`. |
 | `fetchBufferSize` | unsigned | ≤ cacheBlkSize | Size of the fetch buffer in bytes. Must be ≤ cache line size and cache line size must be a multiple of this. |
