@@ -506,10 +506,11 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 #### 3.1.2 FTQ → Fetch: `ftq_to_fetch`
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_entries[MaxWidth]` | Struct | Array of FTQ entries (start_pc, end_pc, pred_target, is_branch, taken, hist) |
+| `ftq_entries[MaxWidth]` | Struct | **Logical array** of FTQ entries (start_pc, end_pc, pred_target, is_branch, taken, hist). In hardware, implemented as single-entry `ftq_head_entry` struct with `ftq_head_valid` (see FTQ block spec Sections 3.2, 7.7 for rationale). |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty (stall fetch for that thread) |
-| `ftq_full[MaxThreads]` | MaxThreads | FTQ is full — back-pressure signal to BAC. In gem5, BAC checks `ftq->isFull(tid)` and enters the `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). A hardware implementation must route this signal from FTQ to BAC to gate prediction output. |
+| `ftq_head_ready[MaxThreads]` | MaxThreads | Per-thread head entry is ready for consumption. This is the primary signal Fetch uses to gate FTQ reads — equivalent to `isHeadReady(tid)` in gem5. Distinct from `ftq_empty` which only indicates the queue has zero entries; `ftq_head_ready` also reflects the FTQ status (Invalid → head not ready). |
+| `ftq_full[MaxThreads]` | MaxThreads | FTQ is full — back-pressure signal. **Routed via dedicated wire from FTQ to BAC** (not through Fetch). In gem5, BAC checks `ftq->isFull(tid)` and enters the `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). A hardware implementation must route this signal from FTQ to BAC to gate prediction output. Listed here for architectural completeness; the authoritative routing is in the FTQ block spec Section 3.6. |
 
 #### 3.1.3 Fetch → Decode: `fetch_to_decode`
 *(Replaces gem5 TimeBuffer<FetchStruct>)*
@@ -779,6 +780,7 @@ with annotations showing their gem5 origin.
 | Signal | Width | Description | gem5 Origin |
 |--------|-------|-------------|-------------|
 | `bc_decode_squash[MaxThreads]` | MaxThreads | Squash signal for decode (from Commit) | `CommitComm.squash` (*D) |
+| `dr_stall_cause[MaxThreads]` | 3 bits | Encoded Decode stall reason for debug/perf monitoring (produced by Decode, not consumed for pipeline control). **Block-spec addition** — defined in Decode Block Spec Section 4.6. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked, `4` = unblocking. | *(new)* |
 
 > **Note:** Decode does **not** consume `robSquashing`; only Rename and IEW read
 > this signal. The gem5 comment at [comm.hh:208](file:///home/cp/gem5/src/cpu/o3/comm.hh#L208)
@@ -873,7 +875,7 @@ and `IewComm`/`CommitComm`):
 > the shared bus adds unnecessary arbitration complexity and timing pressure.
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal for IEW | `CommitComm.squash` (*I) |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is in squash mode | `CommitComm.robSquashing` (*I) |
-| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
+| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The `bc_` prefix is retained in this table for historical consistency with the backward bus section organization, but the preferred naming in block specs is `iew_has_stores_to_wb` (see Commit block spec Section 3.6). | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Non-speculative instruction seqNum — triggers scheduling of non-speculative instructions held in the IQ. In gem5, this signal is asserted when **(a)** no instructions have been committed yet this cycle (`inst_num == 0` — where `inst_num` counts already-committed instructions in the current `commitInsts()` loop) **and (b)** there are no stores pending writeback (`!iewStage->hasStoresToWB(tid)`), at [commit.cc:1133](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1133). Both conditions must hold: condition (a) avoids live-lock (the non-speculative instruction itself is **not** committed — it is scheduled for execution via `scheduleNonSpec()` and the `commitHead()` function returns `false`), and condition (b) ensures memory ordering correctness — non-speculative instructions must not be scheduled for execution until all prior stores have completed writeback. **Note on dual guard reuse:** The same two-condition guard (no-commits-yet-this-cycle + no-stores-pending-WB) appears at [commit.cc:1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1189), but there it gates **fault handling** (whether to process a faulting instruction's exception), not non-speculative scheduling. The guard ensures fault processing does not proceed while stores from earlier committed instructions are still in flight to the D-cache. The two uses share the same condition pattern but serve distinct purposes. | `CommitComm.nonSpecSeqNum` (*I) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly ordered load to replay (narrower than full `DynInstWidth` — see Section 3.4.6 for sub-field breakdown: `bc_sol_inst_seqnum` + `bc_sol_inst_tid` + `bc_sol_inst_pc`) | `CommitComm.strictlyOrderedLoad` (*I) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
@@ -974,20 +976,29 @@ Source: [rename_map.hh:L135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135)
 
 #### 3.3.2 Rename ↔ FreeList Interface
 
-##### Rename → FreeList (request)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fl_alloc_req_valid` | 1 | Request physical register allocation |
-| `fl_alloc_reg_class` | RegClassWidth | Register class to allocate from |
-| `fl_free_req_valid` | 1 | Return a register to free list |
-| `fl_free_phys_reg` | PhysRegIdWidth | Physical register to free |
+> **Note on signal supersession:** The `fl_free_req_valid` and `fl_free_phys_reg`
+> signals (Rename → FreeList for register reclamation) present in gem5's
+> interface are **removed** in this spec. All reclamation flows through Commit
+> via the `cmt_fl_free_req_*` interface (Section 3.3.14). See FreeList block
+> spec Section 7.5 for the full rationale.
 
-##### FreeList → Rename (response)
+##### Rename → FreeList (allocation request)
+
+Vectorized to `MaxWidth × MaxDestRegs` slots, supporting simultaneous allocation
+for all destination registers across all instructions renamed in a cycle:
+
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `fl_alloc_resp_valid` | 1 | Allocation result valid |
-| `fl_alloc_phys_reg` | PhysRegIdWidth | Allocated physical register |
-| `fl_alloc_empty` | 1 | Free list empty (allocation failed) |
+| `fl_alloc_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation request. Slot `(i, d)` = `d`-th dest of `i`-th instruction. |
+| `fl_alloc_req_reg_class[MaxWidth × MaxDestRegs]` | `RegClassWidth × MaxWidth × MaxDestRegs` | Register class to allocate from per slot |
+
+##### FreeList → Rename (allocation response)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if class is empty. |
+| `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
+| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
 
 ###### gem5 Function Call Mapping
 
@@ -1047,8 +1058,8 @@ Source: [free_list.hh:L83](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L83) (`S
 ##### Rename → Scoreboard (squash recovery set ready)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_set_req_valid` | 1 | Request to mark register as ready (squash recovery: Rename calls `scoreboard->setReg()` to restore prev phys reg readiness at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)) |
-| `sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready |
+| `sq_sb_set_req_valid` | 1 | Request to mark register as ready (squash recovery: Rename calls `scoreboard->setReg()` to restore prev phys reg readiness at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)). Vectorized to `SquashWidth × MaxDestRegs` slots in the block-level spec (see Rename block spec Section 3.5.4, Scoreboard block spec Section 3.4). |
+| `sq_sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), not `prevPhysReg`. |
 
 ###### gem5 Function Call Mapping
 
@@ -1079,16 +1090,17 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 ##### Rename → ROB (request)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rob_insert_req_valid` | 1 | Request to insert instruction (HW deviation: in gem5, Commit inserts, not Rename) |
+| `rob_insert_req_valid[InsertWidth]` | InsertWidth | Per-instruction request to insert (HW deviation: in gem5, Commit inserts, not Rename). Vectorized to `InsertWidth` (= `min(MaxWidth, RenameWidth)`) slots: `rob_insert_req_valid[i]` controls slot `i`. |
 | `rob_insert_thread` | ThreadIdWidth | Thread ID |
-| `rob_insert_inst` | DynInstWidth | Instruction to insert (see Section 3.4.16 for sub-field breakdown) |
-| `rob_insert_set_can_commit` | 1 | Mark instruction as commit-ready at insert time (dispatch-time `setCanCommit()`). **Required for non-speculative instructions** that bypass normal writeback: NOPs ([iew.cc:1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1056)), store conditionals (`setCanCommit()` at [iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035), `insertNonSpec()` at [iew.cc:1036](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1036)), barriers (`setCanCommit()` at [iew.cc:1047](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1047), `insertBarrier()` at [iew.cc:1048](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1048)), and general non-speculative ops (`setCanCommit()` at [iew.cc:1073](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1073), `insertNonSpec()` at [iew.cc:1076](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1076)). In gem5, these call `setCanCommit()` at dispatch time rather than waiting for writeback. Without this signal, the ROB entry would never be marked commit-ready since these instructions never go through the WB→ROB update path. |
+| `rob_insert_inst[InsertWidth]` | DynInstWidth × InsertWidth | Instruction to insert (see Section 3.4.16 for sub-field breakdown). Array index `i` selects instruction slot. |
+| `rob_insert_set_can_commit[InsertWidth]` | InsertWidth | Mark instruction as commit-ready at insert time (dispatch-time `setCanCommit()`). **Required for non-speculative instructions** that bypass normal writeback: NOPs ([iew.cc:1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1056)), store conditionals (`setCanCommit()` at [iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035), `insertNonSpec()` at [iew.cc:1036](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1036)), barriers (`setCanCommit()` at [iew.cc:1047](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1047), `insertBarrier()` at [iew.cc:1048](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1048)), and general non-speculative ops (`setCanCommit()` at [iew.cc:1073](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1073), `insertNonSpec()` at [iew.cc:1076](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1076)). In gem5, these call `setCanCommit()` at dispatch time rather than waiting for writeback. For NOPs specifically, this flag AND `rob_insert_set_executed` are the **only** mechanism by which NOPs become commit-eligible — NOPs bypass IQ entirely and never go through WB→ROB updates. For other non-speculative instructions that DO go through writeback, this is an early enable. |
+| `rob_insert_set_executed[InsertWidth]` | InsertWidth | Mark instruction as already executed at insert time. **Only NOPs** — these bypass IQ entirely and call `setExecuted()` at dispatch ([iew.cc:1054](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1054)). When set, no WB→ROB update will ever arrive. Must be accompanied by `rob_insert_set_can_commit = 1`. See ROB block spec Section 2.2. |
 | `rob_free_entries_req` | 1 | Query free ROB entries (combinational read) |
 
 ##### ROB → Rename (response)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rob_insert_ack` | 1 | Insertion acknowledged |
+| `rob_insert_ack[InsertWidth]` | InsertWidth | Per-instruction insertion acknowledged. Array index `i` corresponds to `rob_insert_req_valid[i]`. |
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries |
 | `rob_is_full` | 1 | ROB is full (per thread or total) |
 | `rob_is_empty` | 1 | ROB is empty (simple structural check — `rob->isEmpty(tid)`). Used by Rename for ROB capacity hazard checking. **Do not confuse with `bc_rob_empty`** (Section 3.2.1), which is the four-way conjunction signal (`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`) used for `SerializeStall` exit detection. The simple `rob_is_empty` is insufficient for `SerializeStall` exit because it does not account for in-flight store writebacks. |
@@ -1338,45 +1350,67 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 
 #### 3.3.7 IQ → FUPool Interface
 
+This section is the authoritative top-level reference for the FUPool interface. The detailed block-level specification is in [FUPool_Block_Spec.md](FUPool_Block_Spec.md).
+
 ##### IQ → FUPool (request)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fu_alloc_req_valid` | 1 | Request functional unit |
-| `fu_alloc_op_class` | OpClassWidth | Operation class needed |
-| `fu_free_req_valid` | 1 | Free a functional unit |
-| `fu_free_fu_idx` | FUIdxWidth | FU index to free |
-| `fu_free_next_cycle` | 1 | Free starting next cycle (pipelined) |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `fu_alloc_req_valid` | 1 | Combinational | Request functional unit |
+| `fu_alloc_op_class` | OpClassWidth | Combinational | Operation class needed |
+| `fu_alloc_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of the requesting instruction. Stored in the FUPool's per-FU `completionSeqNum` register at allocation time for later completion signaling. |
+| `fu_free_req_valid` | 1 | Combinational | Free a functional unit (appended to `unitsToBeFreed`; actual free at end of cycle via `processFreeUnits()`) |
+| `fu_free_fu_idx` | FUIdxWidth | Combinational | FU index to free |
+| `fu_free_next_cycle` | 1 | Combinational | Always `1` — all frees are deferred to end-of-cycle. Non-pipelined FU frees are handled internally by the FUPool upon completion, not via this signal. |
+| `fu_squash_valid` | 1 | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. |
+| `fu_squash_seqnum` | SeqNumWidth | Combinational | Squash all instructions younger than this sequence number. The FUPool compares against `completionSeqNum[fu_idx]` for each active FU. |
 
 ##### FUPool → IQ (response)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fu_alloc_resp_valid` | 1 | Allocation result valid |
-| `fu_alloc_fu_idx` | FUIdxWidth | Allocated FU index |
-| `fu_alloc_no_need` | 1 | Instruction does not need an FU (gem5: `NoNeedFU = -3` at [fu_pool.hh:150](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L150); e.g., NOPs) |
-| `fu_alloc_no_capable` | 1 | No FU in the pool provides this capability (gem5: `NoCapableFU = -2` at [fu_pool.hh:156](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L156)) |
-| `fu_alloc_busy` | 1 | FU exists but all are busy (gem5: `NoFreeFU = -1` at [fu_pool.hh:163](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L163)) |
-| `fu_op_latency` | LatencyWidth | Operation latency for allocated FU |
-| `fu_op_pipelined` | 1 | FU is pipelined (can accept new ops every cycle) |
-| `fu_complete_valid` | 1 | FU operation completed (latency elapsed) |
-| `fu_complete_fu_idx` | FUIdxWidth | Index of completed FU |
-| `fu_complete_inst_seqnum` | SeqNumWidth | Sequence number of completed instruction |
-| `fu_complete_free_fu` | 1 | Free the FU on completion (1 = non-pipelined FU, free immediately; 0 = pipelined FU, already freed at issue via `fu_free_next_cycle`). See `FUCompletion::freeFU` flag at [inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203). |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `fu_alloc_resp_valid` | 1 | Combinational (same cycle) | Allocation result valid |
+| `fu_alloc_fu_idx` | FUIdxWidth | Combinational | Allocated FU index (valid when `fu_alloc_resp_valid && !fu_alloc_no_capable && !fu_alloc_busy`) |
+| `fu_alloc_no_capable` | 1 | Combinational | No FU in the pool provides this capability (gem5: `NoCapableFU = -2` at [fu_pool.hh:156](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L156)) |
+| `fu_alloc_busy` | 1 | Combinational | FU exists but all are busy (gem5: `NoFreeFU = -1` at [fu_pool.hh:163](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L163)) |
+| `fu_op_latency` | LatencyWidth | Combinational | Operation latency for allocated FU (`maxOpLatencies[opClass]`, pool-level maximum). Valid when allocation succeeds. |
+| `fu_op_pipelined` | 1 | Combinational | Pool-level pipelined flag for the op class (`pipelined[opClass]`). `true` only if all FUs for this op class are pipelined; `false` if any FU is non-pipelined. The IQ uses this flag to determine `fu_complete_free_fu` semantics. See FUPool block spec Section 2.8. |
+| `fu_complete_valid` | 1 | Combinational (same cycle as counter→0) | FU operation completed (latency counter reached 0) |
+| `fu_complete_fu_idx` | FUIdxWidth | Combinational | Index of completed FU |
+| `fu_complete_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]` loaded at allocation) |
+| `fu_complete_free_fu` | 1 | Combinational | `1` = pool-level non-pipelined op class, FUPool frees the FU implicitly on completion; `0` = pool-level pipelined op class, FU was already freed at issue via `fu_free_req_valid`. Derived from pool-level `pipelined[opClass]`, not the per-FU pipelined property. See FUPool block spec Sections 2.8 and 3.5. |
 
-> **Note on `fu_op_pipelined`:** In gem5, `FUPool::isPipelined(OpClass)` indicates whether a functional unit can accept a new operation every cycle (pipelined) or must wait for the current operation to complete before accepting another. This affects the `fu_free_next_cycle` semantics — for non-pipelined FUs, the FU cannot be freed until the operation completes, while for pipelined FUs, it can accept new operations every cycle. Hardware implementations must track this per-FU state to correctly model occupancy.
+> **Note on `fu_alloc_no_need` removal:** The `NoNeedFU` condition (`opClass == No_OpClass`) is determined by the IQ **before** sending an allocation request — the FUPool never generates this response. The `fu_alloc_no_need` signal from the FUPool→IQ interface has been removed. The IQ skips the FU allocation request entirely for instructions that do not need an FU (e.g., NOPs, register move bypass). See FUPool block spec Sections 2.6 and 3.2.
 
-> **Note on FU completion timing:** In gem5, `FUCompletion` ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)) is an `Event` scheduled at `curTick() + opLatency` cycles. When it fires, it calls `processFUCompletion()` which places the instruction into the `instsToExecute` list — the IQ has already **issued** the instruction (allocated FU, selected it), and now the FU **completes** its operation, making the instruction ready for the Execute stage. In hardware, this maps to a **completion counter per FU** that decrements each cycle. The `fu_complete_valid`/`fu_complete_fu_idx` signals represent this completion event. For pipelined FUs, a new operation can be issued in the same cycle that the previous one completes; for non-pipelined FUs, the FU must be freed first via `fu_free_req_valid`.
->
-> **Note on `FUCompletion::freeFU` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. For **non-pipelined FUs**, `freeFU = true` — the FU is freed on completion since it cannot accept new operations until the current one finishes. For **pipelined FUs**, `freeFU = false` — the FU was already freed via `freeUnitNextCycle()` at issue time, since pipelined FUs can accept a new operation every cycle regardless of when the current operation completes. A hardware implementation must track this distinction: non-pipelined FU completion triggers both `fu_complete_valid` and an implicit FU free, while pipelined FU completion only triggers `fu_complete_valid` (the FU was already freed).
+> **Note on `fu_op_pipelined` (pool-level vs per-FU):** The `fu_op_pipelined` signal returns the **pool-level** `pipelined[opClass]` flag (from `fuPool->isPipelined(opClass)` at [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)), not the per-FU pipelined property. When the pool contains a mix of pipelined and non-pipelined FUs for the same op class, the pool-level flag is conservatively `false`, meaning the IQ treats all FUs for that op class as non-pipelined. This prevents the FU leak that would occur if the IQ freed a pipelined FU at issue but the completion logic expected it to remain busy until completion. See FUPool block spec Sections 2.4 and 2.8.
+
+> **Note on FU completion timing:** In gem5, `FUCompletion` ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)) is an `Event` scheduled at `curTick() + opLatency - 1` cycles. When it fires, it calls `processFUCompletion()` which places the instruction into the `instsToExecute` list. In hardware, this maps to a **per-FU completion counter** that decrements each cycle. The `fu_complete_valid`/`fu_complete_fu_idx`/`fu_complete_inst_seqnum` signals represent this completion event. For pipelined FUs, a new operation can be issued in the same cycle that the previous one completes; for non-pipelined FUs, the FUPool frees the FU internally on completion (signaled via `fu_complete_free_fu = 1`).
+
+> **Note on `fu_complete_free_fu` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. For **non-pipelined FUs** (`pipelined[opClass] == false`), `freeFU = true` — the FU is freed on completion since it cannot accept new operations until the current one finishes. For **pipelined FUs** (`pipelined[opClass] == true`), `freeFU = false` — the FU was already freed via `freeUnitNextCycle()` at issue time. A hardware implementation must track this distinction: non-pipelined FU completion triggers both `fu_complete_valid` and an implicit FU free (signaled by `fu_complete_free_fu = 1`), while pipelined FU completion only triggers `fu_complete_valid` (the FU was already freed at issue).
+
+> **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. See FUPool block spec Sections 3.4 and 7.7.
 
 ###### gem5 Function Call Mapping
 
 **`fuPool->getUnit(opClass)` → returns `fu_idx`**
 
-Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
+Source: [fu_pool.hh:178](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L178), [fu_pool.cc:165](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L165)
+
+In hardware, the `seqNum` parameter is added to the interface (`fu_alloc_inst_seqnum`) since the FUPool must track which instruction owns each FU for completion signaling.
 
 **`fuPool->freeUnitNextCycle(fu_idx)`**
 
-Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
+Source: [fu_pool.hh:181](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L181), [fu_pool.cc:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L193)
+
+**`fuPool->processFreeUnits()`**
+
+Source: [fu_pool.cc:200](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L200)
+
+**`fuPool->getOpLatency(opClass)` → returns `Cycles`**
+
+Source: [fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193)
+
+**`fuPool->isPipelined(opClass)` → returns `bool`**
+
+Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 
 ---
 
@@ -1508,6 +1542,7 @@ Source: [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh)
 | `lsq_free_lq_entries` | log2(LQSize+1) | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. Calling `getMemDepViolator()` clears the violation flag, so this signal is a one-shot — valid for exactly one cycle per violation event. |
 | `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data |
 | `lsq_forwarding_valid` | 1 | Forwarding data is valid |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port |
@@ -1642,16 +1677,17 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 >
 > **Scoreboard write port arbitration priority:** The Scoreboard has **three**
 > write sources that must be arbitrated:
-> 1. **Rename `unsetReg`** (Section 3.3.3, `sb_unset_req_valid`) — marks a
+> 1. **Rename squash recovery `setReg`** (Section 3.3.3, `sq_sb_set_req_valid`) —
+>    restores correct architectural state by rolling back speculative mappings.
+>    **Highest priority** — must take precedence over all other writes.
+> 2. **Rename `unsetReg`** (Section 3.3.3, `sb_unset_req_valid`) — marks a
 >    destination register as busy when allocated at rename time. This is a
 >    "clear" (busy) operation, semantically distinct from the two "set" (ready)
 >    operations below.
-> 2. **Rename squash recovery `setReg`** (Section 3.3.3, `sb_set_req_valid`) —
->    restores correct architectural state by rolling back speculative mappings.
 > 3. **Writeback `setReg`** (this section, `wb_sb_set_req_valid`) — marks a
->    register as ready after execution completes.
+>    register as ready after execution completes. **Lowest priority**.
 >
-> When sources (2) and (3) attempt to write the same Scoreboard entry in the
+> When sources (1) and (3) attempt to write the same Scoreboard entry in the
 > same cycle, **squash recovery must take priority**. During a squash, the
 > recovery `setReg` calls are restoring correct architectural state; a concurrent
 > writeback `setReg` from a squashed instruction would be stale and incorrect.
@@ -1659,76 +1695,122 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > before writeback processing in IEW within the same tick, but a hardware
 > implementation with parallel pipelines must make this priority explicit.
 >
-> Source (1) (`unsetReg`) does not conflict with sources (2) or (3) in normal
+> Source (2) (`unsetReg`) does not conflict with sources (1) or (3) in normal
 > operation: `unsetReg` clears a bit while `setReg` sets it. However, if a
 > register is both allocated (unset) and squash-recovered (set) in the same
 > cycle — which can happen when a squash redirects Rename while new
-> destinations are being allocated — the squash recovery must take priority
-> over the unset, since the squashed allocation is being rolled back.
+> destinations are being allocated — the squash recovery (priority 1) must take
+> priority over the unset (priority 2), since the squashed allocation is being
+> rolled back.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `wb_sb_set_req_valid` | 1 | Mark register as ready (assert only when `pinnedWritesToComplete == 0`) |
+| `wb_sb_set_req_valid` | 1 | Mark register as ready (assert only when `pinnedWritesToComplete == 0`, gated by the IEW writeback logic — see Scoreboard block spec Section 2.4 for the gating flow) |
 | `wb_sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready |
-| `wb_sb_set_pinned_writes_remaining` | log2(MaxPinnedWrites+1) | Number of pinned writes still pending for this instruction (0 = last write, safe to set ready) |
+
+> **Note on `wb_sb_set_pinned_writes_remaining`:** The pinned-writes remaining counter is **not** part of the Scoreboard interface. It is internal to the IEW writeback logic. The Scoreboard only receives the gated `wb_sb_set_req_valid` signal — the counter width and decrement logic are defined in the IEW block spec (Section 3.9). See the Scoreboard block spec (Section 3.7) for the rationale.
 
 ---
 
 #### 3.3.11 IEW/Execute → PhysRegFile Interface
 
-> **Note on register file port banking:** The spec shows `rf_read_req_valid[MaxWidth]`
-> implying one read port per issue width. A real register file has limited read
+> **Note on dimensions:** The interface below uses `MaxWidth × MaxSrcRegs` for
+> read signals — each source operand of each issued instruction consumes one read
+> port. This matches the PhysRegFile block spec per-source-operand port model.
+> See [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/PhysRegFile_Block_Spec.md)
+> Section 3 for the full per-operand decomposition and Section 6 for the per-class
+> port banking strategy.
+>
+> **Note on register file port banking:** A real register file has limited read
 > ports (typically 2–4 per source operand per bank). A hardware implementation
 > must either: (1) bank the register file by register class (int, float, vector,
 > etc.) with separate ports per bank, (2) use operand forwarding to bypass the
 > register file for back-to-back dependent instructions, or (3) schedule
 > register file access across multiple cycles. The `rf_read_req_valid` array
-> should be understood as logical requests that are arbitrated by the register
-> file's port structure.
+> represents logical requests that are arbitrated by the register file's port
+> structure.
 >
 > **Note on wide register support:** The `rf_read_data` and `rf_write_data` signals
-> are shown as `DataWidth` (scalar register width). In gem5, `PhysRegFile::getReg()`
-> returns `RegVal` for scalar registers, but `PhysRegFile::getWritableReg()` returns
-> a pointer for wide vector/predicate/matrix registers that don't fit in `RegVal`.
-> For ISAs with wide vector registers (e.g., 512-bit or 1024-bit), the write interface
-> must support either: (1) multiple beats of `DataWidth` over several cycles,
-> (2) a wider data bus, or (3) a separate wide-register write port with index-based
-> addressing into a vector register file.
-
-##### Execute → PhysRegFile (read)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `rf_read_req_valid[MaxWidth]` | MaxWidth | Read request for each source operand |
-| `rf_read_phys_reg[MaxWidth]` | PhysRegIdWidth | Physical register to read |
-
-##### PhysRegFile → Execute (read data)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `rf_read_data[MaxWidth]` | DataWidth | Register data values |
-
-##### Execute → PhysRegFile (write)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `rf_write_req_valid` | 1 | Write request valid |
-| `rf_write_phys_reg` | PhysRegIdWidth | Destination physical register |
-| `rf_write_data` | DataWidth | Data to write |
-| `rf_write_reg_class` | RegClassWidth | Register class (for multi-class RF) |
-
-###### gem5 Function Call Mapping
-
-**`cpu->getReg(phys_reg)` → returns `RegVal`**
-
-Source: [regfile.hh:L173](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173)
-
-**`cpu->setReg(phys_reg, val)`**
-
-Source: [regfile.hh:L263](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263)
-
-> Note: Architectural register state is maintained implicitly: the RenameMap
-> tracks arch→phys mappings, and the PhysRegFile contains the actual data values.
-> Commit updates RenameMap to point to the committed physical register and reclaims
-> the old physical register (via FreeList). There is no explicit `getArchReg`/
-> `setArchReg` call in gem5 commit.
+> carry `DataWidth` (scalar register width) per channel. Wide registers (vector,
+> predicate, matrix) use either: (1) `WIDE_REGISTER_MODE = WIDE_BUS` with
+> extended `MaxDataWidth` data paths, (2) `WIDE_REGISTER_MODE = MULTI_BEAT` with
+> a beat-counting protocol over the `DataWidth` bus, or (3) `WIDE_REGISTER_MODE =
+> DEDICATED_PORT` with separate wide-register ports. See
+> [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/PhysRegFile_Block_Spec.md)
+> Sections 2.3, 3.4, and 3.5 for the multi-beat protocol and Section 7 for
+> `WIDE_REGISTER_MODE`/`WideBeats` parameters.
+>
+> ##### Execute → PhysRegFile (read)
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `rf_read_req_valid[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × 1 | Execute → PhysRegFile | Per-source-operand read request valid |
+> | `rf_read_phys_reg[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × PhysRegIdWidth | Execute → PhysRegFile | Physical register to read per source operand |
+> | `rf_read_reg_class[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × RegClassWidth | Execute → PhysRegFile | Register class per source operand (for sub-file dispatch) |
+> | `rf_read_ready` | 1 | PhysRegFile → Execute | Read port ready (backpressure) |
+>
+> ##### PhysRegFile → Execute (read data response)
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
+>
+> ##### Writeback → PhysRegFile (write)
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `rf_write_req_valid[WritebackWidth]` | WritebackWidth × 1 | Writeback → PhysRegFile | Per-writeback-slot write request valid |
+> | `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register per slot |
+> | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | Writeback → PhysRegFile | Data to write per slot |
+> | `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | Writeback → PhysRegFile | Register class per slot (for sub-file dispatch) |
+>
+> ##### Writeback → PhysRegFile (wide register multi-beat write)
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `rf_write_wide_valid` | 1 | Writeback → PhysRegFile | Wide write in progress |
+> | `rf_write_wide_beat` | log2(WideBeats) | Writeback → PhysRegFile | Beat index (0 to WideBeats-1) |
+> | `rf_write_wide_data` | DataWidth | Writeback → PhysRegFile | Beat data |
+> | `rf_write_wide_last` | 1 | Writeback → PhysRegFile | Last beat indicator |
+>
+> Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`.
+>
+> ##### PhysRegFile → Execute (wide register multi-beat read response)
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `rf_read_wide_valid` | 1 | PhysRegFile → Execute | Wide read response in progress |
+> | `rf_read_wide_beat` | log2(WideBeats) | PhysRegFile → Execute | Beat index (0 to WideBeats-1) |
+> | `rf_read_wide_data` | DataWidth | PhysRegFile → Execute | Beat data |
+> | `rf_read_wide_last` | 1 | PhysRegFile → Execute | Last beat indicator |
+>
+> Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`.
+>
+> ##### Design Invariants
+>
+> - **No double-write:** No two writeback slots in the same cycle may target the
+>   same physical register. The writeback stage must enforce this invariant,
+>   either by ensuring the IQ never issues instructions with conflicting
+>   destinations in the same issue group, or by comparing destination registers
+>   at writeback and deferring one write to the next cycle.
+> - **Pinned-write metadata ownership:** The pinned-write counter
+>   (`pinnedWritesToComplete`) is maintained by the IEW writeback logic, not by
+>   the PhysRegFile. The Scoreboard update (`wb_sb_set_req_valid`) is gated by
+>   `pinnedWritesToComplete == 0` in the IEW writeback stage. The PhysRegFile
+>   itself has no pinned-write awareness — it is a pure data storage element that
+>   writes whatever data is presented. See IEW block spec Section 2.4.1 and the
+>   Scoreboard block spec Section 2.4 for the full gating flow.
+>
+> ##### gem5 Function Call Mapping
+>
+> **`cpu->getReg(phys_reg)` → returns `RegVal`**
+>
+> Source: [regfile.hh:L173](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173)
+>
+> **`cpu->setReg(phys_reg, val)`**
+>
+> Source: [regfile.hh:L263](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263)
+>
+> > Note: Architectural register state is maintained implicitly: the RenameMap
+> > tracks arch→phys mappings, and the PhysRegFile contains the actual data values.
+> > Commit updates RenameMap to point to the committed physical register and reclaims
+> > the old physical register (via FreeList). There is no explicit `getArchReg`/
+> > `setArchReg` call in gem5 commit.
 
 ---
 
@@ -1739,8 +1821,9 @@ Source: [regfile.hh:L263](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263)
 |--------|-------|-------------|
 | `rob_read_head_req` | 1 | Read head instruction |
 | `rob_read_head_thread` | ThreadIdWidth | Thread ID |
-| `rob_retire_req` | 1 | Retire head instruction |
+| `rob_retire_req` | 1 | Retire head instruction(s) |
 | `rob_retire_thread` | ThreadIdWidth | Thread ID |
+| `rob_retire_count` | log2(commitWidth+1) | Number of instructions to retire (up to `commitWidth`) |
 | `rob_squash_req` | 1 | Squash request |
 | `rob_squash_seqnum` | SeqNumWidth | Squash all younger than this |
 | `rob_squash_thread` | ThreadIdWidth | Thread ID |
@@ -1755,6 +1838,7 @@ Source: [regfile.hh:L263](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263)
 | `rob_head_ready` | 1 | Head instruction ready to commit |
 | `rob_head_valid` | 1 | Head instruction exists (ROB not empty) |
 | `rob_retire_ack` | 1 | Retire acknowledged |
+| `rob_retire_count_actual` | log2(commitWidth+1) | Number of instructions actually retired this cycle |
 | `rob_squash_ack` | 1 | Squash completed |
 | `rob_find_inst` | DynInstWidth | Found instruction |
 | `rob_can_commit` | 1 | Some head is committable |
@@ -1799,6 +1883,7 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 | `cmt_map_set_req_valid` | 1 | Set committed mapping (one request per dest register) |
 | `cmt_map_arch_reg` | RegIdWidth | Architectural register (flattened index across all register classes) |
 | `cmt_map_phys_reg` | PhysRegIdWidth | Physical register (committed mapping) |
+| `cmt_map_is_commit` | 1 | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. See RenameMap block spec Section 3.2.1. |
 
 ##### RenameMap → Commit (response)
 | Signal | Width | Description |
@@ -1961,8 +2046,8 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > The buffer must hold up to `ROBSize × MaxDestRegs` entries per thread. In
 > practice, most instructions have 1–2 destination registers, so a depth of
 > `ROBSize × 2` is sufficient for most ISAs. The buffer is drained at up to
-> `MaxDestRegs` entries per cycle (one commit's worth of reclamation per cycle)
-> when `!robSquashing`.
+`MaxWidth × MaxDestRegs` entries per cycle (full reclamation port bandwidth,
+via the vectorized `cmt_fl_free_req_*` interface) when drain is active.
 >
 > **Note on checkpoint restore interface:** Section 5.1 recommends rename map
 > checkpointing (Option 3: hybrid checkpoint + ROB walk) as mandatory for ROBs
@@ -1980,14 +2065,21 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > tables since they are internal to the Rename block and
 > implementation-specific.
 
-##### Commit → FreeList (reclaim)
+##### Commit → FreeList (reclamation request)
+
+Vectorized to `MaxWidth × MaxDestRegs` slots. Commit internally multiplexes
+commit-time frees (priority) and `freeingInProgress` drain onto these ports
+(see FreeList block spec Section 2.10 for the arbitration policy):
+
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `cmt_fl_free_req_valid` | 1 | Free a physical register |
-| `cmt_fl_free_phys_reg` | PhysRegIdWidth | Physical register to reclaim |
+| `cmt_fl_free_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot free a physical register. Commit internally multiplexes commit-time frees and `freeingInProgress` drain. |
+| `cmt_fl_free_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Physical register to reclaim per slot. Class dispatch by `classValue()` — no explicit class signal needed. |
 
-The FreeList → Commit response uses the same `fl_alloc_resp_valid` channel,
-but Commit only drives the free path.
+No response channel exists from FreeList back to Commit. Reclamation is a
+fire-and-forget operation: the FreeList unconditionally accepts all valid
+free requests. The `fl_alloc_resp_valid` channel is exclusively for the
+FreeList → Rename allocation response (Section 3.3.2).
 
 ---
 
@@ -2010,49 +2102,63 @@ but Commit only drives the free path.
 > dependence predictor. Both originate from the same LSQ detection event but
 > serve different purposes and have different consumers.
 
-> **Note on `regsReady()` model:** In gem5, `regsReady()` is a **notification** (IQ tells MemDepUnit "registers are ready" and MemDepUnit proactively calls `moveToReady()` to push instructions into the IQ's ready queue via `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:603-612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)). This is a push/callback model — the IQ never polls the MemDepUnit. This spec uses a **query model** (`mdu_ready_query_req`/`mdu_ready_resp`) which is more natural for hardware. This is an intentional deviation: the query model changes timing — the IQ polls instead of receiving proactive wakeups. Hardware implementations may add a `mdu_regs_ready_notify` signal alongside the query if proactive notification is needed for timing closure.
+> **Note on push/wakeup model:** In gem5, `regsReady()` is a **notification** (IQ tells MemDepUnit "registers are ready" and MemDepUnit proactively calls `moveToReady()` to push instructions into the IQ's ready queue via `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:603-612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)). This is a **push/callback model** — the IQ never polls the MemDepUnit. This spec adopts the same **proactive push model with IQ-internal scoreboard shadow**, consistent with both the MemDepUnit block spec ([MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) Section 7.1) and the IQ block spec ([IQ_Block_Spec.md](IQ_Block_Spec.md) Sections 3.4, 3.5, 7.1).
 >
-> **HW Design Note on query timing:** The `mdu_ready_query_req`/`mdu_ready_resp`
-> handshake happens in the **same cycle** as the IQ's select decision. The IQ
-> queries the MemDepUnit for memory-dependence readiness of a candidate
-> instruction; the MemDepUnit response (`mdu_ready_resp`) is **combinational**
-> (same-cycle). This is on the critical scheduling path — if timing cannot close,
-> the query can be pipelined (query in cycle N, response in cycle N+1) at the
-> cost of one additional cycle of issue latency for memory instructions.
+> **Interface model:**
+> - The IQ notifies the MemDepUnit of register readiness via `mdu_regs_ready_notify` / `mdu_regs_ready_inst`. If the instruction has no memory dependencies (`memDeps == 0`), the MemDepUnit pushes a wakeup in the next cycle.
+> - When a store completes or a barrier resolves, the MemDepUnit pushes wakeup signals for all dependent instructions via `mdu_wakeup_valid` / `mdu_wakeup_seqnum`.
+> - The IQ maintains a per-entry `mem_deps_ready` scoreboard bit that is set by `mdu_wakeup_valid` / `mdu_wakeup_seqnum` and checked during the select phase.
+> - This model avoids a combinational query path on the IQ's critical scheduling path. Wakeups are registered (pipelined) — the IQ sets `mem_deps_ready` in cycle N+1 and the instruction becomes eligible for selection in cycle N+2.
+>
+> **Timing (push model):**
+> ```
+> Cycle N:   mdu_complete_notify asserted for store S
+> Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for dependent D
+>            IQ sets mem_deps_ready[D] ← 1
+> Cycle N+2: D is eligible for IQ select (if regs_ready == 1)
+>
+> Cycle N:   mdu_regs_ready_notify asserted for instruction I (memDeps == 0)
+> Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for I
+>            IQ sets mem_deps_ready[I] ← 1
+> Cycle N+2: I is eligible for IQ select
+> ```
+>
+> **Wakeup arbitration:** When multiple events generate wakeups in the same cycle, the MemDepUnit processes them in priority order: completion > regs-ready > replay > non-spec-ready. Up to `MDU_WakeupWidth` wakeups are pushed per cycle; excess wakeups are buffered in `pendingWakeups` (see MemDepUnit block spec Section 2.11).
 
 ##### IQ → MemDepUnit (request)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `mdu_insert_load_req` | 1 | Insert load into dependence predictor |
-| `mdu_insert_load_inst` | DynInstWidth | Load instruction |
+| `mdu_insert_load_inst` | DynInstWidth | Load instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.1) |
 | `mdu_insert_store_req` | 1 | Insert store into dependence predictor |
-| `mdu_insert_store_inst` | DynInstWidth | Store instruction |
+| `mdu_insert_store_inst` | DynInstWidth | Store instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.1) |
 | `mdu_insert_non_spec_req` | 1 | Insert non-speculative memory instruction into dependence predictor (gem5: `insertNonSpec`) |
-| `mdu_insert_non_spec_inst` | DynInstWidth | Non-speculative memory instruction |
+| `mdu_insert_non_spec_inst` | DynInstWidth | Non-speculative memory instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.1) |
 | `mdu_insert_barrier_req` | 1 | Insert memory barrier into dependence predictor (gem5: `insertBarrier`) |
-| `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction |
-| `mdu_ready_query_req` | 1 | Query if instruction is ready (deps resolved) |
-| `mdu_ready_query_inst` | DynInstWidth | Instruction to query |
-| `mdu_violation_valid` | 1 | Memory ordering violation detected (from LSQ via IQ) |
-| `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation |
-| `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated |
+| `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.2) |
+| `mdu_regs_ready_notify` | 1 | Register operands ready notification (gem5: `regsReady(inst)`). IQ notifies MemDepUnit that all source registers for a memory instruction are available. If the instruction also has no memory dependencies (`memDeps == 0`), the MemDepUnit pushes a wakeup next cycle. |
+| `mdu_regs_ready_inst` | DynInstWidth | Instruction with registers ready (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.3) |
+| `mdu_violation_valid` | 1 | Memory ordering violation detected (from LSQ via IQ). Asserted for one cycle. Trains the StoreSet predictor; does NOT trigger a pipeline squash (that uses `bc_mem_violation` path). |
+| `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.4) |
+| `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.4) |
 | `mdu_issue_notify` | 1 | Notify MemDepUnit that memory instruction has issued |
-| `mdu_issue_inst` | DynInstWidth | Issued instruction |
-| `mdu_complete_notify` | 1 | Notify MemDepUnit that memory instruction has completed |
-| `mdu_complete_inst` | DynInstWidth | Completed instruction |
-| `mdu_non_spec_ready_notify` | 1 | Notify that non-speculative instruction is ready to issue |
-| `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready |
+| `mdu_issue_inst` | DynInstWidth | Issued instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.5) |
+| `mdu_complete_notify` | 1 | Notify MemDepUnit that memory instruction or barrier has completed (gem5: `completeInst(inst)`) |
+| `mdu_complete_inst` | DynInstWidth | Completed instruction (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.6) |
+| `mdu_non_spec_ready_notify` | 1 | Notify that non-speculative instruction is ready to issue (gem5: `nonSpecInstReady(inst)`) |
+| `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.3) |
 | `mdu_squash_valid` | 1 | Squash signal for MemDepUnit (gem5: `squash(squashed_num, tid)`) |
 | `mdu_squash_seqnum` | SeqNumWidth | Squash all instructions younger than this seqNum |
 | `mdu_squash_tid` | ThreadIdWidth | Thread to squash |
 | `mdu_reschedule_req` | 1 | Re-queue instruction for replay (gem5: `reschedule(inst)`) |
-| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule |
+| `mdu_reschedule_inst` | DynInstWidth | Instruction to reschedule (fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.3) |
 | `mdu_replay_req` | 1 | Flush replay queue (gem5: `replay()`) |
 
-##### MemDepUnit → IQ (response)
+##### MemDepUnit → IQ (wakeup)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `mdu_ready_resp` | 1 | Instruction is ready (all memory deps satisfied) |
+| `mdu_wakeup_valid` | MDU_WakeupWidth | Per-port wakeup valid. The MemDepUnit pushes up to `MDU_WakeupWidth` wakeups per cycle. When asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. Instructions with both `regs_ready` and `mem_deps_ready` are eligible for select. See IQ block spec Section 3.5. |
+| `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.7). Maps to gem5 `iqPtr->addReadyMemInst(woken_inst_entry->inst)` at [mem_dep_unit.cc:611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611). |
 
 > **Note on MemDepUnit ↔ StoreSet interface:** In gem5, `MemDepUnit` owns a `StoreSet depPred` ([mem_dep_unit.hh:244](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L244)) which is the actual memory dependence predictor. The StoreSet predictor maps load/store PCs to predicted dependency IDs (Store Set IDs), using a set-associative cache (`AssociativeCache<SSITEntry>`) for the SSIT and direct-indexed arrays for the LFST. Key StoreSet methods include `violation(Addr store_PC, Addr load_PC)`, `insertLoad(Addr load_PC, InstSeqNum)`, `insertStore(Addr store_PC, InstSeqNum, ThreadID)`, and `checkClear()`. For hardware, the SSIT is a direct-mapped or set-associative SRAM indexed by PC hash, with SSID tags and replacement policy. This internal interface is not exposed in the spec since it is entirely internal to the MemDepUnit block (see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) Sections 4.5, 9).
 
@@ -2333,6 +2439,7 @@ following hardware signals:
 | `wb_rob_update_fault[MaxWidth]` | FaultWidth | Fault encountered during execution (extension width; 0 = no fault) |
 | `wb_rob_update_set_completed[MaxWidth]` | 1 | Mark instruction as execution-complete (gem5: `setExecuted()`) |
 | `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Mark instruction as commit-ready (gem5: `setCanCommit()`) |
+| `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()`. |
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |
@@ -2635,7 +2742,6 @@ Carried in `iew_to_lsq` for execution request (Section 3.3.8).
 | `lsqei_tid` | ThreadIdWidth | Thread ID |
 | `lsqei_is_load` | 1 | Is a load instruction |
 | `lsqei_eff_addr` | AddrWidth | Effective virtual address |
-| `lsqei_phys_eff_addr` | AddrWidth | Physical address (after TLB translation) |
 | `lsqei_mem_size` | SizeWidth | Memory access size |
 | `lsqei_mem_req_flags` | FlagsWidth | Memory request flags |
 | `lsqei_mem_data` | DataWidth | Store data (stores) |
@@ -2643,25 +2749,38 @@ Carried in `iew_to_lsq` for execution request (Section 3.3.8).
 | `lsqei_sq_idx` | log2(SQSize+1) | SQ index (stores) |
 | `lsqei_is_atomic` | 1 | Atomic memory operation |
 
-#### 3.4.13 IQ → MemDepUnit: `mdu_insert_load_inst` / `mdu_insert_store_inst` DynInst Fields
+> **Note on `physEffAddr`:** The physical effective address (`physEffAddr`) is
+> **not** an input to the LSQ execute interface. It is an LSQ-internal result of
+> DTLB translation, computed by the `finish()` callback
+> ([lsq.cc:859](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L859)) and stored on the
+> `DynInst`. The LSQ uses the physical address internally for D-cache access and
+> snoop comparison. The IEW stage provides only the virtual effective address
+> (`lsqei_eff_addr`) to the LSQ; the LSQ performs translation and populates
+> `physEffAddr` internally.
 
-Carried in `iq_to_mdu` (Section 3.3.15).
+#### 3.4.13 IQ → MemDepUnit: `mdu_insert_load_inst` / `mdu_insert_store_inst` / `mdu_insert_non_spec_inst` DynInst Fields
+
+Carried in `iq_to_mdu` (Section 3.3.15). See [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.1 for the authoritative field definition.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `mduii_seqnum` | SeqNumWidth | Sequence number |
 | `mduii_tid` | ThreadIdWidth | Thread ID |
 | `mduii_is_load` | 1 | Is a load (1) or store (0) |
-| `mduii_pc` | AddrWidth | Instruction PC (for Store Set predictor table) |
-| `mduii_eff_addr` | AddrWidth | Effective address |
+| `mduii_is_atomic` | 1 | Is an atomic (acts as both load and store) |
+| `mduii_pc` | AddrWidth | Instruction PC (for StoreSet SSIT lookup) |
+| `mduii_is_read_barrier` | 1 | Is a read barrier / load-acquire |
+| `mduii_is_write_barrier` | 1 | Is a write barrier / store-release |
+| `mduii_is_htm_cmd` | 1 | Is an HTM command |
+| `mduii_ready_to_issue` | 1 | All register operands are ready at dispatch |
 
-#### 3.4.14 IQ → MemDepUnit: `mdu_ready_query_inst` DynInst Fields
+#### 3.4.14 IQ → MemDepUnit: `mdu_regs_ready_inst` / `mdu_non_spec_inst` / `mdu_reschedule_inst` DynInst Fields
+
+Carried in `iq_to_mdu` (Section 3.3.15). See [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.3 for the authoritative field definition.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `mduqi_seqnum` | SeqNumWidth | Sequence number of instruction being queried |
-| `mduqi_tid` | ThreadIdWidth | Thread ID |
-| `mduqi_is_load` | 1 | Is a load instruction |
+| `mduri_seqnum` | SeqNumWidth | Sequence number of instruction |
 
 #### 3.4.15 Commit ↔ ROB: `rob_head_inst` DynInst Fields
 
@@ -2682,6 +2801,8 @@ was removed, and Section 3.4.16 documents the rename-time write interface.
 | `robhi_seqnum` | SeqNumWidth | Sequence number | Rename insert |
 | `robhi_tid` | ThreadIdWidth | Thread ID | Rename insert |
 | `robhi_pc` | AddrWidth | Instruction PC | Rename insert |
+| `robhi_status` | 2 | Instruction status: InROB(0), CanCommit(1), Squashed(2). See ROB block spec Section 2.4 for truth table. | WB→ROB update or Squash |
+| `robhi_executed` | 1 | Execution complete flag. Informational for ROB; consumed by Commit for non-speculative dispatch decisions. | WB→ROB update or Rename insert (NOPs) |
 | `robhi_fault` | FaultWidth | Fault status (NoFault if none) | WB→ROB update |
 | `robhi_can_commit` | 1 | All results ready, can be committed | WB→ROB update |
 | `robhi_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Rename insert |
@@ -2983,11 +3104,12 @@ checkpoint/restore of its internal history state.
 ### 5.4 Register File Port Arbitration
 
 As noted in Section 3.3.11, the register file has limited read/write ports. The
-spec shows logical `rf_read_req_valid[MaxWidth]` requests, but a physical
-register file typically has 2–4 read ports per bank. The arbitration protocol
-between concurrent requestors (multiple issue slots reading source operands,
-multiple writeback ports writing results) must be defined by the hardware
-implementation. Common approaches include:
+spec shows `rf_read_req_valid[MaxWidth × MaxSrcRegs]` logical requests (one per
+source operand per issued instruction), but a physical register file typically
+has 2–4 read ports per bank. The arbitration protocol between concurrent
+requestors (multiple issue slots reading source operands, multiple writeback
+ports writing results) must be defined by the hardware implementation. Common
+approaches include:
 
 - **Banking by register class:** Separate int, float, and vector register files
   with independent ports.
@@ -3062,6 +3184,12 @@ before beginning RTL design.
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries | 32–128 | Section 3.3.21 |
 | `MaxPinnedWrites` | Maximum pinned writes per instruction (multi-register dest) | 2–4 | Section 3.3.10 |
 | `FaultCodeWidth` | Fault type code bit width | 4–8 | Section 3.4.17 |
+| `WritebackWidth` | Maximum simultaneous writeback slots | 2–4 | Section 3.3.11 |
+| `DataWidth` | Scalar register data width (arch-width) | 64 | Section 3.3.11 |
+| `MaxDataWidth` | Widest register data width across all classes | 512–4096 | PhysRegFile block spec Section 7 |
+| `RF_READ_LATENCY` | Register file read latency in cycles (0=combinational, 1=registered) | 0 or 1 | PhysRegFile block spec Section 4.1 |
+| `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | PhysRegFile block spec Section 2.3 |
+| `WideBeats` | Beats per wide register transfer (if `MULTI_BEAT`) | `ceil(MaxDataWidth / DataWidth)` | PhysRegFile block spec Section 2.3 |
 
 ---
 

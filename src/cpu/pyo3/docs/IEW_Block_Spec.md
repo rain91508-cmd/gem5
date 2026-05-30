@@ -191,19 +191,30 @@ The IQ schedules ready instructions each cycle. The scheduling process:
 > - **2**: Pipelined wakeup in cycle N, select in cycle N+1. Adds 1 cycle of
 >   issue latency but relaxes critical path.
 
-#### 2.3.2 FU Completion
+#### 2.3.2 FU Completion Consumption in executeInsts()
 
-FUs signal completion via the `fu_complete_valid` / `fu_complete_fu_idx` /
-`fu_complete_inst_seqnum` signals (Section 3.3.7). Completion semantics depend
-on FU type:
+FU completion events are managed by the **IQ**, not directly by IEW. The flow:
 
-| FU Type | Completion Behavior | FU Free Timing |
-|---------|-------------------|----------------|
-| **Pipelined** | Can accept new ops every cycle | Freed at issue time via `fu_free_next_cycle` |
-| **Non-pipelined** | Must wait for operation to finish | Freed at completion (`fu_complete_free_fu = 1`) |
+1. **FU issues** → IQ records operation latency and schedules a `FUCompletion`
+   event at `curTick() + op_latency - 1`. Multi-cycle operations increment
+   the IQ's `wbOutstanding` counter.
+2. **FU completion event fires** → `processFUCompletion()` at
+   [inst_queue.cc:822-843](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L822-L843)
+   marks the FU as complete. For non-pipelined FUs with `fu_complete_free_fu = 1`,
+   the FU is freed at completion. Pipelined FUs were freed at issue time.
+3. **IQ scheduling** → `scheduleReadyInsts()` (called from IEW::tick() Phase 4)
+   places ready instructions onto the `issueToExecuteQueue`. FU-completed
+   instructions appear here after their ready bits are set.
+4. **executeInsts() reads from `fromIssue`** → The IEW wire reads at
+   `-issueToExecuteDelay`. Instructions that became ready due to FU completion
+   flow into `executeInsts()` via this pipeline register.
 
-A per-FU **completion counter** decrements each cycle from `fu_op_latency`. When
-it reaches zero, the `fu_complete_valid` signal is asserted.
+> **Key insight:** `executeInsts()` does NOT directly consume FU completion
+> events. The IQ mediates all FU completions through its internal ready
+> queues. From IEW's perspective, FU completions appear as instructions
+> emerging from `fromIssue` in a subsequent cycle after the completion event
+> fires (next cycle if IQ_WAKE_SELECT_CYCLES=1, or after the pipeline register
+> delay).
 
 #### 2.3.3 Execute Stage
 
@@ -279,7 +290,7 @@ which:
 2. Calls `inst->completeAcc(pkt)` to copy load data into the destination
    register (skipped if a fault is pending, to avoid overwriting it)
 3. Calls `iewStage->instToCommit(inst)` to place the instruction into the
-   `iewQueue` for writeback processing
+   writeback pipeline register for writeback processing
 4. Calls `iewStage->checkMisprediction(inst)` to detect load-value-dependent
    branch mispredicts (Section 2.5)
 5. Calls `iewStage->activityThisCycle()` to ensure the CPU ticks
@@ -290,8 +301,8 @@ any cycle when the D-cache response arrives, not just during Phase 4.
 ### 2.4 Writeback
 
 The Writeback sub-stage processes completed instructions from the head of the
-`iewQueue` TimeBuffer (the `toCommit` wire at offset 0). Instructions are
-placed into the iewQueue by `instToCommit()` during execute (Section 2.4.3).
+writeback pipeline register (the `toCommit` wire at offset 0). Instructions are
+placed into the writeback pipeline register by `instToCommit()` during execute (Section 2.4.3).
 For each instruction (up to `wbWidth` per cycle):
 
 1. **Wake dependents** — Calls `instQueue.wakeDependents(inst)`, which triggers
@@ -343,42 +354,103 @@ logic applies a three-way filter
 
 | Condition | Effect |
 |-----------|--------|
-| `inst->isSquashed()` | Skip — instruction was squashed after being placed in the iewQueue |
+| `inst->isSquashed()` | Skip — instruction was squashed after being placed in the writeback pipeline register |
 | `!inst->isExecuted()` | Skip — instruction has not completed execution (e.g., strictly ordered loads waiting for commit) |
 | `inst->getFault() != NoFault` | Skip — faulting instructions do not produce valid results; their destination registers must not be marked ready |
 
 Only instructions passing all three checks proceed to wake dependents, update
-the scoreboard, and update the ROB. Filtered instructions still occupy an
-`iewQueue` slot but are silently dropped.
+the scoreboard, and update the ROB. Filtered instructions still occupy a
+writeback pipeline register slot but are silently dropped.
 
 #### 2.4.3 Multi-Cycle Writeback and instToCommit Timing
 
 The `instToCommit()` function
 ([iew.cc:593-618](file:///home/cp/gem5/src/cpu/o3/iew.cc#L593-L618))
-places completed instructions into the `iewQueue` TimeBuffer. It uses two
+places completed instructions into the writeback pipeline register. It uses two
 counters — `wbCycle` (cycle offset) and `wbNumInst` (slot within cycle) — to
 find a free write port. If all `wbWidth` slots in the current cycle are
 occupied, `wbCycle` is incremented and the instruction is scheduled for a
-future iewQueue slot. This means:
+future writeback pipeline register slot. This means:
 
 - Instructions whose writeback fits within the current cycle's bandwidth are
   processed by `writebackInsts()` in the **same** `tick()` invocation (Phase 4
   calls `executeInsts()` → `instToCommit()`, then `writebackInsts()` reads from
-  the same iewQueue wire).
+  the same writeback pipeline register wire).
 - Instructions that overflow the current cycle's bandwidth are deferred to a
   future cycle, adding writeback latency.
 
 The `wbNumInst` counter is reset to 0 at the end of `executeInsts()`
 ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)) so that
 asynchronous load writeback events (Section 2.3.7) can correctly place
-instructions into the iewQueue outside of Phase 4.
+instructions into the writeback pipeline register outside of Phase 4.
 
 Instructions are marked ready for commit when they are placed into the
-`iewQueue` by `instToCommit()`. The `writebackInsts()` function processes them
+writeback pipeline register by `instToCommit()`. The `writebackInsts()` function processes them
 by waking dependents and updating the scoreboard; the ROB update via
 `wb_rob_update_*` signals marks them as completed in the ROB. Commit sees the
 instruction as commit-ready after the ROB update — this occurs in the same
 cycle for same-cycle writeback, or in a future cycle for overflow writeback.
+
+#### 2.4.4 PhysRegFile Read→Compute→Write Timing
+
+The PhysRegFile data path spans three pipeline stages:
+
+```
+Cycle N     (Issue):     IQ issues instruction → rf_read_req_valid asserted
+                         Source physical registers are read from the RF.
+                         (Result available after RF_READ_LATENCY cycles.)
+
+Cycle N+RF  (Execute):   rf_read_data received → inst->execute() called
+                         Source operand values consumed, destination computed.
+                         instToCommit() places instruction in writeback pipeline register.
+
+Cycle N+RF+1 (Writeback): writebackInsts() → rf_write_req_valid asserted
+                         Destination data written to PhysRegFile.
+                         Scoreboard updated, dependents woken.
+```
+
+**Key timing constraints:**
+
+| Phase | Signal | Latency | Description |
+|-------|--------|---------|-------------|
+| Read | `rf_read_req_valid` → `rf_read_data` | `RF_READ_LATENCY` cycles | Register file read ports are registered; data available after read latency |
+| Compute | `inst->execute()` | Variable (op-specific) | Execution latency is modeled by FU completion event scheduling, not by physical RF read delay |
+| Write | `rf_write_req_valid` | Writeback cycle | Destination register written in writeback cycle; data available to next dependent read in the **same cycle** via forwarding/bypass |
+
+**Hazard: write-after-read (WAR) on same-cycle write→read:**
+
+The PhysRegFile must support **write-before-read** bypass: if a writeback
+instruction writes to physical register P in the same cycle that a newly
+issued instruction reads from P, the read port must return the **newly
+written** value (bypass), not the stale value. This is a standard
+register file design requirement for out-of-order pipelines.
+
+**gem5 modeling:** gem5 models zero-latency PhysRegFile access. Source
+operands are read inside `inst->execute()` (via `inst->readIntRegOperand()`,
+etc.), which directly accesses the PhysRegFile's flat `RegFile` arrays
+([regfile.hh:86-108](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L86-L108)).
+This is a combinational model — no read latency is modeled. In hardware,
+`RF_READ_LATENCY` typically ranges from 0 (combinational read, common in
+synthesized designs) to 1 (registered read, GPU-style). The IU→RF→IEW
+critical path is analysis-dependent.
+
+**Write port contention:** The PhysRegFile has `WritebackWidth` write ports
+(Section 3.10). If `wbWidth` instructions complete in the same cycle, each
+uses one write port. Multi-destination instructions (e.g., ARM vector ops
+with `MaxDestRegs > 1`) consume one write port per destination register,
+which may exceed the per-cycle write bandwidth. The `instToCommit()` overflow
+mechanism (Section 2.4.3) handles this by deferring excess writes to future
+cycles.
+
+**Same-register double-write invariant:** No two writeback slots in the same
+cycle may target the same physical register. This invariant is enforced by
+the IEW writeback stage before presenting write requests to the PhysRegFile.
+If two completing instructions write to the same physical register in the same
+cycle, the writeback stage must defer one write to the next cycle. In practice,
+the IQ select logic ensures that instructions with overlapping destination
+registers are not issued in the same issue group, making same-cycle conflicts
+rare. See the PhysRegFile block spec Section 3.5 for the full invariant
+specification and enforcement strategies.
 
 ### 2.5 Branch Mispredict Detection
 
@@ -434,6 +506,42 @@ unconditionally write their squash signals.
 `checkMisprediction()` ([iew.cc:1595-1625](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1595-L1625)),
 called from `LSQUnit::writeback()` when a load completes and its data changes
 the outcome of a dependent branch.
+
+**Two call sites — synchronous vs. asynchronous:**
+
+`checkMisprediction()` is invoked from two distinct paths, creating a
+load-vs-non-load asymmetry in mispredict detection timing:
+
+| Call Site | Timing | Path | Trigger |
+|-----------|--------|------|---------|
+| `executeInsts()` via `checkMisprediction(inst)` | Synchronous (Phase 4) | Non-memory branch mispredicts | After `inst->execute()` in the execute loop ([iew.cc:1288](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1288)) |
+| `LSQUnit::writeback()` via `iewStage->checkMisprediction(inst)` | **Asynchronous** (any cycle) | Load-value-dependent branch mispredicts | After D-cache response arrives, `LdWritebackEvent` fires, `writeback()` calls `checkMisprediction()` ([lsq_unit.cc:1148](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1148)) |
+
+**Hardware implications of async path:**
+
+1. **The async path fires outside of `IEW::tick()` Phase 4.** The
+   `LdWritebackEvent` is scheduled by `recvTimingResp()` when the D-cache
+   response arrives, which can be in any cycle. This means `checkMisprediction()`
+   can write squash signals to `iew_to_commit` at any time, not just during the
+   scheduled Phase 4 window.
+
+2. **Race condition with synchronous squashes:** The async path uses the same
+   `fetchRedirect[tid]` guard and `toCommit` wire as the synchronous path. If
+   a synchronous branch mispredict has already been written to `toCommit` in
+   the same cycle, the async path's `checkMisprediction()` guard
+   (`!fetchRedirect[tid] || !toCommit->squash[tid] || toCommit->squashedSeqNum[tid] > inst->seqNum`)
+   prevents overwriting it unless the load is older.
+
+3. **`wbNumInst` reset:** The `wbNumInst` counter is reset to 0 at the end of
+   `executeInsts()` ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375))
+   specifically so that async load writebacks can use `instToCommit()` to place
+   instructions into the writeback pipeline register without conflicting with
+   Phase 4 writeback slot allocation.
+
+4. **Activity wakeup:** The async path calls `iewStage->activityThisCycle()`
+   to ensure the CPU ticks if the IEW stage is currently idle, preventing
+   deadlock where a load writeback would go unprocessed because the CPU is
+   descheduled.
 
 ### 2.6 Memory Ordering Violation Handling
 
@@ -500,7 +608,8 @@ the writeback loop.
 
 ### 2.8 Memory Replay/Retry Paths
 
-Four distinct paths handle memory instruction failures:
+Five distinct paths handle memory instruction failures. Four routes resolve
+within the IQ; the fifth (deferred translation) involves the page table walker.
 
 | Path | gem5 Method | Condition | Effect |
 |------|-------------|-----------|--------|
@@ -508,6 +617,74 @@ Four distinct paths handle memory instruction failures:
 | **Replay** | `replayMemInst()` | Blocking store completes; strictly-ordered load cleared at commit | Move all rescheduled instructions onto ready list |
 | **Retry** | `retryMemInst()` | D-cache NAK, cache NOT blocked | Push onto retry list for next cycle |
 | **Block** | `blockMemInst()` | D-cache NAK, cache IS blocked | Blocked until `cacheUnblocked()` |
+| **Defer (translation)** | `deferMemInst()` | `isTranslationDelayed() && fault == NoFault` — hardware page table walk in progress | Hold in IQ until translation completes; re-issues via `iq_deferred_mem_valid` |
+
+#### 2.8.1 Interaction with the Execute Loop
+
+Memory replay/retry paths interact with `executeInsts()` and the IQ scheduling
+loop as follows:
+
+**Reschedule → Replay protocol (two-phase):**
+
+1. **Phase 1 — Reschedule:** When `executeInsts()` encounters a load that
+   requires partial store-to-load forwarding or is a strictly-ordered load not
+   at the commit head, `rescheduleMemInst()` is called. The IQ marks the
+   instruction as "rescheduled" — it is NOT placed on the IQ ready list.
+   On the next cycle, `scheduleReadyInsts()` will skip it.
+
+2. **Phase 2 — Replay:** When the blocking condition clears (a blocking store
+   completes, or a strictly-ordered load is cleared at commit by
+   `replayMemInst(load)` at [iew.cc:1506](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1506)),
+   **all** previously rescheduled instructions are moved onto the IQ ready list.
+   They become eligible for selection in the next `scheduleReadyInsts()` call.
+
+**Retry path:**
+
+- When D-cache returns a NAK (retry) for a cache that is NOT currently
+  blocked, `retryMemInst()` pushes the instruction onto the IQ's retry list.
+- In the next cycle, `scheduleReadyInsts()` picks it up from the retry list
+  and re-issues it to execute. The instruction re-enters `executeInsts()` via
+  the `iq_to_exec` pipeline register.
+
+**Block → CacheUnblocked path:**
+
+- When D-cache returns a NAK for a cache that IS currently blocked (the
+  `blocked` flag is already set), `blockMemInst()` blocks the instruction
+  indefinitely. The IQ tracks it as "blocked."
+- When `cacheUnblocked()` is called (D-cache retry callback), the IQ moves
+  the blocked instruction to its ready list. It appears on the
+  `iq_blocked_mem_valid` signal and is scheduled in the next cycle.
+
+**Defer (translation) path:**
+
+- When `isTranslationDelayed()` is true and `fault == NoFault`, it means a
+  hardware page table walk is in progress. `deferMemInst()` holds the
+  instruction in the IQ without execution.
+- Once the translation completes (page walker fills the TLB), the instruction
+  becomes "deferred-ready" and appears on `iq_deferred_mem_valid`. It is
+  re-inserted into `executeInsts()` at the same point in the loop where it
+  was deferred.
+
+**Execute loop impact:**
+
+All memory replay/retry paths except the deferred translation path flow
+through `scheduleReadyInsts()` (Phase 4). The IQ's ready queues
+(age-ordered, per op-class) merge rescheduled, replayed, retried, and
+blocked instructions alongside newly-woken instructions. There is no
+priority distinction — the age-ordered arbiter selects the oldest ready
+instructions regardless of how they became ready.
+
+**Store writeback retry:**
+
+Stores in the writeback path have their own retry mechanism. When a store
+writeback packet receives a NAK (`recvTimingResp` with retry),
+`writebackBlockedStore()` is called. On `recvRetry()` → `cacheUnblocked()`,
+the stored packet is retried. If the retry succeeds (`isSent()`),
+`storePostSend()` advances the `storeWBIt` iterator. This path is
+independent of the IQ-based replay/retry paths above — it operates within
+the LSQ's store writeback loop (Phase 5). See
+[lsq_unit.cc:802-809](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L802-L809)
+and [lsq_unit.cc:1297-1303](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1297-L1303).
 
 ### 2.9 Non-Speculative Instruction Scheduling
 
@@ -558,27 +735,30 @@ When a squash signal arrives via the backward bus (`bc_iew_squash[tid]`):
 
 ## 3. Interfaces
 
-### 3.1 Forward Interface: Rename → IEW (`renameQueue`)
+### 3.1 Forward Interface: Rename → IEW (`rename_to_iew`)
 
 Read via `fromRename` wire at time buffer offset `-renameToIEWDelay`.
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `rc_size` | log2(MaxWidth+1) | Number of renamed instructions this cycle |
-| `rc_insts[MaxWidth]` | DynInstWidth | Renamed instructions |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `ri_valid[MaxWidth]` | MaxWidth | Registered (arrives `renameToIEWDelay` cycles after Rename output) | Per-instruction valid signals |
+| `ri_insts[MaxWidth]` | DynInstWidth each | Registered | Renamed instructions (with physical regs resolved) |
+| `ri_size` | log2(MaxWidth+1) | Registered | Number of valid instructions this cycle |
 
 > **gem5:** `TimeBuffer<RenameStruct>` accessed via `renameQueue->getWire(-renameToIEWDelay)`.
+> The `ri_` prefix matches the top-level spec Section 3.1.5 naming
+> convention (`ri_valid` / `ri_insts` / `ri_size`).
 
 ### 3.2 Forward Interface: IQ → Execute (`iq_to_exec`)
 
 Registered pipeline stage — instructions written in cycle N are available to
 Execute in cycle N+1 (or after `issueToExecuteDelay` cycles).
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `ie_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `ie_insts[MaxWidth]` | DynInstWidth | Issued instructions ready for execution |
-| `ie_size` | log2(MaxWidth+1) | Number of issued instructions |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `ie_valid[MaxWidth]` | MaxWidth | Registered (arrives `issueToExecuteDelay` cycles after issue) | Per-instruction valid signals |
+| `ie_insts[MaxWidth]` | DynInstWidth | Registered | Issued instructions ready for execution |
+| `ie_size` | log2(MaxWidth+1) | Registered | Number of issued instructions |
 
 > **gem5:** `TimeBuffer<IssueStruct> issueToExecQueue` with `backComSize` and
 > `forwardComSize` parameters.
@@ -587,16 +767,16 @@ Execute in cycle N+1 (or after `issueToExecuteDelay` cycles).
 
 Carries **only squash signals** (instruction bundle removed — see Section 2.4).
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `ic_squash[MaxThreads]` | MaxThreads | Squash request flag |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
-| `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC state after mispredict |
-| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
-| `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
-| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (valid only when `ic_mispredict_inst != null`) |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `ic_squash[MaxThreads]` | MaxThreads | Registered (arrives `iewToCommitDelay` after IEW output) | Squash request flag |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Registered | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
+| `ic_next_pc[MaxThreads]` | PCStateWidth | Registered | Corrected PC state after mispredict |
+| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Registered | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
+| `ic_include_squash_inst[MaxThreads]` | MaxThreads | Registered | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
+| `ic_branch_taken[MaxThreads]` | MaxThreads | Registered | Actual branch direction (valid only when `ic_mispredict_inst != null`) |
 
-> **gem5:** `TimeBuffer<IEWStruct> iewQueue` with `iewToCommitDelay = 1`.
+> **gem5:** TimeBuffer<IEWStruct> with `iewToCommitDelay = 1`.
 > Fields `branchMispredict` and `mispredPC` in `IEWStruct` are dead code —
 > omitted from this spec.
 
@@ -605,26 +785,26 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 Produced by IEW (self-generated) or by Commit (consumed by IEW and Rename).
 Signal source is indicated in the "gem5 Origin" column.
 
-| Signal | Width | Description | gem5 Origin |
-|--------|-------|-------------|-------------|
-| `bc_iew_block[MaxThreads]` | MaxThreads | Block IEW dispatch (self-generated by IEW when internal resources are full) | `TimeStruct.iewBlock` |
-| `bc_iew_unblock[MaxThreads]` | MaxThreads | Unblock IEW dispatch (self-generated by IEW when resources free up) | `TimeStruct.iewUnblock` |
-| `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal for IEW (from Commit) | `CommitComm.squash` |
-| `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is in squash mode — forces dispatch into `Squashing` state (suppresses new dispatch, drains Rename inputs via `emptyRenameInsts()`). Does NOT gate execute/writeback (Phase 4) in gem5 — squashed instructions are handled individually via `inst->isSquashed()` checks. Set by Commit when ROB squash is in progress; deasserted when squash walk completes. | `CommitComm.robSquashing` |
-| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | LSQ has stores pending writeback (dedicated IEW→Commit wire, not bus-routed) | `IEW::hasStoresToWB()` cross-stage call |
-| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Non-speculative instruction scheduling trigger | `CommitComm.nonSpecSeqNum` |
-| `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` |
-| `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` |
-| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | IQ occupancy count (for Fetch/SMT policy) | `IewComm.iqCount` |
-| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | LSQ occupancy count (for Fetch/SMT policy) | `IewComm.ldstqCount` |
-| `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | Number of instructions dispatched this cycle (for Rename's `instsInProgress` tracking — see [rename.cc:469](file:///home/cp/gem5/src/cpu/o3/rename.cc#L469)) | `IewComm.dispatched` |
-| `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Number of loads dispatched to LQ this cycle (for Rename's `loadsInProgress` tracking — see [rename.cc:470](file:///home/cp/gem5/src/cpu/o3/rename.cc#L470)) | `IewComm.dispatchedToLQ` |
-| `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Number of stores dispatched to SQ this cycle (for Rename's `storesInProgress` tracking — see [rename.cc:471](file:///home/cp/gem5/src/cpu/o3/rename.cc#L471)) | `IewComm.dispatchedToSQ` |
-| `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) | Available IQ entries (for Rename's structural hazard check) | `IewComm.freeIQEntries` |
-| `bc_free_lq_entries[MaxThreads]` | log2(LQSize+1) | Available LQ entries (for Rename's structural hazard check) | `IewComm.freeLQEntries` |
-| `bc_free_sq_entries[MaxThreads]` | log2(SQSize+1) | Available SQ entries (for Rename's structural hazard check) | `IewComm.freeSQEntries` |
-| `bc_used_iq[MaxThreads]` | MaxThreads | IQ was used this cycle (Rename should re-read free entries) | `IewComm.usedIQ` |
-| `bc_used_lsq[MaxThreads]` | MaxThreads | LSQ was used this cycle (Rename should re-read free entries) | `IewComm.usedLSQ` |
+| Signal | Width | Timing | Description | gem5 Origin |
+|--------|-------|--------|-------------|-------------|
+| `bc_iew_block[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Block IEW dispatch (self-generated by IEW when internal resources are full) | `TimeStruct.iewBlock` |
+| `bc_iew_unblock[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Unblock IEW dispatch (self-generated by IEW when resources free up) | `TimeStruct.iewUnblock` |
+| `bc_iew_squash[MaxThreads]` | MaxThreads | Registered (arrives `commitToIEWDelay` cycles after Commit output) | Squash signal for IEW (from Commit) | `CommitComm.squash` |
+| `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Registered (held high for multiple cycles) | ROB is in squash mode — forces dispatch into `Squashing` state (suppresses new dispatch, drains Rename inputs via `emptyRenameInsts()`). Does NOT gate execute/writeback (Phase 4) in gem5 — squashed instructions are handled individually via `inst->isSquashed()` checks. Set by Commit when ROB squash is in progress; deasserted when squash walk completes. | `CommitComm.robSquashing` |
+| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | Combinational (dedicated wire) | LSQ has stores pending writeback (dedicated IEW→Commit wire, not bus-routed) | `IEW::hasStoresToWB()` cross-stage call |
+| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Registered (arrives `commitToIEWDelay` cycles after Commit output) | Non-speculative instruction scheduling trigger | `CommitComm.nonSpecSeqNum` |
+| `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Registered | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` |
+| `bc_strictly_ordered[MaxThreads]` | MaxThreads | Registered | Strictly ordered flag | `CommitComm.strictlyOrdered` |
+| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IQ occupancy count (for Fetch/SMT policy) | `IewComm.iqCount` |
+| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | LSQ occupancy count (for Fetch/SMT policy) | `IewComm.ldstqCount` |
+| `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of instructions dispatched this cycle (for Rename's `instsInProgress` tracking — see [rename.cc:469](file:///home/cp/gem5/src/cpu/o3/rename.cc#L469)) | `IewComm.dispatched` |
+| `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of loads dispatched to LQ this cycle (for Rename's `loadsInProgress` tracking — see [rename.cc:470](file:///home/cp/gem5/src/cpu/o3/rename.cc#L470)) | `IewComm.dispatchedToLQ` |
+| `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of stores dispatched to SQ this cycle (for Rename's `storesInProgress` tracking — see [rename.cc:471](file:///home/cp/gem5/src/cpu/o3/rename.cc#L471)) | `IewComm.dispatchedToSQ` |
+| `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) | Combinational | Available IQ entries (for Rename's structural hazard check) | `IewComm.freeIQEntries` |
+| `bc_free_lq_entries[MaxThreads]` | log2(LQSize+1) | Combinational | Available LQ entries (for Rename's structural hazard check) | `IewComm.freeLQEntries` |
+| `bc_free_sq_entries[MaxThreads]` | log2(SQSize+1) | Combinational | Available SQ entries (for Rename's structural hazard check) | `IewComm.freeSQEntries` |
+| `bc_used_iq[MaxThreads]` | MaxThreads | Combinational | IQ was used this cycle (Rename should re-read free entries) | `IewComm.usedIQ` |
+| `bc_used_lsq[MaxThreads]` | MaxThreads | Combinational | LSQ was used this cycle (Rename should re-read free entries) | `IewComm.usedLSQ` |
 
 > **HW Design Note on `bc_iew_block`/`bc_iew_unblock` routing:** These are
 > point-to-point signals (IEW→Rename). A hardware implementation should use
@@ -637,88 +817,90 @@ Signal source is indicated in the "gem5 Origin" column.
 
 ### 3.5 IEW → IQ Interface (insert / commit / wake)
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `iq_insert_valid` | 1 | Insert instruction into IQ |
-| `iq_insert_inst` | DynInstWidth | Instruction to insert |
-| `iq_insert_qualifier` | 2 | Insert type: `00` = normal, `01` = non-speculative, `10` = barrier |
-| `iq_wakeup_valid` | 1 | Wake up dependents (asserted from writeback path) |
-| `iq_wakeup_inst` | DynInstWidth | Completed (producer) instruction |
-| `iq_commit_seqnum` | SeqNumWidth | Commit all instructions up to this seqNum |
-| `iq_commit_thread` | ThreadIdWidth | Thread to commit for |
-| `iq_non_spec_seqnum` | SeqNumWidth | Non-speculative scheduling trigger (from backward bus) |
-| `iq_non_spec_thread` | ThreadIdWidth | Thread for non-speculative scheduling |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `iq_insert_valid[MaxWidth]` | MaxWidth | Dispatch cycle | Per-slot insert valid. Up to `MaxWidth` instructions may be inserted per cycle. |
+| `iq_insert_inst[MaxWidth]` | DynInstWidth each | Dispatch cycle | Per-slot instruction to insert |
+| `iq_insert_qualifier[MaxWidth]` | 2 each | Dispatch cycle | Per-slot insert type: `00` = normal, `01` = non-speculative, `10` = barrier |
+| `iq_insert_size` | log2(MaxWidth+1) | Dispatch cycle | Number of valid insert slots this cycle |
+| `iq_wakeup_valid[MaxWidth]` | MaxWidth | Writeback cycle | Per-slot wakeup valid. Up to `MaxWidth` producers may complete per cycle. |
+| `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | Writeback cycle | Per-slot completed (producer) instruction |
+| `iq_commit_seqnum` | SeqNumWidth | Commit cycle (delayed by `commitToIEWDelay`) | Commit all instructions up to this seqNum |
+| `iq_commit_thread` | ThreadIdWidth | Commit cycle (delayed by `commitToIEWDelay`) | Thread to commit for |
+| `iq_non_spec_seqnum` | SeqNumWidth | Commit cycle | Non-speculative scheduling trigger (from backward bus) |
+| `iq_non_spec_thread` | ThreadIdWidth | Commit cycle | Thread for non-speculative scheduling |
 
 ### 3.6 IQ → IEW Interface (response / issue / status)
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `iq_insert_ack` | 1 | Insertion acknowledged |
-| `iq_insert_full` | 1 | IQ is full (insertion rejected) |
-| `iq_issue_valid[MaxWidth]` | MaxWidth | Instructions issued this cycle |
-| `iq_issue_insts[MaxWidth]` | DynInstWidth | Issued instructions |
-| `iq_issue_size` | log2(MaxWidth+1) | Number of issued instructions |
-| `iq_wake_count` | log2(MaxWidth+1) | Number of dependents woken |
-| `iq_free_entries` | log2(IQSize+1) | Available IQ entries |
-| `iq_has_ready` | 1 | Has at least one ready instruction |
-| `iq_deferred_mem_valid` | 1 | Deferred memory instruction ready |
-| `iq_deferred_mem_inst` | DynInstWidth | Deferred mem instruction |
-| `iq_blocked_mem_valid` | 1 | Blocked memory instruction ready |
-| `iq_blocked_mem_inst` | DynInstWidth | Blocked mem instruction |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `iq_insert_full` | 1 | Dispatch cycle (combinational) | IQ is full (insertion rejected) |
+| `iq_issue_valid[MaxWidth]` | MaxWidth | Issue cycle | Per-slot issue valid |
+| `iq_issue_insts[MaxWidth]` | DynInstWidth each | Issue cycle | Per-slot issued instructions |
+| `iq_issue_size` | log2(MaxWidth+1) | Issue cycle | Number of issued instructions |
+| `iq_wake_count` | log2(IQSize+1) | Writeback cycle | Total number of dependents woken across all completing producers |
+| `iq_free_entries` | log2(IQSize+1) | Every cycle (combinational) | Available IQ entries |
+| `iq_has_ready` | 1 | Every cycle (combinational) | Has at least one ready instruction |
+| `iq_deferred_mem_valid` | 1 | Issue cycle | Deferred memory instruction ready (translation completed) |
+| `iq_deferred_mem_inst` | DynInstWidth | Issue cycle | Deferred mem instruction |
+| `iq_blocked_mem_valid` | 1 | Issue cycle | Blocked memory instruction ready (cache unblocked) |
+| `iq_blocked_mem_inst` | DynInstWidth | Issue cycle | Blocked mem instruction |
 
 ### 3.7 IQ → FUPool Interface
 
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `fu_alloc_req_valid` | 1 | IQ→FUPool | Request functional unit |
-| `fu_alloc_op_class` | OpClassWidth | IQ→FUPool | Operation class needed |
-| `fu_free_req_valid` | 1 | IQ→FUPool | Free a functional unit |
-| `fu_free_fu_idx` | FUIdxWidth | IQ→FUPool | FU index to free |
-| `fu_free_next_cycle` | 1 | IQ→FUPool | Free starting next cycle (pipelined FU) |
-| `fu_alloc_resp_valid` | 1 | FUPool→IQ | Allocation result valid |
-| `fu_alloc_fu_idx` | FUIdxWidth | FUPool→IQ | Allocated FU index |
-| `fu_alloc_no_need` | 1 | FUPool→IQ | Instruction does not need an FU |
-| `fu_alloc_no_capable` | 1 | FUPool→IQ | No FU provides this capability |
-| `fu_alloc_busy` | 1 | FUPool→IQ | All capable FUs are busy |
-| `fu_op_latency` | LatencyWidth | FUPool→IQ | Operation latency for allocated FU |
-| `fu_op_pipelined` | 1 | FUPool→IQ | FU is pipelined |
-| `fu_complete_valid` | 1 | FUPool→IQ | FU operation completed |
-| `fu_complete_fu_idx` | FUIdxWidth | FUPool→IQ | Index of completed FU |
-| `fu_complete_inst_seqnum` | SeqNumWidth | FUPool→IQ | Sequence number of completed instruction |
-| `fu_complete_free_fu` | 1 | FUPool→IQ | Free FU on completion (1 = non-pipelined) |
+| Signal | Width | Timing | Direction | Description |
+|--------|-------|--------|-----------|-------------|
+| `fu_alloc_req_valid` | 1 | Issue cycle (combinational) | IQ→FUPool | Request functional unit |
+| `fu_alloc_op_class` | OpClassWidth | Issue cycle (combinational) | IQ→FUPool | Operation class needed |
+| `fu_free_req_valid` | 1 | Writeback/completion cycle | IQ→FUPool | Free a functional unit |
+| `fu_free_fu_idx` | FUIdxWidth | Writeback/completion cycle | IQ→FUPool | FU index to free |
+| `fu_free_next_cycle` | 1 | Writeback/completion cycle | IQ→FUPool | Free starting next cycle (pipelined FU) |
+| `fu_alloc_resp_valid` | 1 | Issue cycle (combinational) | FUPool→IQ | Allocation result valid |
+| `fu_alloc_fu_idx` | FUIdxWidth | Issue cycle (combinational) | FUPool→IQ | Allocated FU index |
+| `fu_alloc_no_need` | 1 | Issue cycle (combinational) | FUPool→IQ | Instruction does not need an FU |
+| `fu_alloc_no_capable` | 1 | Issue cycle (combinational) | FUPool→IQ | No FU provides this capability |
+| `fu_alloc_busy` | 1 | Issue cycle (combinational) | FUPool→IQ | All capable FUs are busy |
+| `fu_op_latency` | LatencyWidth | Issue cycle (combinational) | FUPool→IQ | Operation latency for allocated FU |
+| `fu_op_pipelined` | 1 | Issue cycle (combinational) | FUPool→IQ | FU is pipelined |
+| `fu_complete_valid` | 1 | Completion cycle (registered, `FUCompletion` event) | FUPool→IQ | FU operation completed |
+| `fu_complete_fu_idx` | FUIdxWidth | Completion cycle | FUPool→IQ | Index of completed FU |
+| `fu_complete_inst_seqnum` | SeqNumWidth | Completion cycle | FUPool→IQ | Sequence number of completed instruction |
+| `fu_complete_free_fu` | 1 | Completion cycle | FUPool→IQ | Free FU on completion (1 = non-pipelined) |
 
 ### 3.8 IEW/Dispatch → LSQ Interface
 
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `lsq_insert_load_valid` | 1 | IEW→LSQ | Insert load into LQ |
-| `lsq_insert_load_inst` | DynInstWidth | IEW→LSQ | Load instruction |
-| `lsq_insert_store_valid` | 1 | IEW→LSQ | Insert store into SQ |
-| `lsq_insert_store_inst` | DynInstWidth | IEW→LSQ | Store instruction |
-| `lsq_insert_is_atomic` | 1 | IEW→LSQ | Atomic (non-spec store) |
-| `lsq_insert_is_store_cond` | 1 | IEW→LSQ | Store conditional (non-spec store) |
-| `lsq_execute_req_valid` | 1 | IEW→LSQ | Request load/store execution |
-| `lsq_execute_is_load` | 1 | IEW→LSQ | 1=Load, 0=Store |
-| `lsq_execute_inst` | DynInstWidth | IEW→LSQ | Instruction to execute |
-| `lsq_commit_load_seqnum` | SeqNumWidth | IEW→LSQ | Commit loads up to this seqNum |
-| `lsq_commit_store_seqnum` | SeqNumWidth | IEW→LSQ | Commit stores up to this seqNum |
-| `lsq_writeback_req` | 1 | IEW→LSQ | Request store writeback to D-cache |
-| `lsq_insert_ack` | 1 | LSQ→IEW | Insertion acknowledged |
-| `lsq_insert_full` | 1 | LSQ→IEW | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | LSQ→IEW | Execute result valid |
-| `lsq_execute_resp_is_load` | 1 | LSQ→IEW | Response is for load (1) or store (0) |
-| `lsq_execute_fault` | FaultWidth | LSQ→IEW | Fault from memory access |
-| `lsq_execute_result` | DataWidth | LSQ→IEW | Load result data (loads and AMOs only) |
-| `lsq_free_lq_entries` | log2(LQSize+1) | LSQ→IEW | Available LQ entries |
-| `lsq_free_sq_entries` | log2(SQSize+1) | LSQ→IEW | Available SQ entries |
-| `lsq_store_violation` | 1 | LSQ→IEW | Memory ordering violation detected |
-| `lsq_store_violator_seqnum` | SeqNumWidth | LSQ→IEW | Sequence number of the violating load instruction (valid when `lsq_store_violation` is asserted). Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. |
-| `lsq_forwarding_data` | DataWidth | LSQ→IEW | Store-to-load forwarded data |
-| `lsq_forwarding_valid` | 1 | LSQ→IEW | Forwarding data is valid |
-| `lsq_writeback_req_to_dcache` | 1 | LSQ→D-Cache | Store writeback packet |
-| `lsq_writeback_addr` | AddrWidth | LSQ→D-Cache | Store address |
-| `lsq_writeback_data` | DataWidth | LSQ→D-Cache | Store data |
-| `lsq_writeback_size` | SizeWidth | LSQ→D-Cache | Store size |
+#### 3.8.1 IEW → LSQ (insert / execute / commit)
+
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `lsq_insert_load_valid` | 1 | Dispatch cycle | Insert load into LQ |
+| `lsq_insert_load_inst` | DynInstWidth | Dispatch cycle | Load instruction |
+| `lsq_insert_store_valid` | 1 | Dispatch cycle | Insert store into SQ |
+| `lsq_insert_store_inst` | DynInstWidth | Dispatch cycle | Store instruction |
+| `lsq_insert_is_atomic` | 1 | Dispatch cycle | Atomic (non-spec store) |
+| `lsq_insert_is_store_cond` | 1 | Dispatch cycle | Store conditional (non-spec store) |
+| `lsq_execute_req_valid` | 1 | Execute cycle | Request load/store execution |
+| `lsq_execute_is_load` | 1 | Execute cycle | 1=Load, 0=Store |
+| `lsq_execute_inst` | DynInstWidth | Execute cycle | Instruction to execute |
+| `lsq_commit_load_seqnum` | SeqNumWidth | Commit cycle (delayed by `commitToIEWDelay`) | Commit loads up to this seqNum |
+| `lsq_commit_store_seqnum` | SeqNumWidth | Commit cycle (delayed by `commitToIEWDelay`) | Commit stores up to this seqNum |
+| `lsq_writeback_req` | 1 | Writeback cycle (≥1 cycle after commit) | Request store writeback to D-cache |
+
+#### 3.8.2 LSQ → IEW (response / status / violation)
+
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `lsq_insert_full` | 1 | Dispatch cycle (combinational) | LSQ full (insertion rejected) |
+| `lsq_execute_resp_valid` | 1 | Loads: `DCACHE_HIT_CYCLES` after req; Stores: same-cycle; Forwarding: same-cycle | Execute result valid |
+| `lsq_execute_resp_is_load` | 1 | Matches `lsq_execute_resp_valid` | Response is for load (1) or store (0) |
+| `lsq_execute_fault` | FaultWidth | Matches `lsq_execute_resp_valid` | Fault from memory access |
+| `lsq_execute_result` | DataWidth | Matches `lsq_execute_resp_valid` | Load result data (loads and AMOs only) |
+| `lsq_free_lq_entries` | log2(LQSize+1) | Every cycle (combinational) | Available LQ entries |
+| `lsq_free_sq_entries` | log2(SQSize+1) | Every cycle (combinational) | Available SQ entries |
+| `lsq_store_violation` | 1 | Execute cycle (one-shot) | Memory ordering violation detected |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Valid when `lsq_store_violation = 1` | Sequence number of the violating load instruction. Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. |
+| `lsq_forwarding_data` | DataWidth | Matches `lsq_execute_resp_valid` (combinational for SQ hit) | Store-to-load forwarded data |
+| `lsq_forwarding_valid` | 1 | Matches `lsq_execute_resp_valid` (combinational for SQ hit) | Forwarding data is valid |
 
 > **Execute response timing:** For loads, `lsq_execute_resp_valid` is asserted
 > `DCACHE_HIT_CYCLES` cycles after the request (registered, via D-cache
@@ -727,13 +909,58 @@ Signal source is indicated in the "gem5 Origin" column.
 > stores only compute effective address). Store-to-load forwarding (SQ hit) is
 > also combinational.
 
+#### 3.8.3 LSQ → D-Cache / DTLB Interface Signals (cross-reference)
+
+The following signals are internal to the LSQ block and connect the LSQ to
+the D-cache and DTLB subsystems. They are listed here for cross-reference but
+are defined in the LSQ and top-level specs.
+
+**LSQ → D-Cache:**
+
+| Signal | Width | Defined In | Description |
+|--------|-------|-----------|-------------|
+| `dcache_req_valid` | 1 | LSQ Block Spec §3.3 | D-cache request valid |
+| `dcache_req_addr` | AddrWidth | LSQ Block Spec §3.3 | Physical memory address |
+| `dcache_req_is_load` | 1 | LSQ Block Spec §3.3 | 1=Load, 0=Store |
+| `dcache_req_data` | DataWidth | LSQ Block Spec §3.3 | Store data |
+| `dcache_req_size` | SizeWidth | LSQ Block Spec §3.3 | Access size |
+| `dcache_resp_valid` | 1 | LSQ Block Spec §3.3 | Response valid |
+| `dcache_resp_data` | DataWidth | LSQ Block Spec §3.3 | Load data |
+| `dcache_resp_fault` | FaultWidth | LSQ Block Spec §3.3 | Fault encountered |
+
+**LSQ → DTLB:**
+
+| Signal | Width | Defined In | Description |
+|--------|-------|-----------|-------------|
+| `dtlb_req_valid` | 1 | LSQ Block Spec §3.4 | Translation request |
+| `dtlb_req_vaddr` | AddrWidth | LSQ Block Spec §3.4 | Virtual address |
+| `dtlb_resp_valid` | 1 | LSQ Block Spec §3.4 | Translation complete |
+| `dtlb_resp_paddr` | AddrWidth | LSQ Block Spec §3.4 | Physical address |
+
+**IQ → MemDepUnit (violation notification):**
+
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `mdu_violation_valid` | 1 | Execute cycle (one-shot, same cycle as `lsq_store_violation`) | Memory ordering violation for StoreSet predictor training. IEW asserts this via `instQueue.violation(inst, violator)` at [iew.cc:1334](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1334). It is independent of the squash path — the MemDepUnit updates its prediction tables without affecting pipeline state. |
+| `mdu_violation_store_inst` | DynInstWidth | Matches `mdu_violation_valid` | Store that caused the violation |
+| `mdu_violation_load_inst` | DynInstWidth | Matches `mdu_violation_valid` | Load that was violated |
+
+> **Violation notification dual path:** When a memory ordering violation is
+> detected, IEW takes two simultaneous actions:
+> 1. **Squash path**: `lsq_store_violation` triggers `squashDueToMemOrder()`
+>    (see Section 2.6), writing squash signals to `iew_to_commit`.
+> 2. **Predictor training path**: `mdu_violation_valid` forwards the
+>    {store, violating-load} pair to the MemDepUnit's StoreSet predictor via
+>    `instQueue.violation(inst, violator)`. This is a combinational side-channel
+>    that does not affect pipeline state — the MemDepUnit uses it to avoid
+>    future violations by delaying the load.
+
 ### 3.9 IEW/Writeback → Scoreboard Interface
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `wb_sb_set_req_valid` | 1 | Mark register as ready (assert only when `pinnedWritesToComplete == 0`) |
-| `wb_sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready |
-| `wb_sb_set_pinned_writes_remaining` | log2(MaxPinnedWrites+1) | Number of pinned writes still pending (0 = safe to set ready) |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `wb_sb_set_req_valid` | 1 | Writeback cycle (combinational) | Mark register as ready. Assert only when all writeback preconditions are met AND `pinnedWritesToComplete == 0`. The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it. See Section 2.4 for the gating flow. |
+| `wb_sb_set_phys_reg` | PhysRegIdWidth | Writeback cycle (combinational) | Physical register to set ready |
 
 **Scoreboard write port arbitration priority** (Section 3.3.10):
 1. **Rename squash recovery `setReg`** (highest) — restores correct architectural state
@@ -742,41 +969,51 @@ Signal source is indicated in the "gem5 Origin" column.
 
 When squash recovery and writeback attempt to write the same entry in the same
 cycle, squash recovery must take priority — a concurrent writeback from a
-squashed instruction would be stale and incorrect.
+squashed instruction would be stale and incorrect. See the Scoreboard block spec
+Section 2.5 for the full arbitration pseudocode.
 
 ### 3.10 Execute → PhysRegFile Interface
 
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `rf_read_req_valid[MaxWidth]` | MaxWidth | Exec→RF | Read request per source operand |
-| `rf_read_phys_reg[MaxWidth]` | PhysRegIdWidth | Exec→RF | Physical register to read |
-| `rf_read_data[MaxWidth]` | DataWidth | RF→Exec | Register data values |
-| `rf_write_req_valid` | 1 | Exec→RF | Write request valid |
-| `rf_write_phys_reg` | PhysRegIdWidth | Exec→RF | Destination physical register |
-| `rf_write_data` | DataWidth | Exec→RF | Data to write |
-| `rf_write_reg_class` | RegClassWidth | Exec→RF | Register class (for multi-class RF) |
+> **Port-width note:** The PhysRegFile block spec defines read and write ports
+> on a **per-source-operand** basis: `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
+> and `rf_write_req_valid[WritebackWidth]`. The IEW→PhysRegFile interface below
+> shows the consolidated logical interface seen from the IEW side; within the
+> PhysRegFile, each source operand of each issuing instruction uses one read
+> port, and each completing instruction uses one write port. See
+> [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/PhysRegFile_Block_Spec.md)
+> Section 3 for the full per-operand decomposition.
 
-> **Register file port banking:** The `rf_read_req_valid[MaxWidth]` array
-> represents logical requests that must be arbitrated by the register file's
-> physical port structure (typically 2–4 read ports per bank).
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `rf_read_req_valid[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × 1 | Exec→RF | Execute cycle (registered via `iq_to_exec`) | Read request per source operand |
+| `rf_read_phys_reg[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × PhysRegIdWidth | Exec→RF | Execute cycle | Physical register to read per source operand |
+| `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | RF→Exec | `RF_READ_LATENCY` cycles after request | Register data values |
+| `rf_write_req_valid[WritebackWidth]` | WritebackWidth × 1 | WB→RF | Writeback cycle | Per-writeback-slot write request valid |
+| `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | WB→RF | Writeback cycle | Destination physical register per slot |
+| `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | WB→RF | Writeback cycle | Data to write per slot |
+| `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | WB→RF | Writeback cycle | Register class per slot (for multi-class RF dispatch) |
+
+> **Register file port banking:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
+> array represents logical requests that must be arbitrated by the register
+> file's physical port structure (typically 2–4 read ports per bank).
 
 ### 3.11 WB → ROB Interface
 
 Up to `MaxWidth` completions per cycle (Section 3.3.22).
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `wb_rob_update_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `wb_rob_update_seqnum[MaxWidth]` | SeqNumWidth | ROB entry to update (sequence number) |
-| `wb_rob_update_dest_reg[MaxWidth][MaxDestRegs]` | PhysRegIdWidth | Destination physical register indices |
-| `wb_rob_update_result[MaxWidth][MaxDestRegs]` | RegDataWidth | Execution result data |
-| `wb_rob_update_fault[MaxWidth]` | FaultWidth | Fault encountered (0 = no fault) |
-| `wb_rob_update_set_completed[MaxWidth]` | 1 | Mark execution-complete (`setExecuted()`) |
-| `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Mark commit-ready (`setCanCommit()`) |
-| `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
-| `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
-| `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store |
-| `wb_rob_update_size` | log2(MaxWidth+1) | Number of valid updates this cycle |
+| Signal | Width | Timing | Description |
+|--------|-------|--------|-------------|
+| `wb_rob_update_valid[MaxWidth]` | MaxWidth | Writeback cycle | Per-instruction valid signals |
+| `wb_rob_update_seqnum[MaxWidth]` | SeqNumWidth | Writeback cycle | ROB entry to update (sequence number) |
+| `wb_rob_update_dest_reg[MaxWidth][MaxDestRegs]` | PhysRegIdWidth | Writeback cycle | Destination physical register indices |
+| `wb_rob_update_result[MaxWidth][MaxDestRegs]` | RegDataWidth | Writeback cycle | Execution result data |
+| `wb_rob_update_fault[MaxWidth]` | FaultWidth | Writeback cycle | Fault encountered (0 = no fault) |
+| `wb_rob_update_set_completed[MaxWidth]` | 1 | Writeback cycle | Mark execution-complete (`setExecuted()`) |
+| `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Writeback cycle | Mark commit-ready (`setCanCommit()`) |
+| `wb_rob_update_branch_taken[MaxWidth]` | 1 | Writeback cycle | Actual branch direction (resolved at execute) |
+| `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Writeback cycle | Branch mispredict detected |
+| `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Writeback cycle | Effective address for load/store |
+| `wb_rob_update_size` | log2(MaxWidth+1) | Writeback cycle | Number of valid updates this cycle |
 
 ---
 
@@ -814,9 +1051,10 @@ Cycle N:
     │                                    See Section 5.2 for details.]
     ├── executeInsts()                      [Process FU completions, branch
     │                                       mispredict, memory violations;
-    │                                       fills iewQueue for writeback]
-    ├── writebackInsts()                    [Read iewQueue: wake dependents,
-    │                                       set Scoreboard]
+    │                                       fills writeback pipeline register
+    │                                       for writeback]
+    ├── writebackInsts()                    [Read writeback pipeline register:
+    │                                       wake dependents, set Scoreboard]
     ├── instQueue.scheduleReadyInsts()      [Schedule for NEXT cycle execution]
     └── issueToExecQueue.advance()          [Advance pipeline register]
 
@@ -883,6 +1121,88 @@ Total: **2 cycles** from mispredict detection to fetch redirect.
 **This spec's recommendation:** Backward squash signals should be
 **combinational (same-cycle)**, reducing latency to **1 cycle**. An optional
 direct IEW→BAC bypass can achieve **0 cycles** at the cost of additional wiring.
+
+### 4.5 Timing Constraints and Edge Behavior
+
+This section enumerates explicit timing constraints and edge behaviors that
+a hardware implementation must satisfy.
+
+#### 4.5.1 Phase Ordering Within a Cycle
+
+The six phases of `IEW::tick()` (Section 4.1) execute sequentially within a
+single cycle. The following constraints derive from this ordering:
+
+| Constraint | Rationale |
+|-----------|-----------|
+| Dispatch (Phase 3) must complete before execute (Phase 4) begins | Instructions dispatched this cycle may be ready to issue immediately; the IQ's ready queue must be fully populated before `scheduleReadyInsts()` |
+| `executeInsts()` must complete before `writebackInsts()` | Same-cycle writeback requires `instToCommit()` to have filled the writeback pipeline register |
+| `writebackInsts()` must complete before `scheduleReadyInsts()` | Woken dependents must be visible to the IQ selector in the current cycle (when `IQ_WAKE_SELECT_CYCLES=1`) |
+| `scheduleReadyInsts()` must complete before `issueToExecQueue.advance()` | The pipeline register advance commits the issue results for the next cycle |
+
+#### 4.5.2 Combinational vs. Registered Signal Classification
+
+| Signal Category | Timing | Examples |
+|----------------|--------|----------|
+| **Forward pipeline registers** | Registered (parameterized delay) | `ri_*` (renameToIEWDelay), `ie_*` (issueToExecuteDelay), `ic_*` (iewToCommitDelay=1) |
+| **Self-generated control signals** | Combinational | `bc_iew_block`, `bc_iew_unblock` |
+| **Backward bus Commit→IEW** | Registered (commitToIEWDelay) | `bc_iew_squash`, `bc_non_spec_seqnum` |
+| **Occupancy/status signals** | Combinational | `bc_iq_count`, `bc_free_iq_entries`, `bc_iew_has_stores_to_wb` |
+| **Dispatch output signals** | Combinational (dispatch cycle) | `iq_insert_*`, `lsq_insert_*` |
+| **Wakeup/scheduling signals** | Combinational (writeback/issue cycle) | `iq_wakeup_*`, `iq_issue_*` |
+
+#### 4.5.3 One-Shot Signal Requirements
+
+Several signals are valid for exactly one cycle and must be consumed
+immediately:
+
+| Signal | One-Shot Trigger | Consequence of Missed Consumption |
+|--------|------------------|-----------------------------------|
+| `lsq_store_violation` | `checkViolations()` detects a violation; flag is cleared when `getMemDepViolator()` is called | Violator identity lost; memory ordering violation silently dropped |
+| `lsq_store_violator_seqnum` | Valid only when `lsq_store_violation = 1` | Cannot identify which load was violated; squash point is undefined |
+| `mdu_violation_valid` | Same cycle as `lsq_store_violation` | StoreSet predictor misses a training opportunity; future violations possible |
+| `bc_non_spec_seqnum` | Asserted for 1 cycle when a non-speculative instruction reaches commit head | Non-speculative instruction remains unscheduled; pipeline deadlock |
+| `bc_strictly_ordered_load` | Asserted for 1 cycle when strictly-ordered load is cleared at commit | Load not replayed; pipeline stalls indefinitely |
+| `fetchRedirect[tid]` | Set true when a squash signal is written; never explicitly cleared (reset per-thread on new execution) | Multiple squashes for the same thread in the same cycle are suppressed |
+
+#### 4.5.4 Multi-Cycle Stretched Signals
+
+| Signal | Hold Duration | Consumer |
+|--------|--------------|----------|
+| `bc_iew_rob_squashing[tid]` | Held high for `O(SquashDepth / SquashWidth)` cycles during ROB walkback | IEW dispatch state machine |
+| `bc_iew_squash[tid]` | One-shot per squash event; may re-assert if a new squash arrives during `robSquashing` | IEW squash handler |
+| `bc_iew_block[tid]` | Held high as long as dispatch is blocked | Rename |
+| `bc_iew_unblock[tid]` | Asserted for 1 cycle when skid buffer drains | Rename |
+
+#### 4.5.5 Async Event -- Synchronous State Conflict
+
+The LSQ's `LdWritebackEvent` (Section 2.3.7) fires asynchronously and
+interacts with synchronous IEW state:
+
+1. **`toCommit` wire write:** Async events write directly to `toCommit->insts[wbNumInst]`
+   via `instToCommit()`. If `wbNumInst` has been reset (end of `executeInsts()`),
+   the write targets slot 0. This is safe because same-cycle writebacks were
+   already processed in Phase 4.
+
+2. **`checkMisprediction()` guard:** The async call uses the same `fetchRedirect[tid]`
+   and `toCommit->squash[tid]` guards as the synchronous path (Section 2.5).
+   A hardware implementation must ensure these signals are stable or atomically
+   read-modified-written across both paths.
+
+3. **Activity notification:** `activityThisCycle()` is called in both paths to
+   ensure the CPU does not deschedule while async work is pending.
+
+#### 4.5.6 Interface Handshake Requirements
+
+All request-response interfaces must follow a valid/ack handshake protocol:
+
+| Interface | Request Signal | Acknowledge/Response | Protocol |
+|-----------|---------------|---------------------|----------|
+| FU Allocation | `fu_alloc_req_valid` | `fu_alloc_resp_valid` | Request→Response same cycle (combinational) |
+| IQ Insert | `iq_insert_valid[N]` | `iq_insert_full` (inverse: 0 = accepted) | Request valid + not full → accepted same cycle |
+| LSQ Execute | `lsq_execute_req_valid` | `lsq_execute_resp_valid` | Load: registered (DCACHE_HIT_CYCLES delay); Store: combinational; Forwarding: combinational |
+| Scoreboard Set | `wb_sb_set_req_valid` | Implicit (write accepted same cycle) | Combinational write; must coexist with Rename ports (see port arbitration, Section 3.9) |
+| PhysRegFile Read | `rf_read_req_valid` | `rf_read_data` (after `RF_READ_LATENCY`) | Registered read; same-cycle bypass required for write→read forwarding |
+| PhysRegFile Write | `rf_write_req_valid` | Implicit (write accepted same cycle) | Combinational write; multi-dest instructions consume multiple ports |
 
 ---
 
@@ -1131,7 +1451,7 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |         │  │  Pre-exec fault: skip execute()          │                  |
 |         │  └──────────────────┬───────────────────────┘                  |
 |         │                     │                                          |
-|         │         iewQueue    │ (registered: iewToCommitDelay=1)         |
+|         │  WB pipeline register │ (registered: iewToCommitDelay=1)         |
 |         │                     v                                          |
 |         │  ┌──────────────────────────────────────────┐                  |
 |         │  │          Writeback                        │                  |

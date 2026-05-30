@@ -125,7 +125,7 @@ The three phases are:
 - The ROB walk completes (`rob_squash_walk_done` asserted).
 - `bc_rob_squashing[tid]` is deasserted.
 - Commit clears its internal `squash_in_progress[tid]` flag.
-- Commit drains the `freeingInProgress[tid]` buffer, issuing `cmt_fl_free_req_valid` / `cmt_fl_free_phys_reg` for each entry via the vectorized reclamation interface. Drain uses reclamation ports not consumed by commit-time frees in that cycle, at a rate of up to `MaxDestRegs` entries per cycle.
+- Commit drains the `freeingInProgress[tid]` buffer, issuing `cmt_fl_free_req_valid` / `cmt_fl_free_phys_reg` for each entry via the vectorized reclamation interface. Drain uses reclamation ports not consumed by commit-time frees in that cycle, at a rate of up to `MaxWidth × MaxDestRegs` entries per cycle (the full vectorized interface bandwidth).
 - The registers are now safely returned to the FreeList — no in-flight instruction can reference them.
 
 **Drain condition:** Commit drains when `!squash_in_progress[tid]` (an internal flag set when initiating a squash, cleared when the ROB walk completes). This avoids a circular dependency where Commit would read its own `robSquashing` output from the backward bus.
@@ -208,6 +208,55 @@ The FreeList operates in an SMT (Simultaneous Multithreading) context with the f
 5. **Per-class empty flags are global:** The `fl_alloc_empty[NumRegClasses]` status signals reflect the global availability of registers in each class, regardless of which thread is querying. A thread may see a class as non-empty but fail to allocate if another thread consumes the last register in the same cycle. Rename must handle this race condition (e.g., by re-checking `fl_alloc_empty` each cycle and stalling threads that lose the arbitration).
 
 6. **FIP write thread identification:** The `cmt_fip_write_thread` signal identifies which thread's FIP buffer receives the current batch of writes. Since a squash walk is always for a single thread, all `SquashWidth × MaxDestRegs` slots in a given cycle target the same thread's buffer.
+
+### 2.10 Reclamation Port Arbitration
+
+The `cmt_fl_free_req_*` vectorized interface has `MaxWidth × MaxDestRegs` slots shared between two reclamation sources: commit-time frees and `freeingInProgress` drain. Both sources originate from Commit and are multiplexed by Commit before driving the FreeList interface. This section defines the arbitration policy and behavior when both sources contend for ports.
+
+#### 2.10.1 Arbitration Policy
+
+Commit implements **strict priority** between the two reclamation sources:
+
+1. **Commit-time frees (highest priority).** The `prevPhysReg` of committing instructions must be reclaimed immediately. Delaying commit-time reclamation causes a false `fl_alloc_empty` indication, stalling Rename unnecessarily.
+2. **`freeingInProgress` drain (lower priority).** Squash-recovery registers are drained opportunistically into remaining slots.
+
+The arbitration is at the **per-cycle** level: in each cycle, Commit first fills as many `cmt_fl_free_req_*` slots as needed for commit-time frees, then fills the remaining slots from the `freeingInProgress` drain queue.
+
+#### 2.10.2 Slot Allocation Algorithm
+
+```
+available_slots ← MaxWidth × MaxDestRegs
+used_slots ← 0
+
+for each committing instruction (up to commitWidth):
+    for d in 0..committed_inst.num_dests-1:
+        if committed_inst.newPhysReg[d] != committed_inst.prevPhysReg[d]:
+            cmt_fl_free_req_valid[used_slots] ← 1
+            cmt_fl_free_phys_reg[used_slots] ← committed_inst.prevPhysReg[d]
+            used_slots ← used_slots + 1
+
+remaining_slots ← available_slots - used_slots
+
+for i in 0..min(remaining_slots, freeingInProgress[tid].size()):
+    cmt_fl_free_req_valid[used_slots + i] ← 1
+    cmt_fl_free_phys_reg[used_slots + i] ← freeingInProgress[tid].popFront()
+```
+
+In a cycle where no instructions commit (e.g., during squash recovery when the pipeline is stalled), all `MaxWidth × MaxDestRegs` slots are available for `freeingInProgress` drain. In practice, a single commit typically consumes at most `MaxDestRegs` slots (one instruction's destination registers), leaving the majority of slots available for drain.
+
+#### 2.10.3 Backpressure
+
+- **Commit-time frees never stall.** If all `MaxWidth × MaxDestRegs` slots are consumed by commit-time frees (worst case: `commitWidth` instructions × `MaxDestRegs` destinations each), `freeingInProgress` drain is deferred to subsequent cycles. This is safe because `freeingInProgress` entries do not need immediate reclamation — they can wait.
+- **`freeingInProgress` drain naturally rate-limits.** When few ports are available, drain completes over multiple cycles. The drain time is bounded by the formula in Section 4.4.
+- **If `freeingInProgress` is not empty and `!squash_in_progress[tid]`, drain is attempted every cycle** until the buffer is empty. There is no stall condition for the drain — it is fire-and-forget into the FreeList via the `cmt_fl_free_req_*` interface.
+
+#### 2.10.4 SMT Interactions
+
+In SMT mode, commit-time frees and FIP drain operate on a per-thread basis. Since Commit processes only one thread per cycle (per commit policy), commit-time frees in a given cycle are for a single thread. FIP drain may target any thread's buffer. Commit must ensure both sources' slot allocations are combined correctly and that the `cmt_fl_free_phys_reg` values carry valid `classValue()` fields for class dispatch at the FreeList.
+
+#### 2.10.5 Port Contention at the FreeList
+
+The FreeList itself does **not** perform arbitration. It unconditionally accepts all valid `cmt_fl_free_req_*` slots. The per-class FIFO write port limitation (Section 2.3: practical implementations may limit per-class write ports) is a backend resource constraint, not a frontend arbitration issue. If the per-class write ports are insufficient, the implementation must serialize across cycles, but the FreeList spec recommends providing `MaxWidth × MaxDestRegs` ports per class to avoid serialization.
 
 ---
 
@@ -486,7 +535,7 @@ The parent spec (Section 3.3.2) defines `fl_free_req_valid` and `fl_free_phys_re
 
 7. **Guard condition consistency:** The `newPhysReg != prevPhysReg` guard must be applied identically in all three contexts: (a) commit-time reclamation of `prevPhysReg`, (b) squash-time `freeingInProgress` population with `newPhysReg`, and (c) squash-time rename map restoration. This prevents misc/zero registers (where no rename occurred) from being incorrectly freed or restored.
 
-8. **Reclamation port arbitration correctness:** When commit-time frees and `freeingInProgress` drain compete for the same `cmt_fl_free_req_*` ports in the same cycle, commit-time frees must take priority. Delaying commit-time reclamation could cause a false `fl_alloc_empty` indication, stalling Rename unnecessarily.
+8. **Reclamation port arbitration correctness:** When commit-time frees and `freeingInProgress` drain compete for the same `cmt_fl_free_req_*` ports in the same cycle, commit-time frees must take priority (strict priority arbitration). Delaying commit-time reclamation could cause a false `fl_alloc_empty` indication, stalling Rename unnecessarily. The full arbitration policy and slot allocation algorithm are defined in Section 2.10.
 
 9. **FIFO ordering:** The per-class free list FIFO ordering must be preserved. Registers freed earlier must be allocated earlier. This ensures deterministic behavior and prevents starvation in SMT configurations where threads share the same free list pool.
 

@@ -246,18 +246,44 @@ if sb_reset_valid:
 
 ### 2.8 SMT Considerations
 
-The Scoreboard is a **shared** structure across all hardware threads:
+The Scoreboard is a **shared** structure across all hardware threads. Every thread's physical register readiness state is tracked in the same `regScoreBoard` array. This section covers the hardware implications for SMT configurations.
 
-- **Storage array:** The `regScoreBoard` array is shared — all threads' physical registers occupy the same flat index space. There is no per-thread banking or partitioning.
-- **Signal origins:** All interface signals are produced by per-thread pipeline stages. `sb_unset_req_valid`, `sb_rename_query_valid`, and `sq_sb_set_req_valid` originate from each thread's Rename stage; `wb_sb_set_req_valid` originates from each thread's IEW writeback path; `sb_query_valid` originates from each thread's IQ dispatch logic. In a multi-threaded implementation, these signals are multiplexed by thread ID before entering the Scoreboard's arbitration logic.
-- **No cross-thread conflicts:** Because each thread has its own rename map and physical register allocation, two threads never write to the same Scoreboard entry in the same cycle for conflicting purposes. A physical register is owned by exactly one thread at any time. The same-source multi-write invariant (Section 2.5.2) holds across threads.
-- **Squash recovery and `freeingInProgress`:** During squash recovery, gem5 delays the freelist update for squashed physical registers using `freeingInProgress[tid]` ([rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367)) to avoid ownership hazards in SMT configurations — a squashed register may still be in use by an in-flight instruction from another thread's IEW. This delay is a Rename/FreeList concern, not a Scoreboard concern; the Scoreboard's squash recovery `setReg` is applied immediately regardless of `freeingInProgress` status.
+#### 2.8.1 Storage Sharing
+
+The `regScoreBoard` array is shared across all threads — there is no per-thread banking or partitioning. All threads' physical registers occupy the same flat index space. This design is safe because:
+
+- Each physical register is owned by exactly one thread at any time, enforced by the per-thread RenameMap and FreeList allocation.
+- Two threads never write to the same Scoreboard entry in the same cycle for conflicting purposes (the same-source multi-write invariant, Section 2.5.2, holds across threads).
+
+#### 2.8.2 Signal Multiplexing
+
+All Scoreboard interface signals are produced by per-thread pipeline stages. In a multi-threaded hardware implementation, these signals are multiplexed by thread ID before entering the Scoreboard:
+
+| Signal Group | Per-Thread Origin | Multiplexing |
+|---|---|---|
+| `sb_unset_req_valid` / `sb_unset_phys_reg` | Each thread's Rename stage | Mux by `tid` before Scoreboard write arbitration |
+| `sb_rename_query_valid` / `sb_rename_query_phys_reg` | Each thread's Rename stage | Mux by `tid` before Scoreboard read ports |
+| `sq_sb_set_req_valid` / `sq_sb_set_phys_reg` | Each thread's Rename stage (squash recovery) | Mux by `tid` before Scoreboard write arbitration |
+| `wb_sb_set_req_valid` / `wb_sb_set_phys_reg` | Each thread's IEW writeback path | Mux by `tid` before Scoreboard write arbitration |
+| `sb_query_valid` / `sb_query_phys_reg` | Each thread's IQ dispatch logic | Mux by `tid` before Scoreboard read ports |
+
+The Scoreboard itself is thread-agnostic — it operates purely on flat physical register indices and does not need to know which thread a request comes from.
+
+#### 2.8.3 Cross-Thread Conflict Avoidance
+
+Because each thread has its own rename map and physical register allocation (see parent spec Section 2.13), the same-source multi-write invariant (Section 2.5.2) is maintained across threads. A physical register is owned by exactly one thread at any time, so cross-thread write conflicts are structurally impossible. The write-port arbitration (Section 2.5) still applies within each thread's own operations (e.g., a thread's squash recovery vs. its own rename allocation), but never across threads on the same physical register.
+
+#### 2.8.4 `freeingInProgress` and Squash Recovery
+
+During squash recovery, gem5 delays the freelist update for squashed physical registers using `freeingInProgress[tid]` ([rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367)) to avoid ownership hazards in SMT configurations — a squashed register may still be in use by an in-flight instruction from another thread's IEW. This delay is a Rename/FreeList concern, not a Scoreboard concern; the Scoreboard's squash recovery `setReg` is applied immediately regardless of `freeingInProgress` status. The Scoreboard correctly reflects that the physical register's data is still valid (ready) even though the register has not yet been returned to the FreeList.
 
 ---
 
 ## 3. Interface Signal Bundles
 
 ### 3.1 Rename → Scoreboard (unset — mark busy at allocation)
+
+> **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (set busy)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.1).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -268,12 +294,16 @@ The Scoreboard is a **shared** structure across all hardware threads:
 
 ### 3.2 Rename → Scoreboard (query — source readiness and WAW hazard check)
 
+> **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (query readiness)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.2).
+
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `sb_rename_query_valid` | `MaxWidth × MaxSrcRegs` | Rename → Scoreboard | Assert per-instruction per-source to query register readiness |
 | `sb_rename_query_phys_reg` | `MaxWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Physical register ID to check |
 
 ### 3.3 Scoreboard → Rename (readiness response)
+
+> **Top-level spec reference:** Section 3.3.3, "Scoreboard → Rename (readiness response)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.3).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -282,6 +312,8 @@ The Scoreboard is a **shared** structure across all hardware threads:
 **Source:** [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97) (`getReg`). Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). Also used for WAW hazard detection on non-serializing misc registers — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201).
 
 ### 3.4 Rename → Scoreboard (squash recovery set — mark ready)
+
+> **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (squash recovery set ready)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.4).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -300,12 +332,16 @@ The Scoreboard is a **shared** structure across all hardware threads:
 
 ### 3.5 IQ → Scoreboard (query at dispatch)
 
+> **Top-level spec reference:** Section 3.3.6, "IQ ↔ Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IQ block spec (Section 3.3).
+
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | IQ → Scoreboard | Assert per-instruction per-source at dispatch time |
 | `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | IQ → Scoreboard | Physical register ID to check |
 
 ### 3.6 Scoreboard → IQ (readiness response)
+
+> **Top-level spec reference:** Section 3.3.6, "IQ ↔ Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IQ block spec (Section 3.3).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -314,6 +350,8 @@ The Scoreboard is a **shared** structure across all hardware threads:
 **Source:** IQ dispatch-time initialization — see parent spec Section 3.3.6. The IQ uses this to initialize its internal dependency graph. After dispatch, the IQ tracks readiness via its own internal `regScoreboard` shadow (see [inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)). The IQ does **not** re-query the main Scoreboard for scheduling decisions — it uses local wakeup from `wakeDependents()`. The IQ's shadow is a write-through copy: cleared in `addToProducers()` on dispatch, set in `wakeDependents()` on producer completion. Squash recovery of the main Scoreboard does not require a separate IQ-side recovery pass (see parent spec Section 3.3.6).
 
 ### 3.7 IEW/Writeback → Scoreboard (set ready on result completion)
+
+> **Top-level spec reference:** Section 3.3.10, "IEW/Writeback → Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IEW block spec (Section 3.9).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -379,6 +417,68 @@ If a register is written (`setReg` or `unsetReg`) in cycle N and queried (`getRe
 In hardware, this is naturally satisfied if the read occurs in the first phase of the cycle and the write in the second phase, or if the storage uses read-before-write (RBW) semantics for same-cycle conflicts.
 
 **Same-stage forwarding exception:** When squash recovery writes to the Scoreboard in `Rename::doSquash()` and Rename subsequently reads the Scoreboard in `renameSrcRegs()` within the same cycle, the read **must** see the squash recovery write — the recovered readiness state is the correct architectural state for the instructions being renamed after the squash. In gem5, this is naturally satisfied because `doSquash()` executes before `renameSrcRegs()` within the same tick. In hardware, this requires a same-cycle bypass path from the squash recovery write port to the Rename read port, or equivalently, the squash recovery write must be applied in an earlier phase of the clock than the Rename read.
+
+### 4.5 Complete Write→Read Timing Example
+
+The following diagram shows the end-to-end lifecycle of a register's Scoreboard entry for a typical renameable register (e.g., integer register `r5` mapped to physical register `p12`):
+
+```
+Cycle:     N-1        N         N+1      N+2        N+3       N+4
+          │          │         │        │          │         │
+Rename    │          │Rename   │        │          │         │
+          │          │dest=r5  │        │          │         │
+          │          │→p12     │        │          │         │
+          │          │unset    │        │          │         │
+          │          │p12=busy │        │          │         │
+          │          │         │        │          │         │
+IEW       │          │         │Dispatch│Execute   │         │
+          │          │         │IQ      │          │         │
+          │          │         │        │          │         │
+Scoreboard│          │unsetReg │        │          │         │Writeback
+(read)    │          │p12=busy │        │          │         │setReg
+          │          │         │        │          │         │p12=ready
+          │          ▼         ▼        ▼          ▼         ▼
+          ├──────────┼─────────┼────────┼──────────┼─────────┼────►
+          │p12=ready │p12=busy │p12=    │p12=busy  │p12=busy │p12=
+          │          │         │busy    │          │         │ready
+          │          │         │        │          │         │
+          │ Rename   │ Rename  │ IQ     │          │         │ IQ
+          │ query    │ query   │ queries│          │         │ wakeup
+          │ src=r5   │ src=r5  │ p12:   │          │         │: reads
+          │ → ready  │ → busy  │ busy   │          │         │ p12=ready
+          │          │ (dep)   │ (init  │          │         │
+          │          │         │ deps)  │          │         │
+```
+
+**Key events by cycle:**
+
+| Cycle | Event | Scoreboard State (p12) | Consumer Impact |
+|-------|-------|------------------------|-----------------|
+| N-1 | Register is ready (initial or from prior writeback) | `ready` | Any Rename query for r5→p12 returns `ready` |
+| N | Rename allocates p12 as dest for instruction I (Rename→Scoreboard, priority 2) | `busy` | Rename query for instruction I+1's source=r5 returns `busy` → dependency registered |
+| N+1 | Instruction I dispatched to IQ. IQ queries Scoreboard for its sources | `busy` | IQ's `addToDependents()` initializes dependency graph: I's dest-p12 marked busy |
+| N+2 | Instruction I executes (function unit busy) | `busy` | No Scoreboard access |
+| N+3 | — (execution continuing for multi-cycle ops) | `busy` | No Scoreboard access |
+| N+4 | Writeback completes: `wakeDependents()` + Scoreboard setReg (IEW→Scoreboard, priority 3) | `ready` | IQ CAM wakeup matches p12 → all dependents' source regs marked ready. Next Rename query for r5→p12 returns `ready` |
+
+**Squash recovery timing (inserted between N+2 and N+3 if a branch mispredict is detected):**
+
+```
+Cycle:     N+2                    N+3 (squash detected)
+          │                      │
+Rename    │                      │Rename::doSquash()
+          │                      │sq_sb_set_req_valid(p12)
+          │                      │renameSrcRegs()
+          │                      │→ reads p12=ready
+          │                      ▼
+          ├──────────────────────┼──────────────────►
+          │p12=busy              │p12=ready
+          │                      │(bypass: sq write
+          │                      │ visible to rename
+          │                      │ read same cycle)
+```
+
+In the squash case, the Scoreboard entry for p12 is restored to `ready` in the same cycle as the squash. The RenameMap is also restored (p12 is no longer mapped to r5), and p12 is added to `freeingInProgress` for delayed FreeList return. The ready state correctly reflects that p12's data (from its previous producer, before the squashed allocation) is still valid. When p12 is re-allocated in a future cycle, `unsetReg` will mark it busy again.
 
 ---
 

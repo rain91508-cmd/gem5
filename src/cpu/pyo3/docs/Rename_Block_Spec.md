@@ -147,7 +147,7 @@ Rename interacts with the Scoreboard in three ways:
 |-----------|------|--------|
 | **Unset (mark busy)** | When allocating a new physical destination register | `sb_unset_req_valid`, `sb_unset_phys_reg` |
 | **Query readiness** | For each source register at rename time | `sb_rename_query_valid`, `sb_rename_query_phys_reg` → `sb_rename_query_ready` |
-| **Set ready (squash recovery)** | When undoing squashed destination mappings | `sb_set_req_valid`, `sb_set_phys_reg` |
+| **Set ready (squash recovery)** | When undoing squashed destination mappings | `sq_sb_set_req_valid`, `sq_sb_set_phys_reg` |
 
 The Scoreboard query is on the critical path — it must complete in the same
 cycle as the rename operation. The IQ also queries the Scoreboard at dispatch
@@ -226,6 +226,15 @@ free_sq = bc_free_sq_entries[tid]
 
 If `free_sq ≤ 0`, Rename breaks the rename loop with `FullSource = SQ`.
 
+> **Formula pattern:** All four structural hazard checks follow the same pattern:
+> `free_available = bc_free_X_entries[tid] - in_flight_adjustment`.
+> The in-flight adjustment depends on which counter is decremented by the
+> `bc_iq_dispatched`/`bc_dispatched_to_lq`/`bc_dispatched_to_sq` signals.
+> See Section 2.14 for the counter definitions and the pseudocode in
+> Section 8.3 for how these formulas are used in the rename loop.
+> With combinational occupancy readback (Section 4 of the parent spec), all
+> formulas simplify to direct `bc_free_*_entries[tid]` reads.
+
 #### 2.6.5 Priority
 
 The `min(free_rob, free_iq)` is computed first (ROB and IQ are checked for all
@@ -301,7 +310,10 @@ The flag is cleared during squash recovery.
 
 > **HW deviation note:** The `bc_serialize_after_active` approach (Section 2.5
 > of the parent spec) eliminates the `serializeOnNextInst` flag entirely.
+> The signal is **produced by Commit** (asserted when a `SerializeAfter`
+> instruction enters the ROB, deasserted when it commits) and **consumed by IQ**.
 > IQ holds younger instructions until the signal is deasserted.
+> Rename does **not** consume this signal.
 
 ### 2.8 Physical Register Availability Check
 
@@ -359,15 +371,12 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
        - Add `newPhysReg` to `freeingInProgress[tid]`.
      - Mark the squashed physical register as ready in the Scoreboard
        (**unconditional** — applies to all dest regs, not just renamed ones):
-       `scoreboard->setReg(newPhysReg)` → `sb_set_req_valid` /
-       `sb_set_phys_reg`.
+       `scoreboard->setReg(newPhysReg)` → `sq_sb_set_req_valid` /
+       `sq_sb_set_phys_reg`.
 
-   > **Note:** The `scoreboard->setReg()` call is unconditional because
-   > fixed-mapping registers (misc regs) where `newPhysReg == prevPhysReg`
-   > still need their scoreboard entry cleared. Without this, a subsequent
-   > instruction reading a fixed-mapping register after the squash would see
-   > a stale not-ready state. For renameable registers this is harmless
-   > (the physical register will be marked busy when re-allocated).
+   > **Note:** The `scoreboard->setReg()` call is made for **every** squashed instruction's destination registers (the caller always calls it), but the Scoreboard's internal `isAlwaysReady()` check (see Scoreboard block spec Section 2.3) short-circuits the write for serializing fixed-mapping registers (e.g., most misc registers on x86/RISC-V). The call is functionally meaningful only for:
+   > - **Non-serializing fixed-mapping registers** (misc regs where `isAlwaysReady() == false`, e.g., ARM `ID_PFR0_EL1`). Without this call, a subsequent instruction reading the register after the squash would see a stale not-ready state.
+   > - **Renameable registers** where the call is technically redundant (the physical register is unreachable until recycled and will be marked busy on next allocation), but harmless.
 
    > **Walk direction:** The ROB walk proceeds from the squash point toward
    > the tail (younger entries). When the same architectural register was
@@ -459,6 +468,52 @@ in-flight counts, decremented by `bc_dispatched_to_lq[tid]` and
 > **HW optimization:** With combinational occupancy readback (Section 4 of the
 > parent spec), these counters are eliminated.
 
+### 2.15 Reset and Initialization
+
+On processor reset or thread context switch, Rename must initialize all
+per-thread state to a clean starting condition. The reset protocol is triggered
+by a global reset signal (`cpu_reset`) or a per-thread context-switch signal
+(`thread_reset[tid]`).
+
+**Per-thread reset sequence:**
+
+```
+reset(tid):
+    renameStatus[tid] ← Idle
+    insts[tid].clear()
+    skidBuffer[tid].clear()
+    instsInProgress[tid] ← 0
+    loadsInProgress[tid] ← 0
+    storesInProgress[tid] ← 0
+    freeEntries[tid] ← {0, 0, 0, 0}
+    emptyROB[tid] ← false
+    stalls[tid].iew ← false
+    stalls[tid].commit ← false
+    serializeInst[tid] ← null
+    serializeOnNextInst[tid] ← false
+    freeingInProgress[tid].clear()
+    resumeSerialize[tid] ← false
+    resumeUnblocking[tid] ← false
+    blockThisCycle ← false
+    toIEWIndex ← 0
+```
+
+**Reset timing:** Reset may take multiple cycles if the `freeingInProgress`
+buffer requires sequential clearing. Rename is stalled (`renameStatus = Idle`)
+until reset completes. Normal operation begins the cycle after `thread_reset[tid]`
+is deasserted.
+
+```cpp
+// gem5 equivalent: Rename thread initialization at rename.cc:137-174
+// (clearInsts, reset state, resumeSerialize/resumeUnblocking = false)
+```
+
+> **Cross-reference:** The RenameMap, FreeList, and Scoreboard each have
+> independent reset/initialization protocols. See RenameMap block spec
+> (Section 2.11), FreeList block spec (Section 2.8), Scoreboard block spec
+> (Section 2.7). Rename does **not** reset these subordinate blocks — each
+> block owns its own reset sequence.
+
 ---
 
 ## 3. Interfaces
@@ -530,10 +585,18 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 | `bc_used_lsq[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | LSQ was used this cycle (re-read free entries) | `IewComm.usedLSQ` |
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Entries dispatched to LQ this cycle | `IewComm.dispatchedToLQ` |
 | `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Entries dispatched to SQ this cycle | `IewComm.dispatchedToSQ` |
-| `bc_serialize_after_active[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | SerializeAfter instruction is active in pipeline; IQ must hold younger instructions | `TimeStruct.serializeAfter` |
-
 > **HW design note:** `bc_iew_block` / `bc_iew_unblock` are point-to-point
 > signals from IEW to Rename. Use dedicated wires, not the shared backward bus.
+>
+> **Note on `bc_serialize_after_active`:** This signal is listed in the Rename
+> section of the backward control bus (Section 3.2.1 of the parent spec) for
+> organizational grouping with other Rename-related backward bus signals. Its
+> **actual direction is Commit → IQ**: it is **produced by Commit** (asserted
+> when a `SerializeAfter` instruction enters the ROB, deasserted when it commits)
+> and **consumed by IQ** (gates scheduling of younger instructions until
+> deasserted). Rename does **not** consume this signal. See Section 2.5 of the
+> parent spec for the `SerializeAfter` HW deviation and Section 7.4 of this spec
+> for the gem5 comparison.
 
 #### 3.2.2 From Commit
 
@@ -560,32 +623,51 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 
 ### 3.3 Rename ↔ RenameMap Interface
 
+> **Reference:** The authoritative RenameMap interface signal definitions are in
+> the RenameMap block spec (Section 3.1). This section summarizes the interface
+> from the Rename block perspective and maps to gem5 function calls. The parent
+> spec (Section 3.3.1) also defines these signals. For signal widths and
+> full vectorization, see the RenameMap block spec.
+
 #### 3.3.1 Rename → RenameMap (request)
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rmap_rename_req_valid` | 1 | Rename → RenameMap | Combinational | Request a rename operation (dest regs) |
-| `rmap_rename_arch_reg` | RegIdWidth | Rename → RenameMap | Combinational | Architectural register to rename |
-| `rmap_lookup_req_valid` | 1 | Rename → RenameMap | Combinational | Request a lookup (src regs) |
-| `rmap_lookup_arch_reg` | RegIdWidth | Rename → RenameMap | Combinational | Architectural register to look up |
-| `rmap_set_req_valid` | 1 | Rename → RenameMap | Combinational | Set a mapping (squash recovery) |
-| `rmap_set_arch_reg` | RegIdWidth | Rename → RenameMap | Combinational | Architectural register |
-| `rmap_set_phys_reg` | PhysRegIdWidth | Rename → RenameMap | Combinational | Physical register to map to |
-| `rmap_can_rename_req_valid` | 1 | Rename → RenameMap | Combinational | Request canRename check for an instruction |
-| `rmap_can_rename_inst` | DynInstWidth | Rename → RenameMap | Combinational | Instruction to check for register availability |
+Rename must support up to `MaxWidth` instructions per cycle, each with up to
+`MaxSrcRegs` source lookups and `MaxDestRegs` destination renames. The
+RenameMap interface is vectorized accordingly:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_rename_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Request a rename operation (dest regs). Slot `(i, d)` = `d`-th dest of `i`-th instruction. |
+| `rmap_rename_arch_reg[MaxWidth × MaxDestRegs]` | `RegIdWidth × MaxWidth × MaxDestRegs` | Architectural register to rename |
+| `rmap_lookup_req_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Request a lookup (src regs). Slot `(i, s)` = `s`-th source of `i`-th instruction. |
+| `rmap_lookup_arch_reg[MaxWidth × MaxSrcRegs]` | `RegIdWidth × MaxWidth × MaxSrcRegs` | Architectural register to look up |
+| `rmap_set_req_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set a mapping (squash recovery). Slot `(e, d)` = `d`-th dest of `e`-th ROB walk entry. |
+| `rmap_set_arch_reg[SquashWidth × MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register |
+| `rmap_set_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to map to |
+
+> **Multi-port SRAM requirement:** The RenameMap must support `MaxWidth × MaxSrcRegs`
+> read ports (for source lookups) and `MaxWidth × MaxDestRegs` write ports (for
+> destination renames) plus `SquashWidth × MaxDestRegs` write ports (for squash
+> recovery `setEntry`). With `MaxWidth = 8`, `MaxSrcRegs = 4`, `MaxDestRegs = 2`,
+> this is 32 read ports and 16 write ports per register class — exceeding typical
+> SRAM port counts. Practical hardware implementations use one or more of:
+> - **Banking** by register class (each class has independent SRAM with its own ports)
+> - **Time-multiplexing** across half-cycles (rename in first phase, commit/squash writes in second)
+> - **Register caching** to reduce map table port pressure
+> - **Checkpoint-based squash recovery** (eliminates per-cycle `setEntry` ports during squash)
 
 #### 3.3.2 RenameMap → Rename (response)
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rmap_rename_resp_valid` | 1 | RenameMap → Rename | Combinational | Rename result valid |
-| `rmap_rename_new_phys_reg` | PhysRegIdWidth | RenameMap → Rename | Combinational | New physical register allocated |
-| `rmap_rename_prev_phys_reg` | PhysRegIdWidth | RenameMap → Rename | Combinational | Previous physical register mapping |
-| `rmap_lookup_resp_valid` | 1 | RenameMap → Rename | Combinational | Lookup result valid |
-| `rmap_lookup_phys_reg` | PhysRegIdWidth | RenameMap → Rename | Combinational | Current physical register mapping |
-| `rmap_set_resp_done` | 1 | RenameMap → Rename | Combinational | Set mapping acknowledged |
-| `rmap_can_rename_result` | 1 | RenameMap → Rename | Combinational | True if sufficient free physical registers exist for all dest register classes |
-| `rmap_free_entries[NumRegClasses]` | log2(NumPhysRegs+1) × NumRegClasses | RenameMap → Rename | Combinational | Per-class free physical register count (used by `canRename`; derived from FreeList `fl_alloc_empty` per class) |
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_rename_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Rename result valid per slot |
+| `rmap_rename_new_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | New physical register allocated |
+| `rmap_rename_prev_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Previous physical register mapping |
+| `rmap_lookup_resp_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Lookup result valid per slot |
+| `rmap_lookup_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | Current physical register mapping |
+| `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set mapping acknowledged per slot |
+| `rmap_can_rename_result` | 1 | True if sufficient free physical registers exist for all dest register classes. Evaluated by `canRenameBundle()` before the rename loop. |
+| `rmap_free_entries[NumRegClasses]` | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count (derived from FreeList `fl_alloc_empty` per class) |
 
 **gem5 function call mapping:**
 - `renameMap->rename(archReg)` → `{newPhys, prevPhys}` — allocates from FreeList
@@ -615,135 +697,260 @@ that shadows the FreeList counts (updated on each allocation and free).
 
 ### 3.4 Rename ↔ FreeList Interface
 
-#### 3.4.1 Rename → FreeList (request)
+> **Reference:** The authoritative FreeList interface signal definitions are in
+> the FreeList block spec (Section 3.1). The parent spec (Section 3.3.2) also
+> defines these signals. This section summarizes the interface from the Rename
+> block perspective.
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `fl_alloc_req_valid` | 1 | Rename → FreeList | Combinational | Request physical register allocation |
-| `fl_alloc_reg_class` | RegClassWidth | Rename → FreeList | Combinational | Register class to allocate from |
-| `fl_free_req_valid` | 1 | Rename → FreeList | Combinational | Return a register to free list |
-| `fl_free_phys_reg` | PhysRegIdWidth | Rename → FreeList | Combinational | Physical register to free |
+#### 3.4.1 Rename → FreeList (allocation request)
 
-> **Note:** In this spec, the FreeList allocation is typically encapsulated within
-> the RenameMap `rename()` call. The `fl_free_req_valid` path from Rename is used
-> only in the gem5-compatible flow where Rename's `removeFromHistory()` calls
-> `freeList->addReg()`. In the spec's deviation (Commit owns reclamation), this
-> path is unused — Commit drives the `cmt_fl_free_req_*` signals instead.
-
-#### 3.4.2 FreeList → Rename (response)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `fl_alloc_resp_valid` | 1 | FreeList → Rename | Combinational | Allocation result valid |
-| `fl_alloc_phys_reg` | PhysRegIdWidth | FreeList → Rename | Combinational | Allocated physical register |
-| `fl_alloc_empty` | 1 | FreeList → Rename | Combinational | Free list empty (allocation failed) |
-
-### 3.5 Rename ↔ Scoreboard Interface
-
-#### 3.5.1 Rename → Scoreboard (set busy on dest rename)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_unset_req_valid` | 1 | Rename → Scoreboard | Combinational | Mark register as busy (not ready) |
-| `sb_unset_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Combinational | Physical register to unset |
-
-#### 3.5.2 Rename → Scoreboard (query source readiness)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_rename_query_valid` | 1 | Rename → Scoreboard | Combinational | Query register readiness at rename time |
-| `sb_rename_query_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Combinational | Physical register to check |
-
-#### 3.5.3 Scoreboard → Rename (readiness response)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_rename_query_ready` | 1 | Scoreboard → Rename | Combinational | Register is ready |
-
-#### 3.5.4 Rename → Scoreboard (squash recovery set ready)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_set_req_valid` | 1 | Rename → Scoreboard | Combinational | Mark register as ready (squash recovery) |
-| `sb_set_phys_reg` | PhysRegIdWidth | Rename → Scoreboard | Combinational | Physical register to set ready |
-
-### 3.6 Rename ↔ ROB Interface (Insertion + Structural Hazard Check)
-
-#### 3.6.1 Rename → ROB (insert request)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rob_insert_req_valid` | 1 | Rename → ROB | Combinational | Request to insert instruction |
-| `rob_insert_thread` | ThreadIdWidth | Rename → ROB | Combinational | Thread ID |
-| `rob_insert_inst` | DynInstWidth | Rename → ROB | Combinational | Instruction to insert (see Section 3.4.16 of the parent spec for field breakdown) |
-| `rob_insert_set_can_commit` | 1 | Rename → ROB | Combinational | Mark instruction as commit-ready at insert time. Asserted when `inst->canCommit()` is true at rename time: covers NOPs, store conditionals, barriers, non-speculative ops, and any instruction that does not require writeback before commit. In gem5, this flag is set by Commit after reading from the `rename_to_commit` buffer; this spec shifts the determination to Rename-time (see Section 2.5). |
-| `rob_free_entries_req` | 1 | Rename → ROB | Combinational | Query free ROB entries |
-
-#### 3.6.2 ROB → Rename (response)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rob_insert_ack` | 1 | ROB → Rename | Combinational | Insertion acknowledged |
-| `rob_free_entries` | log2(ROBSize+1) | ROB → Rename | Combinational | Number of free ROB entries |
-| `rob_is_full` | 1 | ROB → Rename | Combinational | ROB is full |
-| `rob_is_empty` | 1 | ROB → Rename | Combinational | ROB is empty (simple structural check — not the four-way `bc_rob_empty` conjunction) |
-
-#### 3.6.3 Rename → ROB (squash recovery walk request)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rob_squash_walk_req` | 1 | Rename → ROB | Combinational | Request ROB walk for squash recovery |
-| `rob_squash_walk_thread` | ThreadIdWidth | Rename → ROB | Combinational | Thread to walk |
-| `rob_squash_walk_start_seqnum` | SeqNumWidth | Rename → ROB | Combinational | Starting sequence number (squash point) |
-
-#### 3.6.4 ROB → Rename (squash recovery walk response — `SquashWidth` entries/cycle)
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `rob_squash_walk_valid[SquashWidth]` | SquashWidth | ROB → Rename | Combinational | Walk entry is valid |
-| `rob_squash_walk_seqnum[SquashWidth]` | SeqNumWidth × SquashWidth | ROB → Rename | Combinational | Sequence number of current entry |
-| `rob_squash_walk_num_dests[SquashWidth]` | log2(MaxDestRegs+1) × SquashWidth | ROB → Rename | Combinational | Number of destination registers |
-| `rob_squash_walk_arch_reg[SquashWidth][MaxDestRegs]` | RegIdWidth × SquashWidth × MaxDestRegs | ROB → Rename | Combinational | Architectural register for rename map restore |
-| `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | ROB → Rename | Combinational | Previous physical register (for `rmap_set_req`) |
-| `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | ROB → Rename | Combinational | Allocated physical register (for `freeingInProgress`) |
-| `rob_squash_walk_done` | 1 | ROB → Rename | Combinational | Walk complete |
-
-### 3.7 `rob_insert_inst` Field Breakdown
+Vectorized to `MaxWidth × MaxDestRegs` slots supporting simultaneous allocation
+for all destination registers across all instructions renamed in a cycle:
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `robii_seqnum` | SeqNumWidth | Sequence number |
-| `robii_tid` | ThreadIdWidth | Thread ID |
-| `robii_pc` | AddrWidth | Instruction PC |
-| `robii_num_dests` | log2(MaxDestRegs+1) | Number of destination registers |
-| `robii_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register IDs (register class + index) |
-| `robii_phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Physical destination registers |
-| `robii_prev_phys_reg[MaxDestRegs]` | PhysRegIdWidth | Previous physical register for each dest (critical for squash recovery) |
+| `fl_alloc_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation request. Slot `(i, d)` = `d`-th dest of `i`-th instruction. |
+| `fl_alloc_req_reg_class[MaxWidth × MaxDestRegs]` | `RegClassWidth × MaxWidth × MaxDestRegs` | Register class per slot |
+
+> **Note:** In this spec, FreeList allocation is typically encapsulated within
+> the RenameMap `rename()` call. The `fl_alloc_req_*` signals may be driven
+> either by Rename directly or by the RenameMap as an internal interface.
+> The `fl_free_req_valid` path from Rename is **not used** in this spec —
+> Commit drives all reclamation via `cmt_fl_free_req_*` signals. See the
+> FreeList block spec (Section 3.3) for the Commit → FreeList reclamation
+> interface.
+
+#### 3.4.2 FreeList → Rename (allocation response)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if the class is empty. |
+| `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
+| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()` / `canRenameBundle()`.
+
+### 3.5 Rename ↔ Scoreboard Interface
+
+> **Reference:** The authoritative Scoreboard interface signal definitions are in
+> the Scoreboard block spec (Sections 3.1–3.4). The parent spec (Section 3.3.3)
+> also defines these signals. This section summarizes the interface from the
+> Rename block perspective.
+
+#### 3.5.1 Rename → Scoreboard (set busy on dest rename)
+
+Vectorized to `MaxWidth × MaxDestRegs` slots, one per instruction per dest reg:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sb_unset_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Mark register as busy (not ready) per slot |
+| `sb_unset_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Physical register to unset per slot |
+
+#### 3.5.2 Rename → Scoreboard (query source readiness)
+
+Vectorized to `MaxWidth × MaxSrcRegs` slots, one per instruction per source reg:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Query register readiness per slot |
+| `sb_rename_query_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | Physical register to check per slot |
+
+#### 3.5.3 Scoreboard → Rename (readiness response)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Per-query readiness result. Combinational (same-cycle as query). |
+
+#### 3.5.4 Rename → Scoreboard (squash recovery set ready)
+
+Vectorized to `SquashWidth × MaxDestRegs` slots, one per ROB walk entry per dest:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Mark register as ready (squash recovery) per slot |
+| `sq_sb_set_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to set ready per slot |
+
+### 3.6 Rename → Commit (freeingInProgress Write Interface)
+
+During the ROB squash walk, Rename writes squashed physical register IDs into
+Commit's `freeingInProgress` buffer. This interface is defined in the
+RenameMap block spec (Section 3.2.3) and FreeList block spec (Section 3.2):
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Per-slot valid for writing a phys reg into `freeingInProgress`. Only asserted for entries where `new_phys_reg != prev_phys_reg`. |
+| `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register ID to push per slot |
+| `cmt_fip_write_thread` | `ThreadIdWidth` | Thread ID identifying which thread's buffer receives this batch |
+
+**Drain ownership:** Commit drains the buffer when `squash_in_progress[tid]`
+transitions from true to false. Rename populates the buffer during the squash
+walk but does **not** drain it. See the FreeList block spec (Section 2.5) for
+the three-phase protocol and Section 7.3 of this spec for the gem5 deviation.
+
+### 3.7 Rename ↔ ROB Interface (Insertion + Structural Hazard Check)
+
+> **Reference:** The authoritative ROB interface signal definitions are in the
+> ROB block spec (Sections 3.1–3.4). The parent spec (Sections 3.3.4, 3.4.16)
+> also defines these signals. This section summarizes the interface from the
+> Rename block perspective.
+
+#### 3.7.1 Rename → ROB (insert request)
+
+Vectorized to `InsertWidth` slots (= `min(MaxWidth, RenameWidth)`):
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_insert_req_valid[InsertWidth]` | `InsertWidth` | Per-instruction request to insert |
+| `rob_insert_thread` | `ThreadIdWidth` | Thread ID |
+| `rob_insert_inst[InsertWidth]` | `DynInstWidth × InsertWidth` | Instructions to insert (see ROB block spec Section 4.2 for field breakdown) |
+| `rob_insert_set_can_commit[InsertWidth]` | `InsertWidth` | Mark instruction as commit-ready at insert time. Asserted when `inst->canCommit()` is true at rename time. For NOPs, must be accompanied by `rob_insert_set_executed`. See ROB block spec Section 2.2. |
+| `rob_insert_set_executed[InsertWidth]` | `InsertWidth` | Mark instruction as already executed at insert time. Only NOPs — bypasses IQ entirely. See ROB block spec Section 2.2. |
+
+#### 3.7.2 ROB → Rename (insert response)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_insert_ack[InsertWidth]` | `InsertWidth` | Per-instruction insertion acknowledged |
+| `rob_free_entries` | `log2(ROBSize+1)` | Number of free ROB entries |
+| `rob_is_full` | 1 | ROB is full |
+| `rob_is_empty` | 1 | ROB is empty (simple structural check — not `bc_rob_empty`) |
+
+#### 3.7.3 Rename → ROB (squash recovery walk request)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_squash_walk_req` | 1 | Request ROB walk for squash recovery |
+| `rob_squash_walk_thread` | `ThreadIdWidth` | Thread to walk |
+| `rob_squash_walk_start_seqnum` | `SeqNumWidth` | Starting sequence number (squash point) |
+
+#### 3.7.4 ROB → Rename (squash recovery walk response — `SquashWidth` entries/cycle)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_squash_walk_valid[SquashWidth]` | `SquashWidth` | Walk entry is valid per slot |
+| `rob_squash_walk_seqnum[SquashWidth]` | `SeqNumWidth × SquashWidth` | Sequence number of current entry |
+| `rob_squash_walk_num_dests[SquashWidth]` | `log2(MaxDestRegs+1) × SquashWidth` | Number of destination registers |
+| `rob_squash_walk_arch_reg[SquashWidth][MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register for rename map restore |
+| `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Previous physical register (for `rmap_set_req`) |
+| `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Allocated physical register (for `freeingInProgress`) |
+| `rob_squash_walk_done` | 1 | Walk complete |
+
+#### 3.7.5 Squash Walk Handshake Protocol
+
+The ROB squash walk uses a request/streaming-response protocol:
+
+1. **Request:** Rename asserts `rob_squash_walk_req` with `rob_squash_walk_thread`
+   and `rob_squash_walk_start_seqnum`. This is a single-cycle pulse.
+
+2. **Streaming response:** The ROB asserts `rob_squash_walk_valid[s]` for up to
+   `SquashWidth` entries per cycle. Each cycle, Rename reads the valid entries
+   and issues `rmap_set_req` and `cmt_fip_write` for each destination register
+   where `new_phys_reg != prev_phys_reg`.
+
+3. **Completion:** The ROB asserts `rob_squash_walk_done` when all entries from
+   the first entry after the squash point to the tail have been read. After
+   `rob_squash_walk_done`, Rename transitions to `Running` (or `SerializeStall`
+   / `Unblocking` if resume flags are set).
+
+4. **Stall guarantee:** Rename is stalled during the entire walk. The
+   `bc_rename_rob_squashing` signal gates Rename from processing new
+   instructions. The walk must complete before Rename resumes normal operation.
+
+> **Timing constraint:** The recovery walk (Rename reading ROB entries from
+> squash point toward tail) and the squash invalidation walk (ROB invalidating
+> entries from tail toward head) proceed simultaneously but in opposite
+> directions. Both use the same `SquashWidth` bandwidth to ensure the recovery
+> walk reads entries before the invalidation overwrites them. See the ROB block
+> spec (Section 2.7.4) for the ordering protocol.
+
+### 3.8 `rob_insert_inst` Field Breakdown
+
+> **Reference:** The authoritative ROB entry field definitions are in the ROB
+> block spec (Section 4.2). This section summarizes the fields from the Rename
+> insert perspective.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `robii_seqnum` | `SeqNumWidth` | Sequence number |
+| `robii_tid` | `ThreadIdWidth` | Thread ID |
+| `robii_pc` | `AddrWidth` | Instruction PC |
+| `robii_num_dests` | `log2(MaxDestRegs+1)` | Number of destination registers |
+| `robii_flat_dest_reg[MaxDestRegs]` | `RegIdWidth` | Architectural dest register IDs (register class + index) |
+| `robii_phys_dest_reg[MaxDestRegs]` | `PhysRegIdWidth` | Physical destination registers |
+| `robii_prev_phys_reg[MaxDestRegs]` | `PhysRegIdWidth` | Previous physical register for each dest (critical for squash recovery) |
 | `robii_is_store` | 1 | Instruction is a store |
-| `robii_num_misc_dests` | log2(MaxMiscRegs+1) | Number of dest misc registers |
-| `robii_dest_misc_reg_idx[MaxMiscRegs]` | MiscRegIdxWidth | Dest misc register indices |
+| `robii_num_misc_dests` | `log2(MaxMiscRegs+1)` | Number of dest misc registers |
+| `robii_dest_misc_reg_idx[MaxMiscRegs]` | `MiscRegIdxWidth` | Dest misc register indices |
 
 ---
 
 ## 4. Timing
 
-### 4.1 Per-Cycle Behavior
+### 4.1 Per-Cycle Behavior (Formal Two-Phase Split)
+
+The Rename stage operates on a formal two-phase per-cycle schedule. This split
+is required because structural hazard checks (Phase 1) must complete before the
+rename loop (Phase 2) can determine which instructions to process. The split is
+not pipelined across cycles — both phases complete within a single clock cycle.
 
 ```
 Cycle N:  Decode writes dr_insts[MaxWidth] to decode_to_rename pipeline register
+
 Cycle N+1: Rename reads fromDecode, processes in tick():
-  Phase 1 (first half-cycle):
-    - Sort instructions into per-thread queues
-    - Read backward bus signals (free entries, stall, squash)
-    - Evaluate state transitions (checkSignalsAndUpdate)
-  Phase 2 (second half-cycle):
-    - Rename instructions (renameSrcRegs, renameDestRegs)
-    - Perform structural hazard checks
-    - Insert into ROB (rob_insert_*)
-    - Write renamed instructions to rename_to_iew pipeline register
-    - Update in-flight counters
+
+  ╔═══ Phase 1 (first half-cycle) ═══════════════════════════════════════╗
+  ║ Input:  decode_to_rename pipeline register contents                  ║
+  ║ Output: Per-thread instruction queues, updated hazard state          ║
+  ║                                                                      ║
+  ║  1. sortInsts(): Distribute instructions into insts[tid] queues      ║
+  ║  2. Read backward bus signals:                                       ║
+  ║     - Free-entry counts (bc_free_*_entries[tid])                     ║
+  ║     - Stall signals (bc_iew_block[tid])                              ║
+  ║     - Squash signals (bc_rename_squash[tid])                         ║
+  ║     - SerializeStall conditions (bc_rob_empty[tid])                  ║
+  ║  3. checkSignalsAndUpdate(tid):                                      ║
+  ║     - Handle squashes (mark instructions, initiate ROB walk)         ║
+  ║     - Evaluate state transitions (Running↔Blocked↔Squashing, etc.)  ║
+  ║     - Update cached free-entry counts (gated by bc_used_* signals)   ║
+  ║  4. Phase 2 prerequisites must be satisfied:                         ║
+  ║     - RenameMap read ports available (no conflict with commit)       ║
+  ║     - Scoreboard read ports available                                ║
+  ║     - ROB insert port available                                      ║
+  ╚══════════════════════════════════════════════════════════════════════╝
+  │
+  │ State handoff: renameStatus[tid], free-entry caches, insts[tid] queues
+  │
+  ╔═══ Phase 2 (second half-cycle) ═════════════════════════════════════╗
+  ║ Input:  Per-thread instruction queues, hazard state from Phase 1    ║
+  ║ Output: Written entries in rename_to_iew pipeline register,         ║
+  ║         ROB insertions, Scoreboard/RenameMap updates                ║
+  ║                                                                      ║
+  ║  1. rename(tid) for each active thread:                              ║
+  ║     a. canRenameBundle() check (pre-scan capacity)                   ║
+  ║     b. Structural hazard check using Phase 1 counts                  ║
+  ║     c. Per-instruction rename loop:                                  ║
+  ║        - renameSrcRegs(): RenameMap lookup + Scoreboard query        ║
+  ║        - renameDestRegs(): RenameMap rename + Scoreboard unset       ║
+  ║        - WAW hazard detection (handleMiscRegWaW)                     ║
+  ║        - SerializeBefore/After handling                              ║
+  ║        - LQ/SQ per-instruction checks                                ║
+  ║        - ROB insert (rob_insert_req_valid)                           ║
+  ║     d. Write renamed insts to rename_to_iew pipeline register        ║
+  ║  2. Update instsInProgress[tid] counters                             ║
+  ║  3. Evaluate blockThisCycle and call block(tid) if needed            ║
+  ╚══════════════════════════════════════════════════════════════════════╝
+
 Cycle N+2: IEW reads ri_insts[MaxWidth] from rename_to_iew
 ```
+
+**Phase boundary constraints:**
+- All backward bus signals read in Phase 1 must be stable for the entire cycle.
+- Phase 2 results (Scoreboard unset, RenameMap write, ROB insert) take effect at
+  the cycle boundary (registered writes).
+- Source register Scoreboard queries in Phase 2 must return values from the
+  beginning of the cycle (before any Phase 2 writes). This matches the RBW
+  (read-before-write) semantics of the Scoreboard (see Scoreboard block spec
+  Section 4.2).
+- If Phase 1 detects a squash, Phase 2 is skipped and the ROB walk begins
+  immediately (still within the same cycle). The walk may span multiple cycles.
 
 ### 4.2 Signal Timing Classification
 
@@ -754,7 +961,6 @@ Cycle N+2: IEW reads ri_insts[MaxWidth] from rename_to_iew
 | `rename → Decode` (block/unblock) | `bc_rename_block`, `bc_rename_unblock` | **Combinational** | Stalls must take effect immediately |
 | IEW → Rename (occupancy) | `bc_free_iq/lq/sq/rob_entries`, `bc_used_iq/lsq/rob`, `bc_iq_dispatched`, `bc_dispatched_to_lq/sq` | **Combinational** | Real-time occupancy eliminates shadow counters |
 | IEW → Rename (block/unblock) | `bc_iew_block`, `bc_iew_unblock` | **Combinational** | Point-to-point dedicated wire |
-| IEW → Rename (serialize) | `bc_serialize_after_active` | **Combinational** | IQ gating signal for SerializeAfter |
 | Commit → Rename (squash) | `bc_rename_squash`, `bc_rename_squash_seqnum`, `bc_rename_rob_squashing` | **Combinational** | Squash must propagate immediately |
 | Commit → Rename (commit) | `bc_rename_commit_seqnum`, `bc_free_rob_entries`, `bc_rob_empty`, `bc_used_rob` | **Combinational** | Real-time occupancy for hazard checks and `SerializeStall` exit |
 | Rename ↔ RenameMap | All `rmap_*` signals | **Combinational** | Same-cycle lookup/rename/set |
@@ -1216,8 +1422,11 @@ procedure doSquash(squash_seq_num, tid):
                 renameMap[tid].setEntry(archReg[d], prev_phys_reg[d])
                 // Buffer for delayed free
                 freeingInProgress[tid].append(new_phys_reg[d])
-            // Unconditional: mark squashed register as ready in scoreboard
-            // (required for fixed-mapping regs where newPhysReg == prevPhysReg)
+            // Mark squashed register as ready in the scoreboard.
+            // Called for every dest reg; Scoreboard's isAlwaysReady() check
+            // short-circuits writes for serializing fixed-mapping registers.
+            // Only meaningful for non-serializing fixed-mapping regs (e.g.,
+            // ARM ID_PFR0_EL1). Harmless for renameable registers.
             scoreboard.setReg(new_phys_reg[d])
 ```
 

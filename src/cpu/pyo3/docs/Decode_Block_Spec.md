@@ -45,6 +45,9 @@ through unchanged; Rename detects them and handles all serialization logic
 | `RenameToDecodeDelay` | Cycles | Pipeline latency from Rename to Decode (TimeBuffer offset for `fromRename` wire). |
 | `CommitToDecodeDelay` | Cycles | Pipeline latency from Commit to Decode (TimeBuffer offset for `fromCommit` wire). |
 | `IewToDecodeDelay` | Cycles | Pipeline latency from IEW to Decode (TimeBuffer offset for `fromIEW` wire — unused by current logic but wire is allocated). |
+| `decodeWidth` | int | Instructions forwarded per cycle by Decode. Must satisfy `decodeWidth <= MaxWidth`. Independent from Rename `renameWidth` and IEW `issueWidth`; determined by pipeline balancing. Typical: same as `MaxWidth`. |
+| `DecodeToRenameDelay` | Cycles | Pipeline latency from Decode to Rename on the `decodeQueue` (forward path). Instructions written by Decode arrive at Rename after this delay. Typical: `1`. |
+| `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. In hardware, backward bus signals should be combinational (see Section 8.2). |
 
 ---
 
@@ -75,13 +78,15 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth bits | Input | Per-instruction valid flags |
-| `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Input | Dynamic instruction data (seqNum, PC, staticInst, predicted target, etc.) |
+| `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Input | Dynamic instruction data (seqNum, PC, staticInst, predicted target, size, etc.) |
+| `fd_size` | log2(MaxWidth+1) bits | Input | Number of valid instructions this cycle. **Derivable** from the set-bit count of `fd_valid[]` — included for consistency with the top-level spec (Section 3.1.3); a hardware implementation may omit and derive from `fd_valid[]`. |
+| `fd_fetch_fault` | FaultWidth | Input | Fault encountered during fetch. In gem5, faults are carried inside instruction objects; in hardware, this sideband signal carries the same information (see top-level spec Section 3.1.3 note on fault communication). |
+| `fd_fault_seqnum` | SeqNumWidth | Input | Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. |
 
 > **HW Deviation Note:** gem5's `FetchStruct` uses only a scalar `size` field;
 > this spec adds per-instruction valid signals for hardware clarity.
-> The fault signals `fd_fetch_fault` / `fd_fault_seqnum` described in the
-> top-level spec (Section 3.1.3) are carried inside the instruction objects in
-> gem5 and handled at Commit. Decode passes them through transparently.
+> `fd_size` is retained for interface consistency with the top-level spec
+> but is redundant with the set-bit count of `fd_valid[]`.
 
 ### 4.2 Forward Pipeline Output: `decode_to_rename`
 
@@ -91,6 +96,7 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 |--------|-------|-----------|-------------|
 | `dr_valid[MaxWidth]` | MaxWidth bits | Output | Per-instruction valid flags |
 | `dr_insts[MaxWidth]` | MaxWidth × DynInstWidth | Output | Dynamic instruction data — nearly identical to `fd_insts` field set (Section 3.4.2 of top-level spec) |
+| `dr_size` | log2(MaxWidth+1) bits | Output | Number of valid instructions this cycle. **Derivable** from the set-bit count of `dr_valid[]` — included for consistency with the top-level spec (Section 3.1.4); a hardware implementation may omit and derive from `dr_valid[]`. |
 
 The `dr_insts` field set mirrors `fd_insts` (see top-level spec Section 3.4.1).
 Decode does **not** add significant new DynInst fields. Two minor modifications
@@ -101,11 +107,11 @@ occur during forwarding:
 | `inst->decodeTick = curTick() - inst->fetchTick` | [decode.cc:703](file:///home/cp/gem5/src/cpu/o3/decode.cc#L703) | Timing measurement; not relevant for hardware. Omit. |
 | `inst->setCanIssue()` for zero-source instructions | [decode.cc:690](file:///home/cp/gem5/src/cpu/o3/decode.cc#L690) | Implicitly captured by Rename stage source-ready flags for zero-source instructions. No explicit action needed. |
 
-> **Redundancy note:** gem5's `DecodeStruct` carries a scalar `size` field
-> alongside the `insts[]` array. In hardware, `dr_valid[MaxWidth]` encodes
-> the same information — the count of set bits in `dr_valid` equals `size`.
-> A hardware implementation should use `dr_valid[]` exclusively and derive
-> any needed count from it, avoiding a separate `dr_size` signal.
+> **HW Note on `setCanIssue()` for zero-source instructions:** gem5 calls
+> `inst->setCanIssue()` for instructions with `numSrcRegs() == 0`
+> at [decode.cc:690](file:///home/cp/gem5/src/cpu/o3/decode.cc#L690).
+> This is implicitly captured by Rename stage source-ready flags for
+> zero-source instructions. No explicit action needed in Decode hardware.
 
 ### 4.3 `decodeQueue` Buffering
 
@@ -261,10 +267,27 @@ The core decode logic per cycle, for each thread:
       > is architecturally undefined; the hardware implementation must compute
       > the fallthrough as `inst.pc + inst.size` and drive it onto
       > `bc_decode_next_pc[tid]`.
+      >
+      > **`inst.size` availability:** `inst.size` is the instruction byte size
+      > (e.g., 4 for RISC-V, 4 for ARM A64). It is not typically a separate
+      > wire in a hardware implementation — it can be derived from the ISA
+      > encoding carried in `fd_insts` (e.g., a fixed constant for fixed-width
+      > ISAs, or a 1–2 bit field in the instruction decode for variable-width
+      > ISAs like x86). In gem5, `inst->staticInst->size()` is available via
+      > the `StaticInst` pointer. In hardware, for fixed-width ISAs, the size
+      > is a compile-time constant; for variable-width ISAs, the pre-decode
+      > stage in Fetch determines the size and it passes through as an implicit
+      > property of the instruction encoding.
 
    e. **Direct branch resolution** — if `inst.isDirectCtrl()` AND
       (`inst.isUncondCtrl()` OR `inst.readPredTaken()`):
-      - Compute the actual target: `target = inst.branchTarget()`
+      - Compute the actual target via a **branch target adder**: a dedicated
+        hardware adder that sums `inst.pc` with the instruction's encoded
+        branch offset (sign-extended immediate field). In gem5, this is the
+        virtual function call `inst.branchTarget()` which dispatches to
+        ISA-specific `StaticInst::branchTarget()` implementations. In
+        hardware, this maps to a dedicated adder with the PC and sign-extended
+        immediate as inputs, producing `target` in the same cycle.
       - Compare against predicted target: `inst.readPredTarg()`
       - If `target != predicted`: **mispredict detected**. Squash with
         `control_miss = false`, update predicted target, break.
@@ -299,7 +322,22 @@ at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) exec
 
 5. **Drain queues** — clear `insts[tid]` and `skidBuffer[tid]`.
 
-6. **Pipeline cleanup** — call `cpu->removeInstsUntil(squash_seq_num, tid)`.
+6. **Pipeline cleanup** — in gem5, this is done via `cpu->removeInstsUntil(squash_seq_num, tid)`
+   which iterates over all pipeline stages and squashes younger instructions.
+   In hardware, this maps to driving the squash signals onto the backward bus
+   (steps 1–5 above): the backward bus `bc_decode_squash_to_fetch[tid]` and
+   `bc_decode_done_seqnum_to_fetch[tid]` signals propagate to all stages,
+   triggering each stage to squash instructions with `seqNum > squash_seq_num`
+   for `tid`. Specifically:
+   - **Fetch** flushes its fetch queue and resets PC from `bc_decode_next_pc`.
+   - **BAC** squashes the branch predictor via `squashFromDecode()`.
+   - **Rename** squashes in-flight instructions and rolls back the rename map.
+   - **IEW** squashes instructions in the IQ and LSQ.
+   - **Commit** drops squashed entries from the ROB.
+   No explicit "removeInstsUntil" bus transaction is needed — the squash
+   signals already carry the necessary information. The `squash_seq_num`
+   provides the boundary: instructions with `seqNum <= squash_seq_num` survive;
+   those with `seqNum > squash_seq_num` are squashed.
 
 > **Squash timing relative to skid buffer:** A decode-initiated squash drains
 > both `insts[tid]` and `skidBuffer[tid]` unconditionally in the same cycle
@@ -412,7 +450,7 @@ Each thread maintains an independent state machine with the following states:
 | Running/Idle | `bc_decode_squash[tid]` | Squashing | `squash(tid)` — drain queues, signal Fetch |
 | Running/Idle | `stalls[tid].rename` | Blocked | `block(tid)` — move insts to skid, assert `bc_decode_block_to_fetch` |
 | Running/Idle | No stall, has instructions | Running | `decodeInsts(tid)` — forward to Rename |
-| Running/Idle | No stall, no instructions | Running | Idle, increment idle stat |
+| Running/Idle | No stall, no instructions | Running | No work this cycle — increment idle-cycle stat; thread remains `Running` but has nothing to process. (Note: "Idle" in the per-cycle behavior table above refers to the `Idle` state, not the per-cycle idle condition described here.) |
 | Blocked | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch`, drain queues |
 | Blocked | `stalls[tid].rename` cleared | Unblocking | `decodeStatus = Unblocking`, attempt `unblock(tid)` |
 | Blocked | `stalls[tid].rename` still set | Blocked | Stay blocked; `skidInsert(tid)` moves new arrivals to skid buffer |
@@ -514,24 +552,39 @@ to the Decode pipeline stage:
 **Key timing constraints:**
 
 - Backward bus signals (`bc_rename_block`, `bc_rename_unblock`,
-  `bc_decode_squash`) are sampled at phase 3. They must be stable before
-  the Decode stage evaluates.
+  `bc_decode_squash`) are **combinational (same-cycle)** — they must be stable
+  before the Decode stage evaluates at phase 3. This follows the top-level
+  spec's timing recommendation (Section 4) that all backward control signals
+  are combinational to eliminate pipeline register latency and avoid the
+  need for shadow `instsInProgress` counters.
 - Forward output (`dr_valid[]`, `dr_insts[]`) is written at phase 4 and
-  available to Rename on the next cycle (after `DecodeToRenameDelay`).
-- Block/unblock signals to Fetch are written at phase 3–4 and take effect
-  after `DecodeToFetchDelay` cycles.
-- Squash signals to Fetch/BAC are written at phase 4 and take effect after
-  the backward bus latency.
+  available to Rename on the next cycle (after `DecodeToRenameDelay`)
+  via a registered pipeline path.
+- Block/unblock signals to Fetch (`bc_decode_block_to_fetch`,
+  `bc_decode_unblock_to_fetch`) are driven at phase 3–4 and are combinational
+  — Fetch sees them in the same cycle.
+- Squash signals to Fetch/BAC (`bc_decode_squash_to_fetch`,
+  `bc_decode_next_pc`, etc.) are driven at phase 4 and are combinational
+  — Fetch and BAC see them in the same cycle.
 
 ### 8.2 Pipeline Latency Summary
 
 | Path | Latency | Notes |
 |------|---------|-------|
-| Fetch → Decode | `FetchToDecodeDelay` cycles | Instructions written by Fetch arrive at Decode after this delay. |
-| Decode → Rename | `DecodeToRenameDelay` cycles | Instructions written by Decode arrive at Rename after this delay. |
-| Rename → Decode (block/unblock) | `RenameToDecodeDelay` cycles | Stall signals from Rename arrive at Decode after this delay. |
-| Commit → Decode (squash) | `CommitToDecodeDelay` cycles | Squash signals from Commit arrive at Decode after this delay. |
-| Decode → Fetch (squash/redirect) | 1 cycle (same TimeBuffer) | Decode writes to `toFetch` wire (slot 0); Fetch reads at the appropriate backward bus offset. |
+| Fetch → Decode | `FetchToDecodeDelay` cycles (registered) | Instructions written by Fetch arrive at Decode after this delay. Forward pipeline register. |
+| Decode → Rename | `DecodeToRenameDelay` cycles (registered) | Instructions written by Decode arrive at Rename after this delay. Forward pipeline register. |
+| Rename → Decode (block/unblock) | **Combinational** (same-cycle) | Stall signals from Rename are visible to Decode in the same cycle they are asserted. Per top-level spec Section 4 timing recommendation. |
+| Commit → Decode (squash) | **Combinational** (same-cycle) | Squash signals from Commit are visible to Decode in the same cycle they are asserted. Per top-level spec Section 4 timing recommendation. |
+| Decode → Fetch/BAC (squash/redirect) | **Combinational** (same-cycle) | Decode drives squash signals onto the backward bus; Fetch and BAC see them in the same cycle. In gem5, this uses `toFetch = timeBuffer->getWire(0)` (slot 0 write), which is effectively a same-cycle register bypass. |
+
+> **Deviation from gem5:** In gem5, all backward bus signals are registered
+> (one-cycle `TimeBuffer` delay). The top-level spec (Section 4) recommends
+> combinational backward bus for hardware to eliminate the registered delay,
+> which removes the need for `instsInProgress` shadow counters and reduces
+> squash latency. This block spec adopts the combinational recommendation.
+> A hardware implementation constrained by timing may insert up to one
+> register stage on the backward bus at the cost of one additional cycle
+> of stall/squash latency.
 
 ### 8.3 Skid Buffer Timing
 
@@ -585,7 +638,8 @@ to the Decode pipeline stage:
 | `iewToDecodeDelay` wire | **Allocated but unused** | `fromIEW` wire is set up in `setTimeBuffer()` but never read in the current logic. Hardware may omit. |
 | FetchStruct fault fields | **Passthrough** | gem5 embeds faults in instruction objects. A hardware implementation may use sideband signals or embed in instruction data (see top-level spec Section 3.1.3 note). |
 | Per-instruction valid signals | **HW deviation** | gem5 uses only `size` scalar. This spec adds `fd_valid[]` / `dr_valid[]` per-instruction valid bits for hardware interfaces. |
-| `dr_size` / `fd_size` scalar | **Omitted** | Redundant with `dr_valid[]` / `fd_valid[]`. Hardware should derive count from valid bits. |
+| `dr_size` / `fd_size` scalar | **Included for interface consistency** | Redundant with `dr_valid[]` / `fd_valid[]`. Included in the interface tables (Sections 4.1, 4.2) to match the top-level spec (Sections 3.1.3, 3.1.4). A hardware implementation may omit and derive the count from the set-bit count of the valid signals. |
+| `fd_fetch_fault` / `fd_fault_seqnum` | **Included for interface consistency** | In gem5, faults are carried inside instruction objects. These sideband signals are included in the interface table (Section 4.1) to match the top-level spec (Section 3.1.3). A hardware implementation may use sideband signals or embed faults in instruction data.
 
 ---
 

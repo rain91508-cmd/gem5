@@ -72,6 +72,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `is_branch` | `bool` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | `bool` | 1 | Whether the exit branch is predicted taken |
 | `bpu_history` | `PredictorHistory*` | HistWidth (see note) | Anchor/index to BPU speculative history. In this spec's HW model (Section 5.3 of parent spec), this is a **checkpoint index** into the BPU's internal history, not the full predictor metadata. On squash, the BPU rewinds to this anchor point. |
+| `bpu_history_valid` | `bool` | 1 | Whether the `bpu_history` anchor/index is still attached (not yet processed by the BPU). In gem5, this is implicit — `bpuHistory != nullptr` means valid. In hardware, the FTQ entry carries an explicit 1-bit flag. This flag is used by `popHead()` to detect Failure Case 1 (residual BPU history requires invalidation). Written by BAC at enqueue (`bpu_history_valid = 1`), cleared by `squashBpuHistories()` (`bpu_history_valid = 0`). |
 
 > **HW Design Note on `bpuHistory`:** In gem5, `bpuHistory` is a raw
 > `BPredUnit::PredictorHistory*` — a pointer to a plain struct (no linked-list
@@ -582,14 +583,55 @@ misprediction.
 > handling. The lock originates from BAC's pre-decode logic. In hardware,
 > `ftq_squash` and `ftq_lock` are combinational control signals from BAC to FTQ.
 
-### 3.4 BAC → FTQ: Control Signals
+### 3.4 Fetch → FTQ: `pop_head` Interface (Dequeue Control)
+
+The `popHead()` operation is initiated by Fetch when it has fully consumed a
+fetch target and needs to advance to the next entry. In gem5, this is a direct
+method call (`ftq->popHead(tid)`) that returns a boolean. In hardware, this
+must be a formal request/response handshake with failure signaling.
+
+**Request signals (Fetch → FTQ):**
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `pop_head_req_valid` | 1 | Fetch → FTQ | Combinational | Request to pop the head entry. Fetch asserts this for one cycle when it has consumed the current head FT and needs the next entry. |
+| `pop_head_req_tid` | ThreadIdWidth | Fetch → FTQ | Combinational | Thread ID of the FTQ partition to pop from. |
+
+**Response signals (FTQ → Fetch):**
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `pop_head_resp_valid` | 1 | FTQ → Fetch | Combinational | Pop operation completed this cycle. Valid in the same cycle as the request. |
+| `pop_head_resp_success` | 1 | FTQ → Fetch | Combinational | Pop succeeded (`true` = success, `false` = failure). Only meaningful when `pop_head_resp_valid == 1`. |
+| `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Combinational | Failure reason encoding. Valid when `pop_head_resp_valid == 1 && pop_head_resp_success == 0`. 0: `bpu_history_valid` still set (Failure Case 1). 1: FTQ in Locked state (Failure Case 2). 2–3: reserved. |
+
+**Handshake protocol:**
+
+1. Fetch asserts `pop_head_req_valid` with `pop_head_req_tid` for one cycle.
+2. FTQ evaluates the request in the same cycle (combinational):
+   - If the head entry has `bpu_history_valid == 1`: set `pop_head_resp_success = 0`, `pop_head_resp_fail_reason = 0`, transition FTQ to `Invalid`. The entry is **not** removed.
+   - If `ftqStatus[tid] == Locked`: set `pop_head_resp_success = 0`, `pop_head_resp_fail_reason = 1`, transition FTQ to `Invalid`. The entry **is** removed.
+   - Otherwise: set `pop_head_resp_success = 1`, remove the head entry, advance the head pointer.
+3. FTQ asserts `pop_head_resp_valid` in the same cycle.
+4. Fetch must not assert `pop_head_req_valid` when the FTQ is empty (`ftq_empty[tid] == 1` or `ftq_head_ready[tid] == 0`). This is a precondition enforced by Fetch's own state machine.
+
+> **HW Design Note:** The `pop_head_resp_fail_reason` signal is optional. A
+> minimal implementation can use only `pop_head_resp_success`. The failure
+> reason is implicit: if `bpu_history_valid` was set, the entry remains (Fetch
+> retries after squash); if the FTQ was locked, the entry was popped (Fetch
+> proceeds to `bacResteer()`). Fetch can distinguish these cases by checking
+> `ftq_head_ready[tid]` after the failed pop — if the head is still ready,
+> the entry was not removed (Failure Case 1); if the head is no longer ready,
+> the entry was removed (Failure Case 2).
+
+### 3.5 BAC → FTQ: Control Signals
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
 | `ftq_squash[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Squash all entries for this thread. Asserted by BAC after processing squash signals from the backward bus. Clears all entries and restores `Valid` state. |
 | `ftq_lock[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Lock the FTQ for this thread. Asserted by BAC's pre-decode logic when a complex instruction is detected. |
 
-### 3.5 FTQ → BAC: Status Signals
+### 3.6 FTQ → BAC: Status Signals
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
@@ -597,7 +639,7 @@ misprediction.
 | `ftq_ready[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is ready (not in Invalid state). gem5: `isReady(tid)` at [ftq.cc:152-155](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L152-L155). BAC checks this at [bac.cc:402](file:///home/cp/gem5/src/cpu/o3/bac.cc#L402) — if not ready, BAC enters `Idle`. |
 | `ftq_locked[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is in Locked state. gem5: `isLocked(tid)` at [ftq.cc:164-167](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L164-L167). BAC checks this at [bac.cc:410](file:///home/cp/gem5/src/cpu/o3/bac.cc#L410) — if locked, BAC enters `FTQLocked`. |
 
-### 3.6 FTQ Internal Probe Points (Observability)
+### 3.7 FTQ Internal Probe Points (Observability)
 
 | Probe | Direction | Description |
 |-------|-----------|-------------|
@@ -643,32 +685,98 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 | `fetch → ftq` (control) | `ftq_invalidate` | **Combinational** | Invalidate must take effect immediately |
 | `bac → ftq` (control) | `ftq_squash`, `ftq_lock` | **Combinational** | Squash/lock must take effect immediately |
 
-### 4.3 Recovery Timing
+### 4.3 Recovery Timing — Cycle-Accurate Protocol
 
-#### 4.3.1 Squash Latency (BAC-initiated)
+This section provides a register-transfer-level (RTL) cycle-by-cycle description
+of the two recovery paths: BAC-initiated squash and Fetch-initiated
+invalidate-then-squash. Signal assertion timing and state transitions are shown
+with explicit cycle boundaries.
 
-| Event | Latency | Description |
-|-------|---------|-------------|
-| `squashBpuHistories()` | O(FTQSize) cycles (HW) | Backward iteration over all FTQ entries; 1 cycle in gem5 (functional simulation) |
-| FTQ squash | 1 cycle | Queue cleared atomically on the cycle `ftq_squash` is asserted |
-| BAC restart | 1+ cycles | BAC re-enters `Running` state and begins producing new fetch targets |
-| Full recovery | O(FTQSize) + 2+ cycles (HW) | From squash signal to first new FT enqueued in FTQ |
+#### 4.3.1 Squash Recovery (BAC-Initiated)
 
-#### 4.3.2 Invalidate → Squash Recovery (Fetch-initiated)
+This path is triggered by Commit, Decode, or Drain squashes. The BAC processes
+the squash signal from the backward bus, calls `squashBpuHistories()`, then
+calls `ftq->squash(tid)`. The FTQ is cleared and restored to Valid within the
+same BAC cycle.
+
+**Cycle-accurate protocol (RTL view):**
+
+| Cycle | Event | Signal Assertions | FTQ State |
+|-------|-------|-------------------|-----------|
+| N | Squash signal arrives on backward bus (from Commit or Decode). BAC reads it in `checkSignalsAndUpdate()`. | `bc_commit_squash[tid]` or `bc_decode_squash_to_fetch[tid]` asserted | Current state (Valid/Locked/etc.) |
+| N | BAC calls `squashBpuHistories(tid)`: iterates FTQ entries backward, clears `bpu_history_valid` for each entry. In gem5: 1 cycle. In HW: O(FTQSize) cycles. | `bpu_squash_history_valid` asserted per entry | Current state |
+| N (after squashBpuHistories) | BAC calls `ftq->squash(tid)`. FTQ asserts `ftq_squash[tid]`. All entries cleared. `ftqStatus[tid] = Valid`. | `ftq_squash[tid] = 1` | **Valid** (empty) |
+| N+1 | BAC transitions from `Squashing` to `Running`. Begins producing new fetch targets. | `ftq_squash[tid] = 0` | **Valid** (empty) |
+| N+2 | First new fetch target enqueued via `bac_to_ftq` (registered). | `ftq_entry_valid = 1` | **Valid** (1 entry) |
+
+> **Key timing observation:** The FTQ becomes Valid in the same cycle as the
+> squash signal is asserted (Cycle N). However, BAC does not produce new entries
+> until Cycle N+2 (1 cycle for `Squashing→Running` transition + 1 cycle for the
+> `bac_to_ftq` pipeline register). This is the "same-cycle squash, next-cycle
+> restart" model. The FTQ is immediately ready to accept entries, but the
+> producer (BAC) takes 2 cycles to deliver the first new entry.
+
+#### 4.3.2 Invalidate → Squash Recovery (Fetch-Initiated)
 
 This is the recovery path when Fetch detects a `popHead()` failure or PC
-out-of-range condition:
+out-of-range condition. The flow involves two phases: (1) Fetch invalidates the
+FTQ, then (2) BAC squashes and restores the FTQ.
 
-| Cycle | Event | FTQ State |
-|-------|-------|-----------|
-| N | Fetch calls `popHead()` → failure. Fetch calls `bacResteer()`: writes squash signal to backward bus, calls `ftq->invalidate(tid)` | `Invalid` |
-| N+1 | BAC reads squash signal from backward bus. BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` | `Valid` (empty) |
-| N+1+O(FTQSize) | BAC completes `squashBpuHistories()` iteration (HW), calls `ftq->squash(tid)` | `Valid` (empty) |
-| N+2+O(FTQSize) | BAC re-enters `Running`, produces new fetch target | `Valid` (1 entry) |
+**Cycle-accurate protocol (RTL view):**
 
-**Total recovery latency: 2 cycles in gem5** (functional simulation where
-`squashBpuHistories()` completes in 1 cycle). **O(FTQSize) + 2 cycles in
-hardware** due to multi-cycle backward iteration.
+| Cycle | Event | Signal Assertions | FTQ State |
+|-------|-------|-------------------|-----------|
+| N | Fetch calls `popHead()` → failure. Fetch calls `bacResteer()`: writes squash signal to backward bus, asserts `ftq_invalidate[tid]`. | `pop_head_req_valid = 1`, `pop_head_resp_success = 0`, `ftq_invalidate[tid] = 1`, `bc_fetch_squash[tid] = 1` | **Invalid** |
+| N+1 | BAC reads `bc_fetch_squash[tid]` from backward bus. BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)`. FTQ cleared and restored to Valid. | `ftq_squash[tid] = 1` | **Valid** (empty) |
+| N+2 | BAC transitions `Squashing → Running`. Begins producing new fetch targets. | `ftq_squash[tid] = 0` | **Valid** (empty) |
+| N+3 | First new fetch target enqueued via `bac_to_ftq` (registered). | `ftq_entry_valid = 1` | **Valid** (1 entry) |
+
+**Total recovery latency: 3 cycles** from popHead failure to first new FTQ
+entry (in gem5, where `squashBpuHistories()` completes in 1 cycle). In hardware,
+add O(FTQSize) cycles for the `squashBpuHistories()` backward iteration, making
+the total 3 + O(FTQSize) cycles.
+
+> **Key observation on "same-cycle vs. next-cycle":** The FTQ spec describes
+> squash as "same-cycle" because `ftq->squash()` clears the queue and restores
+> Valid in the same cycle the `ftq_squash` signal is asserted (Cycle N+1).
+> However, from the upstream caller's perspective (Fetch), the FTQ does not
+> become Valid until the next cycle after `bacResteer()` (Cycle N+1). This is
+> not a contradiction — it reflects the two-phase nature of the recovery:
+> (1) Fetch invalidates the FTQ immediately (Cycle N), then (2) BAC squashes
+> and restores Valid on the next cycle (Cycle N+1). The FTQ transitions
+> Invalid → Valid in a single cycle, but the overall recovery spans two cycles
+> due to the Fetch→BAC handshake.
+
+#### 4.3.3 Lock → Squash Recovery (BAC-Initiated Lock, Fetch-Triggered Pop)
+
+This path occurs when BAC locks the FTQ due to a complex instruction, and Fetch
+later triggers the recovery by calling `popHead()` on the locked FTQ.
+
+| Cycle | Event | Signal Assertions | FTQ State |
+|-------|-------|-------------------|-----------|
+| N | BAC detects complex instruction, calls `squashBpuHistories(tid)`, then `ftq->lock(tid)`. | `ftq_lock[tid] = 1`, `bpu_squash_history_valid` per entry | **Locked** |
+| N+1 | BAC detects `ftq->isLocked(tid)`, transitions to `FTQLocked`. | `ftq_locked[tid] = 1` | **Locked** |
+| N+K | Fetch calls `popHead()` on locked FTQ. Head entry popped, `popHead()` returns failure. FTQ → Invalid. | `pop_head_req_valid = 1`, `pop_head_resp_success = 0`, `pop_head_resp_fail_reason = 1` | **Invalid** |
+| N+K | Fetch calls `bacResteer()`: writes squash signal to backward bus, asserts `ftq_invalidate[tid]` (no-op, already Invalid). | `ftq_invalidate[tid] = 1`, `bc_fetch_squash[tid] = 1` | **Invalid** |
+| N+K+1 | BAC reads `bc_fetch_squash[tid]`, calls `ftq->squash(tid)`. FTQ → Valid. | `ftq_squash[tid] = 1` | **Valid** (empty) |
+| N+K+2 | BAC transitions `Squashing → Running`. | `ftq_squash[tid] = 0` | **Valid** (empty) |
+| N+K+3 | First new fetch target enqueued. | `ftq_entry_valid = 1` | **Valid** (1 entry) |
+
+> **Note:** The lock path is the only case where `popHead()` removes the entry
+> but returns failure. The `bpu_history_valid` flag is already cleared by
+> `squashBpuHistories()` before the lock, so Failure Case 1 cannot occur on a
+> locked FTQ. The `popHead()` failure is from Failure Case 2 (Locked state).
+
+#### 4.3.4 Summary of Recovery Latencies
+
+| Recovery Path | Trigger | FTQ Invalid → Valid Latency | First New FTQ Entry Latency |
+|---------------|---------|----------------------------|----------------------------|
+| BAC-initiated squash | Commit/Decode/Drain squash | 0 cycles (same-cycle as `ftq_squash`) | 2 cycles (BAC Squashing→Running + bac_to_ftq register) |
+| Fetch-initiated invalidate→squash | popHead failure / PC out-of-range | 1 cycle (Fetch→BAC round-trip) | 3 cycles |
+| Lock→squash | BAC lock + Fetch popHead | 1 cycle (popHead→BAC squash) | 3 cycles + K (lock duration) |
+
+Note: All latencies add O(FTQSize) cycles in hardware for `squashBpuHistories()`
+backward iteration.
 
 ### 4.4 Enqueue/Dequeue Bandwidth
 
@@ -709,48 +817,90 @@ hardware** due to multi-cycle backward iteration.
 ### 5.1 FTQ Entry States (Per-Entry Lifecycle)
 
 ```
-    ┌──────────┐   BAC finalize   ┌──────────┐   Fetch consume   ┌──────────┐
-    │ Creating │ ───────────────→ │ Enqueued │ ────────────────→ │Consumed  │
-    └──────────┘                  └──────────┘                   └──────────┘
-                                       │                              │
-                                       │ squash                       │ pop
-                                       ▼                              ▼
-                                  ┌──────────┐                  ┌──────────┐
-                                  │ Squashed │                  │ Removed  │
-                                  └──────────┘                  └──────────┘
+                           ┌─────────────┐
+                           │   Creating  │  BAC instantiates FetchTarget
+                           │ (in BAC)    │  with start_pc only
+                           └──────┬──────┘
+                                  │ BAC finalize() + insert()
+                                  ▼
+                           ┌─────────────┐
+                     ┌────▶│  Enqueued   │◀────┐
+                     │     │ (in FTQ)    │     │
+                     │     └──────┬──────┘     │
+                     │            │            │
+                     │   Fetch    │   squash   │
+                     │   consume  │            │
+                     │            ▼            │
+                     │     ┌─────────────┐     │
+                     │     │  Consumed   │     │
+                     │     │ (transient) │     │
+                     │     └──────┬──────┘     │
+                     │            │            │
+                     │    popHead │            │
+                     │    succeeds│            │
+                     │            ▼            │
+                     │     ┌─────────────┐     │
+                     └─────│  Removed    │     │
+                           └─────────────┘     │
+                                               │
+                     ┌─────────────────────────┘
+                     ▼
+               ┌─────────────┐
+               │  Squashed   │  All entries removed
+               │             │  by squash()
+               └─────────────┘
 ```
 
-| State | Description | Exit Condition |
-|-------|-------------|----------------|
-| **Creating** | BAC has instantiated the FetchTarget with start_pc but not yet finalized it | `finalize()` called by BAC |
-| **Enqueued** | Fully populated and sitting in the FTQ. Fetch can read via `readHead()`. | Fetch consumes all instructions in range → `popHead()` |
-| **Consumed** | Fetch has processed all instructions in the FT's range; awaiting `popHead()`. This is a transient state within the same cycle as the `popHead()` call. | `popHead()` called |
-| **Removed** | Successfully dequeued by `popHead()` returning `true` | Entry deallocated |
-| **Squashed** | Removed by `squash()` before Fetch consumed it | Entry deallocated |
+| State | Description | Entry Condition | Exit Condition | FTQ Status During |
+|-------|-------------|-----------------|----------------|--------------------|
+| **Creating** | BAC has instantiated the FetchTarget with `start_pc` but not yet finalized it. Entry lives in BAC, not in FTQ. | BAC creates `new FetchTarget(tid, start_pc, seqNum)` | `finalize()` called by BAC, then `insert()` → **Enqueued** | N/A (entry not yet in FTQ) |
+| **Enqueued** | Fully populated and sitting in the FTQ circular buffer. Fetch can read via `readHead()` / `ftq_head_entry`. `bpu_history_valid = 1` if BPU history attached. | `insert()` called by BAC | Fetch consumes all instructions in range → `popHead()` → **Consumed**; OR squash → **Squashed** | `Valid` (or `Locked` for head entry) |
+| **Consumed** | Fetch has processed all instructions in the FT's range; awaiting `popHead()`. This is a transient state within the same cycle as the `popHead()` call. | Fetch calls `popHead()` | `popHead()` succeeds → **Removed**; OR `popHead()` fails (Case 1, bpu_history_valid) → stays **Enqueued**; OR `popHead()` fails (Case 2, Locked) → **Removed** | `Valid` → `Invalid` (on popHead failure) |
+| **Removed** | Successfully dequeued by `popHead()` returning `true`. Entry deallocated — head pointer advanced, `bpu_history_valid = 0`. | `popHead()` succeeds | N/A (terminal state) | `Valid` |
+| **Squashed** | Removed by `squash()` before Fetch consumed it. All entries in the queue enter this state simultaneously. | `ftq->squash(tid)` called by BAC | N/A (terminal state) | `*` → `Valid` |
 
 ### 5.2 Per-Thread FTQ Global State Machine (`ftqStatus[tid]`)
 
 ```
-    ┌─────────────────────────────────────────────────────────────┐
-    │            squash / resetState (from any state)             │
-    └──────────────────────────┬──────────────────────────────────┘
-                               ▼
-    ┌───────────┐        ┌──────────┐  popHead()   ┌──────────┐
-    │  Invalid  │        │   Valid  │ ──success──→ │   Valid  │
-    └───────────┘        └──────────┘              └──────────┘
-         ▲                   │     │
-         │                   │     │ lock (BAC)
-         │  popHead()        │     ▼
-         │  failure          │  ┌──────────┐
-         ├───────────────────┘  │  Locked  │
-         │                      └──────────┘
-         │  invalidate()            │
-         │  (Fetch, non-empty)      │ popHead() failure
-         ├──────────────────────────┘
-         │
-         │  Note: "Full" is not a separate state — it is Valid
-         │  when count >= FTQSize. See Section 5.3.
-         │
+                         ┌──────────────────────────────────────────────┐
+                         │   ftq_squash / resetState (from any state)   │
+                         │   Clears all entries, restores Valid         │
+                         └────────────────────┬─────────────────────────┘
+                                              ▼
+    ┌───────────┐                     ┌──────────────┐
+    │  Invalid  │◀────────────────────│    Valid     │
+    │ (cannot   │  popHead failure   │  (normal     │
+    │  consume) │  or invalidate()   │  operation)  │
+    └─────┬─────┘                    └──┬───┬───┬───┘
+          │                             │   │   │
+          │ ftq_squash                  │   │   │ ftq_lock (BAC)
+          │ (BAC)                       │   │   ▼
+          │                             │   │ ┌──────────┐
+          ▼                             │   │ │  Locked  │
+    ┌──────────────┐                    │   │ │ (head OK, │
+    │    Valid     │◀───────────────────┘   │ │ rest stale)│
+    │   (empty)    │  ftq_squash            │ └─────┬──────┘
+    └──────────────┘                        │       │
+                                            │       │ popHead failure
+                                            │       │ (Case 2)
+                                            │       ▼
+                                            │  ┌──────────┐
+                                            │  │ Invalid  │
+                                            │  └──────────┘
+                                            │
+                                            │ invalidate()
+                                            │ (Fetch, non-empty)
+                                            ▼
+                                       ┌──────────┐
+                                       │ Invalid  │
+                                       └──────────┘
+
+    Signal legend:
+      ftq_squash[tid]     — BAC asserts this after processing squash signal
+      ftq_lock[tid]       — BAC asserts this for complex instruction handling
+      ftq_invalidate[tid] — Fetch asserts this after popHead failure or PC out-of-range
+      popHead failure     — Fetch calls pop_head_req, gets pop_head_resp_success=0
+      resetState(tid)     — BAC calls during clearStates(), restores Valid with empty queue
 ```
 
 ### 5.3 State Descriptions
@@ -927,6 +1077,55 @@ port timing. This adds one cycle of latency but simplifies timing closure.
 | Aspect | Top-level spec | This block spec | Rationale |
 |--------|---------------|-----------------|-----------|
 | Output structure | `ftq_entries[MaxWidth]` (array) | `ftq_head_entry` (single struct) + `ftq_head_valid` | FTQ is consumed one entry at a time by Fetch. An array interface implies multi-entry consumption, which does not match the gem5 consumption model (see Section 2.3.3). The single-entry interface with a valid signal is sufficient and simpler to implement. |
+
+**Detailed rationale:**
+
+The top-level architecture spec (`HW_Friendly_O3_Architecture_Spec.md`, Section
+3.1.2) defines `ftq_entries[MaxWidth]` as an array of up to `MaxWidth` FTQ
+entries. This was an initial simplification that assumes Fetch can consume up to
+`MaxWidth` fetch targets per cycle. However, the gem5 consumption model operates
+differently:
+
+1. **Fetch consumes one FTQ entry at a time.** Fetch reads the head entry via
+   `readHead()`, processes all instructions within its PC range, then calls
+   `popHead()` to advance to the next entry. The `maxFTPerCycle` parameter
+   (default: 1–2) limits how many times `popHead()` is called per cycle, but
+   each call operates on a single entry.
+
+2. **An array interface would require parallel read ports.** To support
+   `ftq_entries[MaxWidth]`, the FTQ SRAM would need `MaxWidth` read ports —
+   one per array element. With `MaxWidth = 16`, this is 16 read ports, which is
+   prohibitively expensive in hardware. The single-entry interface requires only
+   one read port (at the head pointer).
+
+3. **The head-valid model matches the consumption semantics.** The
+   `ftq_head_valid` signal is equivalent to `isHeadReady(tid)` and gates Fetch's
+   consumption. When Fetch calls `popHead()` and the response is success, the
+   head pointer advances and `ftq_head_valid` reflects the next entry's
+   readiness (or deasserts if the queue is now empty).
+
+4. **Multi-entry consumption is still supported.** Even with a single-entry
+   output interface, Fetch can consume multiple FTQ entries per cycle by calling
+   `popHead()` multiple times (up to `maxFTPerCycle`). Each call reads the new
+   head entry via the single `ftq_head_entry` port. The FTQ updates the head
+   pointer internally on each successful pop, and the new head entry is
+   available on the same cycle (combinational read).
+
+5. **The `ftq_entry_count` signal provides occupancy information.** Fetch uses
+   `ftq_entry_count` to know how many entries are available, which is equivalent
+   to knowing how many array elements would be valid in an array interface.
+   Together with `ftq_head_valid`, Fetch has all the information it needs to
+   consume entries.
+
+**Reconciliation statement:** The top-level spec's `ftq_entries[MaxWidth]`
+array is a **logical** interface that represents the set of entries available
+for Fetch to consume. In hardware, this is implemented as a single-entry port
+with the head pointer providing the current entry, and `popHead()` advancing
+the pointer. The logical array is "flattened" into a sequential consumption
+model. If a future implementation requires true multi-entry parallel consumption
+(e.g., a wide superscalar fetch that processes multiple basic blocks per cycle),
+the array interface can be restored with additional read ports. For the gem5
+consumption model, the single-entry interface is the correct hardware mapping.
 
 ---
 

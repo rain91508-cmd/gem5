@@ -302,8 +302,18 @@ Within each priority level, wakeups are ordered by sequence number (older instru
 
 ### 2.12 Periodic Predictor Clear
 
-The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` call.
+The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` call — **after** the SSIT lookup but **before** any SSIT/LFST writes.
 
+```
+insertStore(store_PC, store_SN, tid):
+    entry ← SSIT.lookup(store_PC)    // lookup happens first
+    checkClear()                      // clear check after lookup
+    if not entry.valid:
+        return
+    ...
+```
+
+The `checkClear()` procedure itself:
 ```
 checkClear():
     memOpsPred += 1
@@ -313,6 +323,8 @@ checkClear():
         storeList.clear()
         memOpsPred ← 0
 ```
+
+**Clear-period boundary semantics:** When `checkClear()` fires at the boundary (counter exceeds `clearPeriod`), the SSIT entry read before `checkClear()` becomes stale — the SSIT is cleared, invalidating the previously-read entry's validity. In gem5 C++, the entry's validity is captured in a local variable `valid_entry` *before* `checkClear()` is called, so the stale read is safe: if `valid_entry` was true, the LFST update proceeds using the stored SSID, even though the SSIT was cleared. This matches the gem5 C++ implementation at [store_set.cc:200-229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229).
 
 **Source:** [store_set.cc:L181-L190](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L181-L190), [store_set.cc:L331-L340](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L331-L340)
 
@@ -545,7 +557,7 @@ Carried in `mdu_to_iq` (top-level spec Section 3.3.15).
 
 ## 5. Timing
 
-### 5.1 Proactive Wakeup — Next Cycle
+### 5.1 Proactive Wakeup — Completion Path
 
 When a store completes or a barrier resolves, the MemDepUnit pushes a wakeup to the IQ in the **next cycle**. The IQ sets the `mem_deps_ready` scoreboard bit for the woken instruction, making it eligible for selection in the following cycle.
 
@@ -556,16 +568,33 @@ Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for each depe
 Cycle N+2: D is eligible for IQ select (if regs_ready == 1)
 ```
 
-Similarly, when `mdu_regs_ready_notify` is asserted and `memDeps == 0`:
+**Cycle N detail (MemDepUnit internal):** When `mdu_complete_notify` is asserted, the MemDepUnit performs:
+1. `wakeDependents(inst)` — iterates the completing instruction's `dependInsts` vector, decrements `memDeps` for each dependent. For any dependent where `memDeps → 0` and `regsReady == true` and `!squashed`, enqueues a wakeup in `pendingWakeups`.
+2. `completed(inst)` — removes the instruction from `memDepHash` and `instList`.
+3. Barrier cleanup — erases the instruction's SN from `loadBarrierSNs` / `storeBarrierSNs` if applicable.
+
+**Cycle N+1 detail:** The MemDepUnit drains `pendingWakeups` at up to `MDU_WakeupWidth` entries per cycle, asserting `mdu_wakeup_valid[i]` and `mdu_wakeup_seqnum[i]` for each. The IQ processes these signals in the same cycle, setting the `mem_deps_ready` scoreboard bit for each woken instruction.
+
+**Cycle N+2 detail:** The IQ's select logic checks both `regs_ready` and `mem_deps_ready` for each candidate instruction. If both are true, the instruction is eligible for issue.
+
+**Total latency:** From store completion to dependent instruction eligible for issue = 2 cycles (complete → wakeup → select).
+
+### 5.2 Proactive Wakeup — Regs-Ready Path
+
+When `mdu_regs_ready_notify` is asserted and the instruction has no memory dependencies (`memDeps == 0`):
 
 ```
 Cycle N:   mdu_regs_ready_notify asserted for instruction I
+           MemDepUnit sets entry.regsReady ← true
+           If entry.memDeps == 0: enqueues wakeup in pendingWakeups
 Cycle N+1: MemDepUnit asserts mdu_wakeup_valid + mdu_wakeup_seqnum for I
            IQ sets mem_deps_ready[I] ← 1
 Cycle N+2: I is eligible for IQ select
 ```
 
-### 5.2 Insert — Single Cycle
+If the instruction has unresolved memory dependencies (`memDeps > 0`), no wakeup is pushed. The instruction will be woken later when the producing store completes (Section 5.1). The `regsReady` flag is preserved so the completion path can check `regsReady && memDeps == 0` when the store completes.
+
+### 5.3 Insert — Single Cycle
 
 All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a single cycle. They involve:
 - `MemDepEntry` allocation and hash insertion (O(1))
@@ -575,21 +604,74 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 
 If the insert finds no predicted dependency and the instruction is ready to issue, a wakeup is pushed in the same cycle (available at the IQ in cycle N+1).
 
-### 5.3 Violation Training — Single Cycle
+```
+Cycle N:   mdu_insert_load_req asserted for load L
+           SSIT lookup: no dependency found
+           L.readyToIssue() == true → entry.regsReady ← true
+           pushWakeup(L.seqNum) → enqueued in pendingWakeups
+Cycle N+1: mdu_wakeup_valid + mdu_wakeup_seqnum for L
+           IQ sets mem_deps_ready[L] ← 1
+Cycle N+2: L is eligible for IQ select
+```
+
+If a dependency is found:
+```
+Cycle N:   mdu_insert_load_req asserted for load L
+           SSIT lookup: dependency on store S (seqNum = 42)
+           L.clearCanIssue()
+           entry.memDeps ← 1
+           S's dependInsts.append(L)
+           L waits for S to complete
+```
+
+### 5.4 Violation Training — Single Cycle
 
 `violation()` performs two SSIT lookups (load PC and store PC), potentially two SSIT writes (to assign/merge SSIDs), all in a single cycle. This does not block the pipeline — it runs in parallel with the squash path.
 
-### 5.4 Completion / Wake Dependents — Next Cycle
+### 5.5 Completion / Wake Dependents — Internal Timing
 
-`completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small), decrements `memDeps`, and pushes wakeups for resolved instructions. The wakeups are available at the IQ in the next cycle.
+`completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small, maximum `IQSize`), decrements `memDeps`, and pushes wakeups for resolved instructions. The wakeups are available at the IQ in the next cycle.
 
-### 5.5 Squash — Proportional to Squashed Instructions
+**Worst-case dependents:** If a single store has N dependent loads, `wakeDependents()` must iterate through all N entries. For a hardware implementation, this iteration must complete within a single cycle. The maximum number of dependents per producer should be bounded by design (e.g., `IQSize`), and the iteration logic should be pipelined or parallelized if the worst case exceeds timing budget.
+
+### 5.6 Squash — Proportional to Squashed Instructions
 
 `squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size. Squash completes in the same cycle it is received; no wakeups are pushed for squashed instructions.
 
-### 5.6 Wakeup Arbitration Timing
+**Squash internal operations per squashed entry:**
+1. Erase SN from `loadBarrierSNs` and `storeBarrierSNs` (O(1) per set)
+2. Mark entry as `squashed ← true` (prevents stale wakeups)
+3. Remove from `memDepHash` (O(1) hash erase)
+4. Remove from `instList` (O(1) list erase)
+5. Notify StoreSet predictor: `depPred.squash(squashed_num, tid)` — invalidates LFST entries for squashed stores
+
+### 5.7 Wakeup Arbitration Timing
 
 When multiple wakeup sources fire in the same cycle, the MemDepUnit processes them in priority order (Section 2.11). Up to `MDU_WakeupWidth` wakeups are pushed per cycle. Excess wakeups are buffered in `pendingWakeups` and pushed in subsequent cycles. The maximum wakeup latency for a buffered wakeup is `ceil(pending_count / MDU_WakeupWidth)` cycles.
+
+**Arbitration example (MDU_WakeupWidth = 1):**
+```
+Cycle N:   completeInst(S) wakes 3 dependents (D1, D2, D3)
+           regsReady(L) fires with memDeps == 0 (L ready)
+           Priority: completion > regs-ready
+Cycle N+1: mdu_wakeup_valid for D1 (completion, highest priority)
+Cycle N+2: mdu_wakeup_valid for D2 (completion)
+Cycle N+3: mdu_wakeup_valid for D3 (completion)
+Cycle N+4: mdu_wakeup_valid for L (regs-ready)
+```
+
+### 5.8 CheckClear Timing (SSIT Lookup → Clear Boundary)
+
+The `insertStore()` call sequence (SSIT lookup → `checkClear()` → LFST update) has an important timing property at the clear-period boundary:
+
+```
+Cycle N:   insertStore(PC, SN, tid):
+           1. entry ← SSIT.lookup(PC)          // read SSIT, capture valid_entry
+           2. checkClear()                      // counter ticks; may clear SSIT
+           3. if valid_entry: LFST[ssid] ← SN   // write LFST using captured SSID
+```
+
+When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared in the same cycle. The SSIT lookup result from step 1 is already captured in a register (`valid_entry`), so the stale read is safe. The LFST write in step 3 uses the SSID that was read before the clear. This is a single-cycle operation — the SSIT read, counter increment, clear decision, and LFST write all happen in the same cycle.
 
 ---
 
@@ -625,7 +707,7 @@ When multiple wakeup sources fire in the same cycle, the MemDepUnit processes th
 - **Register readiness notification:** The IQ notifies the MemDepUnit of register readiness via `mdu_regs_ready_notify`. If the instruction has no memory dependencies (`memDeps == 0`), the MemDepUnit immediately pushes a wakeup.
 - **Arbitration defined:** When multiple wakeup sources fire in the same cycle, priority is: completion > regs-ready > replay > non-spec-ready (Section 2.11). Excess wakeups are buffered.
 
-**Top-level spec deviation:** The top-level spec (Section 3.3.15) defines `mdu_ready_query_req` / `mdu_ready_query_inst` / `mdu_ready_resp` signals for the query model. This block spec replaces them with `mdu_regs_ready_notify` / `mdu_regs_ready_inst` (IQ → MDU) and `mdu_wakeup_valid` / `mdu_wakeup_seqnum` (MDU → IQ). The top-level spec should be updated to match.
+**Top-level spec consistency:** The top-level spec (Section 3.3.15) has been updated to use the push model with `mdu_regs_ready_notify` / `mdu_regs_ready_inst` (IQ → MDU) and `mdu_wakeup_valid` / `mdu_wakeup_seqnum` (MDU → IQ), matching this block spec. The IQ block spec (Sections 3.4, 3.5, 7.1) also uses the same push model. All three specs are now consistent.
 
 ### 7.2 Hardware-Friendly StoreSet Implementation
 
@@ -693,8 +775,8 @@ checkInst(PC):
 
 ```
 insertStore(store_PC, store_SN, tid):
-    checkClear()
     entry ← SSIT.lookup(store_PC)
+    checkClear()
     if not entry.valid:
         return
     ssid ← entry.ssid
