@@ -82,6 +82,37 @@ The Rename stage processes one cycle of work in the following order:
 > A hardware implementation with combinational occupancy readback (see
 > Section 2.6.5 for the optimization and its implications) can eliminate this
 > gating by always providing valid counts.
+>
+> **Conditional update protocol diagram:**
+>
+> ```
+>                    ┌──────────────────────────────────────────────────┐
+>                    │          readFreeEntries(tid) Protocol            │
+>                    └──────────────────────────────────────────────────┘
+>
+>   IEW → bc_used_iq[tid] ──┐
+>                            ├── N: hold cached freeEntries.iqEntries
+>   IEW → bc_free_iq_entries ┤
+>                            └── Y: update freeEntries.iqEntries ← bc_free_iq_entries
+>
+>   IEW → bc_used_lsq[tid] ──┐
+>                             ├── N: hold cached freeEntries.lqEntries, sqEntries
+>   IEW → bc_free_lq/sq_entries ┤
+>                             └── Y: update freeEntries.{lq,sq}Entries ← bc_free_{lq,sq}_entries
+>
+>   Commit → bc_used_rob[tid] ──┐
+>                                ├── N: hold cached freeEntries.robEntries, emptyROB
+>   Commit → bc_free_rob_entries ┤
+>                                └── Y: update freeEntries.robEntries ← bc_free_rob_entries
+>                                       update emptyROB ← bc_rob_empty
+> ```
+>
+> **Rationale:** In gem5, the `usedIQ`/`usedLSQ`/`usedROB` signals indicate
+> whether the corresponding structure was accessed this cycle. If not accessed,
+> the free-entry count on the backward bus may be stale (e.g., zero from
+> initialization). The gating prevents these stale values from overwriting
+> valid cached counts. With combinational readback (Section 2.6.5), the counts
+> are always valid and the gating is unnecessary.
 
 ### 2.2 RenameMap Lookup and Update
 
@@ -171,7 +202,34 @@ interface. Each ROB entry carries:
 - Store flag, misc register destination indices
 
 See Section 3.4.16 of the parent spec for the full `rob_insert_inst` field
-breakdown.
+breakdown. Section 3.8 of this spec provides the same fields from the Rename
+insert perspective.
+
+**ROB entry fields required for history buffer elimination:**
+
+Since this spec eliminates gem5's `historyBuffer` (Section 7.2), the ROB entry
+must carry the fields that the history buffer previously provided. The mapping
+from `RenameHistory` fields ([rename.hh:301-320](file:///home/cp/gem5/src/cpu/o3/rename.hh#L301-L320))
+to ROB entry fields is:
+
+| `RenameHistory` field | ROB entry field | Purpose |
+|-----------------------|-----------------|---------|
+| `archReg` | `robii_flat_dest_reg[MaxDestRegs]` | Squash recovery: `rmap_set_req(archReg, prevPhysReg)` restores the old mapping |
+| `newPhysReg` | `robii_phys_dest_reg[MaxDestRegs]` | Squash recovery: added to `freeingInProgress`; Commit: identifies committed mapping |
+| `prevPhysReg` | `robii_prev_phys_reg[MaxDestRegs]` | Squash recovery: `rmap_set_req` target; Commit-time reclamation: `cmt_fl_free_req(prevPhysReg)` frees the old physical register |
+| `instSeqNum` | `robii_seqnum` | Ordering: determines walk boundaries for squash and commit |
+
+**Commit-time reclamation flow (replaces `removeFromHistory()`):**
+
+In gem5, `removeFromHistory()` ([rename.cc:991-1043](file:///home/cp/gem5/src/cpu/o3/rename.cc#L991-L1043))
+walks the `historyBuffer` from oldest to newest, freeing `prevPhysReg` for each
+entry where `newPhysReg != prevPhysReg`. In this spec, Commit performs the
+equivalent operation by reading ROB entries in program order (head → tail) and
+driving `cmt_fl_free_req_*(prevPhysReg)` for each committed instruction's
+destination registers where `phys_dest_reg != prev_phys_reg`. The ROB entry
+fields `robii_prev_phys_reg` and `robii_phys_dest_reg` are therefore **essential**
+for correct commit-time register reclamation — they must be present in every
+ROB entry and must be readable by Commit at commit time.
 
 The `rob_insert_set_can_commit` flag is asserted for instructions that bypass
 normal writeback and should be marked as commit-ready at insert time. This
@@ -231,7 +289,7 @@ If `free_sq ≤ 0`, Rename breaks the rename loop with `FullSource = SQ`.
 > `free_available = bc_free_X_entries[tid] - in_flight_adjustment`.
 > The in-flight adjustment depends on which counter is decremented by the
 > `bc_iq_dispatched`/`bc_dispatched_to_lq`/`bc_dispatched_to_sq` signals.
-> See Section 2.14 for the counter definitions and the pseudocode in
+> See Section 2.15 for the counter definitions and the pseudocode in
 > Section 8.3 for how these formulas are used in the rename loop.
 > With combinational occupancy readback (see Section 2.6.5), all
 > formulas simplify to direct `bc_free_*_entries[tid]` reads.
@@ -254,6 +312,29 @@ statistics.
 > to direct free-entry reads. This is the authoritative reference for the
 > combinational readback optimization; other mentions in this spec
 > (Sections 2.1, 2.6.4, 2.14) cross-reference this note.
+>
+> **Write-bypass requirement:** Combinational readback alone is insufficient
+> to eliminate the shadow counters. The readback must include a **write-bypass
+> path** — same-cycle writes (ROB insertions by Rename, IQ/LQ/SQ dispatches
+> by IEW) must be reflected in the occupancy count returned to Rename in the
+> same cycle. Without this bypass, a gap still exists: Rename inserts N
+> instructions into the ROB in cycle C, but the ROB's occupancy count read
+> by Rename in cycle C does not yet reflect those N insertions, requiring
+> the shadow counter to track the delta. With the bypass, the ROB reports
+> `free_entries = total - (current_occupancy + same_cycle_inserts)`, and
+> Rename can use this value directly without adjustment.
+>
+> The bypass is implemented as follows:
+> - **ROB:** `bc_free_rob_entries[tid]` = ROB free count **minus** same-cycle
+>   `rob_insert_req_valid[]` assertions (combinational subtract).
+> - **IQ:** `bc_free_iq_entries[tid]` = IQ free count **minus** same-cycle
+>   `rename_to_iew` valid instructions (combinational subtract).
+> - **LQ/SQ:** `bc_free_lq/sq_entries[tid]` = LQ/SQ free count **minus**
+>   same-cycle load/store dispatches from `rename_to_iew`.
+>
+> This bypass eliminates the `instsInProgress` adjustment formula
+> (`freeEntries - (inProgress - dispatched)`) entirely: the read value
+> already accounts for both in-flight and same-cycle instructions.
 
 ### 2.7 Serialization Handling
 
@@ -312,12 +393,21 @@ The per-thread flag `serializeOnNextInst[tid]` is set. On the next rename cycle:
 
 The flag is cleared during squash recovery.
 
-> **HW deviation note:** The `bc_serialize_after_active` approach (Section 2.5
-> of the parent spec) eliminates the `serializeOnNextInst` flag entirely.
-> The signal is **produced by Commit** (asserted when a `SerializeAfter`
-> instruction enters the ROB, deasserted when it commits) and **consumed by IQ**.
-> IQ holds younger instructions until the signal is deasserted.
-> Rename does **not** consume this signal.
+> **HW deviation note — `serializeOnNextInst` is entirely eliminated:** The
+> `bc_serialize_after_active` approach (Section 2.5 of the parent spec)
+> eliminates the `serializeOnNextInst` flag and its associated edge case
+> entirely. When this HW deviation is adopted, the `serializeOnNextInst[tid]`
+> per-thread state variable (Section 2.13) is removed, the
+> `serializeAfter()` function ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465))
+> is not implemented, and the `serializeOnNextInst` handling block in the
+> rename loop pseudocode (Section 8.3) is omitted. The IQ's
+> `bc_serialize_after_active` signal handles the serialization constraint
+> without requiring Rename to track any per-instruction state across cycles.
+> This elimination is well-justified because the signal-based approach is
+> strictly more general: it handles the "last-in-batch" case (where gem5
+> needs `serializeOnNextInst`) and the "SerializeAfter followed by squash"
+> case (where gem5 must clear the flag during squash recovery) uniformly
+> through the signal's assertion/deassertion lifecycle.
 
 ### 2.8 Physical Register Availability Check
 
@@ -432,14 +522,89 @@ internally).
    - `MiscRegClass` **AND**
    - `!isAlwaysReady()` (see Scoreboard block spec Section 2.3 for the
      `isAlwaysReady()` definition and its role in fixed-mapping register
-     handling; also referenced in Section 2.10 squash recovery) **AND**
+     handling; also referenced in Section 2.11 squash recovery) **AND**
    - scoreboard indicates not-ready (`!scoreboard->getReg(physReg)`)
 3. Then mark the instruction as `SerializeBefore` (`inst->setSerializeBefore()`).
 
 This prevents two in-flight producers from writing the same fixed-mapping
 physical register, which the IQ's dependency graph cannot distinguish.
 
-### 2.10 Squash Recovery via ROB Walk
+### 2.10 Intra-Bundle Dependency Handling
+
+When multiple instructions are renamed in the same cycle, an instruction
+I+1 may have a source register that depends on instruction I's destination
+register (within the same rename bundle). This intra-bundle dependency must
+be handled correctly so that instruction I+1 sees the **new** physical
+register mapping produced by instruction I, not the stale pre-rename mapping.
+
+**gem5 approach:** In gem5, instructions are processed sequentially within the
+rename loop ([rename.cc:625-770](file:///home/cp/gem5/src/cpu/o3/rename.cc#L625-L770)).
+For each instruction, `renameSrcRegs()` is called first, then
+`renameDestRegs()`. Since `renameDestRegs()` calls `map->rename()` which
+updates the rename map in-place ([rename.cc:1135](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1135)),
+instruction I+1's `renameSrcRegs()` automatically sees instruction I's updated
+mapping. This sequential processing with in-place map updates provides correct
+intra-bundle dependency resolution.
+
+**Hardware implementation requirement — RenameMap bypass write buffer:**
+
+In hardware, the RenameMap is typically implemented as a multi-port SRAM. A
+direct SRAM read would return the value written at the **beginning** of the
+cycle (before any same-cycle renames), which would cause instruction I+1 to
+see the stale mapping. To match gem5's sequential semantics, the RenameMap
+must implement a **bypass write buffer**:
+
+1. When instruction I's destination is renamed (`rmap_rename_req_valid[i,d]`
+   asserted), the new mapping `{archReg → newPhysReg}` is written to the
+   RenameMap SRAM **and** recorded in a per-cycle bypass write buffer.
+
+2. When instruction I+1's source is looked up (`rmap_lookup_req_valid[i+1,s]`
+   asserted), the RenameMap first checks the bypass write buffer for a
+   matching `archReg`. If found, the bypass value is returned instead of
+   the SRAM read value. If not found, the SRAM read value is returned.
+
+3. The bypass write buffer is flushed at the end of each cycle (entries
+   are committed to the SRAM).
+
+**Bypass write buffer structure:**
+
+```
+BypassWriteBuffer[MaxWidth × MaxDestRegs]:
+    For each slot (i, d) where rmap_rename_req_valid[i,d] is asserted:
+        - archReg   = rmap_rename_arch_reg[i,d]
+        - newPhysReg = rmap_rename_new_phys_reg[i,d]
+
+Lookup priority:
+    rmap_lookup_phys_reg[i,s] =
+        BypassWriteBuffer.hit(rmap_lookup_arch_reg[i,s]) ?
+            BypassWriteBuffer.newPhysReg :
+            SRAM.read(rmap_lookup_arch_reg[i,s])
+```
+
+**Bypass hit priority:** When multiple entries in the bypass write buffer
+match the same `archReg` (e.g., instruction I and instruction I+2 both write
+the same architectural register), the **most recent** entry (highest
+instruction index within the bundle) takes priority. This matches gem5's
+sequential processing order.
+
+**Impact on Scoreboard queries:** Source register readiness queries
+(`sb_rename_query_ready[i,s]`) must also account for same-cycle destination
+renames. If instruction I+1's source matches instruction I's destination,
+the source is **not ready** (instruction I has not yet produced the value).
+The Scoreboard unset from instruction I's `renameDestRegs()` must be visible
+to instruction I+1's readiness query. This requires the Scoreboard to also
+implement a same-cycle bypass: if any `sb_unset_req_valid[j,d]` targets the
+same physical register as `sb_rename_query_phys_reg[i,s]`, the query returns
+**not ready** regardless of the SRAM state.
+
+**Impact on FreeList allocation:** The FreeList must allocate `MaxWidth ×
+MaxDestRegs` physical registers per cycle (see Section 3.4.1). The allocation
+width must match the rename width to avoid structural hazards within the
+bundle — if the FreeList cannot provide enough registers for all instructions
+in the bundle, `canRename()` (Section 2.8) blocks the entire bundle before
+any renaming begins.
+
+### 2.11 Squash Recovery via ROB Walk
 
 When a squash signal arrives (`bc_rename_squash[tid]`):
 
@@ -524,7 +689,7 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
 > - Total checkpoint recovery: ~32 cycles (vs. 256+ cycles for full ROB walk).
 > - Checkpoint save (background): `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles. Rename is **not** stalled during save.
 
-### 2.11 freeingInProgress Population
+### 2.12 freeingInProgress Population
 
 The `freeingInProgress[tid]` buffer holds physical registers that were allocated
 to squashed instructions but cannot yet be safely freed (they may still be read
@@ -559,7 +724,7 @@ drain (it resumes as soon as the ROB walk completes).
 > **Deviation from gem5:** In gem5, Rename owns both population and drain
 > (`rename.cc:1366-1377`). This spec moves drain ownership to Commit.
 
-### 2.12 Per-Thread State
+### 2.13 Per-Thread State
 
 Rename maintains the following per-thread state:
 
@@ -582,7 +747,7 @@ Rename maintains the following per-thread state:
 | `resumeSerialize[tid]` | `bool` | After squash completes, resume `SerializeStall` for the held serializing instruction |
 | `resumeUnblocking[tid]` | `bool` | After squash completes, resume `Unblocking` state (was unblocking before squash) |
 
-### 2.13 Global State
+### 2.14 Global State
 
 The following state variables are shared across all threads within the Rename
 block:
@@ -593,7 +758,7 @@ block:
 | `toIEWIndex` | `unsigned` | Current write index into the `rename_to_iew` output buffer. Reset to 0 each cycle; incremented per renamed instruction. Bounded by `renameWidth`. |
 | `blockThisCycle` | `bool` | Whether any thread needs to block this cycle. Set by structural hazard checks, `canRename` failure, or `SerializeBefore` detection. Evaluated after the rename loop to call `block(tid)`. |
 
-### 2.14 instsInProgress Tracking
+### 2.15 instsInProgress Tracking
 
 `instsInProgress[tid]` counts instructions that have been dispatched by Rename
 to IEW (written into the `rename_to_iew` interface) but are **not yet reflected**
@@ -611,7 +776,7 @@ in-flight counts, decremented by `bc_dispatched_to_lq[tid]` and
 > **HW optimization:** With combinational occupancy readback (see Section 2.6.5),
 > these counters are eliminated.
 
-### 2.15 SMT Deadlock Considerations
+### 2.16 SMT Deadlock Considerations
 
 In SMT mode, multiple threads share the Rename stage and compete for the same
 structural resources (ROB, IQ, LQ, SQ, FreeList). The following deadlock
@@ -652,7 +817,7 @@ scenarios must be considered:
    under sustained pressure. A round-robin or credit-based arbitration policy
    is recommended for hardware implementations but not mandated by this spec.
 
-### 2.16 Reset and Initialization
+### 2.17 Reset and Initialization
 
 On processor reset or thread context switch, Rename must initialize all
 per-thread state to a clean starting condition. The reset protocol is triggered
@@ -694,7 +859,7 @@ is deasserted.
 
 > **Cross-reference:** The RenameMap, FreeList, and Scoreboard each have
 > independent reset/initialization protocols. See RenameMap block spec
-> (Section 2.11), FreeList block spec (Section 2.8), Scoreboard block spec
+> (Section 2.12), FreeList block spec (Section 2.8), Scoreboard block spec
 > (Section 2.7). Rename does **not** reset these subordinate blocks — each
 > block owns its own reset sequence.
 
@@ -711,7 +876,7 @@ is deasserted.
 >    entries via `rename()` or direct assignment). The `UnifiedRenameMap::init()`
 >    method (at `rename_map.cc:110-117`) associates each `SimpleRenameMap` with
 >    its corresponding `SimpleFreeList`.
-> 5. **Rename** — Per-thread state reset (Section 2.16 `reset(tid)`). Free-entry
+> 5. **Rename** — Per-thread state reset (Section 2.17 `reset(tid)`). Free-entry
 >    counts are read directly from IEW and Commit stages
 >    (`resetStage()` at `rename.cc:285-313`).
 >
@@ -719,7 +884,7 @@ is deasserted.
 > depends on Steps 2–4. In gem5, this ordering is enforced by the CPU
 > `startup()` sequence.
 
-### 2.17 Known Edge Cases
+### 2.18 Known Edge Cases
 
 The following edge cases have been identified and are documented in the
 referenced sections. A hardware implementation must handle each case correctly.
@@ -728,12 +893,12 @@ referenced sections. A hardware implementation must handle each case correctly.
 |-----------|---------|-------------|----------------|
 | `serializeOnNextInst` | 2.7.2, 7.4 | When a `SerializeAfter` instruction is the last in a rename batch, there is no "next instruction" to mark. gem5 uses a per-thread flag; the HW deviation (`bc_serialize_after_active`) eliminates this flag entirely. | Eliminated by `bc_serialize_after_active` |
 | Partial rename commit | 2.8 | When `canRenameBundle()` passes but a later instruction fails per-instruction `canRename()`, earlier instructions are already committed to the pipeline. No rollback is performed. | Must handle — same as gem5 |
-| SerializeStall + squash | 2.15, 5.3.6 | If a squash occurs while in `SerializeStall`, the `resumeSerialize` flag preserves the serialization intent. If the held serializing instruction itself is squashed, the flag is cleared. | Must handle — same as gem5 |
+| SerializeStall + squash | 2.16, 5.3.6 | If a squash occurs while in `SerializeStall`, the `resumeSerialize` flag preserves the serialization intent. If the held serializing instruction itself is squashed, the flag is cleared. | Must handle — same as gem5 |
 | SerializeStall + skid buffer | 5.3.4 | Skid buffer is typically empty during `SerializeStall` (Decode is blocked). Exception: instructions arriving during a squash walk may accumulate. | Must handle — same as gem5 |
 | Squash walk + Decode | 3.7.5 | Instructions from Decode accumulate in the skid buffer during the squash walk. They are drained after the walk completes. | Must handle — same as gem5 |
-| `stalls[tid].commit` dead code | 2.12 | Declared in gem5 but never read. Omit in hardware. | Omit |
-| SMT FreeList starvation | 2.15 | One thread can exhaust a register class, blocking other threads. No per-thread quotas in gem5. | Consider per-thread quotas |
-| SMT rename loop fairness | 2.15 | `activeThreads` list order determines priority. Later-listed threads may starve. | Consider round-robin arbitration |
+| `stalls[tid].commit` dead code | 2.13 | Declared in gem5 but never read. Omit in hardware. | Omit |
+| SMT FreeList starvation | 2.16 | One thread can exhaust a register class, blocking other threads. No per-thread quotas in gem5. | Consider per-thread quotas |
+| SMT rename loop fairness | 2.16 | `activeThreads` list order determines priority. Later-listed threads may starve. | Consider round-robin arbitration |
 
 ---
 
@@ -815,9 +980,13 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 > **actual direction is Commit → IQ**: it is **produced by Commit** (asserted
 > when a `SerializeAfter` instruction enters the ROB, deasserted when it commits)
 > and **consumed by IQ** (gates scheduling of younger instructions until
-> deasserted). Rename does **not** consume this signal. See Section 2.5 of the
-> parent spec for the `SerializeAfter` HW deviation and Section 7.4 of this spec
-> for the gem5 comparison.
+> deasserted). Rename does **not** consume this signal. The signal should
+> logically be listed under the IEW/IQ section of the backward bus. It is
+> placed in the Rename section of the parent spec for historical organizational
+> reasons (it replaces a Rename-internal mechanism). A hardware implementation
+> should route this signal directly from Commit to IQ without passing through
+> Rename. See Section 2.5 of the parent spec for the `SerializeAfter` HW
+> deviation and Section 7.4 of this spec for the gem5 comparison.
 
 #### 3.2.2 From Commit
 
@@ -826,7 +995,7 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 | `bc_rename_squash[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | Squash signal for rename | `CommitComm.squash` |
 | `bc_rename_commit_seqnum[MaxThreads]` | SeqNumWidth | Commit → Rename | Combinational | Latest committed seqNum — used for `removeFromHistory()` register reclamation. Valid only when `bc_rename_squash` is **not** asserted. | `CommitComm.doneSeqNum` |
 | `bc_rename_squash_seqnum[MaxThreads]` | SeqNumWidth | Commit → Rename | Combinational | Squash point seqNum — used for `squash()` rollback. Valid only when `bc_rename_squash` **is** asserted. | `CommitComm.doneSeqNum` |
-| `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is in squash mode. Produced by Commit (derived from the ROB's squash state). Rename consumes this to gate processing of new instructions during the squash walk. The `freeingInProgress` drain is triggered by a Commit-internal `squash_in_progress[tid]` flag, not by Rename observing this signal — see Section 2.11. | `CommitComm.robSquashing` |
+| `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is in squash mode. Produced by Commit (derived from the ROB's squash state). Rename consumes this to gate processing of new instructions during the squash walk. The `freeingInProgress` drain is triggered by a Commit-internal `squash_in_progress[tid]` flag, not by Rename observing this signal — see Section 2.12. | `CommitComm.robSquashing` |
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Commit → Rename | Combinational | Available ROB entries (only valid when `bc_used_rob` is asserted) | `CommitComm.freeROBEntries` |
 | `bc_rob_empty[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is empty (four-way conjunction — see Section 2.7 of the parent spec). Used for `SerializeStall` exit. Only valid when `bc_used_rob` is asserted. | `CommitComm.emptyROB` |
 | `bc_used_rob[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB entries consumed this cycle — gates update of `bc_free_rob_entries` and `bc_rob_empty` | `CommitComm.usedROB` |
@@ -924,6 +1093,16 @@ for all destination registers across all instructions renamed in a cycle:
 |--------|-------|-------------|
 | `fl_alloc_req_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation request. Slot `(i, d)` = `d`-th dest of `i`-th instruction. |
 | `fl_alloc_req_reg_class[MaxWidth × MaxDestRegs]` | `RegClassWidth × MaxWidth × MaxDestRegs` | Register class per slot |
+
+> **Width matching requirement:** The FreeList allocation width (`MaxWidth ×
+> MaxDestRegs` slots) must exactly match the RenameMap rename request width
+> (`rmap_rename_req_valid[MaxWidth × MaxDestRegs]`, Section 3.3.1). This
+> ensures that every destination register rename can be serviced in the same
+> cycle without structural hazards within the bundle. If the FreeList cannot
+> provide enough registers for all destinations, `canRename()` (Section 2.8)
+> blocks the entire bundle before any renaming begins. The rename width
+> (`MaxWidth`) therefore constrains both the FreeList allocation port count
+> and the RenameMap write port count — these three widths must be equal.
 
 > **Note:** In this spec, FreeList allocation is typically encapsulated within
 > the RenameMap `rename()` call. The `fl_alloc_req_*` signals may be driven
@@ -1081,7 +1260,7 @@ The ROB squash walk uses a request/streaming-response protocol:
    walk, Decode continues to send instructions into the `decode_to_rename`
    pipeline register. These instructions are captured into `skidBuffer[tid]`
    (via `skidInsert()`, which runs when Rename blocks). On the first cycle of
-   the squash, `insts[tid]` and `skidBuffer[tid]` are cleared (Section 2.10
+   the squash, `insts[tid]` and `skidBuffer[tid]` are cleared (Section 2.11
    step 4), but instructions arriving from Decode in subsequent walk cycles
    accumulate in the skid buffer. After the walk completes, if
    `resumeUnblocking[tid]` is set, Rename drains the skid buffer before
@@ -1429,7 +1608,12 @@ After ROB walk completes:
 | Rationale | Historical: Commit owns ROB lifecycle | Eliminates one cycle of pipeline latency; reduces window where structural hazards are not yet visible |
 
 **Impact:** Each ROB entry must carry `prev_phys_reg` per destination register
-for squash recovery (replacing the history buffer).
+for squash recovery (replacing the history buffer). The full field mapping from
+`RenameHistory` to ROB entry fields is defined in Section 2.5. Commit-time
+reclamation uses `robii_prev_phys_reg` (freed via `cmt_fl_free_req_*`) and
+`robii_phys_dest_reg` (compared with `robii_prev_phys_reg` to determine if
+the register was actually renamed). These fields must be readable by Commit
+at commit time — see Section 2.5 for the complete reclamation flow.
 
 ### 7.2 History Buffer Removal
 
@@ -1437,7 +1621,7 @@ for squash recovery (replacing the history buffer).
 |--------|------|-----------|
 | Squash recovery data source | `historyBuffer[tid]` (`std::list<RenameHistory>`) in Rename | ROB walk via `rob_squash_walk_*` interface |
 | History buffer population | `historyBuffer[tid].push_front()` at rename time | Removed — ROB entry carries equivalent fields |
-| History buffer walk direction | Newest → oldest (push_front, begin() is newest) | Squash point → tail (toward younger entries) — see Section 2.10 for direction rationale |
+| History buffer walk direction | Newest → oldest (push_front, begin() is newest) | Squash point → tail (toward younger entries) — see Section 2.11 for direction rationale |
 | Commit reclamation | `removeFromHistory()` walks history buffer, calls `freeList->addReg()` | Commit directly frees via `cmt_fl_free_req_*` signals |
 | History buffer deallocation | `historyBuffer[tid].erase(hb_it)` during commit walk | Not applicable — ROB entries are freed when the instruction is removed from the ROB |
 
@@ -1451,8 +1635,8 @@ ROBs larger than 64 entries.
 |--------|------|-----------|
 | Buffer location | Rename (`rename.hh:367`) | Rename (population) / Commit (drain) |
 | Population | Rename's `doSquash()` (`rename.cc:966`) | Rename during ROB walk (same as gem5) |
-| Drain | Rename's `checkSignalsAndUpdate()` when `!robSquashing` (`rename.cc:1366-1377`) | Commit when `squash_in_progress[tid]` transitions false (Commit-internal flag; see Section 2.11) |
-| Drain trigger | `!fromCommit->commitInfo[tid].robSquashing` (Rename observes signal directly) | Commit-internal `squash_in_progress[tid]` flag (Commit owns drain; Rename does not observe `bc_rename_rob_squashing` for this purpose; see Section 2.11) |
+| Drain | Rename's `checkSignalsAndUpdate()` when `!robSquashing` (`rename.cc:1366-1377`) | Commit when `squash_in_progress[tid]` transitions false (Commit-internal flag; see Section 2.12) |
+| Drain trigger | `!fromCommit->commitInfo[tid].robSquashing` (Rename observes signal directly) | Commit-internal `squash_in_progress[tid]` flag (Commit owns drain; Rename does not observe `bc_rename_rob_squashing` for this purpose; see Section 2.12) |
 | FreeList call | `freeList->addReg()` called by Rename | `cmt_fl_free_req_*` driven by Commit |
 
 **Impact:** Rename no longer needs to drive FreeList return signals. All
@@ -1477,8 +1661,14 @@ FreeList reclamation is consolidated in Commit.
 |--------|------|-------------------------------|
 | Counters | `instsInProgress[tid]`, `loadsInProgress[tid]`, `storesInProgress[tid]` in Rename | Eliminated |
 | Free-entry formula | `freeEntries - (inProgress - dispatched)` | Direct read of `bc_free_*_entries` |
-| Prerequisite | TimeBuffer pipeline latency creates in-flight gap | Combinational (same-cycle) occupancy readback from IQ/ROB/LSQ |
+| Prerequisite | TimeBuffer pipeline latency creates in-flight gap | Combinational (same-cycle) occupancy readback from IQ/ROB/LSQ **with write-bypass** (same-cycle writes reflected in reads — see Section 2.6.5) |
 | SerializeStall condition | `!emptyROB[tid] || instsInProgress[tid]` | `!bc_rob_empty[tid]` (sufficient since no in-flight gap) |
+
+> **Critical prerequisite:** The write-bypass is essential, not optional. Without
+> it, combinational readback alone leaves a same-cycle gap (Rename inserts N
+> instructions but the readback doesn't reflect them until the next cycle),
+> requiring the shadow counters to be retained. See Section 2.6.5 for the
+> full bypass implementation details.
 
 ### 7.6 Rename → Commit Forward Path
 
@@ -1660,7 +1850,7 @@ procedure renameInsts(tid):
 ```
 procedure doSquash(squash_seq_num, tid):
     // Walk ROB from squash point toward tail (younger entries)
-    // See Section 2.10 for walk direction rationale
+    // See Section 2.11 for walk direction rationale
     for each ROB entry with seqNum > squash_seq_num (walk at SquashWidth/cycle):
         for each dest register d in entry:
             if phys_dest_reg[d] != prev_phys_reg[d]:
@@ -1677,8 +1867,8 @@ procedure doSquash(squash_seq_num, tid):
 ```
 
 > **Redundancy note:** The squash recovery logic described here in pseudocode
-> is the operational counterpart to the prose description in Section 2.10.
-> Section 2.10 provides the rationale for unconditional scoreboard set and
+> is the operational counterpart to the prose description in Section 2.11.
+> Section 2.11 provides the rationale for unconditional scoreboard set and
 > walk direction; this section provides the step-by-step procedure.
 
 ---
@@ -1706,3 +1896,170 @@ The following performance counters are maintained per-thread:
 | `tempSerializing` | Scalar | Temporarily serializing instructions handled |
 | `skidInsts` | Scalar | Instructions inserted into skid buffers |
 | `intReturned` / `fpReturned` | Scalar | Registers returned to integer/FP free lists |
+
+---
+
+## 10. Review Issue Resolutions
+
+This section documents the review issues raised against this spec, their
+validation against the C++ O3 source code, and the changes made.
+
+### 10.1 CRITICAL RENAME-C1: History Buffer Elimination Impact on Commit-Time Reclamation
+
+**Issue:** Spec eliminates gem5's `historyBuffer` and stores rename history in
+ROB entries. But ROB entry format is not defined in any spec. Commit-time
+reclamation requires `prevPhysReg` and `newPhysReg` fields. Must define ROB
+entry format or cross-reference ROB spec.
+
+**Validation against C++:** Partially valid. The ROB entry format IS defined
+in this spec (Section 3.8) and the parent spec (Section 3.4.16), including
+`robii_prev_phys_reg` and `robii_phys_dest_reg`. However, the explicit
+mapping from `RenameHistory` fields (`archReg`, `newPhysReg`, `prevPhysReg`,
+`instSeqNum` at [rename.hh:301-320](file:///home/cp/gem5/src/cpu/o3/rename.hh#L301-L320))
+to ROB entry fields was missing, and the commit-time reclamation flow that
+replaces `removeFromHistory()` ([rename.cc:991-1043](file:///home/cp/gem5/src/cpu/o3/rename.cc#L991-L1043))
+was not explicitly described.
+
+**Changes made:**
+- Added **ROB entry fields required for history buffer elimination** table in
+  Section 2.5, mapping each `RenameHistory` field to its ROB entry counterpart
+  with purpose descriptions.
+- Added **Commit-time reclamation flow** description in Section 2.5, explaining
+  how Commit reads ROB entries and drives `cmt_fl_free_req_*` to replace
+  `removeFromHistory()`.
+- Updated Section 7.1 Impact statement to cross-reference Section 2.5 for the
+  complete field mapping and reclamation flow.
+- Updated Section 7.2 Impact statement with the same cross-reference.
+
+### 10.2 SIGNIFICANT RENAME-S1: instsInProgress Elimination Under-Justified
+
+**Issue:** These counters track instructions in the pipeline latency gap between
+Rename dispatch and ROB/IQ/LSQ occupancy reflection. Even with combinational
+readback, a gap exists unless readback includes same-cycle writes (bypass path).
+Must prove bypass makes counters unnecessary or retain them.
+
+**Validation against C++:** Valid. In gem5, `calcFreeROBEntries()` at
+[rename.cc:1206-1213](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1206-L1213)
+uses the formula `freeEntries - (instsInProgress - dispatched)`. The gap exists
+because the TimeBuffer introduces 1-cycle latency. In hardware, combinational
+readback alone is insufficient — it must include a **write-bypass path** that
+reflects same-cycle writes (Rename's ROB insertions, IQ dispatches) in the
+occupancy count returned to Rename in the same cycle. Without this bypass,
+Rename inserts N instructions in cycle C but the readback doesn't reflect them,
+requiring the shadow counter.
+
+**Changes made:**
+- Added **Write-bypass requirement** subsection in Section 2.6.5, explaining
+  why combinational readback alone is insufficient and specifying the bypass
+  implementation for ROB, IQ, and LQ/SQ.
+- Updated Section 7.5 prerequisite from "Combinational occupancy readback" to
+  "Combinational occupancy readback **with write-bypass**", with a critical
+  prerequisite note.
+
+### 10.3 SIGNIFICANT RENAME-S2: Intra-Bundle Dependency Handling Not Specified
+
+**Issue:** How are intra-bundle dependencies (instruction I+1's source depends
+on instruction I's destination) handled? RenameMap bypass write buffer partially
+addresses this but full data flow must be analyzed.
+
+**Validation against C++:** Valid. In gem5, instructions are processed
+sequentially in the rename loop
+([rename.cc:625-770](file:///home/cp/gem5/src/cpu/o3/rename.cc#L625-L770)).
+`renameDestRegs()` calls `map->rename()` which updates the rename map in-place
+([rename.cc:1135](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1135)), so
+instruction I+1's `renameSrcRegs()` automatically sees I's updated mapping.
+In hardware, this requires a RenameMap bypass write buffer.
+
+**Changes made:**
+- Added new Section 2.10 **Intra-Bundle Dependency Handling** with:
+  - gem5 approach explanation (sequential processing with in-place map updates)
+  - Hardware implementation requirement (RenameMap bypass write buffer)
+  - Bypass write buffer structure with pseudocode
+  - Bypass hit priority rule (most recent entry wins)
+  - Impact on Scoreboard queries (same-cycle unset must be visible)
+  - Impact on FreeList allocation (width matching requirement)
+- Renumbered subsequent sections (2.10→2.11 through 2.17→2.18)
+
+### 10.4 SIGNIFICANT RENAME-S3: bc_serialize_after_active Signal Routing Inconsistency
+
+**Issue:** Top-level spec groups this with Commit→Rename signals but signal is
+produced by Commit and consumed by IQ. Should be listed under Commit→IEW/IQ
+signals.
+
+**Validation against C++:** Valid. In gem5, `serializeAfter()` at
+[rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)
+is a Rename-internal mechanism. The `bc_serialize_after_active` signal replaces
+this mechanism but is a Commit→IQ signal. Its placement in the Rename section
+of the backward bus is an organizational artifact.
+
+**Changes made:**
+- Expanded the note in Section 3.2.1 to explicitly state:
+  - The signal should logically be listed under the IEW/IQ section
+  - It is placed in the Rename section for historical organizational reasons
+  - A hardware implementation should route this signal directly from Commit to
+    IQ without passing through Rename
+
+### 10.5 MINOR RENAME-M1: serializeOnNextInst Edge Case Elimination
+
+**Issue:** `serializeOnNextInst` edge case from gem5 is documented but
+`bc_serialize_after_active` deviation makes it irrelevant. Should explicitly
+state this edge case is eliminated.
+
+**Validation against C++:** Partially valid. The spec already documents the
+elimination in Section 2.13 (state variable marked "gem5-only"), Section 2.18
+(Known Edge Cases table), and Section 7.4 (comparison table). However, the
+edge case description in Section 2.7.2 could be more explicit about the
+complete elimination.
+
+**Changes made:**
+- Replaced the brief "HW deviation note" in Section 2.7.2 with an expanded
+  **HW deviation note — `serializeOnNextInst` is entirely eliminated** that:
+  - Explicitly states the flag and edge case are entirely eliminated
+  - Lists the specific components removed (state variable, `serializeAfter()`
+    function, pseudocode block)
+  - Provides justification for why the signal-based approach is strictly more
+    general
+
+### 10.6 MINOR RENAME-M2: Rename→ROB Direct Insertion Interface Not Defined
+
+**Issue:** Rename→ROB direct insertion interface referenced but not defined in
+top-level spec's interface signal bundle section.
+
+**Validation against C++:** Not valid. The interface IS defined in the
+top-level spec Section 3.3.4 ("Rename ↔ ROB Interface (Insertion + Structural
+Hazard Check)") with full signal definitions, and in this spec Section 3.7.
+The parent spec Section 3.4.16 also defines the `rob_insert_inst` DynInst
+field breakdown. No change needed.
+
+**Changes made:** None.
+
+### 10.7 MINOR RENAME-M3: readFreeEntries Conditional Update Diagram
+
+**Issue:** `readFreeEntries` conditional update protocol gating mechanism could
+be simplified with a diagram.
+
+**Validation against C++:** Valid. The `readFreeEntries()` function at
+[rename.cc:1307-1341](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1307-L1341)
+implements conditional updates gated by `usedIQ`, `usedLSQ`, and `usedROB`
+signals. A diagram makes the gating protocol clearer than text alone.
+
+**Changes made:**
+- Added **Conditional update protocol diagram** in Section 2.1 showing the
+  gating logic for IQ, LSQ, and ROB free-entry updates.
+- Added **Rationale** paragraph explaining why the gating exists and when it
+  can be eliminated (with combinational readback).
+
+### 10.8 Kimi: Rename Width vs FreeList Allocation Width Matching
+
+**Issue:** Rename width vs FreeList allocation width matching should be explicit.
+
+**Validation against C++:** Valid. The FreeList allocation is vectorized to
+`MaxWidth × MaxDestRegs` slots (matching the rename width), but this matching
+requirement is not explicitly stated. If the widths don't match, structural
+hazards within the bundle could occur.
+
+**Changes made:**
+- Added **Width matching requirement** note in Section 3.4.1 stating that the
+  FreeList allocation width must exactly match the RenameMap rename request
+  width, and that `MaxWidth` constrains both the FreeList allocation port count
+  and the RenameMap write port count.

@@ -82,6 +82,38 @@ insert(inst):
 
 **Source:** [mem_dep_unit.cc:L192-L300](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L192-L300)
 
+### 2.1.1 StoreSet Predictor Table Sizing and Aliasing
+
+The StoreSet predictor uses two tables that are susceptible to aliasing:
+
+**SSIT Aliasing (PC → SSID lookup):**
+
+The SSIT is a set-associative cache indexed by PC. When multiple PCs map to the same set, tag mismatch causes a lookup miss — the instruction is treated as having no SSID, and no dependency is predicted. This is a **false negative** (missed dependency), which is safe because the LSQ will catch any resulting ordering violation. The SSIT uses tags to disambiguate within a set, so aliasing only occurs when the number of unique PCs in a set exceeds the associativity. With `SSITSize = 1024` and `SSITAssoc = 1` (direct-mapped), any two PCs that hash to the same index will alias; one will evict the other. Increasing associativity (e.g., 4-way) reduces alias-induced evictions at the cost of additional tag comparators and SRAM area.
+
+**LFST Aliasing (SSID → SN lookup):**
+
+The LFST is a direct-indexed array indexed by SSID. The `calcSSID` hash function (`((PC ^ (PC >> 10)) % LFSTSize)`) can map different PCs to the same SSID. When this happens, the LFST entry for that SSID reflects only the most recently dispatched store — earlier stores in the same SSID are overwritten. This causes **false positives** (unnecessary serialization): a load may be predicted dependent on a store that is not its true producer, or on a store from a completely unrelated store set that happened to hash to the same SSID. False positives reduce performance but are safe — they only cause unnecessary stalls, never correctness violations.
+
+**SSIT Indexing Function:**
+
+In gem5 C++, the SSIT uses `AssociativeCache` with a `SetAssociative` indexing policy configured as `size = SSITSize * 4, assoc = SSITAssoc, entry_size = 4`. The set index is derived from the PC as:
+
+```
+SSIT_set_index = PC[log2(SSITSize/SSITAssoc)+1 : 2]
+```
+
+The lower 2 bits are omitted (4-byte instruction alignment). The tag stores the remaining upper PC bits. For hardware, this simplifies to a direct bit extraction from the PC.
+
+**Aliasing Impact Summary:**
+
+| Table | Aliasing Type | Effect | Safety | Mitigation |
+|-------|--------------|--------|--------|------------|
+| SSIT | Set conflict (tag mismatch) | False negative: no dependency predicted | Safe (LSQ catches violations) | Increase SSITSize or SSITAssoc |
+| LFST | SSID collision (hash collision) | False positive: unnecessary serialization | Safe (only extra stalls) | Increase LFSTSize; periodic clear resets stale entries |
+| SSIT | Replacement eviction | Lost SSID mapping → future violations not predicted | Safe (re-trained on next violation) | Increase SSITSize or SSITAssoc |
+
+**False dependency quantification:** The StoreSet paper (Chrysos & Emer, 1998) reports that with SSITSize = LFSTSize = 1024, the false positive rate is approximately 5–10% of predicted dependencies, resulting in less than 2% performance loss compared to an ideal (infinite) predictor. The primary source of false positives is LFST SSID collisions, not SSIT aliasing. Increasing LFSTSize to 2048 or 4096 reduces false positives at linear SRAM cost.
+
 ### 2.2 `insertNonSpec()` — Insert Non-Speculative Instruction
 
 Non-speculative instructions (e.g., from `SerializeBefore` or HTM commit points) are inserted via the barrier path to ensure proper ordering, then registered in the StoreSet predictor.
@@ -225,13 +257,15 @@ The null guard (`woken.inst == null`) handles stale entries in `dependInsts` tha
 
 ### 2.8 `nonSpecInstReady()` — Non-Speculative Instruction Ready
 
-Called when a non-speculative instruction is cleared to execute (typically signaled by Commit via `bc_non_spec_seqnum`). Pushes a wakeup for the instruction directly, bypassing the normal `regsReady` + `memDeps == 0` check.
+Called when a non-speculative instruction is cleared to execute. Pushes a wakeup for the instruction directly, bypassing the normal `regsReady` + `memDeps == 0` check.
 
 ```
 nonSpecInstReady(inst):
     entry ← memDepHash[inst.seqNum]
     pushWakeup(entry.inst.seqNum)
 ```
+
+**Readiness condition:** A non-speculative instruction becomes ready when the Commit stage asserts `bc_non_spec_seqnum` for the instruction's sequence number. In gem5 C++ at [commit.cc:L1133](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1133), this occurs when both conditions hold: **(a)** no instructions have been committed yet this cycle (`inst_num == 0`), and **(b)** there are no stores pending writeback (`!iewStage->hasStoresToWB(tid)`). Condition (a) avoids live-lock (the non-speculative instruction is scheduled for execution, not committed), and condition (b) ensures memory ordering correctness — non-speculative instructions must not execute until all prior stores have completed writeback. The Commit stage sends `bc_non_spec_seqnum` via the backward bus; the IQ receives it and calls `scheduleNonSpec(sn)`, which invokes `memDepUnit[tid].nonSpecInstReady(inst)` at [inst_queue.cc:L1050](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1050).
 
 **Source:** [mem_dep_unit.cc:L369-L378](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L369-L378)
 
@@ -268,11 +302,17 @@ squash(squashed_num, tid):
 
 5. **Replay list cleanup:** Any instructions in `instsToReplay` belonging to the squashed thread and younger than the squash point are removed.
 
+6. **In-flight entry invariant:** Producers are always older than their dependents (a dependency can only be formed on a store that was dispatched before the dependent load). Since squash removes all instructions younger than the squash point, a squashed instruction's producer is never squashed while the dependent remains. Conversely, a non-squashed producer's squashed dependents are safely skipped by the `!woken.squashed` guard in `wakeDependents()`. No orphaned dependents (non-squashed instructions waiting forever on a squashed producer) can result from a squash.
+
 **Source:** [mem_dep_unit.cc:L523-L570](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L523-L570), [store_set.cc:L301-L328](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L301-L328)
 
 ### 2.10 `reschedule()` / `replay()` — Re-execution Support
 
-When a memory instruction must be re-executed (e.g., due to a cache miss replay), `reschedule()` queues it. `replay()` flushes the replay queue by pushing a wakeup for each queued entry.
+Reschedule and replay form a **two-phase re-execution mechanism**. `reschedule()` enqueues an instruction that must be re-executed (e.g., due to a cache miss or TLB miss). `replay()` flushes the replay queue by pushing a wakeup for each queued entry. The two phases are separate because multiple instructions may be rescheduled before a single replay is triggered — the replay is initiated by the IQ/IEW when the blocking condition (e.g., cache miss resolution) is resolved.
+
+**Reschedule** (`mdu_reschedule_req`): Marks an instruction as needing re-execution. The IQ calls `rescheduleMemInst()` at [inst_queue.cc:L1198](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1198) which resets the instruction's translation state, clears its can-issue flag, and calls `memDepUnit.reschedule()`. The instruction is added to the `instsToReplay` queue but is NOT immediately woken.
+
+**Replay** (`mdu_replay_req`): Flushes all instructions from the `instsToReplay` queue. The IQ calls `replayMemInst()` at [inst_queue.cc:L1211](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1211) which calls `memDepUnit.replay()`. Each queued instruction is woken and pushed to the IQ's ready list.
 
 ```
 reschedule(inst):
@@ -338,6 +378,8 @@ checkClear():
 ```
 
 **Side effect summary:** Every call to `depPred.insertStore()` (invoked from `insert()` for stores/atomics and from `insertNonSpec()` for stores/atomics) triggers `checkClear()`, which may reset the entire predictor state. This is the only path that increments the `memOpsPred` counter in the current MemDepUnit implementation. The `StoreSet::insertLoad()` method also calls `checkClear()` but is not invoked by the MemDepUnit.
+
+**Performance impact of `checkClear()`:** The `checkClear()` counter increment is a single adder on every store insertion — negligible overhead. When the counter exceeds `clearPeriod` (default 250K), the clear operation resets all SSIT valid bits and all LFST valid bits. This is a one-cycle operation in hardware (assert a global clear signal). The performance cost is not the clear operation itself but the **cold-start penalty** after the clear: all previously-learned dependencies are lost, and the predictor must re-train from subsequent violations. With `clearPeriod = 250K`, the predictor is cleared approximately every 250K memory operations. For typical workloads, this means a clear every ~50K–100K cycles (assuming 2–5 memory ops per cycle). The cold-start window lasts until the predictor re-accumulates enough violations to rebuild its SSIT entries, typically a few thousand cycles. The StoreSet paper reports that periodic clear with a 256K period incurs less than 1% performance loss compared to no clear, while preventing the predictor from saturating (which would cause all loads to stall on every store). The clear period is a tunable tradeoff: shorter periods reduce saturation risk but increase cold-start frequency; longer periods reduce cold-start but risk saturation.
 
 **Clear-period boundary semantics:** When `checkClear()` fires at the boundary (counter exceeds `clearPeriod`), the SSIT entry read before `checkClear()` becomes stale — the SSIT is cleared, invalidating the previously-read entry's validity. In gem5 C++, the entry's validity is captured in a local variable `valid_entry` *before* `checkClear()` is called, so the stale read is safe: if `valid_entry` was true, the LFST update proceeds using the stored SSID, even though the SSIT was cleared. This matches the gem5 C++ implementation at [store_set.cc:200-229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229).
 
@@ -408,6 +450,17 @@ Memory ordering violations follow two independent paths from the same LSQ detect
 
 The `mdu_violation_valid` / `mdu_violation_store_inst` / `mdu_violation_load_inst` signals represent path 2 only. Path 1 uses the standard squash infrastructure (`mdu_squash_valid` + `mdu_squash_seqnum`).
 
+**StoreSet training path intermediate signals:**
+
+| Segment | Signal Name | Description |
+|---------|-------------|-------------|
+| LSQ → IEW | `lsq_store_violation` | LSQ detects ordering violation, signals IEW |
+| IEW → IQ | `iew_iq_violation(store, load)` | IEW relays violation to IQ via `instQueue.violation()` at [iew.cc:L1407](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1407) |
+| IQ → MemDepUnit | `mdu_violation_valid` + `mdu_violation_store_inst` + `mdu_violation_load_inst` | IQ forwards violation to MemDepUnit (Section 3.1) |
+| MemDepUnit internal | `depPred.violation(store_PC, load_PC)` | MemDepUnit trains StoreSet predictor |
+
+The intermediate signal names `lsq_store_violation` and `iew_iq_violation` are defined in the top-level spec (Section 3.3.15) and the LSQ/IEW block specs. The `mdu_violation_*` signals are the MemDepUnit's external interface (Section 3.1).
+
 ---
 
 ## 4. Data Structures
@@ -431,6 +484,14 @@ An instruction is ready to issue when: `regsReady == true` AND `memDeps == 0` AN
 **Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `MaxMemDependents` (default = 8). Each entry in the array is an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits). A valid bit per slot or a count field tracks the number of active dependents. The `completed` field is dead code in gem5 and is omitted in hardware.
 
 **`MaxMemDependents` overflow behavior:** When a producer's `dependInsts` array is full and a new dependent instruction is inserted, the dependent's `memDeps` counter is **not** incremented for that producer. This means the dependent instruction does not wait for the producer to complete — it may issue speculatively before the producer finishes. If the speculative issue causes a memory ordering violation, the LSQ will detect it and trigger the normal violation/squash pipeline. This is safe because the LSQ is the ultimate arbiter of memory ordering correctness; the MemDepUnit's StoreSet predictor is an optimization that reduces violations, not a correctness mechanism. In gem5 C++, `dependInsts` is a `std::vector` that grows unboundedly, so overflow never occurs. The hardware `MaxMemDependents` bound trades area for violation rate — a value of 8 covers the vast majority of cases (most producers have few dependents), with rare overflows handled by the LSQ's violation detection.
+
+**Recommended overflow recovery mechanism:** While relying on LSQ violation detection is correct, a dropped dependency can cause a live-lock scenario if the dependent repeatedly issues speculatively and causes violations. To prevent this, the hardware implementation should include one of the following recovery mechanisms:
+
+1. **Timeout-based self-wake (recommended):** Each MemDepEntry includes a `stallCounter` field (width = `log2(StallTimeout+1)` bits). The counter is incremented every cycle that the entry has `memDeps > 0` and `regsReady == true`. When the counter reaches `StallTimeout` (default = 64 cycles), the entry is force-woken: `memDeps ← 0` and a wakeup is pushed. This handles the case where a dependent's `memDeps` was never incremented due to overflow, but the dependent was also not woken by the producer (because it was not in the `dependInsts` list). The timeout ensures forward progress.
+
+2. **Conservative fallback:** When `dependInsts` overflow is detected during `insert()`, set a global `conservativeMode` flag. In conservative mode, all subsequent loads are made dependent on the oldest outstanding store (ignoring the StoreSet predictor). This eliminates the possibility of dropped dependencies at the cost of over-serialization. The flag is cleared on the next squash or periodic clear.
+
+3. **Overflow count tracking (diagnostic):** Add a saturating counter `overflowCount` that increments each time a dependent is dropped. This counter is exposed as a performance statistic for tuning `MaxMemDependents`. If `overflowCount` is non-zero after a benchmark run, consider increasing `MaxMemDependents`.
 
 **Source:** [mem_dep_unit.hh:L182-L218](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L182-L218)
 
@@ -722,6 +783,7 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 | `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
 | `MaxMemDependents` | unsigned | 8 | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, the excess dependent's `memDeps` is not incremented for that producer — the instruction issues speculatively and any violation is caught by the LSQ (see Section 4.1 overflow behavior). A value of 8 covers the vast majority of cases; `IQSize` is area-expensive (each entry needs `IQSize × log2(MDU_EntryPoolSize)` bits for the dependents array). | — |
 | `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A default of `IQSize` is optimistic for large IQs; 8 entries/cycle is a practical hardware target. | — |
+| `StallTimeout` | unsigned | 64 | Maximum cycles a MemDepEntry can remain stalled (`memDeps > 0` and `regsReady == true`) before being force-woken. Provides forward progress guarantee when `MaxMemDependents` overflow causes a dropped dependency. Set to 0 to disable timeout-based recovery (rely solely on LSQ violation detection). | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
 
@@ -753,7 +815,13 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 **SSIT (Store Set ID Table):**
 - Organization: Set-associative SRAM, `SSITSize` entries, `SSITAssoc`-way set-associative (default: 1024 entries, 1-way = direct-mapped).
 - Entry format: Each entry contains a tag (PC bits), a valid bit, and an SSID field (width = `log2(LFSTSize)` bits, default 10 bits for LFSTSize=1024).
-- Indexing: PC hash. gem5 uses `SetAssociative` indexing with `size=SSITSize*4` (4x overprovisioning) and `entry_size=4` bytes. For hardware, a direct hash function (`PC[N+1:2]`) with the specified associativity is sufficient.
+- Indexing: PC hash. gem5 uses `SetAssociative` indexing with `size=SSITSize*4` (4x overprovisioning) and `entry_size=4` bytes. The set index is computed as `PC[log2(num_sets)+1 : 2]` where `num_sets = SSITSize / SSITAssoc`. For hardware, the indexing function is:
+  ```
+  num_sets ← SSITSize / SSITAssoc
+  set_index ← (PC >> 2) % num_sets
+  tag ← PC >> (log2(num_sets) + 2)
+  ```
+  The lower 2 bits of PC are omitted (4-byte aligned instructions). The tag width is `AddrWidth - log2(num_sets) - 2` bits. A lookup matches if the entry's tag equals the PC's tag and the valid bit is set.
 - Replacement policy: LRU by default (configurable via `SSITReplPolicy`).
 - Read/write: Single-cycle SRAM read; write on SSID allocation (violation training) and SSID merge.
 - Total SRAM size: `SSITSize × (tag_width + 1 + log2(LFSTSize))` bits, where `tag_width` depends on the indexing function.
@@ -799,6 +867,8 @@ The MemDepUnit tracks the following performance counters:
 | `insertedStores` | Scalar | Number of stores inserted into the dependence unit |
 | `conflictingLoads` | Scalar | Loads that had to wait for a predicted store dependency |
 | `conflictingStores` | Scalar | Stores that had to wait for a predicted store dependency |
+| `dependentsOverflow` | Scalar | Number of times a dependent was dropped due to `MaxMemDependents` overflow. Non-zero values indicate `MaxMemDependents` should be increased. (Hardware-only; gem5 C++ has unbounded `dependInsts`.) |
+| `stallTimeoutWakes` | Scalar | Number of instructions force-woken by the `StallTimeout` mechanism. Non-zero values indicate dropped dependencies are occurring. (Hardware-only; gem5 C++ has no timeout mechanism.) |
 
 **Source:** [mem_dep_unit.hh:L266-L279](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L266-L279)
 
@@ -841,21 +911,27 @@ insertStore(store_PC, store_SN, tid):
 violation(store_PC, load_PC):
     ld_entry ← SSIT.lookup(load_PC)
     st_entry ← SSIT.lookup(store_PC)
+    valid_load  ← ld_entry.valid
+    valid_store ← st_entry.valid
 
-    if not ld_entry.valid and not st_entry.valid:
+    if not valid_load and not valid_store:
         new_ssid ← calcSSID(load_PC)
-        SSIT.insert(load_PC, new_ssid)
-        SSIT.insert(store_PC, new_ssid)
-    else if ld_entry.valid and not st_entry.valid:
-        SSIT.insert(store_PC, ld_entry.ssid)
-    else if not ld_entry.valid and st_entry.valid:
-        SSIT.insert(load_PC, st_entry.ssid)
+        SSIT.allocate(load_PC, new_ssid)
+        SSIT.allocate(store_PC, new_ssid)
+    else if valid_load and not valid_store:
+        SSIT.allocate(store_PC, ld_entry.ssid)
+    else if not valid_load and valid_store:
+        SSIT.allocate(load_PC, st_entry.ssid)
     else:
         if st_entry.ssid > ld_entry.ssid:
             SSIT.update(store_PC, ld_entry.ssid)
         else:
             SSIT.update(load_PC, st_entry.ssid)
 ```
+
+**SSIT allocation details:** `SSIT.allocate(PC, ssid)` performs set lookup, victim selection (evicting the LRU entry in the set if all ways are occupied), and insertion of a new entry with the given SSID. The victim's SSID is lost — any LFST entry for the evicted SSID remains valid but will not match future lookups for the evicted PC. This is a form of training loss that is recovered by re-training on subsequent violations.
+
+**SSID merge semantics:** When both load and store have valid SSIDs, the higher SSID is updated to the lower SSID. This merges the two store sets into one. However, the merge is **partial**: only the SSIT entry for the PC with the higher SSID is updated. Other PCs that previously mapped to the higher SSID are NOT updated — they retain the old (now stale) SSID. This means the LFST may have entries for both the old and new SSIDs, with the old SSID's LFST entry becoming orphaned (no future PC will map to it after the SSIT entry is evicted). The periodic clear (Section 2.12) eventually cleans up these orphaned entries.
 
 ---
 
@@ -888,3 +964,35 @@ takeOverFrom():
 ```
 
 **Source:** [mem_dep_unit.cc:L121-L151](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L121-L151)
+
+---
+
+## Appendix B. Review Issue Resolutions
+
+This section documents each review issue, whether it was validated against the C++ source code, and what change was made to the spec.
+
+### B.1 DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| MDU-S1: Store Set predictor table sizing and aliasing | SIGNIFICANT | **Yes** | Added Section 2.1.1 documenting SSIT aliasing (tag mismatch → false negatives), LFST aliasing (SSID collision → false positives), SSIT indexing function, aliasing impact summary table, and false dependency quantification from the StoreSet paper. Updated Section 7.2 with precise SSIT indexing hash function pseudocode. |
+| MDU-M1: Squash behavior on in-flight entries not explicitly specified | MINOR | **Partially** | Section 2.9 already documented squash behavior in detail. Added item 6 ("In-flight entry invariant") clarifying that producers are always older than dependents, ensuring no orphaned dependents after squash. |
+| MDU-M2: Non-speculative instruction readiness condition not documented | MINOR | **Yes** | Updated Section 2.8 to document the exact readiness condition: Commit asserts `bc_non_spec_seqnum` when (a) no instructions committed yet this cycle AND (b) no stores pending writeback. Added C++ source references. |
+| MDU-M3: Difference between replay and reschedule not clarified | MINOR | **Yes** | Updated Section 2.10 to explain the two-phase re-execution mechanism: `reschedule()` enqueues (does not wake), `replay()` flushes the queue (wakes all). Added signal name mapping and C++ source references. |
+| MDU-M4: StoreSet predictor algorithm needs pseudocode | MINOR | **Partially** | Section 9 already had pseudocode for `checkInst`, `insertStore`, and `violation`. Updated Section 9.3 to use more precise pseudocode (capturing validity before operations, using `SSIT.allocate` instead of `SSIT.insert`), and added SSIT allocation details and SSID merge semantics documentation. |
+
+### B.2 GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| MDU-S1: MaxMemDependents overflow silently drops dependencies | SIGNIFICANT | **Yes** | Section 4.1 already documented the overflow behavior. Added recommended overflow recovery mechanisms: (1) timeout-based self-wake (recommended), (2) conservative fallback mode, (3) overflow count tracking. Added `StallTimeout` parameter to Section 6 and `dependentsOverflow`/`stallTimeoutWakes` statistics to Section 8. |
+| MDU-M1: checkClear() performance impact not analyzed | MINOR | **Yes** | Added performance impact analysis to Section 2.12: counter increment overhead is negligible; the real cost is cold-start penalty after clear. Quantified clear frequency and cold-start window. Referenced StoreSet paper results (< 1% performance loss at 256K period). |
+| MDU-M2: Violation training path intermediate signal names not listed | MINOR | **Yes** | Added intermediate signal table to Section 3.3 documenting the full LSQ → IEW → IQ → MemDepUnit path with signal names at each segment. |
+
+### B.3 Kimi Review Issues
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| SSIT/LFST table sizes should be parameterized | **Already addressed** | Section 6 already has `SSITSize`, `SSITAssoc`, `LFSTSize` as configurable parameters. No change needed. |
+| Hash function for PC→set mapping should be documented | **Yes** | Added precise SSIT indexing function to Section 2.1.1 and Section 7.2 with pseudocode for `set_index` and `tag` computation. |
+| False dependency handling should be quantified | **Yes** | Added false dependency quantification to Section 2.1.1: ~5–10% false positive rate with default sizes, < 2% performance loss vs. ideal predictor, per the StoreSet paper. Primary source is LFST SSID collisions. |

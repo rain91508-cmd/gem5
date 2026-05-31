@@ -1328,6 +1328,37 @@ next cycle.
 > the `requiresBTBHit=false` mode (with pre-decode providing branch type)
 > should be used when the serial path exceeds the cycle time budget.
 
+> **Critical path mitigation for `requiresBTBHit=true` mode:** The serial
+> dependency BTB tag compare → BTB data read → RAS read/write → direction
+> predictor read → target mux is the longest combinational path in BAC.
+> Three mitigation strategies are available, in order of preference:
+>
+> 1. **Parallel RAS access (recommended):** Speculatively access the RAS
+>    for **every** candidate PC in parallel with the BTB lookup (Phase 1).
+>    When the BTB hit resolves, select the correct RAS result via a mux.
+>    For returns, the RAS top-of-stack is always read regardless of BTB
+>    hit — the BTB hit only gates whether the RAS output is used. For calls,
+>    the push can be speculatively performed and reverted if the BTB miss
+>    indicates no call. This reduces the critical path to:
+>    `max(BTB tag compare + BTB data read, RAS read) + direction predictor
+>    read + target mux`, saving one RAS access latency from the serial
+>    chain. The cost is N additional RAS read ports (one per candidate PC),
+>    which is feasible for fixed-length ISAs (N=8) but may be prohibitive
+>    for variable-length ISAs (N=32–64).
+>
+> 2. **Two-cycle pipelined BTB+RAS:** Split Phase 2 across two cycles:
+>    Cycle 1: BTB tag compare + data read (determine branch type);
+>    Cycle 2: RAS access + direction prediction + target mux. The FTQ
+>    absorbs the one-cycle BPU pipeline latency. Minimum FTQ depth must
+>    be `FTQ_depth >= 2 × maxFTPerCycle`. This is the simplest
+>    implementation but adds one cycle of BPU prediction latency.
+>
+> 3. **`requiresBTBHit=false` mode:** Use pre-decode to provide branch
+>    type, enabling single-phase RAS + direction predictor access. This
+>    eliminates the serial dependency entirely but requires pre-decode
+>    results to be available before prediction, which may not be feasible
+>    in a decoupled frontend where BAC runs ahead of Fetch.
+
 **Cycle-accurate BAC→FTQ enqueue timing (decoupled mode):**
 
 ```

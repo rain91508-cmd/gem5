@@ -149,7 +149,10 @@ this is a simple constant-offset lookup into the `PhysRegId` table — no
 content-addressable search is needed.
 
 For the hardware implementation of misc register data storage, see
-Section 5.3 (CSR Register File) and Section 8.1 (gem5 deviation).
+Section 5.3 (CSR Register File) and Section 8.1 (gem5 deviation). For the
+top-level spec's description of the CSR file and its interface, see top-level
+spec Section 2.15 (PhysRegFile overview) and Section 3.3.25 (Commit ↔
+ThreadContext CSR File interface).
 
 ### 2.5 Register File Initialization
 
@@ -287,6 +290,13 @@ issuing instructions that read unwritten registers.
 The PhysRegFile has two external interface groups, as defined in the top-level
 spec Section 3.3.11.
 
+**Top-level spec signal consistency note:** The top-level spec Section 3.3.11
+defines the PhysRegFile interface signals. The following signals are defined in
+this block spec but not present in the top-level spec's interface tables:
+`rf_read_data_valid`, `rf_write_byte_enable`, `rf_write_wide_phys_reg`,
+`rf_write_wide_byte_enable`. These signals should be added to the top-level
+spec Section 3.3.11 in a future update to maintain consistency.
+
 ### 3.1 Execute → PhysRegFile (Read Request)
 
 | Signal | Width | Direction | Description |
@@ -312,6 +322,30 @@ structurally.
 `rf_read_ready` indicates whether the register file can accept all requested
 reads in the current cycle. When deasserted, the IQ must not issue instructions
 whose source operands cannot be serviced.
+
+**Execute stage behavior when backpressured (`rf_read_ready` deasserted):**
+
+When `rf_read_ready` is deasserted in cycle N:
+
+1. **All read requests from cycle N are rejected.** The PhysRegFile does not
+   latch rejected requests — the `rf_read_req_valid`, `rf_read_phys_reg`, and
+   `rf_read_reg_class` signals are treated as combinational inputs that must
+   be re-driven in the next cycle.
+2. **`rf_read_data` is invalid in cycle N+1** (for `RF_READ_LATENCY = 1`) or
+   in the same cycle (for `RF_READ_LATENCY = 0`). The execute stage must not
+   consume `rf_read_data` when the corresponding request was rejected.
+3. **The IQ must re-issue the rejected instructions** in a subsequent cycle
+   when `rf_read_ready` is asserted. The IQ is responsible for holding the
+   rejected instructions in their issue slots until the read can be serviced.
+4. **No partial acceptance.** Under the single-bit `rf_read_ready` model, if
+   any sub-file's read ports are oversubscribed, all read requests for that
+   cycle are rejected. Under the per-class `rf_read_ready[c]` model, reads
+   targeting sub-files with available ports may proceed while reads targeting
+   oversubscribed sub-files are rejected.
+
+The IQ must structurally prevent `rf_read_ready` from being deasserted in
+common operation (see cross-block invariant below). Backpressure is a safety
+net for uncommon port-oversubscription scenarios, not a normal operating mode.
 
 **Backpressure granularity:** The single-bit `rf_read_ready` provides
 coarse-grained backpressure — if any class sub-file's read ports are
@@ -345,7 +379,7 @@ See top-level spec Section 3.4.17.
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
-| `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (only used when `RF_READ_LATENCY = 1`) |
+| `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (used when `RF_READ_LATENCY ≥ 1`) |
 
 For wide registers (Vec, VecPred, Mat), `DataWidth` may be extended to
 `MaxDataWidth`, or a multi-beat protocol is used (see Section 2.3 and
@@ -353,9 +387,9 @@ Section 3.5).
 
 When `RF_READ_LATENCY = 0`, `rf_read_data_valid` is always asserted
 combinationaly with `rf_read_req_valid` and is not needed as a separate
-signal. When `RF_READ_LATENCY = 1`, `rf_read_data_valid` is asserted in
-cycle N+1 to indicate that the read data from the cycle-N request is
-available on `rf_read_data`. The execute stage must not consume
+signal. When `RF_READ_LATENCY ≥ 1`, `rf_read_data_valid` is asserted in
+cycle `N + RF_READ_LATENCY` to indicate that the read data from the cycle-N
+request is available on `rf_read_data`. The execute stage must not consume
 `rf_read_data` unless `rf_read_data_valid` is asserted.
 
 ### 3.3 Writeback → PhysRegFile (Write Request)
@@ -366,12 +400,46 @@ available on `rf_read_data`. The execute stage must not consume
 | `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register per slot |
 | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | Writeback → PhysRegFile | Data to write per slot |
 | `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | Writeback → PhysRegFile | Register class per slot (for sub-file dispatch) |
+| `rf_write_byte_enable[WritebackWidth]` | WritebackWidth × MaxDataWidth/8 | Writeback → PhysRegFile | Per-byte write enable mask per slot |
+
+`rf_write_byte_enable` selects which bytes within the destination register are
+updated by the write. For full-register writes (the common case), all bits are
+set to 1. For partial-register writes (e.g., a vector lane insert that modifies
+only a subset of bytes), only the corresponding byte-enable bits are set. Bytes
+with `rf_write_byte_enable` deasserted retain their previous value — the
+PhysRegFile does not modify them. This avoids the need for a read-modify-write
+sequence on the SRAM (see Section 6.3.3 for RMW discussion).
+
+**Byte-enable width vs. data width:** `rf_write_byte_enable` is
+`MaxDataWidth/8` bits wide per slot, matching the widest possible register.
+For scalar register writes (Int, Float, VecElem, CC), only the lower
+`DataWidth/8` bits are meaningful; the upper bits are ignored. For wide
+register writes using `WIDE_BUS` mode, all `MaxDataWidth/8` bits are used.
+For `MULTI_BEAT` mode, byte enables are carried on the wide write interface
+(see Section 3.6).
+
+**SRAM implementation requirement:** The byte-enable signal maps directly to
+per-byte write strobes on the SRAM macro. If the target SRAM compiler does not
+support per-byte write strobes, the writeback stage must perform a
+read-modify-write sequence (see Section 6.3.3) and assert all byte-enable
+bits on the write. In this case, `rf_write_byte_enable` can be tied to all-1s
+at the PhysRegFile boundary.
 
 `rf_write_reg_class` is redundant with the class field embedded in
 `rf_write_phys_reg` but is provided as a separate signal to avoid decoding
 latency on the write dispatch path. The same consistency requirement applies:
 `rf_write_reg_class` and the embedded class field must agree; the PhysRegFile
 uses `rf_write_reg_class` for sub-file dispatch without cross-checking.
+
+**`rf_write_reg_class` is required**, not optional. While the register class
+is derivable from the `phys_reg_class` field embedded in `rf_write_phys_reg`,
+extracting it requires decoding the compound PhysRegId on the write path.
+Providing `rf_write_reg_class` as a separate signal eliminates this decode
+latency, enabling single-cycle sub-file dispatch. A hardware implementation
+that can tolerate the decode latency may derive the class from
+`rf_write_phys_reg` internally and omit `rf_write_reg_class` as a physical
+wire, but the logical interface retains it for clarity and timing
+predictability.
 
 **gem5 mapping:**
 - `cpu->getReg(phys_reg)` → `rf_read_req` + `rf_read_data`
@@ -442,6 +510,7 @@ arrays.
 | `rf_write_wide_phys_reg` | PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register for the wide write (held stable across all beats) |
 | `rf_write_wide_beat` | log2(WideBeats) | Writeback → PhysRegFile | Beat index (0 to WideBeats-1) |
 | `rf_write_wide_data` | DataWidth | Writeback → PhysRegFile | Beat data |
+| `rf_write_wide_byte_enable` | DataWidth/8 | Writeback → PhysRegFile | Per-byte write enable mask for current beat |
 | `rf_write_wide_last` | 1 | Writeback → PhysRegFile | Last beat indicator |
 
 Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`. The `rf_write_wide_phys_reg`
@@ -449,7 +518,29 @@ signal provides the SRAM row address for the entire multi-beat transfer. It must
 be held stable from the first beat (`rf_write_wide_beat = 0`) through the last
 beat (`rf_write_wide_last = 1`); the PhysRegFile uses it in combination with
 `rf_write_wide_beat` to compute the byte-slice sub-SRAM select (see
-Section 6.3.1).
+Section 6.3.3).
+
+`rf_write_wide_byte_enable` provides per-byte write masking for each beat. For
+full-register writes, all bits are set to 1 on every beat. For partial-register
+writes (e.g., modifying a single vector lane), only the byte-enable bits
+corresponding to the modified bytes in the current beat are set; unmodified
+bytes retain their previous SRAM values. This avoids a read-modify-write
+sequence on the wide SRAM (see Section 6.3.3).
+
+**Multi-beat write handshake protocol:** The writeback stage initiates a
+multi-beat write by asserting `rf_write_wide_valid` with `rf_write_wide_beat = 0`.
+Subsequent beats are delivered on consecutive cycles with incrementing beat
+indices. The PhysRegFile does not provide per-beat flow control — once
+`rf_write_wide_valid` is asserted, the writeback stage must deliver all
+`WideBeats` beats without interruption. If the writeback stage cannot provide
+a beat in a given cycle (e.g., due to an upstream stall), it must deassert
+`rf_write_wide_valid` and restart the transfer from beat 0 on the next attempt.
+The partially-written register retains the beats already committed to SRAM;
+the writeback stage must re-send all beats (including already-committed ones)
+on restart. Alternatively, the writeback stage may buffer the full wide
+register value and only initiate the multi-beat write when all beats are
+available, avoiding restart scenarios entirely (recommended; see Section 4.6
+for write buffer sizing).
 
 ### 3.7 PhysRegFile → Execute (Wide Register Read Response)
 
@@ -468,6 +559,16 @@ PhysRegFile sends `WideBeats` consecutive beats for a single wide register
 read, with `rf_read_wide_last` asserted on the final beat. The execute unit
 must buffer all beats before the full wide operand is available.
 
+**Multi-beat read handshake protocol:** The execute stage initiates a wide
+read by asserting `rf_read_req_valid` with a wide-register class
+`rf_read_reg_class`. The PhysRegFile responds by asserting
+`rf_read_wide_valid` and delivering beats starting from beat 0. The execute
+stage must accept all beats — there is no per-beat flow control from the
+execute side. If the execute stage cannot accept a beat (e.g., its staging
+buffer is full), the IQ must not issue the wide-register read until the
+buffer is available. The PhysRegFile delivers beats on consecutive cycles
+once the SRAM read completes (see Section 4.7 for SRAM latency interaction).
+
 ---
 
 ## 4. Timing
@@ -485,6 +586,25 @@ The read latency is controlled by the `RF_READ_LATENCY` design parameter:
   in cycle N+1. This adds one cycle of issue-to-execute latency but eases
   SRAM access time constraints. The IQ must account for this additional
   latency in its wakeup/select timing.
+
+- **`RF_READ_LATENCY = 2` (double-registered)**: Request in cycle N, data
+  available in cycle N+2. Required for high-frequency designs where a single
+  SRAM read cannot complete within one clock cycle (e.g., large SRAM arrays
+  at aggressive clock targets). The IQ must account for two cycles of
+  additional latency in its wakeup/select timing. The bypass path must also
+  be pipelined across two stages: write data from cycle N is forwarded to
+  the read response in cycle N+2, overriding the registered SRAM output.
+
+- **`RF_READ_LATENCY ≥ 3`**: Not recommended. If SRAM access requires more
+  than 2 cycles, the design should consider SRAM banking to reduce array
+  size, or pipelining the register file access across multiple micro-architectural
+  stages. Latencies ≥ 3 significantly degrade issue-to-execute throughput
+  for dependent instruction chains.
+
+For `RF_READ_LATENCY ≥ 1`, `rf_read_data_valid` is asserted in cycle
+`N + RF_READ_LATENCY` to indicate that the read data from the cycle-N
+request is available on `rf_read_data`. The execute stage must not consume
+`rf_read_data` unless `rf_read_data_valid` is asserted.
 
 ### 4.2 Write Latency
 
@@ -547,6 +667,20 @@ period:
 - **At most one multi-beat transfer per sub-file** is in progress at any time.
   The writeback stage must not initiate a second multi-beat write to the same
   sub-file until the first completes.
+
+**Sub-file lock acquisition and release protocol:**
+
+| Event | Lock Acquisition | Lock Release |
+|-------|-----------------|--------------|
+| Multi-beat write | Cycle in which `rf_write_wide_valid` is first asserted with `rf_write_wide_beat = 0` | Cycle after `rf_write_wide_last` is asserted (lock held through the last beat's SRAM write) |
+| Multi-beat read | Cycle in which `rf_read_req_valid` is asserted for a wide register | Cycle after the SRAM read completes: cycle N+1 for `RF_READ_LATENCY = 0`, cycle N+2 for `RF_READ_LATENCY = 1` (beat delivery continues after lock release; see Section 4.7) |
+| Squash during write | Lock already held | Cycle after `rf_write_wide_valid` is deasserted (next cycle after squash) |
+| Squash during read | Lock already held | Cycle after `rf_read_wide_valid` is deasserted (next cycle after squash) |
+
+The lock is per-sub-file, not per-port. A multi-beat write locks the
+sub-file's write port; a multi-beat read locks the sub-file's read port.
+Read and write ports are independent — a multi-beat read does not block
+scalar writes to the same sub-file, and vice versa.
 
 For wide reads, the same locking applies: the read port of the sub-file is
 occupied for `WideBeats` cycles. The IQ must not issue another instruction
@@ -933,6 +1067,35 @@ float) may be banked:
 Recommended: separate per-class SRAMs (already natural) with 2-bank
 even/odd partitioning for the high-pressure int and float files.
 
+**Vector register banking for parallel access:** Vector register sub-files
+present a unique banking challenge because a single vector register may span
+multiple SRAM rows (in `MULTI_BEAT` mode) or a single wide SRAM row (in
+`WIDE_BUS` mode). For parallel vector access:
+
+- **Lane-level banking (MULTI_BEAT):** Each byte-slice sub-SRAM (Section
+  6.3.3) can be treated as an independent bank. Multiple execution units
+  reading different lanes of the same vector register can access different
+  byte-slice sub-SRAMs in parallel without conflict. However, two execution
+  units reading the same lane (same byte-slice sub-SRAM) still contend.
+  Lane-level banking is most effective when execution units operate on
+  disjoint lane ranges (e.g., a vector ADD on lanes 0–3 and a vector
+  MULTIPLY on lanes 4–7).
+
+- **Register-level banking (WIDE_BUS):** In wide-bus mode, each vector
+  register occupies one SRAM row. Banking by even/odd `phys_reg_index`
+  allows parallel access to different vector registers. Two execution units
+  accessing the same vector register contend on the read port — this must
+  be resolved by the IQ's issue arbitration (Section 6.3.1).
+
+- **Dedicated vector ports (DEDICATED_PORT):** Provides independent read
+  access to the vector sub-file without contending with scalar ports. This
+  is the most area-expensive option but eliminates vector/scalar port
+  contention entirely.
+
+For designs with multiple vector execution units, the recommended approach
+is `MULTI_BEAT` mode with lane-level banking, which naturally supports
+parallel lane access across different byte-slice sub-SRAMs.
+
 For multi-banked designs, the IQ issue logic must account for bank conflicts:
 two source operands mapping to the same bank cannot be read in the same cycle.
 The IQ must either serialize their issue or provide dual read ports per bank.
@@ -967,6 +1130,54 @@ limits are never exceeded. This eliminates the need for runtime arbitration
 entirely. The IQ's select logic must track per-class source-operand counts
 for the selected issue group and ensure the sum does not exceed
 `ReadPorts[class]` for any class.
+
+### 6.3.4 Wide-Issue Port Scaling
+
+For wide-issue machines (IssueWidth ≥ 6), the total read port count can
+exceed practical SRAM capabilities. The following table illustrates the
+scaling challenge:
+
+| IssueWidth | MaxSrcRegs | Total Read Ports | Int Read Ports (2 src/inst) | Writeback Ports | Total Ports (Int sub-file) |
+|------------|------------|------------------|-----------------------------|-----------------|---------------------------|
+| 4 | 2 | 8 | 8 | 4 | 12 |
+| 6 | 2 | 12 | 12 | 4 | 16 |
+| 8 | 2 | 16 | 16 | 4 | 20 |
+
+A 6-wide machine with 2 source registers per instruction requires 12 read
+ports for the integer sub-file alone. Combined with 4 writeback write ports,
+the integer sub-file needs 16 total ports — well beyond the 2–4 read + 1–2
+write ports typical of single-ported SRAM compilers. Strategies to manage
+this scaling:
+
+1. **Multi-ported SRAM via replication:** Duplicate the SRAM array for each
+   read port. Area scales linearly with port count. For 8 read ports, the
+   integer sub-file requires 8× SRAM replication. This is area-expensive but
+   provides single-cycle read latency.
+
+2. **Banking by even/odd index (Section 6.3):** Halves the per-bank port
+   count. For a 6-wide machine, each even/odd bank needs 6 read ports
+   instead of 12. Further banking (4-way by `phys_reg_index[1:0]`) reduces
+   to 3 read ports per bank. Bank conflicts reduce effective throughput.
+
+3. **Multi-cycle read (time-division multiplexing):** Spread register file
+   reads across 2 cycles, reading half the source operands each cycle. This
+   halves the required read ports but adds 1 cycle of issue-to-execute
+   latency for all instructions. The IQ must schedule reads accordingly.
+   For a 6-wide machine: 6 read ports per cycle over 2 cycles instead of
+   12 ports in 1 cycle.
+
+4. **Operand forwarding (bypass):** Eliminate read port demand for
+   back-to-back dependent instructions by forwarding writeback data directly
+   to the execute stage (see Section 4.4). This does not reduce the worst-
+   case port requirement but reduces average port utilization.
+
+5. **Mixed strategy (recommended for IssueWidth ≥ 6):** Combine banking
+   (even/odd) with multi-cycle read for the high-pressure integer and float
+   sub-files. Use single-cycle read for low-pressure sub-files (Vec, CC,
+   Mat). This provides a balanced area/latency trade-off:
+   - Int/Float: 2-bank even/odd, 2-cycle read → 3 read ports per bank
+   - Vec/VecElem: single-cycle read, 2–4 read ports
+   - CC/Mat: single-cycle read, 1–2 read ports
 
 ### 6.3.2 Write Port Arbitration
 
@@ -1152,7 +1363,7 @@ back-to-back wide register dependencies.
 | `MaxWidth` | Issue width (max simultaneous instructions) | 4–8 | Top-level spec |
 | `MaxSrcRegs` | Max source operands per instruction | 3–4 | ISA-specific |
 | `WritebackWidth` | Max simultaneous writes | 2–4 | Top-level spec |
-| `RF_READ_LATENCY` | Read latency in cycles | 0 or 1 | Design choice (Section 4.1) |
+| `RF_READ_LATENCY` | Read latency in cycles | 0, 1, or 2 | Design choice (Section 4.1) |
 | `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3) |
 | `WideBeats` | Beats per wide register (if multi-beat) | `ceil(MaxDataWidth / DataWidth)` | Derived |
 
@@ -1335,3 +1546,221 @@ controllers and scan insertion per the foundry's SRAM compiler guidelines.
 - Top-level spec Section 3.4.17: PhysRegIdWidth compound type expansion
 - Top-level spec Section 5.4: Register file port arbitration
 - Top-level spec Section 5.7: Design parameter summary
+
+---
+
+## 10. Review Issue Resolutions
+
+This section documents each review issue raised against the PhysRegFile block
+spec, whether it was validated against the C++ O3 source code, and what change
+was made.
+
+### DS Review Issues
+
+#### PRF-S1 (SIGNIFICANT): Read port requirements for wide-issue execute
+
+**Issue:** A 6-wide machine with 2 source registers per instruction requires 12
+read ports. Combined with writeback write ports, total port count may exceed
+SRAM capabilities. Need banking, replication, or multi-cycle read strategies.
+
+**C++ Validation:** In gem5's C++ code, the PhysRegFile is a simple flat array
+with no port concept — `getReg()` and `setReg()` are direct array accesses
+with no arbitration ([regfile.hh:173-203](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173-L203)).
+Port management is entirely a hardware concern. The existing spec had Section
+6.1 (Read Ports Per Class) and Section 6.3 (Banking Strategy) but did not
+address the specific wide-issue scaling scenario with concrete port counts.
+
+**Validated:** Yes. The spec already discussed banking strategies but lacked
+concrete wide-issue port scaling guidance.
+
+**Change:** Added Section 6.3.4 (Wide-Issue Port Scaling) with a port count
+scaling table for IssueWidth 4/6/8 and five strategies: SRAM replication,
+even/odd banking, multi-cycle read, operand forwarding, and a recommended
+mixed strategy for IssueWidth ≥ 6.
+
+#### PRF-M1 (MINOR): Parameterized read latency for high-frequency designs
+
+**Issue:** The scalar read timing assumes single-cycle SRAM read (RF_READ_LATENCY
+= 0 or 1). For high-frequency designs where SRAM read takes 2 cycles, the spec
+should define parameterized read latency.
+
+**C++ Validation:** gem5's `getReg()` is a direct array access
+([regfile.hh:173](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173)) — no
+pipeline delay. The `RF_READ_LATENCY` parameter was already defined but limited
+to 0 or 1.
+
+**Validated:** Yes. High-frequency designs may require 2-cycle SRAM reads.
+
+**Change:** Extended `RF_READ_LATENCY` to support value 2 (double-registered)
+in Section 4.1, with discussion of the bypass path implications. Added guidance
+that `RF_READ_LATENCY ≥ 3` is not recommended. Updated the Design Parameters
+table (Section 7) to reflect the extended range. Updated `rf_read_data_valid`
+description in Section 3.2 to use `N + RF_READ_LATENCY` instead of `N+1`.
+
+#### PRF-M2 (MINOR): rf_read_ready backpressure behavior not specified
+
+**Issue:** The `rf_read_ready` backpressure signal is defined but Execute
+stage's behavior when backpressured is not specified.
+
+**C++ Validation:** No backpressure concept exists in gem5 — reads are
+synchronous function calls. Backpressure is a hardware-only concern.
+
+**Validated:** Yes. The spec defined the signal but not the consumer's behavior.
+
+**Change:** Added explicit "Execute stage behavior when backpressured" section
+in Section 3.1, specifying: (1) rejected requests are not latched, (2) read
+data is invalid for rejected requests, (3) IQ must re-issue rejected
+instructions, (4) no partial acceptance under single-bit model.
+
+#### PRF-M3 (MINOR): CSR file cross-reference missing
+
+**Issue:** The top-level spec mentions CSR file for misc register data
+(Section 2.15). The PhysRegFile spec should cross-reference this.
+
+**C++ Validation:** Confirmed — `miscRegIds` exists
+([regfile.hh:102-103](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L102-L103))
+but no `RegFile` for misc. The spec already discussed this in Section 2.4 and
+Section 5.3 but lacked explicit cross-references to the top-level spec's CSR
+sections.
+
+**Validated:** Yes. Cross-references were incomplete.
+
+**Change:** Added explicit cross-references to top-level spec Section 2.15
+(PhysRegFile overview) and Section 3.3.25 (Commit ↔ ThreadContext CSR File
+interface) in Section 2.4.
+
+#### PRF-M4 (MINOR): rf_write_reg_class required vs optional
+
+**Issue:** The `rf_write_reg_class` signal is included in the write interface
+but the register class is derivable from the physical register ID itself.
+Should clarify whether required or optional.
+
+**C++ Validation:** In gem5, `setReg()` uses `phys_reg->classValue()` to
+dispatch to the correct sub-file
+([regfile.hh:265](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L265)). The
+class is embedded in the PhysRegId. In hardware, extracting the class requires
+decoding the compound PhysRegId.
+
+**Validated:** Yes. The spec noted the redundancy but did not clarify the
+required/optional status.
+
+**Change:** Added explicit clarification in Section 3.3 that `rf_write_reg_class`
+is required for single-cycle sub-file dispatch. Noted that implementations
+tolerating decode latency may derive the class internally and omit the physical
+wire, but the logical interface retains it.
+
+### GLM Review Issues
+
+#### PRF-S1 (SIGNIFICANT): Missing rf_write_byte_enable signal
+
+**Issue:** For sub-register writes (e.g., writing a single vector element
+within a wide vector register), PhysRegFile needs a byte-enable signal to
+selectively update portions without read-modify-write. Must add
+`rf_write_byte_enable[MaxDataWidth/8]` or equivalent.
+
+**C++ Validation:** In gem5, `setReg(phys_reg, RegVal)` writes the full scalar
+register ([regfile.hh:263-293](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263-L293)).
+For wide registers, `setReg(phys_reg, const void*)` uses `memcpy` to write the
+full register ([regfile.hh:297-332](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L297-L332)).
+`getWritableReg()` returns a raw pointer for in-place modification
+([regfile.hh:244-260](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L244-L260)).
+There is no partial write mechanism in gem5 — all writes are full-register.
+However, the spec already discussed byte-write strobes in Section 2.3 and
+Section 6.3.3 as a hardware optimization for partial updates, but did not
+define an explicit byte-enable signal in the write interface.
+
+**Validated:** Yes. The spec discussed byte-write strobes conceptually but did
+not define the signal in the interface tables.
+
+**Change:** Added `rf_write_byte_enable[WritebackWidth]` signal to Section 3.3
+(write interface table) with full documentation of semantics, width vs. data
+width interaction, and SRAM implementation requirements. Added
+`rf_write_wide_byte_enable` signal to Section 3.6 (wide write interface table)
+with per-beat byte-enable documentation.
+
+#### PRF-M1 (MINOR): Multi-beat transfer arbitration and sub-file locking more explicit
+
+**Issue:** The multi-beat transfer arbitration and sub-file locking (Section
+4.5) could be more explicit about which beats hold the lock and when it is
+released.
+
+**C++ Validation:** No multi-beat concept in gem5 — wide registers are accessed
+atomically via `memcpy` or pointer dereference. The locking protocol is a
+hardware-only concern.
+
+**Validated:** Yes. The spec described locking qualitatively but lacked precise
+acquisition/release timing.
+
+**Change:** Added explicit "Sub-file lock acquisition and release protocol"
+table in Section 4.5, specifying lock acquisition and release timing for
+multi-beat writes, reads, and squash scenarios. Clarified that locks are
+per-port (read vs. write), not per-sub-file, and that multi-beat reads do not
+block scalar writes to the same sub-file.
+
+#### PRF-M2 (MINOR): PhysRegFile signals not in top-level spec interface section
+
+**Issue:** The PhysRegFile's read/write interface signals are not listed in the
+top-level spec's interface signal bundle section.
+
+**C++ Validation:** Checked the top-level spec Section 3.3.11 — the PhysRegFile
+interface signals ARE listed there, but some signals defined in this block spec
+are missing from the top-level spec: `rf_read_data_valid`,
+`rf_write_byte_enable`, `rf_write_wide_phys_reg`,
+`rf_write_wide_byte_enable`.
+
+**Validated:** Partially. The top-level spec does list PhysRegFile signals in
+Section 3.3.11, but is missing some signals added by this update and one
+pre-existing signal (`rf_read_data_valid`, `rf_write_wide_phys_reg`).
+
+**Change:** Added a "Top-level spec signal consistency note" at the start of
+Section 3, listing the signals that should be added to the top-level spec
+Section 3.3.11 in a future update.
+
+### Kimi Review Issues
+
+#### Read port arbitration for multiple execution units needs detail
+
+**Issue:** Read port arbitration for multiple execution units needs more detail.
+
+**C++ Validation:** No port arbitration in gem5 — reads are direct array
+accesses. The spec already had Section 6.3.1 (Read Port Arbitration) with
+priority-based and round-robin schemes.
+
+**Validated:** Partially. The spec already covered this, but the wide-issue
+scaling scenario (addressed by DS PRF-S1) was the real gap.
+
+**Change:** Addressed via the new Section 6.3.4 (Wide-Issue Port Scaling),
+which provides concrete port counts and strategies for multi-EU arbitration
+at wide issue widths.
+
+#### Multi-beat transfer handshake signals should be explicitly defined
+
+**Issue:** Multi-beat transfer handshake signals should be explicitly defined.
+
+**C++ Validation:** No multi-beat concept in gem5. The spec already defined
+multi-beat signals in Sections 3.6 and 3.7.
+
+**Validated:** Partially. The signals were defined but the handshake protocol
+(ready/valid flow control) was not explicit.
+
+**Change:** Added explicit multi-beat write handshake protocol in Section 3.6
+(no per-beat flow control, writeback must deliver all beats without
+interruption, restart semantics on interruption). Added explicit multi-beat
+read handshake protocol in Section 3.7 (execute must accept all beats, no
+per-beat flow control from execute side).
+
+#### Vector register banking for parallel access should be documented
+
+**Issue:** Vector register banking for parallel access should be documented.
+
+**C++ Validation:** No banking concept in gem5 — vector registers are flat
+arrays. The spec had Section 6.3 (Banking Strategy) but did not specifically
+address vector register parallel access.
+
+**Validated:** Yes. Vector register banking for parallel access was not
+documented.
+
+**Change:** Added "Vector register banking for parallel access" subsection in
+Section 6.3, covering lane-level banking (MULTI_BEAT), register-level banking
+(WIDE_BUS), and dedicated vector ports (DEDICATED_PORT), with a recommendation
+for multi-EU designs.

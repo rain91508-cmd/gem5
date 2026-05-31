@@ -370,10 +370,13 @@ gem5 source: [commit.cc:503-535](file:///home/cp/gem5/src/cpu/o3/commit.cc#L503-
 
 ### 2.5 Store Commit Signaling
 
-The `committedStores[tid]` flag is a per-thread register:
-- **Set** when a store or atomic instruction commits
+The `committedStores[tid]` flag is a per-thread **register** (not a wire):
+it holds state across the cycle boundary — set during the commit loop and
+cleared at the start of the next tick. In hardware, this is a flip-flop
+clocked at the rising edge:
+- **Set** (registered write) when a store or atomic instruction commits
   ([commit.cc:1287-1288](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1287-L1288)).
-- **Cleared** at the start of each tick
+- **Cleared** (registered write) at the start of each tick
   ([commit.cc:613](file:///home/cp/gem5/src/cpu/o3/commit.cc#L613)).
 
 This flag participates in the `emptyROB` four-way conjunction (Section 2.7)
@@ -405,19 +408,89 @@ At the start of the next cycle's `commit()`, before `commitInsts()`:
 1. `SquashAfterPending` status is detected at
    [commit.cc:776-780](file:///home/cp/gem5/src/cpu/o3/commit.cc#L776).
 2. `squashFromSquashAfter(tid)` is called:
-   - Calls `squashAll(tid)`.
-   - Sets `bc_squash_inst[tid] = squashAfterInst[tid]`
-     (for frontend re-steer).
-   - Clears `squashAfterInst[tid] = NULL`.
-   - `commitStatus[tid] = ROBSquashing`.
+   a. Calls `squashAll(tid)` — squashes all in-flight instructions (sets
+      `bc_squash`, `bc_rob_squashing`, `bc_done_seqnum`, `bc_commit_pc` on
+      the backward bus; clears `bc_mispredict_inst` and `bc_squash_inst`).
+   b. Sets `bc_squash_inst[tid] = squashAfterInst[tid]`
+      (for frontend re-steer — informs Fetch which instruction triggered the
+      squash so it can resume from the correct microcode sequence).
+   c. Clears `squashAfterInst[tid] = NULL`.
+   d. `commitStatus[tid] = ROBSquashing`.
 
-gem5 source: [commit.cc:571-586](file:///home/cp/gem5/src/cpu/o3/commit.cc#L571-586).
+gem5 source: [commit.cc:571-586](file:///home/cp/gem5/src/cpu/o3/commit.cc#L571-L586).
+
+**Key difference from trap/TC squashes:** `squashFromSquashAfter()` does **not**
+clear `trapPending`, `trapInFlight`, or `noSquashFromTC` — these are
+unrelated to the squashAfter mechanism. It also sets `bc_squash_inst` to a
+non-NULL value (unlike `squashAll()` which sets it to NULL), because the
+frontend needs to know which instruction caused the squash for proper
+re-steering.
+
+**squashAfter timing diagram:**
+
+```
+Cycle:          N           N+1         N+2         N+3
+                ┌───┐   ┌───┐       ┌───┐       ┌───┐
+clk             │   │   │   │       │   │       │   │
+                └───┘   └───┘       └───┘       └───┘
+
+                        ┌───┐
+ROB head has   ─────────┤ SA│  (SerializeAfter inst at head)
+SerializeAfter          └───┘
+
+                        ┌───┐
+commitHead()   ─────────┤ OK│  (instruction commits normally)
+                        └───┘
+
+                        ┌───┐
+squashAfter()  ─────────┤ 1 │  (commitStatus = SquashAfterPending,
+called                  └───┘   squashAfterInst buffered)
+
+                                ┌───┐
+commitStatus   ─────────────────┤ SA│  (SquashAfterPending detected
+[tid]                           └───┘   at start of commit())
+
+                                ┌───┐
+squashFrom     ─────────────────┤ X │  (squashAll + set squashInst)
+SquashAfter()                   └───┘
+
+                                ┌───┐
+commitStatus   ─────────────────┤ RS│  (ROBSquashing)
+[tid]                           └───┘
+
+                                ┌───┐
+bc_squash      ─────────────────┤ 1 │  (backward bus: squash asserted)
+                                └───┘
+
+                                ┌───┐
+bc_squash_inst ─────────────────┤ SA│  (non-NULL: identifies trigger)
+                                └───┘
+
+                                        ┌───┐
+rob->doSquash  ─────────────────────────┤ W │  (ROB walk continues)
+                                        └───┘
+```
+
+Cycle N: `SerializeAfter` instruction at ROB head commits normally.
+`squashAfter()` sets `commitStatus = SquashAfterPending` and buffers
+`squashAfterInst`. No squash occurs — the instruction has already committed.
+
+Cycle N+1: `commit()` detects `SquashAfterPending` at the start.
+`squashFromSquashAfter()` calls `squashAll()`, sets `bc_squash_inst`, and
+transitions to `ROBSquashing`. Backward bus carries squash signals.
+
+Cycle N+2+: ROB walk continues until `rob->isDoneSquashing(tid)`.
 
 ### 2.7 emptyROB Four-Way Conjunction
 
 The `emptyROB` signal on the backward bus (`bc_rob_empty[tid]`) is a four-way
 conjunction that prevents premature pipeline drain. It is asserted **only**
 when all four conditions hold:
+
+This signal is defined in the top-level spec Section 2.7 (Note on `emptyROB`
+condition) and Section 3.2.1 (backward control bus). The description below
+provides the full implementation detail; the top-level spec provides the
+architectural rationale.
 
 1. **`checkEmptyROB[tid]`** — gating flag that prevents stale signals.
 2. **`rob->isEmpty(tid)`** — the ROB has no entries.
@@ -537,19 +610,62 @@ gem5 source: [commit.cc:886-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L886-
 ### 2.8 Commit Policy (SMT Arbitration)
 
 In multi-threaded mode (`numThreads > 1`), Commit uses a configurable policy
-to select which thread commits each cycle:
+to select which thread commits each cycle. The entire `commitWidth` is allocated
+to the selected thread — there is no bandwidth splitting across threads within
+a single cycle. Only one thread commits per cycle; the other threads wait.
 
 | Policy | Description | gem5 Source |
 |--------|-------------|-------------|
 | **RoundRobin** | Rotates thread priority after each successful commit | `roundRobin()` at [commit.cc:1473-1498](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1473-L1498) |
 | **OldestReady** | Picks the thread whose head ROB entry has the smallest seqNum | `oldestReady()` at [commit.cc:1500-1534](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1500-L1534) |
 
-**Thread eligibility**: A thread can commit only if its status is `Running`,
-`Idle`, or `FetchTrapPending` and its ROB head is ready.
+> **Note on "Aggressive" policy:** The `CommitPolicy` enum in gem5 defines
+> `Aggressive` as a third option, but it is not implemented in the commit
+> stage — `getCommittingThread()` only handles `RoundRobin` and `OldestReady`
+> ([commit.cc:1449-1458](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1449-L1458)).
+> A hardware implementation need not support `Aggressive`.
 
-**Exiting thread priority**: Threads that are exiting (`cpu->isThreadExiting`)
-are given highest priority to ensure all their instructions retire before
-thread removal ([commit.cc:1437-1447](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1437-L1447)).
+**Thread eligibility:** A thread can commit only if its status is `Running`,
+`Idle`, or `FetchTrapPending` and its ROB head is ready (`rob->isHeadReady(tid)`
+returns true). Threads in `ROBSquashing`, `TrapPending`, or `SquashAfterPending`
+states are ineligible.
+
+**Arbitration priority order** (within `getCommittingThread()`):
+
+1. **Exiting thread** — highest priority. If any thread is exiting
+   (`cpu->isThreadExiting(tid)`) and has instructions remaining in the ROB,
+   that thread is selected immediately. The exiting thread's ROB head must be
+   a squashed instruction (ready to retire silently), ensuring all
+   non-squashed instructions have already committed
+   ([commit.cc:1437-1447](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1437-L1447)).
+
+2. **CommitPolicy arbitration** — if no exiting thread needs service, the
+   configured policy selects among eligible threads:
+
+   **RoundRobin:** Maintains a `priority_list` (initialized with all thread IDs
+   in order). Iterates the list to find the first eligible thread with a ready
+   ROB head. When a thread is selected, it is moved to the back of the list,
+   giving other threads priority in subsequent cycles. If no eligible thread
+   has a ready head, returns `InvalidThreadID`.
+
+   **OldestReady:** Scans all active threads' ROB heads. Selects the thread
+   whose head instruction has the smallest (oldest) sequence number among
+   threads with ready heads. This biases commit toward the thread that is
+   furthest behind, improving overall throughput. If no thread has a ready
+   head, returns `InvalidThreadID`.
+
+**Per-cycle commit width allocation:** The selected thread receives the full
+`commitWidth` for that cycle. The commit loop (`commitInsts()`) iterates up to
+`commitWidth` times, reading the ROB head for the selected thread each
+iteration. If the selected thread's ROB drains before `commitWidth` instructions
+are committed, the remaining bandwidth is **not** reallocated to another thread
+— it goes unused. This matches gem5's behavior where `getCommittingThread()`
+is called once per commit loop entry, but the thread selection is latched for
+the entire loop.
+
+**Single-thread optimization:** When `numThreads == 1`, `getCommittingThread()`
+bypasses all arbitration logic and returns the sole active thread ID directly
+([commit.cc:1459-1470](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1459-L1470)).
 
 ### 2.9 freeingInProgress Drain Logic
 
@@ -577,6 +693,49 @@ commit-time frees taking priority:
    (up to `commitWidth × MaxDestRegs` entries per cycle).
 2. **`freeingInProgress` drain** — uses ports not consumed by commit-time
    frees, up to `MaxWidth × MaxDestRegs` total minus commit-time consumption.
+
+**Multiplexing protocol:** The `MaxWidth × MaxDestRegs` FreeList reclamation
+ports are allocated in a strict priority scheme each cycle:
+
+```
+Port index:   [0 .. num_commit_frees-1]  [num_commit_frees .. MaxWidth×MaxDestRegs-1]
+              ┌──────────────────────┐    ┌────────────────────────────────────────┐
+Source:       │ Commit-time frees    │    │ freeingInProgress drain                │
+              │ (prevPhysReg)        │    │ (FIFO head entries)                    │
+              └──────────────────────┘    └────────────────────────────────────────┘
+              Priority: HIGH                  Priority: LOW (fills remaining slots)
+```
+
+**Step-by-step multiplexing logic (per cycle, per thread):**
+
+1. **Count commit-time frees:** During the commit loop, each committing
+   instruction's `prevPhysReg` values (up to `MaxDestRegs` per instruction,
+   filtered by `newPhysReg != prevPhysReg`) are assigned to the lowest
+   available port indices. Let `num_commit_frees` be the total number of
+   commit-time frees this cycle (bounded by `commitWidth × MaxDestRegs`).
+
+2. **Compute drain budget:** `drain_budget = MaxWidth × MaxDestRegs - num_commit_frees`.
+   If `drain_budget ≤ 0`, no FIP drain occurs this cycle.
+
+3. **Check drain condition:** FIP drain is enabled only when
+   `!squash_in_progress[tid]` for the thread being drained. If the squash
+   is still in progress, `drain_budget` is unused (wasted).
+
+4. **Drain from FIP FIFO:** Pop up to `drain_budget` entries from the
+   per-thread `freeingInProgress` FIFO. Assign each popped entry to the
+   next available port index (starting at `num_commit_frees`). Each entry
+   drives `cmt_fl_free_req_valid[port] = 1` and
+   `cmt_fl_free_phys_reg[port] = fip_entry.phys_reg`.
+
+5. **Inactive ports:** Any port index beyond `num_commit_frees + num_fip_drained`
+   has `cmt_fl_free_req_valid[port] = 0`.
+
+**Per-thread drain arbitration:** When multiple threads have non-empty FIP
+buffers and `!squash_in_progress`, Commit drains the buffer of the thread
+selected by the SMT commit policy (Section 2.8) — the same thread that
+receives commit bandwidth also receives FIP drain bandwidth. Other threads'
+FIP buffers wait. This simplifies the multiplexer to a single-thread
+data path.
 
 In a cycle where no instructions commit (e.g., during squash recovery), all
 `MaxWidth × MaxDestRegs` ports are available for `freeingInProgress` drain.
@@ -772,9 +931,9 @@ Section 3.3.13 of the top-level spec.
 
 | Signal | Width | Direction | Timing | Description | gem5 Source |
 |--------|-------|-----------|--------|-------------|-------------|
-| `cmt_map_set_req_valid[MaxDestRegs]` | MaxDestRegs | Commit → RenameMap | Combinational | Per-destination set committed mapping (array: one valid per dest register; up to `MaxDestRegs` setEntry ops per cycle) | `renameMap[tid]->setEntry()` at [rename_map.hh:135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135) |
-| `cmt_map_arch_reg[MaxDestRegs]` | RegIdWidth × MaxDestRegs | Commit → RenameMap | Combinational | Architectural register (flattened index), one per dest | `flattenedDestIdx(i)` |
-| `cmt_map_phys_reg[MaxDestRegs]` | PhysRegIdWidth × MaxDestRegs | Commit → RenameMap | Combinational | Physical register (committed mapping), one per dest | `renamedDestIdx(i)` |
+| `cmt_map_set_req_valid[commitWidth × MaxDestRegs]` | commitWidth × MaxDestRegs | Commit → RenameMap | Combinational | Per-destination set committed mapping (array: one valid per dest register per commit slot; up to `commitWidth × MaxDestRegs` setEntry ops per cycle). Slot `(w, d)` corresponds to the `d`-th destination register of the `w`-th committing instruction. Only the first `num_committed × MaxDestRegs` slots are active in a given cycle; remaining slots are inactive. | `renameMap[tid]->setEntry()` at [rename_map.hh:135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135) |
+| `cmt_map_arch_reg[commitWidth × MaxDestRegs]` | RegIdWidth × commitWidth × MaxDestRegs | Commit → RenameMap | Combinational | Architectural register (flattened index), one per dest per commit slot | `flattenedDestIdx(i)` |
+| `cmt_map_phys_reg[commitWidth × MaxDestRegs]` | PhysRegIdWidth × commitWidth × MaxDestRegs | Commit → RenameMap | Combinational | Physical register (committed mapping), one per dest per commit slot | `renamedDestIdx(i)` |
 | `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | When asserted, this `setEntry()` is a commit update — update both speculative and architectural (commit) maps. This signal is **only** driven by Commit. Rename's `setEntry()` calls during normal operation use the `rmap_set_*` interface (RenameMap block spec Section 3.2.2), which updates only the speculative map. The `cmt_map_is_commit` signal distinguishes Commit's `setEntry()` calls (which must update both maps) from Rename's squash-recovery `setEntry()` calls (which update only the speculative map). See RenameMap block spec Section 3.2.1. | — |
 
 #### 3.3.2 RenameMap → Commit (response)
@@ -783,10 +942,15 @@ Section 3.3.13 of the top-level spec.
 |--------|-------|-----------|--------|-------------|-------------|
 | `cmt_map_set_ack` | 1 | RenameMap → Commit | Combinational | Set mapping acknowledged | — |
 
-**Granularity:** Up to `MaxDestRegs` setEntry operations per cycle, one per
-destination register of the committing instruction. The loop at
+**Granularity:** Up to `commitWidth × MaxDestRegs` setEntry operations per cycle,
+one per destination register per committing instruction. The loop at
 [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265)
-iterates over all destination registers.
+iterates over all destination registers for each instruction; with the commit
+loop unrolled to `commitWidth` stages, this produces `commitWidth × MaxDestRegs`
+total setEntry operations. Slots are grouped by instruction: slots
+`[w*MaxDestRegs, (w+1)*MaxDestRegs)` belong to the `w`-th committing
+instruction. Individual slots may be invalidated by the
+`numDestRegs() < MaxDestRegs` condition (sparse valid pattern within a group).
 
 ### 3.4 Commit ↔ FreeList Interface
 
@@ -914,7 +1078,7 @@ When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Commit → IEW | Combinational | Non-speculative instruction seqNum. Triggers scheduling of non-spec instructions held in IQ. Two-condition guard: no-commits-yet AND no-stores-pending-WB. | `CommitComm.nonSpecSeqNum` at [commit.cc:1141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1141) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Commit → IEW | Combinational | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` at [commit.cc:1152](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1152) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | Strictly ordered flag | `CommitComm.strictlyOrdered` at [commit.cc:1151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1151) |
-| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. A hardware implementation may choose to detect `SerializeAfter` earlier — e.g., at dispatch time in Rename/IEW — to close this window, at the cost of additional signal wiring from an earlier pipeline stage to the IQ. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2). | New signal, no gem5 equivalent (see Section 6) |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. A hardware implementation may choose to detect `SerializeAfter` earlier — e.g., at dispatch time in Rename/IEW — to close this window, at the cost of additional signal wiring from an earlier pipeline stage to the IQ. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. See also IQ block spec Section 2.13 and Rename block spec Section 7.4 for cross-references on this deviation. | New signal, no gem5 equivalent (see Section 6) |
 
 ### 3.6 Cross-Stage Input from IEW: `iew_has_stores_to_wb`
 
@@ -1015,6 +1179,74 @@ sequence, with timing phase annotations:
 | **IEW memory violation** | Same as above | **1 cycle** |
 | **Commit trap** | `generateTrapEvent()` schedules event at `trapLatency` cycles → `processTrapEvent()` sets `trapSquash` → squash in next `commit()` | **trapLatency + 1 cycles** |
 | **squashAfter** | Phase 1: detect + store (cycle N) → Phase 2: squash (cycle N+1) | **2 cycles (squash initiation) + ROB walk recovery time** |
+
+#### 4.2.1 Trap Handling Cycle-by-Cycle Timing
+
+The full trap handling path from fault detection in IEW to BAC/Fetch redirect:
+
+```
+Cycle:       N         N+1        N+2        ...       N+1+trapLat   N+2+trapLat
+             ┌───┐  ┌───┐     ┌───┐              ┌───┐          ┌───┐
+clk          │   │  │   │     │   │              │   │          │   │
+             └───┘  └───┘     └───┘              └───┘          └───┘
+
+IEW detects  ┌───┐
+fault        │ X │  (instruction completes with fault,
+             └───┘   WB writes fault to ROB entry)
+
+                      ┌───┐
+Commit reads  ────────┤ H │  (ROB head has fault;
+ROB head              └───┘   commitHead() enters fault path)
+
+                      ┌───────────────────────────────────┐
+cpu->trap()   ────────┤ ISA state update                  ├─────
+                      └───────────────────────────────────┘
+                      ┌───┐
+generateTrap  ────────┤ E │  (schedules processTrapEvent
+Event()              └───┘   at clockEdge(trapLatency))
+
+                      ┌───┐
+commitStatus  ────────┤ T │  (TrapPending)
+[tid]                └───┘
+
+                      ┌───────────────────────────┐
+bc_trap_      ────────┤ asserted                  ├─────
+pending[tid]         └───────────────────────────┘
+
+                                                                 ┌───┐
+processTrap   ──────────────────────────────────────────────────┤ F │
+Event()                                                          └───┘
+                                                                 ┌───┐
+trapSquash    ──────────────────────────────────────────────────┤ 1 │
+[tid]                                                            └───┘
+                                                                 ┌───┐
+squashAll()   ──────────────────────────────────────────────────┤ S │
+                                                                 └───┘
+                                                                 ┌───┐
+bc_squash     ──────────────────────────────────────────────────┤ 1 │
+(backward bus)                                                   └───┘
+                                                                 ┌───┐
+bc_commit_pc  ──────────────────────────────────────────────────┤ PC│
+                                                                 └───┘
+                                                                      ┌───┐
+BAC/Fetch     ────────────────────────────────────────────────────────┤ R │
+redirect                                                             └───┘
+```
+
+**Cycle-by-cycle description:**
+
+| Cycle | Event | Source |
+|-------|-------|--------|
+| N | IEW detects fault on instruction; WB writes fault flag to ROB entry | IEW writeback path |
+| N+1 | Commit reads ROB head; `commitHead()` enters fault path; `cpu->trap()` updates ISA state; `generateTrapEvent()` schedules `processTrapEvent()` at `trapLatency` cycles; `commitStatus[tid] = TrapPending`; `bc_trap_pending[tid]` asserted on backward bus | [commit.cc:1160-1247](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1160-L1247) |
+| N+2 to N+trapLat | Commit waits; `bc_trap_pending[tid]` remains asserted; no commits for this thread | TrapPending state blocks commit |
+| N+1+trapLat | `processTrapEvent()` fires; `trapSquash[tid] = true` | [commit.cc:97-102](file:///home/cp/gem5/src/cpu/o3/commit.cc#L97-L102) |
+| N+2+trapLat | `commit()` processes `trapSquash[tid]`; `squashFromTrap()` calls `squashAll()`; `bc_squash`, `bc_commit_pc`, `bc_squash_inst` asserted on backward bus; BAC/Fetch receives redirect | [commit.cc:537-553](file:///home/cp/gem5/src/cpu/o3/commit.cc#L537-L553) |
+
+**Total latency from fault detection to BAC redirect:** `trapLatency + 2` cycles
+(1 cycle for IEW→Commit forward register + `trapLatency` cycles for trap event scheduling + 1 cycle for `commit()` to process `trapSquash`).
+
+**With combinational backward bus (this spec):** BAC/Fetch receives the redirect in the same cycle that `squashAll()` executes (cycle N+2+trapLat). With gem5's registered backward bus, add 1 more cycle.
 
 > **ROB walk recovery time (pipeline stall):** After squash signals propagate,
 > the Rename stage performs the ROB walk for rename map recovery and
@@ -1212,6 +1444,14 @@ and allows younger instructions to remain in the IQ ready to issue immediately.
 instruction is detected in the pipeline, and deasserted in the same cycle that
 the `SerializeAfter` instruction commits.
 
+**Cross-references:** This deviation is also documented in:
+- IQ block spec Section 2.13 (SerializeAfter gating) and Section 7.6 (deviation
+  description from the IQ's perspective).
+- Rename block spec Section 2.7.2 and Section 7.4 (how this deviation
+  eliminates the `serializeOnNextInst` edge case and `SerializeBefore`
+  conversion).
+- Top-level spec Section 2.5 (HW Implementation Note on `SerializeAfter`).
+
 Reference: Section 2.5 HW Implementation Note on `SerializeAfter`.
 
 ### 7.3 freeingInProgress Ownership Model
@@ -1317,3 +1557,36 @@ optionally add a direct IEW→BAC bypass path to further reduce latency to zero
 cycles, at the cost of additional wiring.
 
 Reference: Section 3.1.7 HW Design Note on squash signal flow.
+
+---
+
+## 8. Review Issue Resolutions
+
+This section documents each review issue, whether it was validated against the
+C++ source code, and what change was made to the spec.
+
+### DS Review
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| COMMIT-S1: Trap handling latency needs cycle-by-cycle timing diagram | SIGNIFICANT | **Yes** — C++ confirms the multi-cycle path: IEW writes fault to ROB → Commit reads ROB head → `cpu->trap()` + `generateTrapEvent()` → `trapLatency` cycles wait → `processTrapEvent()` → `squashFromTrap()` → backward bus. Added Section 4.2.1 with a timing waveform and cycle-by-cycle table. | Added Section 4.2.1 |
+| COMMIT-S2: SMT commit policy arbitration needs more detail | SIGNIFICANT | **Partially** — C++ confirms `getCommittingThread()` arbitration with exiting-thread priority, RoundRobin, and OldestReady. The "Aggressive" policy mentioned in the review does **not** exist in the C++ implementation (`commit.cc:1449-1458` only handles RoundRobin/OldestReady). Added note that Aggressive is unimplemented. Expanded Section 2.8 with: arbitration priority order, per-policy algorithm detail, per-cycle commit width allocation (full `commitWidth` to selected thread, no splitting), and single-thread optimization. | Updated Section 2.8 |
+| COMMIT-M1: `committedStores[tid]` should clarify register vs wire | MINOR | **Yes** — C++ declares `bool committedStores[MaxThreads]` (commit.hh:437), set during commit loop and cleared at tick start. It holds state across the cycle boundary → register (flip-flop), not a wire. | Updated Section 2.5 |
+| COMMIT-M2: Top-level spec's `emptyROB` note should be cross-referenced | MINOR | **Yes** — Top-level spec Section 2.7 and Section 3.2.1 define `emptyROB`; Commit spec Section 2.7 describes the implementation but lacked explicit cross-reference. | Added cross-reference in Section 2.7 |
+| COMMIT-M3: `squashFromSquashAfter()` not fully described | MINOR | **Yes** — C++ at `commit.cc:571-586` shows `squashFromSquashAfter()` calls `squashAll()` then sets `squashInst` and clears `squashAfterInst`. The spec's Phase 2 description was brief. Expanded with: detailed sub-steps (a–d), key difference from trap/TC squashes (no trapPending/trapInFlight clearing, non-NULL squashInst), and a timing diagram. | Updated Section 2.6 Phase 2 |
+
+### GLM Review
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| COMMIT-S1: `cmt_map_set_req_valid` array dimension incorrect for `commitWidth > 1` | SIGNIFICANT | **Yes** — C++ `commitHead()` at `commit.cc:1263-1265` iterates `numDestRegs()` per instruction, and the commit loop calls `commitHead()` up to `commitWidth` times. With hardware loop unrolling, this requires `commitWidth × MaxDestRegs` setEntry ports, not just `MaxDestRegs`. The original spec only supported `commitWidth = 1`. | Updated Section 3.3.1 signal dimensions from `[MaxDestRegs]` to `[commitWidth × MaxDestRegs]` and updated granularity note |
+| COMMIT-S2: `freeingInProgress` drain arbitration not fully specified | SIGNIFICANT | **Yes** — The spec stated commit-time frees take priority but lacked the exact multiplexing protocol. C++ doesn't have this logic (gem5 drains FIP in Rename, not Commit), so this is a spec-only deviation. Added: port allocation diagram, step-by-step multiplexing logic (5 steps), per-thread drain arbitration rule. | Added multiplexing protocol to Section 2.9 |
+| COMMIT-M1: `squashAfter` two-phase timing could be clearer | MINOR | **Yes** — Overlaps with DS COMMIT-M3. Added timing diagram in Section 2.6. | Merged with DS COMMIT-M3 resolution |
+| COMMIT-M2: `bc_serialize_after_active` grouped with Commit→Rename signals in top-level spec but consumed by IQ | MINOR | **Yes** — Top-level spec Section 3.2.1 groups this signal with Rename signals; the Commit spec correctly places it in Section 3.5.4 (IEW section). Added a "Signal routing" note to the signal description clarifying the routing artifact and cross-referencing IQ and Rename block specs. | Added routing note to Section 3.5.4 |
+
+### Kimi Review
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| SerializeAfter deviation should be cross-referenced in both Rename and IQ specs | **Yes** — The deviation is documented in IQ block spec Section 2.13/7.6 and Rename block spec Section 2.7.2/7.4, but the Commit spec's Section 7.2 lacked cross-references to these. | Added cross-references in Section 7.2 |
+| Commit-width arbitration for SMT needs more detail | **Yes** — Overlaps with DS COMMIT-S2. | Merged with DS COMMIT-S2 resolution (Section 2.8) |

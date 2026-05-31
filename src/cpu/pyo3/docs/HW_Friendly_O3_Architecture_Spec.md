@@ -346,6 +346,17 @@ Handles squashing (removes younger instructions). Manages SMT partitioning.
 > not a hardware circular buffer. A hardware implementation should use a
 > circular SRAM-based ring buffer with head/tail pointers.
 
+> **ROB Entry Format:** The definitive ROB entry data structure with explicit
+> field widths, write agents, and timing is defined in
+> [ROB_Block_Spec.md](ROB_Block_Spec.md) Section 4.0 (Unified SRAM Entry
+> Storage Format). That table is the single authoritative reference for ROB
+> entry layout. The top-level spec's Sections 3.4.15 (read view) and 3.4.16
+> (write view) describe the same entry from the perspective of the
+> Commit↔ROB and Rename↔ROB interfaces respectively; the ROB block spec
+> Section 4.0 consolidates both views with explicit bit widths. All block
+> specs that reference ROB entry fields (Rename, Commit, IEW) must defer to
+> the ROB block spec Section 4.0 for field definitions.
+
 ### 2.9 IQ — Instruction Queue
 **Function:** Holds dispatched instructions awaiting operand readiness. Maintains
 a dependency graph tracking producer-consumer relationships between physical
@@ -524,7 +535,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, etc.) |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions |
+| `fd_size` | log2(MaxWidth+1) | Number of valid instructions. **Optional** — derivable as `popcount(fd_valid[])`. Retained for interface consistency with gem5's `FetchStruct.size`; hardware implementations should derive this from the valid bit vector to avoid redundant routing. |
 | `fd_fetch_fault` | FaultWidth | Fault encountered during fetch |
 | `fd_fault_seqnum` | SeqNumWidth | Sequence number of faulting instruction |
 
@@ -563,7 +574,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 |--------|-------|-------------|
 | `dr_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `dr_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data |
-| `dr_size` | log2(MaxWidth+1) | Number of valid instructions |
+| `dr_size` | log2(MaxWidth+1) | Number of valid instructions. **Optional** — derivable as `popcount(dr_valid[])`. Retained for interface consistency; hardware implementations should derive from valid bit vector. |
 
 #### 3.1.5 Rename → IEW: `rename_to_iew`
 *(Replaces gem5 TimeBuffer<RenameStruct>. Per-instruction valid signals are a HW deviation — gem5 uses only `size`.)*
@@ -572,7 +583,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 |--------|-------|-------------|
 | `ri_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `ri_insts[MaxWidth]` | DynInstWidth | Renamed instructions (with physical regs resolved) |
-| `ri_size` | log2(MaxWidth+1) | Number of valid instructions |
+| `ri_size` | log2(MaxWidth+1) | Number of valid instructions. **Optional** — derivable as `popcount(ri_valid[])`. Retained for interface consistency; hardware implementations should derive from valid bit vector. |
 
 **Note:** In gem5, the `renameQueue` TimeBuffer is shared by IEW and Commit.
 **In this spec**, Rename inserts directly into the ROB (Section 3.3.4),
@@ -684,7 +695,7 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 |--------|-------|-------------|
 | `ie_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `ie_insts[MaxWidth]` | DynInstWidth | Issued instructions ready for execution |
-| `ie_size` | log2(MaxWidth+1) | Number of issued instructions |
+| `ie_size` | log2(MaxWidth+1) | Number of issued instructions. **Optional** — derivable as `popcount(ie_valid[])`. Retained for interface consistency; hardware implementations should derive from valid bit vector. |
 
 ### 3.2 Backward Control Bus Interface
 
@@ -1200,7 +1211,7 @@ in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if tim
 | `iq_insert_full` | 1 | IQ is full (insertion rejected) |
 | `iq_issue_valid[MaxWidth]` | MaxWidth | Instructions issued this cycle |
 | `iq_issue_insts[MaxWidth]` | DynInstWidth | Issued instructions |
-| `iq_issue_size` | log2(MaxWidth+1) | Number of issued instructions |
+| `iq_issue_size` | log2(MaxWidth+1) | Number of issued instructions. **Optional** — derivable as `popcount(iq_issue_valid[])`. |
 | `iq_wake_count` | log2(MaxWidth+1) | Number of dependents woken |
 | `iq_free_entries` | log2(IQSize+1) | Available IQ entries |
 | `iq_has_ready` | 1 | Has at least one ready instruction |
@@ -2443,7 +2454,104 @@ following hardware signals:
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |
-| `wb_rob_update_size` | log2(MaxWidth+1) | Number of valid updates this cycle |
+| `wb_rob_update_size` | log2(MaxWidth+1) | Number of valid updates this cycle. **Optional** — derivable as `popcount(wb_rob_update_valid[])`. |
+
+#### 3.3.22a Fetch → BAC: `bac_resteer` (Fetch-Initiated Redirect)
+
+> **Note:** This interface is defined in the BAC block spec Section 3.6 and is
+> included here for top-level completeness. `bacResteer()`
+> ([fetch.cc:762-770](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L762-L770)) is a
+> Fetch-stage method that initiates BAC/FTQ redirects. In gem5, it writes the
+> backward bus signals (`squash` and `nextPC`) directly. In hardware, this must
+> be formalized as a distinct point-to-point signal bundle between Fetch and BAC,
+> separate from the generic backward bus. The `bc_fetch_squash` and
+> `bc_fetch_next_pc` signals on the backward bus (Section 3.2.1) are the gem5
+> equivalent; a hardware implementation should use a dedicated point-to-point
+> bundle to avoid the round-trip latency of the shared backward control bus.
+
+##### Fetch → BAC (resteer request)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bac_resteer_req_valid` | 1 | Resteer request: redirect BAC to a new PC |
+| `bac_resteer_req_pc` | PCStateWidth | New PC to redirect to |
+| `bac_resteer_req_tid` | ThreadIdWidth | Thread being resteered |
+| `bac_resteer_req_invalidate_ftq` | 1 | Also invalidate the FTQ (gem5 calls `ftq->invalidate(tid)`) |
+
+##### BAC → Fetch (resteer acknowledgment)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bac_resteer_ack` | 1 | Acknowledged (BAC has processed the redirect) |
+
+> **Protocol:** Fetch asserts `bac_resteer_req_valid` with the new PC. BAC
+> processes it on the next cycle by calling `squashBpuHistories(tid)` +
+> `squash(new_pc, tid)`. If `bac_resteer_req_invalidate_ftq` is set, BAC also
+> calls `ftq->squash(tid)`. BAC asserts `bac_resteer_ack` when the squash is
+> complete (after the one-cycle `Squashing` → `Running` transition). Fetch
+> **must not** issue a new `bac_resteer_req_valid` request until the previous
+> request's `bac_resteer_ack` has been received.
+>
+> **Timing:**
+> ```
+> Cycle N:   Fetch asserts bac_resteer_req_valid
+> Cycle N+1: BAC processes squash (Squashing state), asserts bac_resteer_ack
+> Cycle N+2: BAC in Running state, Fetch may issue new resteer if needed
+> ```
+>
+> **Use cases:**
+> 1. PC out of fetch target range (Fetch detects `this_pc` not within `curFT` range)
+> 2. FTQ mispredict detected during pre-decode
+> 3. FTQ invalidity (FTQ becomes invalid after a squash)
+
+#### 3.3.22b RenameMap Checkpoint Save/Restore Interface
+
+> **Note:** This interface supports the rename map checkpointing mechanism
+> recommended in Section 5.1 (Option 3: hybrid checkpoint + ROB walk). It is
+> **not** part of gem5's O3 model (gem5 uses the history buffer approach
+> exclusively). The checkpoint mechanism is mandatory for ROBs larger than
+> 64 entries per Section 5.1. The signals below are the minimum interface
+> required; the internal checkpoint SRAM structure is implementation-specific.
+
+##### Rename → RenameMap (checkpoint save)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_checkpoint_save_valid` | 1 | Save current rename map state to checkpoint SRAM |
+| `rmap_checkpoint_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to save into |
+| `rmap_checkpoint_tid` | ThreadIdWidth | Thread ID |
+
+##### RenameMap → Rename (checkpoint save acknowledgment)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_checkpoint_save_ack` | 1 | Checkpoint save complete |
+| `rmap_checkpoint_save_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was saved |
+
+##### Rename → RenameMap (checkpoint restore)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_checkpoint_restore_valid` | 1 | Restore rename map from checkpoint SRAM |
+| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to restore from |
+| `rmap_checkpoint_restore_tid` | ThreadIdWidth | Thread ID |
+
+##### RenameMap → Rename (checkpoint restore acknowledgment)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rmap_checkpoint_restore_ack` | 1 | Checkpoint restore complete |
+| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was restored |
+
+> **Design parameter: `MaxCheckpoints`** — maximum number of rename map
+> checkpoints per thread. Must be at least as large as the maximum number of
+> in-flight branch predictions. Typical values: 32–128 (one per predicted
+> branch). Each checkpoint holds `NumArchRegs × NumRegClasses` physical
+> register mappings. The checkpoint SRAM is indexed by `rmap_checkpoint_id`.
+>
+> **Checkpoint save trigger:** Checkpoints are saved at branch prediction
+> points (each predicted branch allocates a checkpoint slot). The checkpoint
+> ID is typically derived from the FTQ entry's sequence number or a dedicated
+> checkpoint allocator.
+>
+> **Checkpoint restore trigger:** On squash, the nearest checkpoint before the
+> squash point is restored. The ROB is then walked from the checkpoint to the
+> squash point only for `freeingInProgress` register identification (see
+> Section 3.3.14 for the full protocol).
 
 #### 3.3.23 Commit ↔ Exception Handler / Interrupt Controller Interface — **OUT OF SCOPE**
 
@@ -2543,6 +2651,56 @@ its constituent signals per interface. Other compound types (`PhysRegIdWidth`,
 > mutable `DynInst` object. This means all stages share a single copy with no
 > data duplication. In hardware, the actual field values must be carried on
 > wires, making per-interface pruning essential.
+
+#### 3.4.0 Canonical DynInst Field Superset
+
+The following table defines the **canonical superset** of all DynInst fields
+that may appear across any interface in this spec. Each per-interface sub-section
+(3.4.1–3.4.17) specifies which subset of these fields is carried on that
+interface. Block specs must reference this canonical field set and specify only
+which subset they carry — they must not define new field names that are not
+present in this superset.
+
+| Field | Width | Description | First Set By |
+|-------|-------|-------------|--------------|
+| `seqnum` | SeqNumWidth | Global instruction sequence number | Fetch |
+| `tid` | ThreadIdWidth | Thread ID | Fetch |
+| `pc` | AddrWidth | Instruction PC address | Fetch |
+| `pred_pc` | AddrWidth | Predicted next PC (for branches) | Fetch |
+| `is_macroop` | 1 | Part of a macro-op sequence | Fetch |
+| `static_opcode` | OpcodeWidth | Static instruction info / opcode | Fetch |
+| `num_srcs` | log2(MaxSrcRegs+1) | Number of source registers | Fetch |
+| `num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Fetch |
+| `flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register indices | Fetch |
+| `is_nop` | 1 | Instruction is a NOP | Fetch |
+| `phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Renamed physical destination registers | Rename |
+| `prev_phys_reg[MaxDestRegs]` | PhysRegIdWidth | Previous physical register for each dest | Rename |
+| `phys_src_reg[MaxSrcRegs]` | PhysRegIdWidth | Renamed physical source registers | Rename |
+| `src_ready[MaxSrcRegs]` | 1 each | Per-source register ready flag | Rename |
+| `op_class` | OpClassWidth | Operation class for IQ scheduling | Decode |
+| `fu_idx` | FUIdxWidth | Allocated functional unit index | IQ Issue |
+| `is_mem_ref` | 1 | Instruction is a memory reference | Decode |
+| `is_load` | 1 | Instruction is a load | Decode |
+| `is_store` | 1 | Instruction is a store | Decode |
+| `is_atomic` | 1 | Atomic memory operation | Decode |
+| `eff_addr` | AddrWidth | Effective address (memory ops) | Execute |
+| `mem_size` | SizeWidth | Memory access size in bytes | Decode |
+| `mem_req_flags` | FlagsWidth | Memory request flags | Decode |
+| `mem_data` | DataWidth | Store data (stores only) | Decode |
+| `lq_idx` | log2(LQSize+1) | LQ index (loads) | Dispatch |
+| `sq_idx` | log2(SQSize+1) | SQ index (stores) | Dispatch |
+| `is_read_barrier` | 1 | Is a read barrier / load-acquire | Decode |
+| `is_write_barrier` | 1 | Is a write barrier / store-release | Decode |
+| `is_htm_cmd` | 1 | Is an HTM command | Decode |
+| `ready_to_issue` | 1 | All register operands ready at dispatch | Rename |
+| `num_misc_dests` | log2(MaxMiscRegs+1) | Number of dest misc registers | Decode |
+| `dest_misc_reg_idx[MaxMiscRegs]` | MiscRegIdxWidth | Dest misc register indices | Decode |
+
+> **Convention:** Per-interface sub-sections use a prefix derived from the
+> interface name (e.g., `fd_inst_seqnum` for Fetch→Decode, `ri_inst_seqnum`
+> for Rename→IEW). The suffix after the prefix always matches the canonical
+> field name above (e.g., `_seqnum`, `_tid`, `_pc`). Block specs must use
+> this naming convention to ensure cross-spec field traceability.
 
 #### 3.4.1 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -2786,7 +2944,9 @@ Carried in `iq_to_mdu` (Section 3.3.15). See [MemDepUnit block spec](MemDepUnit_
 
 Carried in `rob_to_commit` (Section 3.3.12). ROB head read response. Used by
 Commit to determine if the head instruction can commit and to update state.
-This is the **authoritative** ROB entry field definition — Section 3.4.4
+This is the **top-level interface view** of the ROB entry (read perspective);
+the **authoritative** ROB entry field definition with explicit bit widths is
+in [ROB_Block_Spec.md](ROB_Block_Spec.md) Section 4.0. Section 3.4.4
 explains the design decision for why the `iew_to_commit` instruction bundle
 was removed, and Section 3.4.16 documents the rename-time write interface.
 
@@ -3183,6 +3343,7 @@ before beginning RTL design.
 | `StorePorts` | Number of D-cache store ports | 1–2 | Section 3.3.20 |
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries | 32–128 | Section 3.3.21 |
 | `MaxPinnedWrites` | Maximum pinned writes per instruction (multi-register dest) | 2–4 | Section 3.3.10 |
+| `MaxCheckpoints` | Maximum rename map checkpoints per thread (mandatory for ROB > 64 entries) | 32–128 | Sections 3.3.22b, 5.1 |
 | `FaultCodeWidth` | Fault type code bit width | 4–8 | Section 3.4.17 |
 | `WritebackWidth` | Maximum simultaneous writeback slots | 2–4 | Section 3.3.11 |
 | `DataWidth` | Scalar register data width (arch-width) | 64 | Section 3.3.11 |
@@ -3365,6 +3526,25 @@ single-thread performance in mixed workloads. The FU pool's thread-agnostic
 design means thread fairness depends entirely on the IQ scheduling order
 (oldest-first per op-class priority queue at [inst_queue.cc:849](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L849)).
 
+> **Consolidated SMT Policy Summary:** The following table consolidates all
+> SMT-related policies across the pipeline for hardware implementation
+> reference. Each policy is configurable unless noted as fixed.
+
+> | Resource / Decision | Policy | Config Key | Default | Notes |
+> |---------------------|--------|------------|---------|-------|
+> | **IQ entries** | Partitioned / Dynamic / Threshold | `smtIQPolicy` | Partitioned | Per-thread `maxEntries[tid]` tracked via `count[MaxThreads]` |
+> | **ROB entries** | Partitioned / Dynamic / Threshold | `robPolicy` | Partitioned | Same options as IQ |
+> | **LQ entries** | Partitioned / Dynamic / Threshold | `smtLSQPolicy` | Partitioned | Per-thread LQ limits |
+> | **SQ entries** | Partitioned / Dynamic / Threshold | `smtLSQPolicy` | Partitioned | Per-thread SQ limits |
+> | **FU pool** | Thread-agnostic (global) | N/A | N/A | No per-thread arbitration; thread priority implicit in IQ age-based scheduling |
+> | **Commit arbitration** | RoundRobin / OldestReady | `CommitPolicy` | RoundRobin | RoundRobin rotates after each commit; OldestReady picks smallest seqNum |
+> | **Fetch arbitration** | RoundRobin / Branch / IQCount / LSQCount | `SMTFetchPolicy` | RoundRobin | Branch is unimplemented in gem5; IQCount/LSQCount favor threads with fewer in-flight ops |
+> | **Rename serialization** | Per-thread SerializeStall | N/A | N/A | SerializeBefore stalls until `bc_rob_empty` (four-way conjunction); SerializeAfter uses `bc_serialize_after_active` |
+> | **Squash recovery** | Per-thread | N/A | N/A | Each thread squashes independently; `bc_*_squash[tid]` indexed by thread |
+> | **FreeList sharing** | Global across threads | N/A | N/A | Physical registers shared; allocation is first-come-first-served |
+> | **Scoreboard** | Global across threads | N/A | N/A | Single scoreboard indexed by physical register; no per-thread partitioning |
+> | **RenameMap** | Per-thread | N/A | N/A | Separate speculative and commit maps per thread |
+
 ### 6.4 Decoupled Frontend Mode
 
 In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
@@ -3398,6 +3578,9 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | IEW | Scoreboard | `iew_to_scoreboard_wb` | `scoreboard->setReg()` (writeback path, with pinned-writes gating; distinct from Rename squash recovery path in Section 3.3.3) | Forward |
 | Execute | RegFile | `exec_to_regfile` + `rf_to_exec` | `cpu->getReg/setReg()` | Bidirectional |
 | WB (IEW) | ROB | `wb_to_rob` | Implicit via shared `DynInstPtr` in gem5; explicit interface required for HW (Section 3.3.22) | Forward |
+| Fetch | BAC | `bac_resteer` | `bacResteer()` — Fetch-initiated redirect (decoupled mode); defined in BAC block spec Section 3.6, top-level spec Section 3.3.22a | Bidirectional |
+| Rename | RenameMap | `rmap_checkpoint` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
+| IQ | Scoreboard | `iq_to_scoreboard` | IQ dispatch-time readiness query (Section 3.3.6) | Bidirectional |
 | Commit | ROB | `commit_to_rob` + `rob_to_commit` | `rob->readHeadInst/retireHead/squash()` | Bidirectional |
 | Commit | RenameMap | `commit_to_rmap` + `rmap_to_commit` | `renameMap->setEntry()` (commit update) | Bidirectional |
 | Commit | FreeList | `commit_to_freelist` | `freeList->addReg()` (in gem5, called by Rename's `removeFromHistory()`; in this spec, called directly by Commit — see Section 3.3.14) | Forward |
@@ -3450,3 +3633,84 @@ Additionally, `IEWStruct.branchMispredict[MaxThreads]` and
 `IEWStruct.mispredPC[MaxThreads]` are **dead code** — they are only ever cleared
 to `false`/`0` during thread cleanup and never set to meaningful values. These
 are already omitted from the `iew_to_commit` interface (Section 3.1.7).
+
+---
+
+## Appendix B: Review Issue Resolutions
+
+This section documents the cross-cutting issues identified during the block spec
+review process, whether each was validated, and what changes were made to this
+spec to address them.
+
+### B.1 DS Review Issues
+
+#### CC-S1 (SIGNIFICANT): ROB Entry Format Not Defined
+- **Status:** VALIDATED
+- **Claim:** Multiple block specs reference ROB entry fields but no spec defines the ROB entry data structure.
+- **Validation:** The top-level spec's Sections 3.4.15 and 3.4.16 described ROB entry fields from interface perspectives but did not provide a definitive entry format table with explicit field widths. The ROB block spec (Section 4.0) now provides this.
+- **Change:** Added cross-reference in Section 2.8 (ROB block description) pointing to [ROB_Block_Spec.md](ROB_Block_Spec.md) Section 4.0 as the authoritative entry format definition. Updated Section 3.4.15 to clarify it is a "top-level interface view" rather than the authoritative definition, and added the cross-reference to the ROB block spec Section 4.0.
+
+#### CC-S2 (SIGNIFICANT): DynInst Width Not Standardized
+- **Status:** PARTIALLY VALIDATED
+- **Claim:** The `DynInstWidth` parameter appears in multiple interface signal bundles but each bundle has a different set of DynInst sub-fields, and block specs occasionally use different field names or omit fields.
+- **Validation:** The top-level spec already had per-interface sub-field breakdowns (Sections 3.4.1–3.4.17) and a HW Design Note recommending per-interface width type aliases. However, there was no single canonical field set that block specs must reference, allowing field name drift across specs.
+- **Change:** Added Section 3.4.0 (Canonical DynInst Field Superset) defining the authoritative set of all DynInst fields with naming conventions. Block specs must now reference this canonical set and specify only which subset they carry. Added naming convention requiring per-interface prefixes to use canonical field name suffixes for cross-spec traceability.
+
+#### CC-S3 (SIGNIFICANT): Redundant Size Signals
+- **Status:** VALIDATED
+- **Claim:** The `fd_size`, `dr_size`, `ri_size`, `ie_size` signals are derivable from popcount of their corresponding `*_valid[]` signals, wasting routing in hardware.
+- **Validation:** All `*_size` signals in the forward pipeline interfaces are indeed derivable from their corresponding valid bit vectors. The same applies to `iq_issue_size` and `wb_rob_update_size` in the block interfaces.
+- **Change:** Marked all six `*_size` signals as **Optional** with a note that hardware implementations should derive them from `popcount(*_valid[])`. The signals are retained in the spec for interface consistency with gem5's `size` fields but are not required in hardware implementations. Affected signals: `fd_size` (Section 3.1.3), `dr_size` (Section 3.1.4), `ri_size` (Section 3.1.5), `ie_size` (Section 3.1.8), `iq_issue_size` (Section 3.3.5), `wb_rob_update_size` (Section 3.3.22).
+
+### B.2 GLM Review Issues
+
+#### CC-S1 (SIGNIFICANT): ROB Entry Format Undefined
+- **Status:** SAME AS DS CC-S1 — resolved above.
+
+#### CC-S2 (SIGNIFICANT): Rename→ROB Direct Insertion Interface Undefined
+- **Status:** NOT VALIDATED
+- **Claim:** The `rob_insert_*` signals are described in the ROB spec but not listed in the top-level spec's interface signal bundle section.
+- **Validation:** The Rename→ROB interface IS fully defined in the top-level spec Section 3.3.4 (Rename ↔ ROB Interface), including `rob_insert_req_valid`, `rob_insert_thread`, `rob_insert_inst`, `rob_insert_set_can_commit`, `rob_insert_set_executed`, `rob_free_entries_req`, and all response signals. The Summary of Interfaces (Section 7) also lists this interface. The issue may have arisen from the signals being in Section 3.3 (Block → Stage Internal Interfaces) rather than Section 3.1 (Forward Pipeline Interfaces), but this placement is correct — the Rename→ROB interface is an internal block interface, not a pipeline-stage-to-pipeline-stage forward path.
+- **Change:** No change needed. The interface is already fully defined.
+
+#### CC-S3 (SIGNIFICANT): Top-Level Spec Interface Definitions Incomplete
+- **Status:** PARTIALLY VALIDATED
+- **Claim:** Multiple interfaces defined in block specs are not present in the top-level spec's interface signal bundle section.
+- **Validation of each claimed missing interface:**
+
+| Interface | Claimed Missing | Actually Present | Action |
+|-----------|----------------|------------------|--------|
+| Commit→FreeList (`cmt_fl_free_req_*`) | Yes | Yes — Section 3.3.14 | None |
+| Commit→RenameMap (`cmt_map_set_req_*`) | Yes | Yes — Section 3.3.13 | None |
+| IQ→Scoreboard (`sb_iq_query_*`) | Yes | Yes — Section 3.3.6 (as `sb_query_valid`/`sb_query_phys_reg`) | None |
+| IEW→Scoreboard (`wb_sb_set_req_*`) | Yes | Yes — Section 3.3.10 | None |
+| Rename→ROB (`rob_insert_*`) | Yes | Yes — Section 3.3.4 | None |
+| Checkpoint save/restore signals | Yes | **No** — only mentioned as "implementation-specific" in Section 3.3.14 note | **Added** |
+| `bac_resteer` signal | Yes | **No** — only defined in BAC block spec Section 3.6 | **Added** |
+| FUPool completion signals | Yes | Yes — Section 3.3.7 (`fu_complete_*`) | None |
+
+- **Changes:**
+  1. Added Section 3.3.22a (Fetch → BAC: `bac_resteer`) with full signal table, protocol description, and timing diagram. Cross-referenced BAC block spec Section 3.6.
+  2. Added Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface) with full signal tables for save and restore operations, design parameter `MaxCheckpoints`, and trigger conditions.
+  3. Updated Summary of Interfaces (Section 7) to include three previously missing entries: Fetch→BAC (`bac_resteer`), Rename→RenameMap (`rmap_checkpoint`), and IQ→Scoreboard (`iq_to_scoreboard`).
+  4. Added `MaxCheckpoints` parameter to Design Parameter Summary (Section 5.7).
+
+### B.3 Kimi Review Issues
+
+#### Add SMT Summary Section
+- **Status:** PARTIALLY VALIDATED
+- **Claim:** Add SMT summary section to top-level spec consolidating all SMT policies.
+- **Validation:** Section 6.3 already exists with SMT resource sharing policies, but the information is scattered across the section and not consolidated in a single reference table.
+- **Change:** Added a "Consolidated SMT Policy Summary" table to Section 6.3 that consolidates all SMT-related policies across the pipeline (IQ, ROB, LQ, SQ, FU pool, commit arbitration, fetch arbitration, rename serialization, squash recovery, FreeList, Scoreboard, RenameMap) with their policy options, gem5 config keys, defaults, and notes.
+
+#### Add Unified Signal Naming Consideration
+- **Status:** ALREADY ADDRESSED
+- **Claim:** Add unified signal naming consideration.
+- **Validation:** The spec already has naming convention notes in Section 3.2 (backward bus `bc_` prefix, `bc_{consumer}_{signal}` pattern) and the new Section 3.4.0 (canonical DynInst field naming convention). No additional changes needed.
+- **Change:** None needed. The naming convention is already documented and the canonical DynInst field superset (Section 3.4.0) reinforces it.
+
+#### Add Parameter Cross-Reference Table
+- **Status:** ALREADY ADDRESSED
+- **Claim:** Add parameter cross-reference table.
+- **Validation:** Section 5.7 (Design Parameter Summary) already provides a comprehensive parameter table with descriptions, typical values, and section references. The new `MaxCheckpoints` parameter was added as part of the GLM CC-S3 resolution.
+- **Change:** None needed beyond the `MaxCheckpoints` addition already made.

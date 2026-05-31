@@ -252,6 +252,58 @@ FU completion events are managed by the **IQ**, not directly by IEW. The flow:
 > fires (next cycle if IQ_WAKE_SELECT_CYCLES=1, or after the pipeline register
 > delay).
 
+**Multi-cycle execution pipeline detail:**
+
+The IQ **holds** the instruction throughout its execution — the instruction is
+not "handed off" to the FU. The IQ tracks the instruction's state internally
+and uses the `FUCompletion` event mechanism to know when execution finishes.
+The detailed lifecycle for a multi-cycle operation:
+
+```
+Cycle N (Issue):
+  IQ selects instruction → FU allocated → FUCompletion event scheduled
+  at curTick() + op_latency - 1 → wbOutstanding incremented
+  → instruction placed on iq_to_exec pipeline register
+
+Cycle N+D (Execute, D = issueToExecuteDelay):
+  executeInsts() reads instruction from fromIssue
+  → inst->execute() called (for non-mem ops; result computed)
+  → instToCommit() places instruction in writeback pipeline register
+  → writebackInsts() processes the instruction
+
+Meanwhile, at Cycle N + op_latency - 1 (FU completion):
+  FUCompletion event fires → processFUCompletion()
+  → wbOutstanding decremented
+  → FU freed (if non-pipelined)
+  → instruction added to instsToExecute list
+  → appears in next scheduleReadyInsts() call
+```
+
+For single-cycle operations (`op_latency = 1`), the `FUCompletion` event fires
+at `curTick() + 0` (same cycle), and the instruction flows through the
+iq_to_exec pipeline register to `executeInsts()` in the next cycle.
+
+**fu_complete_valid routing:** The `fu_complete_valid` signal from the FUPool
+(Section 3.7) is consumed **only by the IQ** — it is not routed to the
+writeback stage. The IQ uses `fu_complete_valid` to:
+1. Decrement `wbOutstanding` (tracking in-flight multi-cycle operations)
+2. Free the FU (if non-pipelined, via `fu_pool->freeUnitNextCycle()`)
+3. Add the completed instruction to the `instsToExecute` list, making it
+   eligible for `scheduleReadyInsts()`
+
+The instruction then flows through the normal issue→execute→writeback path:
+`scheduleReadyInsts()` → `iq_to_exec` → `executeInsts()` → `instToCommit()`
+→ `writebackInsts()`. The writeback stage has no direct connection to
+`fu_complete_valid` — it sees the instruction only after it has traversed the
+full issue→execute→writeback pipeline.
+
+> **wbOutstanding counter:** The IQ maintains a `wbOutstanding` counter that
+> tracks the number of multi-cycle operations currently in flight. This counter
+> is incremented at issue time and decremented at FU completion time. It is used
+> by the IQ to determine when all outstanding operations have completed, which
+> affects the IQ's drain/squash logic. A hardware implementation must maintain
+> this counter as part of the IQ's state.
+
 #### 2.3.3 Execute Stage
 
 The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
@@ -346,6 +398,69 @@ any cycle when the D-cache response arrives, not just during Phase 4.
 > allocation is atomic across all async events firing in the same cycle, or
 > serialize multiple async writebacks across consecutive cycles.
 
+#### 2.3.8 Store Conditional Execution Flow
+
+Store conditionals (LL/SC) follow a distinct execution path that spans
+dispatch, non-speculative scheduling, LSQ execution, and asynchronous
+writeback. The complete flow:
+
+1. **Dispatch:** Inserted into both the SQ (`ldstQueue.insertStore()`) and the
+   IQ as non-speculative (`instQueue.insertNonSpec()`, qualifier `01`). The IQ
+   does not register source dependency edges — the instruction waits for
+   `bc_non_spec_seqnum` from Commit
+   ([iew.cc:1030-1037](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1030-L1037)).
+
+2. **Non-speculative scheduling:** When the store conditional reaches the ROB
+   head, Commit asserts `bc_non_spec_seqnum`. The IQ schedules the instruction
+   via `scheduleNonSpec()`, making it eligible for issue
+   ([iew.cc:1510-1511](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1510-L1511)).
+
+3. **Execute (address computation):** The IQ issues the instruction through
+   `iq_to_exec`. `executeInsts()` calls `ldstQueue.executeStore(inst)`, which
+   computes the effective address and sets `canWB = true` on the SQ entry
+   ([lsq_unit.cc:727-733](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L727-L733)).
+   The store conditional is **not** marked `setExecuted()` at this point — the
+   condition check has not yet occurred
+   ([iew.cc:1242-1251](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1242-L1251)).
+
+4. **Store writeback (condition check):** During `writebackStores()`, the LSQ
+   processes the store conditional's D-cache writeback. The ISA's
+   `handleLockedWrite()` determines success/failure
+   ([lsq_unit.cc:886-893](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L886-L893)):
+   - **Success:** The store proceeds to D-cache normally. The store
+     conditional's result (success indicator) is written to the destination
+     register when the D-cache response arrives via the normal store
+     writeback path.
+   - **Failure:** The LSQ schedules a `WritebackEvent` for the next cycle
+     (`curTick() + 1`), which calls `LSQUnit::writeback()` →
+     `inst->setExecuted()` → `instToCommit()` → `checkMisprediction()`
+     ([lsq_unit.cc:896-911](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L896-L911)).
+     The failed store conditional's result (failure indicator) is written to
+     the destination register through the same `writeback()` path used by
+     loads.
+
+5. **Writeback:** The instruction reaches `writebackInsts()` via the writeback
+   pipeline register, where it is processed normally: wake dependents, update
+   scoreboard, update ROB.
+
+> **Key insight — LSQ→IQ communication for store conditionals:** The store
+> conditional's success/failure is **not** communicated back to the IQ for
+> rescheduling. The IQ's role ends at step 2 — once the instruction is
+> scheduled and issued, the IQ does not track the store conditional's outcome.
+> The success/failure result is written to the destination register through the
+> LSQ's writeback path (step 4), and the IQ is notified of completion via the
+> normal `wakeDependents()` mechanism in `writebackInsts()`. This is different
+> from the non-speculative scheduling trigger, which comes from Commit via
+> `bc_non_spec_seqnum` — the IQ does not receive a separate signal from the
+> LSQ about store conditional outcomes.
+
+> **SC success/failure and the D-cache response path:** For a successful store
+> conditional, the D-cache response arrives via `recvTimingResp()`, which
+> triggers `writeback()` (same async path as loads, Section 2.3.7). For a
+> failed store conditional, the `WritebackEvent` fires in the next cycle. Both
+> paths converge on `LSQUnit::writeback()` → `instToCommit()` →
+> `writebackInsts()`.
+
 ### 2.4 Writeback
 
 The Writeback sub-stage processes completed instructions from the head of the
@@ -426,6 +541,30 @@ future writeback pipeline register slot. This means:
   the same writeback pipeline register wire).
 - Instructions that overflow the current cycle's bandwidth are deferred to a
   future cycle, adding writeback latency.
+
+**Writeback arbitration policy:** In gem5, `instToCommit()` assigns writeback
+slots in **FIFO order** — the first instruction to call `instToCommit()` gets
+the first available slot. There is no age-based (oldest-first) arbitration
+among competing writebacks. When multiple long-latency operations complete
+simultaneously (e.g., two multi-cycle FU completions or two async load
+writebacks in the same cycle), they are placed into the writeback pipeline
+register in the order `instToCommit()` is called, which corresponds to the
+IQ's issue order (oldest-first within the IQ's age-ordered ready queues) for
+synchronous completions, and D-cache response arrival order for async load
+writebacks. A hardware implementation may add explicit age-based writeback
+arbitration (oldest seqNum first) as a design enhancement to reduce
+worst-case writeback latency for older instructions, but this is not modeled
+in gem5.
+
+**Pending writeback queue:** When writeback bandwidth is exceeded, excess
+instructions occupy future slots in the writeback pipeline register (via the
+`wbCycle` offset). In gem5, this is not a separate queue structure — the
+`TimeBuffer<IEWStruct>` itself serves as the pending writeback buffer, with
+`wbCycle` indexing into future time slots. A hardware implementation may
+choose to implement a dedicated pending writeback queue with age-ordered
+arbitration instead of the time-buffer-indexed approach, which would provide
+more flexible writeback scheduling at the cost of additional comparator
+logic.
 
 The `wbNumInst` counter is reset to 0 at the end of `executeInsts()`
 ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)) so that
@@ -543,7 +682,7 @@ overridden by this older one.
    - Call `squashDueToBranch(inst, tid)`:
      - Write `ic_squash[tid] = true` to `iew_to_commit`
      - Write `ic_squash_seqnum[tid] = inst->seqNum`
-     - Write `ic_next_pc[tid] = inst->pcState()` (advanced past the branch)
+     - Write `ic_next_pc[tid] = advancePC(inst->pcState())` — the **redirect target** (correct PC to fetch from), not the mispredicted PC. In gem5, this is implemented as `set(toCommit->pc[tid], inst->pcState())` followed by `inst->staticInst->advancePC(*toCommit->pc[tid])` ([iew.cc:485-486](file:///home/cp/gem5/src/cpu/o3/iew.cc#L485-L486)). The `advancePC()` advances past the branch to the correct fall-through or taken target.
      - Write `ic_branch_taken[tid] = inst->pcState().branching()`
      - Write `ic_mispredict_inst[tid] = inst` (non-null = branch mispredict)
      - Write `ic_include_squash_inst[tid] = false`
@@ -965,7 +1104,7 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 |--------|-------|--------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Registered (arrives `iewToCommitDelay` after IEW output) | Squash request flag |
 | `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Registered | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
-| `ic_next_pc[MaxThreads]` | PCStateWidth | Registered | Corrected PC state after mispredict |
+| `ic_next_pc[MaxThreads]` | PCStateWidth | Registered | **Redirect target** — the correct PC to fetch from after the branch. For branch mispredicts: set to `inst->pcState()` (the mispredicted branch's resolved PC state) with `advancePC()` applied, yielding the fall-through or taken target. For memory violations: set to `inst->pcState()` of the violator (no advancePC). This is **not** the mispredicted PC — it is the PC that Fetch should redirect to. See Section 2.5 for the generation logic. |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Registered | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Registered | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Registered | Actual branch direction (valid only when `ic_mispredict_inst != null`) |
@@ -1001,9 +1140,18 @@ Signal source is indicated in the "gem5 Origin" column.
 | `bc_used_lsq[MaxThreads]` | MaxThreads | Combinational | LSQ was used this cycle (Rename should re-read free entries) | `IewComm.usedLSQ` |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | Combinational (Commit → IQ, routed via backward bus) | A `SerializeAfter` instruction is in-flight but not yet committed. IQ must hold younger instructions in not-ready state until deasserted. Produced by Commit, consumed by IQ. See Section 2.11 for the gating mechanism and top-level spec Section 2.5 for the HW implementation note on `SerializeAfter`. | Commit (new signal, no gem5 equivalent — gem5 handles this via `SerializeBefore` conversion at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)) |
 
-> **HW Design Note on `bc_iew_block`/`bc_iew_unblock` routing:** These are
-> point-to-point signals (IEW→Rename). A hardware implementation should use
-> dedicated direct wires rather than routing through the shared backward bus.
+> **HW Design Note on `bc_iew_block`/`bc_iew_unblock` routing:** In gem5,
+> these signals are self-generated by IEW and written to the backward bus
+> (`TimeBuffer<TimeStruct>`) via the `toRename` wire at offset 0
+> ([iew.cc:527-531](file:///home/cp/gem5/src/cpu/o3/iew.cc#L527-L531),
+> [iew.cc:548-553](file:///home/cp/gem5/src/cpu/o3/iew.cc#L548-L553)).
+> They are point-to-point signals (IEW→Rename only) that do not need to
+> traverse the full backward bus depth. A hardware implementation should use
+> **dedicated direct wires** from IEW to Rename rather than routing through
+> the shared backward bus, since: (1) these signals are combinational
+> (same-cycle) and must reach Rename without pipeline delay; (2) they carry
+> no information useful to other stages on the backward bus; (3) dedicated
+> wires avoid bus contention and simplify timing closure.
 
 > **HW Design Note on `bc_iew_has_stores_to_wb`:** In gem5, this is a
 > cross-stage pointer call `iewStage->hasStoresToWB(tid)`, not a TimeBuffer
@@ -1667,7 +1815,7 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |---|-----------|---------------|-----------|-----------|
 | 1 | **Instruction bundle removed from iew_to_commit** | `IEWStruct.insts[MaxWidth]` carries DynInstPtr objects; Commit reads to call `setCanCommit()` | Bundle eliminated; completion status sent via `wb_rob_update_*` direct ROB write | Section 3.1.7 |
 | 2 | **WB→ROB direct update** | Shared `DynInstPtr` pointer sharing makes `setExecuted()`/`setCanCommit()` immediately visible | Explicit `wb_rob_update_*` write interface to ROB | Section 3.3.22 |
-| 3 | **ROB insertion via Rename, not Commit** | Commit reads `renameQueue` to insert into ROB (`commit.cc:1314`) | Rename inserts directly into ROB | Section 2.6 |
+| 3 | **ROB insertion via Rename, not Commit** | Commit reads `renameQueue` to insert into ROB (`commit.cc:1314`) | Rename inserts directly into ROB | Top-level spec Section 2.6, Rename block spec |
 | 4 | **`bc_iew_block`/`bc_iew_unblock` dedicated wires** | Routed through shared `TimeBuffer<TimeStruct>` backward bus | Dedicated IEW→Rename direct wires | Section 3.2.1 |
 | 5 | **`bc_iew_has_stores_to_wb` dedicated wire** | Cross-stage pointer call `iewStage->hasStoresToWB(tid)` | Dedicated IEW→Commit wire | Section 3.2.1 |
 | 6 | **IQ insert qualifier encoding** | Separate `insert()`, `insertNonSpec()`, `insertBarrier()` methods | Single `iq_insert_valid` + 2-bit `iq_insert_qualifier` | Section 3.3.5 |
@@ -1759,3 +1907,35 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |                                          → instToCommit → checkMispredict |
 +===========================================================================+
 ```
+
+---
+
+## 9. Review Issue Resolutions
+
+This section documents the review issues that were validated against the C++ source code and the changes made to address them.
+
+### DS Review Issues
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **IEW-S1**: Writeback bandwidth under pressure from multi-cycle execution. Need writeback arbitration (age-based, oldest-first) and buffering (pending writeback queue). | **Partially validated.** The writeback overflow mechanism (`instToCommit()` with `wbCycle`/`wbNumInst`) already handles bandwidth pressure (Section 2.4.3). However, gem5 uses FIFO ordering, not age-based arbitration. Age-based arbitration is a valid hardware design enhancement but not a bug in the spec. | Added **writeback arbitration policy** and **pending writeback queue** paragraphs to Section 2.4.3, clarifying that gem5 uses FIFO order and noting age-based arbitration as a design enhancement opportunity. |
+| **IEW-S2**: Store conditional special handling not fully specified. How is store conditional success/failure communicated from LSQ back to IQ for scheduling? | **Validated.** The store conditional flow spans dispatch, non-speculative scheduling, LSQ execution, and async writeback, but was not documented as a cohesive flow. The key insight — that success/failure is NOT communicated back to the IQ — was missing. | Added new Section **2.3.8 (Store Conditional Execution Flow)** documenting the complete 5-step lifecycle and explicitly clarifying that the LSQ does not signal the IQ about success/failure; completion is communicated through the normal writeback path. |
+| **IEW-M1**: iewBlock/iewUnblock self-generation mechanism — should clarify whether this uses backward bus or direct IEW-internal signal path. | **Validated.** The existing HW Design Note mentioned dedicated wires but did not explain the gem5 implementation (backward bus via `toRename` wire). | Enhanced the **HW Design Note** in Section 3.4 to explicitly document the gem5 implementation (backward bus `TimeBuffer<TimeStruct>` via `toRename` wire at offset 0) and provide three reasons for the HW recommendation of dedicated direct wires. |
+| **IEW-M2**: iq_to_exec interface listed in top-level spec Section 3.1.8 but IEW spec's dispatch routing includes IQ→LSQ interactions not listed as separate interface. | **Not validated.** The dispatch routing to IQ and LSQ is already documented via `iq_insert_*` (Section 3.5) and `lsq_insert_*` (Section 3.8). The `iq_to_exec` interface is for the issue→execute pipeline, not the dispatch path. There is no missing "IQ→LSQ" interface — dispatch sends to both independently. | No change. |
+| **IEW-M3**: Dispatch routing logic described in prose with bullet list. Truth table format would be more hardware-friendly. | **Not validated.** The dispatch routing is already in table format (Section 2.1) with columns for Instruction Type, IQ Insertion, LSQ Insertion, IQ Insert Qualifier, and gem5 Function. | No change. |
+
+### GLM Review Issues
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **IEW-S1**: ic_next_pc signal semantics ambiguous. Is it the redirect target (correct PC) or the mispredicted PC? | **Validated.** The spec described `ic_next_pc` as "Corrected PC state after mispredict" and "inst->pcState() (advanced past the branch)" but did not explicitly define it as the redirect target vs. the mispredicted PC. The C++ code confirms it is the redirect target: `set(toCommit->pc[tid], inst->pcState())` followed by `advancePC()` ([iew.cc:485-486](file:///home/cp/gem5/src/cpu/o3/iew.cc#L485-L486)). | Updated the `ic_next_pc` description in the `iew_to_commit` interface table (Section 3.3) to explicitly define it as the **redirect target** with per-squash-type semantics. Updated Section 2.5 to show `advancePC(inst->pcState())` with code reference and explicit statement that this is not the mispredicted PC. |
+| **IEW-S2**: Multi-cycle execution pipeline detail insufficient. Does IQ hold instruction until completion or is it handed off to FU? How is fu_complete_valid routed back to writeback? | **Validated.** Section 2.3.2 documented the FU completion flow at a high level but did not answer the specific questions: (a) the IQ holds the instruction (not handed off to FU), (b) `fu_complete_valid` is consumed only by the IQ, not routed to writeback. | Added **multi-cycle execution pipeline detail** subsection to Section 2.3.2 with: (1) explicit statement that IQ holds the instruction, (2) lifecycle diagram for multi-cycle operations, (3) `fu_complete_valid` routing explanation showing it goes only to IQ, (4) `wbOutstanding` counter documentation. |
+| **IEW-M1**: HTM tracking at dispatch mentioned but not fully specified. If not targeted, should be noted as out of scope. | **Not validated.** The spec already explicitly marks HTM as out of scope in Section 2.1 with a detailed blockquote listing what is out of scope and what is noted for completeness. | No change. |
+| **IEW-M2**: IEW→Scoreboard writeback interface signals not listed in top-level spec's interface signal bundle section. | **Not validated.** The `wb_sb_set_req_valid` and `wb_sb_set_phys_reg` signals ARE listed in the top-level spec Section 3.3.10 (IEW/Writeback → Scoreboard Interface). | No change. |
+
+### Kimi Review Issues
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **ROB insertion deviation** should be consistently reflected in all specs. | **Partially validated.** The deviation is already documented in Section 7 (gem5 Deviations Summary) as deviation #3, but the reference "Section 2.6" was incorrect — Section 2.6 in the IEW spec covers Memory Ordering Violation Handling, not ROB insertion. | Fixed the reference in deviation #3 from "Section 2.6" to "Top-level spec Section 2.6, Rename block spec" to correctly point to where ROB insertion is defined. |
+| **Multi-cycle execution pipeline** needs more detail. | **Validated.** Same as GLM IEW-S2. | Same change as GLM IEW-S2 — added multi-cycle execution pipeline detail to Section 2.3.2. |

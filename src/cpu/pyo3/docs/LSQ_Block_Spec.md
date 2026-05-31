@@ -127,6 +127,20 @@ effective address, writes data into `_data[]` → `commitStores()` sets
 `completeDataAccess()` or `completeStore()` sets `_completed = true`,
 pops from head.
 
+**`canWB` flag transition table:**
+
+| Transition | Condition | Source |
+|-----------|-----------|--------|
+| `false → true` | Regular store committed: `commitStores()` walks SQ forward and sets `canWB = true` for entries with `seqNum ≤ youngest_inst` and `canWB = false` | [lsq_unit.cc:794](../../../../src/cpu/o3/lsq_unit.cc#L794) |
+| `false → true` | AMO or SC executed: `executeStore()` sets `canWB = true` immediately at execute time (before commit), allowing writeback to begin without waiting for the commit signal | [lsq_unit.cc:730](../../../../src/cpu/o3/lsq_unit.cc#L730) |
+| `true → false` | Entry cleared: `SQEntry::clear()` resets all flags including `canWB`. Occurs during squash (for uncommitted entries) or during `pop_front` batch cleanup | [lsq_unit.hh:180](../../../../src/cpu/o3/lsq_unit.hh#L180) |
+| Initial value | `false` — set in `SQEntry` constructor and `clear()` | [lsq_unit.hh:155](../../../../src/cpu/o3/lsq_unit.hh#L155) |
+
+**Key invariant:** Once `canWB = true`, the entry is never squashed (it
+survives pipeline squashes, see Section 2.16). The only way `canWB` transitions
+back to `false` is via `clear()` when the entry is freed after writeback
+completion or when the SQ head is popped.
+
 **Data copy exclusions:** The `write()` function skips copying data into
 `_data[]` under three conditions
 ([lsq_unit.cc:1653-1656](../../../../src/cpu/o3/lsq_unit.cc#L1653-L1656)):
@@ -190,6 +204,27 @@ non-zero size:
 |---------|-----------|--------|
 | **Full forwarding** | `store_has_lower_limit && store_has_upper_limit`, store is not atomic (`!isAtomic()`), load is not LLSC (`!isLLSC()`), and store is not masked (`!isMasked()`) | Copy store data to load's `memData`, schedule `WritebackEvent` at `curTick()` (0-cycle, combinational forwarding). Return `NoFault`. Masked stores with full address coverage are downgraded to partial forwarding ([lsq_unit.cc:1450-1452](../../../../src/cpu/o3/lsq_unit.cc#L1450-L1452)). |
 | **Partial forwarding** | Any overlap exists but not full coverage, OR the matching store is atomic, OR the load is LLSC with any overlap, OR the matching store has a masked operation (`isMasked()`) with full coverage | Stall the LSQ (`stalled = true`), record `stallingStoreIsn` / `stallingLoadIdx`, call `rescheduleMemInst()`, discard request. Load will replay when the store completes. |
+
+**Partial forwarding stall semantics (correctness-critical):**
+
+The partial forwarding stall uses a **global stall mechanism** — a single `stalled`
+flag per LSQUnit that blocks the entire LSQ, not just the individual stalling
+load. The semantics are:
+
+| Property | Behavior | Source |
+|----------|----------|--------|
+| **Stall scope** | Global per thread — when `stalled = true`, no younger loads can execute until the stall is resolved. The `stalled` flag is a single boolean per `LSQUnit` ([lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499)), not per-entry. | [lsq_unit.cc:1567](../../../../src/cpu/o3/lsq_unit.cc#L1567) |
+| **Single stalling load** | Only one load is tracked as the stalling load at a time (`stallingLoadIdx`, `stallingStoreIsn`). If a younger load also encounters partial forwarding while the LSQ is already stalled, the stalling info is updated only if the new load is **older** than the current stalling load (`load_inst->seqNum < loadQueue[stallingLoadIdx].instruction()->seqNum`). Otherwise, the younger load is simply rescheduled but does not update the stall tracking. | [lsq_unit.cc:1563-1570](../../../../src/cpu/o3/lsq_unit.cc#L1563-L1570) |
+| **Wakeup condition** | The stall is resolved when the stalling store's writeback completes. Two wakeup paths exist: (1) `storePostSend()` at [lsq_unit.cc:1071-1078](../../../../src/cpu/o3/lsq_unit.cc#L1071-L1078) — called when the store packet is successfully sent to D-cache (for non-TSO or when `storeInFlight` is not relevant); (2) `completeStore()` at [lsq_unit.cc:1194-1201](../../../../src/cpu/o3/lsq_unit.cc#L1194-L1201) — called when the D-cache acknowledges the store. Both paths check `stallingStoreIsn == store_seqNum`, clear `stalled = false`, and call `replayMemInst()` for the stalling load. | |
+| **Wakeup action** | `replayMemInst()` puts the stalling load back on the IQ ready list. The load re-issues through `executeLoad()` → `read()`, which re-scans the SQ. Since the stalling store has now completed, the load can either fully forward from it or access the D-cache. | [lsq_unit.cc:1078](../../../../src/cpu/o3/lsq_unit.cc#L1078), [lsq_unit.cc:1201](../../../../src/cpu/o3/lsq_unit.cc#L1201) |
+| **Max stall duration** | **Unbounded.** The load stalls indefinitely until the stalling store completes writeback. There is no timeout or fallback mechanism. Under TSO, the store may be delayed by the single-store-in-flight constraint (Section 2.9), further extending the stall. | — |
+| **Squash interaction** | If the stalling load is squashed before the store completes, the squash handler clears `stalled = true` and resets `stallingLoadIdx` / `stallingStoreIsn` ([lsq_unit.cc:950-983](../../../../src/cpu/o3/lsq_unit.cc#L950-L983)). If the stalling store is squashed (only possible if `canWB = false`), the store is removed from the SQ; the stall will not be resolved through normal wakeup. The squash handler must also clear the stall in this case. | |
+
+**Hardware implementation note:** A hardware implementation may choose to
+replace the global stall with per-load stall tracking, allowing non-dependent
+younger loads to continue executing. This improves throughput but requires
+per-load stall state and a more complex wakeup mechanism (multiple outstanding
+stall conditions). The gem5 C++ model uses the simpler global stall approach.
 | **No forwarding** | No overlap | Fall through to D-cache access. |
 
 4. **Forwarding latency:** gem5 schedules the `WritebackEvent` at `curTick()`
@@ -227,6 +262,17 @@ non-zero size:
    forwarding from a younger store takes precedence over full forwarding
    from an older store. This matches the program order semantics: the
    youngest store to an address is the most recent writer.
+
+8. **Single-store forwarding constraint:** `lsq_forwarding_valid` and
+   `lsq_forwarding_data` represent data forwarded from **exactly one** SQ
+   entry — the youngest store with full address coverage. The LSQ does **not**
+   merge data from multiple overlapping stores (partial forwarding from
+   multiple stores is not supported). If the youngest overlapping store has
+   only partial coverage, the load is stalled entirely rather than attempting
+   to compose data from multiple stores. This is a conservative but correct
+   approach: the load waits for the partially-overlapping store to complete
+   and then re-issues, at which point the D-cache (which now reflects the
+   completed store) or a full-forwarding match provides the complete data.
 
 ### 2.3 `readMemAccPredicate` Fast Path
 
@@ -293,6 +339,37 @@ After translation completes, the LSQ sends a packet to the D-cache via
 → `LSQUnit::recvTimingResp()` → `LSQRequest::recvTimingResp()`
 → `completeDataAccess()` → `writeback()` → `inst->completeAcc(pkt)` then
 `instToCommit(inst)`.
+
+**D-cache miss handling path:** When a load misses in the D-cache, the LSQ
+does not take any special action — the load remains in the LQ and the
+`LSQRequest` stays in `Request` state with `isSent() = true`. The D-cache
+handles the miss internally (sending a fill request to L2/memory). The LSQ
+simply waits for the asynchronous response via `recvTimingResp()`. The
+complete miss handling flow is:
+
+| Step | Event | LSQ Action | Source |
+|------|-------|------------|--------|
+| 1 | Load packet sent to D-cache | `packetSent()` flag set; load waits in LQ | [lsq_unit.cc:1244](../../../../src/cpu/o3/lsq_unit.cc#L1244) |
+| 2 | D-cache miss detected | D-cache internally initiates fill; **no notification to LSQ** | — |
+| 3 | Fill completes | D-cache sends response via `recvTimingResp()` | Asynchronous |
+| 4 | Response received | `completeDataAccess()` → `writeback()` → `inst->completeAcc(pkt)` → `instToCommit(inst)` | [lsq_unit.cc:104-189](../../../../src/cpu/o3/lsq_unit.cc#L104-L189) |
+
+**Key properties of D-cache miss handling:**
+
+- The LSQ has no visibility into whether a load hit or missed — it treats
+  all responses identiously via the `recvTimingResp()` path.
+- The load occupies an LQ entry for the entire miss duration. With a full
+  LQ, this can cause back-pressure on dispatch (Section 3.1 `lsq_insert_full`).
+- There is no miss status holding register (MSHR) interface between the LSQ
+  and D-cache in gem5 — the D-cache manages its own MSHRs internally.
+- If a squashed load has an outstanding D-cache miss, the response is
+  discarded when it arrives (`ignoredResponses` stat,
+  [lsq_unit.cc:1106-1108](../../../../src/cpu/o3/lsq_unit.cc#L1106-L1108)).
+- **Store misses** follow the same pattern: the store packet is sent to
+  D-cache, and if the cache line is not present, the D-cache fills it before
+  acknowledging the store. Under TSO, `storeInFlight` remains true for the
+  entire miss duration, blocking all subsequent store writebacks
+  (Section 2.9).
 
 **Response throttling**: When `recvRespThrottling` is enabled, the
 `DcachePort::throttleReadResp()` method limits the number of cache lines
@@ -412,6 +489,18 @@ in the issue queue. They do not participate in squash recovery.
   `recvTimingResp()` → `completeDataAccess()` → `writeback()`, same as a
   load.
 
+**AMO atomicity guarantees:**
+
+| Property | Guarantee | Rationale |
+|----------|-----------|-----------|
+| **Indivisible read-modify-write** | The AMO's read and write phases at the D-cache are atomic — no other memory operation can access the same cache line between the AMO's read and write. | The D-cache performs the read-modify-write internally; the LSQ does not participate in the atomicity enforcement. The cache coherence protocol ensures exclusivity before the AMO proceeds. |
+| **Non-speculative execution** | AMOs are issued only after all prior instructions have committed. They are inserted via `insertNonSpec()` in the IQ and never appear speculative. | Prevents the AMO from being squashed after it has modified memory, which would require rollback support that the memory system does not provide. |
+| **No forwarding from AMOs** | AMO SQ entries do not contain valid data for forwarding (`isAtomic()` check at [lsq_unit.cc:1445](../../../../src/cpu/o3/lsq_unit.cc#L1445)). A load that overlaps an AMO is stalled and replayed after the AMO completes. | The AMO's result (old value) is not available until the D-cache completes the operation. Forwarding stale or intermediate data would violate atomicity. |
+| **No data in `_data[]`** | The `write()` function skips `memcpy` for atomic operations ([lsq_unit.cc:1655](../../../../src/cpu/o3/lsq_unit.cc#L1655)). The read-modify-write occurs entirely at the D-cache. | The SQ entry only tracks the address and size; the actual data transformation happens at the memory/cache level. |
+| **Immediate writeback eligibility** | AMOs set `canWB = true` at execute time ([lsq_unit.cc:730](../../../../src/cpu/o3/lsq_unit.cc#L730)), not at commit time. | Since AMOs are non-speculative (already committed when they execute), there is no reason to delay writeback. |
+| **TSO serialization** | Under TSO, AMOs are serialized with regular stores via the `storeInFlight` flag (Section 2.9). Only one store/AMO may be in flight to the D-cache at a time. | Ensures AMO ordering is consistent with the TSO memory model. |
+| **Squash immunity** | AMOs are never squashed because they are non-speculative. If a squash occurs for reasons unrelated to the AMO, the AMO's SQ entry survives (`canWB = true` entries are not squashed, Section 2.16). | An AMO that has modified memory cannot be rolled back; squash immunity prevents this scenario. |
+
 ### 2.9 TSO Single-Store-In-Flight Constraint
 
 Under TSO (Total Store Order), the LSQ enforces that **at most one store is
@@ -447,6 +536,27 @@ where store-store ordering is not guaranteed.
 |-------|-----------|---------------------|---------------------|-----------------|
 | TSO (x86) | `true` | Active — only 1 store in flight | 1 | In-order (serialized) |
 | Relaxed (ARM) | `false` | Inactive | `min(storesToWB, cacheStorePorts)` | Out-of-order possible |
+
+**Store writeback arbitration policy:** The `writebackStores()` loop processes
+stores in **strict SQ program order** (from `storeWBIt` forward). There is no
+reordering or priority arbitration — the oldest eligible store is always
+selected first. Eligibility is determined by the loop condition
+([lsq_unit.cc:819-824](../../../../src/cpu/o3/lsq_unit.cc#L819-L824)):
+
+| Condition | Description |
+|-----------|-------------|
+| `storesToWB > 0` | At least one store is eligible for writeback |
+| `storeWBIt.dereferenceable()` | Writeback iterator points to a valid entry |
+| `storeWBIt->canWB()` | Store has been committed (or is AMO/SC) |
+| `(!needsTSO) \|\| (!storeInFlight)` | TSO: no other store in flight; Relaxed: always true |
+| `lsq->cachePortAvailable(false)` | D-cache store port is available |
+
+The loop sends one store per iteration and advances `storeWBIt`. Under TSO,
+the loop exits after sending one store (because `storeInFlight` becomes true).
+Under relaxed models, the loop continues until all store ports are consumed or
+all eligible stores are sent. Special cases that skip the D-cache (zero-size
+stores, data prefetch stores) advance `storeWBIt` without consuming a port,
+allowing the next eligible store to proceed in the same cycle.
 
 **Store release ordering**: ARM-style acquire/release stores must wait until
 they are at the head of the SQ before writeback
@@ -918,6 +1028,24 @@ in gem5 (Section 2.2 point 4) requires this path to complete within a single
 cycle. If timing closure is not achievable, a 1-cycle forwarding latency must
 be parameterized (see Section 8.6).
 
+**CAM power and area considerations:** With SQ depth 32 and physical address
+width 48 bits, the full-associative CAM requires 32 × (2 × 48) = 3,072 bits
+of comparator state per load port, plus the data mux and byte-select logic.
+This is large and power-hungry — every load execution activates all SQ entries
+for address comparison. A hardware implementation may consider the following
+optimizations:
+
+| Optimization | Description | Trade-off |
+|-------------|-------------|-----------|
+| **SQ partitioning** | Divide the SQ into age-based banks (e.g., 4 banks of 8 entries). Only the youngest bank is searched first; older banks are searched only on a miss. | Reduces active CAM entries per search; adds bank-select mux delay and partial-hit complexity. |
+| **Bloom filter pre-check** | A small Bloom filter indexed by address hash gates the full CAM search. Only entries whose hash matches the load's hash are compared. | Reduces power by filtering non-matching entries; adds false-positive risk (must fall through to D-cache on Bloom miss, no correctness impact). |
+| **Age-filtered search** | Limit the CAM search depth to `N` entries from the load's `sqIt` position (e.g., N=8). Older stores are not checked; the load falls through to D-cache. | Reduces CAM depth and power; may miss forwarding opportunities for old stores still in the SQ, increasing D-cache traffic. Correctness is preserved (D-cache has the latest committed data). |
+| **Sub-line address comparison** | Use cache-line-aligned addresses (after `depCheckShift`) instead of byte-precise addresses for the CAM match. Refine with byte-level comparison only on CAM hits. | Reduces comparator width from 48 to ~40 bits; may increase false-positive matches requiring byte-level re-check. |
+
+These optimizations are hardware implementation choices that do not affect the
+functional specification. The gem5 C++ model performs a full linear scan of the
+SQ and does not implement any of these optimizations.
+
 ### 2.23 Timing Specifications
 
 #### 2.23.1 DTLB Access Latency
@@ -1039,6 +1167,16 @@ Source: Section 3.3.8 of the parent spec.
 
 ### 3.2 LSQ → IEW (Response / Status)
 
+> **Cross-reference note:** The top-level spec's Section 3.3.8 (LSQ → IEW
+> response/status table) omits several signals that are defined in this
+> section. The following signals present in this block spec are not listed in
+> the top-level spec's LSQ → IEW interface table: `lsq_load_retry_valid`,
+> `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`,
+> `lsq_load_retry_ready`, `lsq_update_next_cycle`, `mdu_violation_valid`.
+> The top-level spec should be updated to include these signals for
+> consistency. In case of discrepancy, the tables in this section take
+> precedence (see authoritativeness note at the start of Section 3).
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
@@ -1051,8 +1189,8 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected — triggers full pipeline squash |
 | `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. |
-| `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data. Valid when `lsq_forwarding_valid = 1`. When forwarding occurs, `lsq_forwarding_data` carries the load result and `lsq_execute_result` is **not** valid — the consumer must use `lsq_forwarding_data` instead. When no forwarding occurs (`lsq_forwarding_valid = 0`), `lsq_execute_result` carries the D-cache response data. The two signals are mutually exclusive: a load receives data from either the SQ forwarding path or the D-cache path, never both. |
-| `lsq_forwarding_valid` | 1 | Forwarding data is valid. When asserted concurrently with `lsq_execute_resp_valid`, indicates the load's data came from the SQ rather than the D-cache. The consumer must check this signal to select between `lsq_forwarding_data` and `lsq_execute_result`. |
+| `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data from **exactly one** SQ entry (the youngest store with full address coverage). Valid when `lsq_forwarding_valid = 1`. The LSQ does not merge data from multiple overlapping stores — if the youngest overlapping store has only partial coverage, the load is stalled (see Section 2.2 point 8). When forwarding occurs, `lsq_forwarding_data` carries the load result and `lsq_execute_result` is **not** valid — the consumer must use `lsq_forwarding_data` instead. When no forwarding occurs (`lsq_forwarding_valid = 0`), `lsq_execute_result` carries the D-cache response data. The two signals are mutually exclusive: a load receives data from either the SQ forwarding path or the D-cache path, never both. |
+| `lsq_forwarding_valid` | 1 | Forwarding data is valid — indicates data from a **single** matching SQ entry is available. When asserted concurrently with `lsq_execute_resp_valid`, indicates the load's data came from the SQ rather than the D-cache. The consumer must check this signal to select between `lsq_forwarding_data` and `lsq_execute_result`. |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port is in progress. Asserted when `writebackStores()` sends a store packet to D-cache. Remains asserted until the D-cache response completes the store. |
 
 **`lsq_execute_resp_valid` timing classification:**
@@ -1534,3 +1672,38 @@ that must bypass normal translation and squash handling
 ([lsq.hh:627-642](../../../../src/cpu/o3/lsq.hh#L627-L642)). A hardware
 implementation should handle these as special-case control packets that
 traverse the LSQ without entering the normal LQ/SQ entry pipeline.
+
+---
+
+## 9. Review Issue Resolutions
+
+This section documents the review issues raised against the LSQ Block Spec,
+whether each was validated against the C++ O3 source code, and what changes
+were made.
+
+### 9.1 DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| LSQ-S1: SQ CAM depth and power | SIGNIFICANT | **Yes** — The C++ `read()` function scans all SQ entries between `load_inst->sqIt` and `storeWBIt` ([lsq_unit.cc:1408-1590](../../../../src/cpu/o3/lsq_unit.cc#L1408-L1590)), confirming full-depth CAM search. | Added CAM power/area optimization table to Section 2.22 with four strategies: SQ partitioning, Bloom filter pre-check, age-filtered search, and sub-line address comparison. |
+| LSQ-S2: Partial forwarding stall semantics | SIGNIFICANT | **Yes** — The C++ code uses a single global `stalled` flag per LSQUnit ([lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499)), blocking all younger loads. Wakeup occurs in `storePostSend()` and `completeStore()`. No max stall duration exists. | Added detailed "Partial forwarding stall semantics" table to Section 2.2 covering stall scope, single stalling load, wakeup condition, wakeup action, max stall duration, and squash interaction. Added hardware implementation note about per-load stall alternative. |
+| LSQ-M1: Writeback arbitration policy | MINOR | **Yes** — The `writebackStores()` loop processes stores in strict SQ program order from `storeWBIt` forward ([lsq_unit.cc:819-824](../../../../src/cpu/o3/lsq_unit.cc#L819-L824)). | Added "Store writeback arbitration policy" to Section 2.9 with eligibility condition table and description of TSO vs. relaxed behavior. |
+| LSQ-M2: `lsq_insert_is_atomic` and `lsq_insert_is_store_cond` missing from top-level spec | MINOR | **No** — Both signals ARE present in the top-level spec at lines 1498-1499 of [HW_Friendly_O3_Architecture_Spec.md](./HW_Friendly_O3_Architecture_Spec.md). | No change needed. |
+| LSQ-M3: `lsq_forwarding_valid`/`lsq_forwarding_data` single-value clarification | MINOR | **Yes** — The C++ forwarding logic only supports full forwarding from a single store. Multiple overlapping stores are not merged; the youngest partial match causes a stall ([lsq_unit.cc:1474-1589](../../../../src/cpu/o3/lsq_unit.cc#L1474-L1589)). | Added "Single-store forwarding constraint" (point 8) to Section 2.2. Updated `lsq_forwarding_data` and `lsq_forwarding_valid` signal descriptions in Section 3.2 to explicitly state single-store semantics. |
+
+### 9.2 GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| LSQ-S1: No consolidated interface signal table | SIGNIFICANT | **No** — Section 3 ("Interface Signal Tables") already provides a consolidated signal table with subsections 3.1–3.8 covering all interface signals with widths, directions, and timing. | No change needed. |
+| LSQ-S2: Store forwarding priority for multiple matching stores | SIGNIFICANT | **Yes** — The C++ scan starts at `load_inst->sqIt` (youngest) and decrements toward `storeWBIt` (oldest). The first full match terminates the search ([lsq_unit.cc:1409-1416](../../../../src/cpu/o3/lsq_unit.cc#L1409-L1416)). This was already documented in Section 2.2 point 7. | Already documented. The new "Single-store forwarding constraint" (point 8) added for DS-M3 further reinforces this. |
+| LSQ-M1: `canWB` flag transition conditions | MINOR | **Yes** — The C++ code sets `canWB = true` in two places: `commitStores()` for regular stores ([lsq_unit.cc:794](../../../../src/cpu/o3/lsq_unit.cc#L794)) and `executeStore()` for AMOs/SCs ([lsq_unit.cc:730](../../../../src/cpu/o3/lsq_unit.cc#L730)). It is reset to `false` only in `SQEntry::clear()` ([lsq_unit.hh:180](../../../../src/cpu/o3/lsq_unit.hh#L180)). | Added `canWB` flag transition table to Section 2.1.2 with all transitions, conditions, and source references. Added key invariant about `canWB = true` entries surviving squashes. |
+| LSQ-M2: LSQ interface signals missing from top-level spec | MINOR | **Partially** — The top-level spec's Section 3.3.8 LSQ → IEW table omits `lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, and `mdu_violation_valid`. However, `lsq_insert_is_atomic` and `lsq_insert_is_store_cond` ARE present (contradicting DS-M2). | Added cross-reference note to Section 3.2 listing the missing signals and stating that the block spec takes precedence. |
+
+### 9.3 Kimi Review Issues
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| Store queue forwarding priority for multiple matching stores | **Yes** — Same as GLM-S2. Already documented in Section 2.2 point 7. | Already documented. Reinforced by new point 8 (single-store constraint). |
+| D-cache miss handling path | **Yes** — The C++ code has no special miss handling in the LSQ. Loads wait in the LQ for the asynchronous `recvTimingResp()` callback. Squashed loads with outstanding misses have responses discarded. | Added "D-cache miss handling path" to Section 2.5 with step-by-step flow table and key properties (no LSQ visibility into hit/miss, LQ entry occupancy during miss, no MSHR interface, store miss behavior under TSO). |
+| AMO atomicity guarantees | **Yes** — The C++ code confirms AMOs are non-speculative, skip `_data[]` copy, cannot forward, set `canWB` at execute time, and are serialized under TSO. | Added "AMO atomicity guarantees" table to Section 2.8 with seven properties: indivisible read-modify-write, non-speculative execution, no forwarding from AMOs, no data in `_data[]`, immediate writeback eligibility, TSO serialization, and squash immunity. |

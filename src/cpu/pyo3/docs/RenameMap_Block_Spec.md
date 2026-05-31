@@ -160,6 +160,54 @@ bypass_lookup(arch_reg):
 
 **Area cost:** The bypass write buffer storage is `MaxWidth × MaxDestRegs × (ArchRegIdxWidth + PhysRegIdxWidth + 1) × NumRegClasses_renameable` bits (worst case, assuming all entries target different classes). For `MaxWidth = 8`, `MaxDestRegs = 2`, `ArchRegIdxWidth = 9`, `PhysRegIdxWidth = 9`, `NumRegClasses_renameable = 7`: 8 × 2 × (9 + 9 + 1) × 7 = 2128 bits per class ≈ 4.3 Kbits total across all 7 classes. The CAM comparators add additional area proportional to the buffer depth × entry width.
 
+**Bypass write buffer timing diagram:**
+
+```
+Cycle:           N              N+1            N+2
+                 |--------------|--------------|--------------|
+
+rename():        [rename R1]    [rename R3]    [no rename]
+                  dest=D1        dest=D3
+                  prev=P1        prev=P3
+
+SRAM map[]:     [old value] ──►[D1 written]──►[D1,D3 written]
+                 (P1)           (takes effect   (D3 takes effect
+                                at N→N+1        at N→N+1 boundary)
+                                boundary)
+
+Bypass buffer:  [D1 entry]     [D3 entry]     [empty]
+  (populated     valid=1        valid=1        all valid=0
+   by rename)    arch=R1        arch=R3
+                 phys=D1        phys=D3
+
+lookup(R1):     → bypass hit   → SRAM read    → SRAM read
+  in cycle N:    returns D1     returns D1     returns D1
+  (R1 renamed                   (SRAM updated  (steady state)
+   in same cycle)                at boundary)
+
+lookup(R2):     → SRAM read   → SRAM read    → SRAM read
+  (not renamed   returns P2     returns P2     returns P2
+   this cycle)    (bypass miss)  (no bypass
+                                  entry for R2)
+
+Checkpoint      → must merge   → no bypass    → no bypass
+save in         D1 from        entries        entries
+cycle N:        bypass buffer  (SRAM is       (SRAM is
+                 into snapshot  authoritative) authoritative)
+                 (not P1 from
+                  SRAM)
+```
+
+**Key timing behaviors illustrated:**
+
+1. **Same-cycle read-after-write (cycle N, lookup R1):** `rename(R1)` writes D1 to the bypass buffer in cycle N. `lookup(R1)` in the same cycle hits the bypass entry and returns D1, even though the SRAM still holds the old value P1.
+
+2. **Next-cycle SRAM visibility (cycle N+1, lookup R1):** The registered SRAM write from cycle N takes effect at the N→N+1 boundary. `lookup(R1)` in cycle N+1 reads D1 directly from SRAM (bypass buffer is cleared at the cycle boundary).
+
+3. **No bypass needed (cycle N, lookup R2):** R2 was not renamed in this cycle, so no bypass entry exists. `lookup(R2)` reads from SRAM and returns P2.
+
+4. **Checkpoint save with pending bypass (cycle N):** If a checkpoint save is triggered in cycle N while the bypass buffer contains the D1 entry for R1, the snapshot must use D1 (from bypass) instead of P1 (from SRAM). This is the atomicity requirement described in Section 2.9.
+
 **Source:** Derived from the SRAM write semantics described in Section 4.1 (registered writes) and the write priority rules in Section 4.2.
 
 ### 2.4 Misc Register Handling
@@ -188,8 +236,15 @@ Pinned writes prevent a physical register's scoreboard entry from being marked r
 
 | Field | Width | Description |
 |-------|-------|-------------|
-| `numPinnedWrites` | `log2(MaxPinnedWrites+1)` | Number of remaining writes before this register can be marked ready. Decremented on each writeback. |
-| `numPinnedWritesToComplete` | `log2(MaxPinnedWrites+1)` | Total expected writes (including the current one). Set at rename time. The Scoreboard update is gated until `numPinnedWritesToComplete == 0`. |
+| `numPinnedWrites` | `log2(MaxPinnedWrites+1)` | Number of remaining writes before this register can be marked ready. Decremented on each writeback. Unsigned. Saturating decrement at 0 (underflow prevented by construction: `numPinnedWrites > 0` is checked before decrement in `rename()`, and `decrNumPinnedWrites()` in `dyn_inst.cc` is guarded by `isPinned()`). |
+| `numPinnedWritesToComplete` | `log2(MaxPinnedWrites+1)` | Total expected writes (including the current one). Set at rename time. The Scoreboard update is gated until `numPinnedWritesToComplete == 0`. Unsigned. Saturating decrement at 0 (underflow prevented by construction: the IEW writeback path only decrements when a write completes, and the counter is set to the total expected count at rename). |
+| `pinned` | 1 | Sticky flag indicating whether this physical register was ever assigned pinned writes. Set when `setNumPinnedWrites(numWrites)` is called with `numWrites != 0`. Never cleared (even when `numPinnedWrites` decrements to 0). Used during squash recovery to determine whether to restore pinned-write counters. |
+
+**Counter width derivation:** `MaxPinnedWrites` is ISA-dependent. In gem5, ARM SVE memory instructions set `numPinnedWrites = numElems - 1` (up to 255 for 2048-bit SVE vectors with 8-bit elements). RISC-V vector instructions use `_numVdPins` which depends on the vector configuration. For a hardware implementation targeting a specific ISA, `MaxPinnedWrites` should be set to the maximum possible `numPinnedWrites` value for that ISA. The counter width is `ceil(log2(MaxPinnedWrites + 1))` bits. For ARM SVE with 256-byte maximum vector length and 1-byte elements: `MaxPinnedWrites = 255`, requiring 8-bit counters. For simpler ISAs or implementations that do not support wide SIMD: `MaxPinnedWrites = 2–4`, requiring 2–3 bit counters.
+
+**Overflow handling:** Overflow cannot occur by construction. `numPinnedWrites` is set to `arch_reg.getNumPinnedWrites()` at rename time, which is bounded by `MaxPinnedWrites`. `numPinnedWritesToComplete` is set to `arch_reg.getNumPinnedWrites() + 1`, bounded by `MaxPinnedWrites + 1`. Both fit within the counter width by definition. No saturating increment logic is needed.
+
+**Underflow handling:** Underflow is prevented by construction. `numPinnedWrites` is only decremented when `numPinnedWrites > 0` (checked in `SimpleRenameMap::rename()` at [rename_map.cc:82](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L82)) or when `isPinned()` is true (guarded in `dyn_inst.cc:338-339`). `numPinnedWritesToComplete` is only decremented on actual writeback completion. Hardware implementations should use unsigned counters with no wrap-around; if defensive design is desired, a saturating decrement at 0 can be added as a safety net.
 
 **When pinned-writes counters are set:**
 
@@ -325,7 +380,19 @@ checkpoint_save(speculative_map, freeList):
     interval_counter ← 0
 ```
 
+**Requirement — atomic checkpoint capture:** The checkpoint must capture a consistent snapshot of the speculative map state. If the bypass write buffer contains pending registered writes from the current cycle, the checkpoint must include the bypassed values, not the stale SRAM values. This is a correctness requirement: a checkpoint that captures stale SRAM values while bypassed writes are pending will restore an inconsistent state on squash recovery, potentially mapping architectural registers to wrong physical registers.
+
 **Interaction with bypass write buffer:** The checkpoint save reads the speculative map SRAM. If the bypass write buffer contains pending registered writes from the current cycle (Section 2.3.1), the SRAM read would return stale data, causing the checkpoint to capture inconsistent state. To prevent this, the checkpoint save must either: (a) drain the bypass write buffer (flush all pending writes to the SRAM) before beginning the save copy, or (b) merge the bypass buffer contents into the checkpoint copy — for any `arch_reg` present in the bypass buffer, use the bypass value instead of the SRAM-read value. Option (b) is preferred because it avoids stalling the pipeline for a drain cycle. Since the bypass buffer is small (≤32 entries), the merge logic is a set of comparators on the checkpoint copy path.
+
+**Multi-cycle save consistency:** When the checkpoint save takes multiple cycles (e.g., `NumRegClasses_renameable` cycles with per-class banking), the speculative map may be modified by new renames during the save. To ensure a consistent snapshot, the implementation must use one of the following approaches:
+
+1. **Snapshot buffer (recommended):** At the trigger cycle, the entire speculative map is read (with bypass merge) into a temporary snapshot buffer in one cycle. The multi-cycle save then copies from the snapshot buffer to the checkpoint SRAM. The snapshot buffer is `NumRegClasses_renameable × NumArchRegs × PhysRegIdWidth` bits (e.g., 7 × 64 × 9 = 4032 bits). This is the same size as one checkpoint slot and is a one-time hardware cost.
+
+2. **Stall rename during save:** Rename is stalled for the duration of the save, preventing any modifications to the speculative map. This simplifies the implementation but degrades performance during checkpoint saves (stall duration = save latency).
+
+3. **Accept inconsistency and extend gap walk:** Allow the checkpoint to contain a mix of pre-trigger and post-trigger values. On restore, the ROB gap walk must cover all instructions from the checkpoint's sequence number to the squash point, not just those after the checkpoint. This increases recovery latency and is not recommended.
+
+The recommended approach is (1) — snapshot buffer — because it avoids stalling rename and ensures a consistent checkpoint without increasing recovery latency.
 
 **Interaction with ongoing renames:** The checkpoint captures the speculative map state as it exists at the trigger cycle. New `rename()` operations issued after the trigger continue to modify the speculative map but do not affect the in-flight checkpoint copy — the checkpoint SRAM is a separate physical structure from the speculative map SRAM. Rename is NOT stalled during the save operation. However, a second checkpoint save request arriving while a save is already in progress must be queued or rejected (the checkpoint SRAM has a single write port). The `rmap_ckpt_save_done` signal indicates when the checkpoint SRAM write port is available for the next save. **Same-cycle rename inclusion:** Renames that complete in the same cycle as the checkpoint save trigger are included in the checkpoint, because SRAM writes are end-of-cycle registered — the checkpoint reads the speculative map after the registered writes take effect (or the bypass buffer is merged, per the bypass interaction note above). This means the checkpoint captures the post-rename state of the trigger cycle, not the pre-rename state.
 
@@ -427,7 +494,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Cross-reference note — Rename block spec:** The Rename block spec (Sections 3.3.1–3.3.2) mirrors these signal definitions from the Rename block's perspective and adds `rmap_can_rename_result` and `rmap_free_entries[]`. The RenameMap signal interface is the canonical definition; the Rename block spec provides the consumer-side mapping. Both must be kept in sync.
 >
-> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec does not include checkpoint save/restore signals — these are defined in this block spec as RenameMap-internal state management operations requested by Rename.
+> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec does not include checkpoint save/restore signals — these are defined in this block spec as RenameMap-internal state management operations requested by Rename. The top-level spec (Section 3.3.13 note) explicitly states that checkpoint signals are "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." **Gap:** The checkpoint save/restore signals (`rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_done`) should be added to the top-level spec's Section 3.3.1 interface tables for completeness, even if marked as implementation-optional. This ensures that any block consuming or producing these signals can find their canonical definition without consulting the block spec.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -655,7 +722,29 @@ Port counts below are **per register class**. The total across all `NumRegClasse
 
 With all mitigations applied (banking + caching + time-multiplex + checkpoint): effective per-class ports reduce to ~4–8 read ports and ~4–6 write ports, which is feasible for standard multi-port SRAM designs.
 
+**Concrete port counts by width:**
+
+| Width | MaxSrcRegs | MaxDestRegs | Read Ports (per class) | Write Ports (per class, rename only) | Write Ports (per class, rename + commit) |
+|-------|-----------|-------------|------------------------|--------------------------------------|------------------------------------------|
+| 4 | 4 | 2 | 4×4 + 4×2 = 24 | 4×2 = 8 | 8 + 2 = 10 |
+| 6 | 2 | 2 | 6×2 + 6×2 = 24 | 6×2 = 12 | 12 + 2 = 14 |
+| 6 | 4 | 2 | 6×4 + 6×2 = 36 | 6×2 = 12 | 12 + 2 = 14 |
+| 8 | 4 | 2 | 8×4 + 8×2 = 48 | 8×2 = 16 | 16 + 2 = 18 |
+
 **Recommended multi-port SRAM approach:** A 4-bank interleaved design with per-class banking is the recommended implementation. Each of the 7 renameable register classes gets its own SRAM bank (64 entries × 9 bits = 576 bits per bank). Within each bank, the required read/write ports are further reduced by splitting the bank into 4 sub-banks (16 entries each), with round-robin or hash-based index assignment. Each sub-bank needs only ~2–3 read ports and ~2–3 write ports, which is within the range of standard multi-port SRAM compilers (e.g., TSMC 7nm SRAM macros support up to 2R/2W or 1R/3W configurations). Alternatively, a multi-pump SRAM approach (2× clock frequency, time-multiplexing the same physical ports) can double effective port count at the cost of tighter timing. For `MaxWidth = 8`, the 4-bank interleaved + multi-pump combination yields ~4 effective read ports and ~4 effective write ports per sub-bank, sufficient for the worst-case rename + commit scenario.
+
+**Sub-bank interleaving scheme:** Each per-class SRAM bank (64 entries) is divided into 4 sub-banks of 16 entries. The sub-bank is selected by bits `[log2(NumSubBanks)-1:0]` of the architectural register index (i.e., the low 2 bits of the index for 4 sub-banks). This low-bit interleaving distributes sequential architectural registers across different sub-banks, which is beneficial because source/destination registers in typical instructions tend to have sequential or nearby indices. Each sub-bank has independent read and write ports.
+
+**Sub-bank conflict resolution:** When multiple accesses in the same cycle target the same sub-bank, a conflict occurs. The resolution strategy depends on the access type:
+
+| Conflict Type | Resolution | Stall Impact |
+|---------------|------------|--------------|
+| Multiple read lookups to same sub-bank | Multi-port SRAM supports 2R per sub-bank; if >2 reads needed, time-multiplex across 2 half-cycles (multi-pump) | 0 cycles (multi-pump) or 1 cycle (serialize) |
+| Multiple rename writes to same sub-bank | Write coalescing: if two renames target the same arch_reg (impossible in normal operation), only the later rename's value is written. If different arch_regs in same sub-bank, multi-pump or serialize | 0 cycles (multi-pump) or 1 cycle (serialize) |
+| Read and write to same sub-bank, different entries | Read and write proceed simultaneously (independent ports) | 0 cycles |
+| Read and write to same sub-bank, same entry | Bypass path forwards the write value to the read port (Section 2.3.1) | 0 cycles |
+
+**Multi-pump SRAM timing:** A 2× multi-pump SRAM operates at twice the core clock frequency. In a single core cycle, two accesses are serviced: Phase 0 (first half-cycle) handles source lookups, Phase 1 (second half-cycle) handles destination renames. This halves the effective port requirement per phase at the cost of requiring the SRAM to meet a half-cycle timing constraint. For a 1 GHz core, the multi-pump SRAM must support 2 GHz access — feasible in advanced nodes (7nm and below) for small SRAM banks (576 bits).
 
 **HW implementation note:** Since `rename()` and `setEntry()` can conflict on the same SRAM entry (same `arch_reg` index) in the same cycle, priority arbitration is needed. Squash recovery `setEntry()` has highest priority (Rename is stalled during squash, so rename-path writes are inactive). Commit `setEntry()` has next priority (commit updates are non-speculative and must not be lost). Rename-path writes have lowest priority.
 
@@ -712,7 +801,7 @@ checkpoint_buffer[NumCheckpoints] → {
 }
 ```
 
-**NumCheckpoints** must be ≥ number of in-flight branches that can trigger a checkpoint. For per-branch checkpointing with `ROBSize` up to 512 and an average branch density of 1 per 5 instructions: `NumCheckpoints ≈ ROBSize / 5 ≈ 64–128`. A practical minimum is 8–16 for most workloads.
+**NumCheckpoints** must be ≥ number of in-flight branches that can trigger a checkpoint. For per-branch checkpointing with `ROBSize` up to 512 and an average branch density of 1 per 5 instructions: `NumCheckpoints ≈ ROBSize / 5 ≈ 64–128`. A practical minimum is 8–16 for most workloads. **Parameterization guidance:** `NumCheckpoints` is a compile-time parameter that trades off checkpoint SRAM area vs. squash recovery latency. The minimum value is determined by: `NumCheckpoints ≥ ceil(ROBSize / SquashCheckpointInterval)`, ensuring that at least one checkpoint exists within each `SquashCheckpointInterval` window of the ROB. For SMT configurations, `NumCheckpoints` must be multiplied by `MaxThreads` (or partitioned across threads with per-thread allocation). The checkpoint SRAM area scales linearly with `NumCheckpoints` (see area cost calculation below).
 
 ### 5.4 `freeingInProgress` Buffer
 
@@ -747,7 +836,7 @@ Populated by Rename during squash recovery (via `cmt_fip_write_*` signals). Drai
 | `CkptSaveWidth` | Rename map entries copied per cycle during checkpoint save | 8–32 | Determined by checkpoint SRAM write port width. Larger values reduce save latency. |
 | `CkptRestoreWidth` | Rename map entries copied per cycle during checkpoint restore | 8–32 | Determined by checkpoint SRAM read port width. Larger values reduce restore latency (pipeline stall). |
 | `FreeInProgressBufDepth` | Per-thread `freeingInProgress` buffer depth | `ROBSize × 2` | Must hold all squashed registers before safe drain. |
-| `MaxPinnedWrites` | Max pinned writes per instruction | 2–4 | Determines pinned-write counter width. |
+| `MaxPinnedWrites` | Max pinned writes per instruction | 2–4 (scalar ISAs), up to 255 (ARM SVE/RISC-V vector) | Determines pinned-write counter width. ISA-dependent — see Section 2.5 for derivation. |
 
 ---
 
@@ -846,3 +935,83 @@ for each ROB entry e where e.seqNum > SQ:
 while freeingInProgress[tid] not empty:
     fl.addReg(freeingInProgress[tid].pop())
 ```
+
+---
+
+## 9. Review Issue Resolutions
+
+This section documents each review issue, whether it was validated against the C++ O3 source code, and what change was made to the spec.
+
+### RMAP-S1: Multi-port SRAM requirements under-analyzed
+
+**Issue:** RenameMap requires up to MaxWidth × MaxSrcRegs read ports and MaxWidth × MaxDestRegs write ports per cycle. For 6-wide with 2 src/dest regs: 12 read + 12 write ports. Need concrete banking/interleaving strategy.
+
+**Validation:** **Validated.** The C++ code at [rename_map.hh:74](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L74) uses `std::vector<PhysRegIdPtr>` with unbounded parallel access — no port constraints exist in software. The spec's Section 4.3 already had substantial port analysis and a recommended approach, but lacked: (a) concrete port count tables for specific width configurations (4-wide, 6-wide, 8-wide), (b) a specific sub-bank address mapping scheme, (c) sub-bank conflict resolution strategy, and (d) multi-pump SRAM timing details.
+
+**Change:** Added to Section 4.3:
+- Concrete port counts table for 4-wide, 6-wide (×2 configurations), and 8-wide designs
+- Sub-bank interleaving scheme with specific address bit selection (`low 2 bits of arch reg index`)
+- Sub-bank conflict resolution table covering all conflict types (read-read, write-write, read-write same/different entries)
+- Multi-pump SRAM timing description (Phase 0: source lookups, Phase 1: destination renames)
+
+### RMAP-S2: Checkpoint save and bypass write buffer interaction
+
+**Issue:** When checkpoint is saved, speculative map state must be captured atomically. If bypass write buffer entry is pending, checkpoint must include bypassed value, not stale SRAM value. Must explicitly state this requirement.
+
+**Validation:** **Validated.** The C++ code has no concept of registered writes or bypass — `map[arch_reg.index()] = renamed_reg` at [rename_map.cc:92](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L92) takes effect immediately in software. The spec's Section 2.9 already mentioned the bypass interaction but did not: (a) state the atomicity requirement as a formal correctness requirement, (b) address the multi-cycle save consistency problem (speculative map can be modified by new renames during a multi-cycle save), or (c) provide concrete implementation approaches for ensuring atomicity.
+
+**Change:** Added to Section 2.9:
+- Formal "Requirement — atomic checkpoint capture" statement: checkpoint must include bypassed values, not stale SRAM values
+- "Multi-cycle save consistency" section with three implementation approaches: (1) snapshot buffer (recommended), (2) stall rename during save, (3) accept inconsistency with extended gap walk
+- Snapshot buffer size calculation and rationale for recommendation
+
+### RMAP-M1: numPinnedWrites / numPinnedWritesToComplete hardware representation not specified
+
+**Issue:** Fields documented but hardware representation (counter width, overflow handling) not specified.
+
+**Validation:** **Validated.** The C++ code at [reg_class.hh:98](file:///home/cp/gem5/src/cpu/o3/../../cpu/reg_class.hh#L98) uses `int` (32-bit signed) for `numPinnedWrites` in `RegId`, and `int` for `numPinnedWritesToComplete` in `PhysRegId` at [reg_class.hh:434](file:///home/cp/gem5/src/cpu/reg_class.hh#L434). The `PhysRegId` also has a `pinned` boolean flag at [reg_class.hh:435](file:///home/cp/gem5/src/cpu/reg_class.hh#L435) that was not documented in the spec. ARM SVE code at [sve_mem.isa:585](file:///home/cp/gem5/src/arch/arm/isa/templates/sve_mem.isa#L585) sets `numPinnedWrites = numElems - 1` (up to 255), showing that `MaxPinnedWrites` can be much larger than the spec's stated "2–4". The spec's counter width formula was present but lacked: unsigned/signed specification, overflow handling, underflow handling, and the `pinned` flag.
+
+**Change:** Updated Section 2.5:
+- Added unsigned specification for both counters
+- Added `pinned` flag (1 bit) to the field table with description matching C++ semantics
+- Added "Counter width derivation" paragraph with ISA-specific guidance (ARM SVE up to 255, RISC-V vector, simple ISAs 2–4)
+- Added "Overflow handling" paragraph: overflow cannot occur by construction, no saturating increment needed
+- Added "Underflow handling" paragraph: underflow prevented by construction with C++ source references; defensive saturating decrement as optional safety net
+
+### RMAP-M2: Checkpoint save/restore interface signals not listed in top-level spec
+
+**Issue:** Checkpoint save/restore interface signals not listed in the top-level spec's interface signal bundle section.
+
+**Validation:** **Validated.** The top-level spec at Section 3.3.13 (line 2064) explicitly states: "These signals are not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." The block spec defines these signals in Section 3.1.1/3.1.2 (`rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_done`), but the top-level spec's Section 3.3.1 interface tables do not include them.
+
+**Change:** Updated the cross-reference note in Section 3 (Interfaces) to explicitly document this gap and recommend that the top-level spec's Section 3.3.1 be updated to include checkpoint signals, even if marked as implementation-optional.
+
+### RMAP-M3: Bypass write buffer timing diagram
+
+**Issue:** Bypass write buffer description could benefit from timing diagram.
+
+**Validation:** **Validated.** The spec described the bypass mechanism in Section 2.3.1 with pseudocode and text, but lacked a visual timing diagram showing the relationship between rename writes, SRAM updates, bypass buffer population/clearing, and lookup results across cycle boundaries.
+
+**Change:** Added to Section 2.3.1:
+- ASCII timing diagram showing 3 cycles (N, N+1, N+2) with: rename operations, SRAM state transitions, bypass buffer contents, lookup results for both renamed and non-renamed registers, and checkpoint save interaction
+- Four "Key timing behaviors illustrated" paragraphs explaining: same-cycle read-after-write, next-cycle SRAM visibility, no-bypass case, and checkpoint save with pending bypass
+
+### Kimi: Checkpoint storage size should be parameterized
+
+**Issue:** Checkpoint storage size should be parameterized.
+
+**Validation:** **Partially validated.** The spec already had `NumCheckpoints` as a design parameter in Section 6 and the checkpoint storage structure in Section 5.3. However, the guidance on how to choose `NumCheckpoints` was informal. The C++ code has no checkpoint mechanism (uses history buffer instead), so this is purely a hardware design concern.
+
+**Change:** Added parameterization guidance to Section 5.3: minimum value formula `NumCheckpoints ≥ ceil(ROBSize / SquashCheckpointInterval)`, SMT scaling note, and area trade-off statement.
+
+### Kimi: Multi-port access for parallel rename should be documented
+
+**Issue:** Multi-port access for parallel rename should be documented.
+
+**Validation:** **Already addressed.** Section 4.3 already provides detailed per-class port counts, mitigation strategies, and a recommended multi-port SRAM approach. The RMAP-S1 changes above further enhance this section. No additional change needed beyond RMAP-S1.
+
+### Kimi: Bypass for pending writes in same cycle
+
+**Issue:** Bypass for pending writes in same cycle should be documented.
+
+**Validation:** **Already addressed.** Section 2.3.1 already documents the bypass write buffer with CAM lookup logic, priority rules, and depth calculation. The RMAP-M3 changes above add a timing diagram. No additional change needed beyond RMAP-M3.

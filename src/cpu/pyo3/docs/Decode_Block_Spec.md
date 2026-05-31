@@ -170,6 +170,15 @@ Decode reads the following signals from the backward control bus:
 
 Decode does **not** consume `robSquashing` (only Rename and IEW read it).
 
+> **Naming note:** `bc_decode_squash` uses consumer-based naming (named after
+> the consumer Decode), consistent with the top-level spec Section 3.2.1
+> where this signal appears as `bc_decode_squash[MaxThreads]`. The top-level
+> spec's general convention is producer-based naming, but the squash signals
+> from Commit to each stage are an exception — they use consumer-based naming
+> to distinguish the per-stage fanout of the same `CommitComm.squash` source
+> (cf. `bc_rename_squash`, `bc_iew_squash`). This naming is consistent across
+> the top-level spec and all block specs.
+
 ### 4.5 Backward Bus — Consumed Signals (from Rename)
 
 | Signal | Width | Source | gem5 Origin | Timing | Usage |
@@ -200,8 +209,11 @@ consumption by Fetch and BAC:
 
 > **Dead code note:** gem5's `DecodeComm.mispredictInst` is written at
 > [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never
-> read by any consumer. It is omitted from this spec.
-> `DecodeComm.controlMispredict` is also written but only consumed through
+> read by any consumer. It is omitted from this spec. No other section of this
+> spec references `DecodeComm.mispredictInst` as a live signal. Note that
+> `CommitComm.mispredictInst` (a different field in a different struct) IS
+> live — it is read by BAC and Commit — but that field is unrelated to Decode's
+> output. `DecodeComm.controlMispredict` is also written but only consumed through
 > the `mispredictInst` null-check path; the squash instruction itself carries
 > all necessary information.
 
@@ -349,6 +361,36 @@ The core decode logic per cycle, for each thread:
         `control_miss = false`, update predicted target, break.
       ([decode.cc:722-744](file:///home/cp/gem5/src/cpu/o3/decode.cc#L722-L744))
 
+      > **Cycle-accurate timing for direct branch mispredict recovery:**
+      >
+      > | Cycle | Decode Action | Side Effect |
+      > |-------|--------------|-------------|
+      > | N (phase 2) | `sortInsts()`: partition incoming `fd_insts[]` into per-thread `insts[tid]` | Instructions from Fetch available in `insts[tid]` |
+      > | N (phase 3) | `checkSignalsAndUpdate(tid)`: no commit squash, no rename stall → no state change | `decodeStatus[tid]` remains `Running` |
+      > | N (phase 4) | `decodeInsts(tid)`: process instruction `inst` — detect `isDirectCtrl() && (isUncondCtrl() \|\| readPredTaken())`, compute `target` via branch target adder, compare `target != readPredTarg()` → **mispredict** | — |
+      > | N (phase 4) | Call `squash(inst, false, tid)`: drive backward bus signals — `bc_decode_squash_to_fetch[tid]=1`, `bc_decode_squash_inst_to_fetch[tid]=inst`, `bc_decode_branch_mispredict_to_fetch[tid]=1`, `bc_decode_branch_taken_to_fetch[tid]=inst.readPredTaken() \|\| inst.isUncondCtrl()`, `bc_decode_done_seqnum_to_fetch[tid]=inst.seqNum`, `bc_decode_next_pc[tid]=target` | Fetch and BAC see all squash signals combinationally in same cycle |
+      > | N (phase 4) | BAC receives `bc_decode_squash_to_fetch[tid]` and `bc_decode_branch_mispredict_to_fetch[tid]`: calls `squashBpuHistories(tid)`, then `squash(nextPC, tid)` to redirect BAC, then `bpu->squash(doneSeqNum, nextPC, branchTaken, tid, false)` to correct branch predictor state ([bac.cc:338-355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L338-L355)) | BPU state corrected immediately; BAC PC redirected to `target` |
+      > | N (phase 4) | Fetch receives `bc_decode_squash_to_fetch[tid]` and `bc_decode_next_pc[tid]`: flushes fetch queue, resets PC to `target` | Fetch will begin fetching from corrected target next cycle |
+      > | N (phase 4) | Clear backpressure if Blocked/Unblocking: assert `bc_decode_unblock_to_fetch[tid]` | Fetch unblocked (if was blocked) |
+      > | N (phase 4) | Set `decodeStatus[tid] = Squashing` | — |
+      > | N (phase 4) | Mark instructions in `fromFetch` with `seqNum > inst.seqNum` as squashed | Younger instructions in fetch bundle discarded |
+      > | N (phase 4) | Drain `insts[tid]` and `skidBuffer[tid]` | Both queues empty |
+      > | N (phase 4) | `cpu->removeInstsUntil(inst.seqNum, tid)`: squash younger instructions in all downstream pipeline stages | Rename, IEW, Commit discard younger instructions |
+      > | N+1 | `checkSignalsAndUpdate(tid)`: `decodeStatus[tid] == Squashing` and no `bc_decode_squash[tid]` from Commit → transition to `Running` | State = Running |
+      > | N+1 | `decodeInsts(tid)`: process instructions from Fetch (if any available) | May forward new instructions to Rename |
+      > | N+1 | Fetch resumes from corrected target (`target`) | New fetch begins from correct branch target |
+      > | N+1+FetchToDecodeDelay | First instructions from corrected target arrive at Decode | Normal decode resumes |
+      >
+      > Total direct branch mispredict penalty: **1 cycle** of Squashing
+      > (cycle N+1 where no useful decode occurs) plus
+      > **FetchToDecodeDelay** cycles of fetch bubble before
+      > corrected-path instructions arrive. The mispredicted-path
+      > instructions that were already written to the `decodeQueue` in
+      > prior cycles are squashed by `cpu->removeInstsUntil()` in gem5;
+      > in hardware, the backward bus `bc_decode_done_seqnum_to_fetch`
+      > signal triggers Rename and downstream stages to discard
+      > instructions with `seqNum > inst.seqNum` for `tid`.
+
 > **BPU update on early mispredict:** When Decode detects a mispredict, the
 > backward bus signals `bc_decode_branch_mispredict_to_fetch[tid]`,
 > `bc_decode_branch_taken_to_fetch[tid]`, and
@@ -463,6 +505,23 @@ is already set on the backward bus, it is cleared instead of asserting
 `decodeBlock[tid]` ([decode.cc:279-284](file:///home/cp/gem5/src/cpu/o3/decode.cc#L279-L284)).
 This prevents simultaneous block+unblock on the same cycle.
 
+**Recovery from permanent block:** If Rename never asserts
+`bc_rename_unblock[tid]`, Decode remains permanently in `Blocked` state
+for that thread. The C++ code has no timeout mechanism. The recovery path
+is through the **squash-from-Commit** signal: when `bc_decode_squash[tid]`
+is asserted, `squash(tid)` at [decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386)
+explicitly handles the Blocked/Unblocking case by asserting
+`bc_decode_unblock_to_fetch[tid]` (FullSystem) or clearing
+`bc_decode_block_to_fetch[tid]` (SE mode), then transitioning to
+`Squashing`. On the following cycle, `checkSignalsAndUpdate()` transitions
+to `Running`. This means any pipeline event that triggers a Commit squash
+(e.g., IEW-detected mispredict, memory violation, trap) will recover Decode
+from a stuck Blocked state. In normal operation, such events are expected
+to occur within a bounded number of cycles. A hardware implementation may
+additionally implement a watchdog timer that asserts a local unblock if
+Decode remains Blocked beyond a threshold (e.g., `SkidBufferMax` cycles),
+but this is a hardware safety net not present in the C++ model.
+
 ### 5.7 Serialization Flag Pass-Through
 
 Decode does **not** inspect or modify `SerializeBefore`/`SerializeAfter` flags.
@@ -576,18 +635,23 @@ Each thread maintains an independent state machine with the following states:
 
 | Current State | Condition | Next State | Actions |
 |---------------|-----------|------------|---------|
-| Running/Idle | `bc_decode_squash[tid]` | Squashing | `squash(tid)` — drain queues, signal Fetch |
-| Running/Idle | `stalls[tid].rename` | Blocked | `block(tid)` — move insts to skid, assert `bc_decode_block_to_fetch` |
+| Running/Idle | `bc_decode_squash[tid]` | Squashing | `squash(tid)` — drain queues, signal Fetch. If Blocked/Unblocking, assert `bc_decode_unblock_to_fetch[tid]` or clear `bc_decode_block_to_fetch[tid]` first. |
+| Running/Idle | `stalls[tid].rename` (set by `bc_rename_block[tid]`) | Blocked | `block(tid)` — move insts to skid, assert `bc_decode_block_to_fetch[tid]` (unless `bc_decode_unblock_to_fetch[tid]` already pending, in which case clear unblock instead). |
 | Running/Idle | No stall, has instructions | Running | `decodeInsts(tid)` — forward to Rename |
 | Running/Idle | No stall, no instructions | Running | No work this cycle — increment idle-cycle stat; thread remains `Running` but has nothing to process. (Note: "Idle" in the per-cycle behavior table above refers to the `Idle` state, not the per-cycle idle condition described here.) |
-| Blocked | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch`, drain queues |
-| Blocked | `stalls[tid].rename` cleared | Unblocking | `decodeStatus = Unblocking`, attempt `unblock(tid)` |
-| Blocked | `stalls[tid].rename` still set | Blocked | Stay blocked; `skidInsert(tid)` moves new arrivals to skid buffer |
-| Unblocking | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch`, drain queues |
+| Blocked | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch[tid]` (FullSystem) or clear `bc_decode_block_to_fetch[tid]` (SE mode if block pending same cycle), drain queues |
+| Blocked | `!stalls[tid].rename` (cleared by `bc_rename_unblock[tid]`) AND `checkStall(tid)` returns false | Unblocking | `decodeStatus = Unblocking`, attempt `unblock(tid)` — if skid buffer empty, immediately assert `bc_decode_unblock_to_fetch[tid]` and transition to `Running` |
+| Blocked | `stalls[tid].rename` still set (no `bc_rename_unblock[tid]`) | Blocked | Stay blocked; `skidInsert(tid)` moves new arrivals to skid buffer |
+| Unblocking | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch[tid]`, drain queues |
 | Unblocking | Skid buffer empty | Running | Assert `bc_decode_unblock_to_fetch[tid]` |
-| Unblocking | Skid buffer not empty | Unblocking | Drain from skid, buffer new Fetch arrivals |
+| Unblocking | Skid buffer not empty | Unblocking | Drain from skid (up to `decodeWidth`), buffer new Fetch arrivals via `skidInsert(tid)`, attempt `unblock(tid)` |
 | Squashing | `bc_decode_squash[tid]` deasserted | Running | Resume normal operation |
 | Squashing | `bc_decode_squash[tid]` still set | Squashing | Stay squashing |
+
+> **Transition priority:** Within `checkSignalsAndUpdate()`, conditions are
+> evaluated in strict order: (1) commit squash, (2) rename stall, (3) was
+> Blocked → Unblocking, (4) was Squashing → Running. A commit squash always
+> takes priority over a stall condition or a pending unblock.
 
 ### 6.2 `checkSignalsAndUpdate` Logic
 
@@ -769,7 +833,7 @@ to the Decode pipeline stage:
 | `iewToDecodeDelay` wire | **Remove from interface** | `fromIEW` wire is set up in `setTimeBuffer()` at [decode.cc:196](file:///home/cp/gem5/src/cpu/o3/decode.cc#L196) but never read in the current logic. **Recommendation:** omit from hardware interface definition entirely. If a future use case arises, the signal can be added back. |
 | FetchStruct fault fields | **Passthrough** | gem5 embeds faults in instruction objects. A hardware implementation may use sideband signals or embed in instruction data (see top-level spec Section 3.1.3 note). |
 | Per-instruction valid signals | **HW deviation** | gem5 uses only `size` scalar. This spec adds `fd_valid[]` / `dr_valid[]` per-instruction valid bits for hardware interfaces. |
-| `dr_size` / `fd_size` scalar | **Optional — recommend omit in hardware** | Redundant with `dr_valid[]` / `fd_valid[]`. Included in the interface tables (Sections 4.1, 4.2) to match the top-level spec (Sections 3.1.3, 3.1.4). A hardware implementation should derive the count from the set-bit count of the valid signals and omit `dr_size`/`fd_size` from the actual wire interface. |
+| `dr_size` / `fd_size` scalar | **Optional — recommend omit in hardware** | Redundant with `dr_valid[]` / `fd_valid[]`. Included in the interface tables (Sections 4.1, 4.2) to match the top-level spec (Sections 3.1.3, 3.1.4). A hardware implementation should derive the count from the set-bit count of the valid signals and omit `dr_size`/`fd_size` from the actual wire interface. Resolution of this redundancy is pending at the top-level spec — once the top-level spec removes `fd_size`/`dr_size` from the interface definitions, this block spec will follow suit. |
 | `fd_fetch_fault` / `fd_fault_seqnum` | **Included for interface consistency** | In gem5, faults are carried inside instruction objects. These sideband signals are included in the interface table (Section 4.1) to match the top-level spec (Section 3.1.3). A hardware implementation may use sideband signals or embed faults in instruction data.
 
 ---
@@ -823,3 +887,18 @@ to the Decode pipeline stage:
 - [ ] For wide decode (`decodeWidth >= 6`), evaluate branch target adder critical path; consider gating adders with `isDirectCtrl` or pipelining target computation.
 - [ ] `Running` and `Idle` states may be merged into a single state if per-state cycle counting is not required.
 - [ ] `bc_decode_next_pc` width is `AddrWidth` (gem5's polymorphic `PCStateBase` collapses to fixed-width address in hardware).
+- [ ] Squash-from-Commit is the recovery mechanism for a permanently Blocked Decode; consider optional watchdog timer as hardware safety net.
+
+---
+
+## 13. Review Issue Resolutions
+
+| Issue ID | Source | Description | Validated? | Change Made |
+|----------|--------|-------------|------------|-------------|
+| DECODE-S1 | DS, GLM, Kimi | Early mispredict path timing needs explicit cycle-by-cycle diagram. Full path from detection to BAC redirect involves multiple stages and signals. | **Yes** — The spec had a timing diagram only for the `control_miss` case (non-control predicted as branch). The more common direct branch mispredict path lacked a cycle-by-cycle diagram. C++ code at [decode.cc:722-744](file:///home/cp/gem5/src/cpu/o3/decode.cc#L722-L744) and [bac.cc:338-355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L338-L355) confirms the full signal chain from detection through BAC redirect. | Added a cycle-by-cycle timing diagram for direct branch mispredict recovery in Section 5.4 step 2e, covering all phases from `sortInsts()` through BAC `squashFromDecode()` and Fetch PC redirect, with per-phase signal propagation details. |
+| DECODE-S2 | DS, GLM | decodeBlock/decodeUnblock protocol lacks timeout/recovery mechanism. If Rename never asserts renameUnblock, Decode remains permanently blocked. | **Partially** — The C++ code at [decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386) confirms there is no timeout, but the squash-from-Commit path (`squash(tid)`) explicitly handles Blocked/Unblocking by asserting unblock or clearing block. This IS the recovery mechanism. | Added "Recovery from permanent block" paragraph in Section 5.6 documenting that squash-from-Commit is the recovery path, with C++ code references. Noted that a hardware watchdog timer is an optional safety net not present in the C++ model. Added corresponding checklist item in Section 12. |
+| DECODE-M1 | DS, GLM | BlockedNotify state transition conditions not fully documented in state machine section. | **Partially** — There is no "BlockedNotify" state in the spec (this appears to be a misnomer in the review). However, the Blocked state transition conditions were underspecified: the trigger for `stalls[tid].rename` (i.e., `bc_rename_block[tid]`/`bc_rename_unblock[tid]`) was not explicitly stated, and the block/unblock mutual exclusion during state transitions was not captured in the transition table. | Enhanced the state transition table (Section 6.1) with explicit trigger signals for each condition (e.g., `bc_rename_block[tid]`, `bc_rename_unblock[tid]`), FullSystem vs SE mode distinction for squash-while-blocked, and the block/unblock mutual exclusion during Running→Blocked transition. Added transition priority note documenting the strict evaluation order in `checkSignalsAndUpdate()`. |
+| DECODE-M2 | DS, GLM | bc_decode_squash signal name differs from top-level spec's naming convention. | **No** — The signal name `bc_decode_squash` in this spec matches the top-level spec Section 3.2.1 exactly. The top-level spec uses consumer-based naming for Commit→stage squash signals (cf. `bc_rename_squash`, `bc_iew_squash`) to distinguish the per-stage fanout of the same `CommitComm.squash` source. This is an intentional exception to the general producer-based naming convention. | Added a naming note in Section 4.4 explaining the consumer-based naming convention for Commit squash signals and its consistency with the top-level spec and other block specs. No signal name change needed. |
+| DECODE-M3 | DS, GLM | fd_size / dr_size signals redundant with fd_valid[] / dr_valid[]. Should be resolved at top level. | **Yes** — The redundancy is already acknowledged in this spec (Sections 4.1, 4.2, 10) with a recommendation to omit in hardware. The resolution (removing from interface) requires a top-level spec change. | Added explicit statement in Section 10 that resolution is pending at the top-level spec — once the top-level spec removes `fd_size`/`dr_size`, this block spec will follow suit. No block-spec-only change is appropriate since these signals exist for top-level interface consistency. |
+| Kimi-1 | Kimi | DecodeComm.mispredictInst is dead code — ensure no other spec references it. | **Yes** — Confirmed via C++ code search: `DecodeComm.mispredictInst` is written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer (BAC reads `CommitComm.mispredictInst`, not `DecodeComm.mispredictInst`). The spec already omits it from interface tables and lists it in Section 10 dead code. No other section of this spec references it as a live signal. | Enhanced the dead code note in Section 4.6 to explicitly confirm no other spec section references `DecodeComm.mispredictInst` as a live signal, and to distinguish it from the live `CommitComm.mispredictInst` field which is unrelated to Decode's output. |
+| Kimi-2 | Kimi | Early mispredict path timing could use a diagram. | **Yes** — Same as DECODE-S1. | Same change as DECODE-S1 — added cycle-by-cycle timing diagram for direct branch mispredict in Section 5.4 step 2e. |

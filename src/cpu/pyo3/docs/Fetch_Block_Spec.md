@@ -34,6 +34,7 @@
    - 2.18 [`blkOffset` and `numInsts` Calculations](#218-blkoffset-and-numinsts-calculations)
    - 2.19 [Drain Stall Mechanism](#219-drain-stall-mechanism)
    - 2.20 [`tick()` Orchestration and Output Structure Management](#220-tick-orchestration-and-output-structure-management)
+   - 2.21 [Hardware Implementation Guide for the Fetch Loop](#221-hardware-implementation-guide-for-the-fetch-loop)
 3. [Interfaces](#3-interfaces)
    - 3.1 [FTQ → Fetch: `ftq_to_fetch`](#31-ftq--fetch-ftq_to_fetch)
    - 3.2 [Fetch → Decode: `fetch_to_decode`](#32-fetch--decode-fetch_to_decode)
@@ -57,6 +58,7 @@
 7. [gem5 Deviations](#7-gem5-deviations)
    - 7.1 [Dead Code Omissions](#71-dead-code-omissions)
    - 7.2 [Structural Differences](#72-structural-differences)
+8. [Review Issue Resolutions](#8-review-issue-resolutions)
 
 ---
 
@@ -71,8 +73,10 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
    interface is bypassed (`ftqReady()` unconditionally returns true).
 
 2. **Access the I-Cache and ITLB** to fetch instruction bytes for the current
-   fetch target. Fetch enforces a **single outstanding I-cache miss** constraint
-   across all threads via a global `cacheBlocked` flag.
+   fetch target. In gem5, a global `cacheBlocked` flag enforces a single
+   outstanding I-cache miss across all threads — this is a **mandatory
+   deviation for SMT hardware implementations**, which must use per-thread
+   miss tracking instead (see Section 2.2 and Section 7.2).
 
 3. **Pre-decode and extract instructions** from the fetch buffer, handling
    variable-width ISA encodings, macro-ops, and micro-op ROM sequences.
@@ -154,8 +158,10 @@ directly and handles prediction.
 
 ### 2.2 I-Cache Access Flow
 
-The I-cache access follows a request/response protocol with a **single
-outstanding miss** constraint enforced by the global `cacheBlocked` flag:
+The I-cache access follows a request/response protocol. In gem5, a global
+`cacheBlocked` flag enforces a **single outstanding miss** constraint across
+all threads. This is a **mandatory deviation for SMT hardware implementations** —
+the global flag must be replaced with per-thread miss tracking (see Section 7.2):
 
 1. **Alignment**: The fetch address is aligned to the fetch buffer boundary
    via `fetchBufferAlignPC(vaddr) = vaddr & ~fetchBufferMask`. The fetch
@@ -207,14 +213,26 @@ outstanding miss** constraint enforced by the global `cacheBlocked` flag:
      squash (`retryPkt == NULL` when the retry fires), `cacheBlocked`
      is cleared and the retry is silently consumed.
 
-**Key constraint:** Only one I-cache miss can be in flight at any time across
+**Key constraint (gem5):** Only one I-cache miss can be in flight at any time across
 all threads. This is enforced by the `cacheBlocked` flag — while a miss is
 outstanding, no other thread can issue a new cache request.
 
-> **HW Design Note:** A hardware implementation may relax the
-> single-outstanding-miss constraint to allow one miss per thread (or N misses
-> total) by replacing the boolean `cacheBlocked` with a per-thread or
-> counter-based credit system. The gem5 constraint is conservative.
+> **HW Design Note — Mandatory SMT Deviation:** The global `cacheBlocked` flag
+> must be replaced with per-thread miss tracking for any SMT hardware
+> implementation. The recommended approach is a per-thread
+> `cacheBlocked[tid]` flag (or equivalently, checking
+> `fetchStatus[tid] == IcacheWaitResponse || IcacheWaitRetry`), which allows
+> each thread to have one outstanding I-cache miss independently. The
+> `retryPkt`/`retryTid` mechanism must also be replicated per-thread (or
+> replaced with a per-thread retry register). This deviation is mandatory
+> because gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal
+> ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157)),
+> and the single-miss constraint negates SMT latency-hiding benefits. For
+> single-threaded configurations, the per-thread flag is equivalent to the
+> global flag. An alternative approach is a counter-based credit system
+> allowing N outstanding misses total (N ≥ numThreads), which provides
+> back-pressure when all credits are consumed without serializing across
+> threads.
 
 ### 2.3 ITLB Translation
 
@@ -264,6 +282,34 @@ asynchronously in `finishTranslation()`:
 4. **Success path**: The translated physical address is validated against
    `cpu->system->isMemAddr()`. If invalid, the thread enters `NoGoodAddr`
    and stalls until a squash redirects it.
+
+5. **ITLB miss path (page table walk)**: When the ITLB does not contain a
+   valid translation for the requested virtual address, a page table walk
+   is initiated by the MMU. During the walk:
+   - The thread remains in `ItlbWait` state. No other fetch operations
+     proceed for this thread.
+   - The walk latency is variable (typically 5–30+ cycles for L1 TLB miss
+     with L2 TLB hit; potentially 100+ cycles if a full page table walk
+     is required).
+   - Other threads that do not have an outstanding ITLB or I-cache request
+     can continue fetching (subject to the `cacheBlocked` constraint in
+     gem5, or per-thread tracking in hardware — see Section 2.2).
+   - If a squash arrives during the walk, `memReq[tid]` is set to null in
+     `doSquash()`. When the translation callback fires, the stale check
+     (`fetchStatus[tid] != ItlbWait || mem_req != memReq[tid]`) discards
+     the result (stat: `tlbSquashes`).
+   - The MMU's `translateTiming()` callback fires when the walk completes.
+     The `FetchTranslation` callback then calls `finishTranslation()`,
+     which proceeds to the I-cache request or fault path as described above.
+
+> **HW Design Note:** The ITLB miss path is entirely handled by the MMU
+> subsystem outside the Fetch block. Fetch only sees the request latency
+> (variable, bounded by the page table walk depth). A hardware
+> implementation should model the ITLB as a synchronous lookup (1-cycle
+> hit) with a variable-latency miss response. The `ItlbWait` state in
+> Fetch is a simple stall — no special logic is needed beyond the stale
+> translation discard mechanism. The page table walker is an external
+> component that returns the translation asynchronously.
 
 ### 2.4 Pre-Decode and Instruction Extraction
 
@@ -412,6 +458,16 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
 
 - **Squash behavior**: When a squash occurs (`doSquash()`), the entire
   `fetchQueue[tid]` is cleared immediately.
+
+- **Overflow prevention**: The fetchQueue does not overflow because the
+  instruction extraction loop checks `fetchQueue[tid].size() < fetchQueueSize`
+  as a loop termination condition (Section 2.8). An `assert(fetchQueue[tid].size()
+  <= fetchQueueSize)` in `buildInst()` ([fetch.cc:1046](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1046))
+  confirms this invariant. The only exception is the ITLB fault path: when a
+  translation fault occurs and the fetchQueue is full, fault injection is
+  deferred via `finishTranslationEvent` (Section 2.3 HW Mechanism), which
+  retries in the next cycle when the queue has drained. This ensures the
+  fetchQueue size invariant is never violated.
 
 - **Decode backpressure**: When Decode signals `decodeBlock[tid]` via the
   backward bus, Fetch sets `stalls[tid].decode = true` and stops draining
@@ -603,7 +659,7 @@ buffer is exhausted:
 
 Faults detected during translation (ITLB page faults, access violations) are
 communicated through the pipeline via **instruction objects**, not sideband
-signals. The recommended approach for a hardware implementation is to embed
+signals. The primary approach for a hardware implementation is to embed
 the fault in the instruction data (matching gem5 behavior):
 
 1. A NOP `DynInst` is created with `instruction->fault = fault`.
@@ -617,12 +673,17 @@ the fault in the instruction data (matching gem5 behavior):
 If the fetchQueue is full when the fault occurs, `finishTranslationEvent`
 delays fault injection by one cycle (scheduled via the event queue).
 
-> **Alternative approach:** Sideband fault signals (`fd_fetch_fault`,
-> `fd_fault_seqnum`) may be used instead of embedding the fault in the
-> instruction object. However, this introduces redundancy with the
-> instruction-carried fault field and requires additional wiring. The
-> embedded-fault approach is recommended for consistency with the rest of
-> the pipeline, which reads faults from the instruction object.
+> **Sideband fault signals (optional alternative):** Sideband fault signals
+> (`fd_fetch_fault`, `fd_fault_seqnum`) may be used instead of embedding the
+> fault in the instruction object. However, this introduces redundancy with
+> the instruction-carried `fd_inst_fault` field (Section 3.3) and requires
+> additional wiring. The embedded-fault approach is **recommended as the
+> primary mechanism** for consistency with the rest of the pipeline, which
+> reads faults from the instruction object. If sideband signals are used,
+> the `fd_inst_fault` field in the instruction data should be set to
+> `NoFault` to avoid double-fault reporting. A hardware implementation must
+> choose one convention (embedded or sideband), not both. See Section 3.2
+> for the sideband signal definitions.
 
 ### 2.14 Micro-op ROM (`inRom`) Handling
 
@@ -917,6 +978,49 @@ The `tick()` function orchestrates the entire fetch stage each cycle:
 
 10. **Reset**: `numInst = 0` at the end of tick.
 
+### 2.21 Hardware Implementation Guide for the Fetch Loop
+
+The software-style `fetch()` loop (Section 2.8) maps to a hardware datapath
+with the following pipeline decomposition:
+
+| Stage | Cycles | Function | HW Implementation |
+|-------|--------|----------|-------------------|
+| **F0: PC Select** | 1 | Select thread (SMT policy), compute `fetchAddr` from `pc[tid] + fetchOffset[tid]` | Thread arbiter + PC register + adder |
+| **F1: Buffer Check** | 1 | Check `fetchBufferValid[tid]` and `fetchBufferPC[tid] == fetchBufferBlockPC`. If miss, initiate I-cache request. | Comparator + valid-bit check |
+| **F2: Decode Feed** | 1 | Copy `instSize` bytes from `fetchBuffer[tid]` at `blkOffset` to decoder. Check `needMoreBytes()`. | SRAM read + byte mux |
+| **F3: Decode** | 1–2 | Decoder produces `staticInst`. For macro-ops, extract micro-op. For ROM, fetch from ROM. | Decoder state machine + ROM read |
+| **F4: Build Inst** | 1 | Allocate sequence number, create `DynInst`, push to `fetchQueue[tid]` | Free-list alloc + register write |
+| **F5: PC Update** | 1 | `bac->updatePC()` — combinational within Fetch boundary. Check `newMacro`, update `fetchAddr`/`blkOffset`/`pcOffset`. | BAC interface + PC mux |
+
+**Loop control in hardware:**
+
+The software loop's exit conditions (Section 2.8) map to hardware stall
+signals that gate the pipeline:
+
+| Exit Condition | HW Stall Signal | Effect |
+|----------------|-----------------|--------|
+| `numInst >= fetchWidth` | `bw_stall` | Pipeline stalls; no new instructions extracted |
+| `fetchQueue[tid].size() >= fetchQueueSize` | `fq_full_stall` | Pipeline stalls; F4 stage blocked |
+| `predictedBranch` | `branch_stall` | Pipeline drains; PC redirected next cycle |
+| `quiesce` | `quiesce_stall` | Thread enters `QuiescePending` |
+| `blkOffset >= numInsts` | `buf_exhausted` | Triggers pipelined I-cache prefetch (Section 2.12) |
+| `!fetchBufferValid` or block mismatch | `buf_miss` | Initiates I-cache request; thread enters wait state |
+| FTQ exhausted (decoupled) | `ftq_stall` | Thread enters `FtqWait` |
+| Interrupt pending | `intr_stall` | Fetch stalls until interrupt handled |
+
+**Iteration model:** In gem5, the `while` loop iterates up to `fetchWidth`
+times per cycle. In hardware, this maps to a `fetchWidth`-wide superscalar
+datapath where F2–F5 are replicated `fetchWidth` times (or time-multiplexed
+over `fetchWidth` cycles for a narrower implementation). The `do` loop (micro-op
+extraction) maps to a micro-op sequencer that can emit multiple micro-ops per
+cycle from a single macro-op decode.
+
+**Key timing constraint:** Stages F0–F1 must complete before F2 can proceed.
+If the buffer check in F1 detects a miss, the pipeline flushes and the thread
+enters the I-cache wait state. The pipelined I-cache prefetch (Section 2.12)
+hides this latency by issuing F0–F1 for the next buffer segment in parallel
+with F2–F5 for the current segment.
+
 ---
 
 ## 3. Interfaces
@@ -988,26 +1092,27 @@ end of cycle N, Decode reads from it at the start of cycle N+1.
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, fault, etc.) |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions this cycle. Derivable from the set-bit count of `fd_valid[]` — included for interface consistency with the top-level spec (Section 3.1.3) and the Decode block spec (Section 4.1). A hardware implementation may omit and derive from `fd_valid[]`. |
-| `fd_fetch_fault` | FaultWidth | Fault encountered during fetch. Valid when any instruction in `fd_insts` carries a fault. In gem5, faults are carried inside instruction objects; this sideband signal carries the same information for hardware implementations that prefer sideband fault communication (see top-level spec Section 3.1.3). |
-| `fd_fault_seqnum` | SeqNumWidth | Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. |
+| `fd_size` | log2(MaxWidth+1) | Number of valid instructions this cycle. **Optional** — derivable from the popcount of `fd_valid[]`. A hardware implementation may omit this signal and derive it from `fd_valid[]`. Retained for interface consistency with the top-level spec (Section 3.1.3) and the Decode block spec (Section 4.1). |
+| `fd_fetch_fault` | FaultWidth | **Optional** sideband fault signal. Fault encountered during fetch. Valid when any instruction in `fd_insts` carries a fault. In gem5, faults are carried inside instruction objects; this sideband signal is an optional alternative for hardware implementations that prefer sideband fault communication (see Section 2.13). The embedded-fault approach (via `fd_inst_fault`) is the primary mechanism. |
+| `fd_fault_seqnum` | SeqNumWidth | **Optional** sideband fault signal. Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. Only used with the sideband fault convention (see Section 2.13). |
 
 > **Note:** In gem5, faults are embedded in the instruction object
 > (`instruction->fault`), not in sideband signals. The `FetchStruct`
 > declares `fetchFault`/`fetchFaultSN`/`clearFetchFault` fields, but these
 > are **dead code** — never written or read by any pipeline stage. A
 > hardware implementation should use the embedded-fault approach (fault
-> carried in the instruction data) as the primary mechanism. The sideband
-> `fd_fetch_fault`/`fd_fault_seqnum` signals are included for interface
-> consistency with the top-level spec (Section 3.1.3) and the Decode block
-> spec (Section 4.1). A hardware implementation may choose one convention
-> (sideband or embedded), not both. See Section 2.13.
+> carried in the instruction data via `fd_inst_fault`, Section 3.3) as the
+> primary mechanism. The sideband `fd_fetch_fault`/`fd_fault_seqnum` signals
+> are **optional** alternatives — a hardware implementation must choose one
+> convention, not both. See Section 2.13 for the full fault communication
+> design decision.
 >
 > The `fd_valid[MaxWidth]` per-instruction valid signals are a **HW deviation**
-> from gem5's `size`-only approach. `fd_size` is redundant with `fd_valid[MaxWidth]`
-> — a hardware implementation should use one or the other, not both. The
-> per-valid-bit approach is recommended for hardware since it naturally supports
-> non-contiguous valid slots; `fd_size` is retained for interface consistency.
+> from gem5's `size`-only approach. `fd_size` is **optional** and redundant
+> with `fd_valid[MaxWidth]` — a hardware implementation should use one or the
+> other. The per-valid-bit approach is recommended for hardware since it
+> naturally supports non-contiguous valid slots; `fd_size` is retained for
+> interface consistency with the top-level spec but may be omitted.
 
 ### 3.3 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -1474,12 +1579,12 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
-| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. |
+| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **HW recommendation:** For a cleaner single-phase FSM, `IcacheAccessComplete` should be treated as a transient state that automatically resolves to `Running` at the next cycle boundary. This eliminates the two-phase update (signal-processing phase + fetch-execution phase) within a single cycle. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but simplifies the FSM to a single-phase update per cycle. |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
 | `TrapPending` | Commit squash arrives | `Squashing` | New squash overrides trap handling |
-| `QuiescePending` | `wakeFromQuiesce()` called | `Running` | Thread resumes. **Note:** `wakeFromQuiesce()` hardcodes thread 0 (`fetchStatus[0] = Running`); multi-thread quiesce wake is unimplemented. |
+| `QuiescePending` | `wakeFromQuiesce()` called | `Running` | Thread resumes. **Note:** In gem5, `wakeFromQuiesce()` hardcodes thread 0 (`fetchStatus[0] = Running` at [fetch.cc:475](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L475)); multi-thread quiesce wake is unimplemented (the code has a `@todo` comment acknowledging this). A hardware implementation must accept a `tid` parameter to wake the correct thread: `wakeFromQuiesce(tid)` should set `fetchStatus[tid] = Running`. |
 | `NoGoodAddr` | Squash arrives | `Squashing` | New PC redirect |
 | `Idle` | Thread activated | `Running` | Via `clearStates()` or `resetStage()` |
 | Any | Commit trap pending (`bc_trap_pending`) | `TrapPending` | Only if not already in a wait state |
@@ -1543,20 +1648,185 @@ global status. Transitions from `Inactive` to `Active` trigger
 
 | Aspect | gem5 | This Spec / HW Recommendation |
 |--------|------|-------------------------------|
-| Fault communication | Faults embedded in `DynInst` objects (`instruction->fault`). No sideband signals. | Embedded fault in instruction data (recommended). Sideband signals (`fd_fetch_fault`, `fd_fault_seqnum`) are an alternative but introduce redundancy. |
-| Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing. `fd_size` is redundant with `fd_valid` and should not be implemented alongside it. |
-| `fd_size` / `fd_fetch_fault` / `fd_fault_seqnum` signals | In gem5, `fd_size` is `FetchStruct.size` and fault sideband fields (`fetchFault`/`fetchFaultSN`) are dead code (Section 7.1). | This block spec includes `fd_size` for interface consistency with the top-level spec (Section 3.1.3) and Decode block spec (Section 4.1), though it is redundant with `fd_valid[MaxWidth]`. `fd_fetch_fault`/`fd_fault_seqnum` are included as sideband fault signals; a hardware implementation may choose sideband or embedded-fault communication, not both (Section 2.13). |
+| Fault communication | Faults embedded in `DynInst` objects (`instruction->fault`). No sideband signals. | Embedded fault in instruction data (primary mechanism). Sideband signals (`fd_fetch_fault`, `fd_fault_seqnum`) are **optional** alternatives — a hardware implementation must choose one convention, not both (Section 2.13). |
+| Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing. `fd_size` is **optional** and redundant with `fd_valid`; may be omitted by hardware implementations (Section 3.2). |
+| `fd_size` / `fd_fetch_fault` / `fd_fault_seqnum` signals | In gem5, `fd_size` is `FetchStruct.size` and fault sideband fields (`fetchFault`/`fetchFaultSN`) are dead code (Section 7.1). | `fd_size` is **optional** — derivable from `fd_valid[]` popcount; retained for top-level spec consistency but may be omitted. `fd_fetch_fault`/`fd_fault_seqnum` are **optional** sideband fault signals; the embedded-fault approach (via `fd_inst_fault`) is the primary mechanism. A hardware implementation must choose one fault convention, not both (Section 2.13). |
 | FTQ interface model | `ftq->readHead(tid)` returns a single `FetchTargetPtr` per call. The inner loop processes one entry at a time, bounded by `maxFTPerCycle`. FTQ storage is `std::list<FetchTargetPtr>` per thread ([ftq.hh:261](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L261)). | Single-entry head read with pop-and-reload loop. **Deviation from top-level spec** (Section 3.1.2), which defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in parallel. The top-level spec's array model represents a wider read port; gem5 uses iterative single-entry reads. A hardware implementation may choose either approach depending on bandwidth requirements. |
 | fetchQueue buffering | `std::deque<DynInstPtr>` with no hard size limit (bounded by `fetchQueueSize` parameter). | Sized FIFO buffer with explicit depth (`FetchQueueDepth`). Minimum `2 × MaxWidth`. |
 | TimeBuffer communication | gem5 uses `TimeBuffer` with `getWire(delay)` for pipeline register modeling. | Direct register / valid-ready handshake between stages. |
-| Single outstanding miss | Global `bool cacheBlocked` across all threads. | May be relaxed to per-thread or counter-based credit system. |
+| Single outstanding miss | Global `bool cacheBlocked` across all threads. | **Mandatory SMT deviation:** Must be replaced with per-thread `cacheBlocked[tid]` flag or counter-based credit system. See Section 2.2 for the full recommendation. |
 | ITLB model | Asynchronous `translateTiming()` + callback. | Request/response handshake with bounded latency. |
 | Sequence number allocation | `cpu->getAndIncrementInstSeq()` — global atomic increment. | Single global counter, monotonically increasing, sized ≥ 48 bits. |
 | Instruction size | `decoder->moreBytesSize()` — ISA-dependent constant. | Must be factored into fetch buffer indexing and alignment logic. |
 | `decodeToFetchDelay` etc. | Configurable pipeline register delay in TimeBuffer cycles. | Typically 1 cycle in hardware; configurable for timing exploration. |
 | SMT `priorityList` | `std::list<ThreadID>` with erase/push_back. | Hardware priority encoder or round-robin arbiter. |
 | `drainStall()` | Same-cycle CPU-internal call (no TimeBuffer delay). | Model as same-cycle wire from Commit to Fetch, bypassing the pipeline register. |
-| `wakeFromQuiesce()` | Hardcodes thread 0. | Must be extended for SMT; current implementation only wakes thread 0. |
+| `wakeFromQuiesce()` | Hardcodes thread 0. | **Must be extended for SMT:** `wakeFromQuiesce(tid)` should accept a thread ID parameter and set `fetchStatus[tid] = Running`. The gem5 code has a `@todo` comment acknowledging this limitation ([fetch.cc:474](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L474)). |
 | `interruptPending` | Only read in `FullSystem` mode. | Gate with FullSystem flag; ignore in non-FullSystem configurations. |
 | Stale I-cache response detection | `processCacheCompletion()` checks `fetchStatus[tid] == IcacheWaitResponse` AND `pkt->req == memReq[tid]` before accepting. If either fails, the response is silently discarded. | Hardware must implement equivalent stale-response detection: compare the response's request ID against the outstanding request register, and verify the thread is still in `IcacheWaitResponse`. This prevents stale responses (from squashed or superseded requests) from corrupting the fetch buffer. |
 | `FinishTranslationEvent` | gem5 uses a scheduled `Event` to defer fault injection when the fetchQueue is full. | Mapped to a per-thread `fault_pending_valid` register + `fault_pending_data` register with one-cycle retry logic (see Section 2.3 HW Mechanism). This is a structural deviation from gem5's event-queue model and should be listed here for completeness. |
+
+---
+
+## 8. Review Issue Resolutions
+
+This section documents each review issue raised against the Fetch block spec,
+whether it was validated against the C++ source code at
+[src/cpu/o3/fetch.cc](file:///home/cp/gem5/src/cpu/o3/fetch.cc) and
+[src/cpu/o3/fetch.hh](file:///home/cp/gem5/src/cpu/o3/fetch.hh),
+and what change was made.
+
+### CRITICAL FETCH-C1: Single outstanding I-cache miss across all threads
+
+**Source:** DS review, GLM review
+
+**Issue:** Global `cacheBlocked` flag serializes I-cache access across all SMT
+threads. gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal. Must relax
+to per-thread miss tracking for SMT.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `cacheBlocked` is a single `bool` ([fetch.hh:479](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L479))
+- `fetchCacheLine()` returns false for all threads when `cacheBlocked` is true ([fetch.cc:537](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L537))
+- `decoupledFrontEnd && numThreads > 1` is fatal ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157))
+- `retryPkt`/`retryTid` are single-instance (not per-thread), reinforcing the single-miss constraint
+
+**Change:** Updated Section 1 (Block Overview), Section 2.2 (I-Cache Access Flow),
+Section 5.2 (state transition note), and Section 7.2 (Structural Differences) to
+mark the global `cacheBlocked` as a **mandatory SMT deviation**. Added detailed
+HW Design Note in Section 2.2 with the recommended per-thread `cacheBlocked[tid]`
+approach and alternative counter-based credit system. Updated Section 7.2
+structural differences table.
+
+### SIGNIFICANT FETCH-S1: Two-phase FSM update hazard
+
+**Source:** DS review, GLM review
+
+**Issue:** `IcacheAccessComplete → Running` transition inside `fetch()` creates
+two-phase FSM update hazard. FSM state updated twice in same cycle. Recommend
+single-phase FSM update.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `processCacheCompletion()` sets `fetchStatus[tid] = IcacheAccessComplete` (runs as callback before `tick()`)
+- `checkSignalsAndUpdate()` runs in `tick()` step 2 — does not process `IcacheAccessComplete`
+- `fetch()` runs in `tick()` step 4 — transitions `IcacheAccessComplete → Running` ([fetch.cc:1114-1118](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1114-L1118))
+- This is a two-phase update within a single cycle: signal-processing phase + fetch-execution phase
+
+**Change:** Added HW recommendation in Section 5.2 (IcacheAccessComplete transition
+row) to treat `IcacheAccessComplete` as a transient state that resolves to
+`Running` at the next cycle boundary, enabling a single-phase FSM update. This
+adds one cycle of latency to cache-completion-to-instruction-extraction but
+eliminates the two-phase update hazard.
+
+### SIGNIFICANT FETCH-S2: fd_size redundant with fd_valid[]
+
+**Source:** DS review, GLM review
+
+**Issue:** `fd_size` is derivable from popcount of `fd_valid[]`. Should make
+`fd_size` optional.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `FetchStruct.size` is a single `int` ([comm.hh:64](file:///home/cp/gem5/src/cpu/o3/comm.hh#L64))
+- The spec adds `fd_valid[MaxWidth]` per-instruction valid signals, making `fd_size` redundant
+- `fd_size` is indeed derivable from popcount of `fd_valid[]`
+
+**Change:** Marked `fd_size` as **Optional** in Section 3.2 (interface table),
+Section 3.2 note, and Section 7.2 (Structural Differences). Updated description
+to explicitly state it may be omitted by hardware implementations.
+
+### SIGNIFICANT FETCH-S3: fd_fetch_fault sideband signals conflict with embedded-fault recommendation
+
+**Source:** DS review, GLM review
+
+**Issue:** `fd_fetch_fault`/`fd_fault_seqnum` sideband signals conflict with
+the embedded-fault recommendation from Section 2.13 and the top-level spec.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `FetchStruct.fetchFault`/`fetchFaultSN`/`clearFetchFault` are dead code ([comm.hh:67-69](file:///home/cp/gem5/src/cpu/o3/comm.hh#L67-L69))
+- Faults are carried in instruction objects (`instruction->fault = fault` at [fetch.cc:669](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L669))
+- The spec Section 2.13 recommends embedded-fault, but Section 3.2 includes sideband signals without marking them as secondary
+
+**Change:** Resolved the inconsistency by:
+1. Section 2.13: Marked embedded-fault as the **primary mechanism** and sideband signals as **optional alternative**
+2. Section 3.2: Marked `fd_fetch_fault`/`fd_fault_seqnum` as **Optional** sideband signals
+3. Section 3.2 note: Clarified that a hardware implementation must choose one convention, not both
+4. Section 7.2: Updated structural differences to reflect the resolved convention
+
+### MINOR FETCH-M1: wakeFromQuiesce() hardcodes thread 0
+
+**Source:** DS review, GLM review
+
+**Issue:** `wakeFromQuiesce()` hardcodes thread 0, incorrect for SMT.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `fetchStatus[0] = Running` at [fetch.cc:475](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L475)
+- The code has a `@todo` comment: "Allow other threads to wake from quiesce" ([fetch.cc:474](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L474))
+
+**Change:** Updated Section 5.2 (QuiescePending transition) with source code
+reference and explicit SMT fix: `wakeFromQuiesce(tid)` must accept a thread ID
+parameter. Updated Section 7.2 structural differences table with the same
+recommendation and source reference.
+
+### MINOR FETCH-M2: fd_fetch_fault / fd_fault_seqnum signals not listed in top-level spec's fetch_to_decode interface table
+
+**Source:** DS review
+
+**Issue:** The Fetch spec's `fd_fetch_fault`/`fd_fault_seqnum` signals are not
+listed in the top-level spec's `fetch_to_decode` interface table.
+
+**Validation:** **NOT VALIDATED.** The top-level spec Section 3.1.3
+([HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md),
+lines 528-529) **does** include `fd_fetch_fault` and `fd_fault_seqnum` in the
+`fetch_to_decode` interface table. The review issue is incorrect — these signals
+are present in the top-level spec.
+
+**Change:** No change needed. The signals are already listed in the top-level spec.
+
+### MINOR FETCH-M3: Fetch loop maps poorly to hardware state machines
+
+**Source:** DS review, GLM review
+
+**Issue:** The fetch loop (`fetch()` inner loop) maps poorly to hardware state
+machines. Need hardware implementation guide.
+
+**Validation:** **VALIDATED** as a documentation gap. The C++ `fetch()` function
+is a complex software loop with multiple exit conditions and state-dependent
+branching. The spec described the loop behavior but did not provide a hardware
+decomposition.
+
+**Change:** Added Section 2.21 "Hardware Implementation Guide for the Fetch Loop"
+with a 6-stage pipeline decomposition (F0–F5), a mapping of loop exit conditions
+to hardware stall signals, and an iteration model description. Updated Table of
+Contents.
+
+### Kimi Issue: ITLB miss handling path needs more detail
+
+**Source:** Kimi review
+
+**Issue:** ITLB miss handling path needs more detail.
+
+**Validation:** **PARTIALLY VALIDATED.** The spec Section 2.3 described the
+ITLB request/response flow and the `ItlbWait` state but did not detail the
+page table walk path, its variable latency, or the interaction with other
+threads during the walk.
+
+**Change:** Added item 5 in Section 2.3 documenting the ITLB miss path (page
+table walk): variable latency, thread stall behavior, other-thread behavior
+during walk, squash interaction, and callback flow. Added HW Design Note
+explaining that the ITLB miss is handled externally by the MMU and Fetch only
+sees the variable-latency response.
+
+### Kimi Issue: Fetch queue overflow handling should be explicitly documented
+
+**Source:** Kimi review
+
+**Issue:** Fetch queue overflow handling should be explicitly documented.
+
+**Validation:** **VALIDATED.** The C++ code confirms overflow is **prevented**
+(not handled after the fact):
+- Loop condition checks `fetchQueue[tid].size() < fetchQueueSize` ([fetch.cc:1196](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1196))
+- `assert(fetchQueue[tid].size() <= fetchQueueSize)` in `buildInst()` ([fetch.cc:1046](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1046))
+- The only exception is the ITLB fault path with `finishTranslationEvent` deferral
+
+**Change:** Added "Overflow prevention" paragraph in Section 2.7 documenting
+that overflow is prevented by the loop termination condition, with source
+references. Documented the ITLB fault deferral as the only edge case.

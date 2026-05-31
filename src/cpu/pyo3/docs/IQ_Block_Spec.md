@@ -69,6 +69,8 @@ After all dependencies are checked, if `inst->readyToIssue()` (all source regist
 
 Called **only for NOPs** that bypass IQ insertion (`add_to_iq = false` in IEW dispatch). Simply calls `addToProducers(inst)` to register destination registers in the dependency graph without inserting the instruction into the IQ. NOPs are handled entirely by the IEW dispatch stage — they are marked as issued, executed, and can-commit at dispatch time ([iew.cc:1054-1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1054-L1056)), and never reach the IQ insert interface. The only IQ-side effect of a NOP is the `recordProducer()` call, which ensures that the NOP's destination registers are marked busy in the dependency graph and regScoreboard so that dependent instructions are properly tracked. In hardware, this is implicit in the insert operation — no separate signal is needed.
 
+**Zero-destination-register NOPs:** If a NOP has zero destination registers (`numDestRegs() == 0`), `addToProducers()` iterates zero times and the call is a no-op — no dependency graph entries or regScoreboard updates are produced. This is correct because such a NOP has no architectural side effects on the register file, and no dependent instructions can exist for its (nonexistent) destination registers.
+
 #### 2.1.6 Double-Produce Invariant
 
 In `addToProducers()`, the IQ panics if the dependency graph entry for a destination physical register is already occupied ([inst_queue.cc:1521-1526](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1521)). Two in-flight instructions must never claim the same physical destination register. A hardware implementation must treat a double-produce as a **fatal error** — the dependency graph entry for a destination register must be empty when an instruction is inserted as a producer.
@@ -96,11 +98,36 @@ In hardware, this maps to:
 
 The graph is cleared implicitly: `pop()` drains consumers at writeback time; `clearInst()` is called after all consumers are woken.
 
+**Consumer pool overflow handling:**
+
+The C++ implementation uses dynamic memory allocation (`new DepEntry` at [dep_graph.hh:195](file:///home/cp/gem5/src/cpu/o3/dep_graph.hh#L195)) for consumer chain nodes, so there is no overflow. In hardware, the consumer pool is a fixed-size SRAM (Section 5.1), bounded by `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` (design parameter, Section 6). When the consumer pool is exhausted during `addToDependents()`, the IQ cannot insert the instruction as a consumer into the dependency graph.
+
+**Overflow fallback — broadcast wakeup:** When a consumer pool entry is unavailable for a source register dependency:
+
+1. The instruction's source-ready bit for that register is **force-set** (marked ready) even though the producer has not yet completed. This prevents the instruction from being stuck waiting for a dependency edge that was never inserted.
+2. The instruction may become eligible for `addIfReady()` prematurely (before the producer completes). To prevent incorrect execution, the IQ maintains a **broadcast-wakeup pending flag** per IQ entry. When set, the instruction is held in the ready queue but gated from issue.
+3. When any producer completes writeback, the IQ performs a **broadcast wakeup scan**: all entries with the broadcast-wakeup pending flag set are checked against the completing producer's destination registers. If a match is found, the pending flag is cleared for that source register. When all pending flags are cleared, the instruction is eligible for issue.
+4. The broadcast-wakeup scan is O(IQSize) per writeback, which is acceptable as a fallback path because consumer pool overflow is expected to be rare (the pool is sized for the common case).
+
+**Sizing guidance to avoid overflow:** The consumer pool should be sized to `IQSize × MaxSrcRegs` (every IQ entry consuming all source registers). In practice, the average number of unresolved dependencies per instruction is much lower. A hardware implementation may choose a smaller pool (e.g., `IQSize × 4`) to save area, accepting occasional broadcast-wakeup fallback. The `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` parameter allows this trade-off.
+
 ---
 
 ### 2.3 IQ-Internal regScoreboard
 
-The IQ maintains `regScoreboard[NumPhysRegs]` — a **write-through shadow** of the main Scoreboard. It avoids querying the main Scoreboard on the critical scheduling path.
+The IQ maintains `regScoreboard[NumPhysRegs]` — a **separate structure** from the main Scoreboard that receives the same update events. It is not a copy or mirror of the main Scoreboard; rather, it is an independently initialized bit array that is updated by the same events that drive the main Scoreboard (producer dispatch clears, writeback sets). The IQ-internal regScoreboard avoids querying the main Scoreboard on the critical scheduling path.
+
+**Relationship to the main Scoreboard:**
+
+| Property | Main Scoreboard | IQ-Internal regScoreboard |
+|----------|----------------|--------------------------|
+| Initialization | Set ready for initial architected registers | All `false` (busy) at reset |
+| Update: dispatch | Set busy via `wb_sb_clear_req_*` | Set `false` in `addToProducers` |
+| Update: writeback | Set ready via `wb_sb_set_req_*` | Set `true` in `wakeDependents` |
+| Update: squash | Explicit recovery via `setReg()` calls | No explicit recovery (see below) |
+| Read by | Rename, IEW dispatch | IQ `addToDependents` only |
+
+The two structures converge to the same state over time because they observe the same events. The IQ-internal regScoreboard starts with all entries `false` (busy), which is conservative: any register not yet produced is correctly marked busy. As instructions flow through, `addToProducers` and `wakeDependents` bring the regScoreboard into alignment with the main Scoreboard.
 
 **Update semantics:**
 
@@ -111,11 +138,17 @@ The IQ maintains `regScoreboard[NumPhysRegs]` — a **write-through shadow** of 
 
 **Dispatch-time usage:** In `addToDependents`, for each source register not yet ready per `iqii_src_ready[i]`, the IQ checks `regScoreboard[src_reg]`. If the register became ready while the instruction was in flight between Rename and Dispatch, the IQ marks the source ready immediately rather than inserting a dependency edge.
 
-**Squash behavior:** The regScoreboard does **not** need explicit rollback on squash. It is implicitly corrected:
-1. Squashed instructions' destination registers are removed from the IQ, so their `regScoreboard` entries (set to `false`/busy in `addToProducers`) become stale but harmless — the physical registers will be reclaimed and eventually re-allocated, at which point `addToProducers` will set them busy again.
-2. The main Scoreboard's squash recovery `setReg` calls (Section 3.3.3 of the top-level spec) restore correct readiness state for non-squashed producers.
+**Squash behavior:** The regScoreboard does **not** need explicit rollback on squash. It is implicitly corrected by the following mechanism:
 
-This means the regScoreboard is always locally consistent with the main Scoreboard's events (producer dispatch clears, writeback sets), so no separate IQ-side recovery pass is needed.
+1. **Squashed producers leave stale `false` entries**: When a squashed instruction had registered as a producer via `addToProducers`, `regScoreboard[dest_reg]` was set to `false` (busy). During squash, `doSquash()` clears the dependency graph head node (`dependGraph.clearInst(dest_reg)`) but does **not** set `regScoreboard[dest_reg] = true`. The entry remains `false` (busy) even though the producer will never write back.
+
+2. **Stale entries are safe because squashed physical registers are unreachable**: After a squash, Rename remaps the architectural register to a new physical register. The old physical register (the squashed producer's destination) is returned to the free list. No new instruction will reference the old physical register as a source — all newly-dispatched instructions will use the new physical register assigned by Rename. Therefore, the stale `regScoreboard` entry for the old physical register will never be queried by `addToDependents()`.
+
+3. **Re-allocation overwrites stale entries**: When the old physical register is eventually re-allocated to a new producer, `addToProducers()` will set `regScoreboard[dest_reg] = false` again, overwriting the stale entry. If the register was already `false`, this is a no-op.
+
+4. **No window of incorrect behavior**: Between the squash and the Rename remapping, could an in-flight instruction reference the stale physical register? No — any instruction dispatched before the squash but not yet in the IQ is younger than the squash point and will itself be squashed. The squash signal arrives at IEW via the backward time buffer, and IEW processes it before inserting any new instructions.
+
+This means the regScoreboard is always locally consistent with the events that drive it (producer dispatch clears, writeback sets), so no separate IQ-side recovery pass is needed.
 
 **Initialization:** All entries are initialized to `false` (busy) at reset. This is correct because at reset no physical registers have been produced yet; the initial architectural state is established by Rename mapping the initial architected registers to their physical counterparts and the main Scoreboard marking those as ready. The IQ-internal regScoreboard will converge to the correct state as instructions flow through: the first `addToProducers` calls will set busy, and the first `wakeDependents` calls will set ready.
 
@@ -148,6 +181,29 @@ In hardware, the wakeup is a **CAM match** of the producer's destination physica
 | **Partitioned by IQ entry bank** | CAM entries distributed across IQ entry banks | Natural mapping to IQ SRAM banking; parallel wakeup across banks; requires merge logic for cross-bank dependencies |
 
 For a typical configuration with `IQSize = 128`, `MaxSrcRegs = 8`, and `NumPhysRegs = 256`, the monolithic CAM has `128 × 8 = 1024` tag comparators per wakeup port. With `MaxWidth = 8` wakeup ports, this yields 8192 comparators — a significant power and timing concern. Partitioning by register class reduces the largest bank to `~128 × 3 = 384` comparators (integer registers typically dominate), which is more manageable. The `IQ_CAM_PARTITION` design parameter (Section 6) selects the organization.
+
+**Wakeup fanout and timing:**
+
+The C++ implementation places no bound on the number of consumers woken per producer — `wakeDependents()` loops until `dependGraph.pop()` returns NULL ([inst_queue.cc:1145-1160](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1145)). In hardware, an unbounded fanout creates a timing hazard: a single producer with many dependents requires combinational traversal of the entire consumer chain, setting ready bits and evaluating `addIfReady()` for each consumer within one cycle.
+
+The design parameter `IQ_MAX_WAKEUP_FANOUT` (Section 6) caps the number of consumers woken per destination register per cycle. When the consumer chain length exceeds this limit:
+
+1. **Wakeup deferral**: Only the first `IQ_MAX_WAKEUP_FANOUT` consumers are woken in the current cycle. The remaining consumers stay in the dependency graph chain.
+2. **Self-scheduling**: The producer's head node is preserved (not cleared) with a "wakeup pending" flag. On the next cycle, the IQ resumes waking the remaining consumers from the chain, up to `IQ_MAX_WAKEUP_FANOUT` per cycle, until the chain is drained.
+3. **regScoreboard**: `regScoreboard[dest_reg]` is set to `true` only after all consumers have been woken (chain fully drained). This prevents a newly-dispatched instruction from incorrectly observing the register as ready while consumers are still being woken.
+4. **Worst-case analysis**: For `IQSize = 128` and `MaxSrcRegs = 8`, the worst-case fanout is `IQSize` consumers per register (every IQ entry depends on the same register). With `IQ_MAX_WAKEUP_FANOUT = IssueWidth` (default), a register with 128 dependents requires `ceil(128 / IssueWidth)` cycles to fully wake. This is acceptable because the issue width bounds how many woken instructions can issue per cycle anyway — waking more consumers than can issue provides no throughput benefit.
+
+**Multi-producer wakeup contention**: When `MaxWidth` producers complete simultaneously and each triggers wakeup, the total number of consumer wakeups per cycle is bounded by `MaxWidth × IQ_MAX_WAKEUP_FANOUT × MaxDestRegs`. The `addIfReady()` calls for all woken consumers must complete within the wakeup-select timing budget (Section 4.1). If `IQ_WAKE_SELECT_CYCLES = 2`, wakeup and select are pipelined, relaxing this constraint.
+
+**CAM banking for timing**: The `IQ_CAM_PARTITION` parameter controls CAM banking to reduce the per-bank comparator count and enable parallel wakeup across banks:
+
+| `IQ_CAM_PARTITION` | Banks | Per-bank entries | Per-bank comparators (per wakeup port) | Bank selection |
+|---------------------|-------|------------------|---------------------------------------|----------------|
+| Monolithic | 1 | `NumPhysRegs` | `IQSize × MaxSrcRegs` | None |
+| PartitionedByRegClass | # reg classes | Per-class `NumPhysRegs` | Per-class `IQSize × per-class MaxSrcRegs` | Dest-reg class decode |
+| PartitionedByIQBank | `IQSize / IQ_BANK_SIZE` | `NumPhysRegs` per bank | `IQ_BANK_SIZE × MaxSrcRegs` | Consumer entry bank index |
+
+For `PartitionedByRegClass`, the producer's destination register class selects which CAM bank to match against. Each bank only stores consumer entries for its register class, reducing the comparator count per bank. For `PartitionedByIQBank`, consumer entries are distributed across IQ entry banks, and each bank's CAM is matched independently; a merge arbiter collects wakeup results from all banks.
 
 ---
 
@@ -212,6 +268,103 @@ When Commit signals `iq_non_spec_seqnum` (via `scheduleNonSpec(seqNum)`):
 3. Therefore, all source operands are guaranteed to be ready when `scheduleNonSpec()` is called.
 4. The `setCanIssue()` call in `scheduleNonSpec()` gates the instruction's eligibility for the ready queue, and `addIfReady()` enqueues it immediately since source readiness is implicitly satisfied.
 
+**Non-speculative instruction state machine:**
+
+```
+                    ┌──────────────────────────────────────────────┐
+                    │              INSERT (dispatch)                │
+                    │  nonSpecInsts[seqNum] = inst                 │
+                    │  can_issue = false                           │
+                    │  addToProducers (register dest regs)         │
+                    │  skip addToDependents                        │
+                    │  skip addIfReady                             │
+                    └──────────────────┬───────────────────────────┘
+                                       │
+                                       ▼
+                    ┌──────────────────────────────────────────────┐
+                    │           WAIT_FOR_COMMIT                    │
+                    │  Held in nonSpecInsts map                    │
+                    │  Not in ready queue                          │
+                    │  Not eligible for select                     │
+                    └──────┬───────────────────────┬───────────────┘
+                           │                       │
+              iq_non_spec_seqnum                   │ squash
+              (Commit releases)                    │
+                           │                       │
+                           ▼                       ▼
+              ┌────────────────────┐    ┌──────────────────────┐
+              │  COMMIT_RELEASED   │    │     SQUASHED          │
+              │  setAtCommit()     │    │  Remove from          │
+              │  setCanIssue()     │    │  nonSpecInsts         │
+              │  Remove from       │    │  Clear dep graph      │
+              │  nonSpecInsts      │    │  heads (dest regs)    │
+              └────────┬───────────┘    │  setSquashedInIQ      │
+                       │                └───────────────────────┘
+              ┌────────┴───────────┐
+              │  (is memory ref?)  │
+              └───┬────────────┬───┘
+                  │ No         │ Yes
+                  ▼            ▼
+         ┌─────────────┐  ┌──────────────────┐
+         │  REGS_READY  │  │  MEM_DEP_WAIT    │
+         │  addIfReady()│  │  MDU.nonSpec     │
+         │  → READY     │  │  InstReady(inst) │
+         └──────┬───────┘  └────────┬─────────┘
+                │                   │
+                │          mdu_wakeup_valid
+                │                   │
+                │                   ▼
+                │          ┌──────────────────┐
+                │          │  MEM_DEPS_READY  │
+                │          │  mem_deps_ready  │
+                │          │  = true          │
+                │          │  → READY         │
+                │          └────────┬─────────┘
+                │                   │
+                ▼                   ▼
+         ┌─────────────────────────────────────┐
+         │              READY                   │
+         │  In readyInsts[op_class] queue       │
+         │  Eligible for select (can_issue &&   │
+         │  !bc_serialize_after_active)         │
+         └──────────────────┬──────────────────┘
+                            │
+                   FU allocated, issued
+                            │
+                            ▼
+         ┌─────────────────────────────────────┐
+         │              ISSUED                  │
+         │  setIssued()                         │
+         │  Non-mem: clearInIQ()                │
+         │  Mem: MDU.issue(inst)                │
+         └──────────────────┬──────────────────┘
+                            │
+                   Writeback completes
+                            │
+                            ▼
+         ┌─────────────────────────────────────┐
+         │            COMPLETED                 │
+         │  can_commit = true                   │
+         │  Awaiting commit notification        │
+         └─────────────────────────────────────┘
+```
+
+**State descriptions:**
+
+| State | Entry condition | `can_issue` | In ready queue | In `nonSpecInsts` |
+|-------|----------------|-------------|----------------|-------------------|
+| WAIT_FOR_COMMIT | Inserted with qualifier `01`/`10` | `false` | No | Yes |
+| COMMIT_RELEASED | `iq_non_spec_seqnum` received | `true` | No (about to be evaluated) | No (removed) |
+| REGS_READY | Non-memory, `addIfReady()` called | `true` | Yes (if all srcs ready) | No |
+| MEM_DEP_WAIT | Memory ref, `MDU.nonSpecInstReady()` called | `true` | No | No |
+| MEM_DEPS_READY | `mdu_wakeup_valid` received | `true` | Yes | No |
+| READY | In `readyInsts[op_class]` | `true` | Yes | No |
+| ISSUED | FU allocated, `setIssued()` | — | No | No |
+| COMPLETED | Writeback done | — | No | No |
+| SQUASHED | Squash while in WAIT_FOR_COMMIT | — | No | No (removed) |
+
+**Key invariant:** Non-speculative instructions never register source-operand dependency edges. Their source readiness is guaranteed by the Commit release ordering (all earlier instructions have completed by the time `iq_non_spec_seqnum` is sent).
+
 ---
 
 ### 2.8 Memory Replay
@@ -239,6 +392,8 @@ The IQ exposes deferred and blocked memory instructions to IEW via dedicated sig
 - `iq_blocked_mem_valid` / `iq_blocked_mem_inst` — A blocked memory instruction that can now be retried.
 
 These are drained during `scheduleReadyInsts()` before the main select loop, ensuring memory instructions get priority in re-entering the scheduling pipeline.
+
+**Simultaneous assertion priority:** When both `iq_deferred_mem_valid` and `iq_blocked_mem_valid` are asserted in the same cycle, deferred memory instructions are drained first, then blocked/retry instructions. This matches the C++ implementation's processing order ([inst_queue.cc:857-864](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L857)): `getDeferredMemInstToExecute()` is called in the first while-loop, followed by `getBlockedMemInstToExecute()` in the second while-loop. Both are fully drained before the main select loop begins. This ordering gives priority to instructions that completed TLB translation (deferred) over instructions that were cache-blocked (retry), because deferred instructions have already resolved their address translation and are more likely to hit in the cache on retry.
 
 ---
 
@@ -290,7 +445,7 @@ This is a bookkeeping operation — the actual instruction resources (FU, depend
 
 **Design rationale:** Normal and acq_rel instructions registered source-operand dependency edges in the dependency graph during `addToDependents()`, so those edges must be explicitly removed during squash. Non-speculative, atomic, and barrier instructions skipped `addToDependents()` at insert time (Section 2.1.2), so they have no consumer edges to clean up. However, non-speculative instructions are tracked in `nonSpecInsts` and must be removed from that map. Store conditionals that have already completed (completed their store) do not need nonSpecInsts cleanup. All squashed instructions must clear their dependency graph head nodes to release the `DynInstPtr` for memory reclamation.
 
-**regScoreboard on squash:** No explicit rollback needed (Section 2.3). The IQ-internal regScoreboard is implicitly corrected: squashed producers' dest regs were marked busy in `addToProducers` but are now stale; the main Scoreboard's squash recovery restores the correct state, and when those physical registers are re-allocated, `addToProducers` will overwrite the stale entries.
+**regScoreboard on squash:** No explicit rollback needed (Section 2.3). The IQ-internal regScoreboard is implicitly corrected: squashed producers' dest regs were marked busy in `addToProducers` but are now stale; these physical registers are unreachable after Rename remaps the architectural register, so the stale entries will never be queried; when the physical registers are re-allocated, `addToProducers` will overwrite the stale entries. There is no window of incorrect behavior because any instruction that could reference the stale physical register is itself squashed.
 
 ---
 
@@ -395,6 +550,8 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | IEW → IQ | Writeback cycle | Per-slot completed instruction (see Section 3.4.8 for fields) |
 | `iq_commit_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle (delayed by `commitToIEWDelay`) | Commit all instructions ≤ this seqNum |
 | `iq_commit_thread` | ThreadIdWidth | IEW → IQ | Commit cycle (delayed by `commitToIEWDelay`) | Thread to commit for |
+
+> **Note on `iq_commit_seqnum` signal routing:** This signal is an IEW-internal signal, not a backward bus signal. It is derived from `bc_done_seqnum` on the backward control bus (Section 3.2.1 of the top-level spec), which carries `CommitComm.doneSeqNum` from Commit to IEW. IEW receives `bc_done_seqnum` and forwards it to the IQ as `iq_commit_seqnum` after `commitToIEWDelay` cycles of backward time buffer latency. The signal is properly defined in the top-level spec's IEW→IQ interface section (Section 3.3.5) and is not duplicated in the backward bus signal definitions because it is not a backward bus signal itself — it is a stage-internal forwarding of a backward bus signal.
 | `iq_non_spec_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle | Release non-speculative instruction at this seqNum |
 | `iq_non_spec_thread` | ThreadIdWidth | IEW → IQ | Commit cycle | Thread for non-spec scheduling |
 | `bc_serialize_after_active` | 1 | Commit → IQ | Commit cycle (delayed by `commitToIEWDelay`) | `SerializeAfter` instruction is in-flight but not yet committed. IQ must hold younger instructions in not-ready state until deasserted. Produced by Commit, consumed by IQ. See top-level spec Section 2.5 HW Implementation Note on `SerializeAfter`. |
@@ -409,6 +566,8 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `iq_issue_insts[MaxWidth]` | DynInstWidth each | IQ → IEW | Issue cycle (registered, available next cycle) | Issued instruction payload (see Section 3.4.9 for fields) |
 | `iq_issue_size` | log2(MaxWidth+1) | IQ → IEW | Issue cycle (registered, available next cycle) | Number of instructions issued this cycle |
 | `iq_wake_count` | log2(IQSize+1) | IQ → IEW | Writeback cycle | Total number of dependents woken across all completing producers |
+
+> **Note on `iq_issue_size` vs `iq_issue_valid[]` redundancy:** The `iq_issue_size` signal is derivable from `iq_issue_valid[]` by counting the number of asserted valid bits. It is retained for hardware convenience: the Execute stage uses `iq_issue_size` to determine how many instruction slots to process without scanning all `MaxWidth` valid bits. In the top-level spec's `iq_to_exec` interface (Section 3.1.8), the equivalent signals are `ie_size` and `ie_valid[MaxWidth]`. Both are kept for the same reason — `ie_size` provides a fast count for the Execute stage's issue-width loop, while `ie_valid[]` provides per-slot granularity for routing and validation.
 | `iq_free_entries` | log2(IQSize+1) | IQ → IEW | Every cycle | Available IQ entries |
 | `iq_has_ready` | 1 | IQ → IEW | Every cycle | At least one ready instruction exists |
 | `iq_deferred_mem_valid` | 1 | IQ → IEW | Issue cycle | Deferred memory instruction ready |
@@ -572,10 +731,10 @@ DepEntry:
 
 **Hardware mapping:** SRAM array indexed by physical register flat index. Head node stores the producer; consumer chain stored as a linked list in SRAM (or equivalently, a compact array with next-pointers).
 
-**Sizing guidance:** The dependency graph requires `NumPhysRegs` head entries (one per physical register). Each head entry stores a producer pointer (or valid bit) and a next-pointer to the consumer chain. The consumer chain storage must accommodate the worst-case number of simultaneous consumer edges, which is bounded by `IQSize × MaxSrcRegs` (every IQ entry consuming up to `MaxSrcRegs` source registers). In practice, the average consumer chain depth is much lower. Recommended sizing:
-- Head array: `NumPhysRegs` entries × `(1 valid + SeqNumWidth producer_id + log2(ConsumerPoolSize) next_ptr)` bits
-- Consumer pool: `IQSize × MaxSrcRegs` entries × `(SeqNumWidth consumer_id + log2(ConsumerPoolSize) next_ptr + 1 valid)` bits
-- For `NumPhysRegs = 256`, `IQSize = 128`, `MaxSrcRegs = 8`: head array = 256 entries; consumer pool = 1024 entries. With `SeqNumWidth = 64` and 10-bit next-pointers, total storage ≈ 256 × 75 + 1024 × 75 ≈ 96 Kbits.
+**Sizing guidance:** The dependency graph requires `NumPhysRegs` head entries (one per physical register). Each head entry stores a producer pointer (or valid bit) and a next-pointer to the consumer chain. The consumer chain storage is sized by the `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` design parameter (Section 6), with a default of `IQSize × MaxSrcRegs` (every IQ entry consuming up to `MaxSrcRegs` source registers). In practice, the average consumer chain depth is much lower. Recommended sizing:
+- Head array: `NumPhysRegs` entries × `(1 valid + SeqNumWidth producer_id + log2(IQ_DEP_GRAPH_CONSUMER_POOL_SIZE) next_ptr)` bits
+- Consumer pool: `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` entries × `(SeqNumWidth consumer_id + log2(IQ_DEP_GRAPH_CONSUMER_POOL_SIZE) next_ptr + 1 valid)` bits
+- For `NumPhysRegs = 256`, `IQSize = 128`, `MaxSrcRegs = 8`: head array = 256 entries; consumer pool = 1024 entries (default). With `SeqNumWidth = 64` and 10-bit next-pointers, total storage ≈ 256 × 75 + 1024 × 75 ≈ 96 Kbits. A smaller pool (e.g., `IQSize × 4 = 512` entries) saves ~38 Kbits but requires broadcast-wakeup fallback on overflow (Section 2.2).
 
 ### 5.2 Per-Op-Class Ready Priority Queues
 
@@ -682,12 +841,14 @@ Each IQ entry (one per in-flight instruction in the IQ) holds:
 | `at_commit` | 1 | Non-spec instruction reached commit |
 | `no_capable_fu` | 1 | No FU in the pool provides this capability (instruction was issued speculatively; fatal if it reaches Commit) |
 | `wb_outstanding` | 1 | Instruction is in flight to a multi-cycle FU (FUCompletion event pending) |
+| `broadcast_wakeup_pending` | MaxSrcRegs | Per-source-register flag indicating that the dependency graph consumer pool was full at insert time and this source register's readiness must be resolved via broadcast wakeup scan (Section 2.2). When all bits are clear, the instruction is eligible for issue. |
 
 **Per-entry total width:** Summing all fields (assuming typical widths: SeqNumWidth = 64, PhysRegIdWidth = 7, OpClassWidth = 5, FUIdxWidth = 4, ThreadIdWidth = 3, MaxSrcRegs = 8, MaxDestRegs = 6):
 
 | Component | Bit Count |
 |-----------|-----------|
 | Control bits (valid, is_mem_ref, is_load, is_store, is_non_spec, is_barrier, mem_deps_ready, issued, executed, can_commit, squashed, can_issue, at_commit, no_capable_fu, wb_outstanding) | 15 |
+| `broadcast_wakeup_pending` | 8 |
 | `seqNum` | 64 |
 | `tid` | 3 |
 | `op_class` | 5 |
@@ -697,11 +858,11 @@ Each IQ entry (one per in-flight instruction in the IQ) holds:
 | `phys_dest_reg[6]` | 42 |
 | `src_ready[8]` | 8 |
 | `fu_idx` | 4 |
-| **Total** | **~204 bits** |
+| **Total** | **~212 bits** |
 
 **SRAM organization:** The IQ entry array is implemented as a multi-port SRAM with the following organization:
 - **Depth:** `IQSize` entries
-- **Width:** ~204 bits per entry
+- **Width:** ~212 bits per entry
 - **Write ports:** 1 (dispatch insert — up to MaxWidth writes per cycle, time-division multiplexed or banked by slot)
 - **Read ports:** 1 (select — reads the oldest ready entry per op-class; CAM-based wakeup reads are handled by the dependency graph SRAM, not the entry array)
 - **CAM functionality:** Source register fields (`phys_src_reg[]`) are compared against completing producer destination registers for wakeup. This is implemented as a separate tag CAM overlay on the entry array, not as a full CAM on all fields. The dependency graph (Section 5.1) serves as the primary CAM structure for wakeup; the entry array's `src_ready[]` bits are updated by the wakeup path.
@@ -750,6 +911,9 @@ The `instList[tid]` is the authoritative tracking structure for all instructions
 | `MaxDestRegs` | int | Architecture-defined | Maximum destination registers per instruction |
 | `IQ_WAKE_SELECT_CYCLES` | int | 1 | Wakeup-select pipeline depth (1 = combined, 2 = pipelined) |
 | `IQ_CAM_PARTITION` | enum | Monolithic | Wakeup CAM organization: Monolithic, PartitionedByRegClass, PartitionedByIQBank. See Section 2.4 for trade-offs. |
+| `IQ_MAX_WAKEUP_FANOUT` | int | IssueWidth | Maximum number of consumers woken per destination register per cycle. Limits combinational fanout in the wakeup path. See Section 2.4 for deferral mechanism. |
+| `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` | int | IQSize × MaxSrcRegs | Total number of consumer entries in the dependency graph SRAM. When exhausted, the broadcast-wakeup fallback is used (Section 2.2). |
+| `IQ_BANK_SIZE` | int | 32 | IQ entry bank size for `PartitionedByIQBank` CAM organization. Only used when `IQ_CAM_PARTITION = PartitionedByIQBank`. |
 | `MaxThreads` | int | Architecture-defined | Maximum number of SMT threads |
 | `NumOpClasses` | int | Architecture-defined | Number of operation classes (determines ready queue count) |
 | `NumPhysRegs` | int | Configurable | Total physical registers (int + FP + vec + vec-pred + mat + CC + misc) |
@@ -786,11 +950,12 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 **gem5 behavior:** The IQ's `regScoreboard` is maintained identically — cleared in `addToProducers`, set in `wakeDependents`. On squash, gem5 does not explicitly roll back the regScoreboard.
 
 **This spec:** Same behavior, but explicitly documents the implicit correction mechanism:
-1. Squashed producers' dest regs were marked busy at dispatch; they are now stale but harmless.
-2. The main Scoreboard's squash recovery restores correct readiness state.
-3. Re-allocation of those physical registers will overwrite stale entries.
+1. Squashed producers' dest regs were marked busy at dispatch; they are now stale but the physical registers are unreachable after Rename remapping.
+2. No new instruction will reference the stale physical register as a source, so the stale entry is never queried.
+3. Re-allocation of those physical registers will overwrite stale entries via `addToProducers`.
+4. No window of incorrect behavior exists because any instruction that could reference the stale physical register is itself squashed.
 
-**Rationale:** A hardware implementation does not need a separate squash-recovery pass for the IQ's regScoreboard, which simplifies the squash datapath. The write-through shadow semantics ensure that the IQ's view is always consistent with the events that drive the main Scoreboard.
+**Rationale:** A hardware implementation does not need a separate squash-recovery pass for the IQ's regScoreboard, which simplifies the squash datapath. The regScoreboard is a separate structure from the main Scoreboard that receives the same update events, not a copy or mirror.
 
 ### 7.4 Per-Width Insert and Wakeup Signals
 
@@ -872,3 +1037,36 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 | `MemDepUnit` class | [mem_dep_unit.hh](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh) | — |
 | `FUPool::getUnit()` | [fu_pool.hh](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh) | — |
 | Wakeup-select timing note | [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) | L1455-1463 |
+
+---
+
+## 9. Review Issue Resolutions
+
+This section documents each review issue, whether it was validated against the C++ source code, and what change was made to the spec.
+
+### DS Review
+
+| Issue | Severity | Validated | Summary | Change |
+|-------|----------|-----------|---------|--------|
+| IQ-S1 | SIGNIFICANT | Yes | Wakeup CAM organization not specified; no worst-case fanout | Added `IQ_MAX_WAKEUP_FANOUT` design parameter, wakeup deferral mechanism, worst-case fanout analysis, multi-producer contention analysis, and CAM banking table to Section 2.4. Added `IQ_BANK_SIZE` design parameter. |
+| IQ-S2 | SIGNIFICANT | Yes | Dependency graph overflow handling not defined | Added consumer pool overflow handling to Section 2.2 with broadcast-wakeup fallback mechanism. Added `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` design parameter. Added `broadcast_wakeup_pending` per-entry field to Section 5.6. |
+| IQ-M1 | MINOR | Yes | `iq_deferred_mem_valid` and `iq_blocked_mem_valid` simultaneous behavior not specified | Added simultaneous assertion priority note to Section 2.9 documenting that deferred instructions are drained before blocked/retry instructions, matching C++ processing order. |
+| IQ-M2 | MINOR | Yes | `ie_size` redundant with `ie_valid[MaxWidth]` | Added note to Section 3.2 explaining that `iq_issue_size` is retained for hardware convenience (fast count for Execute stage) despite being derivable from `iq_issue_valid[]`. |
+| IQ-M3 | MINOR | Yes | Internal scoreboard "shadowing" main Scoreboard — ambiguous whether copy or separate | Replaced "write-through shadow" with explicit "separate structure" description in Section 2.3. Added comparison table showing the relationship between main Scoreboard and IQ-internal regScoreboard (initialization, update events, readers). |
+
+### GLM Review
+
+| Issue | Severity | Validated | Summary | Change |
+|-------|----------|-----------|---------|--------|
+| IQ-S1 | SIGNIFICANT | Yes | regScoreboard squash behavior claim unsubstantiated — mechanism not explained | Expanded Section 2.3 squash behavior with 4-step mechanism: (1) squashed producers leave stale `false` entries, (2) stale entries are safe because squashed physical registers are unreachable after Rename remapping, (3) re-allocation overwrites stale entries, (4) no window of incorrect behavior. Updated Section 2.11 and Section 7.3 to match. |
+| IQ-S2 | SIGNIFICANT | Yes | CAM wakeup fanout timing concern — no limit on fanout | Merged with DS IQ-S1 resolution. Added `IQ_MAX_WAKEUP_FANOUT` parameter and deferral mechanism to Section 2.4. |
+| IQ-M1 | MINOR | Yes | `recordProducer()` for NOPs with zero dest regs not fully specified | Added "Zero-destination-register NOPs" note to Section 2.1.5 explaining that `addToProducers()` iterates zero times and is a no-op for zero-dest NOPs. |
+| IQ-M2 | MINOR | Partially | `iq_commit_seqnum` referenced but not in backward bus signal definitions | Added routing note to Section 3.1 clarifying that `iq_commit_seqnum` is an IEW-internal signal derived from `bc_done_seqnum` on the backward bus, not a backward bus signal itself. It is properly defined in the top-level spec's IEW→IQ interface section (Section 3.3.5). The signal IS present in the top-level spec, just in a different section than the reviewer expected. |
+
+### Kimi Review
+
+| Issue | Validated | Summary | Change |
+|-------|-----------|---------|--------|
+| Dependency graph storage size should be parameterized | Yes | Consumer pool size was implicit in sizing guidance but not a formal parameter | Added `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` design parameter to Section 6 with default value `IQSize × MaxSrcRegs`. Added sizing trade-off guidance to Section 2.2. |
+| CAM wakeup fanout could be a timing concern — consider banking | Yes | Same as DS IQ-S1 / GLM IQ-S2 | Merged with DS IQ-S1 resolution. Added CAM banking table with concrete per-bank comparator counts to Section 2.4. |
+| Non-speculative instruction handling needs explicit state machine | Yes | Section 2.7 described the mechanism but lacked a formal state machine | Added explicit state machine diagram and state description table to Section 2.7, covering all states from INSERT through COMPLETED/SQUASHED, with per-state `can_issue`, ready-queue membership, and `nonSpecInsts` membership. |

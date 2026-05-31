@@ -69,6 +69,21 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `start_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | Start address of the fetch target (basic block start) |
 | `end_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | End address of the fetch target (exit instruction PC). `nullptr` until finalized (see lifecycle step 2). |
 | `pred_target` | `unique_ptr<PCStateBase>` | PCStateWidth | Predicted target of the exit branch. Only valid when `is_branch == 1`. When `is_branch == 0`, this field holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch. |
+
+> **Fixed-width encoding for `PCStateBase` fields:** In gem5, `start_pc`,
+> `end_pc`, and `pred_target` are `unique_ptr<PCStateBase>` — polymorphic
+> types that cannot be directly stored in fixed-width SRAM. In hardware,
+> each field is encoded as a fixed-width `PCStateWidth`-bit value. The
+> encoding strategy is defined in Section 5.5 of the parent spec. For a
+> fixed-length ISA (e.g., RISC-V), `PCStateWidth` equals the virtual
+> address width (e.g., 64 bits for RV64). For variable-length ISAs
+> (e.g., x86), additional fields such as instruction size or microcode
+> offset may be needed; the parent spec's PCState encoding accommodates
+> these. The `nullptr` state of `end_pc` (before finalization) is
+> represented in hardware by a dedicated `ftq_end_pc_valid` bit (1 bit)
+> per entry, or by setting `end_pc` to `MaxAddr` (matching gem5's
+> `endAddress()` behavior when `endPC` is null at
+> [ftq.hh:123-128](file:///home/cem5/src/cpu/o3/ftq.hh#L123-L128)).
 | `is_branch` | `bool` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | `bool` | 1 | Whether the exit branch is predicted taken |
 | `bpu_history_idx` | `PredictorHistory*` | HistWidth (see note) | Anchor/index to BPU speculative history. In this spec's HW model (Section 5.3 of parent spec), this is a **checkpoint index** into the BPU's internal history, not the full predictor metadata. On squash, the BPU rewinds to this anchor point. |
@@ -107,8 +122,12 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > the FTQ entry carries a `bpu_history_valid` flag (1 bit) alongside the
 > checkpoint index to indicate whether the history anchor is still attached.
 >
-> **Terminology standardization:** Throughout this spec, the following
-> consistent terminology is used for the hardware model:
+> **Terminology standardization:** The BAC block spec (Section 1.4) provides
+> the authoritative terminology definitions for BPU history concepts,
+> including `PredictorHistory`, `bpuHistory`, checkpoint index, speculative
+> history state, `predHist`, and FTQ-anchored history. This FTQ spec uses the
+> following consistent hardware-facing terminology (aligned with BAC spec
+> Section 1.4):
 > - **`bpu_history_idx`** (HistWidth bits): The checkpoint index into the BPU's
 >   history checkpoint SRAM. Replaces gem5's `PredictorHistory*` raw pointer.
 > - **`bpu_history_valid`** (1 bit): Explicit flag indicating whether the
@@ -281,6 +300,20 @@ procedure popHead(tid) -> bool:
   BAC then calls `squashBpuHistories()` followed by `ftq->squash(tid)`.
 - **HW implication:** The FTQ entry with attached history is left in place;
   the squash path must clear it along with all other entries.
+- **HW optimization — making Failure Case 1 structurally impossible:** In
+  gem5, this failure case arises because the BPU processes history
+  asynchronously relative to Fetch's consumption. In hardware, this can be
+  made structurally impossible by ensuring that the BPU always processes
+  (detaches) the history from the head FTQ entry before Fetch attempts
+  `popHead()`. This can be guaranteed by: (a) adding a pipeline stage
+  between BPU history processing and Fetch consumption, or (b) having BAC
+  clear `bpu_history_valid` on the head entry before signaling Fetch that
+  the head is ready. If this timing guarantee is enforced, the
+  `bpu_history_valid` check in `popHead()` becomes a debug-only assertion
+  rather than a functional failure path. The `bpu_history_valid` flag and
+  the Failure Case 1 path should still be implemented as a safety mechanism
+  (fallback to invalidate→squash), but the common-case path avoids the
+  recovery latency.
 
 **Failure Case 2 — FTQ in `Locked` state:**
 - **Cause:** The FTQ was locked by BAC due to a complex instruction that
@@ -578,6 +611,7 @@ The FTQ maintains fully independent per-thread state for SMT support.
 | `ftq[tid]` | `list<FetchTargetPtr>` (gem5) / Circular SRAM buffer (HW) | Per-thread queue of fetch targets |
 | `ftqStatus[tid]` | `Status` enum | Per-thread FTQ status (Invalid, Valid, Locked) |
 | `count[tid]` | `unsigned` (implicit in gem5 via `list.size()`) | Number of entries in per-thread queue |
+| `ftq_head_reg[tid]` | N/A (gem5 returns pointer) / FetchTarget struct register (HW) | Registered copy of the head entry for combinational access by Fetch. In gem5, `readHead()` returns `ftq[tid].front()` — a direct pointer providing zero-latency access. In hardware, a pure SRAM read has 1-cycle latency, so the head entry must be held in a register to enable same-cycle combinational output on the `ftq_to_fetch` interface. Updated when: (a) a new entry becomes head after `popHead()` advances the head pointer, (b) an `insert()` into an empty queue makes the new entry the head, (c) `squash()` or `resetState()` clears the queue (register invalidated). The register is gated by `ftq_head_valid`: when the FTQ is Invalid or empty, the register contents are don't-care and Fetch must not consume them. |
 
 ### 2.8 Query Operations
 
@@ -666,6 +700,10 @@ thread. These are used by BAC during squash recovery and history management:
 > imply multi-entry consumption in a single cycle, which does not match the
 > gem5 consumption model (see Section 2.3.3). The `ftq_head_valid` signal
 > replaces the per-entry valid bits that an array interface would require.
+> See Section 7.7 for the full reconciliation rationale. The top-level spec
+> has been updated to note this mapping: `ftq_entries[MaxWidth]` is a
+> **logical** array implemented as a single-entry `ftq_head_entry` struct
+> with `ftq_head_valid`.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
@@ -931,8 +969,13 @@ in the same cycle, the net effect is:
 
 1. **FTQ head read → Fetch I-cache access** — The FTQ head entry's `start_pc`
    must be available early in the cycle for Fetch to initiate I-cache lookup.
-   The FTQ should be implemented as a register-backed FIFO with the head
-   entry directly accessible (not requiring a RAM read).
+   The head entry is held in a registered head buffer (`ftq_head_reg[tid]`,
+   see Section 2.7) that provides combinational output on the `ftq_to_fetch`
+   interface. Without this register, a pure SRAM read would add 1-cycle
+   latency to every head access, reducing fetch throughput. The head buffer
+   is updated in the same cycle as the head pointer advances (after
+   `popHead()` or `insert()` into an empty queue), so the next head entry
+   is available combinationally in the following cycle.
 
 2. **popHead failure → bacResteer → FTQ invalidate** — The popHead failure
    detection, Fetch's mispredict flag, and the invalidate signal to FTQ
@@ -1131,7 +1174,7 @@ notifications or assert checks.
 | `MaxThreads` | int | Maximum number of hardware threads | 4 ([limits.hh:50](file:///home/cp/gem5/src/cpu/o3/limits.hh#L50)) | Per-thread state arrays (`ftq[MaxThreads]`, `ftqStatus[MaxThreads]`) |
 | `MaxWidth` | int | Maximum fetch width (instructions per cycle). This is an inherited context parameter from the O3 pipeline limits (`limits.hh`), used for array sizing and width validation across pipeline stages (fetch, decode, rename, iew, commit). It is **not** used by the FTQ output interface, which delivers one entry at a time via `ftq_head_entry`. | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Pipeline-wide width parameter; not consumed by FTQ logic or output interface |
 | `PCStateWidth` | int | Fixed-width PC encoding (see Section 5.5 of parent spec) | 64–96 bits | `start_pc`, `end_pc`, `pred_target` fields |
-| `FTSeqNumWidth` | int | Fetch target sequence number width. Must be >= 48 bits to avoid wrap-around (see Section 2.1 wrap-around note). | 48-64 bits | `ft_seqnum` field |
+| `FTSeqNumWidth` | int | Fetch target sequence number width. Must be >= 48 bits to avoid wrap-around (see Section 2.1 wrap-around note). | 48 (default; matches the minimum recommended width. gem5 uses 64 bits via `uint64_t` at [ftq.hh:67](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L67); 48 bits is sufficient for hardware since wrap-around at 1 GHz requires ~2.8 years of continuous operation) | `ft_seqnum` field |
 | `ThreadIdWidth` | int | Thread ID encoding width | 2 bits (for MaxThreads=4) | `tid` field, all per-thread indexed signals |
 | `HistWidth` | int | BPU history anchor/index width (`bpu_history_idx`) | Implementation-dependent | `bpu_history_idx` / `ftq_bpred_hist` field |
 | `fetchTargetWidth` | unsigned | Maximum fetch target size in bytes. When the byte span from `start_pc` to the current search address reaches this limit without encountering a branch, the fetch target is finalized with `is_branch = false` (see Section 2.1, lifecycle step 2). | 64 (gem5 default at [BaseO3CPU.py:224](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L224)) | Determines non-branch finalization threshold. Affects FT entry `size()` upper bound. |
@@ -1173,17 +1216,30 @@ ports (allowing concurrent Fetch consumption and squash iteration, though this
 combination does not arise in practice since Fetch cannot consume while the FTQ
 is being squashed).
 
-**Additional write port for `actuallyTaken` write-back:** The BAC block spec
-(Section 3.4.2.1) defines an `actuallyTaken` field that is written back to FTQ
-metadata by BAC after pre-decode reconciliation. This requires a single-field
-write to the FTQ entry's `branch_taken` field while the entry is in the queue.
-With the minimum 1-write-port configuration, this write-back must be multiplexed
-with BAC's enqueue write. Since BAC performs at most one enqueue and one
-`actuallyTaken` write-back per cycle, a 2-write-port SRAM or a time-multiplexed
-single write port (first half-cycle for enqueue, second half-cycle for
-write-back) is needed. If `actuallyTaken` write-back is deferred to the next
-BAC cycle (when no enqueue occurs), a single write port suffices at the cost of
-1-cycle latency on the write-back.
+**`actuallyTaken` write-back — no additional FTQ SRAM write port required:**
+The BAC block spec (Section 3.4.2.1) defines an `actuallyTaken` field that
+records the resolved branch direction after Commit or pre-decode reconciliation.
+In gem5 C++, `actuallyTaken` is a field of `PredictorHistory`
+([bpred_unit.hh:331](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L331)),
+stored in the BPU's `predHist` queue — it is **never written back to the FTQ
+entry**. The FTQ entry's `taken` field (`branch_taken` in HW) holds the
+**predicted** direction at insertion time and is never updated after insertion.
+
+For the hardware model, `actuallyTaken` should follow the same approach: store
+it in the BPU's metadata SRAM (the checkpoint indexed by `bpu_history_idx`),
+not in the FTQ entry. This avoids the need for a third SRAM write port on the
+FTQ and eliminates the CAM search that would be required to locate the FTQ
+entry by sequence number. The BPU's `commitBranch()` and corrective squash
+paths read `actuallyTaken` from their own checkpoint SRAM, not from the FTQ.
+
+If a design choice requires `actuallyTaken` in the FTQ entry (e.g., for
+debug observability or a prefetcher that consumes resolved direction), the
+recommended approach is a **separate small SRAM** indexed by FTQ entry
+position (not by sequence number), avoiding both the CAM search and the
+additional write port on the main FTQ SRAM. This small SRAM is written by
+BAC when the branch resolves and read by any consumer that needs the resolved
+direction. The main FTQ SRAM retains its 1-write-port + 1-read-port minimum
+configuration.
 
 **Impact:** The `forAllForward` and `forAllBackward` iteration operations
 become sequential SRAM reads bounded by `FTQSize`. BAC's `squashBpuHistories()`
@@ -1406,3 +1462,147 @@ The following performance counters are maintained (per-thread where applicable):
 | `squashes` | Scalar | [ftq.cc:283](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L283) | Number of times the FTQ was squashed |
 | `locks` | Scalar | [ftq.cc:285](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L285) | Number of times the FTQ was locked |
 | `occupancy` | Distribution | [ftq.cc:287-294](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L287-L294) | PDF distribution of FTQ occupancy (bucket size: 4, range: 0 to FTQSize) |
+
+---
+
+## 10. Review Issue Resolutions
+
+This section documents the review issues raised against the FTQ block spec,
+whether each was validated against the C++ O3 source code, and what changes
+were made.
+
+### 10.1 FTQ-S1: `actuallyTaken` write-back creates hidden third SRAM write port
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** When a branch resolves, the FTQ must update the
+`actuallyTaken` field via CAM search, creating a hidden third SRAM write port.
+Recommend separate CAM structure or deferring write to head position.
+
+**Validation against C++ code:** In gem5 C++, `actuallyTaken` is a field of
+`PredictorHistory` ([bpred_unit.hh:331](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L331)),
+stored in the BPU's `predHist` queue. It is **never written back to the FTQ
+entry**. The `FetchTarget` struct has no `actuallyTaken` field. The FTQ entry's
+`taken` field holds the **predicted** direction and is never updated after
+insertion. The C++ code confirms that storing `actuallyTaken` in the BPU's
+metadata (not the FTQ) is the correct approach.
+
+**Change:** Updated Section 7.1 (SRAM port requirements) to replace the
+"2-write-port SRAM or time-multiplexed" recommendation with the C++-aligned
+approach: store `actuallyTaken` in the BPU's metadata SRAM, not in the FTQ
+entry. Added a fallback recommendation for designs that require `actuallyTaken`
+in the FTQ: use a separate small SRAM indexed by FTQ entry position (avoiding
+CAM search and additional write port on the main SRAM). The main FTQ SRAM
+retains its 1-write-port + 1-read-port minimum configuration.
+
+### 10.2 FTQ-S2: Head entry must be register-backed for timing
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** Pure SRAM read has 1-cycle latency. Recommend registered
+head buffer for combinational access to Fetch.
+
+**Validation against C++ code:** In gem5, `readHead()` returns
+`ftq[tid].front()` — a direct pointer to the list front element
+([ftq.cc:224-235](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L224-L235)).
+This provides zero-latency (combinational) access. In hardware, a circular
+SRAM buffer requires a read cycle to access the head entry, adding 1-cycle
+latency. The C++ code confirms that combinational head access is the intended
+behavior, and a registered head buffer is needed to replicate this in hardware.
+
+**Change:** Added `ftq_head_reg[tid]` to the per-thread state table in
+Section 2.7, describing it as a registered copy of the head entry that
+provides combinational output on the `ftq_to_fetch` interface. Updated
+Critical Path 1 in Section 4.5 to explicitly reference the head buffer
+mechanism and explain why it is needed (SRAM read latency vs. combinational
+access requirement).
+
+### 10.3 FTQ-M1: FTSeqNum wrap-around recommends ≥48 bits but no default value
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec recommends `FTSeqNumWidth ≥ 48` bits but does not
+specify a default parameter value.
+
+**Validation against C++ code:** In gem5, `FTSeqNum` is `InstSeqNum` which is
+`uint64_t` (64 bits) at [ftq.hh:67](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L67).
+The spec's wrap-around analysis shows 48 bits is sufficient (2.8 years at 1 GHz).
+
+**Change:** Updated Section 6 (Design Parameters) to specify the default
+`FTSeqNumWidth` as 48 bits, with a note that gem5 uses 64 bits and 48 bits
+is sufficient for hardware. Changed the "Default / Typical Value" column from
+"48-64 bits" to "48 (default; ...)".
+
+### 10.4 FTQ-M2: `ftq_entries[MaxWidth]` vs `ftq_head_entry` cross-reference
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The top-level spec's `ftq_entries[MaxWidth]` logical array
+is described differently from the FTQ spec's single-entry `ftq_head_entry`
+struct. Cross-reference needed.
+
+**Validation against C++ code:** The C++ code confirms Fetch consumes FTQ
+entries one at a time via `readHead()` / `popHead()`. The top-level spec's
+`ftq_entries[MaxWidth]` is a logical abstraction; the FTQ block spec's
+`ftq_head_entry` is the correct hardware mapping. The top-level spec already
+notes this mapping in Section 3.1.2.
+
+**Change:** Added explicit cross-reference in Section 3.2 (ftq_to_fetch
+interface) pointing to Section 7.7 for the full reconciliation rationale, and
+noting that the top-level spec has been updated to reflect the mapping.
+
+### 10.5 FTQ-M3: `bpuHistory` terminology disambiguation duplicated between FTQ and BAC specs
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `bpuHistory` terminology disambiguation is partially
+duplicated between the FTQ spec and the BAC spec. Consider consolidating.
+
+**Validation against C++ code:** Both specs define terminology for the same
+C++ concepts (`PredictorHistory*`, `bpuHistory != nullptr`). The BAC spec
+(Section 1.4) has a more comprehensive terminology table.
+
+**Change:** Updated the "Terminology standardization" note in Section 2.1 to
+reference the BAC block spec (Section 1.4) as the authoritative source for
+BPU history terminology definitions. The FTQ spec now states that its
+terminology is aligned with the BAC spec rather than independently defining
+the same concepts.
+
+### 10.6 Kimi: `popHead()` failure case leaves stale FT at head
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** When `popHead()` fails because `bpuHistory` is not null,
+the stale FT remains at the head. Consider hardware optimization.
+
+**Validation against C++ code:** In gem5, `popHead()` at
+[ftq.cc:237-246](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L237-L246) sets
+`ftqStatus[tid] = Invalid` and returns `false` without removing the entry.
+The stale entry is later cleared by the squash path. This is correct behavior
+— the BPU must process the history before the entry can be removed.
+
+**Change:** Added a "HW optimization" note to Failure Case 1 in Section 2.3.2,
+describing how this failure case can be made structurally impossible in
+hardware by ensuring the BPU always detaches history from the head entry
+before Fetch attempts `popHead()`. The failure path should still be
+implemented as a safety mechanism, but the common-case path avoids the
+recovery latency.
+
+### 10.7 Kimi: `unique_ptr<PCStateBase>` needs fixed-width encoding for hardware
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The FTQ entry structure uses `unique_ptr<PCStateBase>` which
+needs fixed-width encoding for hardware implementation.
+
+**Validation against C++ code:** The `FetchTarget` class uses
+`unique_ptr<PCStateBase>` for `startPC`, `endPC`, and `predPC`
+([ftq.hh:90-97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L90-L97)). These are
+polymorphic types that cannot be directly stored in fixed-width SRAM. The spec
+already listed "PCStateWidth" as the HW width but did not explain the encoding.
+
+**Change:** Added a "Fixed-width encoding for PCStateBase fields" note in
+Section 2.1 after the entry structure table, explaining the encoding strategy
+for hardware (fixed-width `PCStateWidth`-bit values per Section 5.5 of the
+parent spec), handling of the `nullptr` state for `end_pc` (dedicated valid
+bit or `MaxAddr` sentinel), and ISA-specific considerations.
