@@ -55,7 +55,7 @@ for each valid slot i in 0..(MaxWidth × MaxDestRegs - 1):
 - **Caller:** Rename stage, once per destination register per instruction.
 - **Vectorization:** The interface has `MaxWidth × MaxDestRegs` allocation slots, indexed by `(inst_idx, dest_idx)` where `inst_idx ∈ [0, MaxWidth)` and `dest_idx ∈ [0, MaxDestRegs)`. Each slot carries an independent valid bit and register class. This supports the worst case where all `MaxWidth` instructions renamed in a cycle each have `MaxDestRegs` destination registers.
 - **Latency:** Combinational — the allocated register ID is available in the same cycle as the request.
-- **Empty condition:** If the requested class's queue is empty, `fl_alloc_resp_valid[i]` is deasserted for that slot and no register is popped. Additionally, the per-class status signals `fl_alloc_empty[NumRegClasses]` are always valid and indicate which classes have empty free lists. Rename must check these signals as part of its `canRename()` decision before issuing allocation requests.
+- **Empty condition:** If the requested class's queue is empty, `fl_alloc_resp_valid[i]` is deasserted for that slot and no register is popped. The corresponding `fl_alloc_resp_phys_reg[i]` value is **undefined** — Rename must not consume it. In gem5, `SimpleFreeList::getReg()` at [free_list.hh:97](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L97) asserts `!freeRegs.empty()` and panics on empty; the hardware interface provides a graceful alternative via the valid/invalid handshake. Additionally, the per-class status signals `fl_alloc_empty[NumRegClasses]` are always valid and indicate which classes have empty free lists. Rename must check these signals as part of its `canRename()` decision before issuing allocation requests.
 - **Per-class FIFO read ports:** In the worst case, all `MaxWidth × MaxDestRegs` slots may target the same class queue, requiring `MaxWidth × MaxDestRegs` read ports. A practical hardware implementation may limit per-class read ports to `MaxDestRegs` (sufficient for a single instruction's destinations in one class) and serialize across instructions, or use a multi-ported FIFO design.
 
 ### 2.3 Reclamation — `addReg(phys_reg)`
@@ -125,7 +125,8 @@ The three phases are:
 - The ROB walk completes (`rob_squash_walk_done` asserted).
 - `bc_rob_squashing[tid]` is deasserted.
 - Commit clears its internal `squash_in_progress[tid]` flag.
-- Commit drains the `freeingInProgress[tid]` buffer, issuing `cmt_fl_free_req_valid` / `cmt_fl_free_phys_reg` for each entry via the vectorized reclamation interface. Drain uses reclamation ports not consumed by commit-time frees in that cycle, at a rate of up to `MaxWidth × MaxDestRegs` entries per cycle (the full vectorized interface bandwidth). Bulk reclaim is a **multi-cycle iteration**: the `freeingInProgress` buffer is drained over `D = ⌈entries / available_ports_per_cycle⌉` cycles, where `available_ports_per_cycle = MaxWidth × MaxDestRegs − commit_time_frees_this_cycle`. This is not a single-cycle snapshot — each cycle pops up to `available_ports_per_cycle` entries from the buffer head and pushes them into the per-class FreeList FIFOs. The drain continues every cycle until the buffer is empty.
+- **Ownership handoff:** At this point, ownership of `freeingInProgress[tid]` transfers from Rename (which populated it during Phase 2) to Commit (which will drain it in Phase 3). Rename must not write to `freeingInProgress[tid]` after `rob_squash_walk_done` is asserted; Commit must not drain before `rob_squash_walk_done` is asserted. This handoff is naturally enforced by the three-phase protocol: Phase 2 ends when the walk completes, and Phase 3 begins immediately after.
+- Commit drains the `freeingInProgress[tid]` buffer, issuing `cmt_fl_free_req_valid` / `cmt_fl_free_phys_reg` for each entry via the vectorized reclamation interface. Drain uses reclamation ports not consumed by commit-time frees in that cycle, at a rate of up to `MaxWidth × MaxDestRegs` entries per cycle (the full vectorized interface bandwidth). Bulk reclaim is a **multi-cycle iteration**: the `freeingInProgress` buffer is drained over `D = ⌈entries / available_ports_per_cycle⌉` cycles, where `available_ports_per_cycle = MaxWidth × MaxDestRegs − commit_time_frees_this_cycle`. This is not a single-cycle snapshot — each cycle pops up to `available_ports_per_cycle` entries from the buffer head and pushes them into the per-class FreeList FIFOs. **Drain is attempted every cycle** when `!squash_in_progress[tid]` and `freeingInProgress[tid]` is not empty — it is not gated by the absence of commit-time frees. In cycles where commit-time frees consume all ports, FIP drain is deferred to the next cycle, but drain resumes as soon as any port is available.
 - The registers are now safely returned to the FreeList — no in-flight instruction can reference them.
 
 **Drain condition:** Commit drains when `!squash_in_progress[tid]` (an internal flag set when initiating a squash, cleared when the ROB walk completes). This avoids a circular dependency where Commit would read its own `robSquashing` output from the backward bus.
@@ -219,7 +220,7 @@ The FreeList operates in an SMT (Simultaneous Multithreading) context with the f
 
 ### 2.10 Reclamation Port Arbitration
 
-The `cmt_fl_free_req_*` vectorized interface has `MaxWidth × MaxDestRegs` slots shared between two reclamation sources: commit-time frees and `freeingInProgress` drain. Both sources originate from Commit and are multiplexed by Commit before driving the FreeList interface. This section defines the arbitration policy and behavior when both sources contend for ports.
+The `cmt_fl_free_req_*` vectorized interface has `MaxWidth × MaxDestRegs` slots shared between two reclamation sources: commit-time frees and `freeingInProgress` drain. Both sources originate from Commit and are multiplexed by Commit before driving the FreeList interface. This section defines the arbitration policy and behavior when both sources contend for ports. **Note:** The arbitration logic described here is implemented in Commit, not in the FreeList. The FreeList unconditionally accepts all valid `cmt_fl_free_req_*` slots — it performs no arbitration. This section is included in the FreeList block spec because the arbitration policy determines the effective bandwidth available at the FreeList's reclamation interface.
 
 #### 2.10.1 Arbitration Policy
 
@@ -257,6 +258,8 @@ In a cycle where no instructions commit (e.g., during squash recovery when the p
 - **Commit-time frees never stall.** If all `MaxWidth × MaxDestRegs` slots are consumed by commit-time frees (worst case: `commitWidth` instructions × `MaxDestRegs` destinations each), `freeingInProgress` drain is deferred to subsequent cycles. This is safe because `freeingInProgress` entries do not need immediate reclamation — they can wait.
 - **`freeingInProgress` drain naturally rate-limits.** When few ports are available, drain completes over multiple cycles. The drain time is bounded by the formula in Section 4.4.
 - **If `freeingInProgress` is not empty and `!squash_in_progress[tid]`, drain is attempted every cycle** until the buffer is empty. There is no stall condition for the drain — it is fire-and-forget into the FreeList via the `cmt_fl_free_req_*` interface.
+
+- **FIP write bandwidth vs. drain bandwidth:** The `cmt_fip_write_*` interface has `SquashWidth × MaxDestRegs` write ports (matching the ROB squash walk bandwidth), while the `cmt_fl_free_req_*` drain interface has `MaxWidth × MaxDestRegs` ports. When `SquashWidth > MaxWidth`, the FIP write bandwidth exceeds the drain bandwidth, creating a backlog during Phase 2 that must be absorbed by the FIP buffer depth. The buffer depth formula `FreeInProgressBufDepth = ROBSize × MaxDestRegs` (worst case) already accounts for a full ROB squash, so this bandwidth mismatch does not cause overflow. However, the drain duration `D` may be longer when the buffer fills faster than it drains.
 
 #### 2.10.4 SMT Interactions
 
@@ -316,6 +319,8 @@ checkpoint_restore_freelist(freeList, slot):
 ```
 
 This is combinational — pointer restoration takes one cycle.
+
+**Rename stall requirement:** Rename must be stalled during checkpoint restore to prevent inconsistent FIFO state. If Rename were to allocate registers (pop from the FIFO) while the head/tail/count pointers are being restored, the FIFO would be in an undefined intermediate state. In practice, checkpoint restore is always initiated during squash recovery, which already stalls Rename. The `fl_ckpt_restore_done` signal informs Rename when it is safe to resume.
 
 #### 2.11.3 Data Integrity Requirement
 
@@ -390,6 +395,8 @@ All interfaces are defined in the parent spec. This section consolidates and ann
 
 These status signals correspond to gem5's `UnifiedFreeList::hasFreeRegs(RegClassType)` at [free_list.hh:180](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L180) and `SimpleFreeList::hasFreeRegs()` at [free_list.hh:107](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L107). In gem5, Rename calls `freeList->hasFreeRegs()` at [rename.cc:1356](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1356) via `readFreeEntries()` to determine whether it can rename instructions.
 
+**Relationship to `canRename()` / `canRenameBundle()`:** The `fl_alloc_empty[c]` signals are the per-class components of the rename availability check. `canRename()` computes `AND(!fl_alloc_empty[c] for all c)` — a simple per-class OR-reduction of the empty flags. The more detailed `canRenameBundle()` check sums per-class register demands across the current rename bundle and compares against `rmap_free_entries[]` (which reflects the per-class free count, not just the empty flag). The `fl_alloc_empty[]` signals provide the fast pre-check; `rmap_free_entries[]` provides the precise count for bundle-level admission control.
+
 #### 3.1.4 gem5 Function Call Mapping
 
 - **Allocation:** `freeList->getReg(reg_class)` → returns `phys_reg`
@@ -420,6 +427,8 @@ This interface defines how Rename populates the `freeingInProgress` buffer durin
 No explicit register class signal is needed — the FreeList derives the target per-class queue from `cmt_fl_free_phys_reg[j].classValue()`.
 
 No response channel exists from FreeList back to Commit. Reclamation is a fire-and-forget operation: the FreeList unconditionally accepts all valid free requests. This corrects the top-level spec's erroneous claim (Section 3.3.14) that "The FreeList → Commit response uses the same `fl_alloc_resp_valid` channel" — that channel is exclusively for the FreeList → Rename allocation response.
+
+**Interface width justification:** The `cmt_fl_free_req_*` interface is `MaxWidth × MaxDestRegs` slots wide, matching the allocation interface width. Although Commit typically processes fewer instructions per cycle than Rename (commit bandwidth may be less than rename bandwidth), the full width is necessary because: (1) when no instructions commit, all ports are available for `freeingInProgress` drain, and the drain rate should match the allocation rate to avoid FIP buffer accumulation; (2) the worst-case commit scenario (all `commitWidth` instructions committing with `MaxDestRegs` destinations each) requires the full width. A narrower commit-width interface would throttle FIP drain and increase squash recovery latency.
 
 #### 3.3.2 gem5 Function Call Mapping
 
@@ -483,6 +492,8 @@ These signals are asserted simultaneously with the RenameMap checkpoint signals 
 
 **Reclamation is combinational in cycle N, visible to Rename allocation in cycle N+1.**
 
+**One-cycle allocation-reclamation gap:** When Commit frees a register in cycle N, the register is not available for Rename allocation until cycle N+1. This creates a one-cycle window where `canRename()` may fail even though registers are being freed in the same cycle, potentially causing unnecessary stalls. In gem5, `addReg()` and `getReg()` are called within the same `tick()` cycle, so software does not have this gap. A hardware implementation may add a **combinational bypass path** from Commit's reclamation output to FreeList's allocation input, making freed registers available for same-cycle allocation. This bypass requires: (1) the `cmt_fl_free_phys_reg[]` values to be multiplexed into the `fl_alloc_resp_phys_reg[]` response when a matching class is requested, and (2) the `fl_alloc_empty[]` flags to account for in-flight frees. The bypass is a performance optimization, not a correctness requirement — the one-cycle delay is safe but may reduce throughput in high-pressure register scenarios.
+
 ### 4.3 `freeingInProgress` Write Path (Rename → Commit)
 
 | Event | Cycle | Notes |
@@ -500,6 +511,7 @@ These signals are asserted simultaneously with the RenameMap checkpoint signals 
 | ROB squash walk completes (`rob_squash_walk_done`) | N | Walk phase ends |
 | `bc_rob_squashing[tid]` deasserted | N or N+1 | Commit clears internal squash flag |
 | Drain begins: Commit pops `freeingInProgress[tid]` entries | N+1 | Issue `cmt_fl_free_req_*` for each entry, using ports not consumed by commit-time frees |
+| Drain cadence | **Every cycle** when `!squash_in_progress[tid]` and `freeingInProgress[tid]` is not empty | Drain is not gated by the absence of commit-time frees — it proceeds every cycle using whatever ports remain after commit-time frees are serviced |
 | Drain rate | Up to `MaxWidth × MaxDestRegs` entries per cycle (minus commit-time frees in that cycle) | In gem5, all entries are drained in a single pass ([rename.cc:1371-1377](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1371-L1377)). This spec limits drain to available reclamation port bandwidth per cycle. |
 | All entries drained | N+1+D where D = ⌈entries / available_ports_per_cycle⌉ | Worst case: full ROB squash, `ROBSize × MaxDestRegs` entries |
 
@@ -606,6 +618,8 @@ freeingInProgress[MaxThreads]:
 | `NumCheckpoints` | Number of checkpoint slots for rename map + FreeList state | 8–16 | Parent spec Section 5.1; must be ≥ maximum number of in-flight branches |
 | `MaxPushesBetweenCheckpoints` | Maximum number of `addReg()` pushes between two consecutive checkpoints | `SquashCheckpointInterval × MaxDestRegs` | Derived; determines FIFO circular buffer oversizing for checkpoint data integrity (Section 2.11.3) |
 
+**Derivation of `MaxPushesBetweenCheckpoints`:** Between two consecutive checkpoints (separated by `SquashCheckpointInterval` instructions), the maximum number of `addReg()` pushes equals the number of commit-time frees that can occur in that window. Each committing instruction can free up to `MaxDestRegs` registers (its `prevPhysReg` values), so the worst case is `SquashCheckpointInterval × MaxDestRegs` pushes. This bound is tight: if every instruction in the interval commits and each has `MaxDestRegs` destination registers with distinct `prevPhysReg` values (i.e., `newPhysReg != prevPhysReg` for all), then exactly `SquashCheckpointInterval × MaxDestRegs` entries are pushed to the FreeList. The oversized circular buffer depth `NumPhysRegs[c] + MaxPushesBetweenCheckpoints` ensures that these pushes cannot wrap the tail past the checkpoint's head position.
+
 ---
 
 ## 7. gem5 Deviations
@@ -697,3 +711,7 @@ The parent spec (Section 3.3.2) defines `fl_free_req_valid` and `fl_free_phys_re
 12. **Checkpoint data integrity:** The per-class FIFO circular buffer must be sized such that the tail pointer can never wrap past the oldest live checkpoint's head position. The recommended mechanism is an oversized circular buffer with depth `NumPhysRegs[c] + MaxPushesBetweenCheckpoints` (Section 2.11.3). Alternative mechanisms (checkpoint data copy or tail stall) are also acceptable if they guarantee that SRAM entries between the checkpointed head and tail contain correct data at restore time.
 
 13. **Atomic checkpoint save/restore:** The FreeList checkpoint save/restore must be atomic with the RenameMap checkpoint save/restore. The `fl_ckpt_save_valid` / `fl_ckpt_restore_valid` signals must be asserted simultaneously with `rmap_ckpt_save_valid` / `rmap_ckpt_restore_valid` to ensure the rename map and FreeList state are consistent at the checkpoint point.
+
+14. **Empty-class allocation undefined value:** If Rename issues an allocation request for a class whose free list is empty, `fl_alloc_resp_valid[i]` is deasserted and `fl_alloc_resp_phys_reg[i]` is undefined. Rename must not consume the undefined physical register ID. The `fl_alloc_empty[]` signals provide advance notice to prevent such requests.
+
+15. **`freeingInProgress` ownership handoff:** Rename populates `freeingInProgress[tid]` during Phase 2 (ROB squash walk). Commit drains it during Phase 3. The handoff occurs at `rob_squash_walk_done` — Rename must not write to the buffer after this signal is asserted, and Commit must not drain before it. This is naturally enforced by the three-phase protocol but must be maintained as an invariant if the protocol is modified.

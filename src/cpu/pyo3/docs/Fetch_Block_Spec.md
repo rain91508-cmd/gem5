@@ -298,6 +298,29 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
    outer loop breaks. The pipelined I-cache prefetch mechanism (Section 2.12)
    issues the next fetch buffer access on the same cycle if possible.
 
+> **Decoder hardware interface:** The instruction decoder is an ISA-specific
+> component that encapsulates pre-decode, micro-op expansion, and ROM fetch
+> logic. For hardware implementation, the decoder should be modeled with the
+> following interface:
+>
+> | Signal | Direction | Width | Description |
+> |--------|-----------|-------|-------------|
+> | `dec_bytes_in` | Input | `instSize × 8` | Raw instruction bytes from fetch buffer |
+> | `dec_bytes_valid` | Input | 1 | Input bytes are valid |
+> | `dec_pc` | Input | AddrWidth | Current PC for decoding |
+> | `dec_inst_ready` | Output | 1 | A complete instruction is decoded and available |
+> | `dec_need_more_bytes` | Output | 1 | More bytes are needed to complete the current instruction |
+> | `dec_static_inst` | Output | OpcodeWidth | Decoded static instruction / opcode |
+> | `dec_is_macroop` | Output | 1 | Decoded instruction is a macro-op |
+> | `dec_rom_microop` | Output | OpcodeWidth | ROM micro-op (valid when `isRomMicroPC` is true) |
+> | `dec_latency` | Parameter | 1 cycle | Typical: 1 cycle for fixed-width ISAs, 1–2 cycles for variable-width |
+>
+> The decoder is a sequential state machine — it accumulates bytes across
+> cycles via `moreBytes()` until `instReady()` returns true. A hardware
+> implementation should model the decoder as a pipeline stage with internal
+> byte-accumulation state. The `instSize` parameter determines the byte-width
+> of each feed operation.
+
 ### 2.5 DynInst Creation (`buildInst`)
 
 Each decoded instruction is wrapped in a `DynInst` via `buildInst()`
@@ -343,6 +366,16 @@ The function performs the following:
    statistics.
 
 The resulting `DynInst` carries the fields listed in Section 3.3.
+
+> **HW allocation mechanism:** In gem5, `DynInst` objects are dynamically
+> allocated via `new`. A hardware implementation should replace this with a
+> **fixed-size instruction buffer pool** with free-list allocation. The pool
+> size must be at least `fetchQueueSize × numThreads + MaxWidth` entries to
+> accommodate the fetchQueue capacity plus the current cycle's output. Each
+> pool entry is a fixed-width struct containing all fields from Section 3.3.
+> Allocation is a free-list head pop (combinational); deallocation (on squash
+> or commit) is a free-list push. The free-list must be per-thread or
+> globally shared with a credit-based allocation scheme.
 
 ### 2.6 Sequence Number Assignment
 
@@ -601,26 +634,70 @@ different path:
 1. **ROM micro-op extraction**: Instead of decoding from the fetch buffer,
    micro-ops are fetched via `dec_ptr->fetchRomMicroop(this_pc.microPC(),
    curMacroop)`. This bypasses the I-cache and decoder entirely for the ROM
-   sequence.
+   sequence. The `curMacroop` parameter provides the parent macro-op context
+   to the ROM fetch, enabling the ROM micro-op to reference the original
+   instruction's operands.
 
 2. **`inRom` flag**: The `inRom` boolean is evaluated at the start of each
    outer loop iteration from `isRomMicroPC(this_pc.microPC())`. When `inRom`
    is true:
    - The `needMem` check (whether to fetch bytes from the I-cache) is
-     suppressed — ROM micro-ops do not require instruction bytes.
+     suppressed — ROM micro-ops do not require instruction bytes
+     (`needMem = !inRom && !curMacroop && !dec_ptr->instReady()` at
+     [fetch.cc:1213](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1213)).
    - The `fetchBufferValid` / `fetchBufferPC` comparison is skipped.
    - The I-cache access guard in `fetch()` (`!inRom && !macroop[tid]`) ensures
      no I-cache request is issued while executing from ROM.
+   - The inner `do` loop's decode-from-buffer path (`!(curMacroop || inRom)`)
+     is skipped; instead, the ROM extraction path is taken unconditionally.
 
-3. **ROM exit**: When the PC advances past the ROM sequence (the micro-op
-   PC is no longer a ROM micro-op address), `inRom` becomes false and normal
-   fetch buffer / I-cache operation resumes. The `newMacro` flag (Section
-   2.15) handles the transition by recalculating `fetchAddr` and `blkOffset`
-   from the new PC.
+3. **ROM sequence lifecycle**: A ROM sequence is entered when a decoded
+   macro-op's micro-PC points to a ROM address. The lifecycle proceeds as
+   follows:
 
-4. **Pipelined access suppression**: Pipelined I-cache prefetches are
-   suppressed while `inRom` is true (checked in `pipelineIcacheAccesses()`
-   and in the `issuePipelinedIfetch` guard).
+   | Phase | Condition | Action |
+   |-------|-----------|--------|
+   | **Entry** | `isRomMicroPC(this_pc.microPC())` true after macro-op decode | `inRom = true`; fetch loop takes ROM path |
+   | **Iteration** | `inRom` true, not last micro-op | Extract micro-op via `fetchRomMicroop()`, build `DynInst`, advance micro-PC via `staticInst->advancePC()` (handled by `bac->updatePC()`) |
+   | **Exit** | `staticInst->isLastMicroop()` true, or PC advances to non-ROM address | `newMacro = true`; `fetchAddr` and `blkOffset` recalculated from new PC; `curMacroop` cleared; `inRom` re-evaluated to `false` |
+   | **Post-exit** | `inRom = false`, `newMacro = true` | Normal I-cache access resumes; `fetchAddr` may point to a different cache block, triggering a new I-cache request |
+
+   The `inRom` flag is re-evaluated at three points in the fetch loop:
+   - At the start of the outer `while` loop iteration
+     ([fetch.cc:1095](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1095)).
+   - After `this_pc` is updated from `next_pc` inside the inner `do` loop
+     ([fetch.cc:1306](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1306)).
+   - At the end of the outer loop, before the next iteration
+     ([fetch.cc:1358](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1358)).
+
+4. **ROM exit and `newMacro` interaction**: When the last ROM micro-op is
+   extracted, `staticInst->isLastMicroop()` sets `newMacro = true`. The
+   `newMacro` handling (Section 2.15) then recalculates `fetchAddr` and
+   `blkOffset` from the new PC and clears `curMacroop`. This transition is
+   **uniform** — `newMacro` handles ROM exit the same way it handles macro-op
+   exit. There is no special precedence between `inRom` and `newMacro`;
+   `newMacro` always drives the transition when set, regardless of whether
+   the sequence was from ROM or from a macro-op. After `newMacro` processing,
+   `inRom` is re-evaluated from the updated `this_pc.microPC()`, which will
+   be `false` for a normal post-ROM PC.
+
+5. **Pipelined access suppression**: Pipelined I-cache prefetches are
+   suppressed while `inRom` is true. The `pipelineIcacheAccesses()` function
+   checks `isRomMicroPC(this_pc.microPC())` at
+   [fetch.cc:1583](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1583) and
+   returns immediately if true. The `issuePipelinedIfetch` guard in `tick()`
+   also suppresses prefetches for threads in `IcacheWaitResponse`, `ItlbWait`,
+   `FtqWait`, `IcacheWaitRetry`, or `QuiescePending` states, or with a
+   pending macro-op or ROM micro-PC.
+
+> **HW Design Note:** The micro-op ROM is a read-only structure (typically a
+> small SRAM or hardwired logic) that maps a micro-op PC to a pre-encoded
+> micro-op. A hardware implementation should model the ROM as a synchronous
+> read with 1-cycle latency (or combinational read if timing permits). The
+> ROM address is `this_pc.microPC()`; the ROM data output is the decoded
+> `StaticInst` equivalent. The ROM size is ISA-dependent (x86 typically has
+> 64–256 entries). The `isRomMicroPC()` check is a simple range comparison
+> on the micro-PC field.
 
 ### 2.15 `newMacro` Flag and Macroop Transition Logic
 
@@ -656,6 +733,22 @@ is also reset to 0 (the instruction was fully decoded from the current
 decoder state). When `newMacro` is false and the instruction **is** a
 macro-op, `pcOffset` and `blkOffset` are preserved for the next micro-op
 iteration.
+
+> **`newMacro` and `inRom` interaction:** The `newMacro` flag is set from
+> two sources when `curMacroop || inRom` is true:
+> 1. `staticInst->isLastMicroop()` — set when the current micro-op is the
+>    last in its sequence (applies to both ROM and non-ROM macro-ops).
+> 2. `this_pc.instAddr() != next_pc->instAddr()` — set when the PC jumps to
+>    a different instruction address (e.g., branch taken, or ROM sequence
+>    exits to a new instruction).
+>
+> When `inRom` is true and `newMacro` becomes true (last ROM micro-op), the
+> `newMacro` handling executes uniformly: `fetchAddr` is recalculated from the
+> new PC, `blkOffset` is recalculated, `pcOffset` is reset, and `curMacroop`
+> is cleared. After this, `inRom` is re-evaluated from the updated
+> `this_pc.microPC()`, which will be `false` for a normal post-ROM PC. There
+> is no special precedence — `newMacro` always drives the transition
+> regardless of whether the sequence was from ROM or a macro-op.
 
 ### 2.16 `curFT` Lifecycle in the Fetch Loop
 
@@ -712,6 +805,17 @@ The relationship: `fetchAddr = (this_pc.instAddr() + pcOffset) & pc_mask`.
 This computes the actual memory address from which to fetch the next chunk of
 instruction bytes, accounting for any partial decode from the previous cycle.
 
+> **Variable-width ISA note:** For variable-width ISAs (e.g., x86), a single
+> instruction may span multiple `instSize` chunks. In this case, `pcOffset`
+> accumulates across successive `needMoreBytes()` iterations: each iteration
+> adds `instSize` to `pcOffset`, advancing the byte-feeding position within
+> the current instruction. `pcOffset` thus represents the total number of
+> bytes fed to the decoder beyond the instruction's start address. When the
+> instruction is finally complete (`instReady()` returns true), `pcOffset` is
+> reset to 0 (for non-macro-ops) or preserved (for macro-op continuations).
+> The key invariant is: `this_pc.instAddr() + pcOffset` always points to the
+> next byte the decoder has not yet consumed for the current instruction.
+
 ### 2.18 `blkOffset` and `numInsts` Calculations
 
 Two key variables index into the fetch buffer:
@@ -735,6 +839,21 @@ Bytes are copied from the fetch buffer at offset `blkOffset * instSize`:
 ```
 memcpy(dec_ptr->moreBytesPtr(), fetchBuffer[tid] + blkOffset * instSize, instSize)
 ```
+
+> **Alignment invariant:** The `blkOffset` calculation
+> `(fetchAddr - fetchBufferPC[tid]) / instSize` assumes that
+> `fetchAddr >= fetchBufferPC[tid]` and that the difference is a multiple of
+> `instSize`. This invariant holds because: (1) `fetchBufferPC[tid]` is
+> aligned to `fetchBufferAlignPC()` (a `fetchBufferSize` boundary), which is
+> always a multiple of `instSize`; (2) `fetchAddr` is derived from
+> `(this_pc.instAddr() + pcOffset) & pc_mask`, where `pcOffset` is always a
+> multiple of `instSize` (incremented by `instSize` each iteration). For
+> hardware implementation, if `instSize` is a power of 2 (which is true for
+> all current gem5 ISA configurations — x86 uses `instSize = 1`, ARM/RISC-V
+> use `instSize = 4`), the division reduces to a right-shift. If a
+> non-power-of-2 `instSize` is needed, `blkOffset` should be maintained
+> incrementally (incrementing by 1 each iteration) rather than recalculated
+> from the address difference.
 
 ### 2.19 Drain Stall Mechanism
 
@@ -855,6 +974,16 @@ spec Section 3.4 for the full signal table and handshake protocol.
 
 *(Replaces gem5 `TimeBuffer<FetchStruct>`)*
 
+**Timing classification: Registered (1-cycle pipeline register).** In gem5,
+this interface uses `TimeBuffer<FetchStruct>` with a default 1-cycle delay
+(`fetchToDecodeDelay`). Fetch writes instructions into `toDecode` at the end
+of `tick()` (step 8); Decode reads them from the TimeBuffer in the next
+cycle. The `fetchQueue` FIFO acts as a staging buffer — instructions are
+enqueued by `buildInst()` during the fetch loop and drained into the
+TimeBuffer at the end of the cycle. A hardware implementation should model
+this as a registered pipeline stage: Fetch writes to the register at the
+end of cycle N, Decode reads from it at the start of cycle N+1.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
@@ -973,6 +1102,17 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > The `fetchBuffer[tid]` is per-thread; each thread has its own independent
 > buffer of `fetchBufferSize` bytes.
 
+> **Retry timing:** When the I-cache asserts `icache_resp_retry`, Fetch
+> re-sends the saved `retryPkt` **in the same cycle** that the retry signal
+> arrives. In gem5, `recvReqRetry()` calls `sendTimingReq()` immediately
+> ([fetch.cc:530-540](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L530-L540)).
+> If the re-send succeeds, `cacheBlocked` is cleared and the thread
+> transitions to `IcacheWaitResponse`. If the re-send fails again (another
+> NACK), `retryPkt` is updated and `cacheBlocked` remains set. A hardware
+> implementation should use a same-cycle retry path: the retry signal
+> arrives, the request is re-driven on the same cycle, and the I-cache
+> accepts or NACKs in the same cycle.
+
 ### 3.6 Backward Bus Signals Consumed by Fetch
 
 Fetch reads the following signals from the backward time buffer. Signal
@@ -1064,6 +1204,45 @@ management when a branch instruction was **not detected by the BTB**
 
 ### 4.1 I-Cache Hit/Miss Latency
 
+### 4.1a Fetch Stage Pipeline Diagram
+
+The Fetch stage's per-cycle operation can be decomposed into the following
+sub-operations with their timing relationships:
+
+```
+Cycle N (tick):
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ Phase 1: Signal Processing (checkSignalsAndUpdate)             │
+  │   - Read backward bus signals (squash, trap, block/unblock)    │
+  │   - Update fetchStatus[tid] based on signals                   │
+  │   - Process drain stall (same-cycle from Commit)               │
+  ├─────────────────────────────────────────────────────────────────┤
+  │ Phase 2: Fetch Execution (fetch)                               │
+  │   - IcacheAccessComplete → Running transition                  │
+  │   - FTQ head read / range check (decoupled mode)              │
+  │   - I-cache access guard check                                 │
+  │   - Inner instruction extraction loop:                         │
+  │     • Decoder byte feeding (from fetchBuffer)                  │
+  │     • Decode / micro-op extraction / ROM fetch                 │
+  │     • buildInst() → fetchQueue enqueue                         │
+  │     • bac->updatePC() (combinational, within Fetch boundary)   │
+  │     • FTQ popHead() on target exhaustion                       │
+  ├─────────────────────────────────────────────────────────────────┤
+  │ Phase 3: Pipeline Prefetch (pipelineIcacheAccesses)            │
+  │   - Issue next I-cache request if fetch buffer boundary crossed│
+  ├─────────────────────────────────────────────────────────────────┤
+  │ Phase 4: Output Drain                                          │
+  │   - Drain fetchQueue → toDecode TimeBuffer (up to decodeWidth) │
+  │   - Round-robin across active, non-stalled threads             │
+  └─────────────────────────────────────────────────────────────────┘
+
+I-Cache Access Pipeline (multi-cycle):
+  Cycle N:   ITLB translate (1 cycle hit, variable miss)
+  Cycle N+K: I-cache request sent (post-translation)
+  Cycle N+K+L: processCacheCompletion() → fetchBuffer populated
+  Cycle N+K+L+1: IcacheAccessComplete → Running → instruction extraction
+```
+
 | Event | Latency | Notes |
 |-------|---------|-------|
 | I-cache hit | 1–3 cycles | Depends on cache configuration (L1I hit latency). Fetch transitions: `Running` → `IcacheWaitResponse` → `IcacheAccessComplete` → `Running`. |
@@ -1087,6 +1266,7 @@ management when a branch instruction was **not detected by the BTB**
 | Drain policy | Round-robin across active, non-stalled threads | Random starting thread each cycle (fairness). |
 | Backpressure | `decodeBlock[tid]` / `decodeUnblock[tid]` | When Decode's skid buffer is full, it signals block; unblock arrives when the skid buffer drains. |
 | Minimum buffer depth | `2 × MaxWidth` entries per thread | Recommended to absorb decode stalls without stalling fetch. |
+| Pipeline register delay | 1 cycle (`fetchToDecodeDelay`) | Fetch writes to TimeBuffer at end of cycle N; Decode reads at start of cycle N+1. This is a **registered** pipeline stage — the `fetchQueue` FIFO decouples fetch timing from decode timing, but the TimeBuffer crossing adds 1 cycle of latency. |
 
 ### 4.4 Pipelined I-Cache Prefetch
 
@@ -1116,6 +1296,12 @@ require a macro-op continuation or ROM execution.
 Fetch consumes backward bus signals from multiple sources with different
 delivery delays. The table below classifies each signal by its source stage
 and the pipeline register delay from the source to Fetch's read point.
+
+**Forward Pipeline Register (Fetch → Decode):**
+
+| Interface | Delay Parameter | Default | Classification | Notes |
+|-----------|----------------|---------|----------------|-------|
+| `fetch_to_decode` | `fetchToDecodeDelay` | 1 cycle | **Registered** | Fetch writes to `toDecode` TimeBuffer at end of `tick()`; Decode reads next cycle. The `fetchQueue` FIFO decouples fetch timing from decode timing, but the TimeBuffer crossing adds 1 cycle of latency. |
 
 **Commit → Fetch** (consumed in `checkSignalsAndUpdate()`, [fetch.cc:932-962](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L932-L962)):
 
@@ -1288,7 +1474,7 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
-| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. |
+| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
@@ -1372,3 +1558,5 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `drainStall()` | Same-cycle CPU-internal call (no TimeBuffer delay). | Model as same-cycle wire from Commit to Fetch, bypassing the pipeline register. |
 | `wakeFromQuiesce()` | Hardcodes thread 0. | Must be extended for SMT; current implementation only wakes thread 0. |
 | `interruptPending` | Only read in `FullSystem` mode. | Gate with FullSystem flag; ignore in non-FullSystem configurations. |
+| Stale I-cache response detection | `processCacheCompletion()` checks `fetchStatus[tid] == IcacheWaitResponse` AND `pkt->req == memReq[tid]` before accepting. If either fails, the response is silently discarded. | Hardware must implement equivalent stale-response detection: compare the response's request ID against the outstanding request register, and verify the thread is still in `IcacheWaitResponse`. This prevents stale responses (from squashed or superseded requests) from corrupting the fetch buffer. |
+| `FinishTranslationEvent` | gem5 uses a scheduled `Event` to defer fault injection when the fetchQueue is full. | Mapped to a per-thread `fault_pending_valid` register + `fault_pending_data` register with one-cycle retry logic (see Section 2.3 HW Mechanism). This is a structural deviation from gem5's event-queue model and should be listed here for completeness. |

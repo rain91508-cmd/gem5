@@ -98,6 +98,8 @@ unitBusy[0..numFU-1] : bool
 
 **Critical invariant:** `unitBusy[fu_idx]` must be `true` when `freeUnitNextCycle(fu_idx)` is called. The assertion `assert(unitBusy[fu_idx])` enforces this.
 
+**Same-cycle visibility:** An FU freed via `freeUnitNextCycle(fu_idx)` remains visible as **busy** to `getUnit()` for the rest of the current cycle. The `unitBusy[fu_idx]` bit is not cleared until `processFreeUnits()` runs at the end of the cycle. Therefore, the freed FU is **not** available for re-allocation until the next cycle. This is a critical timing property: in cycle N, `freeUnitNextCycle(fu_idx)` adds the FU to `unitsToBeFreed`; at the end of cycle N, `processFreeUnits()` clears `unitBusy[fu_idx]`; in cycle N+1, `getUnit()` can find this FU free.
+
 ### 2.4 Pipelined vs Non-Pipelined FUs
 
 The `pipelined` property exists at two levels with distinct semantics:
@@ -113,7 +115,7 @@ The `pipelined` property exists at two levels with distinct semantics:
 | Occupancy duration | 1 cycle (busy in issue cycle, free next cycle) | `opLatency` cycles (busy from issue until completion) |
 | Throughput | 1 op/cycle (after pipeline fills) | 1 op / `opLatency` cycles |
 
-> **Pipelined FU occupancy:** The "1 cycle" occupancy for pipelined FUs refers to the **busy duration** (how long `unitBusy[fu_idx]` remains true), not the operation latency. A pipelined FU with `opLatency = 3` is busy for only 1 cycle (freed at issue via `freeUnitNextCycle()`), but the operation still takes 3 cycles to produce its result. The FU can accept a new operation every cycle because it is internally pipelined — each stage processes a different operation.
+> **Pipelined FU occupancy:** The "1 cycle" occupancy for pipelined FUs refers to the **busy duration** (how long `unitBusy[fu_idx]` remains true), not the operation latency. A pipelined FU with `opLatency = 3` is busy for only 1 cycle (freed at issue via `freeUnitNextCycle()`), but the operation still takes 3 cycles to produce its result. The FU can accept a new operation every cycle because it is internally pipelined — each stage processes a different operation. Note that the "1 cycle" busy duration means the FU is busy in the issue cycle and freed at end-of-cycle via `processFreeUnits()`; the FU becomes available for re-allocation in the cycle after issue (see Section 2.3 same-cycle visibility rule).
 
 **Example:** A pipelined integer ALU with `opLatency = 1` can accept a new instruction every cycle. A non-pipelined divider with `opLatency = 12` blocks the FU for 12 cycles.
 
@@ -140,6 +142,17 @@ completionSeqNum[FU_idx]  : SeqNum    // Sequence number of the instruction usin
 > **"N + opLatency - 1" clarification:** Cycle `N + opLatency - 1` is simultaneously the cycle where the result is **available for forwarding** to dependent instructions and the cycle of the **first `fu_complete_valid` assertion**. These are not separate events — the completion counter reaching 0 is the single event that both makes the result available and drives the `fu_complete_valid` output. For non-pipelined FUs, the result is produced by the FU's internal execution pipeline at this cycle boundary; for pipelined FUs freed at issue, the result was already available earlier (the `fu_complete_valid` for pipelined FUs is a formality to notify the IQ of completion for wakeup purposes). In all cases, the IQ may use the result in cycle `N + opLatency - 1` or later.
 
 > **gem5 scheduling note:** In gem5, the FUCompletion event is scheduled at `cpu->clockEdge(Cycles(op_latency - 1))` ([inst_queue.cc:962-963](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L962)), which is `(op_latency - 1)` cycles after the current edge. This means the event fires at the **beginning** of cycle `N + op_latency - 1`, effectively `op_latency - 1` cycles after issue. In hardware, the counter starts at `op_latency - 1` and fires when it reaches 0, matching this timing.
+
+**Completion counter timing examples:**
+
+| Cycle | 1-cycle op (`opLatency=1`, counter=0) | 3-cycle op (`opLatency=3`, counter=2) | 12-cycle op (`opLatency=12`, counter=11) |
+|-------|---------------------------------------|---------------------------------------|------------------------------------------|
+| N (issue) | Counter loaded: 0 → fires immediately | Counter loaded: 2 | Counter loaded: 11 |
+| N+1 | — (already complete) | Counter: 1 | Counter: 10 |
+| N+2 | — | Counter: 0 → `fu_complete_valid` | Counter: 9 |
+| N+11 | — | — | Counter: 0 → `fu_complete_valid` |
+
+For 1-cycle operations, the counter starts at 0 and fires in the same cycle as issue. No `FUCompletion` event is created in gem5 for these — the instruction is placed directly in `instsToExecute`. In hardware, the FUPool asserts `fu_complete_valid` in the same cycle as allocation for 1-cycle ops, and the FU is freed via `freeUnitNextCycle()` at end-of-cycle.
 
 **For 1-cycle operations:** No counter is needed. The instruction is immediately placed in `instsToExecute` in the same cycle as issue, and the FU is freed via `freeUnitNextCycle()`.
 
@@ -309,6 +322,8 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section cons
 | `fu_op_latency` | `LatencyWidth` | FUPool → IQ | Combinational | Operation latency for the allocated FU's op class (`maxOpLatencies[opClass]`). Valid when allocation succeeds. |
 | `fu_op_pipelined` | 1 | FUPool → IQ | Combinational | Pool-level pipelined flag for the op class (`pipelined[opClass]`). Valid when allocation succeeds. The IQ uses this flag to determine `fu_complete_free_fu` semantics — see Section 2.8. |
 
+> **Design consideration — per-FU latency reporting:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. An optional `fu_actual_latency` signal could report the per-FU, per-opClass latency from `capabilityMatrix[fu_idx][opClass].opLatency` at allocation time, allowing the IQ to schedule more accurately. This is not included in the current interface because the IQ uses `maxOpLatencies` for its `FUCompletion` event scheduling in gem5, and the FUPool internally uses the per-FU latency for its completion counter (see Section 7.6). Adding this signal would be a low-risk enhancement for implementations that can benefit from tighter scheduling.
+
 **Response encoding (mutually exclusive conditions):**
 
 | `fu_alloc_resp_valid` | `fu_alloc_no_capable` | `fu_alloc_busy` | `fu_alloc_fu_idx` | Meaning |
@@ -327,6 +342,8 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section cons
 | `fu_free_req_valid` | 1 | IQ → FUPool | Combinational | Request FU release |
 | `fu_free_fu_idx` | `FUIdxWidth` | IQ → FUPool | Combinational | Index of FU to free |
 | `fu_free_next_cycle` | 1 | IQ → FUPool | Combinational | Always `1` — frees at end of current cycle. All frees are deferred to end-of-cycle via `processFreeUnits()`. Non-pipelined FU frees are handled internally by the FUPool upon completion (indicated by `fu_complete_free_fu = 1`, see Section 2.8 and Section 3.5), not via this signal. |
+
+> **Design note on `fu_free_next_cycle`:** This signal is always `1`, making it a candidate for removal from the interface. The deferred-free behavior could instead be an implicit design invariant (all IQ-requested FU frees are deferred to end-of-cycle). It is retained here for consistency with the top-level spec (Section 3.3.7). A future revision may remove it.
 
 **When the IQ issues `fu_free_req_valid`:**
 
@@ -366,6 +383,8 @@ unitsToBeFreed ← flush()                        // Clear pending free list
 **Full squash:** For a full pipeline squash (e.g., branch mispredict where all younger instructions are squashed), `fu_squash_seqnum` is set to the squashing instruction's sequence number, and all FUs with `completionSeqNum > fu_squash_seqnum` are freed. For a complete pipeline flush, `fu_squash_seqnum` can be set to 0 to free all active FUs.
 
 **Relationship to backward bus:** The `fu_squash_valid` signal is derived from the backward bus `bc_iew_squash[tid]` signal (parent spec Section 3.2.1). The IQ translates the per-thread squash into a `fu_squash_seqnum` based on `bc_done_seqnum[tid]`, then asserts `fu_squash_valid` to the FUPool.
+
+**Squash vs. completion priority:** When both a squash (`fu_squash_valid = 1`) and a completion event (counter reaches 0) occur in the same cycle for the same FU, **squash takes priority**. The completion counter is cleared, `completionActive` is set to `false`, `unitBusy` is cleared (eager free), and `fu_complete_valid` is **not** asserted for the squashed FU. This ensures that squashed instructions never produce spurious completion signals. In hardware, this is implemented by evaluating the squash condition before the completion zero-detect in the same combinational path, or equivalently by gating `fu_complete_valid` with `!squash_match[fu_idx]`.
 
 ### 3.5 FUPool → IQ: FU Completion Output
 
@@ -466,7 +485,7 @@ Returns `pipelined[capability]` (pool-level flag). Used by IQ to determine `FUCo
 | IQ asserts `fu_squash_valid` + `fu_squash_seqnum` | N | Combinational — same cycle as backward bus |
 | FUPool clears `completionActive` and `unitBusy` for squashed FUs | N | Combinational — same cycle as squash request |
 | Squashed FUs available for re-allocation | N+1 | Freed FUs are visible to `getUnit()` next cycle |
-| `fu_complete_valid` must not be asserted for squashed FUs | N | Completion counters cleared before they can fire |
+| `fu_complete_valid` must not be asserted for squashed FUs | N | Completion counters cleared before they can fire; squash takes priority over completion in the same cycle (see Section 3.4) |
 
 **Squash is a same-cycle operation.** The FUPool clears all squashed FU state combinationally in the same cycle as the squash request. This is the eager-free policy — FU resources are released immediately rather than waiting for completion counters to elapse.
 
@@ -525,6 +544,9 @@ unitsToBeFreed : vector<int>
     List of FU indices to free at end of current cycle
     Populated by freeUnitNextCycle(), drained by processFreeUnits()
     Flushed on squash
+    Hardware implementation: use FIFO order for deterministic freeing (gem5 uses
+    LIFO back()/pop_back() but order is functionally irrelevant since all entries
+    are freed unconditionally; see Section 7.3)
 ```
 
 ### 5.4 Pool-Level Summary Arrays
@@ -552,6 +574,11 @@ In hardware, the FUPool must maintain per-FU completion counters (not present in
 completionCounter[0..numFU-1] : unsigned<LatencyWidth>
     Remaining cycles until operation completion
     Loaded with (opLatency - 1) at issue, decremented each cycle
+    Width derivation: LatencyWidth = ceil(log2(max(maxOpLatencies[c] for all c)))
+    where maxOpLatencies[c] is the pool-level maximum latency for op class c.
+    The counter must accommodate the value (max_opLatency - 1), so the width
+    is determined by the largest op latency across the entire FU pool configuration.
+    Example: if max latency is 32 cycles, LatencyWidth = ceil(log2(32)) = 5 bits.
 
 completionActive[0..numFU-1] : bool
     true while counter is counting down (FU is executing a multi-cycle op)
@@ -589,7 +616,7 @@ completionSeqNum[0..numFU-1] : unsigned<SeqNumWidth>
 | `Num_OpClasses` | Number of operation classes | ISA-dependent (gem5 ARM: ~80) | Parent spec Section 5.7; [op_class.hh](file:///home/cp/gem5/src/cpu/op_class.hh) |
 | `OpClassWidth` | Bit width of op class selector | `ceil(log2(Num_OpClasses))` | Parent spec Section 3.3.7 |
 | `FUIdxWidth` | Bit width of FU index | `ceil(log2(NumFUs))` | Parent spec Section 3.3.7 |
-| `LatencyWidth` | Bit width of operation latency counter | `ceil(log2(max(opLatency)))` — typically 4–6 bits | Parent spec Section 3.3.7 |
+| `LatencyWidth` | Bit width of operation latency counter | `ceil(log2(max(maxOpLatencies[c] for all c)))` — typically 4–6 bits. Determined by the largest op latency across the entire FU pool configuration. See Section 5.5 for derivation. | Parent spec Section 3.3.7 |
 | `IssueWidth` | Maximum instructions issued per cycle (drives parallel allocation) | 2–4 | Parent spec Section 5.7 |
 | `maxOpLatencies[c]` | Per-op-class maximum operation latency | 1–32 cycles (typical) | Derived from `FUList` configuration |
 | `pipelined[c]` | Per-op-class pool-level pipelined flag | `true` for ALUs, `false` for dividers | Derived from `FUList` configuration |
@@ -694,6 +721,8 @@ completionSeqNum[0..numFU-1] : unsigned<SeqNumWidth>
 9. **`maxOpLatencies` accuracy:** For each op class `c`, `maxOpLatencies[c]` must equal `max(FU.opLatency(c) for FU in pool where FU.supports(c))`. If this invariant is violated, the IQ's `FUCompletion` scheduling will be incorrect — either too early (data not ready) or too late (wasted cycles).
 
 10. **Pool-level pipelined flag consistency:** `pipelined[opClass]` must be `false` if any FU providing that op class is non-pipelined, and `true` only if all FUs providing that op class are pipelined. The `fu_complete_free_fu` signal is derived from this flag (Section 2.8). If this flag is incorrect, pipelined FUs may be freed at the wrong time, causing double-allocation (constraint 1 violation) or FU leaks.
+
+11. **Squash-completion priority:** When both a squash and a completion event occur in the same cycle for the same FU, squash must take priority. The completion counter must be cleared, `fu_complete_valid` must not be asserted, and the FU must be freed immediately (eager free). This prevents spurious completion signals for squashed instructions (see Section 3.4).
 
 ---
 

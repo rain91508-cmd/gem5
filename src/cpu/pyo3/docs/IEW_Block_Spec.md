@@ -99,9 +99,16 @@ For each instruction entering dispatch:
 > HTM transactional state at dispatch
 > ([iew.cc:978-987](file:///home/cp/gem5/src/cpu/o3/iew.cc#L978-L987)),
 > setting `htmDepth` and `htmUid` on instructions within a transaction, and
-> clears the state otherwise. HTM handling (transaction abort, rollback,
-> nesting) is out of scope for this spec; only the dispatch-time state tagging
-> is noted here for completeness.
+> clears the state otherwise. **The following HTM aspects are explicitly out of
+> scope for this spec and are not modeled by any interface signal:**
+> - HTM transaction abort, rollback, and nesting logic
+> - The `setLastRetiredHtmUid()` interface
+>   ([iew.hh:238-241](file:///home/cp/gem5/src/cpu/o3/iew.hh#L238-L241))
+> - Any hardware signals for HTM state propagation between blocks
+>
+> Only the dispatch-time `htmDepth`/`htmUid` metadata tagging is noted here for
+> completeness. A hardware implementation supporting HTM must define additional
+> signals for transaction state management beyond what this spec provides.
 
 #### 2.1.1 Dispatch Stall Conditions
 
@@ -127,6 +134,16 @@ When blocked, the current cycle's incoming instructions are moved into the skid
 buffer (Section 2.7). When the stall clears, dispatch transitions to
 `Unblocking` and drains the skid buffer before accepting new instructions from
 Rename.
+
+**Dispatch atomicity:** When an instruction requires insertion into both the IQ
+and the LSQ (loads, stores, atomics), both insertions must succeed in the same
+cycle or neither proceeds. In gem5, the stall checks (IQ full, LQ/SQ full) are
+evaluated **before** any insertion
+([iew.cc:942-974](file:///home/cp/gem5/src/cpu/o3/iew.cc#L942-L974)): if
+either structure is full, `block(tid)` is called and the instruction remains in
+the dispatch queue for retry on the next cycle. Partial insertion (IQ succeeds,
+LSQ full) never occurs. A hardware implementation must replicate this
+check-before-insert ordering to maintain atomicity.
 
 **Block/unblock signal guards:**
 
@@ -176,7 +193,13 @@ instructions from Rename are lost.
 - The buffer drains when empty — dispatch returns to `Running` and signals
   `bc_iew_unblock[tid]`.
 - On **squash**: the skid buffer is cleared entirely. Each popped instruction
-  is counted as dispatched (for Rename's accounting).
+  is counted as dispatched for Rename's accounting: `dispatched++` for every
+  instruction, `dispatchedToLQ++` for loads, `dispatchedToSQ++` for
+  stores/atomics
+  ([iew.cc:455-467](file:///home/cp/gem5/src/cpu/o3/iew.cc#L455-L467)).
+  This ensures Rename's `instsInProgress`/`loadsInProgress`/`storesInProgress`
+  counters remain consistent even though the instructions were never actually
+  dispatched to the IQ/LSQ.
 
 ### 2.3 Issue and Execute
 
@@ -416,6 +439,34 @@ by waking dependents and updating the scoreboard; the ROB update via
 instruction as commit-ready after the ROB update — this occurs in the same
 cycle for same-cycle writeback, or in a future cycle for overflow writeback.
 
+**Writeback fanout timing:** A single completing instruction triggers four
+simultaneous writes within the writeback phase. The following diagram shows the
+phase relationships within a single cycle:
+
+```
+Writeback Phase (single cycle):
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ 1. wakeDependents()  →  iq_wakeup_valid  →  IQ CAM match       │
+  │    (sets consumer ready bits in IQ dependency graph)             │
+  │                                                                 │
+  │ 2. scoreboard->setReg()  →  wb_sb_set_req_valid                 │
+  │    (marks physical register as ready; gated by pinnedWrites==0)  │
+  │                                                                 │
+  │ 3. wb_rob_update_*  →  ROB write port                           │
+  │    (writes completion status, results, fault, branch resolution) │
+  │                                                                 │
+  │ 4. rf_write_*  →  PhysRegFile write port                        │
+  │    (writes destination register data)                            │
+  └─────────────────────────────────────────────────────────────────┘
+
+Ordering constraint: wakeDependents (1) must complete before
+scheduleReadyInsts() in the same tick() so that woken dependents are
+visible to the IQ selector. Scoreboard update (2) must also complete
+before scheduleReadyInsts() so that newly-ready IQ entries match the
+Scoreboard state. ROB update (3) and PhysRegFile write (4) are not on
+the critical wakeup-select path.
+```
+
 #### 2.4.4 PhysRegFile Read→Compute→Write Timing
 
 The PhysRegFile data path spans three pipeline stages:
@@ -468,14 +519,13 @@ mechanism (Section 2.4.3) handles this by deferring excess writes to future
 cycles.
 
 **Same-register double-write invariant:** No two writeback slots in the same
-cycle may target the same physical register. This invariant is enforced by
-the IEW writeback stage before presenting write requests to the PhysRegFile.
-If two completing instructions write to the same physical register in the same
-cycle, the writeback stage must defer one write to the next cycle. In practice,
-the IQ select logic ensures that instructions with overlapping destination
-registers are not issued in the same issue group, making same-cycle conflicts
-rare. See the PhysRegFile block spec Section 3.5 for the full invariant
-specification and enforcement strategies.
+cycle may target the same physical register. The IEW writeback stage relies on
+the IQ select logic to prevent same-destination instructions from being issued
+in the same issue group — this is the primary enforcement mechanism. As a
+safety net, if two completing instructions nonetheless write to the same
+physical register in the same cycle, the writeback stage must defer one write
+to the next cycle. See the PhysRegFile block spec Section 3.5 for the full
+invariant specification and enforcement strategies.
 
 ### 2.5 Branch Mispredict Detection
 
@@ -712,6 +762,24 @@ the LSQ's store writeback loop (Phase 5). See
 [lsq_unit.cc:802-809](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L802-L809)
 and [lsq_unit.cc:1297-1303](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1297-L1303).
 
+#### 2.8.2 Memory Replay Path — Signal Mapping
+
+| Replay Path | gem5 Method | Triggering Signal (IEW→IQ/MDU) | Re-activation Signal (IQ→IEW or MDU→IQ) | Re-entry Point |
+|-------------|-------------|-------------------------------|------------------------------------------|----------------|
+| **Reschedule** | `rescheduleMemInst()` | `mdu_reschedule_req` (IQ→MemDepUnit) | `mdu_replay_req` (IQ→MemDepUnit, triggered by commit or store completion) | IQ ready list via `scheduleReadyInsts()` |
+| **Replay** | `replayMemInst()` | `mdu_replay_req` (IQ→MemDepUnit) | All rescheduled instructions moved to ready list | IQ ready list via `scheduleReadyInsts()` |
+| **Retry** | `retryMemInst()` | None (IQ-internal: push onto retry list) | IQ retry list → ready list next cycle | IQ ready list via `scheduleReadyInsts()` |
+| **Block** | `blockMemInst()` | None (IQ-internal: mark as blocked) | `iq_blocked_mem_valid` / `iq_blocked_mem_inst` (IQ→IEW, when cache unblocks) | IQ ready list via `scheduleReadyInsts()` |
+| **Defer** | `deferMemInst()` | None (IQ-internal: hold for translation) | `iq_deferred_mem_valid` / `iq_deferred_mem_inst` (IQ→IEW, when translation completes) | Re-inserted into `executeInsts()` at deferral point |
+
+> **Key distinction:** Reschedule and Replay operate through the MemDepUnit
+> interface (`mdu_*` signals) and are driven by store-completion or commit
+> events. Retry and Block are IQ-internal mechanisms driven by D-cache NAK
+> responses. Defer is driven by the page table walker completing a translation.
+> All five paths eventually converge on the IQ's age-ordered ready list and
+> re-enter execution via `scheduleReadyInsts()` (except Defer, which re-enters
+> `executeInsts()` directly).
+
 ### 2.9 Non-Speculative Instruction Scheduling
 
 Non-speculative instructions (atomics, store conditionals, barriers,
@@ -806,6 +874,15 @@ which prevents dispatch entirely.
 | Dispatch gating | Yes (via `SerializeBefore` → `SerializeStall` at Rename) | No (younger instructions enter IQ but are held not-ready) |
 | Edge case: empty inst_list | `serializeOnNextInst[tid]` flag at Rename | Signal remains asserted until commit, naturally handles the gap |
 | Recovery | Rename clears `serializeOnNextInst` on next instruction | Signal deasserts on commit; IQ immediately releases held instructions |
+
+> **Known timing window:** There is a gap between when a `SerializeAfter`
+> instruction reaches the ROB head (triggering `bc_serialize_after_active`)
+> and when the IQ actually gates younger instructions. Instructions issued
+> during this gap may execute out of serial order. In gem5, this gap is closed
+> by Rename's `serializeOnNextInst` flag, which prevents dispatch of the next
+> instruction immediately. A hardware implementation may choose to detect
+> `SerializeAfter` at dispatch time (in Rename or IEW) to close this window,
+> at the cost of earlier pipeline stalling.
 
 See top-level spec Section 2.5 for the HW implementation note on `SerializeAfter`,
 Commit block spec Section 7.2 for signal production details, and IQ block spec
@@ -931,7 +1008,10 @@ Signal source is indicated in the "gem5 Origin" column.
 > **HW Design Note on `bc_iew_has_stores_to_wb`:** In gem5, this is a
 > cross-stage pointer call `iewStage->hasStoresToWB(tid)`, not a TimeBuffer
 > signal. In hardware, this must be a dedicated IEW→Commit wire since it is a
-> real-time status signal needed for cycle-by-cycle commit decisions.
+> real-time status signal needed for cycle-by-cycle commit decisions. The `bc_`
+> prefix is retained for naming consistency with other backward bus signals,
+> but this signal is **not routed through the shared backward bus** — it is a
+> point-to-point dedicated wire from IEW to Commit.
 
 ### 3.5 IEW → IQ Interface (insert / commit / wake)
 
@@ -1220,7 +1300,7 @@ Cycle N:
 | Latency | Value | Description |
 |---------|-------|-------------|
 | `renameToIEWDelay` | Parameter | Pipeline register delay Rename→IEW |
-| `issueToExecuteDelay` | Parameter | Pipeline register delay Issue→Execute (`iq_to_exec`) |
+| `issueToExecuteDelay` | Parameter (default: 1) | Pipeline register delay Issue→Execute (`iq_to_exec`). Default 1 cycle from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116). Decouples IQ scheduling from Execute; increasing relaxes IQ→Execute timing at the cost of issue-to-execute latency. |
 | `commitToIEWDelay` | Parameter | Pipeline register delay Commit→IEW (backward bus) |
 | `iewToCommitDelay` | 1 (fixed) | Pipeline register delay IEW→Commit (`iew_to_commit`) |
 | `IQ_WAKE_SELECT_CYCLES` | 1 or 2 | Wakeup+select combined (1) or pipelined (2) |
@@ -1254,6 +1334,13 @@ When `IQ_WAKE_SELECT_CYCLES=2`, woken dependents are eligible for selection in
 the **next** cycle, adding 1 cycle of issue latency for wake-and-issue
 sequences. The gem5 implementation uses `IQ_WAKE_SELECT_CYCLES=1`
 ([iew.cc:1455-1463](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1455-L1463)).
+
+> **Critical path reference:** The wakeup→select path is the tightest critical
+> path in the O3 pipeline. See the top-level spec Section 5.6 for the full
+> critical path analysis. The `IQ_WAKE_SELECT_CYCLES` parameter directly
+> controls whether this path is combined (1 cycle, tighter timing) or pipelined
+> (2 cycles, relaxed timing at the cost of 1 additional cycle of
+> wake-to-issue latency).
 
 ### 4.4 Squash Latency
 
@@ -1539,7 +1626,7 @@ stores cannot be written back while another store is in flight.
 | `issueWidth` | runtime | — | Maximum instructions issued per cycle |
 | `wbWidth` | runtime | — | Maximum instructions written back per cycle |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
-| `issueToExecuteDelay` | runtime | — | Pipeline register delay Issue→Execute |
+| `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
 | `commitToIEWDelay` | runtime | — | Pipeline register delay Commit→IEW (backward bus) |
 | `iewToCommitDelay` | fixed | 1 | Pipeline register delay IEW→Commit |
 | `IQ_WAKE_SELECT_CYCLES` | design | 1 | Wakeup+select cycles: 1 (combined) or 2 (pipelined) |

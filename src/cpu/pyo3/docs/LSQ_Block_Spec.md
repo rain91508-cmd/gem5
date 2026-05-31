@@ -435,7 +435,18 @@ writebackStores() loop condition:
 | Store response received | `storeInFlight = false` ([lsq_unit.cc:1207](../../../../src/cpu/o3/lsq_unit.cc#L1207)) |
 
 Under relaxed memory models (e.g., ARM weak ordering), `needsTSO = false` and
-the constraint is inactive.
+the constraint is inactive. Multiple stores may be in flight to the D-cache
+simultaneously, subject only to D-cache port availability
+(`cachePortAvailable(false)` and `usedStorePorts < cacheStorePorts`). The
+`writebackStores()` loop still processes stores in SQ order (from `storeWBIt`
+forward), so stores are *issued* to the D-cache in program order, but their
+*completions* may arrive out of order. This is correct for relaxed models
+where store-store ordering is not guaranteed.
+
+| Model | `needsTSO` | `storeInFlight` gate | Max stores in flight | Completion order |
+|-------|-----------|---------------------|---------------------|-----------------|
+| TSO (x86) | `true` | Active — only 1 store in flight | 1 | In-order (serialized) |
+| Relaxed (ARM) | `false` | Inactive | `min(storesToWB, cacheStorePorts)` | Out-of-order possible |
 
 **Store release ordering**: ARM-style acquire/release stores must wait until
 they are at the head of the SQ before writeback
@@ -450,7 +461,10 @@ if ((request->mainReq()->isLLSC() ||
 ```
 
 This ensures that all prior stores have been observed before the release
-store becomes visible. The same constraint applies to SC stores.
+store becomes visible. The same constraint applies to SC stores. Under TSO,
+this constraint is redundant because `storeInFlight` already serializes all
+stores. Under relaxed models, this is the *only* ordering constraint on store
+writeback — all non-release, non-SC stores may complete in any order.
 
 ### 2.10 Snoop Invalidation
 
@@ -487,8 +501,39 @@ When a cache invalidation arrives:
      ([lsq_unit.cc:490-494](../../../../src/cpu/o3/lsq_unit.cc#L490-L494)).
      This is a conservative but correct approach ensuring no load reordering
      past the invalidated address.
+   - Under **relaxed** models (`needsTSO = false`): only the matching load
+     is marked for re-execution via `ReExec` fault. Non-matching loads with
+     `possibleLoadViolation` set are also squashed. The `force_squash` flag
+     is never set, so younger loads that don't overlap the snoop address are
+     not affected.
    - Matching loads get `ReExec` fault → `setStateToFault()`.
    - Non-matching loads with `possibleLoadViolation` set also get squashed.
+
+**Snoop address matching**: The snoop address is aligned to the cache block
+boundary via `pkt->getAddr() & cacheBlockMask`
+([lsq_unit.cc:463](../../../../src/cpu/o3/lsq_unit.cc#L463)). Each LQ entry
+is checked via `request->isCacheBlockHit(invalidate_addr, cacheBlockMask)`,
+which compares the aligned cache block address of the load against the snoop
+address. Entries without a valid effective address (`!effAddrValid()`), that
+are strictly ordered, or that have no request are skipped
+([lsq_unit.cc:482-483](../../../../src/cpu/o3/lsq_unit.cc#L482-L483)).
+
+**Snoop response**: After `checkSnoop()` completes, the LSQ does not send an
+explicit acknowledgment packet back to the coherence subsystem. The snoop is
+processed silently — loads marked with `ReExec` will be re-executed on
+subsequent cycles. The `snoop_resp_valid` signal (Section 3.5) is a local
+indication to the D-cache that the snoop has been processed and the LSQ's
+state is consistent.
+
+**Hardware cost of same-cycle snoop processing**: The requirement to scan all
+LQ entries in the same cycle as a snoop arrival requires parallel address
+comparison across all valid LQ entries. For an LQ of size `LQSize`, this
+requires `LQSize` comparators operating in parallel with normal load
+execution. For `LQSize ≤ 32`, this is typically achievable in a single cycle.
+For larger LQ sizes, a 2-cycle pipelined snoop scan may be necessary, with
+the first cycle performing the address match and the second cycle applying
+the `ReExec` faults. This would increase the violation detection latency by
+1 cycle but relax the timing constraint.
 
 ### 2.11 Cache Maintenance Instructions
 
@@ -577,9 +622,17 @@ Data prefetch instructions interact with the LSQ as follows:
 - **Load prefetches**: Execute through the normal load path but skip the
   SQ forwarding scan entirely
   ([lsq_unit.cc:1412](../../../../src/cpu/o3/lsq_unit.cc#L1412)).
+  After D-cache access, the response is processed normally but the data
+  is not written to a destination register. `lsq_execute_resp_valid` is
+  asserted when the D-cache response arrives (asynchronous, same timing as
+  a normal D-cache load). `lsq_execute_resp_is_load = 1` and
+  `lsq_execute_result` carries the prefetched data (which the consumer
+  discards).
 - **Store prefetches**: During writeback, data prefetch stores are skipped
   — the `storeWBIt` is advanced without sending a packet to D-cache
   ([lsq_unit.cc:842-844](../../../../src/cpu/o3/lsq_unit.cc#L842-L844)).
+  The store prefetch is completed immediately via `completeStore(storeWBIt++)`
+  without D-cache access.
 - Prefetch entries still occupy LQ/SQ slots and are freed at commit
   (loads) or writeback (stores).
 
@@ -619,6 +672,16 @@ squash walk completes. Committed stores (`canWB = true`) are skipped during
 the SQ squash walk, reducing the effective walk length when many stores are
 already committed.
 
+**LQ and SQ squash parallelism:** The LQ and SQ squash walks are independent
+— they scan different data structures with different criteria (LQ invalidates
+all entries younger than the squash point; SQ skips committed entries). A
+hardware implementation **should** perform both walks in parallel using
+separate `SquashWidth`-wide comparators for each queue. This halves the total
+squash latency compared to serialized walks. If area constraints require
+sharing a single comparator bank, the walks must be serialized; the total
+squash latency is then `⌈LQ_entries / SquashWidth⌉ + ⌈SQ_entries / SquashWidth⌉`
+cycles.
+
 ### 2.17 Store Writeback Pipeline Delay
 
 In gem5, `writebackStores()` is called **before** `commitStores()` within the
@@ -628,6 +691,15 @@ committed in cycle N are not written back to the D-cache until cycle N+1 at
 the earliest. The `lsq_writeback_req` signal is an internal LSQ trigger —
 it is not a separate D-cache request signal but rather enables the
 `writebackStores()` loop which uses the `dcache_req_*` interface.
+
+**Writeback → commit notification path:** When a load or store completes
+(`completeDataAccess()` or `completeStore()`), the LSQ calls
+`writeback(inst, pkt)` → `inst->completeAcc(pkt)` → `iewStage->instToCommit(inst)`.
+This `instToCommit()` path notifies the IEW stage that the instruction's
+result is ready, which triggers the WB→ROB update (marking the instruction
+as executed in the ROB). In the hardware interface model, this corresponds
+to `lsq_execute_resp_valid` being asserted for loads, and the WB→ROB update
+interface described in the top-level spec Section 3.3.7.
 
 ### 2.18 Memory Replay / Retry Paths
 
@@ -884,6 +956,7 @@ and miss indication.
 | `snoop_inv_valid` assertion | 1 cycle | Snoop invalidation arrives from coherence subsystem. LSQ must process in the same cycle: scan all LQ entries, mark matching loads with `ReExec` fault. |
 | `snoop_resp_valid` assertion | Same cycle as `snoop_inv_valid` | LSQ acknowledgment of snoop processing. |
 | TSO snoop squash | Same cycle | Under TSO, once a matching load is found, all subsequent loads are marked for re-execution. |
+| Relaxed snoop squash | Same cycle | Under relaxed models, only the matching load and loads with `possibleLoadViolation` are marked for re-execution. Younger non-overlapping loads are unaffected. |
 | LL/SC reservation clear | Same cycle | `handleLockedSnoop()` clears reservation if snoop address matches. |
 
 **Snoop processing priority:** Snoop invalidations are typically higher priority
@@ -955,14 +1028,14 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_insert_store_inst` | DynInstWidth | Store instruction (see Section 6.1 for fields) |
 | `lsq_insert_thread` | ThreadIdWidth | Thread ID for the inserted instruction |
 | `lsq_insert_is_atomic` | 1 | Insert as atomic (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_store_cond`. |
-| `lsq_insert_is_store_cond` | 1 | Insert as store conditional (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_atomic`. |
+| `lsq_insert_is_store_cond` | 1 | Insert as store conditional (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_atomic`. **LSQ behavior at insert time:** The LSQ does not differentiate SC inserts from regular store inserts — `insertStore()` treats them identically (same SQ allocation, same iterator setup). The signal is provided so that the IQ can use `insertNonSpec()` for SC instructions. The LSQ differentiates SCs from regular stores at **execute time** (setting `canWB = true` immediately, see Section 2.7) and **writeback time** (checking the LL/SC reservation via `handleLockedWrite()`, see Section 2.7). |
 | `lsq_execute_req_valid` | 1 | Request load/store execution |
 | `lsq_execute_is_load` | 1 | 1=Load execution, 0=Store execution (selects internal LSQ path) |
 | `lsq_execute_inst` | DynInstWidth | Instruction to execute (see Section 6.2 for fields) |
 | `lsq_commit_load_seqnum` | SeqNumWidth | Commit loads up to this seqNum |
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit stores up to this seqNum |
 | `lsq_commit_thread` | ThreadIdWidth | Thread ID for commit operations |
-| `lsq_writeback_req` | 1 | Request store writeback to D-cache (internal trigger; asserted ≥1 cycle after commit) |
+| `lsq_writeback_req` | 1 | Trigger for the LSQ's internal `writebackStores()` loop. When asserted, the LSQ attempts to send committed store data to the D-cache via the `dcache_req_*` interface (Section 3.3). This signal is **not** a D-cache request itself — it enables the LSQ's writeback state machine which uses `dcache_req_valid`/`dcache_req_addr`/`dcache_req_data` to perform the actual D-cache access. Asserted ≥1 cycle after commit (see Section 2.17). |
 
 ### 3.2 LSQ → IEW (Response / Status)
 
@@ -970,21 +1043,37 @@ Source: Section 3.3.8 of the parent spec.
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on path:** (1) D-cache hit loads: asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (registered, asynchronous via `recvTimingResp()`). (2) Store-to-load forwarding (SQ hit): combinational (0 cycles, same cycle as request). (3) Stores: combinational (same cycle — stores only compute effective address). AMOs follow the store execution path but also produce a load-like result. |
-| `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). For loads, `lsq_execute_result` carries loaded data. For stores, only `lsq_execute_fault` is meaningful. AMOs follow the store path but also produce a load-like result. |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path** (see table below). A single signal encodes multiple timing models; the consumer must demultiplex based on `lsq_execute_resp_is_load` and `lsq_forwarding_valid` to determine the source and timing class of the response. |
+| `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). For loads, `lsq_execute_result` carries loaded data. For stores, only `lsq_execute_fault` is meaningful. AMOs set `lsq_execute_resp_is_load = 0` at execute time (store path — combinational), but also produce a load-like result asynchronously via `recvTimingResp()` (see note below). |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid for loads and AMOs; unused for stores) |
 | `lsq_free_lq_entries` | log2(LQSize+1) | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected — triggers full pipeline squash |
-| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. Calling `getMemDepViolator()` clears the violation flag, so this signal is a one-shot — valid for exactly one cycle per violation event. |
-| `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data. Asserted concurrently with `lsq_execute_resp_valid` when data came from SQ forwarding (not D-cache). Mutually exclusive with `lsq_execute_result` carrying D-cache data on the same cycle. |
-| `lsq_forwarding_valid` | 1 | Forwarding data is valid (see `lsq_forwarding_data` above) |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. |
+| `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data. Valid when `lsq_forwarding_valid = 1`. When forwarding occurs, `lsq_forwarding_data` carries the load result and `lsq_execute_result` is **not** valid — the consumer must use `lsq_forwarding_data` instead. When no forwarding occurs (`lsq_forwarding_valid = 0`), `lsq_execute_result` carries the D-cache response data. The two signals are mutually exclusive: a load receives data from either the SQ forwarding path or the D-cache path, never both. |
+| `lsq_forwarding_valid` | 1 | Forwarding data is valid. When asserted concurrently with `lsq_execute_resp_valid`, indicates the load's data came from the SQ rather than the D-cache. The consumer must check this signal to select between `lsq_forwarding_data` and `lsq_execute_result`. |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port is in progress. Asserted when `writebackStores()` sends a store packet to D-cache. Remains asserted until the D-cache response completes the store. |
+
+**`lsq_execute_resp_valid` timing classification:**
+
+| Path | `resp_is_load` | `forwarding_valid` | Timing class | Latency from `lsq_execute_req_valid` |
+|------|---------------|-------------------|--------------|--------------------------------------|
+| Store-to-load forwarding (SQ hit) | 1 | 1 | Combinational | `FORWARDING_LATENCY` cycles (0 or 1, see Section 2.23.5) |
+| D-cache load (no SQ hit) | 1 | 0 | Asynchronous | `DCACHE_HIT_CYCLES` cycles (D-cache hit) or variable (miss) |
+| Store execute (address compute only) | 0 | 0 | Combinational | 0 cycles (same cycle) |
+| AMO execute (address compute) | 0 | 0 | Combinational | 0 cycles (same cycle); AMO *result* arrives asynchronously via `recvTimingResp()` — a separate `lsq_execute_resp_valid` assertion with `resp_is_load = 1` and `forwarding_valid = 0` |
+| Predicated-false load (`memAccPredicate = false`) | 1 | 0 | Combinational | 0 cycles (same cycle, no D-cache access) |
+| Load prefetch | 1 | 0 | Asynchronous | Same as D-cache load (prefetch skips SQ scan but still accesses D-cache) |
+
+**Consumer demultiplexing rule:** When `lsq_execute_resp_valid = 1`:
+- If `lsq_forwarding_valid = 1`: data came from SQ forwarding (combinational path).
+- If `lsq_forwarding_valid = 0` and `lsq_execute_resp_is_load = 1`: data came from D-cache (asynchronous path) or predicated-false fast path (combinational). The consumer can distinguish these by whether the response arrives in the same cycle as the request (predicated-false) or later (D-cache).
+- If `lsq_execute_resp_is_load = 0`: store/AMO address computation complete (combinational). For AMOs, a second response will follow asynchronously with the old memory value.
 | `lsq_writeback_addr` | AddrWidth | Physical address of the store being written back to D-cache |
 | `lsq_writeback_data` | DataWidth | Data payload of the store being written back to D-cache |
 | `lsq_writeback_size` | SizeWidth | Access size (in bytes) of the store being written back to D-cache |
-| `mdu_violation_valid` | 1 | Violation notification from LSQ to IEW. **Routing:** LSQ detects the violation → IEW reads the violator → IEW forwards the {store, violator} pair via `instQueue.violation()` → IQ forwards to `memDepUnit.violation()` for StoreSet predictor training. This is a side-channel distinct from `lsq_store_violation` (which triggers the pipeline squash). The `mdu_violation_valid` signal carries the detection notification from LSQ to IEW; the subsequent IEW→IQ→MemDepUnit hops carry the actual {store, violator} pair data (`mdu_violation_store_inst` / `mdu_violation_load_inst` in the IQ→MemDepUnit interface, see Section 3.3.15 of the parent spec). |
+| `mdu_violation_valid` | 1 | Violation notification from LSQ to IEW. **Routing:** LSQ detects the violation → IEW reads the violator → IEW forwards the {store, violator} pair via `instQueue.violation()` → IQ forwards to `memDepUnit.violation()` for StoreSet predictor training. This is a side-channel distinct from `lsq_store_violation` (which triggers the pipeline squash). The `mdu_violation_valid` signal on this interface represents only the LSQ→IEW hop; the subsequent IEW→IQ→MemDepUnit hops carry the actual {store, violator} pair data (`mdu_violation_store_inst` / `mdu_violation_load_inst` in the IQ→MemDepUnit interface, see Section 3.3.15 of the parent spec). **Signal scope:** This signal is an LSQ→IEW output. The full routing path is: LSQ → IEW (this signal) → IQ → MemDepUnit (subsequent signals not on this interface). |
 | `lsq_load_retry_valid` | 1 | Load instruction should be retried next cycle. Asserted when D-cache NAKs a load request and the cache is not blocked. Corresponds to `retryMemInst()` at [lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625). The IQ places the instruction on its retry list for re-issue on the next cycle. |
 | `lsq_load_retry_seqnum` | SeqNumWidth | Sequence number of the load to retry. Valid when `lsq_load_retry_valid = 1`. |
 | `lsq_load_block_valid` | 1 | Load instruction is blocked indefinitely until D-cache unblocks. Asserted when D-cache NAKs a load request and the cache is blocked. Corresponds to `blockMemInst()` at [lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627). The IQ places the instruction on its blocked list; it remains there until `lsq_load_retry_ready` is asserted. |
@@ -1004,9 +1093,10 @@ Source: Section 3.3.9 of the parent spec.
 | `dcache_req_addr` | AddrWidth | Physical memory address |
 | `dcache_req_is_load` | 1 | 1=Load, 0=Store |
 | `dcache_req_data` | DataWidth | Store data (for stores) |
-| `dcache_req_size` | SizeWidth | Access size |
+| `dcache_req_size` | SizeWidth | Access size in bytes |
 | `dcache_req_flags` | FlagsWidth | Request flags (LLSC, strictly-ordered, etc.) |
-| `dcache_req_byte_enable` | MaxDataBytes | Byte enable mask for partial writes |
+| `dcache_req_byte_enable` | MaxDataBytes | Byte enable mask for partial writes. **Relationship to `dcache_req_size`:** For normal (non-masked) stores, byte enables are derived from `dcache_req_size` — bits `[size-1:0]` are set. For masked stores (`isMasked()`), byte enables are independently set by the ISA to indicate which bytes within the access size carry valid data. A hardware implementation must support both derived and independent byte enables. |
+| `dcache_req_tid` | ThreadIdWidth | Thread ID for the requesting instruction. Used for per-thread port accounting in the LSQ and for response matching in SMT configurations. |
 
 #### D-Cache → LSQ (response)
 
@@ -1049,15 +1139,23 @@ Source: Section 3.3.19 of the parent spec.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `snoop_inv_valid` | 1 | Snoop invalidation request from another core |
-| `snoop_inv_addr` | AddrWidth | Address being invalidated |
+| `snoop_inv_valid` | 1 | Snoop invalidation request from another core or coherence subsystem. Arrives via `recvTimingSnoopReq()` or as a `ReadRespWithInvalidate` response. |
+| `snoop_inv_addr` | AddrWidth | Address being invalidated. Already aligned to cache block boundary by the D-cache port. |
+| `snoop_inv_is_resp` | 1 | 1 = snoop arrived as part of a D-cache response (`ReadRespWithInvalidate`); 0 = direct snoop request. When 1, `completeDataAccess()` is called before `checkSnoop()` to prevent `ReExec` fault from being overwritten. |
 
 #### LSQ → D-Cache (snoop response)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `snoop_resp_valid` | 1 | Snoop processed |
-| `snoop_violation` | 1 | Memory ordering violation detected (load must re-execute) |
+| `snoop_resp_valid` | 1 | Snoop processed. Asserted in the same cycle as `snoop_inv_valid` after `checkSnoop()` completes. This is a local acknowledgment — it does not generate a coherence response packet. |
+| `snoop_violation` | 1 | Memory ordering violation detected during snoop processing. At least one load must be re-executed. When asserted under TSO, all loads younger than the matching load are affected. |
+
+**Snoop processing flow:**
+1. `snoop_inv_valid` asserted with `snoop_inv_addr`.
+2. LSQ calls `handleLockedSnoop()` for all CPU contexts (LL/SC reservation check).
+3. LSQ scans all LQ entries: matching entries get `ReExec` fault; under TSO, `force_squash` propagates to all younger loads.
+4. `snoop_resp_valid` asserted in the same cycle.
+5. Re-executed loads are re-issued through `executeLoad()` on subsequent cycles (see Section 2.18).
 
 ### 3.6 D-Cache Port Arbitration
 
@@ -1096,17 +1194,39 @@ Port accounting in gem5 ([lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L93
 
 ## 4. Timing
 
-### 4.1 Load Latency
+### 4.1 Interface Timing Summary
+
+| Interface | Direction | Timing Class | Latency |
+|-----------|-----------|-------------|---------|
+| `lsq_insert_*` → `lsq_insert_ack`/`lsq_insert_full` | IEW → LSQ → IEW | Combinational | 0 cycles |
+| `lsq_execute_req_valid` → `lsq_execute_resp_valid` (store) | IEW → LSQ → IEW | Combinational | 0 cycles (address compute only) |
+| `lsq_execute_req_valid` → `lsq_execute_resp_valid` (forwarded load) | IEW → LSQ → IEW | Combinational | `FORWARDING_LATENCY` cycles (0 or 1) |
+| `lsq_execute_req_valid` → `lsq_execute_resp_valid` (D-cache load) | IEW → LSQ → IEW | Asynchronous | `DCACHE_HIT_CYCLES` (hit) or variable (miss) |
+| `lsq_execute_req_valid` → `lsq_execute_resp_valid` (AMO) | IEW → LSQ → IEW | Combinational + Asynchronous | 0 cycles (address compute) + `DCACHE_HIT_CYCLES` (result) |
+| `lsq_execute_req_valid` → `lsq_execute_resp_valid` (predicated-false) | IEW → LSQ → IEW | Combinational | 0 cycles |
+| `lsq_commit_load_seqnum` → LQ entry freed | IEW → LSQ | Combinational | 0 cycles |
+| `lsq_commit_store_seqnum` → `canWB` set | IEW → LSQ | Combinational | 0 cycles |
+| `lsq_writeback_req` → `dcache_req_valid` | IEW → LSQ → D-Cache | Sequential | ≥1 cycle (writebackStores before commitStores) |
+| `dtlb_req_valid` → `dtlb_resp_valid` (hit) | LSQ → DTLB → LSQ | Registered | `DTLB_HIT_CYCLES` (default 1) |
+| `dtlb_req_valid` → `dtlb_resp_valid` (miss) | LSQ → DTLB → LSQ | Asynchronous | Variable (page walk latency) |
+| `dcache_req_valid` → `dcache_resp_valid` (hit) | LSQ → D-Cache → LSQ | Asynchronous | `DCACHE_HIT_CYCLES` |
+| `dcache_req_valid` → `dcache_resp_retry` (NAK) | LSQ → D-Cache → LSQ | Asynchronous | 1 cycle |
+| `snoop_inv_valid` → `snoop_resp_valid` | D-Cache → LSQ → D-Cache | Combinational | 0 cycles (same cycle) |
+| `snoop_inv_valid` → `lsq_store_violation` | D-Cache → LSQ → IEW | Combinational | 0 cycles (same cycle) |
+| `lsq_store_violation` → squash in LSQ | LSQ → IEW → Commit → LSQ | Sequential | 2 cycles (see Section 2.6) |
+| `lsq_free_lq_entries` / `lsq_free_sq_entries` | LSQ → IEW (backward bus) | Combinational | 0 cycles (real-time occupancy) |
+
+### 4.2 Load Latency
 
 | Scenario | Latency | Source |
 |----------|---------|--------|
-| **D-cache hit** | `DCACHE_HIT_CYCLES` (configurable) | `lsq_execute_resp_valid` asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`. In gem5, D-cache uses asynchronous callback via `recvTimingResp()`. |
+| **D-cache hit** | `DCACHE_HIT_CYCLES` (configurable) | `lsq_execute_resp_valid` asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`. In gem5, D-cache uses asynchronous callback via `recvTimingResp()`. In hardware, `DCACHE_HIT_CYCLES` is a fixed design parameter — the D-cache guarantees a response within this latency for hits. |
 | **D-cache miss** | Variable | Depends on L2/LLC/memory latency. Load is held in LQ until response. |
 | **DTLB miss** | Variable | Page table walk latency. Load returns early from execute; re-issues after walk. |
-| **Store-to-load forwarding** | 0 cycles (combinational) | `WritebackEvent` scheduled at `curTick()` ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)). SQ CAM lookup is same-cycle. |
+| **Store-to-load forwarding** | `FORWARDING_LATENCY` (0 or 1 cycle, design parameter) | 0 cycles: `WritebackEvent` scheduled at `curTick()` ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)). 1 cycle: SQ CAM lookup result registered before driving result bus. See Section 2.23.5 for parameterization details. |
 | **Local access (IPR)** | Variable | Determined by `localAccessor()` return value; scheduled at `cpu->clockEdge(delay)` |
 
-### 4.2 Store Writeback Latency
+### 4.3 Store Writeback Latency
 
 | Phase | Timing | Notes |
 |-------|--------|-------|
@@ -1116,7 +1236,7 @@ Port accounting in gem5 ([lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L93
 | Writeback → Complete | `DCACHE_HIT_CYCLES` | D-cache response for stores; clears `storeInFlight` (TSO). |
 | SC failure → Writeback | 1 cycle | `WritebackEvent` scheduled at `curTick() + 1` ([lsq_unit.cc:905](../../../../src/cpu/o3/lsq_unit.cc#L905)) |
 
-### 4.3 TSO Store Serialization
+### 4.4 TSO Store Serialization
 
 Under TSO, consecutive store writebacks are separated by at least
 `DCACHE_HIT_CYCLES` cycles (one store in flight at a time). Effective store
@@ -1307,6 +1427,7 @@ Source: Section 3.4.12 of the parent spec.
 | `lsqei_lq_idx` | log2(LQSize+1) | LQ index (loads) |
 | `lsqei_sq_idx` | log2(SQSize+1) | SQ index (stores) |
 | `lsqei_is_atomic` | 1 | Atomic memory operation |
+| `lsqei_mem_acc_predicate` | 1 | Memory access predicate flag. When 0, the load bypasses DTLB, SQ scan, and D-cache access (see Section 2.3). Must be checked by the LSQ before initiating any memory operation. |
 
 Note: Physical address (`physEffAddr`) is an LSQ-internal result of DTLB
 translation, set by the `finish()` callback
@@ -1322,6 +1443,7 @@ the LSQ execute interface.
 | `LQSize` | int | 32 | Number of load queue entries per thread |
 | `SQSize` | int | 32 | Number of store queue entries per thread |
 | `DCACHE_HIT_CYCLES` | int | 1 | Cycles from `dcache_req_valid` to `dcache_resp_valid` for a hit. `1` enables single-cycle load-to-use. |
+| `FORWARDING_LATENCY` | int | 0 | Store-to-load forwarding latency in cycles. 0 = combinational (same cycle as request); 1 = registered (1 cycle after request). See Section 2.23.5. |
 | `LoadPorts` | int | 2 | Number of D-cache load ports per cycle |
 | `StorePorts` | int | 2 | Number of D-cache store ports per cycle |
 | `needsTSO` | bool | true | Enforce Total Store Order (single-store-in-flight) |

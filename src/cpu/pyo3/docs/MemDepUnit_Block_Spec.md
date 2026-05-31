@@ -63,9 +63,12 @@ insert(inst):
         if inst.readyToIssue():
             entry.regsReady ← true
         inst.clearCanIssue()
+        tracked_count ← 0
         for each store_entry in store_entries:
-            store_entry.dependInsts.append(entry)
-        entry.memDeps ← count of store_entries
+            if store_entry.dependInsts.count < MaxMemDependents:
+                store_entry.dependInsts.append(entry)
+                tracked_count += 1
+        entry.memDeps ← tracked_count
 
     insertBarrierSN(inst)
 
@@ -98,6 +101,8 @@ The non-speculative instruction will not be issued until `nonSpecInstReady()` is
 ### 2.3 `insertBarrier()` — Insert Memory Barrier
 
 Creates a `MemDepEntry` for the barrier instruction and tracks its sequence number in the barrier SN sets. Barriers act as synchronization points — all subsequent loads must wait for prior read barriers to complete, and all subsequent stores must wait for prior write barriers to complete.
+
+**Naming note:** The gem5 C++ function `insertBarrier()` is also called by `insertNonSpec()` (Section 2.2) for non-barrier non-speculative instructions. The function name is inherited from gem5 and is somewhat misleading — it creates a MemDepEntry for any instruction and calls `insertBarrierSN()`, which only adds to barrier sets for actual barrier instructions. For non-barrier instructions, `insertBarrierSN()` is a no-op.
 
 ```
 insertBarrier(inst):
@@ -281,6 +286,8 @@ replay():
         instsToReplay.pop_front()
 ```
 
+**Interaction with StoreSet predictor:** `reschedule()` and `replay()` do **not** re-check StoreSet dependencies. They simply push a wakeup for the instruction, bypassing the normal `regsReady && memDeps == 0` readiness check. This is correct because reschedule/replay is for instructions that were previously ready to issue (and may have already executed) but need to re-execute — their memory dependencies were already resolved. The `memDeps` counter is not modified by reschedule/replay; it should already be 0 from the previous resolution.
+
 **Source:** [mem_dep_unit.cc:L381-L404](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L381-L404)
 
 ### 2.11 `pushWakeup()` — Proactive Wakeup Push
@@ -364,7 +371,7 @@ SSIDs are not assigned during `insert()` — the SSIT is only read during dispat
 | `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction (fields: see Section 4.7.2) | |
 | `mdu_regs_ready_notify` | 1 | Register operands ready notification | `regsReady(inst)` at [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L133) |
 | `mdu_regs_ready_inst` | DynInstWidth | Instruction with registers ready (fields: see Section 4.7.3) | |
-| `mdu_violation_valid` | 1 | Memory ordering violation detected (from LSQ via IQ). Asserted for one cycle. Trains the StoreSet predictor to link the violating load and store PCs into the same store set. Does **not** trigger a pipeline squash — that is handled by the separate squash path (`bc_mem_violation`). | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
+| `mdu_violation_valid` | 1 | Memory ordering violation detected (ultimate source: LSQ; routed LSQ → IEW → IQ → MemDepUnit). Asserted for one cycle. Trains the StoreSet predictor to link the violating load and store PCs into the same store set. Does **not** trigger a pipeline squash — that is handled by the separate squash path (`bc_mem_violation`). | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
 | `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation (fields: see Section 4.7.4) | |
 | `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated (fields: see Section 4.7.4) | |
 | `mdu_issue_notify` | 1 | Notify MemDepUnit that memory instruction has issued | `issue(inst)` at [mem_dep_unit.hh:L159](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L159) |
@@ -384,10 +391,13 @@ SSIDs are not assigned during `insert()` — the SSIT is only read during dispat
 
 | Signal | Width | Description | gem5 Source |
 |--------|-------|-------------|-------------|
-| `mdu_wakeup_valid` | MDU_WakeupWidth | One valid bit per wakeup port | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
+| `mdu_wakeup_valid` | MDU_WakeupWidth | One valid bit per wakeup port (registered output — see timing note below) | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see Section 4.7.7) | |
+| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted for one cycle when all entries younger than the squash point have been removed and the StoreSet predictor has been notified. The IQ must wait for this signal before resuming issue for the squashed thread. | — |
 
 The IQ maintains a per-entry `mem_deps_ready` scoreboard bit. When `mdu_wakeup_valid[i]` is asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` to determine if a memory instruction can be selected for issue.
+
+**Signal timing:** `mdu_wakeup_valid` and `mdu_wakeup_seqnum` are **registered outputs** — they are asserted in the cycle after the triggering event (completion, regs-ready, replay, or non-spec-ready). The `pendingWakeups` FIFO is drained by a registered process: wakeups enqueued in cycle N appear on the output ports in cycle N+1. This is not a combinational path from input to output; the 1-cycle pipeline register between event detection and wakeup assertion is what avoids a combinational critical path through the MemDepUnit into the IQ's select logic.
 
 ### 3.3 Violation Signal Routing
 
@@ -413,12 +423,14 @@ Each dispatched memory instruction gets a `MemDepEntry` that tracks its readines
 | `dependInsts` | array\[MemDepEntryIdx; MaxMemDependents\] | log2(MDU_EntryPoolSize) × MaxMemDependents | Fixed-size array of dependent entry indices (bounded by MaxMemDependents) |
 | `regsReady` | bool | 1 | Register operands are available |
 | `memDeps` | int | log2(max_deps+1) | Count of unresolved memory dependencies |
-| `completed` | bool | 1 | Dead code in gem5 — never set to true or read. Retained for structural parity with C++ source. Hardware implementation may omit this field. |
+| `completed` | bool | 1 | Dead code in gem5 — never set to true or read. **Omit in hardware.** |
 | `squashed` | bool | 1 | Instruction has been squashed |
 
 An instruction is ready to issue when: `regsReady == true` AND `memDeps == 0` AND `squashed == false`.
 
-**Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `MaxMemDependents` (default = `IQSize`). Each entry in the array is an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits). A valid bit per slot or a count field tracks the number of active dependents. If the number of dependents exceeds `MaxMemDependents`, the excess instructions are not tracked and will issue conservatively when the producer completes (they will be woken by the IQ's normal dependency resolution). The `completed` field is dead code in gem5 and may be omitted in hardware.
+**Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `MaxMemDependents` (default = 8). Each entry in the array is an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits). A valid bit per slot or a count field tracks the number of active dependents. The `completed` field is dead code in gem5 and is omitted in hardware.
+
+**`MaxMemDependents` overflow behavior:** When a producer's `dependInsts` array is full and a new dependent instruction is inserted, the dependent's `memDeps` counter is **not** incremented for that producer. This means the dependent instruction does not wait for the producer to complete — it may issue speculatively before the producer finishes. If the speculative issue causes a memory ordering violation, the LSQ will detect it and trigger the normal violation/squash pipeline. This is safe because the LSQ is the ultimate arbiter of memory ordering correctness; the MemDepUnit's StoreSet predictor is an optimization that reduces violations, not a correctness mechanism. In gem5 C++, `dependInsts` is a `std::vector` that grows unboundedly, so overflow never occurs. The hardware `MaxMemDependents` bound trades area for violation rate — a value of 8 covers the vast majority of cases (most producers have few dependents), with rare overflows handled by the LSQ's violation detection.
 
 **Source:** [mem_dep_unit.hh:L182-L218](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L182-L218)
 
@@ -455,7 +467,7 @@ Separate sequence number sets for outstanding load and store barriers:
 | `loadBarrierSNs` | unordered_set\<SeqNum\> | Outstanding read barriers / HTM commands |
 | `storeBarrierSNs` | unordered_set\<SeqNum\> | Outstanding write barriers / HTM commands |
 
-**Hardware implementation:** Small CAM or register file per barrier set. Typical barrier depth is shallow (1–4 outstanding barriers). The `hasLoadBarrier()` / `hasStoreBarrier()` checks reduce to a non-empty signal on the CAM. During `insert()`, all SNs in the relevant barrier set are returned as producing stores — this requires reading all valid entries, which is a CAM multi-match operation. For hardware simplicity, the barrier SNs can be OR-reduced into a single "barrier pending" flag per type, and all memory instructions of the appropriate type are made dependent on the oldest outstanding barrier SN only (conservative but simpler).
+**Hardware implementation:** Small CAM or register file per barrier set. Typical barrier depth is shallow (1–4 outstanding barriers). The `hasLoadBarrier()` / `hasStoreBarrier()` checks reduce to a non-empty signal on the CAM. During `insert()`, all SNs in the relevant barrier set are returned as producing stores — this requires reading all valid entries, which is a CAM multi-match operation. For hardware simplicity, the **recommended approach** is to OR-reduce barrier SNs into a single "barrier pending" flag per type and make all memory instructions of the appropriate type dependent on the oldest outstanding barrier SN only. This is conservative (instructions wait for the oldest barrier, not all barriers) but eliminates the multi-match CAM and simplifies the `insert()` path to a single SN lookup. The full multi-SN tracking can be added as an optimization if benchmarking shows the conservative approach causes excessive stall cycles.
 
 **Source:** [mem_dep_unit.hh:L247-L250](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L247-L250)
 
@@ -640,13 +652,17 @@ Cycle N:   mdu_insert_load_req asserted for load L
 
 `completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small, maximum `IQSize`), decrements `memDeps`, and pushes wakeups for resolved instructions. The wakeups are available at the IQ in the next cycle.
 
-**Worst-case dependents:** If a single store has N dependent loads, `wakeDependents()` must iterate through all N entries. For a hardware implementation, this iteration must complete within a single cycle. The maximum number of dependents per producer is bounded by `MaxMemDependents` (default = `IQSize`), and the iteration logic should be pipelined or parallelized if the worst case exceeds timing budget.
+**Worst-case dependents:** If a single store has N dependent loads, `wakeDependents()` must iterate through all N entries. For a hardware implementation, this iteration must complete within a single cycle. The maximum number of dependents per producer is bounded by `MaxMemDependents` (default = 8), and the iteration logic should be pipelined or parallelized if the worst case exceeds timing budget.
 
 ### 5.6 Squash — Proportional to Squashed Instructions
 
-`squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size. Squash completes in the same cycle it is received; no wakeups are pushed for squashed instructions.
+`squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size. No wakeups are pushed for squashed instructions.
 
 **Squash bandwidth:** Up to `MDU_SquashWidth` entries can be squashed per cycle. If the number of squashed entries exceeds `MDU_SquashWidth`, the squash operation continues over multiple cycles. During multi-cycle squash, the MemDepUnit continues processing other requests (completions, inserts) for non-squashed threads, but the squashed thread's entries are processed at `MDU_SquashWidth` entries per cycle until complete. The StoreSet predictor `squash()` call is issued once after all MemDepUnit entries have been processed.
+
+**Squash completion signaling:** The MemDepUnit asserts `mdu_squash_done` for one cycle when the squash walk completes (all entries younger than the squash point have been removed and the StoreSet predictor has been notified). For single-cycle squash (squashed entries ≤ `MDU_SquashWidth`), `mdu_squash_done` is asserted in the same cycle as `mdu_squash_valid`. For multi-cycle squash, `mdu_squash_done` is asserted in the cycle after the last batch of entries is processed. The IQ must wait for `mdu_squash_done` before resuming issue for the squashed thread.
+
+**Squash behavior during ongoing squash:** If a new `mdu_squash_valid` is received while a multi-cycle squash is in progress for the same thread, the new squash point replaces the current one if it is older (smaller sequence number). If the new squash point is younger, it is ignored (the current squash already covers it). The `mdu_squash_done` for the original squash is suppressed; a single `mdu_squash_done` is asserted when the combined squash completes.
 
 **Squash internal operations per squashed entry:**
 1. Erase SN from `loadBarrierSNs` and `storeBarrierSNs` (O(1) per set)
@@ -668,6 +684,13 @@ Cycle N+1: mdu_wakeup_valid for D1 (completion, highest priority)
 Cycle N+2: mdu_wakeup_valid for D2 (completion)
 Cycle N+3: mdu_wakeup_valid for D3 (completion)
 Cycle N+4: mdu_wakeup_valid for L (regs-ready)
+```
+
+**Same example with MDU_WakeupWidth = 4 (default):**
+```
+Cycle N:   completeInst(S) wakes 3 dependents (D1, D2, D3)
+           regsReady(L) fires with memDeps == 0 (L ready)
+Cycle N+1: mdu_wakeup_valid[0..3] for D1, D2, D3, L (all wakeups fit in one cycle)
 ```
 
 ### 5.8 CheckClear Timing (SSIT Lookup → Clear Boundary)
@@ -695,10 +718,10 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 | `LFSTSize` | unsigned | 1024 | Last Fetched Store Table entries (must be power of 2) | [BaseO3CPU.py:L157](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L157) |
 | `store_set_clear_period` | unsigned | 250000 | Number of memory ops before predictor clear | [BaseO3CPU.py:L152](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L152) |
 | `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Table 5.3 |
-| `MDU_WakeupWidth` | unsigned | 1 | Number of wakeup ports from MDU to IQ per cycle | — |
+| `MDU_WakeupWidth` | unsigned | 4 | Number of wakeup ports from MDU to IQ per cycle. A wider port reduces wakeup serialization when a single store completion wakes multiple dependents. `MDU_WakeupWidth = 1` creates a bottleneck (e.g., 3 dependents + 1 regs-ready takes 4 cycles to drain). Recommended: 2–4 for production designs. | — |
 | `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
-| `MaxMemDependents` | unsigned | IQSize | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, excess dependents are not tracked and issue conservatively. | — |
-| `MDU_SquashWidth` | unsigned | IQSize | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles. | — |
+| `MaxMemDependents` | unsigned | 8 | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, the excess dependent's `memDeps` is not incremented for that producer — the instruction issues speculatively and any violation is caught by the LSQ (see Section 4.1 overflow behavior). A value of 8 covers the vast majority of cases; `IQSize` is area-expensive (each entry needs `IQSize × log2(MDU_EntryPoolSize)` bits for the dependents array). | — |
+| `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A default of `IQSize` is optimistic for large IQs; 8 entries/cycle is a practical hardware target. | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
 

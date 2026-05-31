@@ -96,9 +96,10 @@ reference: mode selection and data-transfer semantics (this section); multi-beat
 write interface signals (Section 3.6); multi-beat read interface signals
 (Section 3.7); same-cycle write-then-read bypass for wide registers
 (Section 4.4); multi-beat transfer arbitration and sub-file locking
-(Section 4.5); multi-beat protocol overheads and buffer sizing (Section 4.6);
-multi-beat interaction with registered read latency (Section 4.7); SRAM
-addressing and byte-slice layout per mode (Section 6.3.1); gem5 deviation for
+(Section 4.5); multi-beat squash handling (Section 4.5); multi-beat protocol overheads and buffer sizing (Section 4.6);
+multi-beat interaction with registered read latency (Section 4.7); multi-beat
+timing diagrams (Section 4.8); SRAM
+addressing and byte-slice layout per mode (Section 6.3.3); gem5 deviation for
 the multi-beat protocol (Section 8.2).
 
 The `getWritableReg()` method in gem5 returns a raw pointer into the SRAM
@@ -106,6 +107,23 @@ storage for in-place wide register modification. In hardware, this maps to a
 read-modify-write sequence on the wide register SRAM: read the full register,
 modify the relevant bytes/lanes, and write back. There is no direct "pointer"
 access in hardware; the SRAM port must perform the full transaction.
+
+**Hardware equivalent of `getWritableReg()`:** In gem5, this method is used
+by instructions that modify a subset of a wide register (e.g., a vector lane
+insert). In hardware, such instructions must use one of two approaches:
+1. **Full-width writeback with byte-write strobes:** The FU reads the full
+   register, modifies the target lanes, and writes back the complete value
+   using the standard write port with byte-write strobes to mask unmodified
+   bytes. This requires the FU to have access to the original register value.
+2. **Read-modify-write via the register file:** If the FU does not have the
+   full register value, the writeback stage must issue a read request for the
+   full register, merge the modified lanes, and write back. This requires
+   additional latency (see Section 6.3.3 for RMW cycle counts).
+
+Approach 1 is preferred when the ISA guarantees that wide-register-modifying
+instructions always have the original register value available (as in gem5's
+pointer-based model). Approach 2 is a fallback for hardware pipelines where
+the FU does not retain the original value.
 
 ### 2.4 MiscRegClass Special Handling
 
@@ -285,10 +303,26 @@ spec Section 3.3.11.
 `rf_read_reg_class` is carried explicitly for sub-file dispatch. It is
 redundant with the class field embedded in `rf_read_phys_reg` but is provided
 as a separate signal to avoid decoding latency on the critical read path.
+**Consistency requirement:** `rf_read_reg_class` and the class field embedded
+in `rf_read_phys_reg` must always agree. A mismatch indicates a design error;
+the PhysRegFile uses `rf_read_reg_class` for sub-file dispatch and does not
+cross-check against the embedded class field. The IQ must ensure consistency
+structurally.
 
 `rf_read_ready` indicates whether the register file can accept all requested
 reads in the current cycle. When deasserted, the IQ must not issue instructions
 whose source operands cannot be serviced.
+
+**Backpressure granularity:** The single-bit `rf_read_ready` provides
+coarse-grained backpressure — if any class sub-file's read ports are
+oversubscribed, the entire read request is rejected. An alternative
+implementation may use per-class backpressure signals
+`rf_read_ready[NumRegClasses_renameable]` to allow the IQ to issue
+instructions that only read from sub-files with available ports. The
+per-class approach reduces unnecessary stalls but requires the IQ to track
+per-class port availability. Under the single-bit model, a port overflow on
+any one class penalizes all classes; this is acceptable because the IQ must
+prevent port overflow structurally (see cross-block invariant below).
 
 **Cross-block invariant — read port count:** The IQ select logic must limit the
 number of source-operand reads issued per cycle to the total available read
@@ -335,7 +369,9 @@ available on `rf_read_data`. The execute stage must not consume
 
 `rf_write_reg_class` is redundant with the class field embedded in
 `rf_write_phys_reg` but is provided as a separate signal to avoid decoding
-latency on the write dispatch path.
+latency on the write dispatch path. The same consistency requirement applies:
+`rf_write_reg_class` and the embedded class field must agree; the PhysRegFile
+uses `rf_write_reg_class` for sub-file dispatch without cross-checking.
 
 **gem5 mapping:**
 - `cpu->getReg(phys_reg)` → `rf_read_req` + `rf_read_data`
@@ -516,6 +552,31 @@ For wide reads, the same locking applies: the read port of the sub-file is
 occupied for `WideBeats` cycles. The IQ must not issue another instruction
 that reads from the same sub-file during a multi-beat read transfer.
 
+**Squash handling during multi-beat transfers:** When a squash signal arrives
+while a multi-beat write is in progress, the writeback stage must:
+1. Immediately deassert `rf_write_wide_valid` on the next cycle.
+2. Discard any remaining beats — the partially-written register retains its
+   previous value (the beats already committed to SRAM are not rolled back).
+   Since the squashed instruction's destination register is no longer
+   architecturally visible, the partial write is harmless: the register will
+   either be reclaimed to the FreeList (and overwritten before next use) or
+   overwritten by a later correct-path instruction.
+3. Release the sub-file write port lock immediately.
+
+When a squash signal arrives during a multi-beat read, the PhysRegFile:
+1. Completes delivery of any beats already in the output pipeline (1–2 beats
+   at most, due to SRAM output registration).
+2. Deasserts `rf_read_wide_valid` on the next cycle.
+3. Releases the sub-file read port lock immediately.
+
+The execute unit must discard any partially-assembled wide register data
+received before the squash. Since the squashed instruction will not consume
+its source operands, the partial data is irrelevant.
+
+In gem5, wide register reads/writes are atomic (`memcpy` or pointer
+dereference), so there is no partial-transfer concept. The multi-beat squash
+behavior is a hardware-only concern.
+
 ### 4.6 Multi-Beat Protocol Overheads
 
 When `WIDE_REGISTER_MODE = MULTI_BEAT`, each wide register transfer carries
@@ -584,6 +645,125 @@ Key implications of this interaction:
    write beat completes. For `RF_READ_LATENCY = 0`, this is `1 + WideBeats`
    cycles after write request; for `RF_READ_LATENCY = 1`, add one cycle for
    the registered SRAM write path.
+
+### 4.8 Multi-Beat Transfer Timing Diagrams
+
+#### 4.8.1 Multi-Beat Write Timing (RF_READ_LATENCY = 0)
+
+```
+                    ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_write_wide_valid │       │ │       │ │       │  ...    │       │
+                    └───────┘ └───────┘ └───────┘         └───────┘
+                    ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_write_wide_beat  │   0   │ │   1   │ │   2   │  ...    │ WideB-1│
+                    └───────┘ └───────┘ └───────┘         └───────┘
+                    ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_write_wide_data  │ Beat0 │ │ Beat1 │ │ Beat2 │  ...    │ BeatN │
+                    └───────┘ └───────┘ └───────┘         └───────┘
+                                                     ┌───────┐
+rf_write_wide_last                                  │   1   │
+                                                     └───────┘
+                    ├─────────┤─────────┤─────────┤         ├─────────┤
+                    Cycle N    N+1       N+2       ...      N+WideB-1
+
+rf_write_wide_phys_reg: held stable across all beats (N through N+WideBeats-1)
+Sub-file write port: locked from cycle N through N+WideBeats-1
+SRAM commit: each beat written to its byte-slice sub-SRAM in the same cycle
+```
+
+**Total write latency:** `WideBeats` cycles (one beat per cycle, data
+committed on each beat). The sub-file write port is released in cycle
+`N + WideBeats`.
+
+#### 4.8.2 Multi-Beat Read Timing (RF_READ_LATENCY = 0)
+
+```
+                    ┌───────┐
+rf_read_req_valid   │       │
+                    └───────┘
+                    ┌───────┐
+rf_read_phys_reg    │  PRF  │
+                    └───────┘
+                              ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_valid           │       │ │       │ │       │  ...    │       │
+                              └───────┘ └───────┘ └───────┘         └───────┘
+                              ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_beat             │   0   │ │   1   │ │   2   │  ...    │ WideB-1│
+                              └───────┘ └───────┘ └───────┘         └───────┘
+                              ┌───────┐ ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_data             │ Beat0 │ │ Beat1 │ │ Beat2 │  ...    │ BeatN │
+                              └───────┘ └───────┘ └───────┘         └───────┘
+                                                               ┌───────┐
+rf_read_wide_last                                            │   1   │
+                                                               └───────┘
+                    ├─────────┤─────────┤─────────┤─────────┤         ├─────────┤
+                    Cycle N    N+1       N+2       N+3       ...      N+WideB
+
+Sub-file read port: locked from cycle N+1 through N+WideBeats
+  (SRAM access completes in cycle N; port released after SRAM read)
+Execute staging buffer: assembles beats 0..WideBeats-1; full operand
+  available at end of cycle N+WideBeats
+```
+
+**Total read latency (RF_READ_LATENCY = 0):** `1 + WideBeats` cycles
+(1 SRAM access + WideBeats beat delivery).
+
+#### 4.8.3 Multi-Beat Read Timing (RF_READ_LATENCY = 1)
+
+```
+                    ┌───────┐
+rf_read_req_valid   │       │
+                    └───────┘
+                    ┌───────┐
+rf_read_phys_reg    │  PRF  │
+                    └───────┘
+                                         ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_valid                      │       │ │       │  ...    │       │
+                                         └───────┘ └───────┘         └───────┘
+                                         ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_beat                        │   0   │ │   1   │  ...    │ WideB-1│
+                                         └───────┘ └───────┘         └───────┘
+                                         ┌───────┐ ┌───────┐         ┌───────┐
+rf_read_wide_data                        │ Beat0 │ │ Beat1 │  ...    │ BeatN │
+                                         └───────┘ └───────┘         └───────┘
+                                                                    ┌───────┐
+rf_read_wide_last                                                  │   1   │
+                                                                    └───────┘
+                    ├─────────┤─────────┤─────────┤─────────┤         ├─────────┤
+                    Cycle N    N+1       N+2       N+3       ...      N+1+WideB
+
+Sub-file read port: locked from cycle N through N+1
+  (1-cycle SRAM access latency; port released after SRAM read completes)
+New read request can be accepted in cycle N+1 while beats are still
+  being delivered from the previous read
+```
+
+**Total read latency (RF_READ_LATENCY = 1):** `1 + 1 + WideBeats` =
+`2 + WideBeats` cycles (1 request + 1 SRAM access + WideBeats beat delivery).
+
+#### 4.8.4 Multi-Beat Write with Same-Cycle Squash
+
+```
+                    ┌───────┐ ┌───────┐                           ┌───────┐
+rf_write_wide_valid │       │ │       │                           │       │
+                    └───────┘ └───────┘                           └───────┘
+                    ┌───────┐ ┌───────┐
+rf_write_wide_beat  │   0   │ │   1   │   (beats 2..WideBeats-1 cancelled)
+                    └───────┘ └───────┘
+                    ┌───────┐ ┌───────┐
+rf_write_wide_data  │ Beat0 │ │ Beat1 │
+                    └───────┘ └───────┘
+                                         ┌───────┐
+squash_valid                           │   1   │  (arrives in cycle N+1)
+                                         └───────┘
+                    ├─────────┤─────────┤─────────┤─────────┤
+                    Cycle N    N+1       N+2       N+3
+
+Sub-file write port: locked in N, N+1; released in N+2
+Beats 0 and 1 are committed to SRAM (not rolled back)
+Beats 2..WideBeats-1 are discarded
+rf_write_wide_last: never asserted (transfer aborted)
+```
 
 ---
 
@@ -759,7 +939,56 @@ The IQ must either serialize their issue or provide dual read ports per bank.
 The bank conflict check can be performed by comparing `phys_reg_index[0]` of
 all source operands for the same class.
 
-### 6.3.1 Exact SRAM Addressing for Wide Registers
+### 6.3.1 Read Port Arbitration
+
+When the number of simultaneous read requests for a class sub-file exceeds
+its `ReadPorts[class]` value, an arbitration scheme must select which reads
+proceed. The recommended scheme is:
+
+**Priority-based arbitration with age ordering:**
+
+1. For each class sub-file, collect all valid read requests
+   (`rf_read_req_valid` signals whose `rf_read_reg_class` matches this class).
+2. Sort requests by instruction age (sequence number, youngest-first for
+   latency-sensitive dependent chains, or oldest-first for fairness).
+3. Grant the first `ReadPorts[class]` requests; deny the rest.
+4. Denied requests are not dropped — the IQ must hold them and re-issue in
+   the next cycle. The `rf_read_ready` signal (or per-class
+   `rf_read_ready[c]`) indicates whether all requests were granted.
+
+**Simpler alternative — round-robin:** For lower hardware cost, a
+round-robin pointer advances each cycle, granting ports starting from the
+pointer position. This provides fairness without age-tracking logic but may
+not optimize for critical-path latency.
+
+**Structural prevention (recommended):** The IQ issue logic should limit the
+number of instructions it issues per cycle such that per-class read port
+limits are never exceeded. This eliminates the need for runtime arbitration
+entirely. The IQ's select logic must track per-class source-operand counts
+for the selected issue group and ensure the sum does not exceed
+`ReadPorts[class]` for any class.
+
+### 6.3.2 Write Port Arbitration
+
+Write port contention is less common than read port contention because
+`WritebackWidth` is typically small (2–4) and each writeback slot targets a
+single destination register class. If two writeback slots target the same
+class sub-file and that sub-file has only one write port, the lower-priority
+slot (higher index) must be deferred to the next cycle.
+
+The recommended priority scheme for write port arbitration:
+1. **Wide register writes** (multi-beat) have the lowest priority — they
+   occupy the port for multiple cycles and should yield to scalar writes.
+2. **Scalar writes** are prioritized by writeback slot index (slot 0 >
+   slot 1 > ...).
+3. **Deferred writes** from the previous cycle have the highest priority.
+
+A deferred write is buffered in a single-entry holding register per
+writeback slot. If the holding register is occupied and a new write arrives,
+the new write overflows to the `instToCommit()` buffer (see IEW block spec
+Section 2.4.3).
+
+### 6.3.3 Exact SRAM Addressing for Wide Registers
 
 For wide register classes (VecReg, VecPredReg, MatReg), the SRAM addressing
 scheme depends on the chosen `WIDE_REGISTER_MODE`:
@@ -824,6 +1053,18 @@ to `1 + WideBeats` cycles (a single multi-beat write with the unmodified
 beats masked off). If byte-write strobes are not available, the full RMW
 sequence must be used.
 
+**Assumption for byte-write strobe optimization:** The byte-write strobe
+approach avoids the RMW read phase only if the writeback stage possesses the
+full wide register value (with unmodified bytes preserved from the original
+register). In gem5, `getWritableReg()` returns a pointer to the SRAM storage,
+so the FU always operates on the full register value and the writeback stage
+has the complete data. In hardware, this assumption holds when the FU
+produces a full-width result (e.g., a vector ALU writing all lanes). If the
+FU modifies only a subset of bytes and the writeback stage does not have the
+full register value, the read phase of the RMW is still required to obtain
+the unmodified bytes. In this case, the writeback stage must perform the
+full RMW sequence regardless of byte-write strobe availability.
+
 ### 6.4 Forwarding Bypass Paths
 
 The bypass logic is described in Section 4.4 (Same-Cycle Write-Then-Read
@@ -834,6 +1075,53 @@ interaction are all defined there.
 The bypass path is a **combinational** path within the execute stage. It adds
 to the critical path (writeback data → bypass → execute ALU input) and may
 require timing-driven pipelining.
+
+### 6.4.1 Forwarding Network Structure
+
+The forwarding bypass network consists of a comparator array and a priority
+MUX that selects between SRAM read data and writeback data for each source
+operand:
+
+**Comparator array:** For each source operand `s` (0 to
+`MaxWidth × MaxSrcRegs - 1`) and each writeback slot `w` (0 to
+`WritebackWidth - 1`), a comparator checks:
+
+```
+match[s][w] = rf_write_req_valid[w] &&
+              rf_write_reg_class[w] == rf_read_reg_class[s] &&
+              rf_write_phys_reg[w] == rf_read_phys_reg[s]
+```
+
+Total comparators: `(MaxWidth × MaxSrcRegs) × WritebackWidth`. For a 4-wide
+machine with 3 source operands and 2 writeback slots: `12 × 2 = 24`
+comparators. For an 8-wide machine: `24 × 4 = 96` comparators.
+
+**Priority MUX:** For each source operand `s`, if any `match[s][w]` is true,
+the bypass data from the highest-priority matching writeback slot (lowest `w`)
+is selected over the SRAM read data:
+
+```
+bypass_hit[s] = OR(match[s][*])
+bypass_data[s] = priority_select(rf_write_data, match[s][*])
+rf_read_data[s] = bypass_hit[s] ? bypass_data[s] : sram_read_data[s]
+```
+
+**Timing path:** The critical path through the forwarding network is:
+1. Writeback data valid → comparator match (1 XOR + 1 AND per comparator)
+2. Priority encode across writeback slots (log2(WritebackWidth) MUX stages)
+3. Final 2:1 MUX select (bypass vs. SRAM read)
+
+For `RF_READ_LATENCY = 1`, the bypass comparison and MUX are registered
+alongside the read data, adding one pipeline stage but removing the
+combinational path from the critical path.
+
+**Wide register bypass:** When `WIDE_REGISTER_MODE = WIDE_BUS`, the
+forwarding network uses `MaxDataWidth`-wide comparators and MUXes. When
+`WIDE_REGISTER_MODE = MULTI_BEAT`, wide register bypass is not supported
+through the scalar forwarding network — the execute unit must wait for the
+full multi-beat read to complete. A separate wide forwarding path could be
+added but is typically not cost-effective given the low frequency of
+back-to-back wide register dependencies.
 
 ---
 
@@ -933,6 +1221,18 @@ handle `InvalidRegClass` and would panic if called with that class.
 A hardware implementation should gate `rf_write_req_valid` at the source
 (writeback stage) so that invalid-class writes are never asserted, rather
 than relying on a no-op path inside the PhysRegFile.
+
+**Interface-level behavior for InvalidRegClass:**
+
+| Operation | Interface Behavior | Rationale |
+|-----------|-------------------|-----------|
+| Write | `rf_write_req_valid` must never be asserted for `InvalidRegClass`. The writeback stage gates this at the source. | No SRAM storage exists for InvalidRegClass; asserting the write would target an undefined sub-file. |
+| Read | `rf_read_req_valid` must never be asserted for `InvalidRegClass`. The IQ must not issue instructions with InvalidRegClass source operands. | In gem5, `getReg()` with `InvalidRegClass` hits the `default` case and panics ([regfile.hh:200-202](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L202)). Hardware should prevent this structurally. |
+| Scoreboard | InvalidRegClass PhysRegIds exist in the flat index space but are always marked "ready" by the `isAlwaysReady()` short-circuit (see Scoreboard block spec). | No writeback ever targets InvalidRegClass, so the Scoreboard bit is never cleared. |
+
+If a defensive hardware implementation chooses to handle InvalidRegClass
+requests gracefully rather than preventing them structurally, the behavior
+should be: writes are silently ignored (no SRAM access), reads return zero.
 
 ---
 
