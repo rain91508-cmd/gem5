@@ -205,8 +205,12 @@ procedure readHead(tid):
 ```
 
 > **Note:** When the FTQ is in `Locked` state, `readHead()` returns the head
-> entry (Locked ≠ Invalid). The head entry remains accessible for Fetch to
-> consume.
+> entry. `Locked` is distinct from `Invalid` — the `readHead()` check only
+> returns `nullptr` when `ftqStatus[tid] == Invalid` or the queue is empty.
+> Since `Locked != Invalid` and the queue is non-empty (lock requires at least
+> one entry), `readHead()` successfully returns the head entry. This is
+> intentional: the head fetch target remains valid and accessible for Fetch to
+> consume even while the rest of the queue is blocked.
 
 #### 2.3.2 popHead — Failure Semantics
 
@@ -512,7 +516,12 @@ The FTQ supports forward and backward iteration over all entries for a given
 thread. These are used by BAC during squash recovery and history management:
 
 - **`forAllForward(tid, f)`** — Applies function `f` to each entry from
-  head to tail.
+  head to tail. **Potentially dead code:** `forAllForward` has no callers in the
+  gem5 O3 codebase (as of the current implementation). It is defined in
+  [ftq.hh:301](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L301) and implemented in
+  [ftq.cc:170-175](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L170-L175) but is
+  never invoked. A hardware implementation may omit this operation unless a
+  future use case arises.
 - **`forAllBackward(tid, f)`** — Applies function `f` to each entry from
   tail to head. Used by BAC's `squashBpuHistories()` to detach history
   entries in reverse order (newest first), ensuring correct BPU state
@@ -786,6 +795,14 @@ backward iteration.
 | Dequeue (FTQ → Fetch) | 1 FT/cycle | Fetch consumes one fetch target at a time (may consume multiple FTs per cycle if `maxFTPerCycle > 1` — see Section 2.3.3) |
 | Squash | All entries in 1 cycle | Atomic full clear |
 
+**Concurrent enqueue and dequeue in the same cycle:** BAC's `insert()` (write at
+tail) and Fetch's `popHead()` (read/remove at head) operate on opposite ends of
+the circular buffer and can execute in the same cycle without conflict. This
+requires a 1-write-port, 1-read-port SRAM configuration: the write port is used
+by BAC enqueue at the tail index, and the read port is used by Fetch to read the
+head entry. The head and tail indices are independent, so both operations can
+proceed simultaneously as long as the queue is neither empty nor full.
+
 > **HW note:** gem5's Fetch supports consuming multiple fetch targets per cycle
 > via `maxFTPerCycle` and `maxTakenPredPerCycle` parameters
 > ([fetch.cc:1341-1342](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1341-L1342)).
@@ -982,7 +999,7 @@ notifications or assert checks.
 |-----------|------|-------------|-------------------------|------------|
 | `FTQSize` | unsigned | Number of entries per thread in the FTQ | 8 (gem5 default: `numFTQEntries` at [BaseO3CPU.py:223](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L223)) | `numEntries`, `isFull()`, `numFreeEntries()`, structural sizing |
 | `MaxThreads` | int | Maximum number of hardware threads | 4 ([limits.hh:50](file:///home/cp/gem5/src/cpu/o3/limits.hh#L50)) | Per-thread state arrays (`ftq[MaxThreads]`, `ftqStatus[MaxThreads]`) |
-| `MaxWidth` | int | Maximum fetch width (instructions per cycle) | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Fetch stage internal bandwidth; not directly used by FTQ output interface (which delivers one entry at a time via `ftq_head_entry`) |
+| `MaxWidth` | int | Maximum fetch width (instructions per cycle). This is an inherited context parameter from the O3 pipeline limits (`limits.hh`), used for array sizing and width validation across pipeline stages (fetch, decode, rename, iew, commit). It is **not** used by the FTQ output interface, which delivers one entry at a time via `ftq_head_entry`. | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Pipeline-wide width parameter; not consumed by FTQ logic or output interface |
 | `PCStateWidth` | int | Fixed-width PC encoding (see Section 5.5 of parent spec) | 64–96 bits | `start_pc`, `end_pc`, `pred_target` fields |
 | `FTSeqNumWidth` | int | Fetch target sequence number width | 48–64 bits | `ft_seqnum` field |
 | `ThreadIdWidth` | int | Thread ID encoding width | 2 bits (for MaxThreads=4) | `tid` field, all per-thread indexed signals |
@@ -1011,6 +1028,20 @@ notifications or assert checks.
 and pointer indirection, making the design synthesizable. The fixed entry
 count (`FTQSize`) allows direct indexing. Per-thread head/tail pointers
 replace the linked-list traversal.
+
+**SRAM port requirements (per thread):**
+
+| Port | Direction | User | Width | Description |
+|------|-----------|------|-------|-------------|
+| Write port 1 | BAC → FTQ tail | `insert()` | 1 entry/cycle | BAC enqueue at tail index. Active when `bac_to_ftq.ftq_entry_valid == 1` and `ftq_full[tid] == 0`. |
+| Read port 1 | FTQ head → Fetch | `readHead()` / `popHead()` | 1 entry/cycle | Fetch reads head entry for I-cache access and consumption. Active when `ftq_head_valid == 1`. |
+| Read port 2 (optional) | FTQ iteration → BPU | `squashBpuHistories()` via `forAllBackward()` | 1 entry/cycle | Sequential backward iteration for BPU history cleanup during squash. This port can share with Read port 1 since Fetch does not consume during squash (FTQ is Invalid or being squashed). If time-multiplexed with Read port 1, the `squashBpuHistories()` iteration takes O(FTQSize) cycles. |
+
+**Minimum SRAM configuration:** 1 write port + 1 read port (with time-multiplexing
+for squash iteration). **Full-performance configuration:** 1 write port + 2 read
+ports (allowing concurrent Fetch consumption and squash iteration, though this
+combination does not arise in practice since Fetch cannot consume while the FTQ
+is being squashed).
 
 **Impact:** The `forAllForward` and `forAllBackward` iteration operations
 become sequential SRAM reads bounded by `FTQSize`. BAC's `squashBpuHistories()`

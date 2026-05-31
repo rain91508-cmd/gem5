@@ -63,11 +63,11 @@ Barriers are always non-speculative. The 2-bit encoding (`10`) encodes this rela
 After all dependencies are checked, if `inst->readyToIssue()` (all source registers ready and `canIssue` flag set):
 
 - **Non-memory instructions**: Push onto `readyInsts[op_class]` priority queue. Update the global age-ordered `listOrder` if this instruction is older than the current head of its op-class queue.
-- **Memory instructions**: Notify the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction becomes eligible for select. See the MemDepUnit block spec Section 2.4 for details.
+- **Memory instructions**: Notify the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction becomes eligible for select. See the MemDepUnit block spec Section 2.4 for details. This means memory instructions whose registers become ready at dispatch are eligible for select in cycle N+1 (after MemDepUnit wakeup), not cycle N — a 1-cycle latency penalty compared to non-memory instructions that are eligible for select in the same cycle their registers become ready.
 
 #### 2.1.5 `recordProducer(inst)`
 
-Called **only for NOPs** that bypass IQ insertion (`add_to_iq = false` in IEW dispatch). Simply calls `addToProducers(inst)` to register destination registers in the dependency graph without inserting the instruction into the IQ. In hardware, this is implicit in the insert operation — no separate signal is needed.
+Called **only for NOPs** that bypass IQ insertion (`add_to_iq = false` in IEW dispatch). Simply calls `addToProducers(inst)` to register destination registers in the dependency graph without inserting the instruction into the IQ. NOPs are handled entirely by the IEW dispatch stage — they are marked as issued, executed, and can-commit at dispatch time ([iew.cc:1054-1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1054-L1056)), and never reach the IQ insert interface. The only IQ-side effect of a NOP is the `recordProducer()` call, which ensures that the NOP's destination registers are marked busy in the dependency graph and regScoreboard so that dependent instructions are properly tracked. In hardware, this is implicit in the insert operation — no separate signal is needed.
 
 #### 2.1.6 Double-Produce Invariant
 
@@ -288,9 +288,26 @@ This is a bookkeeping operation — the actual instruction resources (FU, depend
 
 `violation(store, faulting_load)` forwards the store-load pair to `memDepUnit[tid].violation(store, faulting_load)` to update the StoreSet memory dependence predictor. This is independent of the squash path (which is handled by IEW/Commit).
 
+### 2.13 SerializeAfter Gating (`bc_serialize_after_active`)
+
+When Commit asserts `bc_serialize_after_active[tid]`, a `SerializeAfter` instruction is in-flight but not yet committed for thread `tid`. The IQ must prevent younger instructions from that thread from issuing until the signal is deasserted.
+
+**Gating mechanism:**
+
+1. **Signal assertion** — Commit asserts `bc_serialize_after_active[tid]` combinationally when a `SerializeAfter` instruction is detected at the ROB head (see Commit block spec Section 7.2). The signal arrives at the IQ after `commitToIEWDelay` cycles through the backward time buffer.
+2. **IQ gating** — While `bc_serialize_after_active[tid]` is asserted, the IQ prevents all instructions belonging to thread `tid` that are younger than the `SerializeAfter` instruction from being selected for issue. This is implemented by gating the `can_issue` eligibility check during the select phase: instructions from thread `tid` are skipped in `scheduleReadyInsts()` when the signal is asserted. Instructions already in the ready queues remain there but are not issued; no instructions are removed from the ready queues or dependency graph.
+3. **Signal deassertion** — When the `SerializeAfter` instruction commits, Commit deasserts `bc_serialize_after_active[tid]`. The IQ resumes normal scheduling for thread `tid` in the cycle after the deassertion arrives. Instructions that were held in the ready queues become eligible for select immediately — no re-wakeup or re-insertion is needed.
+4. **Interaction with insert** — While `bc_serialize_after_active[tid]` is asserted, the IQ continues to accept new instructions from thread `tid` via the insert interface. These instructions are inserted normally (dependency tracking, regScoreboard updates, `addIfReady`), but they are gated from issue by the same `can_issue` check. This allows the IQ to build up ready instructions so that when the signal is deasserted, multiple instructions can issue in the same cycle (subject to issue-width and FU constraints).
+5. **Interaction with squash** — If a squash occurs while `bc_serialize_after_active[tid]` is asserted, the squash handling (Section 2.11) proceeds normally. The `SerializeAfter` instruction itself may be squashed if it is younger than the squash point; in that case, Commit will deassert the signal as part of squash recovery.
+6. **Interaction with non-speculative scheduling** — Non-speculative instructions (Section 2.7) are already gated by `can_issue` (set only when Commit releases them via `iq_non_spec_seqnum`). The `bc_serialize_after_active` gating is orthogonal: even if a non-speculative instruction is released by Commit while the signal is asserted, it remains gated until the signal is deasserted.
+
+**Hardware implementation:** The gating check is a single AND gate per thread in the select path: `issue_eligible = can_issue && !bc_serialize_after_active[tid]`. This adds minimal logic to the critical select path.
+
+**gem5 deviation:** In gem5, `SerializeAfter` is handled by Rename converting it to a `SerializeBefore` on the next instruction ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)), which stalls the entire pipeline in Rename. This spec uses a direct Commit→IQ signal instead, allowing younger instructions to remain in the IQ and issue immediately once the serializing instruction commits. See top-level spec Section 2.5 HW Implementation Note on `SerializeAfter`.
+
 ---
 
-### 2.13 SMT Partitioning
+### 2.14 SMT Partitioning
 
 The IQ supports SMT thread sharing via configurable policies, implemented by the `IQUnit` wrapper class ([inst_queue.hh:82-159](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L82)):
 
@@ -300,6 +317,12 @@ The IQ supports SMT thread sharing via configurable policies, implemented by the
 | **Partitioned** | Each thread is allocated a fixed portion of the IQ (`maxEntries[tid] = IQSize / numThreads`). A thread cannot exceed its partition even if other threads have free entries. |
 | **Threshold** | Each thread has a maximum threshold (`maxEntries[tid] = IQSize * smtIQThreshold / 100`). Threads can use up to their threshold but cannot exceed it. Unused entries below the threshold are available to other threads. |
 
+**Threshold policy edge cases:**
+- `smtIQThreshold = 0`: `maxEntries[tid] = 0` for all threads. No thread can insert any instructions. This is a degenerate configuration — the IQ is effectively disabled.
+- `smtIQThreshold = 100`: `maxEntries[tid] = IQSize` for all threads. Each thread can use up to the entire IQ, equivalent to the Dynamic policy.
+- Single active thread: When only one thread is active, `resetEntries()` overrides `maxEntries[tid]` to `IQSize` regardless of the threshold, giving the sole active thread full access (matching gem5 behavior at [inst_queue.cc:162-164](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L162-L164)).
+- Integer truncation: `maxEntries[tid]` is computed as `(int)(threshold * IQSize)`, which truncates toward zero. For small IQ sizes or low thresholds, this may result in `maxEntries[tid] = 0` even when `smtIQThreshold > 0` (e.g., `smtIQThreshold = 1` with `IQSize = 64` yields `maxEntries = 0`).
+
 Per-thread tracking:
 - `count[tid]` — Number of IQ entries currently used by thread `tid`.
 - `maxEntries[tid]` — Maximum entries allowed for thread `tid` (determined by policy).
@@ -307,9 +330,21 @@ Per-thread tracking:
 
 On thread count changes (`resetEntries()`), `maxEntries[]` is recalculated based on the active thread count and the configured policy.
 
+### 2.15 Drain and CPU Handover
+
+**Drain detection** — The IQ is considered drained when all of the following conditions hold:
+1. `dependGraph.empty()` — No consumer edges remain in the dependency graph.
+2. `instsToExecute.empty()` — No issued instructions pending Execute.
+3. `wbOutstanding == 0` — No multi-cycle FU operations in flight.
+4. `memDepUnit[tid].isDrained()` for all threads — No pending memory dependencies.
+
+This corresponds to `InstructionQueue::isDrained()` at [inst_queue.cc:553-561](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L553-L561). The `instList[tid]` lists are not checked by `isDrained()` because committed entries are cleaned up lazily via the commit notification path; they do not represent in-flight work.
+
+**CPU handover** — When the CPU takes over from another CPU (e.g., during a simulator configuration switch), `takeOverFrom()` resets all IQ state: clears the dependency graph, drains all instruction lists, resets the regScoreboard, and resets per-thread counters. This corresponds to `InstructionQueue::takeOverFrom()` at [inst_queue.cc:574-577](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L574-L577), which delegates to `resetState()`. The FUPool is also reset separately by IEW. After handover, the IQ is in a clean initial state with all entries free and no in-flight instructions.
+
 ---
 
-### 2.14 Writeback Path
+### 2.16 Writeback Path
 
 When an instruction completes execution, the writeback stage performs three simultaneous updates, all combinational (same-cycle):
 
@@ -349,7 +384,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `iq_insert_ack` | 1 | IQ → IEW | Dispatch cycle | Insertion acknowledged (asserted when instruction is successfully inserted; deasserted if `iq_insert_full` was high or insertion was rejected) |
+| `iq_insert_ack[MaxWidth]` | MaxWidth | IQ → IEW | Dispatch cycle | Per-slot insertion acknowledgment (1 bit per slot). Asserted when the corresponding slot's instruction is successfully inserted; deasserted if the slot's insertion was rejected (e.g., IQ full for that thread, SMT policy limit reached). A per-slot bitmap is required because up to MaxWidth instructions may be inserted in parallel and individual slots may succeed or fail independently. |
 | `iq_insert_full` | 1 | IQ → IEW | Dispatch cycle | IQ is full; insertion rejected |
 | `iq_issue_valid[MaxWidth]` | MaxWidth | IQ → IEW | Issue cycle | Per-slot issue valid |
 | `iq_issue_insts[MaxWidth]` | DynInstWidth each | IQ → IEW | Issue cycle | Issued instruction payload (see Section 3.4.9 for fields) |
@@ -475,7 +510,7 @@ Within a single cycle (when `IQ_WAKE_SELECT_CYCLES = 1`):
 2. **Writeback wakeup** — `wakeDependents(completed_inst)`: CAM match, set ready bits, call `addIfReady` for each consumer.
 3. **MemDepUnit wakeup processing** — Process `mdu_wakeup_valid`/`mdu_wakeup_seqnum` from the MemDepUnit: set `mem_deps_ready` scoreboard bit for each woken instruction. Instructions with both `regs_ready` and `mem_deps_ready` are eligible for select.
 4. **Deferred/blocked drain** — `getDeferredMemInstToExecute()` + `getBlockedMemInstToExecute()`: move resolved memory instructions to ready queues.
-5. **Select** — `scheduleReadyInsts()`: iterate `listOrder`, pop from `readyInsts[op_class]`, allocate FU, issue.
+5. **Select** — `scheduleReadyInsts()`: iterate `listOrder`, pop from `readyInsts[op_class]`, allocate FU, issue. Skip instructions from threads where `bc_serialize_after_active[tid]` is asserted (Section 2.13).
 6. **Issue** — Push issued instructions to `issueToExecuteQueue`.
 7. **Commit notification** — `commit(seqNum, tid)`: free entries from `instList`.
 
@@ -485,7 +520,7 @@ Within a single cycle (when `IQ_WAKE_SELECT_CYCLES = 1`):
 |-----------|---------|-------|
 | CAM match (wakeup) | 1 cycle (combinational within wake-select cycle) | Match producer dest regs against consumer src regs in dependency graph |
 | Select arbiter | 1 cycle (combinational within wake-select cycle) | Age-ordered priority queue lookup + round-robin across classes |
-| FU allocation | 0 cycles (combinational) | `FUPool::getUnit()` is same-cycle |
+| FU allocation | Same cycle (combinational, within select path) | `FUPool::getUnit()` is same-cycle |
 | Issue to Execute | 1 cycle | Via `issueToExecuteQueue` TimeBuffer |
 | FU completion | `op_latency` cycles | From issue to completion event; `FUCompletion` scheduled at `curTick() + op_latency - 1`. For `NoCapableFU`, the instruction is issued with latency 1 and `fu_free_next_cycle` is set — the FU is freed in the next cycle since there is no real FU to occupy. |
 | MemDepUnit insert | 0 cycles (combinational) | Insert operations complete in the dispatch cycle |
@@ -530,6 +565,13 @@ readyInsts[Num_OpClasses]:
 
 **Hardware mapping:** Age-ordered comparators per op-class. For small queue depths, a content-addressable structure with a leading-one detector on the age comparator outputs suffices. For larger depths, a heap or sorted circular buffer.
 
+**Concrete hardware structure:** Each `readyInsts[op_class]` priority queue maps to a **compact age-ordered CAM** per op-class:
+- **Storage:** A register file of `IQSize` entries per op-class, each holding a `SeqNumWidth` sequence number and a valid bit. Only entries whose instructions belong to this op-class and are ready are marked valid.
+- **Select logic:** A priority encoder that finds the entry with the smallest valid sequence number (oldest instruction). This is implemented as a comparator tree: a binary reduction tree of `min()` comparators across all valid entries, followed by an encoder to identify the winning entry. Depth of the comparator tree is `log2(IQSize)`.
+- **Push:** Set valid bit and write sequence number for the newly ready instruction. No sorting required — the comparator tree finds the minimum on each select cycle.
+- **Pop (issue):** Clear the valid bit of the issued instruction. The comparator tree naturally selects the next-oldest instruction on the following cycle.
+- **Area/latency trade-off:** For `Num_OpClasses` queues each with up to `IQSize` entries, the total storage is `Num_OpClasses × IQSize × (SeqNumWidth + 1)` bits. The comparator tree latency per op-class is `O(log IQSize)`. For wide issue machines, the trees can be pipelined across two cycles (see `IQ_WAKE_SELECT_CYCLES = 2`).
+
 ### 5.3 Global Age-Ordered List
 
 ```
@@ -542,6 +584,13 @@ listOrder: list<ListOrderEntry>
 Sorted by `oldestInst` ascending (oldest first). Updated on every `addReadyInst` or instruction issue.
 
 **Hardware mapping:** A sorted list of `{OpClass, oldest_seqNum}` entries, maintained by insertion sort. Max length = `Num_OpClasses`.
+
+**Concrete hardware structure:** The `listOrder` maps to an **age-comparator tree across op-classes**:
+- **Storage:** A register file of `Num_OpClasses` entries, each holding `{OpClassWidth, SeqNumWidth, valid}`. At most `Num_OpClasses` entries are valid simultaneously (one per op-class that has ready instructions).
+- **Global oldest selection:** A comparator tree across all valid entries finds the entry with the smallest `oldestInst` (globally oldest instruction). This is the first instruction to issue. After issuing, the entry is updated with the next-oldest sequence number from the corresponding `readyInsts[op_class]` queue, or invalidated if that queue is now empty.
+- **Multi-issue selection:** For issue widths > 1, the comparator tree performs iterative selection: after selecting the globally oldest, mask it out and re-evaluate for the next-oldest, up to `IssueWidth` selections per cycle. Alternatively, a sorting network can produce the top-K oldest entries in a single pass.
+- **Insertion sort replacement:** The gem5 C++ implementation uses an O(N) insertion sort (`addToOrderList`) to maintain the sorted list. In hardware, the sorted list is not explicitly maintained — the comparator tree dynamically finds the minimum on each cycle. This eliminates the insertion-sort bottleneck for wide machines where `Num_OpClasses` is large (e.g., 30+). The `queueOnList[]` and `readyIt[]` helper arrays map to the valid bits and index registers in the comparator tree.
+- **Update on issue/pop:** When an instruction issues from `readyInsts[op_class]`, the corresponding `listOrder` entry is updated with the new top-of-queue sequence number from that op-class. If the queue is now empty, the entry is invalidated. This update is combinational within the select cycle.
 
 **Helper arrays:**
 ```
@@ -605,6 +654,29 @@ Each IQ entry (one per in-flight instruction in the IQ) holds:
 | `at_commit` | 1 | Non-spec instruction reached commit |
 | `no_capable_fu` | 1 | No FU in the pool provides this capability (instruction was issued speculatively; fatal if it reaches Commit) |
 | `wb_outstanding` | 1 | Instruction is in flight to a multi-cycle FU (FUCompletion event pending) |
+
+**Per-entry total width:** Summing all fields (assuming typical widths: SeqNumWidth = 64, PhysRegIdWidth = 7, OpClassWidth = 5, FUIdxWidth = 4, ThreadIdWidth = 3, MaxSrcRegs = 8, MaxDestRegs = 6):
+
+| Component | Bit Count |
+|-----------|-----------|
+| Control bits (valid, is_mem_ref, is_load, is_store, is_non_spec, is_barrier, mem_deps_ready, issued, executed, can_commit, squashed, can_issue, at_commit, no_capable_fu, wb_outstanding) | 15 |
+| `seqNum` | 64 |
+| `tid` | 3 |
+| `op_class` | 5 |
+| `num_srcs` | 4 |
+| `num_dests` | 3 |
+| `phys_src_reg[8]` | 56 |
+| `phys_dest_reg[6]` | 42 |
+| `src_ready[8]` | 8 |
+| `fu_idx` | 4 |
+| **Total** | **~204 bits** |
+
+**SRAM organization:** The IQ entry array is implemented as a multi-port SRAM with the following organization:
+- **Depth:** `IQSize` entries
+- **Width:** ~204 bits per entry
+- **Write ports:** 1 (dispatch insert — up to MaxWidth writes per cycle, time-division multiplexed or banked by slot)
+- **Read ports:** 1 (select — reads the oldest ready entry per op-class; CAM-based wakeup reads are handled by the dependency graph SRAM, not the entry array)
+- **CAM functionality:** Source register fields (`phys_src_reg[]`) are compared against completing producer destination registers for wakeup. This is implemented as a separate tag CAM overlay on the entry array, not as a full CAM on all fields. The dependency graph (Section 5.1) serves as the primary CAM structure for wakeup; the entry array's `src_ready[]` bits are updated by the wakeup path.
 
 ### 5.7 Memory Replay Lists
 
@@ -703,9 +775,25 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 
 **gem5 behavior:** The IQ interface includes both an acknowledgment signal (`iq_insert_ack`) and a full signal (`iq_insert_full`) for insert flow control.
 
-**This spec:** Retains both `iq_insert_ack` and `iq_insert_full` for consistency with the top-level spec (Section 3.3.5) and the IEW block spec (Section 3.6). The `iq_insert_ack` signal provides per-slot insertion acknowledgment — asserted when the instruction was successfully inserted; deasserted if `iq_insert_full` was high or the insertion was rejected. The `iq_free_entries` count provides additional occupancy information for dispatch throttling.
+**This spec:** Retains both `iq_insert_ack[MaxWidth]` and `iq_insert_full` for consistency with the top-level spec (Section 3.3.5) and the IEW block spec (Section 3.6). The `iq_insert_ack[MaxWidth]` signal provides per-slot insertion acknowledgment — 1 bit per slot, asserted when the corresponding slot's instruction was successfully inserted; deasserted if the slot's insertion was rejected (e.g., IQ full for that thread, SMT policy limit reached). A per-slot bitmap is required because up to MaxWidth instructions may be inserted in parallel and individual slots may succeed or fail independently. The `iq_free_entries` count provides additional occupancy information for dispatch throttling.
 
-**Rationale:** The acknowledgment signal provides a dedicated handshake that is standard for hardware flow control. While `iq_free_entries` provides occupancy information, `iq_insert_ack` provides a per-cycle confirmation that the current insertion succeeded, which is valuable for dispatch tracking and debugging. The dispatch stage can use `iq_free_entries` for pre-insertion throttling and `iq_insert_ack` for post-insertion confirmation.
+**Rationale:** The per-slot acknowledgment signal provides a dedicated handshake that is standard for hardware flow control. While `iq_free_entries` provides occupancy information, `iq_insert_ack[MaxWidth]` provides a per-cycle, per-slot confirmation that each insertion succeeded or failed, which is valuable for dispatch tracking and debugging. The dispatch stage can use `iq_free_entries` for pre-insertion throttling and `iq_insert_ack[MaxWidth]` for post-insertion confirmation.
+
+### 7.6 SerializeAfter Gating via `bc_serialize_after_active`
+
+**gem5 behavior:** `SerializeAfter` is handled by Rename converting it to a `SerializeBefore` on the next instruction ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)). This stalls the entire pipeline in Rename via `SerializeStall`. The edge case where the `SerializeAfter` instruction is the last in a rename batch is handled by the `serializeOnNextInst[tid]` flag ([rename.cc:614-621](file:///home/cp/gem5/src/cpu/o3/rename.cc#L614-L621)).
+
+**This spec:** A dedicated `bc_serialize_after_active[tid]` signal from Commit to IQ. When asserted, the IQ gates younger instructions from issue. When deasserted, the IQ releases held instructions immediately. See Section 2.13 for the full functional description.
+
+**Rationale:** The direct signal approach avoids the `serializeOnNextInst` edge case, allows younger instructions to remain in the IQ (ready to issue immediately once the serializing instruction commits), and does not stall the entire pipeline in Rename. The IQ-side gating logic is minimal (one AND gate per thread in the select path). See top-level spec Section 2.5 HW Implementation Note on `SerializeAfter`.
+
+### 7.7 Per-Slot Insert Acknowledgment
+
+**gem5 behavior:** The IQ processes inserts one instruction at a time in a dispatch loop. There is no explicit per-slot acknowledgment — success is implied if the IQ was not full at the time of insertion.
+
+**This spec:** The `iq_insert_ack[MaxWidth]` signal provides 1 bit per slot, allowing the dispatch stage to determine which specific slots succeeded or failed when up to MaxWidth instructions are inserted in parallel.
+
+**Rationale:** With parallel inserts, a scalar acknowledgment cannot identify which slots succeeded. Per-slot acknowledgment is standard for wide hardware interfaces and enables precise dispatch tracking.
 
 ---
 
@@ -735,6 +823,13 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 | `cacheUnblocked()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1239-1247 |
 | `violation()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L1275-1281 |
 | `processFUCompletion()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L822-843 |
+| `isDrained()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L553-561 |
+| `takeOverFrom()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L574-577 |
+| `resetState()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L144-151 |
+| `recordProducer()` | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L306-310 |
+| NOP dispatch handling | [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) | L1050-1062 |
+| `IQUnit` constructor (SMT thresholds) | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L67-116 |
+| `IQUnit::resetEntries()` | [inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc) | L153-168 |
 | `FUCompletion` class | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L185-213 |
 | `DependencyGraph` class | [dep_graph.hh](file:///home/cp/gem5/src/cpu/o3/dep_graph.hh) | L76-142 |
 | `regScoreboard` declaration | [inst_queue.hh](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh) | L533 |

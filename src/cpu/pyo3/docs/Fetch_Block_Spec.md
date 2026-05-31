@@ -41,6 +41,7 @@
    - 3.4 [Fetch ↔ ITLB](#34-fetch--itlb)
    - 3.5 [Fetch ↔ I-Cache](#35-fetch--i-cache)
    - 3.6 [Backward Bus Signals Consumed by Fetch](#36-backward-bus-signals-consumed-by-fetch)
+   - 3.6a [Fetch → BAC: `fetch_to_bac` Backward Bus Signals](#36a-fetch--bac-fetch_to_bac-backward-bus-signals)
    - 3.7 [BPU Placeholder Signals](#37-bpu-placeholder-signals)
 4. [Timing](#4-timing)
    - 4.1 [I-Cache Hit/Miss Latency](#41-i-cache-hitmiss-latency)
@@ -240,6 +241,25 @@ asynchronously in `finishTranslation()`:
      via `finishTranslationEvent` (a scheduled `Event` that re-calls
      `finishTranslation()` next cycle).
    - The thread enters `TrapPending`.
+
+> **HW Mechanism for `finishTranslationEvent`:** In gem5, `finishTranslationEvent`
+> is a scheduled event that fires one cycle later to retry fault injection when
+> the fetchQueue was full. In hardware, this maps to a **single-entry fault
+> pending register** per thread with a **one-cycle retry state**:
+>
+> | HW Component | Description |
+> |-------------|-------------|
+> | `fault_pending_valid[tid]` | 1-bit register indicating a deferred fault is waiting |
+> | `fault_pending_data[tid]` | Register holding the `Fault` and `RequestPtr` from the deferred translation |
+> | Retry logic | At the start of each cycle, if `fault_pending_valid[tid]` is set and `fetchQueue[tid]` has room and `numInst < fetchWidth`, the fault is injected (NOP DynInst created) and `fault_pending_valid[tid]` is cleared. Otherwise, it remains pending. |
+> | Priority | The retry has priority over normal fetch — if `fault_pending_valid[tid]` is set, the fetch loop must attempt fault injection before extracting new instructions from the fetch buffer. |
+>
+> This mechanism ensures that a translation fault is never lost: it is held in
+> the pending register until the fetchQueue drains enough to accommodate the
+> fault-carrying NOP. The `isDrained()` check at [fetch.cc:449](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L449)
+> verifies that no `finishTranslationEvent` is pending before declaring the
+> stage drained — the hardware equivalent is checking `fault_pending_valid[tid] == 0`
+> for all threads.
 
 4. **Success path**: The translated physical address is validated against
    `cpu->system->isMemAddr()`. If invalid, the thread enters `NoGoodAddr`
@@ -455,11 +475,18 @@ When `numThreads > 1`, Fetch selects the thread to fetch each cycle via
 | `RoundRobin` | Rotate through `priorityList`; select the first thread in `Running`, `IcacheAccessComplete`, or `Idle` status. Move it to the back of the list. | Implemented (default) |
 | `IQCount` | Select the thread with the fewest entries in the Issue Queue (read from `fromIEW->iewInfo[tid].iqCount`). | Implemented |
 | `LSQCount` | Select the thread with the fewest entries in the Load/Store Queue (read from `fromIEW->iewInfo[tid].ldstqCount`). | Implemented |
-| `Branch` | Favor the thread with the fewest branches. | **Unimplemented** — panics at runtime ([fetch.cc:1569](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1569)). |
+| `Branch` | Favor the thread with the fewest branches. | **Unimplemented** — panics at runtime ([fetch.cc:1569](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1569)). **Out of scope for hardware implementation.** |
 
 All policies filter candidates to threads in `Running`, `IcacheAccessComplete`,
 or `Idle` status. If no eligible thread exists, `InvalidThreadID` is returned
 and the `fetch()` call is skipped.
+
+> **HW Scope Note:** The `Branch` policy is unimplemented in gem5 and panics
+> at runtime. It is **out of scope** for a hardware implementation. A hardware
+> design should support `RoundRobin` (default), `IQCount`, and `LSQCount` only.
+> If `Branch` policy is desired in the future, it would require a per-thread
+> branch count register updated via the backward bus from IEW or Commit, and
+> an arbitration comparator similar to `IQCount`/`LSQCount`.
 
 For **single-threaded** mode (`numThreads == 1`), the policy is bypassed:
 the single active thread is returned if it is in `Running`, `IcacheAccessComplete`,
@@ -473,6 +500,15 @@ Threads are added at initialization and removed via `deactivateThread()`.
 > `LSQCount` require the backward bus to carry per-thread resource counts
 > from IEW (see `fromIEW->iewInfo[tid].iqCount` and
 > `fromIEW->iewInfo[tid].ldstqCount`).
+
+**Fetch Policy Summary:**
+
+| Policy | Arbiter Type | Backward Bus Dependency | Hardware Complexity | Default |
+|--------|-------------|------------------------|--------------------| -------|
+| `RoundRobin` | Priority list rotation | None | Low — circular pointer + priority mux | Yes |
+| `IQCount` | Min-value comparator | `iewInfo[tid].iqCount` (IEW → Fetch) | Medium — per-thread comparator tree | No |
+| `LSQCount` | Min-value comparator | `iewInfo[tid].ldstqCount` (IEW → Fetch) | Medium — per-thread comparator tree | No |
+| `Branch` | N/A (unimplemented) | N/A | Out of scope | No |
 
 ### 2.11 Squash Handling
 
@@ -807,6 +843,7 @@ spec Section 3.4 for the full signal table and handshake protocol.
 | `pop_head_resp_valid` | 1 | FTQ → Fetch | Pop completed |
 | `pop_head_resp_success` | 1 | FTQ → Fetch | Pop succeeded (true) or failed (false) |
 | `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Failure reason code (0: bpu_history_valid, 1: Locked) |
+| `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty; idempotent if already `Invalid`. Two use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. Combinational — takes effect immediately. See FTQ block spec Section 2.5 for full semantics. |
 
 > **Cross-reference with top-level spec:** The top-level spec (Section 3.1.2)
 > defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in
@@ -822,30 +859,26 @@ spec Section 3.4 for the full signal table and handshake protocol.
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, fault, etc.) |
+| `fd_size` | log2(MaxWidth+1) | Number of valid instructions this cycle. Derivable from the set-bit count of `fd_valid[]` — included for interface consistency with the top-level spec (Section 3.1.3) and the Decode block spec (Section 4.1). A hardware implementation may omit and derive from `fd_valid[]`. |
+| `fd_fetch_fault` | FaultWidth | Fault encountered during fetch. Valid when any instruction in `fd_insts` carries a fault. In gem5, faults are carried inside instruction objects; this sideband signal carries the same information for hardware implementations that prefer sideband fault communication (see top-level spec Section 3.1.3). |
+| `fd_fault_seqnum` | SeqNumWidth | Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. |
 
 > **Note:** In gem5, faults are embedded in the instruction object
 > (`instruction->fault`), not in sideband signals. The `FetchStruct`
 > declares `fetchFault`/`fetchFaultSN`/`clearFetchFault` fields, but these
 > are **dead code** — never written or read by any pipeline stage. A
 > hardware implementation should use the embedded-fault approach (fault
-> carried in the instruction data) as the primary mechanism. Sideband fault
-> signals are an alternative but introduce redundancy (see Section 2.13).
-> The `fd_valid[MaxWidth]` per-instruction valid signals are a **HW deviation**
-> from gem5's `size`-only approach. Note that `fd_size` (the count of valid
-> instructions) is redundant with `fd_valid[MaxWidth]` — a hardware
-> implementation should use one or the other, not both. The per-valid-bit
-> approach is recommended for hardware since it naturally supports
-> non-contiguous valid slots.
+> carried in the instruction data) as the primary mechanism. The sideband
+> `fd_fetch_fault`/`fd_fault_seqnum` signals are included for interface
+> consistency with the top-level spec (Section 3.1.3) and the Decode block
+> spec (Section 4.1). A hardware implementation may choose one convention
+> (sideband or embedded), not both. See Section 2.13.
 >
-> **Cross-reference with top-level spec:** The top-level spec (Section 3.1.3)
-> includes `fd_size`, `fd_fetch_fault`, and `fd_fault_seqnum` as part of the
-> `fetch_to_decode` interface. This block spec **intentionally omits** these
-> signals:
-> - `fd_size` is redundant with `fd_valid[MaxWidth]` per-instruction valid bits.
-> - `fd_fetch_fault` and `fd_fault_seqnum` are redundant with the embedded-fault
->   approach (fault carried in `fd_inst_fault` within `fd_insts[MaxWidth]`).
-> A hardware implementation should choose one convention (sideband or embedded),
-> not both. See Section 7.2.
+> The `fd_valid[MaxWidth]` per-instruction valid signals are a **HW deviation**
+> from gem5's `size`-only approach. `fd_size` is redundant with `fd_valid[MaxWidth]`
+> — a hardware implementation should use one or the other, not both. The
+> per-valid-bit approach is recommended for hardware since it naturally supports
+> non-contiguous valid slots; `fd_size` is retained for interface consistency.
 
 ### 3.3 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -905,6 +938,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `icache_req_valid` | 1 | Cache request valid |
+| `icache_req_ready` | 1 | Cache is ready to accept a request (I-cache has free MSHRs/ports). When deasserted, Fetch must hold the request and wait for `icache_req_ready` to be asserted. Maps to `sendTimingReq()` returning true (ready) or false (NACK). |
 | `icache_req_paddr` | AddrWidth | Physical address (post-ITLB translation) |
 | `icache_req_tid` | ThreadIdWidth | Thread ID |
 
@@ -913,9 +947,24 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `icache_resp_valid` | 1 | Cache line data valid |
+| `icache_resp_ready` | 1 | Fetch is ready to accept response data. Fetch deasserts this only when in a state that cannot accept data (e.g., squashed). Maps to `processCacheCompletion()` consuming the packet. |
 | `icache_resp_data` | CacheLineWidth | Cache line data |
-| `icache_resp_retry` | 1 | Cache NACK — retry request later (cache out of MSHRs/ports) |
+| `icache_resp_retry` | 1 | Cache NACK — retry request later (cache out of MSHRs/ports). Maps to `recvReqRetry()` callback. When asserted, Fetch saves the request in `retryPkt` and enters `IcacheWaitRetry`. |
 
+> **Valid/Ready Handshake Protocol:**
+>
+> | Phase | `icache_req_valid` | `icache_req_ready` | Action |
+> |-------|-------------------|-------------------|--------|
+> | Request | 1 | 1 | Request accepted. Fetch transitions to `IcacheWaitResponse`. |
+> | Request | 1 | 0 | Request NACK'd (MSHR full). Fetch saves `retryPkt`, sets `cacheBlocked`, transitions to `IcacheWaitRetry`. |
+> | Request | 0 | X | No request this cycle. |
+>
+> | Phase | `icache_resp_valid` | `icache_resp_ready` | Action |
+> |-------|---------------------|---------------------|--------|
+> | Response | 1 | 1 | Data accepted. `processCacheCompletion()` copies data to `fetchBuffer[tid]`. |
+> | Response | 1 | 0 | Fetch cannot accept (squashed). Response is silently discarded (stat: `icacheSquashes`). |
+> | Response | 0 | X | No response this cycle. |
+>
 > In gem5, the I-cache is accessed via a `RequestPort` (`IcachePort`) with
 > `sendTimingReq()`, `recvTimingResp()`, and `recvReqRetry()` methods. The
 > retry mechanism is used when the cache NACKs a request (out of MSHRs).
@@ -947,6 +996,23 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (*D) | Corrected PC from decode mispredict |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to stop draining fetchQueue |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to resume draining fetchQueue |
+
+### 3.6a Fetch → BAC: `fetch_to_bac` Backward Bus Signals
+
+Fetch writes the following signals to the backward time buffer for BAC
+consumption. These are produced by `bacResteer()` (Section 2.9) and traverse
+the TimeBuffer with a 1-cycle pipeline register delay (`fetchToBacDelay = 1`).
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `bc_fetch_squash[MaxThreads]` | MaxThreads | Fetch → BAC | Registered (1 cycle) | Squash signal to BAC. Asserted by `bacResteer()` at [fetch.cc:766](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L766). Maps to `toBAC->fetchInfo[tid].squash`. BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120). |
+| `bc_fetch_next_pc[MaxThreads]` | PCStateWidth | Fetch → BAC | Registered (1 cycle) | Corrected next PC for BAC redirect. Written by `bacResteer()` at [fetch.cc:767](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L767). Maps to `toBAC->fetchInfo[tid].nextPC`. Valid only when `bc_fetch_squash[tid]` is asserted. |
+
+> **Cross-reference:** These signals are also documented in the timing
+> classification table (Section 4.5, "Fetch → BAC" group). The BAC block
+> spec (Section 3.2) is authoritative for how BAC consumes these signals.
+> The `FetchComm` struct in [comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121) also
+> declares a `block` field, but this is dead code (Section 7.1).
 
 **Fetch's processing priority in `checkSignalsAndUpdate()`:**
 
@@ -1293,7 +1359,7 @@ global status. Transitions from `Inactive` to `Active` trigger
 |--------|------|-------------------------------|
 | Fault communication | Faults embedded in `DynInst` objects (`instruction->fault`). No sideband signals. | Embedded fault in instruction data (recommended). Sideband signals (`fd_fetch_fault`, `fd_fault_seqnum`) are an alternative but introduce redundancy. |
 | Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing. `fd_size` is redundant with `fd_valid` and should not be implemented alongside it. |
-| `fd_size` / `fd_fetch_fault` / `fd_fault_seqnum` signals | In gem5, `fd_size` is `FetchStruct.size` and fault sideband fields (`fetchFault`/`fetchFaultSN`) are dead code (Section 7.1). | This block spec omits `fd_size` as redundant with `fd_valid[MaxWidth]`, and omits `fd_fetch_fault`/`fd_fault_seqnum` in favor of embedded-fault communication (Section 2.13). **Deviation from top-level spec** (Section 3.1.3), which includes all three signals. A hardware implementation must choose one approach, not both. |
+| `fd_size` / `fd_fetch_fault` / `fd_fault_seqnum` signals | In gem5, `fd_size` is `FetchStruct.size` and fault sideband fields (`fetchFault`/`fetchFaultSN`) are dead code (Section 7.1). | This block spec includes `fd_size` for interface consistency with the top-level spec (Section 3.1.3) and Decode block spec (Section 4.1), though it is redundant with `fd_valid[MaxWidth]`. `fd_fetch_fault`/`fd_fault_seqnum` are included as sideband fault signals; a hardware implementation may choose sideband or embedded-fault communication, not both (Section 2.13). |
 | FTQ interface model | `ftq->readHead(tid)` returns a single `FetchTargetPtr` per call. The inner loop processes one entry at a time, bounded by `maxFTPerCycle`. FTQ storage is `std::list<FetchTargetPtr>` per thread ([ftq.hh:261](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L261)). | Single-entry head read with pop-and-reload loop. **Deviation from top-level spec** (Section 3.1.2), which defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in parallel. The top-level spec's array model represents a wider read port; gem5 uses iterative single-entry reads. A hardware implementation may choose either approach depending on bandwidth requirements. |
 | fetchQueue buffering | `std::deque<DynInstPtr>` with no hard size limit (bounded by `fetchQueueSize` parameter). | Sized FIFO buffer with explicit depth (`FetchQueueDepth`). Minimum `2 × MaxWidth`. |
 | TimeBuffer communication | gem5 uses `TimeBuffer` with `getWire(delay)` for pipeline register modeling. | Direct register / valid-ready handshake between stages. |

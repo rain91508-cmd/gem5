@@ -35,9 +35,9 @@ The `UnifiedRenameMap` contains `CCRegClass + 1` (= 7) independent `SimpleRename
 | 4 | `VecPredRegClass` | 4 | Yes | Yes | SRAM map table |
 | 5 | `MatRegClass` | 5 | Yes | Yes | SRAM map table |
 | 6 | `CCRegClass` | 6 | Yes | Yes | SRAM map table |
-| 7 | `MiscRegClass` | 7 | No | No | Fixed identity mapping |
+| 7 | `MiscRegClass` | 7 | No | No | Fixed identity mapping (see Section 2.4) |
 
-Each renameable-class SRAM table has `NumArchRegs` entries, each `PhysRegIdWidth` bits wide. The `MiscRegClass` table is **not** stored in the RenameMap — misc registers use a fixed architectural-to-physical identity mapping provided by the `PhysRegFile` (see Section 2.4).
+Each renameable-class SRAM table has `NumArchRegs` entries, each `PhysRegIdWidth` bits wide. The `MiscRegClass` table is **not** stored in the RenameMap — see Section 2.4 for details on the fixed identity mapping.
 
 **Notation:** `NumRegClasses` = 8 (total including MiscRegClass). `NumRegClasses_renameable` = `CCRegClass + 1` = 7 (renameable only). Loop bounds and storage calculations use `NumRegClasses_renameable` unless otherwise noted.
 
@@ -204,7 +204,36 @@ Pinned writes prevent a physical register's scoreboard entry from being marked r
 
 ### 2.6 WAW Hazard Detection for Fixed-Mapping Registers
 
-Because misc registers have a fixed mapping (`newPhysReg == prevPhysReg`), two in-flight instructions writing the same misc register create a WAW hazard. The Rename stage detects this by checking the Scoreboard for in-flight writes to non-serializing fixed-mapping destinations and forces `SerializeBefore` on the offending instruction. This logic resides entirely in the Rename stage, not in the RenameMap. See Section 3.3.1 of the parent spec and `handleMiscRegWaW()` at [rename.cc:1174-1203](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1174-L1203).
+Because misc registers have a fixed mapping (`newPhysReg == prevPhysReg`), two in-flight instructions writing the same misc register create a WAW hazard that cannot be resolved by renaming (the physical register is always the same). The Rename stage detects this hazard and forces `SerializeBefore` on the offending instruction. This logic resides entirely in the Rename stage, not in the RenameMap. See Section 3.3.1 of the parent spec and `handleMiscRegWaW()` at [rename.cc:1174-1203](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1174-L1203).
+
+**Detection logic:**
+
+For each destination register of the instruction being renamed, the Rename stage looks up the current physical register mapping and checks the Scoreboard. A WAW hazard exists when the destination is a non-serializing misc register whose physical register is not ready (indicating an in-flight write to the same fixed physical register).
+
+```
+handleMiscRegWaW(inst, tid):
+    for d in 0..inst.numDestRegs-1:
+        dest_reg ← inst.destRegIdx(d)
+        flat_reg ← flatten(dest_reg)
+        phys_reg ← renameMap[tid].lookup(flat_reg)
+
+        if phys_reg.classValue() == MiscRegClass
+           AND !phys_reg.isAlwaysReady()
+           AND !scoreboard.getReg(phys_reg):
+            inst.setSerializeBefore()
+            return
+```
+
+**Detection truth table:**
+
+| `phys_reg.classValue()` | `phys_reg.isAlwaysReady()` | `scoreboard.getReg(phys_reg)` | WAW Hazard? | Action |
+|-------------------------|----------------------------|-------------------------------|-------------|--------|
+| `MiscRegClass` | `false` | `false` (not ready, in-flight write) | **Yes** | `SerializeBefore` |
+| `MiscRegClass` | `false` | `true` (ready, no in-flight write) | No | No action |
+| `MiscRegClass` | `true` | any | No | No action (serializing, always ready) |
+| Non-`MiscRegClass` | any | any | No | No action (handled by renaming) |
+
+**Key insight:** The detection relies on comparing the Scoreboard readiness of the fixed-mapping physical register. For renameable registers, WAW hazards are resolved by allocating a new physical register — the old mapping is simply superseded. For fixed-mapping registers, `newPhysReg == prevPhysReg`, so no new physical register is allocated; the only way to detect a WAW hazard is to check whether the Scoreboard indicates an in-flight write to that physical register. The `!phys_reg.isAlwaysReady()` guard excludes serializing misc registers (e.g., ARM NZCV) which are handled by the Scoreboard's `isAlwaysReady` short-circuit — these registers are never marked not-ready, so they cannot produce a WAW hazard via this path.
 
 ### 2.7 `canRename()` — Capacity Check
 
@@ -241,9 +270,11 @@ canRenameBundle(bundle[0..width-1]):
 #### Speculative Map
 
 The speculative map is the active mapping table, updated by:
-- **`rename()`** — on every renamed instruction, mapping `arch_reg → new_phys_reg` (registered write).
-- **`setEntry()`** — during squash recovery, restoring `arch_reg → prev_phys_reg` for squashed instructions (registered write).
-- **`setEntry()`** — during commit, updating `arch_reg → committed_phys_reg` (registered write; also updates architectural map when `cmt_map_is_commit` is asserted).
+- **`rename()`** — driven by the Rename stage on every renamed instruction, mapping `arch_reg → new_phys_reg` (registered write).
+- **`setEntry()`** — driven by the Rename stage during squash recovery, restoring `arch_reg → prev_phys_reg` for squashed instructions (registered write). Rename drives the `rmap_set_*` interface (Section 3.1).
+- **`setEntry()`** — driven by the Commit stage during commit, updating `arch_reg → committed_phys_reg` (registered write; also updates architectural map when `cmt_map_is_commit` is asserted). Commit drives the `cmt_map_*` interface (Section 3.2).
+
+**Caller attribution:** `setEntry()` has exactly two runtime callers: (1) Commit, during normal instruction commit; (2) Rename, during squash recovery. These two callers are mutually exclusive — a squash stalls the pipeline, preventing Commit from proceeding, so both callers cannot drive `setEntry()` in the same cycle. No arbitration is needed between them. The `cmt_map_is_commit` signal distinguishes the two callers: asserted for Commit-driven calls (update both speculative and architectural maps), deasserted for Rename-driven squash recovery calls (update speculative map only).
 
 The speculative map may contain mappings for instructions that have not yet committed. On a squash, these mappings must be undone.
 
@@ -255,7 +286,7 @@ The architectural map is a shadow copy of the speculative map, updated **only** 
 
 **HW implementation note:** In gem5, there is no explicit architectural map — Commit updates the speculative map directly via `setEntry()`. A hardware implementation should maintain a separate architectural map to enable fast verification and provide a dedicated read port for Commit. The architectural map requires one read port (for Commit reads) and one write port (for commit updates), both `NumArchRegs × NumRegClasses_renameable × PhysRegIdWidth` bits wide.
 
-**Mutual exclusion:** Squash recovery `setEntry()` and commit `setEntry()` are mutually exclusive — a squash stalls the pipeline, preventing commit from proceeding simultaneously. No arbitration is needed between these two sources.
+**Mutual exclusion:** Commit-driven `setEntry()` and Rename-driven squash recovery `setEntry()` are mutually exclusive — a squash stalls the pipeline, preventing Commit from proceeding simultaneously. No arbitration is needed between these two callers. See the caller attribution paragraph above for details.
 
 ### 2.9 Checkpoint Save/Restore for Squash Recovery
 
@@ -478,7 +509,7 @@ A hardware implementation must support updating up to `MaxDestRegs` rename map e
 
 When `cmt_map_is_commit` is asserted, a single `setEntry()` call updates **both** the speculative map and the architectural map for the given `arch_reg → phys_reg` mapping. This ensures the two maps remain consistent for committed state. When `cmt_map_is_commit` is deasserted (squash recovery via the `rmap_set_*` interface), only the speculative map is updated.
 
-**Note on misc register commits:** For misc register destinations, `setEntry()` is a no-op (the mapping is fixed). The assert `phys_reg.classValue() == arch_reg.classValue()` and `phys_reg == lookup(arch_reg)` must hold. A hardware implementation may omit the `setEntry()` call for misc register destinations at commit time.
+**Note on misc register commits:** For misc register destinations, `setEntry()` is a no-op (the mapping is fixed; see Section 2.4, behavior 3). A hardware implementation may omit the `setEntry()` call for misc register destinations at commit time.
 
 #### 3.2.5 gem5 Function Call Mapping
 
@@ -532,7 +563,7 @@ Source: gem5's equivalent guard at [rename.cc:957](file:///home/cp/gem5/src/cpu/
 |-----------|---------|-------------|
 | **`lookup()`** | Combinational (0 cycles) | SRAM read: `map[arch_reg.index()]`. Result available same cycle. A bypass path forwards pending registered writes from the current cycle. |
 | **`rename()`** | Registered write (1 cycle) | The rename response (`new_phys_reg`, `prev_phys_reg`) is available combinationally in the same cycle: SRAM read (get `prev_reg`) and FreeList pop happen in parallel. The SRAM write to update the speculative map (`map[arch_reg] ← new_phys`) is **registered** — it takes effect at the next cycle boundary. A subsequent `lookup()` for the same `arch_reg` in the same cycle receives the new value via the bypass path (Section 2.3.1). |
-| **`setEntry()`** | Registered write (1 cycle) | SRAM write. Takes effect at the next cycle boundary. A bypass path forwards the written value to same-cycle `lookup()` requests. Used for squash recovery and commit updates. |
+| **`setEntry()`** | Registered write (1 cycle) | SRAM write. Takes effect at the next cycle boundary (commit+1 cycle). Specifically: if Commit issues `cmt_map_set_req_valid` in cycle N, the new mapping is written to the speculative and architectural map SRAMs at the start of cycle N+1. A `lookup()` for the same `arch_reg` in cycle N receives the new value via the bypass path (Section 2.3.1). Used for squash recovery (driven by Rename) and commit updates (driven by Commit). |
 | **`checkpoint_save()`** | `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles | Copy entire speculative map + FreeList heads to checkpoint SRAM. The save bandwidth `CkptSaveWidth` determines how many map entries are copied per cycle. With `CkptSaveWidth = 16`, `NumRegClasses_renameable = 7`, `NumArchRegs = 64`: `ceil(7 × 64 / 16) = 28` cycles. **The pipeline is NOT stalled** — Rename continues processing instructions in parallel. The checkpoint snapshots the map state at the cycle the save was triggered; new renames occurring during the save operation target the speculative map, not the checkpoint SRAM. |
 | **`checkpoint_restore()`** | `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles | Copy checkpoint (speculative map + FreeList heads) back from checkpoint SRAM. With `CkptRestoreWidth = 16`, `NumRegClasses_renameable = 7`, `NumArchRegs = 64`: `ceil(7 × 64 / 16) = 28` cycles. **Rename is stalled** during the entire restore operation. |
 
@@ -579,7 +610,7 @@ ROB_walk:                    [gap walk + fip populate]
 
 3. **Checkpoint restore timing:** When a squash is detected, the Rename stage is stalled. The restore operation copies `CkptRestoreWidth` entries per cycle from the checkpoint SRAM to the speculative map SRAM. After restore completes, the ROB walk begins for gap recovery (Section 2.9). Rename remains stalled until the entire recovery sequence completes.
 
-4. **Commit setEntry timing:** Commit's `cmt_map_set_req_valid` signals arrive combinationally from Commit. The RenameMap writes the new mapping into both the speculative and architectural map SRAMs (when `cmt_map_is_commit` is asserted). The write is registered — takes effect next cycle.
+4. **Commit setEntry timing:** Commit's `cmt_map_set_req_valid` signals arrive combinationally from Commit. The RenameMap writes the new mapping into both the speculative and architectural map SRAMs (when `cmt_map_is_commit` is asserted). The write is registered — takes effect at the start of the next cycle (commit+1 cycle). If Commit issues the request in cycle N, the SRAM entry is updated at the cycle N→N+1 boundary and is visible to `lookup()` starting from cycle N+1 (or via bypass in cycle N).
 
 ### 4.3 Port Requirements per Cycle
 

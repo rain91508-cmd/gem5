@@ -73,7 +73,9 @@ insert(inst):
         depPred.insertStore(inst.PC, inst.seqNum, inst.tid)
 ```
 
-**Atomic instructions:** Atomics act as both load and store. During `insert()`, an atomic checks `hasLoadBarrier()` (same as a load) and is registered in the StoreSet predictor via `insertStore()` (same as a store). During `completeInst()`, an atomic wakes dependents (same as a store).
+**Side effect of `insertStore()`:** The `depPred.insertStore()` call internally invokes `checkClear()` (Section 2.12), which may reset the entire SSIT and LFST if the memory operation counter exceeds `store_set_clear_period`. This side effect occurs on every store/atomic insertion. Additionally, the StoreSet predictor provides an `insertLoad()` method that also calls `checkClear()` but is otherwise a no-op (the MemDepUnit does not currently call `insertLoad()` — loads only invoke `checkInst()` for dependency lookup). If a future implementation calls `insertLoad()`, the `checkClear()` side effect would apply to load insertions as well.
+
+**Atomic instructions:** Atomics act as both load and store. During `insert()`, an atomic first checks `hasLoadBarrier()` (same as a load) — if a load barrier is outstanding, the atomic is made dependent on all load barrier SNs. Only if no load barrier is present does the atomic check `hasStoreBarrier()` (same as a store). This means load barriers take priority over store barriers for atomics: if both a load barrier and a store barrier are outstanding, the atomic depends on the load barrier SNs only (the `else if` structure in the C++ source at [mem_dep_unit.cc:L212-L228](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L212-L228) prevents falling through to the store barrier check). If no barriers are present, the atomic falls through to the StoreSet predictor (`checkInst`). The atomic is also registered in the StoreSet predictor via `insertStore()` (same as a store). During `completeInst()`, an atomic wakes dependents (same as a store).
 
 **Source:** [mem_dep_unit.cc:L192-L300](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L192-L300)
 
@@ -178,7 +180,7 @@ The StoreSet `issued()` method only acts on stores:
 
 ### 2.7 `completeInst()` — Completion Notification
 
-Called when a memory instruction completes execution. Wakes all dependents of the completing instruction, then removes the instruction from tracking structures. Also removes any barrier SNs if the completing instruction was a barrier.
+Called when a memory instruction completes execution. In gem5 C++, the IQ's `wakeDependents()` method (called from the IEW stage's writeback path at [iew.cc:L1407](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1407)) invokes `memDepUnit[tid].completeInst()` at [inst_queue.cc:L1098](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1098). The completion event originates from the IEW/LSQ writeback path — the LSQ detects that a memory instruction has completed execution and the IEW stage relays this through the IQ to the MemDepUnit. In hardware, the completion signal is sourced from the LSQ/IEW writeback path (see Section 3.1, `mdu_complete_notify`). Wakes all dependents of the completing instruction, then removes the instruction from tracking structures. Also removes any barrier SNs if the completing instruction was a barrier.
 
 ```
 completeInst(inst):
@@ -202,11 +204,15 @@ wakeDependents(inst):
 
     entry ← memDepHash[inst.seqNum]
     for each woken in entry.dependInsts:
+        if woken.inst == null:
+            continue
         woken.memDeps -= 1
         if woken.memDeps == 0 and woken.regsReady and not woken.squashed:
             pushWakeup(woken.inst.seqNum)
     entry.dependInsts.clear()
 ```
+
+The null guard (`woken.inst == null`) handles stale entries in `dependInsts` that remain after a producer's `completed()` method has set the hash entry pointer to null (mem_dep_unit.cc:L421). These stale entries arise because squashed entries are not removed from their producers' `dependInsts` vectors during squash; instead, `completed()` nullifies the hash entry pointer. The null guard ensures these entries are safely skipped during wakeup iteration.
 
 `completed()` removes the entry from `memDepHash` and `instList`.
 
@@ -302,7 +308,7 @@ Within each priority level, wakeups are ordered by sequence number (older instru
 
 ### 2.12 Periodic Predictor Clear
 
-The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` call — **after** the SSIT lookup but **before** any SSIT/LFST writes.
+The StoreSet predictor periodically clears all SSIT and LFST entries after `store_set_clear_period` memory operations to prevent predictor saturation (all entries predicted as conflicting). This is checked on every `insertStore()` call — **after** the SSIT lookup but **before** any SSIT/LFST writes. The `checkClear()` is also called by `StoreSet::insertLoad()`, but since the MemDepUnit does not invoke `insertLoad()`, this path is not active in the current implementation.
 
 ```
 insertStore(store_PC, store_SN, tid):
@@ -323,6 +329,8 @@ checkClear():
         storeList.clear()
         memOpsPred ← 0
 ```
+
+**Side effect summary:** Every call to `depPred.insertStore()` (invoked from `insert()` for stores/atomics and from `insertNonSpec()` for stores/atomics) triggers `checkClear()`, which may reset the entire predictor state. This is the only path that increments the `memOpsPred` counter in the current MemDepUnit implementation. The `StoreSet::insertLoad()` method also calls `checkClear()` but is not invoked by the MemDepUnit.
 
 **Clear-period boundary semantics:** When `checkClear()` fires at the boundary (counter exceeds `clearPeriod`), the SSIT entry read before `checkClear()` becomes stale — the SSIT is cleared, invalidating the previously-read entry's validity. In gem5 C++, the entry's validity is captured in a local variable `valid_entry` *before* `checkClear()` is called, so the stale read is safe: if `valid_entry` was true, the LFST update proceeds using the stored SSID, even though the SSIT was cleared. This matches the gem5 C++ implementation at [store_set.cc:200-229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229).
 
@@ -361,7 +369,7 @@ SSIDs are not assigned during `insert()` — the SSIT is only read during dispat
 | `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated (fields: see Section 4.7.4) | |
 | `mdu_issue_notify` | 1 | Notify MemDepUnit that memory instruction has issued | `issue(inst)` at [mem_dep_unit.hh:L159](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L159) |
 | `mdu_issue_inst` | DynInstWidth | Issued instruction (fields: see Section 4.7.5) | |
-| `mdu_complete_notify` | 1 | Notify MemDepUnit that memory instruction has completed | `completeInst(inst)` at [mem_dep_unit.hh:L147](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L147) |
+| `mdu_complete_notify` | 1 | Notify MemDepUnit that memory instruction has completed. In gem5 C++, the IQ relays this signal from the IEW/LSQ writeback path (`IQ::wakeDependents()` → `memDepUnit.completeInst()` at [inst_queue.cc:L1098](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1098)). In hardware, the completion event originates from the LSQ/IEW writeback path — the LSQ detects memory instruction completion and the signal is routed to the MemDepUnit. | `completeInst(inst)` at [mem_dep_unit.hh:L147](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L147) |
 | `mdu_complete_inst` | DynInstWidth | Completed instruction (fields: see Section 4.7.6) | |
 | `mdu_non_spec_ready_notify` | 1 | Notify that non-speculative instruction is ready to issue | `nonSpecInstReady(inst)` at [mem_dep_unit.hh:L136](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L136) |
 | `mdu_non_spec_inst` | DynInstWidth | Non-speculative instruction now ready (fields: see Section 4.7.3) | |
@@ -402,15 +410,15 @@ Each dispatched memory instruction gets a `MemDepEntry` that tracks its readines
 |-------|------|-------|-------------|
 | `inst` | DynInstPtr | — | Pointer to the instruction |
 | `listIt` | iterator | — | Position in per-thread `instList` |
-| `dependInsts` | vector\<MemDepEntryPtr\> | — | List of instructions that depend on this one |
+| `dependInsts` | array\[MemDepEntryIdx; MaxMemDependents\] | log2(MDU_EntryPoolSize) × MaxMemDependents | Fixed-size array of dependent entry indices (bounded by MaxMemDependents) |
 | `regsReady` | bool | 1 | Register operands are available |
 | `memDeps` | int | log2(max_deps+1) | Count of unresolved memory dependencies |
-| `completed` | bool | 1 | Instruction has completed |
+| `completed` | bool | 1 | Dead code in gem5 — never set to true or read. Retained for structural parity with C++ source. Hardware implementation may omit this field. |
 | `squashed` | bool | 1 | Instruction has been squashed |
 
 An instruction is ready to issue when: `regsReady == true` AND `memDeps == 0` AND `squashed == false`.
 
-**Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `IQSize`.
+**Hardware implementation:** Fixed-size entry pool (SRAM or register file) indexed by a free-list. Pool size = `MDU_EntryPoolSize` (≥ `IQSize`). The `regsReady` and `memDeps` fields can alternatively be stored directly in the IQ entry structure as the `mem_deps_ready` scoreboard bit and a per-entry dependency counter, eliminating the need for a separate allocation pool for these fields. The `dependInsts` vector is implemented as a fixed-size array of entry indices within each MemDepEntry; the maximum number of dependents per producer is bounded by `MaxMemDependents` (default = `IQSize`). Each entry in the array is an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits). A valid bit per slot or a count field tracks the number of active dependents. If the number of dependents exceeds `MaxMemDependents`, the excess instructions are not tracked and will issue conservatively when the producer completes (they will be woken by the IQ's normal dependency resolution). The `completed` field is dead code in gem5 and may be omitted in hardware.
 
 **Source:** [mem_dep_unit.hh:L182-L218](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L182-L218)
 
@@ -632,11 +640,13 @@ Cycle N:   mdu_insert_load_req asserted for load L
 
 `completeInst()` iterates through `dependInsts` (bounded by the number of dependents on a single producer — typically small, maximum `IQSize`), decrements `memDeps`, and pushes wakeups for resolved instructions. The wakeups are available at the IQ in the next cycle.
 
-**Worst-case dependents:** If a single store has N dependent loads, `wakeDependents()` must iterate through all N entries. For a hardware implementation, this iteration must complete within a single cycle. The maximum number of dependents per producer should be bounded by design (e.g., `IQSize`), and the iteration logic should be pipelined or parallelized if the worst case exceeds timing budget.
+**Worst-case dependents:** If a single store has N dependent loads, `wakeDependents()` must iterate through all N entries. For a hardware implementation, this iteration must complete within a single cycle. The maximum number of dependents per producer is bounded by `MaxMemDependents` (default = `IQSize`), and the iteration logic should be pipelined or parallelized if the worst case exceeds timing budget.
 
 ### 5.6 Squash — Proportional to Squashed Instructions
 
 `squash()` iterates the per-thread `instList` from the tail, removing all entries younger than the squash point. Work is proportional to the number of squashed instructions, not the total table size. Squash completes in the same cycle it is received; no wakeups are pushed for squashed instructions.
+
+**Squash bandwidth:** Up to `MDU_SquashWidth` entries can be squashed per cycle. If the number of squashed entries exceeds `MDU_SquashWidth`, the squash operation continues over multiple cycles. During multi-cycle squash, the MemDepUnit continues processing other requests (completions, inserts) for non-squashed threads, but the squashed thread's entries are processed at `MDU_SquashWidth` entries per cycle until complete. The StoreSet predictor `squash()` call is issued once after all MemDepUnit entries have been processed.
 
 **Squash internal operations per squashed entry:**
 1. Erase SN from `loadBarrierSNs` and `storeBarrierSNs` (O(1) per set)
@@ -687,6 +697,8 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 | `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Table 5.3 |
 | `MDU_WakeupWidth` | unsigned | 1 | Number of wakeup ports from MDU to IQ per cycle | — |
 | `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
+| `MaxMemDependents` | unsigned | IQSize | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, excess dependents are not tracked and issue conservatively. | — |
+| `MDU_SquashWidth` | unsigned | IQSize | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles. | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
 
@@ -714,10 +726,25 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 **gem5:** Uses `AssociativeCache<SSITEntry>` (a gem5 utility class) for the SSIT, and `std::map<InstSeqNum, int, ltseqnum>` (sorted map) for the storeList. The `calcSSID` function uses modular arithmetic: `((PC ^ (PC >> 10)) % LFSTSize)`.
 
 **Hardware spec:**
-- **SSIT:** Direct-mapped or set-associative SRAM, indexed by PC hash. Tag comparison for hit detection. Standard replacement policy (LRU by default).
-- **LFST:** Direct-indexed SRAM (array) — one entry per SSID. Single-cycle read/write.
-- **StoreList:** In hardware, the storeList can be implemented as a content-addressable structure keyed by sequence number, or eliminated entirely if the squash logic is redesigned to invalidate LFST entries by scanning the LFST directly (trading area for logic complexity).
-- **SSIT indexing:** The gem5 `SetAssociative` indexing policy uses `size=SSITSize*4` (4x overprovisioning). For hardware, a direct hash function (`PC[N+1:2]`) with the specified associativity is sufficient.
+
+**SSIT (Store Set ID Table):**
+- Organization: Set-associative SRAM, `SSITSize` entries, `SSITAssoc`-way set-associative (default: 1024 entries, 1-way = direct-mapped).
+- Entry format: Each entry contains a tag (PC bits), a valid bit, and an SSID field (width = `log2(LFSTSize)` bits, default 10 bits for LFSTSize=1024).
+- Indexing: PC hash. gem5 uses `SetAssociative` indexing with `size=SSITSize*4` (4x overprovisioning) and `entry_size=4` bytes. For hardware, a direct hash function (`PC[N+1:2]`) with the specified associativity is sufficient.
+- Replacement policy: LRU by default (configurable via `SSITReplPolicy`).
+- Read/write: Single-cycle SRAM read; write on SSID allocation (violation training) and SSID merge.
+- Total SRAM size: `SSITSize × (tag_width + 1 + log2(LFSTSize))` bits, where `tag_width` depends on the indexing function.
+
+**LFST (Last Fetched Store Table):**
+- Organization: Direct-indexed SRAM array, `LFSTSize` entries (default: 1024).
+- Entry format: Each entry contains a valid bit and a sequence number field (width = `SeqNumWidth` bits).
+- Indexing: Direct by SSID (0 to LFSTSize-1).
+- Replacement: No replacement policy needed — direct-indexed. Writes overwrite the previous entry for the same SSID.
+- Read/write: Single-cycle SRAM read/write.
+- Total SRAM size: `LFSTSize × (1 + SeqNumWidth)` bits.
+
+**StoreList:**
+- In hardware, the storeList can be implemented as a content-addressable structure keyed by sequence number, or eliminated entirely if the squash logic is redesigned to invalidate LFST entries by scanning the LFST directly (trading area for logic complexity).
 
 ### 7.3 Periodic Clear
 

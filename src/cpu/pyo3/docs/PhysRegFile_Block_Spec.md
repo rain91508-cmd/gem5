@@ -91,6 +91,16 @@ use `MULTI_BEAT` for wider registers where bus routing area dominates; use
 `DEDICATED_PORT` when wide and scalar accesses are known to issue in the same
 cycle frequently.
 
+Wide register topics are covered across multiple sections of this spec. For
+reference: mode selection and data-transfer semantics (this section); multi-beat
+write interface signals (Section 3.6); multi-beat read interface signals
+(Section 3.7); same-cycle write-then-read bypass for wide registers
+(Section 4.4); multi-beat transfer arbitration and sub-file locking
+(Section 4.5); multi-beat protocol overheads and buffer sizing (Section 4.6);
+multi-beat interaction with registered read latency (Section 4.7); SRAM
+addressing and byte-slice layout per mode (Section 6.3.1); gem5 deviation for
+the multi-beat protocol (Section 8.2).
+
 The `getWritableReg()` method in gem5 returns a raw pointer into the SRAM
 storage for in-place wide register modification. In hardware, this maps to a
 read-modify-write sequence on the wide register SRAM: read the full register,
@@ -164,9 +174,10 @@ maps to the separate CSR file, not to any PhysRegFile SRAM.
 After reset, **SRAM contents are undefined**. The free list is populated with
 all physical register IDs, but no initial data values are written. Architected
 register state is loaded separately by the thread initialization sequence
-before any instruction issues. A hardware implementation must ensure that the
-Scoreboard marks all registers as "not ready" until their initial values are
-written via the writeback path.
+before any instruction issues. The Scoreboard is initialized all-ready
+(see Section 2.6); Rename marks destination registers as not-ready when
+allocating them, which prevents the IQ from issuing instructions that depend
+on unwritten registers.
 
 The flat index assignment order is:
 ```
@@ -191,6 +202,7 @@ When `rst_n` is asserted:
    arbitrary and must not be read until written.
 2. All output signals are driven to their reset values:
    - `rf_read_data[*]` → 0
+   - `rf_read_data_valid` → 0
    - `rf_read_ready` → 1 (ready to accept reads)
    - `rf_read_wide_valid` → 0
    - `rf_write_wide_*` → 0
@@ -210,8 +222,18 @@ sequence **before** any instruction execution begins:
    per-class bulk writes.
 
 2. **Scoreboard initialization:** The Scoreboard is initialized with all bits
-   set to 0 ("not ready"). This ensures no instruction issues before its
-   source registers have been written.
+   set to 1 ("ready"). This matches gem5's constructor initialization:
+   `regScoreBoard(_numPhysicalRegs, true)`
+   ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)).
+   Architectural registers mapped at reset have their initial values written by
+   the thread initialization sequence before any instruction issues; free
+   (unmapped) physical registers are not referenced by any instruction until
+   allocated by Rename, at which point `unsetReg` marks them busy. A hardware
+   implementation may alternatively initialize the Scoreboard to all-not-ready
+   as a defensive measure against reads of undefined PhysRegFile data, but must
+   ensure that all architectural register Scoreboard bits are set to ready by
+   the thread initialization sequence before instruction fetch begins. The
+   gem5-accurate behavior is all-ready (see Scoreboard block spec Section 2.7).
 
 3. **Architected register state loading:** The thread initialization sequence
    writes initial architected register values (e.g., x0=0, stack pointer,
@@ -230,14 +252,17 @@ sequence **before** any instruction execution begins:
 
 **Timing constraint:** The initialization sequence must complete before the
 first instruction issues. Reads from unwritten registers return undefined
-data, and the Scoreboard's "not ready" state on those registers prevents
-the IQ from issuing instructions that depend on them. This is a system-level
-guarantee, not enforced by the PhysRegFile itself.
+data; Rename prevents such reads by marking destination registers as not-ready
+when they are allocated, and the IQ will not issue instructions whose source
+operands are not ready. This is a system-level guarantee, not enforced by the
+PhysRegFile itself.
 
 **SRAM initial state:** After Phase 1, SRAM contents are undefined. The
 PhysRegFile does **not** provide a content-clear mechanism. All register
-data must be explicitly written before it is read. The Scoreboard's "not
-ready" state is the mechanism that prevents reads of undefined data.
+data must be explicitly written before it is read. The Scoreboard's all-ready
+reset state (see Phase 2, item 2) relies on Rename to mark destination
+registers as not-ready when they are allocated, preventing the IQ from
+issuing instructions that read unwritten registers.
 
 ---
 
@@ -263,10 +288,21 @@ as a separate signal to avoid decoding latency on the critical read path.
 
 `rf_read_ready` indicates whether the register file can accept all requested
 reads in the current cycle. When deasserted, the IQ must not issue instructions
-whose source operands cannot be serviced. Under the design invariant that the
-IQ never issues more source-operand reads than available read ports, this
-signal is always asserted; it is included for correctness in implementations
-that decouple issue width from port count.
+whose source operands cannot be serviced.
+
+**Cross-block invariant — read port count:** The IQ select logic must limit the
+number of source-operand reads issued per cycle to the total available read
+ports across all register class sub-files. In gem5, the IQ issues up to
+`totalWidth` (= `issueWidth`) instructions per cycle
+([inst_queue.cc:878](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L878))
+without explicitly checking register file read port count — gem5 assumes the
+issue width never exceeds the available read ports. A hardware implementation
+must enforce this by parameterizing the IQ select logic with a
+`MaxReadPortsPerClass` constraint: the IQ must not issue more instructions
+requiring reads from a given class sub-file than that sub-file's `ReadPorts`
+value (see Section 6.1). If the IQ violates this constraint, `rf_read_ready`
+is deasserted and the excess reads are dropped, producing undefined results.
+This is a **fatal invariant violation** — the IQ must prevent it structurally.
 
 See top-level spec Section 3.4.17.
 
@@ -275,10 +311,18 @@ See top-level spec Section 3.4.17.
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
+| `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (only used when `RF_READ_LATENCY = 1`) |
 
 For wide registers (Vec, VecPred, Mat), `DataWidth` may be extended to
 `MaxDataWidth`, or a multi-beat protocol is used (see Section 2.3 and
 Section 3.5).
+
+When `RF_READ_LATENCY = 0`, `rf_read_data_valid` is always asserted
+combinationaly with `rf_read_req_valid` and is not needed as a separate
+signal. When `RF_READ_LATENCY = 1`, `rf_read_data_valid` is asserted in
+cycle N+1 to indicate that the read data from the cycle-N request is
+available on `rf_read_data`. The execute stage must not consume
+`rf_read_data` unless `rf_read_data_valid` is asserted.
 
 ### 3.3 Writeback → PhysRegFile (Write Request)
 
@@ -318,14 +362,8 @@ the Scoreboard. If a multi-destination instruction writes to the same
 PhysRegFile entry multiple times (once per pinned write), the PhysRegFile must
 accept all writes — the IEW logic is responsible for ensuring the final write
 is correct and that the Scoreboard is updated only on the last write. See the
-IEW block spec Section 2.4.1 and the Scoreboard block spec Section 2.4 for the
-full gating flow.
-
-The PhysRegFile also tracks no ownership metadata for its entries. Register
-liveness (which physical registers are in-flight vs. committed) is the
-responsibility of the FreeList; readiness is the responsibility of the
-Scoreboard. The PhysRegFile is purely a bank of SRAM arrays keyed by
-`(reg_class, reg_index)`.
+IEW block spec Section 2.4.1, the Scoreboard block spec Section 2.4, and
+Section 5.5 for the PhysRegFile–Scoreboard interaction model.
 
 ### 3.5 Same-Register Double-Write Invariant
 
@@ -365,11 +403,17 @@ arrays.
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `rf_write_wide_valid` | 1 | Writeback → PhysRegFile | Wide write in progress (one wide write at a time) |
+| `rf_write_wide_phys_reg` | PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register for the wide write (held stable across all beats) |
 | `rf_write_wide_beat` | log2(WideBeats) | Writeback → PhysRegFile | Beat index (0 to WideBeats-1) |
 | `rf_write_wide_data` | DataWidth | Writeback → PhysRegFile | Beat data |
 | `rf_write_wide_last` | 1 | Writeback → PhysRegFile | Last beat indicator |
 
-Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`.
+Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`. The `rf_write_wide_phys_reg`
+signal provides the SRAM row address for the entire multi-beat transfer. It must
+be held stable from the first beat (`rf_write_wide_beat = 0`) through the last
+beat (`rf_write_wide_last = 1`); the PhysRegFile uses it in combination with
+`rf_write_wide_beat` to compute the byte-slice sub-SRAM select (see
+Section 6.3.1).
 
 ### 3.7 PhysRegFile → Execute (Wide Register Read Response)
 
@@ -645,6 +689,15 @@ concurrently with `rf_write_req_valid`. Similarly, the IQ checks the
 Scoreboard before asserting `rf_read_req_valid`. The PhysRegFile is a pure
 data storage element with no readiness tracking logic.
 
+The PhysRegFile tracks no ownership metadata for its entries. Register
+liveness (which physical registers are in-flight vs. committed) is the
+responsibility of the FreeList; readiness is the responsibility of the
+Scoreboard. The PhysRegFile is purely a bank of SRAM arrays keyed by
+`(reg_class, reg_index)`.
+
+For the Scoreboard update gating by pinned-write counters, see Section 3.4
+and the Scoreboard block spec Section 2.4.
+
 ---
 
 ## 6. Port Model
@@ -760,40 +813,25 @@ In `MULTI_BEAT` mode, the RMW cycle count is:
 - Write: `1 + WideBeats` to write modified register back
 - Total: `3 + RF_READ_LATENCY + 2×WideBeats` cycles
 
-This RMW overhead is significant. Hardware implementations may alternatively
-use byte-write enables on the SRAM macros to update only the modified bytes
-in a single write cycle, avoiding the full RMW sequence. This requires SRAM
-compiler support for per-byte write strobes.
+This RMW overhead is significant. For example, with `WideBeats = 32` and
+`RF_READ_LATENCY = 1`, a partial update takes `3 + 1 + 2×32 = 68` cycles.
+**Recommendation:** Hardware implementations should use SRAM macros with
+per-byte write strobes (byte-write enables) to update only the modified
+bytes in a single write pass, avoiding the full RMW sequence entirely. This
+requires SRAM compiler support for per-byte write strobes but reduces partial
+wide-register update latency from `3 + RF_READ_LATENCY + 2×WideBeats` cycles
+to `1 + WideBeats` cycles (a single multi-beat write with the unmodified
+beats masked off). If byte-write strobes are not available, the full RMW
+sequence must be used.
 
 ### 6.4 Forwarding Bypass Paths
 
-To avoid register file read latency for back-to-back dependent instructions,
-the writeback result is forwarded (bypassed) directly to the execution unit's
-source operand input:
+The bypass logic is described in Section 4.4 (Same-Cycle Write-Then-Read
+Bypass), which is the canonical specification for bypass behavior. The
+bypass MUX comparator logic, priority encoding, and `RF_READ_LATENCY`
+interaction are all defined there.
 
-```
-Writeback ──┬──→ PhysRegFile (write port)
-            │
-            └──→ Bypass MUX ──→ Execute source operand input
-                    ↑
-              PhysRegFile read port ──┘ (fallback if no bypass match)
-```
-
-The bypass comparator checks:
-```
-if (rf_write_req_valid &&
-    rf_write_phys_reg == rf_read_phys_reg[slot]) {
-    rf_read_data[slot] = rf_write_data;  // bypass
-} else {
-    rf_read_data[slot] = regfile_read;    // SRAM read
-}
-```
-
-When multiple writeback slots match the same read operand, the bypass MUX
-applies a fixed priority (lowest writeback slot index wins). See Section 4.4
-for the formal same-cycle write-then-read timing rule.
-
-This is a **combinational** path within the execute stage. The bypass MUX adds
+The bypass path is a **combinational** path within the execute stage. It adds
 to the critical path (writeback data → bypass → execute ALU input) and may
 require timing-driven pipelining.
 
@@ -895,6 +933,92 @@ handle `InvalidRegClass` and would panic if called with that class.
 A hardware implementation should gate `rf_write_req_valid` at the source
 (writeback stage) so that invalid-class writes are never asserted, rather
 than relying on a no-op path inside the PhysRegFile.
+
+---
+
+## 9. Reliability, Test, and Power
+
+### 9.1 ECC and Parity Protection
+
+The PhysRegFile SRAM arrays may be protected by error-detection and
+error-correction codes. The choice of protection scheme depends on the
+register class and the target reliability level:
+
+- **Scalar sub-files** (Int, Float, VecElem, CC): Each `DataWidth`-wide entry
+  can be protected with SECDED (Single-Error-Correct, Double-Error-Detect)
+  ECC, adding `log2(DataWidth) + 2` overhead bits per entry. For 64-bit
+  registers, this is a 7-bit ECC code (total 71 bits per entry). Parity
+  (single-bit detection only) is a lower-overhead alternative at 1 bit per
+  entry but cannot correct errors.
+
+- **Wide sub-files** (Vec, VecPred, Mat): Each `DataWidth`-wide beat in the
+  byte-slice SRAM can be independently protected with SECDED. In `MULTI_BEAT`
+  mode, each beat carries its own ECC check bits, enabling per-beat error
+  detection and correction without assembling the full wide register.
+
+- **Error handling:** On a read, the PhysRegFile performs ECC decode. A
+  single-bit error is corrected inline (the corrected data is returned on
+  `rf_read_data` and a `rf_ecc_corrected` pulse is signaled to the CPU
+  control logic). A double-bit error (uncorrectable) asserts
+  `rf_ecc_uncorrectable`, which triggers a machine check or pipeline flush.
+  Write paths compute and store ECC check bits alongside data.
+
+gem5 does not model ECC in the register file — all data is assumed correct.
+A hardware implementation must choose a protection scheme appropriate to the
+target process node's SRAM soft-error rate.
+
+### 9.2 Clock Gating and Power Optimization
+
+The PhysRegFile is a significant power consumer due to its large SRAM area
+and high port count. Power optimization strategies include:
+
+- **Per-class clock gating:** Each register class sub-file can be independently
+  clock-gated when no read or write requests target it in a given cycle. The
+  `rf_read_reg_class` and `rf_write_reg_class` signals enable fine-grained
+  clock gating at the sub-file level.
+
+- **Read port clock gating:** Individual read ports can be gated when
+  `rf_read_req_valid` is deasserted for that port, avoiding unnecessary
+  SRAM sense-amplifier activation.
+
+- **Write port clock gating:** Similarly, write ports are gated when
+  `rf_write_req_valid` is deasserted.
+
+- **Retention vs. active gating:** During idle periods (e.g., all threads
+  stalled), the SRAM arrays can be placed in retention mode (reduced voltage)
+  while preserving data. Full power-down with data loss is not permitted —
+  the PhysRegFile holds architecturally visible state.
+
+gem5 does not model power gating. A hardware implementation should integrate
+clock gating cells on all SRAM periphery and evaluate retention-mode
+trade-offs for the target power envelope.
+
+### 9.3 BIST and DFT
+
+Built-In Self-Test (BIST) and Design-For-Test (DFT) structures are required
+for manufacturing test of the PhysRegFile SRAM arrays:
+
+- **MBIST controllers:** Each register class sub-file requires a dedicated
+  MBIST controller that can perform march tests, checkerboard patterns, and
+  bit-line stress tests. In `MULTI_BEAT` mode, each byte-slice sub-SRAM
+  requires its own MBIST access port.
+
+- **BIST multiplexing:** During BIST mode, the MBIST controller replaces the
+  normal read/write address and data signals. A `bist_mode` signal
+  (asserted by the CPU test controller) multiplexes between functional and
+  test access. All functional interface signals are ignored during BIST mode.
+
+- **Scan chains:** The PhysRegFile's bypass MUX comparators, output
+  registers, and control logic should be included in the design's scan chain
+  for stuck-at fault coverage. The SRAM bit cells themselves are tested via
+  MBIST, not scan.
+
+- **Repair:** For yield improvement, redundant SRAM rows/columns can be
+  included with fuse-programmed repair. This is a standard SRAM compiler
+  option and is outside the scope of this spec.
+
+gem5 does not model BIST or DFT. A hardware implementation must include MBIST
+controllers and scan insertion per the foundry's SRAM compiler guidelines.
 
 ---
 

@@ -49,7 +49,7 @@ NumPhysRegs = Σ(NumPhysRegs_class)  for class ∈ {IntReg, FloatReg, VecReg,
 
 Where `NumPhysRegs_class` for renameable classes equals the per-class physical register count, and `NumPhysRegs_MiscReg` equals the number of misc registers. See parent spec Section 2.12 for the full register class breakdown.
 
-**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). See Section 2.7 for the hardware reset protocol.
+**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). This is the authoritative reset state — see Section 2.7 for the hardware reset protocol and consistency requirements with PhysRegFile.
 
 ### 2.2 Core Operations
 
@@ -82,7 +82,7 @@ regScoreBoard[phys_reg.flatIndex()] ← false
 
 | Caller | Signal | Context |
 |--------|--------|---------|
-| Rename | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` | Destination register allocated for a writing instruction. Subsequent `getReg()` queries for this register will return `false` until writeback calls `setReg()`. |
+| Rename | `sb_unset_req_valid[MaxRenameWidth × MaxDestRegs]` | Destination register allocated for a writing instruction. Subsequent `getReg()` queries for this register will return `false` until writeback calls `setReg()`. |
 
 **Source:** [scoreboard.hh:L132-L148](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132-L148).
 
@@ -98,8 +98,8 @@ return regScoreBoard[phys_reg.flatIndex()]
 
 | Caller | Signal Pair | Context |
 |--------|-------------|---------|
-| Rename (source readiness) | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` | Source operand readiness check at rename time. Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). |
-| Rename (WAW hazard) | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` | Destination register WAW hazard detection for non-serializing misc registers. If the previous physical mapping for a destination misc register is still busy, the instruction is serialized before rename — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201). Shares the same query port as source readiness checks. |
+| Rename (source readiness) | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Source operand readiness check at rename time. Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). |
+| Rename (WAW hazard) | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Destination register WAW hazard detection for non-serializing misc registers. If the previous physical mapping for a destination misc register is still busy, the instruction is serialized before rename — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201). Shares the same query port as source readiness checks. |
 | IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` | One-time readiness initialization at dispatch time. The IQ uses this to initialize its internal dependency graph — see parent spec Section 3.3.6. |
 
 **Source:** [scoreboard.hh:L95-L108](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L108).
@@ -168,7 +168,7 @@ The Scoreboard has **three** write sources that share the single-port storage ar
 | Priority | Source | Operation | Signal | Origin |
 |----------|--------|-----------|--------|--------|
 | 1 (highest) | Rename squash recovery | `setReg` (set ready) | `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` / `sq_sb_set_phys_reg` | Parent spec Section 3.3.3 |
-| 2 | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` / `sb_unset_phys_reg` | Parent spec Section 3.3.3 |
+| 2 | Rename allocation | `unsetReg` (set busy) | `sb_unset_req_valid[MaxRenameWidth × MaxDestRegs]` / `sb_unset_phys_reg` | Parent spec Section 3.3.3 |
 | 3 (lowest) | Writeback | `setReg` (set ready) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` / `wb_sb_set_phys_reg` | Parent spec Section 3.3.10 |
 
 #### 2.5.2 Arbitration Rules
@@ -206,7 +206,7 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 | Consumer | When | Purpose | Signal |
 |----------|------|---------|--------|
-| Rename | Same cycle as instruction rename | Source readiness check + WAW hazard detection → populates `_readySrcIdx` in DynInst bundle | `sb_rename_query_valid[MaxWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` |
+| Rename | Same cycle as instruction rename | Source readiness check + WAW hazard detection → populates `_readySrcIdx` in DynInst bundle | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` |
 | IQ | Dispatch time (one-time per instruction) | Initializes instruction's dependency graph in the IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` |
 
 **Port sharing options:**
@@ -215,7 +215,7 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 2. **Separate read ports:** If Rename and IQ may query in the same cycle (e.g., Rename is processing instruction N while IEW dispatches instruction N-k), the Scoreboard needs two independent read ports. This adds minimal area cost (the storage is a simple register file, not a dense SRAM).
 
-3. **Rename-initiated propagation:** Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width.
+3. **Rename-initiated propagation:** Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxRenameWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width.
 
 **Recommendation:** Separate read ports (option 2) should be the default approach for a hardware implementation. It avoids timing constraints on access ordering, supports simultaneous Rename and IQ queries, and the area overhead is negligible for a structure of this size. Option 3 (Rename-initiated propagation) is a viable optimization that can be applied later to reduce the IQ read port.
 
@@ -223,14 +223,17 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 ### 2.7 Reset and Initialization
 
-The Scoreboard must be initialized to the all-ready state on processor reset. This matches the architectural reset state: all physical registers that are mapped at reset are ready.
+#### 2.7.1 Reset Behavior
 
-**Reset signals:**
+**Authoritative reset state:** All `regScoreBoard` entries are set to `true` (ready) on reset. This matches gem5's constructor initialization: `regScoreBoard(_numPhysicalRegs, true)` at [scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40).
+
+**Consistency with PhysRegFile:** The PhysRegFile SRAM contents are undefined after hardware reset. The Scoreboard's all-ready reset state is correct because: (1) architectural registers mapped at reset have their initial values written by the thread initialization sequence before any instruction issues, and (2) free (unmapped) physical registers are not referenced by any instruction until allocated by Rename, at which point `unsetReg` marks them busy. A hardware implementation may choose to initialize the Scoreboard to all-not-ready as a defensive measure against reads of undefined PhysRegFile data, but must ensure that all architectural register Scoreboard bits are set to ready by the thread initialization sequence before instruction fetch begins. The gem5-accurate behavior is all-ready.
+
+#### 2.7.2 Reset Signal
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_reset_valid` | 1 | CPU control → Scoreboard | Assert to trigger Scoreboard reset |
-| `sb_reset` | 1 | CPU control → Scoreboard | Level-sensitive reset signal. When `sb_reset_valid` is asserted, all `regScoreBoard` entries are set to `true` on the next clock edge. |
+| `sb_reset_valid` | 1 | CPU control → Scoreboard | Pulse-signaled reset. When asserted, all `regScoreBoard` entries are set to `true` on the next clock edge. |
 
 **Reset behavior:**
 
@@ -287,8 +290,8 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_unset_req_valid` | `MaxWidth × MaxDestRegs` | Rename → Scoreboard | Assert per-instruction per-destination to mark register as not-ready |
-| `sb_unset_phys_reg` | `MaxWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Flat physical register ID of each destination being allocated |
+| `sb_unset_req_valid` | `MaxRenameWidth × MaxDestRegs` | Rename → Scoreboard | Assert per-instruction per-destination to mark register as not-ready |
+| `sb_unset_phys_reg` | `MaxRenameWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Flat physical register ID of each destination being allocated |
 
 **Source:** [scoreboard.hh:L132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) (`unsetReg`). Called at Rename when a writing instruction's destination register is allocated.
 
@@ -298,8 +301,8 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_rename_query_valid` | `MaxWidth × MaxSrcRegs` | Rename → Scoreboard | Assert per-instruction per-source to query register readiness |
-| `sb_rename_query_phys_reg` | `MaxWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Physical register ID to check |
+| `sb_rename_query_valid` | `MaxRenameWidth × MaxSrcRegs` | Rename → Scoreboard | Assert per-instruction per-source to query register readiness |
+| `sb_rename_query_phys_reg` | `MaxRenameWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Physical register ID to check |
 
 ### 3.3 Scoreboard → Rename (readiness response)
 
@@ -307,7 +310,7 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_rename_query_ready` | `MaxWidth × MaxSrcRegs` | Scoreboard → Rename | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Combinational read — available same cycle as query. |
+| `sb_rename_query_ready` | `MaxRenameWidth × MaxSrcRegs` | Scoreboard → Rename | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Combinational read — available same cycle as query. |
 
 **Source:** [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97) (`getReg`). Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). Also used for WAW hazard detection on non-serializing misc registers — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201).
 
@@ -366,8 +369,7 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `sb_reset_valid` | 1 | CPU control → Scoreboard | Assert to trigger Scoreboard reset (all entries → ready) |
-| `sb_reset` | 1 | CPU control → Scoreboard | Level-sensitive reset signal |
+| `sb_reset_valid` | 1 | CPU control → Scoreboard | Pulse-signaled reset. When asserted, all entries are set to ready on the next clock edge |
 
 See Section 2.7 for reset protocol details.
 
@@ -510,8 +512,8 @@ In the squash case, the Scoreboard entry for p12 is restored to `ready` in the s
 | gem5 Call | gem5 Source | This Spec's Signal | Producer | Consumer |
 |-----------|-----------|-------------------|----------|----------|
 | `scoreboard->setReg(phys_reg)` | [scoreboard.hh:112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` (writeback) or `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` (squash) | IEW Writeback / Rename | Scoreboard |
-| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid[MaxWidth × MaxDestRegs]` | Rename | Scoreboard |
-| `scoreboard->getReg(phys_reg)` | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | `sb_rename_query_ready[MaxWidth × MaxSrcRegs]` (Rename) or `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` (IQ) | Scoreboard | Rename / IQ |
+| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid[MaxRenameWidth × MaxDestRegs]` | Rename | Scoreboard |
+| `scoreboard->getReg(phys_reg)` | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` (Rename) or `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` (IQ) | Scoreboard | Rename / IQ |
 
 ---
 

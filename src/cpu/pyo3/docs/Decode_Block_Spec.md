@@ -135,6 +135,27 @@ and when Rename reads.
   depth `DecodeToRenameDelay + 1`. The `removeCommThreadInsts` cleanup is
   only needed for thread teardown; normal operation writes only to slot 0.
 
+**Decode-to-Rename skid buffer:** No separate skid buffer is required on the
+Decode-to-Rename path under the combinational backpressure model (Section 8.2).
+When Rename asserts `bc_rename_block[tid]`, Decode sees the stall in the same
+cycle and stops writing to the `decodeQueue` output immediately — `block(tid)`
+is called before `decodeInsts(tid)` executes, so no new instructions are
+enqueued into `toRename` while stalled. Instructions already written to the
+`decodeQueue` pipeline registers in prior cycles remain in place and are
+consumed by Rename when it deasserts the stall. The `decodeQueue` pipeline
+registers (depth `DecodeToRenameDelay + 1`) naturally absorb these in-flight
+instructions.
+
+If a hardware implementation uses a registered (1-cycle delayed) backward bus
+instead of combinational backpressure, Decode will continue producing for one
+additional cycle after Rename asserts the stall, because the stall signal is
+not visible until the next cycle. In that case, the `decodeQueue` pipeline
+registers must absorb this overflow: the effective depth must be at least
+`DecodeToRenameDelay + 2`, or a 1-entry skid buffer must be added at the
+Decode output to capture the extra cycle of production. The overflow is bounded
+to at most `decodeWidth` instructions because Decode stops producing on the
+cycle after the stall becomes visible.
+
 ### 4.4 Backward Bus — Consumed Signals
 
 *(See top-level spec Section 3.2.1.)*
@@ -278,6 +299,29 @@ The core decode logic per cycle, for each thread:
       > is a compile-time constant; for variable-width ISAs, the pre-decode
       > stage in Fetch determines the size and it passes through as an implicit
       > property of the instruction encoding.
+      >
+      > **Cycle-accurate timing for control miss recovery:**
+      >
+      > | Cycle | Decode Action | Side Effect |
+      > |-------|--------------|-------------|
+      > | N (phase 4) | Detect `readPredTaken() && !isControl()` during `decodeInsts()` | — |
+      > | N (phase 4) | Call `squash(inst, true, tid)`: drive backward bus signals (`bc_decode_squash_to_fetch[tid]`, `bc_decode_next_pc[tid] = inst.pc + inst.size`, `bc_decode_branch_mispredict_to_fetch[tid]`, `bc_decode_branch_taken_to_fetch[tid]`, `bc_decode_done_seqnum_to_fetch[tid]`) | Fetch and BAC see squash signals combinationally in same cycle |
+      > | N (phase 4) | Clear backpressure if Blocked/Unblocking: assert `bc_decode_unblock_to_fetch[tid]` | Fetch unblocked |
+      > | N (phase 4) | Set `decodeStatus[tid] = Squashing` | — |
+      > | N (phase 4) | Mark instructions in `fromFetch` with `seqNum > inst.seqNum` as squashed | — |
+      > | N (phase 4) | Drain `insts[tid]` and `skidBuffer[tid]` | Both queues empty |
+      > | N+1 | `checkSignalsAndUpdate(tid)`: `decodeStatus[tid] == Squashing` and no `bc_decode_squash[tid]` from Commit → transition to `Running` | State = Running |
+      > | N+1 | `decodeInsts(tid)`: process instructions from Fetch (if any available) | May forward new instructions to Rename |
+      > | N+1 | Fetch resumes from corrected PC (`inst.pc + inst.size`) | New fetch begins |
+      > | N+1+FetchToDecodeDelay | First instructions from corrected PC arrive at Decode | Normal decode resumes |
+      >
+      > Total control miss penalty: **1 cycle** of Squashing (cycle N+1 where no
+      > useful decode occurs) plus **FetchToDecodeDelay** cycles of fetch bubble
+      > before corrected-path instructions arrive. The mispredicted-path
+      > instructions that were already written to the `decodeQueue` in prior
+      > cycles are squashed by the backward bus `bc_decode_done_seqnum_to_fetch`
+      > signal — Rename and downstream stages discard instructions with
+      > `seqNum > inst.seqNum` for `tid`.
 
    e. **Direct branch resolution** — if `inst.isDirectCtrl()` AND
       (`inst.isUncondCtrl()` OR `inst.readPredTaken()`):
@@ -400,6 +444,55 @@ passes through Decode unchanged; Rename detects them via
 
 The global status tracks whether Decode has internal activity (skid buffer
 drain in progress). When Inactive, the CPU may deschedule the stage.
+
+### 5.9 Thread Teardown: `clearStates` Hardware Equivalent
+
+gem5's `clearStates(tid)` is called during thread teardown (e.g., context
+switch, thread exit) to purge all state belonging to thread `tid` from
+Decode's pipeline structures
+([decode.cc:117-137](file:///home/cp/gem5/src/cpu/o3/decode.cc#L117-L137)).
+In hardware, the equivalent operations are:
+
+1. **Reset per-thread state:**
+   - `decodeStatus[tid] = Idle`
+   - `stalls[tid].rename = false`
+
+2. **Flush Decode-to-Rename pipeline registers for `tid`:**
+   Iterate over all pipeline register stages in the `decodeQueue` FIFO.
+   For each stage, invalidate any entry belonging to `tid` (clear the
+   corresponding `dr_valid` bit and decrement the stage's valid count).
+   This prevents stale instructions from reaching Rename after the thread
+   is torn down. In gem5, this is `removeCommThreadInsts(tid, decode_struct)`
+   at [decode.cc:123-127](file:///home/cp/gem5/src/cpu/o3/decode.cc#L123-L127).
+
+3. **Clear backward bus pipeline registers for `tid`:**
+   Iterate over all pipeline register stages in the backward bus FIFO.
+   For each stage, clear the following signals for `tid`:
+   - `bc_decode_squash_to_fetch[tid] = false`
+   - `bc_decode_squash_inst_to_fetch[tid] = 0`
+   - `bc_decode_branch_mispredict_to_fetch[tid] = false`
+   - `bc_decode_branch_taken_to_fetch[tid] = false`
+   - `bc_decode_done_seqnum_to_fetch[tid] = 0`
+   - `bc_decode_next_pc[tid] = 0`
+   - `bc_decode_block_to_fetch[tid] = false`
+   - `bc_decode_unblock_to_fetch[tid] = false`
+   This prevents stale block/unblock or squash signals from reaching
+   Fetch after the thread is torn down. In gem5, this is the
+   `timeBuffer` loop at [decode.cc:130-136](file:///home/cp/gem5/src/cpu/o3/decode.cc#L130-L136)
+   which zeroes `decodeInfo[tid]`, `decodeBlock[tid]`, and
+   `decodeUnblock[tid]` across all TimeBuffer slots.
+
+4. **Drain internal queues:**
+   - Clear `insts[tid]` (discard any instructions sorted but not yet processed)
+   - Clear `skidBuffer[tid]` (discard any buffered instructions)
+
+**Timing:** `clearStates` is not on the critical path — it is invoked
+infrequently during thread teardown and may take multiple cycles to
+complete the pipeline register flush. A hardware implementation may
+perform the flush over multiple cycles by iterating through pipeline
+register stages sequentially, or in a single cycle by clearing all
+stages in parallel. The per-thread state reset (steps 1 and 4) completes
+in one cycle.
 
 ---
 
@@ -664,7 +757,8 @@ to the Decode pipeline stage:
 - [ ] Early mispredict detection for direct branches (unconditional and
       predicted-taken conditional) using target comparison.
 - [ ] Control miss handling: on `readPredTaken() && !isControl()`, redirect
-      frontend to fallthrough PC (`inst.pc + inst.size`).
+      frontend to fallthrough PC (`inst.pc + inst.size`). Recovery penalty:
+      1 cycle Squashing + FetchToDecodeDelay cycles fetch bubble.
 - [ ] Squash-from-Commit handling via `bc_decode_squash[tid]`.
 - [ ] Block/unblock signaling to Fetch via backward bus.
 - [ ] Stall detection from Rename via `bc_rename_block[tid]` /
@@ -673,6 +767,13 @@ to the Decode pipeline stage:
 - [ ] Mutual exclusion between block and unblock for same thread on same cycle.
 - [ ] Skid buffer absorbs new Fetch arrivals every cycle while Blocked
       (via `skidInsert` in `block(tid)`).
+- [ ] No separate Decode-to-Rename skid buffer needed under combinational
+      backpressure; `decodeQueue` pipeline registers absorb in-flight
+      instructions. If using registered backpressure, size `decodeQueue`
+      to depth `DecodeToRenameDelay + 2` or add 1-entry output skid buffer.
+- [ ] Thread teardown (`clearStates` equivalent): flush `decodeQueue` and
+      backward bus pipeline registers for torn-down thread, reset per-thread
+      state, drain internal queues.
 - [ ] Round-robin thread arbitration for fair `decodeWidth` sharing.
 - [ ] `dr_stall_cause[MaxThreads]` output for debug/perf monitoring.
 - [ ] Omit all dead code listed in Section 10.

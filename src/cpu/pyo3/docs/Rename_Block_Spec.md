@@ -79,8 +79,9 @@ The Rename stage processes one cycle of work in the following order:
 >   (`bc_used_lsq[tid]` gates `bc_free_lq_entries` / `bc_free_sq_entries`)
 > - `bc_used_rob[tid]` gates `bc_free_rob_entries[tid]` and `bc_rob_empty[tid]`
 >
-> A hardware implementation with combinational occupancy readback (Section 4 of
-> the parent spec) can eliminate this gating by always providing valid counts.
+> A hardware implementation with combinational occupancy readback (see
+> Section 2.6.5 for the optimization and its implications) can eliminate this
+> gating by always providing valid counts.
 
 ### 2.2 RenameMap Lookup and Update
 
@@ -232,7 +233,7 @@ If `free_sq ≤ 0`, Rename breaks the rename loop with `FullSource = SQ`.
 > `bc_iq_dispatched`/`bc_dispatched_to_lq`/`bc_dispatched_to_sq` signals.
 > See Section 2.14 for the counter definitions and the pseudocode in
 > Section 8.3 for how these formulas are used in the rename loop.
-> With combinational occupancy readback (Section 4 of the parent spec), all
+> With combinational occupancy readback (see Section 2.6.5), all
 > formulas simplify to direct `bc_free_*_entries[tid]` reads.
 
 #### 2.6.5 Priority
@@ -247,9 +248,12 @@ statistic (`incrFullStat`). It does not affect functional behavior beyond
 statistics.
 
 > **HW optimization:** If the backward bus provides combinational (same-cycle)
-> occupancy readback (recommended — Section 4 of the parent spec), the
-> `instsInProgress` / `loadsInProgress` / `storesInProgress` shadow counters
-> are unnecessary and the formulas simplify to direct free-entry reads.
+> occupancy readback (recommended — see parent spec Section 4 for the
+> architectural definition), the `instsInProgress` / `loadsInProgress` /
+> `storesInProgress` shadow counters are unnecessary and the formulas simplify
+> to direct free-entry reads. This is the authoritative reference for the
+> combinational readback optimization; other mentions in this spec
+> (Sections 2.1, 2.6.4, 2.14) cross-reference this note.
 
 ### 2.7 Serialization Handling
 
@@ -325,12 +329,82 @@ exist for all destination registers. If the check fails:
 2. The instruction is pushed back to the front of the rename queue.
 3. Rename enters `Blocked` state.
 
-This check accounts for all register classes used by the instruction's
-destination registers. Internally, `canRename()` queries
-`renameMap[tid]->numFreeEntries(regClass)` for each register class that the
-instruction's destinations belong to, and returns false if any class has zero
-free entries. The per-class free-entry counts are derived from the FreeList's
-`fl_alloc_empty` per-class status (see Section 3.3.3).
+**Authoritative definition of the register availability signaling chain:**
+
+The availability check follows a single authoritative path from FreeList to
+Rename's rename loop decision:
+
+```
+FreeList per-class FIFO
+    │
+    ├─→ fl_alloc_empty[NumRegClasses]     (per-class empty flag, always valid)
+    │       │
+    │       └─→ rmap_free_entries[NumRegClasses]  (per-class free count,
+    │               │                              derived from FreeList)
+    │               │
+    │               └─→ canRename(inst)     (per-instruction: checks each dest
+    │                       │                reg class has free entries > 0)
+    │                       │
+    │                       └─→ canRenameBundle()  (pre-scan: checks the first
+    │                               │              instruction in the bundle)
+    │                               │
+    │                               └─→ rename loop decision
+    │                                   (blockThisCycle if false)
+    │
+    └─→ freeList.numFreeRegs(class)       (gem5: direct query via
+                                           SimpleFreeList::numFreeRegs())
+```
+
+**Signal definitions (authoritative):**
+
+| Signal | Source | Width | Description |
+|--------|--------|-------|-------------|
+| `fl_alloc_empty[C]` | FreeList | `NumRegClasses` | Per-class empty flag. Asserted when class `C` has zero free registers. Always valid — not gated by any request. |
+| `rmap_free_entries[C]` | RenameMap | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count. Derived from `fl_alloc_empty` (zero when empty, nonzero count otherwise). In gem5, this is `SimpleRenameMap::numFreeEntries()` → `SimpleFreeList::numFreeRegs()`. |
+| `rmap_can_rename_result` | RenameMap | 1 | Aggregated result: true iff `rmap_free_entries[C] > 0` for every register class `C` used by the instruction's destinations. Evaluated by `canRename()` before the rename loop. |
+
+**canRename() implementation (per-instruction):**
+
+For each destination register class `C` used by the instruction:
+
+```
+if rmap_free_entries[C] == 0:
+    rmap_can_rename_result = false
+```
+
+This matches gem5's `UnifiedRenameMap::canRename()` at `rename_map.cc:120-129`,
+which iterates over all register classes and checks `inst->numDestRegs(C) >
+renameMaps[C].numFreeEntries()`.
+
+**canRenameBundle() (pre-scan before rename loop):**
+
+Before entering the per-instruction rename loop, `canRenameBundle()` evaluates
+`canRename()` for the first instruction in the bundle. If it returns false,
+the entire rename loop is skipped and `blockThisCycle` is set. This avoids
+wasting rename bandwidth on a cycle where no instructions can make progress.
+See Section 4.1 Phase 2 step 1a for the timing.
+
+**canRenameBundle failure behavior:**
+
+When `canRenameBundle()` returns false for the first instruction:
+
+- `blockThisCycle = true`
+- `rmap_can_rename_result = false`
+- The instruction remains at the front of the rename queue (not popped)
+- `stats.fullRegistersEvents++` is incremented
+- Rename enters `Blocked` state via `block(tid)`
+- `bc_rename_block[tid]` is asserted to Decode
+- No `ri_valid` slots are driven for this thread this cycle
+- No `rob_insert_req_valid` slots are driven for this thread this cycle
+
+**Hardware implementation note:** A hardware implementation may equivalently
+check `fl_alloc_empty` per register class directly (bypassing
+`rmap_free_entries`), or maintain a `rmap_free_entries[]` register array that
+shadows the FreeList counts (updated on each allocation and free). The
+`fl_alloc_empty` path is simpler (single-bit flags) but provides less
+information for the `canRenameBundle()` pre-scan; the `rmap_free_entries`
+path provides exact counts, enabling the pre-scan to determine how many
+instructions can be renamed before blocking.
 
 ### 2.9 WAW Hazard Detection for Fixed-Mapping Registers
 
@@ -339,7 +413,9 @@ free entries. The per-class free-entry counts are derived from the FreeList's
 1. Look up the current physical register mapping: `map->lookup(flatReg)`.
 2. If the physical register is:
    - `MiscRegClass` **AND**
-   - `!isAlwaysReady()` **AND**
+   - `!isAlwaysReady()` (see Scoreboard block spec Section 2.3 for the
+     `isAlwaysReady()` definition and its role in fixed-mapping register
+     handling; also referenced in Section 2.10 squash recovery) **AND**
    - scoreboard indicates not-ready (`!scoreboard->getReg(physReg)`)
 3. Then mark the instruction as `SerializeBefore` (`inst->setSerializeBefore()`).
 
@@ -384,12 +460,52 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    > overwrites the previous one; the final write for a given arch register
    > comes from the entry closest to the squash point (the oldest squashed
    > rename of that register), which correctly restores the pre-squash
-   > mapping. Alternatively, a checkpoint-based approach (Section 5.1 of the
+   > Alternatively, a checkpoint-based approach (Section 5.1 of the
    > parent spec) can restore the entire rename map in one step, making walk
    > direction irrelevant for map restoration.
 
+   > **FreeList checkpoint correctness (cross-block issue):** The RenameMap
+   > checkpoint mechanism (RenameMap block spec Section 2.9) saves the FreeList
+   > head pointer per register class. However, the FreeList is a FIFO
+   > (`std::queue<PhysRegIdPtr>` in gem5 — see `free_list.hh:L76`), and
+   > restoring only the head pointer is insufficient for correct recovery. A
+   > checkpoint must capture the full FIFO state: **head pointer, tail pointer,
+   > and count** (or equivalently, head index, tail index, and occupancy count
+   > for a circular-buffer implementation). On restore, all physical registers
+   > that were allocated after the checkpoint (between the checkpoint's tail
+   > and the current tail) are returned to the FreeList by restoring the tail
+   > pointer and count to their checkpoint-time values. The hardware mechanism
+   > is one of:
+   >
+   > - **Head/tail/count snapshot:** Each checkpoint stores `{head, tail, count}`
+   >   per register class. Restore writes all three fields back. This is the
+   >   simplest mechanism and matches the circular-buffer FIFO implementation
+   >   used in hardware. Area overhead: `NumCheckpoints × NumRegClasses × 3 ×
+   >   log2(NumPhysRegs)` bits — typically negligible compared to the rename map
+   >   snapshot itself.
+   > - **Undo log:** Record each FreeList allocation as a log entry
+   >   `{regClass, physRegId}`. On checkpoint restore, replay the log in
+   >   reverse to push allocated registers back onto the FreeList. This avoids
+   >   storing tail/count but requires log storage proportional to the number
+   >   of renames between checkpoints.
+   >
+   > The RenameMap block spec (Section 2.9) and FreeList block spec must be
+   > updated to reflect this requirement. The current "head pointer only" design
+   > is a correctness bug for any implementation using checkpoint-based squash
+   > recovery.
+
 > **ROB walk bandwidth:** The walk processes `SquashWidth` entries per cycle.
-> See Section 5.1 of the parent spec for checkpoint-based optimization.
+> Worst-case walk latency: `ceil(ROBSize / SquashWidth)` cycles. With
+> `ROBSize = 256`, `SquashWidth = 8`: 32 cycles. Rename is stalled for the
+> entire walk duration.
+>
+> **Checkpoint-based recovery cycle counts** (for designs using rename map
+> checkpointing — see Section 5.1 of the parent spec and RenameMap block spec
+> Section 2.9):
+> - Checkpoint restore: `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth)` cycles. With 7 classes × 64 arch regs / 16 entries per cycle = 28 cycles. Rename is stalled during restore.
+> - Gap walk (checkpoint to squash point): `ceil(SquashCheckpointInterval / SquashWidth)` cycles. With interval = 32, `SquashWidth = 8`: 4 cycles.
+> - Total checkpoint recovery: ~32 cycles (vs. 256+ cycles for full ROB walk).
+> - Checkpoint save (background): `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles. Rename is **not** stalled during save.
 
 ### 2.11 freeingInProgress Population
 
@@ -409,6 +525,15 @@ from true to false, Commit drains the buffer via `cmt_fl_free_req_*` signals.
 This unifies the drain mechanism to a single flag rather than relying on
 Rename's observation of `bc_rename_rob_squashing` deassertion, avoiding a
 circular dependency where Rename both populates and drains the buffer.
+
+**Drain cycle count:** The drain proceeds at up to `MaxWidth × MaxDestRegs`
+entries per cycle (the full vectorized reclamation interface bandwidth), minus
+any slots consumed by commit-time frees in the same cycle (commit-time frees
+have priority — see FreeList block spec Section 2.10). Worst-case drain
+latency: `ceil(ROBSize × 2 / (MaxWidth × MaxDestRegs))` cycles. With
+`ROBSize = 256`, `MaxWidth = 8`, `MaxDestRegs = 2`: `ceil(512 / 16) = 32`
+cycles. The drain occurs in the background — Rename is not stalled during
+drain (it resumes as soon as the ROB walk completes).
 
 **Buffer depth:** `ROBSize × MaxDestRegs` worst case; typically sized to
 `ROBSize × 2`.
@@ -465,10 +590,51 @@ Similarly, `loadsInProgress[tid]` and `storesInProgress[tid]` track load/store
 in-flight counts, decremented by `bc_dispatched_to_lq[tid]` and
 `bc_dispatched_to_sq[tid]` respectively.
 
-> **HW optimization:** With combinational occupancy readback (Section 4 of the
-> parent spec), these counters are eliminated.
+> **HW optimization:** With combinational occupancy readback (see Section 2.6.5),
+> these counters are eliminated.
 
-### 2.15 Reset and Initialization
+### 2.15 SMT Deadlock Considerations
+
+In SMT mode, multiple threads share the Rename stage and compete for the same
+structural resources (ROB, IQ, LQ, SQ, FreeList). The following deadlock
+scenarios must be considered:
+
+1. **FreeList starvation across threads:** All register classes share a single
+   FreeList per class across all threads. If one thread exhausts a register
+   class (e.g., all integer physical registers allocated), other threads are
+   also blocked at `canRename()`. This is not a deadlock per se — the blocked
+   threads will unblock when the consuming thread's instructions commit and
+   free registers — but it creates head-of-line blocking. A hardware
+   implementation may add per-thread FreeList quotas to ensure fairness, but
+   this spec does not mandate them (gem5 does not implement quotas).
+
+2. **Structural hazard circular dependency:** Rename blocks on ROB/IQ/LSQ full.
+   These structures drain when Commit commits instructions and IEW dispatches
+   instructions. Commit and IEW are not blocked by Rename (they operate on
+   different pipeline stages), so no circular dependency exists. The pipeline
+   naturally drains: IEW dispatches → IQ/LSQ occupancy decreases → Rename
+   unblocks.
+
+3. **SerializeStall + squash interaction:** If thread A is in `SerializeStall`
+   waiting for its ROB to drain, and thread B causes a squash (e.g., branch
+   misprediction), thread A's squash recovery proceeds independently. The
+   `resumeSerialize` flag ensures thread A resumes serialization after the
+   squash walk completes. No deadlock: the squash walk drains the ROB for
+   thread A, which is exactly the condition needed to exit `SerializeStall`.
+
+4. **freeingInProgress buffer overflow:** In SMT mode, each thread has its own
+   `freeingInProgress[tid]` buffer. A thread can only populate its own buffer
+   during its own squash walk. The buffer depth (`ROBSize × 2`) is sized for
+   the worst case of a single thread's squash. No cross-thread interference.
+
+5. **Fairness in the rename loop:** The rename loop processes threads in
+   `activeThreads` order (gem5 iterates `*activeThreads` — see
+   `rename.cc:439`). A thread at the front of the list always gets priority
+   for rename bandwidth. This can cause starvation of later-listed threads
+   under sustained pressure. A round-robin or credit-based arbitration policy
+   is recommended for hardware implementations but not mandated by this spec.
+
+### 2.16 Reset and Initialization
 
 On processor reset or thread context switch, Rename must initialize all
 per-thread state to a clean starting condition. The reset protocol is triggered
@@ -513,6 +679,27 @@ is deasserted.
 > (Section 2.11), FreeList block spec (Section 2.8), Scoreboard block spec
 > (Section 2.7). Rename does **not** reset these subordinate blocks — each
 > block owns its own reset sequence.
+
+> **Initialization ordering:** On processor reset, the subordinate blocks must
+> be initialized in the following order before Rename can begin operation:
+>
+> 1. **PhysRegFile** — Physical register file initialized with all register IDs.
+> 2. **FreeList** — Populated with all physical registers not assigned to
+>    initial architectural mappings. Requires PhysRegFile to be initialized first.
+> 3. **Scoreboard** — All registers marked as ready. No dependency on other
+>    blocks (can initialize in parallel with FreeList).
+> 4. **RenameMap** — Initial architectural-to-physical mappings established.
+>    Requires FreeList to be populated (initial mappings consume FreeList
+>    entries via `rename()` or direct assignment). The `UnifiedRenameMap::init()`
+>    method (at `rename_map.cc:110-117`) associates each `SimpleRenameMap` with
+>    its corresponding `SimpleFreeList`.
+> 5. **Rename** — Per-thread state reset (Section 2.16 `reset(tid)`). Free-entry
+>    counts are read directly from IEW and Commit stages
+>    (`resetStage()` at `rename.cc:285-313`).
+>
+> Steps 2 and 3 can proceed in parallel. Step 4 depends on Step 2. Step 5
+> depends on Steps 2–4. In gem5, this ordering is enforced by the CPU
+> `startup()` sequence.
 
 ---
 
@@ -681,19 +868,11 @@ RenameMap interface is vectorized accordingly:
 
 #### 3.3.3 canRename Implementation Detail
 
-The `canRename` check is implemented by reading per-register-class free-entry
-counts from the RenameMap, which in turn queries the FreeList. For each
-destination register class `C` used by the instruction:
-
-```
-if rmap_free_entries[C] == 0:
-    rmap_can_rename_result = false
-```
-
-The `rmap_free_entries[]` values are derived from the FreeList's per-class
-availability. A hardware implementation may equivalently check `fl_alloc_empty`
-per register class directly, or maintain a `rmap_free_entries[]` register array
-that shadows the FreeList counts (updated on each allocation and free).
+The authoritative definition of the `canRename()` / `canRenameBundle()` check
+and the `fl_alloc_empty` → `rmap_free_entries` → `rmap_can_rename_result`
+signaling chain is in Section 2.8. The signal definitions in Section 3.3.2
+(`rmap_can_rename_result`, `rmap_free_entries[]`) and Section 3.4.2
+(`fl_alloc_empty[]`) are the interface-level counterparts of that definition.
 
 ### 3.4 Rename ↔ FreeList Interface
 
@@ -715,10 +894,12 @@ for all destination registers across all instructions renamed in a cycle:
 > **Note:** In this spec, FreeList allocation is typically encapsulated within
 > the RenameMap `rename()` call. The `fl_alloc_req_*` signals may be driven
 > either by Rename directly or by the RenameMap as an internal interface.
-> The `fl_free_req_valid` path from Rename is **not used** in this spec —
-> Commit drives all reclamation via `cmt_fl_free_req_*` signals. See the
-> FreeList block spec (Section 3.3) for the Commit → FreeList reclamation
-> interface.
+> The `fl_free_req_valid` / `fl_free_phys_reg` signals (Rename → FreeList for
+> register reclamation) present in the top-level spec (Section 3.3.2) are
+> **superseded** — they are removed in this design. All reclamation flows
+> through Commit via the `cmt_fl_free_req_*` interface (Section 3.3.14 of the
+> parent spec). The top-level spec already notes this supersession. See the
+> FreeList block spec (Section 7.5) for the full rationale.
 
 #### 3.4.2 FreeList → Rename (allocation response)
 

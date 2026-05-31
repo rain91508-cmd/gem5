@@ -92,6 +92,21 @@ Each predicted branch allocates a `PredictorHistory` object that captures the co
 | 6 | `IndirectCond` | Indirect conditional branch |
 | 7 | `IndirectUncond` | Indirect unconditional branch |
 
+**BranchType → sub-predictor activation mapping** (derived from [branch_type.hh:56-80](file:///home/cp/gem5/src/cpu/pred/branch_type.hh#L56-L80) and [bpred_unit.cc:211-279](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L211-L279)):
+
+| BranchType | RAS Activation | Indirect Predictor Activation | Condition |
+|------------|---------------|-------------------------------|-----------|
+| `NoBranch` | None | None | Not a branch |
+| `Return` | Pop (if `branch_detected`) | None | Returns excluded from indirect by `!inst->isReturn()` |
+| `CallDirect` | Push (if `branch_detected`) | None | Direct calls are not `isIndirectCtrl()` |
+| `CallIndirect` | Push (if `branch_detected`) | Lookup (if `predTaken && branch_detected`) | Indirect calls are `isIndirectCtrl() && !isReturn()` |
+| `DirectCond` | None | None | Not a call or return, not indirect |
+| `DirectUncond` | None | None | Not a call or return, not indirect |
+| `IndirectCond` | None | Lookup (if `predTaken && branch_detected`) | `isIndirectCtrl() && !isReturn()`, not a call |
+| `IndirectUncond` | None | Lookup (if `predTaken && branch_detected`) | `isIndirectCtrl() && !isReturn()`, not a call |
+
+`branch_detected` = `btbHit || !requiresBTBHit`. When `requiresBTBHit=true`, all RAS and indirect activations are gated by BTB hit. When `requiresBTBHit=false`, `branch_detected` is always true and the BranchType from predecoding determines activation.
+
 **TargetProvider enum** ([BranchPredictor.py:63-68](file:///home/cp/gem5/src/cpu/pred/BranchPredictor.py#L63-L68)):
 
 | Value | Name | Description |
@@ -270,31 +285,9 @@ Squashes a single predictor history entry. Reverts all sub-predictor speculative
 
 ### 2.7 `squashBpuHistories()` — Squash All Histories (BAC-level)
 
-```cpp
-void BAC::squashBpuHistories(ThreadID tid);
-```
+This is a BAC-level method (not a BPredUnit method) that iterates over the FTQ in reverse order and calls `bpu->squashHistory()` on every entry with a non-null `bpuHistory`. It is used in the decoupled frontend to clear all speculative BPU state when the pipeline is flushed.
 
-This is a BAC-level method (not a BPredUnit method) that iterates over the FTQ in reverse order and calls `bpu->squashHistory()` on every entry with a non-null `bpuHistory`. It is used in the decoupled frontend to clear all speculative BPU state when the pipeline is flushed (e.g., on commit squash, decode squash, fetch squash, drain, or complex-instruction handling).
-
-**Flow:**
-
-```
-squashBpuHistories(tid):
-    ftq->forAllBackward(tid, [](ft):
-        if ft.bpuHistory != nullptr:
-            bpu->squashHistory(tid, ft.bpuHistory)
-            ft.bpuHistory ← nullptr
-    )
-```
-
-**Call sites in BAC** ([bac.cc](file:///home/cp/gem5/src/cpu/o3/bac.cc)):
-- Commit squash ([bac.cc:300](file:///home/cp/gem5/src/cpu/o3/bac.cc#L300))
-- Decode squash ([bac.cc:343](file:///home/cp/gem5/src/cpu/o3/bac.cc#L343))
-- Fetch squash ([bac.cc:367](file:///home/cp/gem5/src/cpu/o3/bac.cc#L367))
-- Drain stall ([bac.cc:388](file:///home/cp/gem5/src/cpu/o3/bac.cc#L388))
-- Complex instruction handling ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815), [bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840))
-
-**Source:** [bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481).
+For full documentation of this method, including call sites, flow, and FTQ iteration semantics, see the BAC Block Spec ([BAC_Block_Spec.md](BAC_Block_Spec.md), Section 2.squashBpuHistories). This spec cross-references it here only to note that `squashBpuHistories()` is the BAC-level orchestration layer that calls the BPredUnit's `squashHistory()` (Section 2.6) on each FTQ entry — the per-entry squash semantics are defined in this spec; the iteration and FTQ traversal are defined in the BAC spec.
 
 ### 2.8 `branchPlaceholder()` — Non-Branch Placeholder
 
@@ -432,6 +425,8 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_predict_hist` | HistPtrWidth | **Yes** | Prediction | History anchor/index for rollback (see Section 5.2 for HistPtrWidth definition) | History pointer/index |
 
 > **BTB-derived fields in prediction response:** The `bpu_predict_is_branch` and `bpu_predict_branch_type` signals are BTB-derived information returned inline with the prediction result. They are redundant with the standalone BTB lookup path (Section 3.2) when the BTB lookup triggers the prediction (decoupled mode). In coupled mode, these fields may be provided by pre-decode instead. A hardware implementation may choose to omit these from the prediction response bundle and route BTB information exclusively through the standalone BTB lookup channel (Section 3.2), since BAC already knows whether a BTB hit triggered the prediction. The block spec retains them for compatibility with the top-level spec's interface definition.
+>
+> **Recommendation for decoupled mode:** In decoupled mode, BAC performs a standalone BTB lookup (Section 3.2) before triggering prediction. The `bpu_predict_is_branch` signal is therefore redundant — BAC already knows the BTB hit status from the standalone lookup. Hardware implementations targeting decoupled mode should remove `bpu_predict_is_branch` from the prediction response bundle and rely exclusively on the standalone BTB lookup channel for branch detection. The `bpu_predict_branch_type` signal may still be retained if the prediction path produces a refined type (e.g., from the conditional predictor), but in most implementations the BTB-provided type is sufficient and this signal is also redundant.
 | `bpu_placeholder_resp_hist` | HistPtrWidth | No | Placeholder | History index returned by `branchPlaceholder()` | `branchPlaceholder()` output `bp_history` |
 
 > **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the three specification documents. This section clarifies their relationship:
@@ -568,18 +563,21 @@ The extra fields in the block spec's update and squash signals that are absent f
 Cycle N:     BAC asserts bpu_predict_req_valid, bpu_predict_pc
              ↓ combinational
 Cycle N:     BPredUnit:
-               BTB lookup ──────────────┐
-               cPred->lookup() ─────────┤ (parallel with BTB)
-               RAS peek ────────────────┤ (parallel only when branch type
-               iPred->lookup() ─────────┘  is known without BTB, e.g.
-                                             requiresBTBHit=false)
+               BTB lookup:
+                 Phase 1 — Index compute + set select (combinational from PC)
+                 Phase 2 — Tag compare across ways → hit/miss result
+                 Phase 3 — Data read from hit way → target PC + BranchType
+               cPred->lookup() ─────────┤ (parallel with BTB phases 1-3)
+               RAS peek ────────────────┤ (gated by BTB hit when requiresBTBHit=true;
+               iPred->lookup() ─────────┘  starts after BTB phase 2 in that mode)
                Target mux + direction mux
              ↓
 Cycle N (or N+1): bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
                    visible to BAC / FTQ
 ```
 
-- **Single-cycle implementation:** When `requiresBTBHit=false`, all sub-predictor lookups (BTB, cPred, RAS, iPred) can proceed in parallel because branch type is known from predecoding (supplied via `bpu_predict_branch_type`). When `requiresBTBHit=true`, RAS and iPred lookups depend on the BTB result (branch type and hit status), so they start after BTB returns; only BTB and cPred lookups are truly parallel. In this mode, RAS access is two-phase: phase 1 checks BTB for branch type, phase 2 performs the RAS push/pop based on the BTB-provided type. This adds one cycle of latency to RAS-dependent predictions unless the BTB lookup is fast enough to feed the RAS in the same cycle.
+- **BTB internal latency breakdown:** The BTB is a set-associative SRAM structure ([simple_btb.hh:79](file:///home/cp/gem5/src/cpu/pred/simple_btb.hh#L79)). Its lookup decomposes into three phases: (1) index computation from PC (combinational, zero delay), (2) tag comparison across all ways in the selected set (determines hit/miss and BranchType), and (3) data read from the matching way (produces target PC). Phases 2 and 3 may overlap in a single SRAM cycle for small BTBs, or be pipelined for large BTBs. When `requiresBTBHit=true`, the BTB hit result from phase 2 gates RAS and indirect predictor access — these sub-predictors cannot start until the tag compare completes. This creates a serial dependency: BTB tag compare → RAS/indirect enable → RAS push/pop or indirect lookup. The conditional predictor lookup (`cPred->lookup()`) is independent of BTB result and proceeds in parallel with all BTB phases.
+- **Single-cycle implementation:** When `requiresBTBHit=false`, all sub-predictor lookups (BTB, cPred, RAS, iPred) can proceed in parallel because branch type is known from predecoding (supplied via `bpu_predict_branch_type`). When `requiresBTBHit=true`, RAS and iPred lookups depend on the BTB result (branch type and hit status), so they start after BTB tag compare returns; only BTB and cPred lookups are truly parallel. In this mode, RAS access is two-phase: phase 1 checks BTB for branch type, phase 2 performs the RAS push/pop based on the BTB-provided type. This adds one cycle of latency to RAS-dependent predictions unless the BTB lookup is fast enough to feed the RAS in the same cycle.
 - **Pipelined implementation:** If sub-predictor lookups cannot close in one cycle, the response is registered (available in cycle N+1). The FTQ absorbs this latency — BAC generates a fetch target one cycle later, but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch.
 - Per Section 4 of the parent spec: "BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU)".
 
@@ -697,7 +695,7 @@ The checkpoint operation must be **atomic** with respect to the sub-predictor hi
 
 | Sub-Predictor | State to Capture | Storage per Checkpoint |
 |---------------|-----------------|----------------------|
-| Conditional (`cPred`) | Global history register (GHR), local history table indices, path history register, tagged-table indices | GHR width + local history width + tag bits (typically 64–256 bits) |
+| Conditional (`cPred`) | Global history register (GHR), local history table indices, path history register, tagged-table indices | `CondHistCheckpointWidth` bits (see Section 6) |
 | Indirect (`iPred`) | Indirect history table entry state, path/correlation register | Table index width + correlation register (typically 32–64 bits) |
 | RAS | Stack pointer and top-of-stack snapshot (for squash recovery) | `log2(RASDepth)` bits for stack pointer + optional TOS snapshot |
 
@@ -763,6 +761,7 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `ras` | `params.ras` | `ReturnAddrStack*` | RAS sub-predictor instance. Stack depth (typically 16–32 entries) is configured separately. |
 | `conditionalBranchPred` | `params.conditionalBranchPred` | `ConditionalPredictor*` | Conditional predictor instance (e.g., TAGE, gshare, bimodal). |
 | `indirectBranchPred` | `params.indirectBranchPred` | `IndirectPredictor*` | Indirect predictor instance. May be `nullptr` if indirect prediction is not supported. |
+| `CondHistCheckpointWidth` | (derived) | `unsigned` | Bit width of the conditional predictor checkpoint storage per history entry. Equals GHR width + local history index width + path history width + tagged-table index bits. Determined by the conditional predictor configuration (e.g., TAGE: `maxHist + logTagTableSizes + pathHistBits`; gshare: GHR width only). This parameter sizes the conditional predictor checkpoint SRAM and determines the per-entry storage cost in the circular buffer (Section 5.2.1). |
 
 ---
 
@@ -819,6 +818,8 @@ A hardware implementation must deviate from the gem5 software model in the follo
 **gem5 approach:** Configurable via `updateBTBAtSquash` flag. When `false`, BTB is updated at commit time. When `true` (gem5 default per [BranchPredictor.py:228](file:///home/cp/gem5/src/cpu/pred/BranchPredictor.py#L228)), BTB is updated at squash time for earlier training.
 
 **HW recommendation:** Default to commit-time BTB updates (`updateBTBAtSquash = false`) to avoid wrong-path BTB pollution. The squash-time option should only be used if BTB miss rate is a dominant performance limiter and the branch working set is small enough that occasional pollution is tolerable. Note that the gem5 default is `True`, which differs from this HW recommendation.
+
+**Parameterization note:** The BTB update timing policy is a microarchitectural parameter (`updateBTBAtSquash`, Section 6) that must be explicitly configured at design time. The choice affects BTB write port scheduling: commit-time updates write the BTB from the commit side (non-critical path, may be registered), while squash-time updates write the BTB from the squash path (lower latency but requires BTB write port availability during squash processing). A hardware implementation must ensure the BTB write port arbitration logic accounts for the selected policy. When `updateBTBAtSquash = true`, the BTB write port must be accessible during the same cycle as squash processing; when `false`, BTB writes are deferred to the commit path and may be buffered.
 
 ### 7.6 Sub-Predictor Decoupling
 

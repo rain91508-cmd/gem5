@@ -97,6 +97,13 @@ for each active thread tid:
     3. stats.status[bacStatus[tid]]++
 ```
 
+> **Single-thread constraint:** gem5 enforces `numThreads <= 1` when decoupled
+> mode is enabled ([bac.cc:97-99](file:///home/cp/gem5/src/cpu/o3/bac.cc#L97-L99)).
+> The "for each active thread" loop therefore executes at most one iteration
+> in decoupled mode. A hardware implementation targeting SMT with decoupled
+> mode must add per-thread FTQ partitioning and BAC thread arbitration logic
+> (see Section 7.6).
+
 **Coupled mode (`decoupledFrontEnd == false`):**
 
 ```
@@ -174,6 +181,38 @@ offset) as the branch location. The BTB data RAM is then read for that
 selected entry. This parallel CAM lookup plus data RAM read must complete
 within one cycle to meet the critical path timing constraint (see Section 5.2).
 
+**Power/area tradeoff — pipelined BTB scan fallback:** The fully parallel
+CAM lookup scales with `N`: for a 64-byte fetch target width and 1-byte
+minimum instruction size (x86), `N = 64` tag comparators are required per
+BTB way. For wide machines with large BTBs, this creates significant
+dynamic power (N comparators switching every cycle) and area overhead
+(N × ways tag comparators + priority encoder). Two fallback strategies
+are available:
+
+1. **Pipelined BTB scan:** Instead of a single-cycle parallel lookup,
+   scan the `N` candidate addresses across `P` pipeline stages, where
+   each stage checks `N/P` addresses. This reduces comparator count by
+   `P×` at the cost of `P-1` additional cycles of BAC latency. The FTQ
+   absorbs this latency as long as it does not underflow. The minimum
+   FTQ depth must be increased to `FTQ_depth >= P × maxFTPerCycle`.
+   This approach is suitable for area-constrained designs where the
+   fully parallel CAM is infeasible.
+
+2. **Sub-range parallel scan with interleaved BTB banks:** Partition the
+   `N` candidate addresses into `B` sub-ranges and interleave the BTB
+   into `B` banks, each serving one sub-range. Each bank requires only
+   `N/B` comparators. All banks operate in parallel within one cycle.
+   This reduces per-bank comparator count while maintaining single-cycle
+   latency, at the cost of BTB storage fragmentation and bank conflict
+   potential. Bank conflict occurs when two candidate addresses in the
+   same sub-range map to the same BTB set; this can be mitigated with
+   more ways per bank.
+
+For fixed-length ISA designs (ARM, RISC-V) where `minInstSize = 4` and
+`fetchTargetWidth = 32`, `N = 8`, making the fully parallel approach
+practical. For variable-length ISAs (x86) with `N = 32–64`, the pipelined
+or banked approach may be necessary depending on power and area budgets.
+
 **Algorithm (per cycle, per thread):**
 
 ```
@@ -226,6 +265,25 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
 3. A taken prediction has been made (`num_taken >= maxTakenPredPerCycle`) —
    stop generating more FTs this cycle.
 
+**FTQ full mid-cycle handling:** When `maxFTPerCycle > 1`, BAC may insert
+multiple fetch targets per cycle. After each `ftq->insert()`, BAC checks
+`ftq->isFull(tid)` ([bac.cc:751-756](file:///home/cp/gem5/src/cpu/o3/bac.cc#L751-L756)).
+If the FTQ becomes full after an insertion:
+1. The already-inserted fetch target **remains** in the FTQ — the insertion
+   is not rolled back.
+2. `bacStatus[tid]` transitions to `FTQFull`.
+3. The `while` loop breaks immediately — no further fetch targets are
+   generated this cycle.
+4. On the next cycle, `checkSignalsAndUpdate()` detects `FTQFull` and
+   withholds fetch target generation until `!ftq->isFull(tid)`, at which
+   point BAC transitions back to `Running` (priority 10 in Section 2.2).
+
+This means the FTQ must have at least one free entry at the start of
+`generateFetchTargets()` for any fetch target to be produced. If the FTQ
+is already full when `generateFetchTargets()` is entered, the `while` loop
+condition is satisfied (since `bacStatus[tid]` would have been `FTQFull`,
+not `Running`), so `generateFetchTargets()` is not called at all.
+
 **Fetch target structure** (written to FTQ via `bac_to_ftq`):
 - `start_pc` — First instruction address in the basic block.
 - `end_pc` — Last instruction address (the branch itself, or the bandwidth
@@ -258,9 +316,12 @@ BPU's main buffer during pre-decode reconciliation (Section 2.5).
 > `requiresBTBHit=false`, the branch type may be available from pre-decode
 > and must be provided via `bpu_predict_branch_type` (see Section 3.4.1).
 
-> **Two-phase RAS access (`requiresBTBHit=true`):** See Section 3.4.1 for
-> a detailed discussion of the two-phase RAS access critical path when
-> `requiresBTBHit=true`.
+> **Two-phase RAS access (`requiresBTBHit=true`):** When
+> `requiresBTBHit=true`, the RAS is accessed only after a BTB hit confirms
+> the branch exists and provides its type. This creates a critical path
+> dependency. See Section 3.4.1 for the full discussion of the two-phase
+> RAS access protocol and its timing implications; see Section 5.2 for
+> the critical path decomposition.
 
 ### 2.5 Pre-Decode Reconciliation (`updatePreDecode`)
 
@@ -683,7 +744,8 @@ direction predictor, RAS, and history register management.
 > then (2) RAS push/pop based on the branch type. The RAS access is therefore
 > on the critical path after the BTB hit. When `requiresBTBHit=false`, the
 > branch type is known from pre-decode, allowing a single-phase RAS access
-> concurrent with the direction predictor lookup.
+> concurrent with the direction predictor lookup. The critical path timing
+> decomposition for both modes is provided in Section 5.2.
 
 #### 3.4.2 Update Interface — Training (BAC → BPU)
 
@@ -733,15 +795,55 @@ by sequence number.
 > `doneSeqNum` to look up the matching entry in `predHist` (the BPU's main
 > history queue). In hardware, the full field set must be provided explicitly.
 > **Recommended approach:** Store the relevant `PredictorHistory` fields
-> (`pc`, `actuallyTaken`, `predTaken`, `branchType`, `isCall`, `isReturn`,
-> `isUncond`, `btbHit`, `targetProvider`, `target`, `bpHistory`,
-> `indirectHistory`, `rasHistory`) as compact metadata alongside each FTQ
-> entry. When Commit broadcasts `doneSeqNum`, BAC reads the matching FTQ
-> entry and drives the `bpu_update_*` signals from the stored metadata. If
-> the FTQ does not store all fields, an alternative is to extend the BPU's
-> `PredictorHistory` checkpoint SRAM to be index-addressable by `seqNum`,
-> eliminating content-addressable search while keeping storage centralized
-> in the BPU.
+> as compact metadata alongside each FTQ entry (see Section 3.4.2.1 for the
+> metadata storage structure definition). When Commit broadcasts `doneSeqNum`,
+> BAC reads the matching FTQ entry and drives the `bpu_update_*` signals from
+> the stored metadata. If the FTQ does not store all fields, an alternative
+> is to extend the BPU's `PredictorHistory` checkpoint SRAM to be
+> index-addressable by `seqNum`, eliminating content-addressable search while
+> keeping storage centralized in the BPU.
+
+#### 3.4.2.1 FTQ Metadata Storage Structure
+
+The following table defines the `PredictorHistory` fields that must be stored
+as compact metadata alongside each FTQ entry to enable explicit `bpu_update_*`
+signal generation without seqNum-based CAM lookup. Fields are classified as
+**Mandatory** (required for correct BPU update/squash operation) or
+**Optional** (used for statistics or optimization; may be omitted to save
+storage).
+
+| Field | PredictorHistory Member | Width (bits) | Classification | Rationale |
+|-------|------------------------|--------------|----------------|-----------|
+| PC | `pc` | AddrWidth | Mandatory | Identifies the branch for predictor indexing and BTB update. |
+| Predicted taken | `predTaken` | 1 | Mandatory | Required by `commitBranch()` to determine whether the conditional predictor counter should be incremented or decremented. |
+| Actually taken | `actuallyTaken` | 1 | Mandatory | Populated at commit time by Commit's `branchTaken` signal. Required by `commitBranch()` for counter update and by corrective squash for RAS correction. Not available at FTQ insertion time; must be written back when Commit resolves the branch. |
+| Branch type | `type` | BranchTypeWidth (3) | Mandatory | Determines which predictor subcomponents to update (conditional, indirect, RAS). Derived from BTB entry at prediction time. |
+| Is call | `call` | 1 | Mandatory | Required for RAS push/pop decisions during commit and corrective squash. |
+| Is unconditional | `uncond` | 1 | Mandatory | Required by `commitBranch()` to skip conditional predictor update for unconditional branches. |
+| BTB hit | `btbHit` | 1 | Mandatory | Required by `commitBranch()` and `updateBTB()` to determine whether the BTB should be updated at commit. |
+| Target provider | `targetProvider` | TargetProviderWidth (2) | Mandatory | Required by `commitBranch()` to train the indirect predictor when the target was provided by the BTB or indirect predictor. |
+| Predicted target | `target` | PCStateWidth | Mandatory | Required by `commitBranch()` for indirect predictor training and by `updateBTB()` for BTB target update. |
+| Conditional history | `bpHistory` | BPUHistIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Required by `commitBranch()` and `squashHistory()` to restore/update conditional predictor state. |
+| Indirect history | `indirectHistory` | BPUHistIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Required by `commitBranch()` and `squashHistory()` to restore/update indirect predictor state. |
+| RAS history | `rasHistory` | BPUHistIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Required by `squashHistory()` to restore RAS state on squash. |
+| Conditional prediction | `condPred` | 1 | Optional | Used only for statistics in the current gem5 implementation. May be omitted to save storage. |
+| Resteered | `resteered` | 1 | Optional | Not consumed by `commitBranch()` or `updateBTB()`. May be omitted (see note in Section 3.4.2). |
+| Mispredict | `mispredict` | 1 | Optional | Populated at squash time for statistics only. Not used in functional BPU state recovery. |
+| Thread ID | `tid` | ThreadIdWidth | Optional | Implicit from FTQ's per-thread organization; does not need per-entry storage. |
+| Sequence number | `seqNum` | SeqNumWidth | Optional | Assigned at pre-decode time (not at prediction time). Stored in the FTQ entry's own `ftq_seqnum` field; does not need duplication in metadata. |
+| Static instruction | `inst` | N/A | Not storable | Full `StaticInstPtr` cannot be stored in hardware. Branch type, call/return/uncond flags, and instruction size are stored as compact fields instead (see BTB compact descriptor in Section 3.4.4). |
+
+> **Total mandatory metadata width per FTQ entry:**
+> `AddrWidth + 1 + 1 + 3 + 1 + 1 + 1 + 2 + PCStateWidth + 3 × BPUHistIdxWidth`
+> ≈ `2 × 64 + 10 + 3 × log2(MaxBPUHistoryDepth+1)` bits for a 64-bit ISA.
+> For `MaxBPUHistoryDepth=128`, this is approximately 155 bits per entry.
+
+> **`actuallyTaken` write-back:** The `actuallyTaken` field is not known at
+> FTQ insertion time (prediction occurs before branch resolution). It must be
+> written back into the FTQ metadata when Commit broadcasts the resolved
+> branch outcome via `bc_branch_taken`. The FTQ metadata SRAM must support a
+> single-field write port for this update, or the field can be stored in a
+> separate small SRAM indexed by FTQ entry position.
 
 #### 3.4.3 Squash Interface — Recovery (BAC → BPU)
 
@@ -1039,8 +1141,8 @@ cycle. It iterates over active threads; if any thread is `Running` or
 > BTB data read + RAS read/write + direction predictor read + target mux.
 > When `requiresBTBHit=false`, the RAS can be accessed concurrently with
 > the direction predictor since branch type is known from pre-decode.
-> See Section 3.4.1 for a detailed discussion of the two-phase RAS access
-> protocol.
+> The two-phase RAS access protocol is described in detail in
+> Section 3.4.1; this section provides the timing decomposition only.
 
 ### 5.3 Squash Redirect Latency
 
