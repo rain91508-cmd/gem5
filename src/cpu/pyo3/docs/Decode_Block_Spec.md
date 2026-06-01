@@ -27,7 +27,10 @@ three primary functions:
    to throttle Fetch.
 
 Decode does **not** perform full ISA decode — instructions are already decoded
-when the `StaticInst` is created inside Fetch. The `SerializeBefore`/
+when the `StaticInst` is created inside Fetch. Micro-op expansion also happens
+in Fetch: each micro-op of a macro-op is emitted as a separate `DynInst` with
+its own `seqNum`, and Decode treats micro-ops identically to regular
+instructions (see Section 5.7). The `SerializeBefore`/
 `SerializeAfter` flags are ISA-level properties on the `StaticInst` that pass
 through unchanged; Rename detects them and handles all serialization logic
 (see top-level spec Section 2.5).
@@ -48,6 +51,23 @@ through unchanged; Rename detects them and handles all serialization logic
 | `decodeWidth` | int | Instructions forwarded per cycle by Decode. Must satisfy `decodeWidth <= MaxWidth`. Independent from Rename `renameWidth` and IEW `issueWidth`; determined by pipeline balancing. Typical: same as `MaxWidth`. |
 | `DecodeToRenameDelay` | Cycles | Pipeline latency from Decode to Rename on the `decodeQueue` (forward path). Instructions written by Decode arrive at Rename after this delay. Typical: `1`. |
 | `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. In hardware, backward bus signals should be combinational (see Section 8.2). |
+
+> **Bandwidth mismatch: `decodeWidth` vs. `renameWidth`.** These are
+> independent parameters in gem5 (both default to 8 in
+> `BaseO3CPU.py`). The back-pressure mechanism (`bc_rename_block` /
+> `bc_rename_unblock`) naturally handles the mismatch:
+>
+> | Scenario | Effect | Mechanism |
+> |----------|--------|-----------|
+> | `decodeWidth > renameWidth` | Decode can produce more instructions per cycle than Rename can consume. Rename asserts `bc_rename_block[tid]` when its input buffer fills, stalling Decode. Decode absorbs excess instructions in its skid buffer and asserts `bc_decode_block_to_fetch[tid]` to throttle Fetch. | Back-pressure via `bc_rename_block` (Section 5.2) and skid buffer (Section 5.6) |
+> | `decodeWidth < renameWidth` | Rename has spare input capacity. No stall occurs. Decode fully utilizes its bandwidth; Rename processes all Decode output with room to spare. | No special handling needed |
+> | `decodeWidth == renameWidth` | Balanced pipeline. Stalls occur only when Rename encounters structural hazards (ROB/IQ/LQ/SQ full) or serialization. | Normal operation |
+>
+> A hardware implementation should typically set `decodeWidth == renameWidth`
+> for a balanced pipeline. If `decodeWidth > renameWidth`, the skid buffer
+> and `decodeQueue` must absorb the transient overflow. The steady-state
+> throughput is limited by `min(decodeWidth, renameWidth)` when both stages
+> are active.
 
 ---
 
@@ -522,15 +542,65 @@ additionally implement a watchdog timer that asserts a local unblock if
 Decode remains Blocked beyond a threshold (e.g., `SkidBufferMax` cycles),
 but this is a hardware safety net not present in the C++ model.
 
-### 5.7 Serialization Flag Pass-Through
+### 5.7 Micro-Op Expansion Pass-Through
 
-Decode does **not** inspect or modify `SerializeBefore`/`SerializeAfter` flags.
-These are ISA-level immutable properties on the `StaticInst`. The instruction
-passes through Decode unchanged; Rename detects them via
+In gem5, **micro-op expansion happens in Fetch, not Decode.** When Fetch
+encounters a macro-op (`staticInst->isMacroop()`), it iterates through
+the macro-op's micro-ops via `curMacroop->fetchMicroop(microPC())`
+([fetch.cc:1271](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1271)),
+creating a separate `DynInstPtr` for each micro-op with its own `seqNum`.
+By the time instructions reach Decode, each micro-op is an independent
+instruction indistinguishable from a non-micro-op instruction — Decode
+has no special handling for micro-ops.
+
+The `fd_inst_is_macroop` flag (derived from `staticInst->isMacroop()`)
+passes through Decode unchanged on the `decode_to_rename` interface.
+Additional per-micro-op flags (`isFirstMicroop`, `isLastMicroop`) are
+also ISA-level properties on the `StaticInst` that pass through unchanged.
+
+The number of micro-ops per macro-op (`numMicroops` in the ISA-specific
+`PredMacroOp` class at
+[pred_inst.hh:346](file:///home/cp/gem5/src/arch/arm/insts/pred_inst.hh#L346))
+is ISA-dependent and varies per instruction. For example, ARM NEON
+load/store macro-ops can expand to 5+ micro-ops, while simple
+load/store-pair instructions expand to 2–3. There is no fixed
+`MaxUopsPerMacroOp` parameter in gem5 — the expansion is unbounded in
+the general case.
+
+> **HW design consideration:** A hardware implementation must define a
+> `MaxUopsPerMacroOp` parameter for resource sizing (skid buffer depth,
+> rename bandwidth, ROB sizing). This is an ISA-specific design parameter,
+> not a Decode-stage parameter. Typical values: 2–4 for RISC-V, 4–8 for
+> ARM, 6–12 for x86. The Fetch stage is responsible for emitting all
+> micro-ops of a macro-op before moving to the next macro-op; Decode
+> simply forwards them. If a macro-op expands to more micro-ops than
+> `decodeWidth` in a single cycle, the excess micro-ops remain in
+> Fetch's output buffer and are forwarded in subsequent cycles — Decode
+> handles this through its normal back-pressure mechanism (skid buffer
+> and `bc_decode_block_to_fetch`).
+
+### 5.8 Serialization Flag Pass-Through
+
+Decode does **not** inspect or modify `SerializeBefore`/`SerializeAfter`
+flags. These are ISA-level immutable properties on the `StaticInst`. The
+instruction passes through Decode unchanged; Rename detects them via
 `inst->isSerializeBefore()` and handles all serialization logic
-(see top-level spec Section 2.5).
+(see top-level spec Section 2.5 for the full pipeline flush mechanism,
+including the `SerializeStall` state in Rename and the
+`bc_serialize_after_active` signal from Commit to IQ).
 
-### 5.8 Overall Stage Status
+> **Note on serialization pipeline impact:** Although Decode is
+> transparent to serialization flags, a `SerializeBefore` instruction
+> causes Rename to enter `SerializeStall` and assert `bc_rename_block`,
+> which stalls Decode via the normal back-pressure path (Section 5.2).
+> Decode does not need to know *why* Rename is stalling — it simply
+> reacts to `bc_rename_block`/`bc_rename_unblock` as with any other
+> rename stall. Similarly, a `SerializeAfter` instruction passes through
+> Decode and Rename without stalling; the pipeline flush is handled
+> downstream via the `bc_serialize_after_active` signal (see top-level
+> spec Section 2.5).
+
+### 5.9 Overall Stage Status
 
 | Global Status | Condition | gem5 Action |
 |---------------|-----------|-------------|
@@ -540,7 +610,7 @@ passes through Decode unchanged; Rename detects them via
 The global status tracks whether Decode has internal activity (skid buffer
 drain in progress). When Inactive, the CPU may deschedule the stage.
 
-### 5.9 Thread Teardown: `clearStates` Hardware Equivalent
+### 5.10 Thread Teardown: `clearStates` Hardware Equivalent
 
 gem5's `clearStates(tid)` is called during thread teardown (e.g., context
 switch, thread exit) to purge all state belonging to thread `tid` from
@@ -889,6 +959,9 @@ to the Decode pipeline stage:
 - [ ] `Running` and `Idle` states may be merged into a single state if per-state cycle counting is not required.
 - [ ] `bc_decode_next_pc` width is `AddrWidth` (gem5's polymorphic `PCStateBase` collapses to fixed-width address in hardware).
 - [ ] Squash-from-Commit is the recovery mechanism for a permanently Blocked Decode; consider optional watchdog timer as hardware safety net.
+- [ ] Micro-op expansion is a Fetch-stage responsibility — Decode treats micro-ops identically to regular instructions. No special Decode logic needed.
+- [ ] Define ISA-specific `MaxUopsPerMacroOp` parameter for hardware resource sizing (skid buffer, rename bandwidth, ROB). This is not a Decode parameter but affects Decode's skid buffer sizing when `MaxUopsPerMacroOp > decodeWidth`.
+- [ ] `decodeWidth` and `renameWidth` are independent; back-pressure via `bc_rename_block` handles the mismatch. Recommend `decodeWidth == renameWidth` for balanced pipeline.
 
 ---
 
@@ -905,3 +978,12 @@ to the Decode pipeline stage:
 | Kimi-2 | Kimi | Early mispredict path timing could use a diagram. | **Yes** — Same as DECODE-S1. | Same change as DECODE-S1 — added cycle-by-cycle timing diagram for direct branch mispredict in Section 5.4 step 2e. |
 | REV-1 | Review | Unreachable control-miss code at [decode.cc:710-716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L710-L716) — `panic()` at line 708 makes subsequent squash path dead code. | **Yes** — Confirmed by reading [decode.cc:707-717](file:///home/cp/gem5/src/cpu/o3/decode.cc#L707-L717). The `panic("Instruction predicted as a branch!")` at line 708 terminates the simulator, making lines 710–716 (`++stats.controlMispred`, `squash(inst, true, tid)`, `break`) unreachable. The spec described HW behavior for this case (Section 5.4 step 2d) but did not list the C++ squash path as dead code. | Added "Control-miss squash path" entry to the dead code table in Section 10, noting that `panic()` makes lines 710–716 unreachable while clarifying that hardware still handles this case (Section 5.4 step 2d). |
 | REV-2 | Review | Typo `cem5` → `gem5` in §10 file path for `inst->decodeTick` entry. | **Yes** — Confirmed by searching the spec file. The file path link in the `inst->decodeTick` row of Section 10 contained `file:///home/cem5/` instead of `file:///home/cp/gem5/`. | Fixed typo: `cem5` → `gem5` in the file path link for the `inst->decodeTick` entry in Section 10. |
+| GLM-S1 | GLM | Missing signal: `decode_stall` — back-pressure from Rename not documented. | **No** — The back-pressure from Rename is fully documented. `bc_rename_block[tid]` and `bc_rename_unblock[tid]` are documented in Section 4.5 (interface table) and Section 5.2 (stall signal processing). The `dr_stall_cause[tid]` debug signal in Section 4.6 encodes the stall reason. No separate "decode_stall" signal is needed — the existing block/unblock mechanism is the stall interface. | No change needed. The Rename→Decode stall interface is already fully documented. |
+| GLM-S2 | GLM, Kimi | Micro-op expansion: the spec doesn't clearly specify how many uops a single macro-op can expand to. | **Yes** — The spec stated "Decode does not perform full ISA decode" but did not clarify that micro-op expansion is a Fetch-stage responsibility, that Decode treats micro-ops identically to regular instructions, or that the number of micro-ops per macro-op is ISA-dependent and unbounded in gem5. C++ code at [fetch.cc:1251-1273](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1251-L1273) confirms expansion happens in Fetch via `curMacroop->fetchMicroop()`. The `numMicroops` field in [pred_inst.hh:346](file:///home/cp/gem5/src/arch/arm/insts/pred_inst.hh#L346) is ISA-specific with no fixed upper bound. | Added Section 5.7 "Micro-Op Expansion Pass-Through" documenting: (1) expansion happens in Fetch, not Decode; (2) each micro-op is an independent DynInst with its own seqNum; (3) `fd_inst_is_macroop` and `isFirstMicroop`/`isLastMicroop` flags pass through unchanged; (4) `numMicroops` is ISA-dependent with no fixed upper bound in gem5; (5) hardware design consideration for defining `MaxUopsPerMacroOp` as an ISA-specific parameter. Added checklist items in Section 12. |
+| GLM-S3 | GLM | Serialize instruction: spec mentions serializeBefore/serializeAfter but doesn't document the full pipeline flush mechanism. | **No** — The full pipeline flush mechanism for serialization is not Decode's responsibility. Decode correctly documents that serialization flags pass through unchanged (now Section 5.8). The full mechanism is documented in the top-level spec Section 2.5 (Rename's `SerializeStall` state, `bc_serialize_after_active` signal). However, the spec could better explain how serialization indirectly affects Decode through Rename back-pressure. | Enhanced Section 5.8 with: (1) explicit cross-reference to top-level spec Section 2.5 for the full pipeline flush mechanism; (2) a note explaining that `SerializeBefore` causes Rename to assert `bc_rename_block`, which stalls Decode through the normal back-pressure path — Decode does not need to know the reason for the stall. |
+| GLM-L1 | GLM, Kimi | Missing parameter: DecodeWidth vs. RenameWidth mismatch handling. | **Partially** — The spec documents `decodeWidth` and `renameWidth` as independent parameters (Section 2) and documents the back-pressure mechanism (Sections 4.5, 5.2). However, it does not explicitly discuss the bandwidth mismatch scenario and its implications for pipeline throughput. C++ code confirms both are independent parameters in `BaseO3CPU.py` (both default to 8) and the back-pressure mechanism handles the mismatch naturally. | Added bandwidth mismatch table in Section 2 after the Design Parameters table, documenting the three scenarios (`decodeWidth > renameWidth`, `decodeWidth < renameWidth`, `decodeWidth == renameWidth`) and their effects. Added recommendation to set `decodeWidth == renameWidth` for balanced pipeline. Added checklist item in Section 12. |
+| GLM-L2 | GLM | Redundancy between pipeline stage description and signal description. | **No** — The overview (Section 1) provides a high-level summary, while Sections 4–5 provide detailed interface and functionality documentation. This structure follows standard spec conventions and serves different reader needs. The "redundancy" is intentional: the overview gives a quick understanding, while the detailed sections provide implementation-level information. | No change needed. The spec structure is intentional and follows standard documentation conventions. |
+| GLM-L3 | GLM | Missing parameter: `MaxUopsPerMacroOp`. | **No** — There is no `MaxUopsPerMacroOp` parameter in gem5's Decode stage or anywhere in the O3 CPU parameters. Micro-op expansion is handled in Fetch, and the number of micro-ops per macro-op is ISA-specific and unbounded in the general case. A hardware implementation does need this parameter for resource sizing, but it is an ISA-level design parameter, not a Decode-stage parameter. | Addressed in the new Section 5.7 "Micro-Op Expansion Pass-Through" which notes that `MaxUopsPerMacroOp` is an ISA-specific hardware design consideration (not a gem5 parameter) and provides typical values per ISA. Added checklist item in Section 12. |
+| Kimi-3 | Kimi | Micro-op expansion timing could be more explicit. | **Yes** — Same as GLM-S2. The spec did not document that micro-op expansion happens in Fetch or how Decode handles micro-ops that span multiple cycles. | Same change as GLM-S2. Additionally, the new Section 5.7 notes that if a macro-op expands to more micro-ops than `decodeWidth`, the excess remains in Fetch's output buffer and is forwarded in subsequent cycles through the normal back-pressure mechanism. |
+| Kimi-4 | Kimi | Serialize instruction handling could benefit from a state machine diagram. | **No** — Decode has no serialization states. Serialization flags pass through unchanged; the state machine is in Rename (`SerializeStall`). Adding a state machine diagram for serialization in the Decode spec would be misleading — it would imply Decode has serialization logic. The enhanced Section 5.8 now explains how serialization indirectly affects Decode (through Rename back-pressure) without implying Decode has serialization states. | No state machine diagram added. Enhanced Section 5.8 with a note explaining the indirect pipeline impact of serialization on Decode through the back-pressure path. |
+| Kimi-5 | Kimi | Missing discussion of Decode-to-Rename bandwidth mismatch. | **Yes** — Same as GLM-L1. | Same change as GLM-L1 — added bandwidth mismatch table in Section 2. |

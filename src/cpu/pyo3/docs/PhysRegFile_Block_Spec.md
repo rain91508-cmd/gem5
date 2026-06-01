@@ -297,6 +297,13 @@ this block spec but not present in the top-level spec's interface tables:
 `rf_write_wide_byte_enable`. These signals should be added to the top-level
 spec Section 3.3.11 in a future update to maintain consistency.
 
+**Top-level spec parameter consistency note:** The top-level spec Section 5.7
+lists `RF_READ_LATENCY` as "0 or 1", while this block spec supports values
+0, 1, or 2 (see Section 4.1). The extended range accommodates high-frequency
+designs where a single SRAM read cannot complete within one clock cycle. The
+top-level spec Section 5.7 should be updated to reflect the range "0, 1, or 2"
+in a future update.
+
 ### 3.1 Execute → PhysRegFile (Read Request)
 
 | Signal | Width | Direction | Description |
@@ -512,6 +519,19 @@ to different sub-files (e.g., IntRegFile vs. FloatRegFile) targeting the same
 index do not conflict because the sub-files are physically separate SRAM
 arrays.
 
+**Default recommendation:** Use IQ-level prevention (strategy 1) as the
+primary enforcement mechanism, supplemented by writeback-level detection
+(strategy 2) as a safety net. Rationale: (1) IQ-level prevention avoids any
+writeback-stage buffering or stalling for conflicting writes, keeping the
+write path simple and deterministic; (2) writeback-level detection catches
+edge cases that the IQ logic may miss (e.g., pinned-write conflicts for
+multi-destination instructions); (3) the combination provides
+defense-in-depth without significant hardware overhead — the IQ already
+performs destination-register comparison for wakeup logic, and the writeback
+comparator is a small additional cost. Pinned-write sequencing (strategy 3)
+is inherently handled by the writeback stage's sequential issue of pinned
+writes and does not require separate logic.
+
 ### 3.6 Writeback → PhysRegFile (Wide Register Write)
 
 | Signal | Width | Direction | Description |
@@ -683,7 +703,7 @@ period:
 | Event | Lock Acquisition | Lock Release |
 |-------|-----------------|--------------|
 | Multi-beat write | Cycle in which `rf_write_wide_valid` is first asserted with `rf_write_wide_beat = 0` | Cycle after `rf_write_wide_last` is asserted (lock held through the last beat's SRAM write) |
-| Multi-beat read | Cycle in which `rf_read_req_valid` is asserted for a wide register | Cycle after the SRAM read completes: cycle N+1 for `RF_READ_LATENCY = 0`, cycle N+2 for `RF_READ_LATENCY = 1` (beat delivery continues after lock release; see Section 4.7) |
+| Multi-beat read | Cycle in which `rf_read_req_valid` is asserted for a wide register | Cycle after the SRAM read completes: cycle N+1 for `RF_READ_LATENCY = 0`, cycle N+2 for `RF_READ_LATENCY = 1`, cycle N+3 for `RF_READ_LATENCY = 2` (beat delivery continues after lock release; see Section 4.7) |
 | Squash during write | Lock already held | Cycle after `rf_write_wide_valid` is deasserted (next cycle after squash) |
 | Squash during read | Lock already held | Cycle after `rf_read_wide_valid` is deasserted (next cycle after squash) |
 
@@ -726,17 +746,21 @@ behavior is a hardware-only concern.
 When `WIDE_REGISTER_MODE = MULTI_BEAT`, each wide register transfer carries
 the following overheads beyond the raw data beats:
 
-| Overhead | Cycles | Description |
-|----------|--------|-------------|
-| Request phase | 1 | `rf_read_req_valid` / `rf_write_req_valid` + phys_reg assertion |
+| Component | Cycles | Description |
+|-----------|--------|-------------|
+| Request assertion | 1 | `rf_read_req_valid` / `rf_write_wide_valid` + phys_reg assertion; overlaps with beat 0 for writes |
 | Beat transfer | `WideBeats` | One beat per cycle over the `DataWidth` bus |
-| Total write latency | WideBeats | First beat delivered in request cycle; data committed on each beat |
-| Total read latency | 1 + RF_READ_LATENCY + WideBeats | Request cycle + SRAM access latency + beat delivery cycles |
+| **Total write latency** | **WideBeats** | First beat delivered in request cycle; data committed on each beat; request assertion overlaps with beat 0 |
+| **Total read latency** | **RF_READ_LATENCY + WideBeats** | SRAM access (`RF_READ_LATENCY` cycles) + beat delivery (`WideBeats` cycles, starting one cycle after SRAM read completes) |
 
 **Sub-file lock duration:** A multi-beat write locks its sub-file write port
-for `WideBeats` cycles. A multi-beat read locks its sub-file read port for
-`WideBeats` cycles. During the lock period, no other access (scalar or wide)
-to the same sub-file port is permitted.
+for `WideBeats` cycles (cycles N through N+WideBeats-1). A multi-beat read
+locks its sub-file read port for `RF_READ_LATENCY + 1` cycles (1 cycle for
+`RF_READ_LATENCY = 0`, 2 cycles for `RF_READ_LATENCY = 1`, 3 cycles for
+`RF_READ_LATENCY = 2`); the port is released after the SRAM read completes,
+and beat delivery continues after lock release (see Section 4.7). During the
+lock period, no other access (scalar or wide) to the same sub-file port is
+permitted.
 
 **Write buffer sizing:** The writeback stage must provide a staging buffer of
 size `WideBeats × DataWidth` bits to hold the full wide register value while
@@ -763,15 +787,16 @@ active, the read pipeline timing is:
 
 ```
 Cycle N:       rf_read_req_valid asserted, phys_reg presented
-Cycle N+1:     SRAM read completes internally, first beat available
-Cycle N+1:     rf_read_wide_valid asserted, beat 0 delivered
-Cycle N+1..N+WideBeats:   Remaining beats delivered
-Cycle N+WideBeats:        rf_read_wide_last asserted, full operand available
+Cycle N+1:     SRAM read completes internally
+Cycle N+2:     rf_read_wide_valid asserted, beat 0 delivered
+Cycle N+2..N+1+WideBeats:  Beats delivered (one per cycle)
+Cycle N+1+WideBeats:       rf_read_wide_last asserted, full operand available
 ```
 
 The `RF_READ_LATENCY` cycle (N→N+1) is the SRAM access latency; after that,
-beat delivery takes an additional `WideBeats` cycles. The total read latency
-from request to full data available is `RF_READ_LATENCY + WideBeats` cycles.
+beat delivery takes `WideBeats` cycles (starting one cycle after the SRAM read
+completes, due to output registration). The total read latency from request to
+full data available is `RF_READ_LATENCY + WideBeats` cycles.
 
 Key implications of this interaction:
 
@@ -779,16 +804,19 @@ Key implications of this interaction:
    cycles before the wide source operand is fully available at the execute
    unit. This is significantly longer than the scalar read latency (just
    `RF_READ_LATENCY`).
-2. **Port occupancy overlap:** The SRAM read access (cycle N→N+1) overlaps
-   with beat delivery (starting cycle N+1). The read port is released after
-   the SRAM access, not after the last beat. This means a new read request
-   can be accepted in cycle N+1 even while the previous read's beats are
-   still being delivered.
+2. **Port occupancy overlap:** The SRAM read access (cycles N through N+1)
+   does not overlap with beat delivery (starting cycle N+2). The read port is
+   released after the SRAM access, not after the last beat. This means a new
+   read request can be accepted in cycle N+2 even while the previous read's
+   beats are still being delivered.
 3. **Scoreboard timing:** The Scoreboard bit for the destination register of
    a wide-register-producing instruction must be set only after the final
-   write beat completes. For `RF_READ_LATENCY = 0`, this is `WideBeats`
-   cycles after write request; for `RF_READ_LATENCY = 1`, add one cycle for
-   the registered SRAM write path.
+   write beat completes. This is `WideBeats` cycles after the write request
+   (the last beat is committed to SRAM at the end of cycle N+WideBeats-1,
+   and the Scoreboard is updated in cycle N+WideBeats). The write path
+   latency is independent of `RF_READ_LATENCY`; if the SRAM write path has
+   a registered input stage (a separate design choice from read latency
+   pipelining), add one cycle to the Scoreboard update timing.
 
 ### 4.8 Multi-Beat Transfer Timing Diagrams
 
@@ -850,8 +878,10 @@ Execute staging buffer: assembles beats 0..WideBeats-1; full operand
   available at end of cycle N+WideBeats
 ```
 
-**Total read latency (RF_READ_LATENCY = 0):** `1 + WideBeats` cycles
-(1 SRAM access + WideBeats beat delivery).
+**Total read latency (RF_READ_LATENCY = 0):** `WideBeats` cycles
+(WideBeats beat delivery; SRAM access is combinational for
+RF_READ_LATENCY = 0, with one cycle of output registration before
+first beat).
 
 #### 4.8.3 Multi-Beat Read Timing (RF_READ_LATENCY = 1)
 
@@ -879,12 +909,12 @@ rf_read_wide_last                                                  │   1   │
 
 Sub-file read port: locked from cycle N through N+1
   (1-cycle SRAM access latency; port released after SRAM read completes)
-New read request can be accepted in cycle N+1 while beats are still
+New read request can be accepted in cycle N+2 while beats are still
   being delivered from the previous read
 ```
 
-**Total read latency (RF_READ_LATENCY = 1):** `1 + 1 + WideBeats` =
-`2 + WideBeats` cycles (1 request + 1 SRAM access + WideBeats beat delivery).
+**Total read latency (RF_READ_LATENCY = 1):** `1 + WideBeats` cycles
+(1 SRAM access cycle + WideBeats beat delivery cycles).
 
 #### 4.8.4 Multi-Beat Write with Same-Cycle Squash
 
@@ -1254,23 +1284,23 @@ SRAM per class without further banking.
 **Read-modify-write for partial updates:** When a writeback updates only a
 subset of a wide register (e.g., a single vector lane), the PhysRegFile must
 perform a read-modify-write (RMW) operation:
-1. Read the full wide register from SRAM (1 cycle + RF_READ_LATENCY)
+1. Read the full wide register from SRAM (`RF_READ_LATENCY + WideBeats` cycles)
 2. Merge the new lane value into the read data
-3. Write the modified data back to SRAM (1 cycle)
+3. Write the modified data back to SRAM (`WideBeats` cycles)
 
 In `MULTI_BEAT` mode, the RMW cycle count is:
-- Read: `1 + RF_READ_LATENCY + WideBeats` to deliver full register
+- Read: `RF_READ_LATENCY + WideBeats` to deliver full register
 - Merge: 1 cycle (combinational MUX or byte-enable logic)
 - Write: `WideBeats` to write modified register back (first beat in request cycle)
-- Total: `2 + RF_READ_LATENCY + 2×WideBeats` cycles
+- Total: `1 + RF_READ_LATENCY + 2×WideBeats` cycles
 
 This RMW overhead is significant. For example, with `WideBeats = 32` and
-`RF_READ_LATENCY = 1`, a partial update takes `2 + 1 + 2×32 = 67` cycles.
+`RF_READ_LATENCY = 1`, a partial update takes `1 + 1 + 2×32 = 66` cycles.
 **Recommendation:** Hardware implementations should use SRAM macros with
 per-byte write strobes (byte-write enables) to update only the modified
 bytes in a single write pass, avoiding the full RMW sequence entirely. This
 requires SRAM compiler support for per-byte write strobes but reduces partial
-wide-register update latency from `2 + RF_READ_LATENCY + 2×WideBeats` cycles
+wide-register update latency from `1 + RF_READ_LATENCY + 2×WideBeats` cycles
 to `WideBeats` cycles (a single multi-beat write with the unmodified
 beats masked off). If byte-write strobes are not available, the full RMW
 sequence must be used.
@@ -1844,3 +1874,165 @@ recommending the single-bit `rf_read_ready` model as the default with
 rationale: (1) structural prevention makes backpressure rare, (2) per-class
 signals add complexity for a scenario that should not occur, (3) per-class
 can be added as a parameterized option if needed.
+
+### Round 2 Review Issues (DS / GLM / Kimi)
+
+#### PRF-R2-S1 (SIGNIFICANT): Multi-beat read latency formula off by 1
+
+**Issue:** (DS, GLM-S3, Kimi) The total read latency formula was stated as
+`1 + RF_READ_LATENCY + WideBeats` in Section 4.6 and the timing diagram
+annotations in Sections 4.8.2 and 4.8.3, but the timing diagrams themselves
+show a latency of `RF_READ_LATENCY + WideBeats`. The extra "+1" double-counts
+the request cycle, which overlaps with the SRAM access for reads (just as it
+overlaps with beat 0 for writes, as fixed in PRF-S2).
+
+**C++ Validation:** In gem5, wide register reads use `getReg(phys_reg, void*)`
+with `memcpy` ([regfile.hh:218-234](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L218-L234)),
+which is atomic — no multi-beat concept. The timing diagrams are the
+authoritative hardware specification; the formulas were inconsistent with
+them. Cross-checking: Section 4.7 already had the correct formula
+(`RF_READ_LATENCY + WideBeats`), confirming the error was in Section 4.6
+and the timing diagram annotations.
+
+**Validated:** Yes. The timing diagrams are correct; the formula and
+annotations were off by 1.
+
+**Change:** Fixed Section 4.6 table: "Total read latency" changed from
+`1 + RF_READ_LATENCY + WideBeats` to `RF_READ_LATENCY + WideBeats` with
+updated description. Fixed Section 4.8.2 annotation: `1 + WideBeats` →
+`WideBeats` for RF_READ_LATENCY=0. Fixed Section 4.8.3 annotation:
+`2 + WideBeats` → `1 + WideBeats` for RF_READ_LATENCY=1. Fixed Section 6.3.3
+RMW read latency: `1 + RF_READ_LATENCY + WideBeats` →
+`RF_READ_LATENCY + WideBeats`; total: `2 + RF_READ_LATENCY + 2×WideBeats` →
+`1 + RF_READ_LATENCY + 2×WideBeats`; example: 67 → 66 cycles.
+
+#### PRF-R2-S2 (SIGNIFICANT): Section 4.6 overhead table double-counting risk
+
+**Issue:** (GLM-L1) The "Request phase | 1" row in the Section 4.6 overhead
+table could be misinterpreted as an additional cycle on top of the beat
+transfer, leading to incorrect `1 + WideBeats` calculations for writes. The
+request phase overlaps with beat 0 for writes, making the row misleading.
+
+**C++ Validation:** No multi-beat concept in gem5. The double-counting risk
+is a spec clarity issue, not a C++ validation concern.
+
+**Validated:** Yes. The table structure invited misinterpretation.
+
+**Change:** Restructured the Section 4.6 overhead table: renamed "Overhead"
+column to "Component", renamed "Request phase" to "Request assertion" with
+explicit note that it overlaps with beat 0 for writes, bolded the total
+latency rows to distinguish authoritative formulas from component breakdown.
+Updated signal references from `rf_write_req_valid` to `rf_write_wide_valid`
+for accuracy.
+
+#### PRF-R2-S3 (SIGNIFICANT): Section 4.7 scoreboard timing incorrectly references RF_READ_LATENCY for writes
+
+**Issue:** (GLM-L2) Section 4.7 point 3 states "for RF_READ_LATENCY = 1, add
+one cycle for the registered SRAM write path." But `RF_READ_LATENCY` is a READ
+latency parameter. Section 4.2 explicitly states "Writes are single-cycle."
+The write path latency is independent of `RF_READ_LATENCY`.
+
+**C++ Validation:** In gem5, `setReg()` is a direct array write
+([regfile.hh:263-293](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263-L293))
+with no latency parameter. Read and write paths are independent. The spec
+incorrectly conflated read latency pipelining with write path behavior.
+
+**Validated:** Yes. `RF_READ_LATENCY` should not appear in write scoreboard
+timing.
+
+**Change:** Rewrote Section 4.7 point 3: removed `RF_READ_LATENCY`
+reference from write scoreboard timing; stated that the Scoreboard is set
+`WideBeats` cycles after the write request; added a note that if the SRAM
+write path has a registered input stage (a separate design choice), one
+cycle should be added.
+
+#### PRF-R2-S4 (SIGNIFICANT): Section 4.7 timing pseudocode inconsistent with timing diagrams
+
+**Issue:** (Kimi — timing notation inconsistency) Section 4.7's timing
+pseudocode for RF_READ_LATENCY=1 showed beat 0 delivered in cycle N+1, but
+the timing diagram in Section 4.8.3 shows beat 0 in cycle N+2. The
+pseudocode also showed the last beat at N+WideBeats instead of
+N+1+WideBeats.
+
+**C++ Validation:** No multi-beat concept in gem5. The timing diagram in
+Section 4.8.3 is the authoritative specification; the pseudocode was
+inconsistent with it.
+
+**Validated:** Yes. The pseudocode was off by 1 cycle relative to the
+timing diagram.
+
+**Change:** Fixed Section 4.7 timing pseudocode: beat 0 moved from N+1 to
+N+2, last beat moved from N+WideBeats to N+1+WideBeats. Updated the
+port occupancy overlap description: new read request accepted in N+2 (not
+N+1). Added note about output registration causing the 1-cycle gap between
+SRAM read completion and first beat delivery.
+
+#### PRF-R2-M1 (MINOR): Sub-file lock duration for reads was wrong in Section 4.6
+
+**Issue:** (GLM-S4, Kimi) Section 4.6 stated "A multi-beat read locks its
+sub-file read port for WideBeats cycles," but Sections 4.5 and 4.7 specify
+early release — the port is released after the SRAM read completes
+(`RF_READ_LATENCY + 1` cycles), not after all beats are delivered.
+
+**C++ Validation:** No port locking concept in gem5. The early-release
+behavior in Sections 4.5 and 4.7 is the intended hardware design.
+
+**Validated:** Yes. The lock duration paragraph was inconsistent with the
+lock table and timing diagrams.
+
+**Change:** Fixed Section 4.6 "Sub-file lock duration" paragraph: changed
+read lock duration from `WideBeats` to `RF_READ_LATENCY + 1` cycles with
+explicit per-value breakdown (1/2/3 cycles for RF_READ_LATENCY 0/1/2) and
+cross-reference to Section 4.7. Added RF_READ_LATENCY=2 case to the
+Section 4.5 lock table.
+
+#### PRF-R2-M2 (MINOR): Missing signals in top-level spec Section 3.3.11
+
+**Issue:** (DS, GLM-S1, Kimi) The top-level spec Section 3.3.11 is missing
+signals defined in this block spec: `rf_read_data_valid`,
+`rf_write_byte_enable`, `rf_write_wide_phys_reg`,
+`rf_write_wide_byte_enable`.
+
+**C++ Validation:** The C++ source does not have explicit signal definitions.
+`rf_read_data_valid` corresponds to the registered output behavior when
+`RF_READ_LATENCY ≥ 1`. `rf_write_byte_enable` corresponds to the SRAM
+per-byte write strobe capability. `rf_write_wide_phys_reg` and
+`rf_write_wide_byte_enable` are part of the multi-beat write protocol.
+All are hardware-only concepts not present in gem5.
+
+**Validated:** Yes. The signals are genuinely missing from the top-level spec.
+
+**Change:** The block spec already had a consistency note (added in the
+previous review round). No additional block spec change needed; the
+top-level spec Section 3.3.11 should be updated in a future revision.
+
+#### PRF-R2-M3 (MINOR): RF_READ_LATENCY range inconsistency with top-level spec
+
+**Issue:** (DS, GLM-S2) The top-level spec Section 5.7 lists
+`RF_READ_LATENCY` as "0 or 1", while this block spec supports 0, 1, or 2
+(added by PRF-M1 for high-frequency designs).
+
+**C++ Validation:** gem5's `getReg()` is a direct array access
+([regfile.hh:173](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173)) with no
+latency parameter. The extended range is a hardware-only addition.
+
+**Validated:** Yes. The top-level spec is out of date.
+
+**Change:** Added "Top-level spec parameter consistency note" at the start
+of Section 3, documenting the RF_READ_LATENCY range inconsistency and
+recommending the top-level spec be updated to "0, 1, or 2".
+
+#### PRF-R2-M4 (MINOR): No default recommendation for double-write enforcement
+
+**Issue:** (GLM-L3) Section 3.5 lists three enforcement strategies for the
+same-register double-write invariant but does not recommend a default.
+
+**C++ Validation:** In gem5, `setReg()` is a direct array write with no
+conflict detection — the invariant is assumed to hold. Hardware must enforce
+it explicitly.
+
+**Validated:** Yes. A default recommendation improves hardware-friendliness.
+
+**Change:** Added "Default recommendation" paragraph in Section 3.5,
+recommending IQ-level prevention (strategy 1) as primary, supplemented by
+writeback-level detection (strategy 2) as a safety net, with rationale.

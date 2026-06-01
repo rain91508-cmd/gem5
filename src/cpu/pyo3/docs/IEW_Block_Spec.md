@@ -11,7 +11,7 @@ operate within a single block:
 | **Dispatch** | Receives renamed instructions from Rename, routes them to the IQ and/or LSQ based on instruction type | Skid Buffer, IQ, LSQ |
 | **Issue (IQ)** | Schedules ready instructions, allocates functional units, drives FU completion counters | IQ, FUPool, Scoreboard |
 | **Execute** | Dispatches instructions to FUs for ALU/control ops; delegates memory ops to the LSQ | FUPool, LSQ |
-| **Writeback** | Writes results to PhysRegFile, updates Scoreboard, wakes dependents in IQ, detects branch mispredicts and memory violations, initiates squashes | PhysRegFile, Scoreboard, IQ, ROB |
+| **Writeback** | Updates Scoreboard, wakes dependents in IQ, writes results to PhysRegFile, updates ROB completion status, detects branch mispredicts and memory violations, initiates squashes | PhysRegFile, Scoreboard, IQ, ROB |
 
 ```
                         +-----------+
@@ -36,9 +36,11 @@ operate within a single block:
         +---+---+      +-----+-----+      +-----------+
             |                 |
             v                 v
-   Scoreboard set      ROB update (wb_rob_update)
-   IQ wakeDependents   PhysRegFile write
-   ROB completion      Squash detection
+   Scoreboard set      Async WB (LdWritebackEvent)
+   IQ wakeDependents   → instToCommit → checkMispredict
+   PhysRegFile write
+   ROB update (wb_rob_update)
+   Squash detection
 ```
 
 ### 1.1 Relationship to Top-Level Spec
@@ -73,7 +75,7 @@ For each instruction entering dispatch:
 | **Atomic (AMO)** | Yes | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
 | **Barrier (read/write)** | Yes | — | `10` (barrier) | Yes | `instQueue.insertBarrier()` |
 | **Non-speculative non-mem** | Yes | — | `01` (non-speculative) | Yes | `instQueue.insertNonSpec(inst)` |
-| **NOP** | No (bypass) | — | — | Yes | `instQueue.recordProducer()` (effectively no-op for NOPs) |
+| **NOP** | No (bypass) | — | — | Yes | `setIssued(); setExecuted(); setCanCommit(); instQueue.recordProducer(inst)` ([iew.cc:1050-1062](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1062)) |
 
 > **NOP bypass semantics (gem5 behavior):** NOPs have `numDestRegs() == 0`, so
 > `recordProducer()` never executes the `addToProducers()` loop. NOPs are
@@ -140,7 +142,7 @@ and the inline checks within `dispatchInsts()`:
 
 | # | Condition | Checked In | gem5 Function | Effect |
 |---|-----------|------------|---------------|--------|
-| 1 | IQ full | `checkStall(tid)` | `instQueue.isFull(inst)` ([iew.cc:702](file:///home/cp/gem5/src/cpu/o3/iew.cc#L702)) | Block dispatch |
+| 1 | IQ full | `checkStall(tid)` | `instQueue.isFull(tid)` ([iew.cc:709](file:///home/cp/gem5/src/cpu/o3/iew.cc#L709)) | Block dispatch |
 | 2 | LQ full (for loads) | `dispatchInsts()` inline | `ldstQueue.lqFull(tid)` ([iew.cc:958-960](file:///home/cp/gem5/src/cpu/o3/iew.cc#L958-L960)) | Block dispatch |
 | 3 | SQ full (for stores, atomics) | `dispatchInsts()` inline | `ldstQueue.sqFull(tid)` ([iew.cc:958-960](file:///home/cp/gem5/src/cpu/o3/iew.cc#L958-L960)) | Block dispatch |
 | 4 | Dispatch bandwidth exceeded | `dispatchInsts()` inline | `dis_num_inst >= dispatchWidth` ([iew.cc:1100-1104](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1100-L1104)) | Block dispatch |
@@ -151,6 +153,17 @@ and the inline checks within `dispatchInsts()`:
 > while conditions 2–4 are checked inline within `dispatchInsts()`. A hardware
 > implementation may consolidate all five checks into a single stall comparator
 > for clarity, evaluating them simultaneously at the start of the dispatch cycle.
+>
+> **`isFull()` overload note:** The IQ provides three `isFull()` overloads:
+> `isFull()` (global), `isFull(tid)` (per-thread, used in `checkStall()` at
+> [iew.cc:709](file:///home/cp/gem5/src/cpu/o3/iew.cc#L709)), and
+> `isFull(const DynInstPtr &inst)` (per-instruction-type, used in
+> `dispatchInsts()` at [iew.cc:942](file:///home/cp/gem5/src/cpu/o3/iew.cc#L942)).
+> The per-instruction-type variant checks whether the IQ has capacity for a
+> specific OpClass, accounting for shared FU resource constraints. In a hardware
+> implementation, the per-thread check is sufficient for the stall condition
+> since the dispatch-level check must be conservative; the per-instruction-type
+> check provides a finer-grained early-out within the dispatch loop.
 
 When blocked, the current cycle's incoming instructions are moved into the skid
 buffer (Section 2.7). When the stall clears, dispatch transitions to
@@ -407,6 +420,8 @@ which:
 
 This path is **asynchronous** with respect to `IEW::tick()` — it can fire in
 any cycle when the D-cache response arrives, not just during Phase 4.
+See LSQ block spec Section 2.4 for the complete `LdWritebackEvent` lifecycle
+and D-cache response handling.
 
 > **Async writeback port conflict:** `wbNumInst` is reset to 0 at three
 > locations each cycle: (1) at the start of `tick()`
@@ -847,7 +862,8 @@ until cycle N+1 at the earliest.
 
 **TSO constraint:** Under TSO (Total Store Order), at most one store may be
 in-flight to D-cache at a time. A `storeInFlight` boolean (per LSQ unit) gates
-the writeback loop.
+the writeback loop. See LSQ block spec Section 2.6 for the complete store
+writeback state machine and TSO enforcement.
 
 **Store writeback signals (Section 3.3.8):**
 
@@ -954,8 +970,9 @@ and [lsq_unit.cc:1297-1303](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1297-L1
 > events. Retry and Block are IQ-internal mechanisms driven by D-cache NAK
 > responses. Defer is driven by the page table walker completing a translation.
 > All five paths eventually converge on the IQ's age-ordered ready list and
-> re-enter execution via `scheduleReadyInsts()` (except Defer, which re-enters
-> `executeInsts()` directly).
+re-enter execution via `scheduleReadyInsts()` (except Defer, which re-enters
+`executeInsts()` directly). See IQ block spec Section 2.5 for the IQ-internal
+ready list management and dependency tracking.
 
 ### 2.9 Non-Speculative Instruction Scheduling
 
@@ -1232,6 +1249,7 @@ Signal source is indicated in the "gem5 Origin" column.
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
 | `iq_insert_full` | 1 | Dispatch cycle (combinational) | IQ is full (insertion rejected) |
+| `iq_insert_ack[MaxWidth]` | MaxWidth | Dispatch cycle (combinational) | Per-slot insertion acknowledged (1 bit per slot). In gem5, IQ insertion methods (`insert()`, `insertNonSpec()`, `insertBarrier()`) do not return an explicit acknowledgment — success is implied by the `!isFull()` pre-check. In hardware, this signal provides per-slot confirmation that the insertion was accepted, enabling the dispatch logic to track which instructions were successfully inserted vs. deferred due to structural hazards. |
 | `iq_issue_valid[MaxWidth]` | MaxWidth | Issue cycle | Per-slot issue valid |
 | `iq_issue_insts[MaxWidth]` | DynInstWidth each | Issue cycle | Per-slot issued instructions |
 | `iq_issue_size` | log2(MaxWidth+1) | Issue cycle | Number of issued instructions |
@@ -1249,21 +1267,26 @@ Signal source is indicated in the "gem5 Origin" column.
 |--------|-------|--------|-----------|-------------|
 | `fu_alloc_req_valid` | 1 | Issue cycle (combinational) | IQ→FUPool | Request functional unit |
 | `fu_alloc_op_class` | OpClassWidth | Issue cycle (combinational) | IQ→FUPool | Operation class needed |
+| `fu_alloc_inst_seqnum` | SeqNumWidth | Issue cycle (combinational) | IQ→FUPool | Sequence number of the requesting instruction. Stored in the FUPool's per-FU `completionSeqNum` register at allocation time for later completion signaling. |
 | `fu_free_req_valid` | 1 | Writeback/completion cycle | IQ→FUPool | Free a functional unit |
 | `fu_free_fu_idx` | FUIdxWidth | Writeback/completion cycle | IQ→FUPool | FU index to free |
 | `fu_free_next_cycle` | 1 | Writeback/completion cycle | IQ→FUPool | Free starting next cycle (pipelined FU) |
+| `fu_squash_valid` | 1 | Squash cycle (combinational) | IQ→FUPool | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. |
+| `fu_squash_seqnum` | SeqNumWidth | Squash cycle (combinational) | IQ→FUPool | Squash all instructions younger than this sequence number. The FUPool compares against `completionSeqNum[fu_idx]` for each active FU. |
 | `fu_alloc_resp_valid` | 1 | Issue cycle (combinational) | FUPool→IQ | Allocation result valid |
 | `fu_alloc_fu_idx` | FUIdxWidth | Issue cycle (combinational) | FUPool→IQ | Allocated FU index |
 | `fu_alloc_no_capable` | 1 | Issue cycle (combinational) | FUPool→IQ | No FU provides this capability |
 | `fu_alloc_busy` | 1 | Issue cycle (combinational) | FUPool→IQ | All capable FUs are busy |
 | `fu_op_latency` | LatencyWidth | Issue cycle (combinational) | FUPool→IQ | Operation latency for allocated FU |
-| `fu_op_pipelined` | 1 | Issue cycle (combinational) | FUPool→IQ | FU is pipelined |
+| `fu_alloc_fu_pipelined` | 1 | Issue cycle (combinational) | FUPool→IQ | Per-FU pipelined flag |
 | `fu_complete_valid` | 1 | Completion cycle (registered, `FUCompletion` event) | FUPool→IQ | FU operation completed |
 | `fu_complete_fu_idx` | FUIdxWidth | Completion cycle | FUPool→IQ | Index of completed FU |
 | `fu_complete_inst_seqnum` | SeqNumWidth | Completion cycle | FUPool→IQ | Sequence number of completed instruction |
-| `fu_complete_free_fu` | 1 | Completion cycle | FUPool→IQ | Free FU on completion (1 = non-pipelined) |
+| `fu_complete_free_fu` | 1 | Completion cycle | FUPool→IQ | Indicative: 1 = per-FU non-pipelined (FUPool frees on completion), 0 = per-FU pipelined (already freed at issue) |
 
 > **Note on `fu_alloc_no_need` removal:** The `NoNeedFU` condition (`opClass == No_OpClass`) is checked by the IQ **before** sending an allocation request to the FUPool. The IQ skips the `fu_alloc_req_valid` assertion entirely for instructions with `opClass == No_OpClass` ([inst_queue.cc:919](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L919)). The `fu_alloc_no_need` signal has been removed from the FUPool→IQ interface. See FUPool block spec Sections 2.6 and 3.2, and IQ block spec Section 3.3.
+
+> **Note on FUPool squash signals:** The `fu_squash_valid` and `fu_squash_seqnum` signals implement an **eager-free** squash policy: when asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed `FUCompletion` events still fire and FUs are freed lazily. The `fu_squash_valid` signal is derived from the backward bus `bc_iew_squash[tid]` — it is asserted combinationally when Commit signals a squash. See FUPool block spec Sections 3.4 and 7.7, and top-level spec Section 3.4.4 for the complete signal definition.
 
 ### 3.8 IEW/Dispatch → LSQ Interface
 
@@ -1302,6 +1325,7 @@ Signal source is indicated in the "gem5 Origin" column.
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
 | `lsq_insert_full` | 1 | Dispatch cycle (combinational) | LSQ full (insertion rejected) |
+| `lsq_insert_ack` | 1 | Dispatch cycle (combinational) | Insertion acknowledged. In gem5, LSQ insertion methods (`insertLoad()`, `insertStore()`) do not return an explicit acknowledgment — success is implied by the `!lqFull()`/`!sqFull()` pre-check. In hardware, this signal confirms the insertion was accepted, enabling the dispatch logic to track successful LSQ insertions for atomic IQ+LSQ dispatch (Section 2.1). |
 | `lsq_execute_resp_valid` | 1 | Loads: `DCACHE_HIT_CYCLES` after req; Stores: same-cycle; Forwarding: same-cycle | Execute result valid |
 | `lsq_execute_resp_is_load` | 1 | Matches `lsq_execute_resp_valid` | Response is for load (1) or store (0) |
 | `lsq_execute_fault` | FaultWidth | Matches `lsq_execute_resp_valid` | Fault from memory access |
@@ -1402,7 +1426,7 @@ Section 2.5 for the full arbitration pseudocode.
 | `rf_write_req_valid[WritebackWidth]` | WritebackWidth × 1 | WB→RF | Writeback cycle | Per-writeback-slot write request valid |
 | `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | WB→RF | Writeback cycle | Destination physical register per slot |
 | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | WB→RF | Writeback cycle | Data to write per slot |
-| `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | WB→RF | Writeback cycle | Register class per slot (for multi-class RF dispatch) |
+| `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | WB→RF | Writeback cycle | Register class per slot (e.g., IntReg, FloatReg, VecReg). Used by the PhysRegFile to dispatch the write to the correct sub-file — the physical register file is partitioned into class-specific sub-files (integer, floating-point, vector), each with independent write ports. The `rf_write_reg_class` field routes each write to the appropriate sub-file's write port, enabling class-level port banking. Without this field, the PhysRegFile would need a unified cross-bar from all writeback slots to all sub-files. See PhysRegFile block spec Section 3.5 for the sub-file partitioning and port arbitration details. |
 
 > **Register file port banking:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
 > array represents logical requests that must be arbitrated by the register
@@ -1784,14 +1808,40 @@ These transitions are evaluated in `updateStatus()` at the end of each `tick()`
 is still draining its skid buffer, which would cause the CPU to deschedule and
 miss the drain.
 
-### 5.3 IEW Overall Status
+### 5.3 Internal Tick State Variables
+
+Two boolean flags track cross-phase state within `IEW::tick()`:
+
+| Variable | Initial Value | Set True | Set False | Purpose |
+|----------|--------------|----------|-----------|---------|
+| `updatedQueues` | `false` (start of `tick()`, [iew.cc:1436](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1436)) | When instructions are dispatched, issued, or executed ([iew.cc:1367](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1367), [iew.cc:1109](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1109)) | Start of next `tick()` | Gates free-entry broadcast to Rename/Fetch. When `true`, IQ/LQ/SQ free entry counts are broadcast on the backward bus in Phase 5. |
+| `updateLSQNextCycle` | `false` (construction, [iew.cc:124](file:///home/cp/gem5/src/cpu/o3/iew.cc#L124)) | When `commitStores()`/`commitLoads()` processes a `doneSeqNum` ([iew.cc:1498](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1498)) | When free entries are broadcast ([iew.cc:1474](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1474)); also at `takeOverFrom()` ([iew.cc:430](file:///home/cp/gem5/src/cpu/o3/iew.cc#L430)) | Ensures LSQ free-entry counts are broadcast on the cycle **after** a commit changes LSQ occupancy. Without this, Rename might see stale LQ/SQ counts and dispatch into a full LSQ. The flag persists across cycle boundaries — if set in cycle N, it forces a broadcast in cycle N+1 even if `updatedQueues` is false and `exeStatus` is Idle. |
+
+> **`wbStatus` (dead code):** The C++ declaration `StageStatus wbStatus` at
+> [iew.hh:119](file:///home/cp/gem5/src/cpu/o3/iew.hh#L119) is initialized to
+> `Idle` ([iew.cc:108](file:///home/cp/gem5/src/cpu/o3/iew.cc#L108),
+> [iew.cc:414](file:///home/cp/gem5/src/cpu/o3/iew.cc#L414)) but never read or
+> modified elsewhere. It is dead code — the execute/writeback status is
+> effectively tracked by `exeStatus` (Section 5.2). A hardware implementation
+> does not need to implement `wbStatus`.
+
+> **Broadcast gating logic:** The free-entry broadcast in Phase 5 is gated by
+> `updatedQueues || exeStatus == Running || updateLSQNextCycle`
+> ([iew.cc:1472](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1472)). When any of
+> these conditions is true, `exeStatus` is reset to `Idle` and free entries are
+> broadcast. This ensures that even if no new instructions were processed this
+> cycle (`updatedQueues == false`), a pending LSQ update
+> (`updateLSQNextCycle == true`) from the previous cycle's commit still triggers
+> a broadcast.
+
+### 5.4 IEW Overall Status
 
 | Status | Condition |
 |--------|-----------|
 | **Active** | Any thread has ready instructions, stores pending WB, or is unblocking |
 | **Inactive** | No internal activity across all threads (CPU may deschedule) |
 
-### 5.4 Store Writeback State
+### 5.5 Store Writeback State
 
 The LSQ's store writeback pipeline has an implicit state tracked by
 `storeInFlight` per LSQ unit:
@@ -1988,3 +2038,20 @@ This section documents the review issues that were validated against the C++ sou
 | **CP-C1** [Critical]: `wbNumInst` reset location reference incorrect — spec cites only L1375, but actual resets occur at L1140, L1375, and L1432. | **Validated.** All three reset locations confirmed in iew.cc: L1140 (start of `executeInsts()`), L1375 (end of `executeInsts()`, with comment about async writeback), L1432 (start of `tick()`). The L1375 reference was correct for the async writeback context but incomplete — the other two resets were not documented. | Updated all four references to `wbNumInst` reset (Sections 2.3.7, 2.4.3, 2.5, and 4.6.5) to cite all three locations with line numbers and explain the role of each reset. |
 | **CP-C2** [Critical]: `setCanCommit()` for atomics/barriers at dispatch time not documented — at iew.cc:1047 and iew.cc:1073, `setCanCommit()` is called for atomics and barriers at dispatch. Without it, these instructions would deadlock at commit. | **Validated.** `setCanCommit()` is called at dispatch for: store conditionals (L1035), barriers (L1047), non-speculative non-memory ops (L1073), and NOPs (L1056). This is essential for non-speculative instructions because they are inserted into the IQ with qualifier `01`/`10` and are not scheduled until Commit triggers `bc_non_spec_seqnum`. Without `setCanCommit()`, the ROB would never recognize them as commit-eligible, and Commit would never trigger their scheduling — causing deadlock. | Added `setCanCommit()` column to the dispatch routing table (Section 2.1). Added detailed blockquote note explaining the semantics, rationale, deadlock scenario, and hardware interface mapping (`wb_rob_update_set_can_commit` at dispatch time). |
 | **CP-M1** [Medium]: `fetchRedirect[tid]` is explicitly cleared to `false` every cycle at iew.cc:1144, contradicting the spec's statement that it is "never explicitly cleared." | **Validated.** At iew.cc:1144, `fetchRedirect[tid] = false` is executed for all active threads at the start of `executeInsts()` every cycle. The spec's Section 4.6.3 stated "never explicitly cleared (reset per-thread on new execution)" which was incorrect. | Updated Section 4.6.3 one-shot signal table to state that `fetchRedirect[tid]` is "explicitly cleared to `false` at the start of `executeInsts()` every cycle" with code reference to iew.cc:1144. |
+
+### Round 2 Review Issues (DS / GLM / Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **DS-R2-1**: `rob_insert_ack` signal alignment with top-level spec verified. | **Already verified.** The `rob_insert_ack` signal is defined in the top-level spec Section 3.3.1 and is not an IEW-internal signal — it is produced by the ROB and consumed by Rename. No IEW spec change needed. | No change. |
+| **DS-R2-2**: FUPool signals previously missing have been addressed. | **Partially validated.** Some FUPool signals were added in prior reviews, but `fu_alloc_inst_seqnum`, `fu_squash_valid`, and `fu_squash_seqnum` were still missing from Section 3.7. These signals are present in the top-level spec Section 3.4.4 but absent from the IEW block spec. | Added `fu_alloc_inst_seqnum`, `fu_squash_valid`, and `fu_squash_seqnum` to Section 3.7 (IQ → FUPool Interface). Added note on FUPool squash signals explaining the eager-free policy and derivation from `bc_iew_squash[tid]`. |
+| **GLM-R2-S1**: Missing FUPool signals (`fu_alloc_inst_seqnum`, `fu_squash_valid`, `fu_squash_seqnum`) in Section 3.7. | **Validated.** All three signals are defined in the top-level spec Section 3.4.4 but absent from the IEW block spec's FUPool interface table. `fu_alloc_inst_seqnum` is needed for the FUPool to track which instruction owns each FU for completion signaling. `fu_squash_valid`/`fu_squash_seqnum` are needed for eager-free squash policy. | Same as DS-R2-2. |
+| **GLM-R2-S2**: `iq_insert_ack` inconsistency between block spec and top-level spec. | **Validated.** The top-level spec Section 3.4.6 defines `iq_insert_ack[MaxWidth]` (per-slot insertion acknowledged), but the IEW block spec Section 3.6 only has `iq_insert_full` (global full flag). In gem5, IQ insertion methods don't return explicit acknowledgment — success is implied by the `!isFull()` pre-check. In hardware, per-slot acknowledgment is needed for dispatch tracking. | Added `iq_insert_ack[MaxWidth]` to Section 3.6 with description explaining the gem5 vs. hardware difference. |
+| **GLM-R2-L1**: `isFull(inst)` vs `isFull(tid)` reference inaccuracy in Section 2.1.1. | **Validated.** The spec's stall condition table (Section 2.1.1) listed `instQueue.isFull(inst)` at iew.cc:702 for condition 1 (IQ full). However, iew.cc:702 is the `checkStall()` function which actually calls `instQueue.isFull(tid)` at iew.cc:709. The `isFull(inst)` variant (per-instruction-type, checking OpClass capacity) is used in `dispatchInsts()` at iew.cc:942. The reference was incorrect. | Fixed the reference in Section 2.1.1 from `instQueue.isFull(inst)` at iew.cc:702 to `instQueue.isFull(tid)` at iew.cc:709. Added `isFull()` overload note explaining the three variants and their usage contexts. |
+| **GLM-R2-L2**: Undocumented `wbStatus`/`updateLSQNextCycle` internal state. | **Validated.** `updateLSQNextCycle` is a boolean flag used in `IEW::tick()` ([iew.cc:124,430,1472,1474,1498](file:///home/cp/gem5/src/cpu/o3/iew.cc)) to ensure LSQ free-entry counts are broadcast on the cycle after a commit changes LSQ occupancy. It was not documented anywhere in the spec. `wbStatus` is dead code (initialized to `Idle`, never read or modified) — also not documented. | Added new Section **5.3 (Internal Tick State Variables)** documenting `updatedQueues` and `updateLSQNextCycle` with set/clear conditions and purpose. Added note documenting `wbStatus` as dead code. Added note on broadcast gating logic. Renumbered Sections 5.3→5.4, 5.4→5.5. |
+| **GLM-R2-L3**: `lsq_insert_ack` inconsistency between block spec and top-level spec. | **Validated.** The top-level spec Section 3.4.9 defines `lsq_insert_ack` (insertion acknowledged), but the IEW block spec Section 3.8.2 only has `lsq_insert_full`. Same pattern as `iq_insert_ack` — gem5 uses implicit acknowledgment via pre-checks, but hardware needs explicit acknowledgment. | Added `lsq_insert_ack` to Section 3.8.2 with description explaining the gem5 vs. hardware difference and its role in atomic IQ+LSQ dispatch. |
+| **GLM-R2-L4**: Misleading PhysRegFile write timing in the overview table/diagram. | **Validated.** The overview table (Section 1) listed "Writes results to PhysRegFile" as the first action of Writeback, implying PhysRegFile write is the primary function. The diagram showed "PhysRegFile write" only under the D-Cache response path (loads), when in fact PhysRegFile writes occur for ALL completing instructions in WB. The ordering was also misleading — Scoreboard update and IQ wakeup are on the critical path, while PhysRegFile write is not. | Reordered the Writeback description in the overview table to list Scoreboard update and IQ wakeup before PhysRegFile write. Fixed the diagram to show PhysRegFile write and ROB update under the WB path (left column), and async WB under the D-Cache response path (right column). |
+| **GLM-R2-L5**: Misplaced NOP cross-reference — the dispatch routing table's NOP row only mentions `instQueue.recordProducer(inst)` but the code does more (`setIssued()`, `setExecuted()`, `setCanCommit()`). | **Validated.** The NOP row's "gem5 Function" column listed only `instQueue.recordProducer()` with the qualifier "(effectively no-op for NOPs)", but the actual code at iew.cc:1050-1062 also calls `setIssued()`, `setExecuted()`, and `setCanCommit()`. The incomplete description could mislead implementers into thinking NOPs only call `recordProducer()`. | Updated the NOP row's "gem5 Function" column to list all four function calls: `setIssued(); setExecuted(); setCanCommit(); instQueue.recordProducer(inst)` with the code reference iew.cc:1050-1062. |
+| **Kimi-R2-1**: One-shot signal inconsistency — `fetchRedirect` stated as never explicitly cleared, but gem5 clears it at cycle start. | **Already fixed.** This was addressed in the CP review (CP-M1). The current spec correctly states that `fetchRedirect[tid]` is "explicitly cleared to `false` at the start of `executeInsts()` every cycle" with code reference to iew.cc:1144. | No change. |
+| **Kimi-R2-2**: Incomplete cross-references in some sections. | **Partially validated.** Several sections reference concepts from other block specs without explicit cross-references: Section 2.3.7 (async load writeback) mentions `LdWritebackEvent` without referencing the LSQ block spec; Section 2.7 (store writeback) mentions TSO constraints without referencing the LSQ block spec; Section 2.8 (memory replay) mentions IQ ready list management without referencing the IQ block spec. | Added cross-references: LSQ block spec Section 2.4 for `LdWritebackEvent` lifecycle (Section 2.3.7), LSQ block spec Section 2.6 for store writeback state machine (Section 2.7), IQ block spec Section 2.5 for ready list management (Section 2.8). |
+| **Kimi-R2-3**: `rf_write_reg_class` role not fully detailed — description only says "for multi-class RF dispatch" without explaining what this means or why it's needed. | **Validated.** The `rf_write_reg_class` signal description in Section 3.10 was too terse ("for multi-class RF dispatch"). In hardware, the PhysRegFile is partitioned into class-specific sub-files (integer, floating-point, vector), and `rf_write_reg_class` routes each write to the correct sub-file's write port. Without this explanation, a hardware implementer would not understand the signal's purpose. | Expanded the `rf_write_reg_class` description in Section 3.10 to explain: (1) the register class examples (IntReg, FloatReg, VecReg), (2) the PhysRegFile sub-file partitioning, (3) how the field routes writes to the correct sub-file port, (4) the cross-bar avoidance benefit, and (5) a cross-reference to PhysRegFile block spec Section 3.5. |

@@ -19,7 +19,7 @@ The StoreSet predictor (Chrysos & Emer, 1998) maintains two core tables:
 - **SSIT (Store Set ID Table)** — maps instruction PCs to Store Set IDs (SSIDs). Indexed by PC hash, implemented as a set-associative cache.
 - **LFST (Last Fetched Store Table)** — maps each SSID to the sequence number of the most recently dispatched store in that store set. Indexed directly by SSID.
 
-When a load is dispatched, the SSIT is consulted to find its SSID, then the LFST is checked to find the most recent store in the same store set. If a dependency is predicted, the load must wait until that store completes. On a memory ordering violation (detected by the LSQ), the SSIT is trained to link the violating load and store into the same store set.
+When a load is dispatched, the SSIT is consulted to find its SSID, then the LFST is checked to find the most recent store in the same store set. If a dependency is predicted, the load must wait until that store completes. On a memory ordering violation (detected by the LSQ), the SSIT is trained to link the violating load and store into the same store set. The complete StoreSet predictor state transition summary is in Section 2.14.
 
 **Source:** [mem_dep_unit.hh](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh), [mem_dep_unit.cc](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc), [store_set.hh](file:///home/cp/gem5/src/cpu/o3/store_set.hh), [store_set.cc](file:///home/cp/gem5/src/cpu/o3/store_set.cc)
 
@@ -399,6 +399,47 @@ StoreSet IDs (SSIDs) are assigned to instruction PCs through two mechanisms:
 
 SSIDs are not assigned during `insert()` — the SSIT is only read during dispatch (`checkInst()`). SSID assignment happens exclusively through violation training. A PC with no SSIT entry has no predicted dependency.
 
+### 2.14 StoreSet Predictor State Transition Summary
+
+The StoreSet predictor's SSIT, LFST, and storeList are updated through five distinct paths. This section provides a unified view of all state transitions; detailed algorithm descriptions are in Sections 2.1, 2.5, 2.6, 2.9, and 2.12.
+
+#### SSIT State Transitions
+
+| Event | SSIT Change | Source |
+|-------|-------------|--------|
+| Violation (neither PC has SSID) | Allocate new entry for load PC and store PC with same SSID (= `calcSSID(load_PC)`) | Section 2.5, 9.3 |
+| Violation (one PC has SSID) | Allocate new entry for the PC without SSID, copying the existing SSID | Section 2.5, 9.3 |
+| Violation (both PCs have SSIDs) | Update the entry with the higher SSID to the lower SSID (partial merge) | Section 2.5, 9.3 |
+| SSIT set conflict (eviction) | LRU entry evicted to make room for new allocation; evicted PC's SSID is lost | Section 2.1.1, 9.3 |
+| Periodic clear (`checkClear`) | All SSIT entries invalidated | Section 2.12 |
+| CPU takeover (`takeOverFrom`) | All SSIT entries invalidated | Appendix A.3 |
+
+**Read-only operations:** `checkInst(PC)` (Section 9.1) and `insertStore(PC, ...)` (Section 9.2) read the SSIT but do not modify it.
+
+#### LFST State Transitions
+
+| Event | LFST Change | Source |
+|-------|-------------|--------|
+| Store dispatch (`insertStore`) | `LFST[ssid] ← store_SN`, `validLFST[ssid] ← true` | Section 9.2 |
+| Store issue (`issued`) | If `LFST[ssid] == issued_SN`: `validLFST[ssid] ← false` | Section 2.6 |
+| Squash | For each squashed store: if `LFST[ssid]` matches squashed SN: `validLFST[ssid] ← false` | Section 2.9 |
+| Periodic clear (`checkClear`) | All `validLFST[i] ← false` | Section 2.12 |
+| CPU takeover (`takeOverFrom`) | All `validLFST[i] ← false` (via `depPred.clear()`) | Appendix A.3 |
+
+**Read-only operations:** `checkInst(PC)` (Section 9.1) reads the LFST but does not modify it.
+
+#### storeList State Transitions
+
+| Event | storeList Change | Source |
+|-------|-----------------|--------|
+| Store dispatch (`insertStore`) | `storeList[store_SN] ← ssid` | Section 9.2 |
+| Store issue (`issued`) | Remove entry with key `issued_SN` | Section 2.6 |
+| Squash | Remove entries with SN > squashed_num | Section 2.9 |
+| Periodic clear (`checkClear`) | `storeList.clear()` | Section 2.12 |
+| CPU takeover (`takeOverFrom`) | `storeList.clear()` (via `depPred.clear()`) | Appendix A.3 |
+
+**Note:** The storeList is an internal bookkeeping structure used by the StoreSet predictor to track which stores have been inserted but not yet issued or squashed. It is used during `issued()` and `squash()` to identify which LFST entries to invalidate. In hardware, it can be implemented as a CAM keyed by sequence number (Section 7.2).
+
 ---
 
 ## 3. Interfaces
@@ -417,7 +458,7 @@ SSIDs are not assigned during `insert()` — the SSIT is only read during dispat
 | `mdu_insert_barrier_inst` | DynInstWidth | Barrier instruction (fields: see Section 4.7.2) | |
 | `mdu_regs_ready_notify` | 1 | Register operands ready notification | `regsReady(inst)` at [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L133) |
 | `mdu_regs_ready_inst` | DynInstWidth | Instruction with registers ready (fields: see Section 4.7.3) | |
-| `mdu_violation_valid` | 1 | Memory ordering violation detected (ultimate source: LSQ; routed LSQ → IEW → IQ → MemDepUnit). Asserted for one cycle. Trains the StoreSet predictor to link the violating load and store PCs into the same store set. Does **not** trigger a pipeline squash — that is handled by the separate squash path (`bc_mem_violation`). | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
+| `mdu_violation_valid` | 1 | Memory ordering violation detected (ultimate source: LSQ; routed LSQ → IEW → IQ → MemDepUnit). Asserted for one cycle. Trains the StoreSet predictor to link the violating load and store PCs into the same store set (Section 2.5). Does **not** trigger a pipeline squash — that is handled by the separate squash path (`bc_mem_violation`). Signal routing details in Section 3.3; end-to-end timing in Section 5.9. | `violation(store, load)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) |
 | `mdu_violation_store_inst` | DynInstWidth | Store instruction that caused violation (fields: see Section 4.7.4) | |
 | `mdu_violation_load_inst` | DynInstWidth | Load instruction that was violated (fields: see Section 4.7.4) | |
 | `mdu_issue_notify` | 1 | Notify MemDepUnit that memory instruction has issued | `issue(inst)` at [mem_dep_unit.hh:L159](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L159) |
@@ -461,9 +502,39 @@ The `mdu_violation_valid` / `mdu_violation_store_inst` / `mdu_violation_load_ins
 | LSQ → IEW | `lsq_store_violation` | LSQ detects ordering violation, signals IEW |
 | IEW → IQ | `iew_iq_violation(store, load)` | IEW relays violation to IQ via `instQueue.violation()` at [iew.cc:L1407](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1407) |
 | IQ → MemDepUnit | `mdu_violation_valid` + `mdu_violation_store_inst` + `mdu_violation_load_inst` | IQ forwards violation to MemDepUnit (Section 3.1) |
-| MemDepUnit internal | `depPred.violation(store_PC, load_PC)` | MemDepUnit trains StoreSet predictor |
+| MemDepUnit internal | `depPred.violation(store_PC, load_PC)` | MemDepUnit trains StoreSet predictor (Section 2.5, algorithm in Section 9.3) |
 
 The intermediate signal names `lsq_store_violation` and `iew_iq_violation` are defined in the top-level spec (Section 3.3.15) and the LSQ/IEW block specs. The `mdu_violation_*` signals are the MemDepUnit's external interface (Section 3.1).
+
+### 3.4 MemDepUnit Interaction with IQ Issue Logic
+
+The MemDepUnit and the IQ's issue logic interact through three mechanisms:
+
+**1. Scoreboard bit (`mem_deps_ready`):** Each IQ entry has a `mem_deps_ready` scoreboard bit that is managed exclusively by the MemDepUnit's wakeup signals. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` — a memory instruction is eligible for issue only when both are true. The `mem_deps_ready` bit is initialized to 0 when the instruction is inserted into the IQ and is set to 1 only when `mdu_wakeup_valid` is asserted for that instruction's sequence number. The IQ never clears `mem_deps_ready` — it is set once by the MemDepUnit and remains set until the instruction is issued or squashed.
+
+**2. Issue notification (`mdu_issue_notify`):** When the IQ selects a memory instruction for issue, it notifies the MemDepUnit via `mdu_issue_notify` / `mdu_issue_inst`. The MemDepUnit uses this notification to update the StoreSet predictor's `issued()` method (Section 2.6), which removes the store from the `storeList` and potentially invalidates the LFST entry. This notification is not on the critical issue path — the instruction issues regardless of whether the MemDepUnit has processed the notification.
+
+**3. Completion notification (`mdu_complete_notify`):** When a memory instruction completes execution (signaled by the LSQ/IEW writeback path), the IQ relays this to the MemDepUnit via `mdu_complete_notify` / `mdu_complete_inst`. The MemDepUnit uses this to wake dependent instructions (Section 2.7). The completion notification triggers the proactive wakeup push in the next cycle (Section 5.1).
+
+**Issue logic flow for memory instructions:**
+
+```
+IQ Select Phase:
+  For each candidate instruction:
+    if regs_ready AND mem_deps_ready:
+      instruction is eligible for issue
+    if selected for issue:
+      assert mdu_issue_notify (next cycle or same cycle, depending on IQ design)
+
+IQ Writeback Phase (completion):
+  When LSQ/IEW signals completion of memory instruction:
+    assert mdu_complete_notify to MemDepUnit
+    MemDepUnit wakes dependents in next cycle
+```
+
+**Wakeup during select:** The `mdu_wakeup_valid` signal is a registered output (Section 3.2), so wakeups asserted in cycle N+1 are available to the IQ's select logic in cycle N+2. There is no combinational path from the MemDepUnit to the IQ's select logic — the 1-cycle pipeline register breaks the critical path.
+
+**Squash interaction:** When a pipeline squash occurs, the IQ marks squashed entries and the MemDepUnit receives `mdu_squash_valid`. Squashed entries are not selected for issue. The MemDepUnit marks squashed entries internally to prevent stale wakeups (Section 2.9). The IQ does not need to explicitly cancel pending wakeups for squashed instructions — the MemDepUnit's `!squashed` guard in `wakeDependents()` ensures no stale wakeups are pushed.
 
 ---
 
@@ -709,6 +780,14 @@ Cycle N:   mdu_insert_load_req asserted for load L
            L waits for S to complete
 ```
 
+**IQ observation during insert:** When a memory instruction is inserted into the IQ, the `mem_deps_ready` scoreboard bit is initialized to 0. The MemDepUnit communicates the dependence prediction result to the IQ exclusively through the wakeup mechanism:
+
+- If no dependency is predicted AND the instruction is ready to issue (`regsReady` at dispatch), the MemDepUnit pushes a wakeup in the same cycle (cycle N), which sets `mem_deps_ready = 1` at the IQ in cycle N+1.
+- If a dependency is predicted, no wakeup is pushed, and `mem_deps_ready` remains 0. The instruction will not be selected for issue until a wakeup is pushed (when the producing store completes or the barrier resolves).
+- If no dependency is predicted but the instruction is not yet ready to issue (registers not ready), no wakeup is pushed. The wakeup will be pushed later when `regsReady()` is called and `memDeps == 0` (Section 5.2).
+
+The IQ does not receive an explicit "dependency predicted" signal — the absence of a wakeup is the implicit indicator that the instruction has unresolved memory dependencies.
+
 ### 5.4 Violation Training — Single Cycle
 
 `violation()` performs two SSIT lookups (load PC and store PC), potentially two SSIT writes (to assign/merge SSIDs), all in a single cycle. This does not block the pipeline — it runs in parallel with the squash path.
@@ -728,6 +807,37 @@ Cycle N:   mdu_insert_load_req asserted for load L
 **Squash completion signaling:** The MemDepUnit asserts `mdu_squash_done` for one cycle when the squash walk completes (all entries younger than the squash point have been removed and the StoreSet predictor has been notified). For single-cycle squash (squashed entries ≤ `MDU_SquashWidth`), `mdu_squash_done` is asserted in the same cycle as `mdu_squash_valid`. For multi-cycle squash, `mdu_squash_done` is asserted in the cycle after the last batch of entries is processed. The IQ must wait for `mdu_squash_done` before resuming issue for the squashed thread.
 
 **Squash behavior during ongoing squash:** If a new `mdu_squash_valid` is received while a multi-cycle squash is in progress for the same thread, the new squash point replaces the current one if it is older (smaller sequence number). If the new squash point is younger, it is ignored (the current squash already covers it). The `mdu_squash_done` for the original squash is suppressed; a single `mdu_squash_done` is asserted when the combined squash completes.
+
+**In-flight requests during multi-cycle squash:** While a multi-cycle squash is in progress for thread T, the MemDepUnit may receive in-flight requests for thread T from other pipeline stages (e.g., `mdu_complete_notify` for a store in thread T that has not yet been walked by the squash). These requests are handled as follows:
+
+| In-flight Request | Action During Multi-Cycle Squash (thread T) |
+|---|---|
+| `mdu_complete_notify` (thread T) | Process normally. If the completing instruction's SN > squash point, it will be removed by the squash walk when reached. If SN ≤ squash point, it is a non-squashed instruction and `wakeDependents()` operates normally — but any dependent with SN > squash point will have `squashed == true` and will be skipped. |
+| `mdu_regs_ready_notify` (thread T) | Process normally. If the instruction's SN > squash point, it will be marked `squashed` by the squash walk; the `regsReady` flag is set but the wakeup guard `!squashed` prevents a stale wakeup. If SN ≤ squash point, the instruction is unaffected. |
+| `mdu_insert_*` (thread T) | Block or buffer. New inserts for thread T during an ongoing squash are problematic because the squash point may be older than the newly inserted instruction. The recommended hardware approach is to buffer inserts for thread T until `mdu_squash_done` is asserted, then process them. Alternatively, inserts can be processed immediately if the squash walk is guaranteed to remove them (since their SN will be > squash point). |
+| `mdu_violation_valid` (thread T) | Process normally. Violation training updates the SSIT, which is independent of the squash walk. The SSIT update is safe even during squash because the StoreSet predictor's `squash()` call (issued after the walk completes) only affects the LFST and storeList, not the SSIT. |
+
+**Squash state machine:** The multi-cycle squash operates as a simple two-state machine per thread:
+
+```
+SQUASH_IDLE ──mdu_squash_valid──> SQUASH_WALKING
+     ^                                  │
+     │                          (walk MDU_SquashWidth entries/cycle)
+     │                                  │
+     │              all entries walked  │  new squash with older point
+     │                          ┌──────┴──────┐
+     │                          ▼              │ (restart walk with
+     │                   depPred.squash()      │  new squash point)
+     │                          │              │
+     └──── mdu_squash_done ─────┘              │
+                                    ┌──────────┘
+                                    ▼
+                              restart walk from
+                              new squash point
+```
+
+- **SQUASH_IDLE:** No squash in progress. All requests processed normally.
+- **SQUASH_WALKING:** Walking `instList[tid]` from tail, removing entries with SN > squash point at `MDU_SquashWidth` entries per cycle. In-flight requests for other threads are processed normally. In-flight requests for the squashed thread follow the table above. When all entries have been walked, `depPred.squash()` is called and `mdu_squash_done` is asserted, transitioning back to SQUASH_IDLE.
 
 **Squash internal operations per squashed entry:**
 1. Erase SN from `loadBarrierSNs` and `storeBarrierSNs` (O(1) per set)
@@ -770,6 +880,40 @@ Cycle N:   insertStore(PC, SN, tid):
 ```
 
 When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared in the same cycle. The SSIT lookup result from step 1 is already captured in a register (`valid_entry`), so the stale read is safe. The LFST write in step 3 uses the SSID that was read before the clear. This is a single-cycle operation — the SSIT read, counter increment, clear decision, and LFST write all happen in the same cycle.
+
+### 5.9 Violation Detection and Recovery — End-to-End Timing
+
+When the LSQ detects a memory ordering violation (a younger load read stale data from an older store to the same address), two independent paths are activated from the same detection event (see Section 3.3 for signal routing):
+
+**Path 1: Pipeline squash (critical path for correctness)**
+```
+Cycle N:   LSQ detects violation (load L executed before store S's data was available)
+           LSQ asserts lsq_store_violation to IEW
+Cycle N+1: IEW generates bc_mem_violation on backward bus
+           Commit receives squash signal
+Cycle N+2: Commit initiates pipeline squash
+           Frontend redirected to correct path
+           IQ entries with SN > S.seqNum marked squashed
+           MemDepUnit receives mdu_squash_valid
+```
+
+**Path 2: StoreSet predictor training (off-critical-path for performance)**
+```
+Cycle N:   LSQ detects violation
+Cycle N+1: IEW calls instQueue.violation(store, load)
+           IQ asserts mdu_violation_valid to MemDepUnit
+Cycle N+2: MemDepUnit calls depPred.violation(store_PC, load_PC)
+           SSIT lookup for load PC and store PC
+           SSIT update (SSID assign or merge) — single cycle (Section 5.4)
+           Future dispatches of the same load PC will predict dependency on the store set
+```
+
+**Key timing observations:**
+
+1. The StoreSet training (Path 2) completes in the same cycle the MemDepUnit receives the violation signal — it is a single-cycle operation (Section 5.4).
+2. The trained dependency takes effect on the **next** dispatch of the violating load's PC. Instructions already in the IQ are not retroactively updated — the StoreSet predictor only affects newly dispatched instructions.
+3. The squash path (Path 1) and the training path (Path 2) are independent. The squash may complete before or after the training, depending on pipeline depth. The training does not block the squash.
+4. After the squash, when the violating load is re-dispatched, the StoreSet predictor will return the trained SSID, and the load will be made dependent on the most recently dispatched store in that store set (via the LFST lookup in `checkInst`). This prevents the same violation from recurring.
 
 ---
 
@@ -882,6 +1026,18 @@ SSIT + LFST = 64,512 + 66,560 = 131,072 bits ≈ 16 KB
 **gem5:** The `insert()` function receives the full `DynInstPtr` which contains all instruction fields.
 
 **Hardware spec:** The insert field subset (Section 4.7.1) carries only the fields needed by the MemDepUnit. Compared to the top-level spec Section 3.4.13, this revision adds `mduii_is_atomic`, `mduii_is_read_barrier`, `mduii_is_write_barrier`, `mduii_is_htm_cmd`, and `mduii_ready_to_issue`, and removes `mduii_eff_addr` (not used by the MemDepUnit — effective address handling is the LSQ's responsibility).
+
+### 7.6 Bounded dependInsts and memDeps Count Deviation
+
+**gem5:** In `insert()`, the `dependInsts` field is a `std::vector<MemDepEntryPtr>` that grows unboundedly. Every found producer entry in `store_entries` gets the new instruction appended to its `dependInsts` vector, and `memDeps` is set to `store_entries.size()` — the total count of found producers (C++ source at [mem_dep_unit.cc:L272-L275](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L272-L275)):
+
+```cpp
+for (auto store_entry : store_entries)
+    store_entry->dependInsts.push_back(inst_entry);
+inst_entry->memDeps = store_entries.size();
+```
+
+**Hardware spec:** The `dependInsts` array per MemDepEntry is bounded by `MaxMemDependents` (default = 8). When a producer's `dependInsts` array is full, the dependent is **not** added to that producer's list and the dependent's `memDeps` counter is **not** incremented for that producer. This means `entry.memDeps` counts only the producers that actually tracked the dependent (those whose `dependInsts` had room), not all found producers. This deviation is necessary because hardware cannot support unbounded vectors. The safety implication is documented in Section 4.1 (MaxMemDependents overflow behavior): a dropped dependency may cause a speculative issue, which is caught by the LSQ's violation detection.
 
 ---
 
@@ -1032,3 +1188,24 @@ This section documents each review issue, whether it was validated against the C
 | Wakeup arbitration priority should be explicitly marked as a hardware design choice, not C++-derived behavior | Medium | **Yes** — In gem5 C++, all wakeup sources call the same `moveToReady()` → `iqPtr->addReadyMemInst()` path with no priority arbitration; events are processed sequentially based on pipeline call order. The priority order (completion > regs-ready > replay > non-spec-ready) is a hardware design choice. | Added a "Hardware design choice note" block to Section 2.11 explaining that the priority order is a hardware design decision, not derived from C++ sequential behavior, with rationale for each priority level and a note that alternative orderings are valid. |
 | `checkClear()` side effect (resetting SSIT/LFST when memory operation counter exceeds threshold) should be documented as a potential performance hazard | Medium | **Yes** — In `store_set.cc`, `checkClear()` (lines 181-190) wipes SSIT, validLFST, and storeList when `memOpsPred > clearPeriod`. This causes cold-start penalty where all learned dependencies are lost, potentially causing a burst of LSQ violations and pipeline squashes. | Added a "⚠ Performance hazard" paragraph to Section 2.12 documenting: cold-start penalty, burst of violations during re-training, compounding squash impact, workload sensitivity (pointer-chasing codes), and three mitigation strategies (longer clearPeriod, partial clear, generational clear). |
 | SSIT and LFST table sizing formulas should be explicitly provided | Low | **Yes** — The C++ code uses `AssociativeCache<SSITEntry>` with configurable size/assoc and `vector<InstSeqNum>` of size `LFSTSize`. SSID width = `log2(LFSTSize)`. The spec had general formulas but no concrete default calculations. | Added explicit sizing formulas with concrete default values to Section 7.2: SSIT formula (entry_bits = tag + valid + ssid, total for 64-bit/32-bit AddrWidth), LFST formula (entry_bits = valid + SeqNumWidth, total for 64-bit/32-bit SeqNumWidth), and total predictor SRAM summary (~16 KB for default config). |
+
+### B.5 Round 3 Review Issues
+
+#### GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| S1: Missing signal `memdep_violation_valid` — the block spec doesn't document the violation signal to IQ/IEW | SIGNIFICANT | **No** — The `mdu_violation_valid` signal IS documented in Section 3.1 as an input signal (IQ → MemDepUnit). In the C++ code, the MemDepUnit receives violations via `violation(store_inst, load_inst)` at [mem_dep_unit.hh:L155-L156](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L155) — it does not produce a violation output signal. The pipeline squash is handled by the separate `bc_mem_violation` path (Section 3.3). No output violation signal exists in the C++ source. | No change needed. |
+| S2: MemDepUnit→IQ interface: dependence prediction timing not specified | SIGNIFICANT | **Yes** — Section 5.3 documented the MemDepUnit-internal insert timing but did not explicitly state what the IQ observes: `mem_deps_ready` is initialized to 0 on insert, and the absence of a wakeup is the implicit indicator of a predicted dependency. | Added "IQ observation during insert" note to Section 5.3 documenting the three cases (no dep + ready → wakeup pushed; dep predicted → no wakeup, `mem_deps_ready` stays 0; no dep + not ready → wakeup deferred to `regsReady()`). |
+| S3: Store-set predictor training/update mechanism not clearly documented | SIGNIFICANT | **Yes** — The training and update information was distributed across Sections 2.1, 2.5, 2.6, 2.9, 2.12, and 9.1–9.3 with no unified view of how SSIT, LFST, and storeList entries flow through their lifecycle. | Added Section 2.14 "StoreSet Predictor State Transition Summary" with three tables (SSIT, LFST, storeList) consolidating all state transitions with cross-references to detailed sections. |
+| L1: Missing parameter `MemDepPredictorEntries` | LOW | **No** — No such parameter exists in the gem5 C++ code. The StoreSet predictor is sized by `SSITSize`, `SSITAssoc`, and `LFSTSize` independently (see [BaseO3CPU.py:L157-L159](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L157)). These are already documented in Section 6. | No change needed. |
+| L2: Redundancy between dependence prediction description and interface signal description | LOW | **Yes** — Some content was repeated across Sections 1, 2.5, 3.1, and 3.3 without cross-references, forcing readers to reconcile duplicated descriptions. | Added cross-references: Section 1 now references Section 2.14 for state transitions; Section 3.1 `mdu_violation_valid` description now references Sections 2.5, 3.3, and 5.9; Section 3.3 internal signal table now references Sections 2.5 and 9.3 for training details. |
+| L3: Missing discussion of store-set predictor storage requirements | LOW | **No** — Storage requirements are already documented in Section 7.2 with explicit sizing formulas and concrete default values (SSIT ≈ 8 KB, LFST ≈ 8.5 KB, total ≈ 16 KB for default config with 64-bit AddrWidth/SeqNumWidth). | No change needed. |
+
+#### Kimi Review Issues
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| Violation detection and recovery timing could be more explicit | **Yes** — Section 5.4 documented single-cycle violation training timing, and Section 3.3 documented signal routing, but no end-to-end timing diagram existed for the full LSQ → IEW → IQ → MemDepUnit violation flow with both the squash path and the training path shown together. | Added Section 5.9 "Violation Detection and Recovery — End-to-End Timing" with cycle-by-cycle diagrams for both the squash path (Path 1) and the StoreSet training path (Path 2), plus four key timing observations. |
+| Store-set predictor update mechanism not fully documented | **Yes** — Same as GLM S3. Information was scattered across multiple sections without a unified state transition view. | Added Section 2.14 (see GLM S3 above). |
+| Missing discussion of MemDepUnit's interaction with the IQ issue logic | **Yes** — The spec documented individual signals (`mdu_wakeup_valid`, `mdu_issue_notify`, `mdu_complete_notify`) but did not describe how they collectively interact with the IQ's select and writeback phases. The `mem_deps_ready` scoreboard lifecycle (initialization, setting, interaction with squash) was not explicitly documented. | Added Section 3.4 "MemDepUnit Interaction with IQ Issue Logic" documenting: (1) `mem_deps_ready` scoreboard bit lifecycle, (2) issue notification mechanism, (3) completion notification mechanism, (4) issue logic flow pseudocode, (5) wakeup timing during select, (6) squash interaction. |

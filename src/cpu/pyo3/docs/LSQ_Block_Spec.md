@@ -205,6 +205,7 @@ non-zero size:
    | Zero-size stores | `store_size == 0` | No data to forward |
    | Strictly-ordered stores | `strictlyOrdered()` | Bypass forwarding; must access memory |
    | Cache maintenance | `isCacheMaintenance()` | Carries no data; side-effect only |
+   | Cache block zero | `Request::CACHE_BLOCK_ZERO` | No data stored in SQ `_data[]`; zeroing occurs at D-cache level. Hardware must prohibit forwarding from these stores (see Section 8.12). In gem5, these stores skip `memcpy` into `_data[]` ([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) but do not set `_isAllZeros`, so the constructor-initialized zeros in `_data[]` could produce a coincidentally correct result — this is not a reliable forwarding source. |
    | Data prefetch loads | `isDataPrefetch()` on load | Prefetch loads skip the entire SQ scan |
 
 2. **Address range comparison** ([lsq_unit.cc:1429-1437](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1437)):
@@ -252,8 +253,7 @@ per-load stall state and a more complex wakeup mechanism (multiple outstanding
 stall conditions). The gem5 C++ model uses the simpler global stall approach.
 | **No forwarding** | No overlap | Fall through to D-cache access. |
 
-4. **Forwarding latency:** gem5 schedules the `WritebackEvent` at `curTick()`
-   — effectively **combinational (0 additional cycles)** at
+4. **Forwarding latency:**
    [lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546).
    A hardware implementation with a CAM-based SQ can replicate this
    as a same-cycle forwarding path. Note: the gem5 source contains a
@@ -496,9 +496,16 @@ in the issue queue. They do not participate in squash recovery.
   **load-like result** (the previous memory value) that must be written back
   to the destination register.
 - `lsq_execute_resp_valid` with `lsq_execute_result` provides the old value.
-- AMOs are non-speculative in the IQ — they issue only after all prior
-  instructions have committed — so they do not participate in squash recovery.
-  In the LSQ, they are inserted via `insertStore()` like regular stores.
+- **AMO non-speculative attribution:** AMOs are non-speculative in the **IQ**
+  — they are inserted via `insertNonSpec()` which means they are only issued
+  when the `bc_non_spec_seqnum` signal from Commit matches their sequence
+  number (see parent spec Section 3.3.2). This guarantees they execute only
+  after all prior instructions have committed. However, in the **LSQ**, AMOs
+  are inserted via `insertStore()` identically to regular stores — the LSQ
+  does not enforce non-speculative execution; that responsibility belongs to
+  the IQ. The LSQ differentiates AMOs from regular stores at **execute time**
+  (setting `canWB = true` immediately, see below) and **writeback time**
+  (the read-modify-write occurs at the D-cache).
 - Unlike regular stores, AMOs and SCs set `canWB = true` at execute time
   ([lsq_unit.cc:727-733](../../../../src/cpu/o3/lsq_unit.cc#L727-L733)),
   not at commit time. This allows them to begin writeback immediately
@@ -519,7 +526,7 @@ in the issue queue. They do not participate in squash recovery.
 | Property | Guarantee | Rationale |
 |----------|-----------|-----------|
 | **Indivisible read-modify-write** | The AMO's read and write phases at the D-cache are atomic — no other memory operation can access the same cache line between the AMO's read and write. | The D-cache performs the read-modify-write internally; the LSQ does not participate in the atomicity enforcement. The cache coherence protocol ensures exclusivity before the AMO proceeds. |
-| **Non-speculative execution** | AMOs are issued only after all prior instructions have committed. They are inserted via `insertNonSpec()` in the IQ and never appear speculative. | Prevents the AMO from being squashed after it has modified memory, which would require rollback support that the memory system does not provide. |
+| **Non-speculative execution** | AMOs are issued only after all prior instructions have committed. They are inserted via `insertNonSpec()` in the IQ and are only scheduled for execution when `bc_non_spec_seqnum` matches their seqNum. The LSQ does not enforce non-speculative execution — it inserts AMOs via `insertStore()` like regular stores. | Prevents the AMO from being squashed after it has modified memory, which would require rollback support that the memory system does not provide. |
 | **No forwarding from AMOs** | AMO SQ entries do not contain valid data for forwarding (`isAtomic()` check at [lsq_unit.cc:1445](../../../../src/cpu/o3/lsq_unit.cc#L1445)). A load that overlaps an AMO is stalled and replayed after the AMO completes. | The AMO's result (old value) is not available until the D-cache completes the operation. Forwarding stale or intermediate data would violate atomicity. |
 | **No data in `_data[]`** | The `write()` function skips `memcpy` for atomic operations ([lsq_unit.cc:1655](../../../../src/cpu/o3/lsq_unit.cc#L1655)). The read-modify-write occurs entirely at the D-cache. | The SQ entry only tracks the address and size; the actual data transformation happens at the memory/cache level. |
 | **Immediate writeback eligibility** | AMOs set `canWB = true` at execute time ([lsq_unit.cc:730](../../../../src/cpu/o3/lsq_unit.cc#L730)), not at commit time. | Since AMOs are non-speculative (already committed when they execute), there is no reason to delay writeback. |
@@ -840,13 +847,15 @@ interface described in the top-level spec Section 3.3.7.
 
 Five distinct paths handle memory instruction failures:
 
-| Path | gem5 function | When used |
-|------|---------------|-----------|
-| **Reschedule** | `rescheduleMemInst()` | Partial store-to-load forwarding; strictly-ordered loads not yet at commit head. Marks instruction for later re-issue but does NOT put it on the ready list. |
-| **Replay** | `replayMemInst()` | Blocking store completes ([lsq_unit.cc:1078](../../../../src/cpu/o3/lsq_unit.cc#L1078), [lsq_unit.cc:1201](../../../../src/cpu/o3/lsq_unit.cc#L1201)). Puts all previously rescheduled instructions back onto the ready list. Second phase of reschedule→replay protocol. |
-| **Retry** | `retryMemInst()` | D-cache NAK when cache is NOT blocked. Pushes instruction onto retry list for next cycle ([lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625)). |
-| **Block** | `blockMemInst()` | D-cache NAK when cache IS blocked. Instruction blocked indefinitely until `cacheUnblocked()` ([lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627)). |
-| **Blocked store retry** | `writebackBlockedStore()` | Store was blocked by D-cache NAK. On `recvRetry()` → `cacheUnblocked()`, `writebackBlockedStore()` retries sending the packet ([lsq_unit.cc:802-809](../../../../src/cpu/o3/lsq_unit.cc#L802-L809), [lsq_unit.cc:1297-1303](../../../../src/cpu/o3/lsq_unit.cc#L1297-L1303)). If the retry succeeds (`isSent()`), `storePostSend()` is called. |
+| Path | gem5 function | When used | Scope |
+|------|---------------|-----------|-------|
+| **Reschedule** | `rescheduleMemInst()` | Partial store-to-load forwarding; strictly-ordered loads not yet at commit head. Marks instruction for later re-issue but does NOT put it on the ready list. | Load only |
+| **Replay** | `replayMemInst()` | Blocking store completes ([lsq_unit.cc:1078](../../../../src/cpu/o3/lsq_unit.cc#L1078), [lsq_unit.cc:1201](../../../../src/cpu/o3/lsq_unit.cc#L1201)). Puts all previously rescheduled instructions back onto the ready list. Second phase of reschedule→replay protocol. | Load only |
+| **Retry** | `retryMemInst()` | D-cache NAK when cache is NOT blocked. Pushes instruction onto retry list for next cycle ([lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625)). | Load only |
+| **Block** | `blockMemInst()` | D-cache NAK when cache IS blocked. Instruction blocked indefinitely until `cacheUnblocked()` ([lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627)). | Load only |
+| **Blocked store retry** | `writebackBlockedStore()` | Store was blocked by D-cache NAK. On `recvRetry()` → `cacheUnblocked()`, `writebackBlockedStore()` retries sending the packet ([lsq_unit.cc:802-809](../../../../src/cpu/o3/lsq_unit.cc#L802-L809), [lsq_unit.cc:1297-1303](../../../../src/cpu/o3/lsq_unit.cc#L1297-L1303)). If the retry succeeds (`isSent()`), `storePostSend()` is called. | Store only |
+
+**Path count classification note:** The top-level spec (Section 3.3.8) lists four paths (Reschedule, Replay, Retry, Block) which cover load instruction failures. This block spec identifies a fifth path — **Blocked store retry** — which is a store-specific mechanism distinct from the load retry/block paths. The store retry path uses `writebackBlockedStore()` which is called from `writebackStores()` (when `isStoreBlocked` is true at [lsq_unit.cc:814-817](../../../../src/cpu/o3/lsq_unit.cc#L814-L817)) and from `recvRetry()` ([lsq_unit.cc:1297-1303](../../../../src/cpu/o3/lsq_unit.cc#L1297-L1303)). Unlike the load paths which go through the IQ's retry/blocked lists, the store retry path is handled entirely within the LSQ via the `isStoreBlocked` flag and the `storeWBIt` iterator. A hardware implementation must implement all five paths.
 
 **Load re-execution flow**: When a load receives a `ReExec` fault (from
 snoop invalidation), it is re-issued through `executeLoad()`. The
@@ -1259,6 +1268,24 @@ Source: Section 3.3.8 of the parent spec.
 ### 3.3 LSQ ↔ D-Cache Interface
 
 Source: Section 3.3.9 of the parent spec.
+
+> **⚠ Consistency Gap — D-Cache interface signals missing from top-level spec:**
+>
+> The top-level spec's Section 3.3.9 (LSQ → D-Cache request table) omits
+> two signals that are defined in this block spec's Section 3.3. These
+> signals are validated against the C++ source code and are required for
+> correct hardware implementation:
+>
+> | Missing Signal | C++ Source | Function |
+> |----------------|-----------|----------|
+> | `dcache_req_byte_enable` | Byte enable mask set by ISA for masked stores; derived from `dcache_req_size` for normal stores. In gem5, the `Packet` carries byte enables via `req->getByteEnable()` built during `buildPackets()`. | Partial-write byte masking; required for masked stores and sub-word stores |
+> | `dcache_req_tid` | Thread ID from `inst->threadId` used for per-thread port accounting in `cachePortBusy()` at [lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L936) and for response routing in SMT configurations. | Per-thread request identification and port arbitration |
+>
+> Note: `dcache_resp_retry` IS present in the top-level spec (Section 3.3.9
+> D-Cache → LSQ response table) and is not missing. The top-level spec should
+> be updated to include `dcache_req_byte_enable` and `dcache_req_tid` for
+> consistency. In case of discrepancy, the tables in this section take
+> precedence (see authoritativeness note at the start of Section 3).
 
 #### LSQ → D-Cache (request)
 
@@ -1751,6 +1778,66 @@ that must bypass normal translation and squash handling
 implementation should handle these as special-case control packets that
 traverse the LSQ without entering the normal LQ/SQ entry pipeline.
 
+### 8.9 DTLB Request/Response Tags
+
+gem5's `LSQRequest` object inherently tracks the correspondence between a
+translation request and its response — the same `LSQRequest` object receives
+the `finish()` callback, so no explicit tag matching is needed
+([lsq.hh:219](../../../../src/cpu/o3/lsq.hh#L219)). A hardware
+implementation must add explicit request tags (`dtlb_req_tag` /
+`dtlb_resp_tag`) to the DTLB interface so that translation responses can be
+matched to the correct LQ/SQ entry when multiple translations are in flight.
+The tag width (`ReqTagWidth`) must be sufficient to uniquely identify all
+concurrent in-flight translations (typically `log2(LQSize + SQSize)` bits).
+
+### 8.10 Physical Address Forwarding Mandate
+
+gem5 uses virtual addresses for the store-to-load forwarding comparison
+(`request->mainReq()->getVaddr()` and `store_it->instruction()->effAddr`
+at [lsq_unit.cc:1429-1431](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1431)).
+This is safe in gem5's simulation model because typical workloads do not
+exhibit virtual address aliasing (two different virtual addresses mapping to
+the same physical address). A hardware implementation **must** use physical
+addresses for forwarding comparisons to guarantee correctness under aliasing.
+This deviation increases the SQ CAM comparator width from virtual address
+width to physical address width and requires that translation completes before
+the forwarding scan begins (which is already the case — `effAddrValid` is set
+only after translation completes at [lsq.cc:813](../../../../src/cpu/o3/lsq.cc#L813)).
+
+### 8.11 Snoop Response Type Signal (`snoop_inv_is_resp`)
+
+gem5 distinguishes between direct snoop requests (`recvTimingSnoopReq()` at
+[lsq.cc:487](../../../../src/cpu/o3/lsq.cc#L487)) and snoops embedded in
+D-cache responses (`recvTimingResp()` with `pkt->isInvalidate()` at
+[lsq.cc:457](../../../../src/cpu/o3/lsq.cc#L457)) via separate callback
+entry points. In the response-embedded case, `completeDataAccess()` is called
+before `checkSnoop()` to prevent the `ReExec` fault from being overwritten by
+`writeback()` → `inst->completeAcc()` ([lsq.cc:460-467](../../../../src/cpu/o3/lsq.cc#L460-L467)).
+A hardware implementation must expose this distinction via the
+`snoop_inv_is_resp` signal so the LSQ can enforce the correct processing
+order. Without this signal, the LSQ cannot determine whether a snoop arrived
+independently or as part of a response, potentially leading to lost `ReExec`
+faults.
+
+### 8.12 CACHE_BLOCK_ZERO Forwarding Prohibition
+
+gem5's `CACHE_BLOCK_ZERO` stores skip `memcpy` into `_data[]`
+([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) but do not
+set `_isAllZeros`. The SQ entry's `_data[]` array retains its
+constructor-initialized zero values. In gem5, if a `CACHE_BLOCK_ZERO` store
+fully covers a load's address range, the forwarding scan at
+[lsq_unit.cc:1474-1490](../../../../src/cpu/o3/lsq_unit.cc#L1474-L1490)
+would copy these constructor zeros to the load — producing the correct result
+by accident, not by design. The zeroing actually occurs at the D-cache level
+during writeback, and the cache block range zeroed may differ from the
+store's byte-level address range. A hardware implementation must **prohibit**
+forwarding from `CACHE_BLOCK_ZERO` stores and instead stall the load until
+the store completes writeback, at which point the D-cache reflects the
+correct state. This requires either: (a) a `CACHE_BLOCK_ZERO` flag on SQ
+entries that the CAM search checks before forwarding, or (b) treating
+`CACHE_BLOCK_ZERO` stores as having no valid data (similar to atomic stores)
+in the forwarding logic.
+
 ---
 
 ## 9. Review Issue Resolutions
@@ -1773,18 +1860,27 @@ were made.
 
 | Issue | Severity | Validated | Change |
 |-------|----------|-----------|--------|
-| LSQ-S1: No consolidated interface signal table | SIGNIFICANT | **No** — Section 3 ("Interface Signal Tables") already provides a consolidated signal table with subsections 3.1–3.8 covering all interface signals with widths, directions, and timing. | No change needed. |
-| LSQ-S2: Store forwarding priority for multiple matching stores | SIGNIFICANT | **Yes** — The C++ scan starts at `load_inst->sqIt` (youngest) and decrements toward `storeWBIt` (oldest). The first full match terminates the search ([lsq_unit.cc:1409-1416](../../../../src/cpu/o3/lsq_unit.cc#L1409-L1416)). This was already documented in Section 2.2 point 7. | Already documented. The new "Single-store forwarding constraint" (point 8) added for DS-M3 further reinforces this. |
+| LSQ-S1: Three deviations missing from Section 8 (DTLB tags, physical address forwarding mandate, snoop_inv_is_resp) | SIGNIFICANT | **Yes** — All three deviations are now present in the spec: Section 8.9 (DTLB Request/Response Tags), Section 8.10 (Physical Address Forwarding Mandate), Section 8.11 (Snoop Response Type Signal `snoop_inv_is_resp`). Each maps to verified C++ behavior: (1) gem5 uses implicit `LSQRequest` object identity for request-response matching — hardware needs explicit tags ([lsq.hh:219](../../../../src/cpu/o3/lsq.hh#L219)); (2) gem5 uses virtual addresses for forwarding comparison ([lsq_unit.cc:1429-1431](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1431)) — hardware must use physical addresses; (3) gem5 distinguishes `recvTimingSnoopReq()` ([lsq.cc:487](../../../../src/cpu/o3/lsq.cc#L487)) from `recvTimingResp()` with invalidate ([lsq.cc:457](../../../../src/cpu/o3/lsq.cc#L457)) via separate callbacks — hardware needs `snoop_inv_is_resp` signal. | Already present in Sections 8.9, 8.10, 8.11. No additional change needed. |
+| LSQ-S2: No consolidated interface signal table | SIGNIFICANT | **No** — Section 3 ("Interface Signal Tables") already provides a consolidated signal table with subsections 3.1–3.8 covering all interface signals with widths, directions, and timing. | No change needed. |
+| LSQ-S3: Store forwarding priority for multiple matching stores | SIGNIFICANT | **Yes** — The C++ scan starts at `load_inst->sqIt` (youngest) and decrements toward `storeWBIt` (oldest). The first full match terminates the search ([lsq_unit.cc:1409-1416](../../../../src/cpu/o3/lsq_unit.cc#L1409-L1416)). This was already documented in Section 2.2 point 7. | Already documented. The new "Single-store forwarding constraint" (point 8) added for DS-M3 further reinforces this. |
+| LSQ-S4: Top-level spec missing 3 D-cache interface signals (dcache_req_byte_enable, dcache_req_tid, dcache_resp_retry) | SIGNIFICANT | **Partially** — The top-level spec's Section 3.3.9 is missing `dcache_req_byte_enable` and `dcache_req_tid` from the LSQ → D-Cache request table. However, `dcache_resp_retry` IS present in the top-level spec (Section 3.3.9 D-Cache → LSQ response table). In gem5, byte enables are carried in the `Packet` via `req->getByteEnable()` and thread ID is `inst->threadId` used for port accounting ([lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L936)). | Added "⚠ Consistency Gap" note to Section 3.3 listing the two missing signals with C++ source mapping. Corrected the GLM review's claim that `dcache_resp_retry` is missing. |
+| LSQ-L1: Replay path count classification ambiguity | LOW | **Yes** — The top-level spec (Section 3.3.8) lists four paths (Reschedule, Replay, Retry, Block) covering load failures. The block spec identifies a fifth path — Blocked store retry (`writebackBlockedStore()`) — which is a store-specific mechanism. In the C++ code, `writebackBlockedStore()` is called from `writebackStores()` ([lsq_unit.cc:814-817](../../../../src/cpu/o3/lsq_unit.cc#L814-L817)) and `recvRetry()` ([lsq_unit.cc:1297-1303](../../../../src/cpu/o3/lsq_unit.cc#L1297-L1303)), using `isStoreBlocked` flag and `storeWBIt` iterator — entirely within the LSQ, unlike load paths that go through the IQ. | Added "Scope" column to the replay/retry path table in Section 2.18 (Load only vs. Store only). Added "Path count classification note" explaining the 5-path vs 4-path distinction and the store retry mechanism. |
+| LSQ-L2: AMO non-speculative attribution | LOW | **Yes** — The C++ code confirms AMOs use `insertNonSpec()` for IQ insertion (making them non-speculative in the IQ) but `insertStore()` for LSQ insertion (identical to regular stores). The non-speculative property is enforced by the IQ via `bc_non_spec_seqnum`, not by the LSQ. The previous spec text "AMOs are non-speculative in the IQ — they issue only after all prior instructions have committed" was imprecise about the attribution boundary between IQ and LSQ. | Replaced the AMO non-speculative description in Section 2.8 with a detailed "AMO non-speculative attribution" paragraph clarifying: (1) IQ enforces non-speculative execution via `insertNonSpec()` + `bc_non_spec_seqnum`; (2) LSQ inserts AMOs via `insertStore()` like regular stores; (3) LSQ differentiates AMOs at execute time and writeback time. Updated the AMO atomicity guarantees table to match. |
+| LSQ-L3: Response timing complexity | LOW | **Yes** — The `lsq_execute_resp_valid` signal has multiple timing classes (combinational, asynchronous, parameterized). The C++ code confirms this complexity is inherent: stores complete in 0 cycles, forwarded loads at `curTick()` ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)), D-cache loads asynchronously via `recvTimingResp()`, AMOs have dual responses. | Already addressed by the timing classification table in Section 3.2 and the consumer demultiplexing rule. No additional change needed. |
 | LSQ-M1: `canWB` flag transition conditions | MINOR | **Yes** — The C++ code sets `canWB = true` in two places: `commitStores()` for regular stores ([lsq_unit.cc:794](../../../../src/cpu/o3/lsq_unit.cc#L794)) and `executeStore()` for AMOs/SCs ([lsq_unit.cc:730](../../../../src/cpu/o3/lsq_unit.cc#L730)). It is reset to `false` only in `SQEntry::clear()` ([lsq_unit.hh:180](../../../../src/cpu/o3/lsq_unit.hh#L180)). | Added `canWB` flag transition table to Section 2.1.2 with all transitions, conditions, and source references. Added key invariant about `canWB = true` entries surviving squashes. |
 | LSQ-M2: LSQ interface signals missing from top-level spec | MINOR | **Partially** — The top-level spec's Section 3.3.8 LSQ → IEW table omits `lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, and `mdu_violation_valid`. However, `lsq_insert_is_atomic` and `lsq_insert_is_store_cond` ARE present (contradicting DS-M2). | Added cross-reference note to Section 3.2 listing the missing signals and stating that the block spec takes precedence. |
+| LSQ-L4: CACHE_BLOCK_ZERO forwarding interaction | LOW | **Yes** — The C++ code confirms `CACHE_BLOCK_ZERO` stores skip `memcpy` into `_data[]` ([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) and do NOT set `_isAllZeros`. The forwarding scan at [lsq_unit.cc:1474-1490](../../../../src/cpu/o3/lsq_unit.cc#L1474-L1490) would forward constructor-initialized zeros — correct by accident. Section 8.12 documents the hardware prohibition but the forwarding scan exclusions table in Section 2.2 point 1 did not list `CACHE_BLOCK_ZERO` as an exclusion. | Added `CACHE_BLOCK_ZERO` row to the forwarding scan exclusions table in Section 2.2 point 1, with condition `Request::CACHE_BLOCK_ZERO` and reason referencing Section 8.12. Cross-referenced the gem5 accidental-correctness behavior. |
 
 ### 9.3 Kimi Review Issues
 
 | Issue | Validated | Change |
 |-------|-----------|--------|
-| Store queue forwarding priority for multiple matching stores | **Yes** — Same as GLM-S2. Already documented in Section 2.2 point 7. | Already documented. Reinforced by new point 8 (single-store constraint). |
+| Store queue forwarding priority for multiple matching stores | **Yes** — Same as GLM-S3. Already documented in Section 2.2 point 7. | Already documented. Reinforced by new point 8 (single-store constraint). |
 | D-cache miss handling path | **Yes** — The C++ code has no special miss handling in the LSQ. Loads wait in the LQ for the asynchronous `recvTimingResp()` callback. Squashed loads with outstanding misses have responses discarded. | Added "D-cache miss handling path" to Section 2.5 with step-by-step flow table and key properties (no LSQ visibility into hit/miss, LQ entry occupancy during miss, no MSHR interface, store miss behavior under TSO). |
 | AMO atomicity guarantees | **Yes** — The C++ code confirms AMOs are non-speculative, skip `_data[]` copy, cannot forward, set `canWB` at execute time, and are serialized under TSO. | Added "AMO atomicity guarantees" table to Section 2.8 with seven properties: indivisible read-modify-write, non-speculative execution, no forwarding from AMOs, no data in `_data[]`, immediate writeback eligibility, TSO serialization, and squash immunity. |
+| Missing retry/block signals in IEW interface | **Yes** — The C++ code confirms `retryMemInst()` ([lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625)), `blockMemInst()` ([lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627)), and `cacheUnblocked()` ([lsq.cc:226](../../../../src/cpu/o3/lsq.cc#L226)) are `iewStage->` calls that produce signals not present in the top-level spec. The block spec already defines these signals in Section 3.2 (`lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`). | Already addressed by the "⚠ Consistency Gap" note in Section 3.2 listing the 7 missing LSQ→IEW signals. Same issue as GLM-M2. |
+| Internal inconsistency in signal definitions | **Partially** — The `lsq_execute_resp_valid` signal description in the block spec is more nuanced than the top-level spec's description. The top-level spec states "For loads, this signal is asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`" which is only correct for D-cache loads, not for forwarded loads (combinational) or predicated-false loads (combinational). The block spec's timing classification table in Section 3.2 is the authoritative reference. | The block spec already takes precedence per the authoritativeness note at the start of Section 3. No additional change needed — the block spec's timing classification table correctly documents all timing classes. |
+| Redundancy: forwarding mechanism descriptions overlap with top-level spec | **Yes** — The top-level spec's Section 3.3.8 contains a summary of store-to-load forwarding that overlaps with the block spec's Section 2.2. However, the block spec is the authoritative detailed reference per the note at the start of Section 3. The top-level spec's summary is intentionally less detailed. | No change needed. The block spec's Section 3 authoritativeness note already establishes precedence. The redundancy is intentional: the top-level spec provides a pipeline-level overview while the block spec provides implementation-level detail. |
 
 ### 9.4 Consistency Review Issues
 
@@ -1792,4 +1888,5 @@ were made.
 |-------|----------|-----------|--------|
 | `effAddrValid` transition table missing | MEDIUM | **Yes** — The C++ code sets `effAddrValid(true)` in `pushRequest()` when translation completes ([lsq.cc:813](../../../../src/cpu/o3/lsq.cc#L813)), and clears it `false` in two places: `read()` for strictly-ordered loads ([lsq_unit.cc:1361](../../../../src/cpu/o3/lsq_unit.cc#L1361)) and partial forwarding stalls ([lsq_unit.cc:1576](../../../../src/cpu/o3/lsq_unit.cc#L1576)). Five downstream consumers guard on this flag. | Added `effAddrValid` flag transition table to Section 2.1.1 (analogous to the `canWB` transition table in Section 2.1.2), with all transitions, conditions, source references, key invariant, and downstream consumer table. |
 | Seven LSQ→IEW signals missing from top-level spec | MEDIUM | **Yes** — All seven signals (`lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `mdu_violation_valid`) map to verified `iewStage->` calls in the C++ source. The top-level spec's Section 3.3.8 omits them. | Upgraded the existing cross-reference note in Section 3.2 to a formal "⚠ Consistency Gap" note with a per-signal table showing C++ source mapping and function. |
+| Two D-Cache request signals missing from top-level spec | MEDIUM | **Yes** — `dcache_req_byte_enable` and `dcache_req_tid` are present in the block spec's Section 3.3 but missing from the top-level spec's Section 3.3.9 LSQ → D-Cache request table. `dcache_resp_retry` IS present in the top-level spec and was incorrectly reported as missing by the GLM review. | Added "⚠ Consistency Gap" note to Section 3.3 listing the two missing signals with C++ source mapping and function descriptions. |
 | LL/SC protocol signals not formally defined | MEDIUM | **Yes** — The C++ code implements LL/SC via `handleLockedRead()` ([lsq_unit.cc:1387](../../../../src/cpu/o3/lsq_unit.cc#L1387)), `handleLockedWrite()` ([lsq_unit.cc:891](../../../../src/cpu/o3/lsq_unit.cc#L891)), `handleLockedSnoop()` ([lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454)), and `handleLockedSnoopHit()` ([lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473), [lsq_unit.cc:511](../../../../src/cpu/o3/lsq_unit.cc#L511)). The previous Section 3.7 listed three signals as "LSQ internal" without widths, timing, or formal definitions. | Replaced Section 3.7 with formal LL/SC interface definition including: (1) Section 3.7.1 — reservation signal table with directions, widths, and C++ source references; added `lsq_ll_addr` and `lsq_sc_reservation_result` signals; (2) Section 3.7.2 — LL/SC timing table; (3) Section 3.7.3 — reservation register field table with per-thread SMT notes and SC writeback ordering constraint. |

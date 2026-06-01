@@ -604,6 +604,17 @@ bundle — if the FreeList cannot provide enough registers for all instructions
 in the bundle, `canRename()` (Section 2.8) blocks the entire bundle before
 any renaming begins.
 
+**Impact on checkpoint save:** The bypass write buffer holds same-cycle rename
+map updates that have not yet been committed to the RenameMap SRAM. When a
+rename map checkpoint is saved (see RenameMap block spec Section 2.9), the
+bypass buffer must be empty — otherwise the checkpoint would miss in-flight
+writes. In practice, checkpoints are saved at pipeline boundaries where no
+rename is in progress (e.g., at the start of a `SerializeStall` when the ROB
+has drained, or during the idle period between squash recovery and resume).
+A hardware implementation must ensure that checkpoint save is initiated only
+when the bypass buffer is empty, or must flush the bypass buffer into the
+SRAM before saving the checkpoint.
+
 ### 2.11 Squash Recovery via ROB Walk
 
 When a squash signal arrives (`bc_rename_squash[tid]`):
@@ -620,8 +631,12 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    signal, before the instructions are sorted into per-thread queues.
 4. **Clear per-thread queues** — `insts[tid]` and `skidBuffer[tid]`.
 5. **Walk the ROB** (`doSquash`) — For each ROB entry with
-   `seqNum > squash_seq_num`, walking from the squash point toward the tail
-   (younger entries):
+   `seqNum > squash_seq_num`, walking from the tail toward the squash
+   point (from younger to older entries). This walk direction matches
+   gem5's `doSquash()` which iterates the `historyBuffer` from
+   `begin()` (newest entry, pushed via `push_front` at
+   [rename.cc:1153](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1153))
+   toward `end()` (oldest):
    - For each destination register:
      - If `phys_dest_reg != prev_phys_reg`:
        - Restore the rename map: `renameMap[tid]->setEntry(archReg, prevPhysReg)`
@@ -636,12 +651,35 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    > - **Non-serializing fixed-mapping registers** (misc regs where `isAlwaysReady() == false`, e.g., ARM `ID_PFR0_EL1`). Without this call, a subsequent instruction reading the register after the squash would see a stale not-ready state.
    > - **Renameable registers** where the call is technically redundant (the physical register is unreachable until recycled and will be marked busy on next allocation), but harmless.
 
-   > **Walk direction:** The ROB walk proceeds from the squash point toward
-   > the tail (younger entries). When the same architectural register was
-   > renamed multiple times in the squashed region, each `setEntry` call
-   > overwrites the previous one; the final write for a given arch register
-   > comes from the entry closest to the squash point (the oldest squashed
-   > rename of that register), which correctly restores the pre-squash
+   > **Walk direction rationale (tail → squash point):** The walk must
+   > proceed from the tail (youngest entries) toward the squash point
+   > (oldest squashed entries). This ensures that when the same
+   > architectural register was renamed multiple times in the squashed
+   > region, the **last** `setEntry` call for that arch register comes
+   > from the entry closest to the squash point (the oldest squashed
+   > rename), which carries the correct pre-squash `prev_phys_reg`. A
+   > walk in the opposite direction (squash point → tail) would leave
+   > the map pointing to an intermediate (incorrect) physical register.
+   >
+   > **Concrete example:** Suppose architectural register R5 was renamed
+   > three times in the squashed region:
+   >
+   > | ROB Entry | seqNum | archReg | newPhysReg | prevPhysReg |
+   > |-----------|--------|---------|------------|-------------|
+   > | B (oldest squashed) | 200 | R5 | P20 | P10 |
+   > | C | 300 | R5 | P30 | P20 |
+   > | D (youngest, at tail) | 400 | R5 | P40 | P30 |
+   >
+   > The correct post-squash mapping is R5 → P10 (the mapping before
+   > any squashed rename). Walking tail → squash point (D → C → B):
+   >
+   > 1. Entry D: `setEntry(R5, P30)` — intermediate, will be overwritten
+   > 2. Entry C: `setEntry(R5, P20)` — intermediate, will be overwritten
+   > 3. Entry B: `setEntry(R5, P10)` — **correct** pre-squash mapping
+   >
+   > The last write wins, producing R5 → P10 ✓. Walking in the opposite
+   > direction (B → C → D) would leave R5 → P30 ✗.
+   >
    > Alternatively, a checkpoint-based approach (Section 5.1 of the
    > parent spec) can restore the entire rename map in one step, making walk
    > direction irrelevant for map restoration.
@@ -689,6 +727,45 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
 > - Total checkpoint recovery: ~32 cycles (vs. 256+ cycles for full ROB walk).
 > - Checkpoint save (background): `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles. Rename is **not** stalled during save.
 
+> **Checkpoint save/restore timing diagram:**
+>
+> ```
+>                    Checkpoint Save (background, no stall)
+>                    ─────────────────────────────────────
+> Cycle:    C0       C1       C2       C3       C4
+>           │        │        │        │        │
+> Rename:   [rename  [rename  [rename  [rename  [rename
+>            loop]    loop]    loop]    loop]    loop]
+>                    │                 │
+> CkptSave: ────────┤ save classes    ├────────────────
+>                    ▼ 0..15           ▼
+>                    [writing map      [writing map
+>                     entries 0-15]    entries 16-31]
+>
+> Prerequisite: Bypass write buffer is flushed to SRAM before save begins
+>               (see Section 2.10 "Impact on checkpoint save").
+>
+>
+>                    Checkpoint Restore (Rename stalled)
+>                    ───────────────────────────────────
+> Cycle:    C0       C1       C2       C3       C4       C5
+>           │        │        │        │        │        │
+> Rename:   [stall]  [stall]  [stall]  [stall]  [gap     [resume
+>            squash   restore  restore  restore   walk]   rename]
+>            detected 0-15     16-31    done
+>                    │        │        │
+> CkptRestore: ─────┤ write   ├───────┤ done
+>                    ▼ map     ▼       ▼
+>                    [SRAM    [SRAM    [map
+>                     write]  write]  restored]
+>                                                              │
+> GapWalk: ───────────────────────────────────────────────────┤
+>           (walk from checkpoint to squash point,             ▼
+>            SquashWidth entries/cycle)                    [setEntry
+>                                                                for
+>                                                                gap]
+> ```
+
 ### 2.12 freeingInProgress Population
 
 The `freeingInProgress[tid]` buffer holds physical registers that were allocated
@@ -708,6 +785,25 @@ does not observe `bc_rename_rob_squashing` for drain purposes. This unifies the
 drain mechanism to a single owner and avoids a circular dependency where Rename
 both populates and drains the buffer. See the Commit block spec for the
 definition of `squash_in_progress[tid]`.
+
+> **Relationship between `bc_rename_rob_squashing` and `squash_in_progress`:**
+> Both signals track the same underlying state — whether the ROB is still
+> processing a squash — but serve different consumers and are sourced
+> differently:
+>
+> | Aspect | `bc_rename_rob_squashing` | `squash_in_progress[tid]` |
+> |--------|---------------------------|---------------------------|
+> | Location | Backward bus signal (Commit → Rename/IEW) | Commit-internal flag |
+> | Consumer | Rename (gates new instruction processing during squash walk), IEW (gates dispatch during squash) | Commit (triggers `freeingInProgress` drain) |
+> | Source | Derived from ROB squash state, driven onto backward bus by Commit | Commit's internal copy of the same ROB squash state |
+> | Lifetime | Asserted while `commitStatus[tid] == ROBSquashing` (see [commit.cc:615-625](file:///home/cp/gem5/src/cpu/o3/commit.cc#L615-L625)); deasserted when `rob->isDoneSquashing()` returns true | Same — mirrors `bc_rename_rob_squashing` but is read internally by Commit instead of being transmitted on the bus |
+> | gem5 equivalent | `fromCommit->commitInfo[tid].robSquashing` at [rename.cc:1366](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366) | Not present in gem5 (gem5's Rename drains `freeingInProgress` directly using `!robSquashing`) |
+>
+> In gem5, Rename uses `!robSquashing` to both gate instruction processing AND
+> drain `freeingInProgress`. This spec splits these two roles: the backward bus
+> signal gates instruction processing (Rename's role), while the Commit-internal
+> flag triggers drain (Commit's role). This separation eliminates the circular
+> dependency where Rename would need to both populate and drain the buffer.
 
 **Drain cycle count:** The drain proceeds at up to `MaxWidth × MaxDestRegs`
 entries per cycle (the full vectorized reclamation interface bandwidth), minus
@@ -912,6 +1008,61 @@ referenced sections. A hardware implementation must handle each case correctly.
 | SMT FreeList starvation | 2.16 | One thread can exhaust a register class, blocking other threads. No per-thread quotas in gem5. | Consider per-thread quotas |
 | SMT rename loop fairness | 2.16 | `activeThreads` list order determines priority. Later-listed threads may starve. | Consider round-robin arbitration |
 | ROB insert RAW hazard | 3.7.1, 4.3 | When Rename inserts and Commit reads the ROB head in the same cycle, a RAW hazard arises (specific to this spec's deviation from gem5 where Commit owns insertion). A resolution approach is mandated. | Must resolve — half-cycle boundary (recommended) or registered insertion |
+
+### 2.19 Physical Register Lifecycle
+
+This section summarizes the complete lifecycle of a physical register from
+allocation to reclamation, tying together the FreeList, RenameMap, Scoreboard,
+ROB, and Commit interactions.
+
+```
+                    Physical Register Lifecycle
+                    ════════════════════════════
+
+ 1. ALLOCATION (Rename → FreeList → RenameMap)
+    ───────────────────────────────────────────
+    Rename calls renameMap->rename(archReg)
+      → FreeList.getReg(class) allocates a new PhysReg
+      → RenameMap updates: archReg → newPhysReg
+      → Scoreboard: unset(newPhysReg) — mark busy
+      → ROB entry: record {archReg, newPhysReg, prevPhysReg}
+
+ 2. IN-FLIGHT (Rename → IEW → Execute → Writeback)
+    ────────────────────────────────────────────────
+    Rename forwards instruction to IEW via rename_to_iew
+      → IQ dispatches when source regs ready
+      → Execute produces result
+      → Writeback: Scoreboard.setReg(newPhysReg) — mark ready
+                   IQ wakes dependent instructions
+
+ 3a. COMMIT (normal path — Commit reclaims prevPhysReg)
+    ─────────────────────────────────────────────────────
+    Commit reads ROB head entry in program order
+      → For each dest where phys_dest_reg != prev_phys_reg:
+          cmt_fl_free_req(prevPhysReg) → FreeList.addReg(prevPhysReg)
+      → ROB entry retired (head advances)
+    Note: The NEW phys reg remains mapped in RenameMap (it is the
+    current architectural mapping). Only the OLD (prev) phys reg
+    is freed — it is no longer the mapping for any arch reg.
+
+ 3b. SQUASH (recovery path — Rename restores map, Commit frees squashed regs)
+    ──────────────────────────────────────────────────────────────────────────
+    Rename walks ROB from tail toward squash point:
+      → For each dest where phys_dest_reg != prev_phys_reg:
+          renameMap.setEntry(archReg, prevPhysReg) — restore old mapping
+          freeingInProgress.append(newPhysReg) — buffer for delayed free
+          Scoreboard.setReg(newPhysReg) — mark ready (for fixed-mapping regs)
+    Commit drains freeingInProgress when squash completes:
+      → cmt_fl_free_req(newPhysReg) → FreeList.addReg(newPhysReg)
+    Note: The SQUASHED new phys reg is freed (it is no longer mapped).
+    The restored prev phys reg remains in the RenameMap.
+```
+
+**Key insight:** The commit path frees `prevPhysReg` (the old mapping that is
+no longer needed), while the squash path frees `newPhysReg` (the squashed
+mapping that is being undone). These are opposite sides of the same rename
+operation — one frees the register that was replaced, the other frees the
+register that was incorrectly allocated.
 
 ---
 
@@ -1252,7 +1403,24 @@ Vectorized to `InsertWidth` slots (= `min(MaxWidth, RenameWidth)`):
 | `rob_insert_ack[InsertWidth]` | `InsertWidth` | Combinational | Per-instruction insertion acknowledged |
 | `rob_free_entries` | `log2(ROBSize+1)` | Combinational | Number of free ROB entries |
 | `rob_is_full` | 1 | Combinational | ROB is full |
-| `rob_is_empty` | 1 | Combinational | ROB is empty (simple structural check — not `bc_rob_empty`) |
+| `rob_is_empty` | 1 | Combinational | ROB is empty (direct structural check from the ROB instance) |
+
+> **Signal naming clarification — `rob_is_empty` vs `bc_rob_empty` vs
+> `emptyROB`:** These three names refer to the same underlying ROB-empty
+> condition but through different paths:
+>
+> | Name | Source | Path | Usage |
+> |------|--------|------|-------|
+> | `rob_is_empty` | ROB direct interface | Combinational readback from ROB SRAM | Section 3.7.2 — Rename's direct ROB interface (available when using combinational readback per Section 2.6.5) |
+> | `bc_rob_empty` | Backward bus (Commit → Rename) | `CommitComm.emptyROB` via TimeStruct | Section 3.2.2 — backward bus signal, gated by `bc_used_rob` |
+> | `emptyROB[tid]` | Rename-internal cache | Updated from `bc_rob_empty` when `bc_used_rob` is asserted | Section 2.13 — cached copy used by `checkStall()` and `SerializeStall` exit |
+>
+> With combinational readback (Section 2.6.5), `rob_is_empty` and
+> `bc_rob_empty` convey the same value in the same cycle, and
+> `emptyROB[tid]` can be replaced by the direct signal. Without
+> combinational readback (gem5-style TimeBuffer), only `bc_rob_empty`
+> (delayed by `commitToRenameDelay` cycles) is available, and
+> `emptyROB[tid]` caches its value.
 
 #### 3.7.3 Rename → ROB (squash recovery walk request)
 
@@ -1287,9 +1455,10 @@ The ROB squash walk uses a request/streaming-response protocol:
    where `new_phys_reg != prev_phys_reg`.
 
 3. **Completion:** The ROB asserts `rob_squash_walk_done` when all entries from
-   the first entry after the squash point to the tail have been read. After
-   `rob_squash_walk_done`, Rename transitions to `Running` (or `SerializeStall`
-   / `Unblocking` if resume flags are set).
+   the tail to the first entry after the squash point have been read (walk
+   direction: tail → squash point, youngest to oldest — see Section 2.11 for
+   the rationale). After `rob_squash_walk_done`, Rename transitions to
+   `Running` (or `SerializeStall` / `Unblocking` if resume flags are set).
 
 4. **Stall guarantee:** Rename is stalled during the entire walk. The
    `bc_rename_rob_squashing` signal gates Rename from processing new
@@ -1307,11 +1476,13 @@ The ROB squash walk uses a request/streaming-response protocol:
    to `Running` and processes the skid buffer contents normally.
 
 > **Timing constraint:** The recovery walk (Rename reading ROB entries from
-> squash point toward tail) and the squash invalidation walk (ROB invalidating
-> entries from tail toward head) proceed simultaneously but in opposite
-> directions. Both use the same `SquashWidth` bandwidth to ensure the recovery
-> walk reads entries before the invalidation overwrites them. See the ROB block
-> spec (Section 2.7.4) for the ordering protocol.
+> tail toward squash point, youngest to oldest) and the squash invalidation
+> walk (ROB invalidating entries from tail toward head) proceed in the
+> **same direction** (both youngest → oldest). The recovery walk reads
+> entries before the invalidation overwrites them because the recovery
+> walk starts from the tail and the invalidation also starts from the
+> tail but lags behind. Both use the same `SquashWidth` bandwidth.
+> See the ROB block spec (Section 2.7.4) for the ordering protocol.
 
 ### 3.8 `rob_insert_inst` Field Breakdown
 
@@ -1511,7 +1682,7 @@ When Rename blocks:
 | **Idle** | No instructions to rename (both `insts[tid]` and `skidBuffer[tid]` are empty). Distinct from the stage-level `Inactive` status: a thread in `Idle` is ready to process instructions but has none available; the stage is `Inactive` only when **all** threads are idle and none are unblocking. | No instructions in `insts[tid]` or `skidBuffer[tid]` | Instructions arrive from Decode |
 | **Blocked** | Structural hazard — waiting for downstream resources | `checkStall()` returns true (IEW blocked, ROB/IQ/LQ/SQ full) | Stall conditions clear → Unblocking |
 | **Unblocking** | Draining skid buffer after block resolved | Transition from Blocked when stall clears | Skid buffer empty → Running |
-| **SerializeStall** | Waiting for ROB to drain (serializing instruction) | `SerializeBefore` instruction encountered | `bc_rob_empty[tid] && instsInProgress[tid] == 0` → Unblocking |
+| **SerializeStall** | Waiting for ROB to drain (serializing instruction) | `SerializeBefore` instruction encountered | `bc_rob_empty[tid] && instsInProgress[tid] == 0` → Unblocking. **HW deviation:** When `instsInProgress` is eliminated (Section 7.5), the exit condition simplifies to `bc_rob_empty[tid]` alone, since combinational readback with write-bypass eliminates the in-flight gap. |
 | **Squashing** | ROB walk in progress — undoing rename mappings | `bc_rename_squash[tid]` asserted | ROB walk complete → Running (or SerializeStall / Unblocking if `resumeSerialize` / `resumeUnblocking` set) |
 
 > **Omitted state:** The gem5 `ThreadStatus` enum includes `StartSquash`, but
@@ -1580,6 +1751,12 @@ is held in `serializeInst[tid]`. `bc_rename_block[tid]` asserted.
 Triggered when `bc_rob_empty[tid]` is asserted AND `instsInProgress[tid] == 0`.
 The `SerializeBefore` flag is cleared on the held instruction, which is
 re-queued at the front of the rename input.
+
+> **HW deviation:** When `instsInProgress` is eliminated (Section 7.5), the
+> exit condition simplifies to `bc_rob_empty[tid]` alone. The
+> `instsInProgress[tid] == 0` conjunct is unnecessary because combinational
+> readback with write-bypass (Section 2.6.5) ensures the ROB's empty signal
+> already accounts for same-cycle insertions — there is no in-flight gap.
 
 > **Note:** In gem5's implementation
 > ([rename.cc:1418-1446](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1418-L1446)),
@@ -1675,7 +1852,7 @@ at commit time — see Section 2.5 for the complete reclamation flow.
 |--------|------|-----------|
 | Squash recovery data source | `historyBuffer[tid]` (`std::list<RenameHistory>`) in Rename | ROB walk via `rob_squash_walk_*` interface |
 | History buffer population | `historyBuffer[tid].push_front()` at rename time | Removed — ROB entry carries equivalent fields |
-| History buffer walk direction | Newest → oldest (push_front, begin() is newest) | Squash point → tail (toward younger entries) — see Section 2.11 for direction rationale |
+| History buffer walk direction | Newest → oldest (push_front, begin() is newest) | Tail → squash point (youngest → oldest squashed) — see Section 2.11 for direction rationale and concrete example |
 | Commit reclamation | `removeFromHistory()` walks history buffer, calls `freeList->addReg()` | Commit directly frees via `cmt_fl_free_req_*` signals |
 | History buffer deallocation | `historyBuffer[tid].erase(hb_it)` during commit walk | Not applicable — ROB entries are freed when the instruction is removed from the ROB |
 
@@ -1745,6 +1922,15 @@ FreeList reclamation is consolidated in Commit.
 ---
 
 ## 8. Behavioral Summary (Pseudocode)
+
+> **Design note on prose-pseudocode duality:** Several sections of this spec
+> describe the same functionality in both prose (Sections 2.x) and pseudocode
+> (Sections 8.x). This is intentional: the prose sections provide rationale,
+> edge cases, and interface interactions; the pseudocode sections provide the
+> step-by-step operational procedure. The pseudocode is the authoritative
+> reference for implementation; the prose is the authoritative reference for
+> understanding why. Where the two appear to conflict, the pseudocode takes
+> precedence for implementation and the prose takes precedence for semantics.
 
 > **gem5-specific constructs:** The pseudocode below follows the gem5
 > implementation flow. Annotations mark constructs that differ in this spec's
@@ -1914,9 +2100,10 @@ procedure renameInsts(tid):
 
 ```
 procedure doSquash(squash_seq_num, tid):
-    // Walk ROB from squash point toward tail (younger entries)
-    // See Section 2.11 for walk direction rationale
-    for each ROB entry with seqNum > squash_seq_num (walk at SquashWidth/cycle):
+    // Walk ROB from tail toward squash point (youngest → oldest squashed)
+    // See Section 2.11 for walk direction rationale and concrete example
+    for each ROB entry with seqNum > squash_seq_num (walk at SquashWidth/cycle,
+            from tail toward squash point):
         for each dest register d in entry:
             if phys_dest_reg[d] != prev_phys_reg[d]:
                 // Restore rename map
@@ -2263,3 +2450,206 @@ dependency where Rename both populates and drains the buffer.
   - Notes functional equivalence (registers freed after squash confirmed in both)
   - Cross-references Section 7.3 (comparison table) and this resolution
 - Section 7.3 already contained a full comparison table; no changes needed there.
+
+### 10.14 CRITICAL GLM-C1: FreeList Checkpoint Correctness — Head Pointer Only Is Insufficient
+
+**Issue:** The RenameMap checkpoint mechanism saves only the FreeList head
+pointer per register class. Since the FreeList is a FIFO (`std::queue<PhysRegIdPtr>`
+in gem5 — see `free_list.hh:L76`), restoring only the head pointer is
+insufficient for correct recovery. A checkpoint must capture the full FIFO
+state: head pointer, tail pointer, and count.
+
+**Validation against C++:** Valid. The gem5 `SimpleFreeList` at
+[free_list.hh:71-108](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L71-L108)
+uses `std::queue<PhysRegIdPtr>` which is a FIFO adapter over `std::deque`.
+The queue's state is defined by its front (head), back (tail), and size
+(count). Saving only the head pointer loses the tail position and occupancy
+information, making it impossible to correctly determine which registers were
+allocated after the checkpoint point. gem5 itself does not implement
+checkpoint-based recovery (it uses the history buffer walk), so this issue
+only affects hardware implementations that adopt the checkpoint optimization.
+
+**Changes made:** The spec already documented this issue in Section 2.11
+under the "FreeList checkpoint correctness (cross-block issue)" note, which
+identifies the problem, proposes two solutions (head/tail/count snapshot and
+undo log), and flags the current "head pointer only" design as a correctness
+bug. No additional changes needed — this review issue confirms the existing
+documentation is accurate and complete.
+
+### 10.15 CRITICAL GLM-S3: ROB Walk Direction for setEntry Correctness
+
+**Issue:** The spec stated the ROB squash walk proceeds "from the squash point
+toward the tail (younger entries)." This direction is incorrect for `setEntry`
+correctness when the same architectural register was renamed multiple times in
+the squashed region. A concrete example was also requested.
+
+**Validation against C++:** Valid — the spec's walk direction was wrong. In
+gem5, `doSquash()` at [rename.cc:934-988](file:///home/cp/gem5/src/cpu/o3/rename.cc#L934-L988)
+iterates the `historyBuffer` from `begin()` (newest entry, pushed via
+`push_front` at [rename.cc:1153](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1153))
+toward `end()` (oldest). This corresponds to walking from the ROB tail
+(youngest) toward the squash point (oldest squashed). The walk direction is
+critical: when the same arch register was renamed multiple times, the last
+`setEntry` call must come from the oldest squashed entry (which carries the
+pre-squash `prev_phys_reg`). Walking from tail → squash point ensures this;
+walking from squash point → tail would leave an intermediate (incorrect)
+mapping.
+
+**Changes made:**
+- Fixed walk direction in Section 2.11 from "squash point toward the tail" to
+  "tail toward the squash point (from younger to older entries)" with C++
+  source references.
+- Added concrete example in Section 2.11 showing a 3-entry walk (R5 renamed
+  to P20, P30, P40) demonstrating that tail→squash-point produces R5→P10
+  (correct) while the opposite direction would produce R5→P30 (incorrect).
+- Fixed walk direction in Section 3.7.5 (Squash Walk Handshake Protocol)
+  completion condition.
+- Fixed walk direction in Section 7.2 (History Buffer Removal comparison
+  table).
+- Fixed walk direction in Section 8.4 (doSquash pseudocode).
+- Fixed timing constraint note in Section 3.7.5 — the recovery walk and
+  invalidation walk proceed in the **same direction** (both youngest→oldest),
+  not opposite directions as previously stated.
+
+### 10.16 SIGNIFICANT GLM-S1 / DS3: SerializeStall Exit Condition Not Updated for HW Deviation
+
+**Issue:** The state machine table (Section 5.2) and transition description
+(Section 5.3.5) show the SerializeStall exit condition as
+`bc_rob_empty[tid] && instsInProgress[tid] == 0`, but Section 7.5 states
+that when `instsInProgress` is eliminated, the condition simplifies to
+`bc_rob_empty[tid]` alone. The state machine table was not updated to reflect
+this HW deviation.
+
+**Validation against C++:** Valid. In gem5, the SerializeStall persistence
+condition at [rename.cc:1295-1296](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1295-L1296)
+is `!emptyROB[tid] || instsInProgress[tid]`, requiring both conditions to be
+satisfied for exit. When `instsInProgress` is eliminated (Section 7.5), the
+`instsInProgress[tid] == 0` conjunct becomes unnecessary because
+combinational readback with write-bypass ensures `bc_rob_empty` already
+accounts for same-cycle insertions.
+
+**Changes made:**
+- Updated Section 5.2 (State Descriptions table) SerializeStall exit condition
+  to note the HW deviation: "When `instsInProgress` is eliminated (Section
+  7.5), the exit condition simplifies to `bc_rob_empty[tid]` alone."
+- Added HW deviation note to Section 5.3.5 (SerializeStall → Unblocking)
+  explaining why the `instsInProgress[tid] == 0` conjunct is unnecessary
+  with combinational readback.
+
+### 10.17 SIGNIFICANT GLM-S2: freeingInProgress Drain Trigger Semantics — bc_rename_rob_squashing vs squash_in_progress
+
+**Issue:** The relationship between `bc_rename_rob_squashing` (backward bus
+signal consumed by Rename) and Commit's internal `squash_in_progress[tid]`
+flag (used to trigger `freeingInProgress` drain) is underspecified. It is
+unclear whether these are the same signal, how they relate, and why Rename
+consumes one but not the other for drain purposes.
+
+**Validation against C++:** Valid. In gem5, `robSquashing` at
+[comm.hh:208](file:///home/cp/gem5/src/cpu/o3/comm.hh#L208) is a single
+signal used by both Rename (for drain at [rename.cc:1366](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366))
+and IEW (for gating at [iew.cc:706](file:///home/cp/gem5/src/cpu/o3/iew.cc#L706)).
+Commit sets it to true when initiating a squash
+([commit.cc:529](file:///home/cp/gem5/src/cpu/o3/commit.cc#L529)) and
+keeps it true while `commitStatus[tid] == ROBSquashing`
+([commit.cc:623](file:///home/cp/gem5/src/cpu/o3/commit.cc#L623)). This
+spec splits the single gem5 signal into two: the backward bus signal
+(`bc_rename_rob_squashing`) for inter-stage communication, and the
+Commit-internal flag (`squash_in_progress`) for drain timing. Both track the
+same underlying ROB squash state but serve different consumers.
+
+**Changes made:**
+- Added comparison table in Section 2.12 clarifying the relationship between
+  `bc_rename_rob_squashing` and `squash_in_progress`, covering location,
+  consumer, source, lifetime, and gem5 equivalent for each.
+- Added explanation of why the split exists (eliminates circular dependency
+  where Rename both populates and drains the buffer).
+
+### 10.18 MINOR GLM-L3: emptyROB vs rob_is_empty Naming Confusion
+
+**Issue:** The spec uses `emptyROB[tid]` (Rename-internal cache),
+`bc_rob_empty` (backward bus signal), and `rob_is_empty` (direct ROB
+interface signal) to refer to the same ROB-empty condition through different
+paths. The relationship between these names is unclear.
+
+**Validation against C++:** Valid. In gem5, `emptyROB[tid]` is set from
+`fromCommit->commitInfo[tid].emptyROB` at
+[rename.cc:1320](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1320), gated
+by `usedROB`. The direct ROB interface signal (`rob_is_empty`) is a spec
+addition for combinational readback. The backward bus signal (`bc_rob_empty`)
+corresponds to gem5's `CommitComm.emptyROB`. All three convey the same
+information but through different paths.
+
+**Changes made:**
+- Replaced the brief "simple structural check — not bc_rob_empty" description
+  of `rob_is_empty` in Section 3.7.2 with a detailed naming clarification
+  table comparing `rob_is_empty`, `bc_rob_empty`, and `emptyROB[tid]`.
+- Added explanation of when each variant is used and how they relate
+  (with/without combinational readback).
+
+### 10.19 MINOR DS1: Checkpoint Save Bypass Buffer Interaction
+
+**Issue:** The spec describes the RenameMap bypass write buffer (Section 2.10)
+for intra-bundle dependency handling but does not address how checkpoint save
+interacts with the bypass buffer. If the bypass buffer contains uncommitted
+writes when a checkpoint is saved, the checkpoint would be incomplete.
+
+**Validation against C++:** Valid. gem5 does not implement checkpoint-based
+recovery, so this interaction does not arise in the C++ code. However, for
+hardware implementations using checkpoints, the bypass buffer must be empty
+(or flushed) before a checkpoint is saved. In practice, checkpoints are saved
+at pipeline boundaries where no rename is in progress, so the bypass buffer
+is naturally empty.
+
+**Changes made:**
+- Added "Impact on checkpoint save" subsection in Section 2.10 explaining
+  that the bypass buffer must be empty before checkpoint save, and specifying
+  the practical conditions under which this holds (pipeline boundaries) and
+  the implementation requirement (flush before save if needed).
+
+### 10.20 MINOR GLM-L1: Prose-Pseudocode Redundancy
+
+**Issue:** Some sections describe the same functionality in both prose
+(Sections 2.x) and pseudocode (Sections 8.x), creating redundancy.
+
+**Validation against C++:** Valid as a style observation. The redundancy is
+intentional: the prose provides rationale and edge cases while the pseudocode
+provides the operational procedure. This dual presentation matches the spec
+guidelines (guideline 1: document detailed functionality; guideline 2: document
+interaction with interfaces). Removing either would reduce clarity.
+
+**Changes made:**
+- Added "Design note on prose-pseudocode duality" at the top of Section 8
+  explaining the intentional redundancy and specifying precedence rules
+  (pseudocode for implementation, prose for semantics).
+
+### 10.21 MINOR GLM-L2: ri_size Redundancy
+
+**Issue:** `ri_size` in the `rename_to_iew` interface is derivable from
+`ri_valid[MaxWidth]` by counting asserted bits, making it redundant.
+
+**Validation against C++:** Valid. In gem5, `RenameStruct.size` is the
+authoritative count, and there are no per-instruction valid signals. This
+spec adds `ri_valid[]` as a HW deviation, making `ri_size` derivable.
+
+**Changes made:** The spec already documented this redundancy in Section 3.1.2
+with a "Redundancy note" explaining that `ri_size` is derivable from
+`ri_valid[]` and that a hardware implementation may omit either. No additional
+changes needed.
+
+### 10.22 MINOR Kimi: Checkpoint Interface Timing and Signal Timing Explicitness
+
+**Issue:** Checkpoint interface timing could use more explicit diagrams. Signal
+timing descriptions could be more explicit.
+
+**Validation against C++:** Valid. The spec described checkpoint cycle counts
+but did not provide timing diagrams showing the relationship between rename
+stall, checkpoint save/restore, and gap walk phases.
+
+**Changes made:**
+- Added checkpoint save/restore timing diagram in Section 2.11 showing the
+  cycle-by-cycle relationship between Rename stall, checkpoint save (background),
+  checkpoint restore, and gap walk phases.
+- Added register lifecycle summary (Section 2.19) showing the complete flow
+  from allocation through in-flight to commit/squash reclamation, clarifying
+  the memory management integration across FreeList, RenameMap, Scoreboard,
+  ROB, and Commit.

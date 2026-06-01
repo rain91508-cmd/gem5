@@ -35,6 +35,9 @@
    - 2.19 [Drain Stall Mechanism](#219-drain-stall-mechanism)
    - 2.20 [`tick()` Orchestration and Output Structure Management](#220-tick-orchestration-and-output-structure-management)
    - 2.21 [Hardware Implementation Guide for the Fetch Loop](#221-hardware-implementation-guide-for-the-fetch-loop)
+   - 2.22 [I-Cache Miss and Back-Pressure: Consolidated Timeline](#222-i-cache-miss-and-back-pressure-consolidated-timeline)
+   - 2.23 [Fetch Bandwidth Limitation Under Branch Prediction](#223-fetch-bandwidth-limitation-under-branch-prediction)
+   - 2.24 [Fetch Redirect: Consolidated Timeline](#224-fetch-redirect-consolidated-timeline)
 3. [Interfaces](#3-interfaces)
    - 3.1 [FTQ → Fetch: `ftq_to_fetch`](#31-ftq--fetch-ftq_to_fetch)
    - 3.2 [Fetch → Decode: `fetch_to_decode`](#32-fetch--decode-fetch_to_decode)
@@ -636,6 +639,8 @@ Fetch handles squashes from two sources:
 - `fromDecode->decodeBlock[tid]` sets `stalls[tid].decode = true`.
 - `fromDecode->decodeUnblock[tid]` clears `stalls[tid].decode`.
 - These only affect the fetchQueue drain (Section 2.7), not the fetch loop.
+- For the hardware stall signal mapping, see Section 2.21 (`decode_stall`).
+- For the interface signal definitions, see Section 3.6 (`bc_decode_block_to_fetch`, `bc_decode_unblock_to_fetch`).
 
 ### 2.12 Pipelined I-Cache Access
 
@@ -1010,6 +1015,7 @@ signals that gate the pipeline:
 | `!fetchBufferValid` or block mismatch | `buf_miss` | Initiates I-cache request; thread enters wait state |
 | FTQ exhausted (decoupled) | `ftq_stall` | Thread enters `FtqWait` |
 | Interrupt pending | `intr_stall` | Fetch stalls until interrupt handled |
+| `stalls[tid].decode == true` | `decode_stall` | FetchQueue drain to Decode halted; fetch loop continues filling fetchQueue. Asserted when `bc_decode_block_to_fetch[tid]` is received; cleared when `bc_decode_unblock_to_fetch[tid]` is received. Does **not** stall instruction extraction — only gates the output drain path. |
 
 **Iteration model:** In gem5, the `while` loop iterates up to `fetchWidth`
 times per cycle. In hardware, this maps to a `fetchWidth`-wide superscalar
@@ -1023,6 +1029,200 @@ If the buffer check in F1 detects a miss, the pipeline flushes and the thread
 enters the I-cache wait state. The pipelined I-cache prefetch (Section 2.12)
 hides this latency by issuing F0–F1 for the next buffer segment in parallel
 with F2–F5 for the current segment.
+
+### 2.22 I-Cache Miss and Back-Pressure: Consolidated Timeline
+
+This section consolidates the I-cache miss handling flow from Sections 2.2,
+4.1, and 5.2 into a single timeline for hardware implementation reference.
+
+**I-Cache hit path (typical 2–3 cycles from request to instruction extraction):**
+
+```
+Cycle N:     Fetch detects buffer miss → fetchCacheLine() → ITLB translate
+Cycle N+1:   ITLB hit → finishTranslation() → sendTimingReq() succeeds
+             fetchStatus = IcacheWaitResponse
+Cycle N+2:   processCacheCompletion() → fetchBuffer populated
+             fetchStatus = IcacheAccessComplete
+Cycle N+3:   fetch() → IcacheAccessComplete → Running → instruction extraction
+```
+
+**I-Cache miss path (variable latency, 10–40+ cycles):**
+
+```
+Cycle N:     Fetch detects buffer miss → fetchCacheLine() → ITLB translate
+Cycle N+1:   ITLB hit → finishTranslation() → sendTimingReq() succeeds
+             fetchStatus = IcacheWaitResponse
+Cycle N+K:   processCacheCompletion() → fetchBuffer populated (K = cache miss latency)
+             fetchStatus = IcacheAccessComplete
+Cycle N+K+1: fetch() → IcacheAccessComplete → Running → instruction extraction
+```
+
+**I-Cache NACK path (MSHR full):**
+
+```
+Cycle N:     Fetch detects buffer miss → fetchCacheLine() → ITLB translate
+Cycle N+1:   ITLB hit → finishTranslation() → sendTimingReq() FAILS (NACK)
+             retryPkt saved, cacheBlocked = true
+             fetchStatus = IcacheWaitRetry
+             Other threads CANNOT issue I-cache requests (global cacheBlocked)
+Cycle N+M:   recvReqRetry() fires → retryPkt re-sent
+             If succeeds: cacheBlocked = false, fetchStatus = IcacheWaitResponse
+             If fails again: retryPkt updated, cacheBlocked remains true
+             (M = variable, depends on MSHR availability)
+```
+
+**Squash during I-cache miss:**
+
+```
+Cycle N:     Thread in IcacheWaitResponse or IcacheWaitRetry
+Cycle N+1:   checkSignalsAndUpdate() processes squash
+             doSquash(): memReq[tid] = NULL, fetchQueue[tid].clear()
+             fetchStatus = Squashing
+             If retryTid == tid: retryPkt deleted, retryTid = InvalidThreadID
+             cacheBlocked remains true until recvReqRetry() fires
+Cycle N+2:   When stale response arrives: processCacheCompletion() discards
+             (fetchStatus != IcacheWaitResponse or pkt->req != memReq[tid])
+             When recvReqRetry() fires: finds retryPkt == NULL → cacheBlocked = false
+```
+
+**Key hardware constraints during I-cache miss:**
+
+1. **Thread stall**: The thread with the outstanding miss is stalled in
+   `IcacheWaitResponse` or `IcacheWaitRetry`. No instruction extraction occurs.
+
+2. **Global serialization (gem5)**: `cacheBlocked` prevents ALL threads from
+   issuing new I-cache requests. This is a **mandatory SMT deviation** —
+   hardware must use per-thread miss tracking (Section 2.2).
+
+3. **FetchQueue independence**: Other threads without outstanding misses can
+   continue fetching and draining their fetchQueues (subject to `cacheBlocked`
+   in gem5, or independently in the per-thread deviation).
+
+4. **Pipelined prefetch suppression**: Threads in `IcacheWaitResponse`,
+   `IcacheWaitRetry`, or `ItlbWait` suppress pipelined I-cache prefetches
+   (Section 2.12).
+
+5. **Response validation**: `processCacheCompletion()` validates the response
+   against `fetchStatus` and `memReq[tid]` to discard stale responses from
+   squashed requests (Section 2.2 step 4).
+
+### 2.23 Fetch Bandwidth Limitation Under Branch Prediction
+
+Branch prediction interacts with fetch bandwidth in two ways:
+
+1. **Predicted-taken branch terminates the fetch loop**: When
+   `bac->updatePC()` returns true (predicted taken) or `this_pc.branching()`
+   is true, `predictedBranch` is set, which terminates the instruction
+   extraction loop immediately (Section 2.8). This means that a
+   predicted-taken branch consumes fetch bandwidth only up to and including
+   the branch instruction itself — subsequent instructions in the same fetch
+   buffer are not extracted in the same cycle. In the C++ code,
+   `predictedBranch |= this_pc.branching()` at
+   [fetch.cc:1288](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1288) and
+   `predictedBranch |= bac->updatePC(...)` at
+   [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291) set this
+   flag.
+
+2. **Decoupled mode bandwidth limits**: In decoupled front-end mode, two
+   parameters limit fetch target consumption per cycle:
+   - `maxFTPerCycle` (default 1): Maximum fetch targets consumed from the FTQ
+     per cycle. When a fetch target is exhausted and `popHead()` succeeds,
+     the next target is only consumed if `num_ft < maxFTPerCycle`.
+   - `maxTakenPredPerCycle` (default 1): Maximum taken predictions consumed
+     per cycle. When a predicted-taken branch exhausts a fetch target, the
+     next target is only consumed if `num_taken < maxTakenPredPerCycle`.
+
+   These limits prevent the fetch loop from consuming an unbounded number of
+   FTQ entries in a single cycle when multiple small basic blocks are
+   predicted. In the C++ code, the check at
+   [fetch.cc:1341-1342](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1341-L1342)
+   enforces both limits.
+
+**Effective fetch bandwidth per cycle:**
+
+| Scenario | Max Instructions/Cycle | Limiting Factor |
+|----------|----------------------|-----------------|
+| No predicted branches | `fetchWidth` | Fetch bandwidth limit |
+| Predicted-taken branch at position B | B (≤ `fetchWidth`) | `predictedBranch` terminates loop |
+| Multiple small basic blocks (decoupled) | `maxFTPerCycle` targets × instructions per target | FTQ consumption limit |
+| Multiple taken predictions (decoupled) | `maxTakenPredPerCycle` taken branches | Taken prediction limit |
+
+> **HW Design Note:** A hardware implementation should model `predictedBranch`
+> as a pipeline kill signal that flushes subsequent instruction slots in the
+> same cycle. The `maxFTPerCycle` and `maxTakenPredPerCycle` parameters map
+> to credit counters that decrement on each FTQ pop and taken prediction
+> respectively, gating further FTQ consumption when exhausted.
+
+### 2.24 Fetch Redirect: Consolidated Timeline
+
+This section consolidates the fetch redirect (squash) timing from Sections 2.9,
+2.11, and 4.5 into a single timeline.
+
+**Commit-originated squash (branch mispredict):**
+
+```
+Cycle N:     Commit detects mispredict, writes toCommit time buffer wire 0
+             bc_commit_pc[tid], bc_mispredict_inst[tid], bc_done_seqnum[tid]
+Cycle N+1:   Fetch reads fromCommit wire -commitToFetchDelay (-1)
+             checkSignalsAndUpdate() → squashFromCommit() → doSquash()
+             fetchStatus = Squashing, fetchQueue cleared, PC updated
+             BAC reads fromCommit wire -commitToBacDelay (-1) simultaneously
+Cycle N+2:   Fetch: checkSignalsAndUpdate() → no squash signal → Running
+             Fetch resumes from corrected PC
+```
+
+**Decode-originated squash:**
+
+```
+Cycle N:     Decode detects mispredict, writes toDecode time buffer wire 0
+             bc_decode_squash_to_fetch[tid], bc_decode_next_pc[tid]
+Cycle N+1:   Fetch reads fromDecode wire -decodeToFetchDelay (-1)
+             checkSignalsAndUpdate() → squashFromDecode() → doSquash()
+             fetchStatus = Squashing, fetchQueue cleared, PC updated
+             BAC reads decode signals simultaneously for BPU recovery
+Cycle N+2:   Fetch: checkSignalsAndUpdate() → no squash signal → Running
+             Fetch resumes from corrected PC
+```
+
+**Fetch-originated redirect (bacResteer):**
+
+```
+Cycle N:     Fetch detects PC out of FTQ range or popHead() failure
+             bacResteer() writes toBAC wire 0
+             bc_fetch_squash[tid], bc_fetch_next_pc[tid]
+             FTQ invalidated for this thread
+Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
+             BAC redirects to corrected PC, resumes prediction
+Cycle N+2:   BAC produces new FTQ entries (decoupled) or new PC (coupled)
+             Fetch receives new target and resumes
+```
+
+**Key timing properties:**
+
+1. **Commit squash → Fetch**: 1-cycle pipeline register delay
+   (`commitToFetchDelay = 1`). Fetch acts on the squash in the cycle after
+   Commit produces it.
+
+2. **Decode squash → Fetch**: 1-cycle pipeline register delay
+   (`decodeToFetchDelay = 1`). Fetch acts on the squash in the cycle after
+   Decode produces it.
+
+3. **Fetch redirect → BAC**: 1-cycle pipeline register delay
+   (`fetchToBacDelay = 1`). BAC receives the redirect in the cycle after
+   Fetch produces it.
+
+4. **Squash-to-resume latency**: 2 cycles minimum (1 cycle for squash
+   processing + 1 cycle for state transition to `Running`). During
+   `Squashing`, no instructions are fetched.
+
+5. **Squash priority**: Commit squash > Decode squash. If both arrive in the
+   same cycle, Commit squash takes precedence (checked first in
+   `checkSignalsAndUpdate()`).
+
+6. **Outstanding I-cache request on squash**: `memReq[tid]` is set to NULL.
+   The stale response is silently discarded when it arrives
+   (Section 2.22). `cacheBlocked` is NOT cleared until `recvReqRetry()`
+   fires (Section 2.2 step 6).
 
 ---
 
@@ -1242,6 +1442,18 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (*D) | Corrected PC from decode mispredict |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to stop draining fetchQueue |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to resume draining fetchQueue |
+
+> **No Rename→Fetch stall:** Unlike Decode, Rename does **not** send stall
+> signals to Fetch. The C++ code confirms that `checkSignalsAndUpdate()` only
+> processes `decodeBlock`/`decodeUnblock` from Decode and squash/trap signals
+> from Commit — there are no Rename→Fetch back-pressure signals
+> ([fetch.cc:922-962](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L962)).
+> The `fromRename` wire exists in the C++ code ([fetch.hh:405](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405))
+> but Fetch never reads any signals from it. Rename back-pressure is handled
+> indirectly: when Rename stalls, Decode stalls, which eventually propagates
+> `decodeBlock` to Fetch via the backward bus. This indirect path is the
+> intended mechanism — a hardware implementation should not add a direct
+> Rename→Fetch stall signal.
 
 > **BAC-consumed pass-through signals on the backward bus:** The following
 > Decode→backward-bus signals are **not consumed by Fetch** — they are
@@ -1636,6 +1848,7 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `decodeWidth` | unsigned | 8 | Maximum number of instructions drained from fetchQueue to decode per cycle. |
 | `fetchQueueSize` | unsigned | 16 | Per-thread fetchQueue depth in instructions. Recommended: ≥ `2 × MaxWidth`. |
 | `fetchBufferSize` | unsigned | ≤ cacheBlkSize | Size of the fetch buffer in bytes. Must be ≤ cache line size and cache line size must be a multiple of this. |
+| `fetchBufferEntries` (`numInsts`) | unsigned | `fetchBufferSize / instSize` | **Derived parameter.** Maximum number of instruction-sized chunks per fetch buffer segment. Defines the upper bound of `blkOffset` and determines when the fetch buffer is exhausted. Computed as `fetchBufferSize / instSize` at [fetch.cc:1187](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1187). For fixed-width ISAs: ARM/RISC-V = `fetchBufferSize / 4`; for x86 = `fetchBufferSize / 1`. |
 | `fetchBufferMask` | Addr | `fetchBufferSize - 1` | Mask derived from `fetchBufferSize` used to align fetch addresses to fetch buffer boundaries via `addr & ~fetchBufferMask`. ISA-independent. |
 | `pcMask` | Addr | ISA-dependent | Address mask applied by the decoder to fetch addresses via `addr & pcMask`. ISA-dependent (e.g., masks off low bits for alignment or high bits for address space). Used in `fetchAddr` calculation. |
 | `numThreads` | ThreadID | 1 | Number of hardware threads. Must be ≤ `MaxThreads`. |
@@ -1900,3 +2113,146 @@ Section 3.6 signal table to a dedicated note block. Added `bc_decode_done_seqnum
 to the Fetch-consumed table with a "Shared consumer" note indicating BAC also
 reads it. Added a new "Decode → BAC" timing group in Section 4.5. Updated
 Section 7.2 structural differences table.
+
+### GLM-S1: Missing signal: fetch_stall from Decode/Rename back-pressure
+
+**Source:** GLM review
+
+**Issue:** The block spec doesn't document the stall signal from Decode/Rename
+back-pressure as a named hardware signal.
+
+**Validation:** **PARTIALLY VALIDATED.** The C++ code confirms:
+- Decode stall IS documented in the spec via `bc_decode_block_to_fetch` /
+  `bc_decode_unblock_to_fetch` (Section 3.6) and `stalls[tid].decode`
+  (Section 2.7, 2.11)
+- However, the HW implementation guide (Section 2.21) did not map the decode
+  stall to a named hardware stall signal in the stall signal table
+- There is NO Rename→Fetch stall signal in the C++ code:
+  `checkSignalsAndUpdate()` at [fetch.cc:922-962](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L962)
+  only processes `decodeBlock`/`decodeUnblock` and Commit signals
+- The `fromRename` wire exists ([fetch.hh:405](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405))
+  but Fetch never reads any signals from it
+- Rename back-pressure propagates indirectly: Rename stalls → Decode stalls →
+  `decodeBlock` to Fetch
+
+**Change:**
+1. Added `decode_stall` entry to the HW stall signal table in Section 2.21
+2. Added explicit "No Rename→Fetch stall" note in Section 3.6 documenting
+   that there is no direct Rename→Fetch back-pressure and explaining the
+   indirect propagation path
+
+### GLM-S2: Fetch→FTQ interface: ftq_insert_ready timing not specified
+
+**Source:** GLM review
+
+**Issue:** The Fetch→FTQ interface doesn't specify `ftq_insert_ready` timing.
+
+**Validation:** **NOT VALIDATED.** Fetch does not insert into the FTQ — BAC
+inserts into the FTQ. Fetch only consumes (pops) from the FTQ and invalidates
+it. The C++ code confirms:
+- `ftq->popHead(tid)` is the only FTQ modification by Fetch
+  ([fetch.cc:1340](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1340))
+- `ftq->invalidate(tid)` is called by `bacResteer()`
+  ([fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769))
+- BAC inserts into the FTQ via `ftq->pushBack()`
+  ([bac.cc](file:///home/cp/gem5/src/cpu/o3/bac.cc))
+- The `ftq_insert_ready` signal would be part of the BAC→FTQ interface,
+  not the Fetch→FTQ interface
+
+**Change:** No change needed. The issue is based on a misunderstanding of the
+architecture — Fetch does not insert into the FTQ.
+
+### GLM-S3 / Kimi: I-cache miss/retry mechanism not fully documented
+
+**Source:** GLM review, Kimi review
+
+**Issue:** The spec doesn't clearly document what happens when I-cache misses
+occur. The miss/retry mechanism is not fully documented.
+
+**Validation:** **PARTIALLY VALIDATED.** The spec documents the I-cache access
+flow (Section 2.2), states (Section 5.1-5.2), and timing (Section 4.1), but
+the information is scattered across multiple sections without a consolidated
+timeline. The C++ code confirms the complete flow:
+- Hit: `Running` → `ItlbWait` → `IcacheWaitResponse` → `IcacheAccessComplete` → `Running`
+- NACK: `Running` → `ItlbWait` → `IcacheWaitRetry` → `IcacheWaitResponse` → ...
+- Squash during miss: `memReq[tid] = NULL`, stale response discarded
+- Global `cacheBlocked` serializes all threads
+
+**Change:** Added Section 2.22 "I-Cache Miss and Back-Pressure: Consolidated
+Timeline" with complete cycle-by-cycle timelines for hit, miss, NACK, and
+squash-during-miss paths. Added key hardware constraints during I-cache miss.
+
+### GLM-L1 / GLM-L3: Missing parameter: FetchBufferEntries
+
+**Source:** GLM review
+
+**Issue:** Fetch buffer size parameter not defined; missing parameter
+`FetchBufferEntries`.
+
+**Validation:** **VALIDATED.** The C++ code computes `numInsts` as
+`fetchBufferSize / instSize` at [fetch.cc:1187](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1187)
+and uses it as the upper bound for `blkOffset`. The spec's Section 6
+(Design Parameters) listed `fetchBufferSize` but not the derived
+`numInsts`/`fetchBufferEntries` parameter, even though it is referenced
+throughout Sections 2.4, 2.8, 2.18, and 2.21.
+
+**Change:** Added `fetchBufferEntries` (`numInsts`) as a derived parameter in
+Section 6 (Design Parameters) with computation formula, source reference, and
+ISA-specific examples.
+
+### GLM-L2: Redundancy between pipeline stage descriptions and interface signal descriptions
+
+**Source:** GLM review
+
+**Issue:** Redundancy between pipeline stage descriptions and interface signal
+descriptions.
+
+**Validation:** **PARTIALLY VALIDATED.** Some redundancy exists, particularly
+around the decode stall mechanism which is described in Section 2.7, Section
+2.11, and Section 3.6. Complete elimination of redundancy is not desirable
+for a spec document (some context-dependent repetition aids readability), but
+cross-references can reduce unnecessary duplication.
+
+**Change:** Added cross-references in Section 2.11 (decode-block/unblock)
+pointing to Section 2.21 (HW stall signal) and Section 3.6 (interface
+signals), replacing what would otherwise be a full re-description.
+
+### Kimi: Fetch redirect timing could be more explicit
+
+**Source:** Kimi review
+
+**Issue:** Fetch redirect timing could be more explicit.
+
+**Validation:** **PARTIALLY VALIDATED.** The spec documents redirect timing
+in Section 2.9 (`bacResteer()`), Section 4.5 (backward bus timing), and
+Section 5.2 (state transitions), but the information is distributed across
+sections without a single consolidated timeline showing the complete
+squash-to-resume path.
+
+**Change:** Added Section 2.24 "Fetch Redirect: Consolidated Timeline" with
+cycle-by-cycle timelines for Commit-originated squash, Decode-originated
+squash, and Fetch-originated redirect. Added key timing properties including
+squash-to-resume latency and priority.
+
+### Kimi: Missing discussion of fetch bandwidth limitation under branch prediction
+
+**Source:** Kimi review
+
+**Issue:** Missing discussion of fetch bandwidth limitation under branch
+prediction.
+
+**Validation:** **VALIDATED.** The spec mentions `predictedBranch` as a loop
+termination condition (Section 2.8) and `maxFTPerCycle`/`maxTakenPredPerCycle`
+as parameters (Section 6), but does not explicitly discuss how branch
+prediction limits effective fetch bandwidth. The C++ code confirms:
+- `predictedBranch |= this_pc.branching()` at
+  [fetch.cc:1288](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1288)
+- `predictedBranch |= bac->updatePC(...)` at
+  [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291)
+- `maxFTPerCycle` and `maxTakenPredPerCycle` checks at
+  [fetch.cc:1341-1342](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1341-L1342)
+
+**Change:** Added Section 2.23 "Fetch Bandwidth Limitation Under Branch
+Prediction" documenting the two mechanisms (predicted-taken branch termination
+and decoupled mode bandwidth limits) with a bandwidth summary table and HW
+design note.

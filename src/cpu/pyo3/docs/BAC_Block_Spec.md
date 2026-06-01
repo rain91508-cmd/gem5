@@ -113,9 +113,12 @@ for each active thread tid:
 
 > **`status_change` semantics:** The `status_change` flag is a per-cycle
 > accumulator that tracks whether any BAC thread status transition occurred
-> during the current tick. It is OR'd with the return value of
-> `checkSignalsAndUpdate()` (which returns `true` on any status change) and
-> may also be set inside `generateFetchTargets()` when the FTQ becomes full
+> during the current tick. Its sole purpose is to gate the call to
+> `updateBACStatus()` at the end of `tick()` — if no status changed, the
+> global `Active`/`Inactive` stage status does not need re-evaluation.
+> It is OR'd with the return value of `checkSignalsAndUpdate()` (which
+> returns `true` on any status change) and may also be set inside
+> `generateFetchTargets()` when the FTQ becomes full
 > ([bac.cc:754](file:///home/cp/gem5/src/cpu/o3/bac.cc#L754)). At the end
 > of the per-thread loop, if `status_change` is true, `updateBACStatus()` is
 > called to update the global `Active`/`Inactive` stage status. This flag does
@@ -181,7 +184,7 @@ evaluated in strict priority order:
 | Priority | Condition | New Status | Action |
 |----------|-----------|------------|--------|
 | 1 | Commit squash (`bc_commit_squash`) | `Squashing` | `squashBpuHistories(tid)` + `squash(corrected_pc, tid)`. If mispredicting control instruction: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, pc, taken, tid, true)` with direction and target correction. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)` (history-only rollback). |
-| 2 | Commit `doneSeqNum` (no squash) | (no change) | **Update (training):** `bpu->update(doneSeqNum, tid)` — train BPU with resolved branch. |
+| 2 | Commit `doneSeqNum` (no squash) | (no change) | **Update (training):** `bpu->update(doneSeqNum, tid)` — train BPU with resolved branch. **Non-exclusive:** does not return early; falls through to lower-priority checks. |
 | 3 | Decode squash (`bc_decode_squash_to_fetch`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. If `branchMispredict`: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, next_pc, taken, tid, false)`. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)`. |
 | 4 | Fetch squash (`bc_fetch_squash`, not already squashing) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The BPU main history queue (`predHist`) is NOT modified; only FTQ-anchored speculative histories are rolled back via `squashBpuHistories()`. See Section 2.7.3 for full details. |
 | 5 | Drain stall (`stalls[tid].drain`) | `Idle` | `squashBpuHistories(tid)` + `ftq->squash(tid)`. |
@@ -488,6 +491,39 @@ updatePC(inst, fetch_pc, ft):
   redirect its PC).
 - In decoupled mode, sets `ft = nullptr` when the current fetch target's
   exit instruction is reached, signaling Fetch to dequeue the next FT.
+
+**Combinational timing budget for `updatePC()` (coupled mode):**
+
+`updatePC()` is on Fetch's combinational critical path. The following table
+decomposes the timing for the coupled-mode branch path, which is the
+worst case (non-branch path is trivially `advancePC` + register write):
+
+| Stage | Operation | Typical Budget (ps) | Notes |
+|-------|-----------|---------------------|-------|
+| 1 | `inst->isControl()` check | 5–10 | Simple opcode field decode |
+| 2 | BPU prediction (`bpu->predict()`) | 380–550 | Same as decoupled `requiresBTBHit=false` path (Section 5.2): BTB tag compare + data read concurrent with RAS + direction predictor, then target mux. Branch type is known from pre-decode, enabling single-phase access. |
+| 3 | `inst->setPredTarg()` + `inst->setPredTaken()` | 10–20 | Register writes from prediction result |
+| 4 | FTQ exit check (`ft->isExitInst()` + `ftq->isReady()`) | 10–20 | Comparison + SRAM status flag read (decoupled mode only) |
+| — | **Total (coupled, branch)** | **405–600** | Stages 1→2→3→4 (serial) |
+| — | **Total (coupled, non-branch)** | **25–50** | Stages 1 + `advancePC` + stage 3 |
+
+> **Timing budget assumptions:** Same as Section 5.2 — 2–3 GHz target
+> frequency (333–500 ps cycle time) with 28nm/16nm CMOS. The coupled-mode
+> branch path at 405–600 ps **may not close timing at 3 GHz** if the BPU
+> prediction latency is at the upper end. If timing cannot be closed, the
+> BPU prediction should be registered (1-cycle latency) and Fetch should
+> stall for one cycle on each branch. This is the key advantage of the
+> decoupled frontend: the FTQ absorbs BPU latency without stalling Fetch.
+>
+> **Decoupled-mode `updatePC()` timing:** In decoupled mode, `updatePC()`
+> calls `updatePreDecode()` instead of `bpu->predict()`. The BPU operations
+> within `updatePreDecode()` are all **registered** (non-critical) as
+> documented in Section 2.5's timing table. The combinational portion of
+> `updatePC()` in decoupled mode is limited to: `inst->isControl()` check
+> (5–10 ps) + FTQ metadata read (`ft->isExitBranch()`, `ft->bpuHistory`
+> comparison) (10–20 ps) + `inst->setPredTarg()`/`inst->setPredTaken()`
+> (10–20 ps) + FTQ exit check (10–20 ps) = **35–70 ps total**, well within
+> any target frequency budget.
 
 ### 2.7 Squash Handling
 
@@ -1303,6 +1339,63 @@ Cycle N+2: BAC in Running state, Fetch may issue new resteer if needed
 > point-to-point signal bundle to avoid the round-trip latency of the shared
 > backward control bus.
 
+### 3.7 Fetch ↔ BAC: `updatePC` Combinational Interface
+
+`updatePC()` ([bac.cc:903-971](file:///home/cp/gem5/src/cpu/o3/bac.cc#L903-L971))
+is a **same-cycle combinational interface** within the Fetch stage boundary.
+Fetch calls this for each pre-decoded instruction to advance the PC and
+obtain branch predictions. It is **not** a registered inter-stage signal —
+it is internal Fetch-stage logic that happens to reside in the BAC module
+for code organization reasons (see Section 7.2).
+
+**Request signals (Fetch → BAC):**
+
+| Signal | Width | Direction | Description | Timing |
+|--------|-------|-----------|-------------|--------|
+| `updatepc_req_valid` | 1 | Fetch → BAC | Request PC update for current instruction | Combinational (same cycle) |
+| `updatepc_inst_pc` | AddrWidth | Fetch → BAC | Current instruction PC | Combinational |
+| `updatepc_inst_is_control` | 1 | Fetch → BAC | Instruction is a control flow instruction (`inst->isControl()`) | Combinational |
+| `updatepc_inst_is_microop` | 1 | Fetch → BAC | Instruction is a microop | Combinational |
+| `updatepc_inst_is_last_microop` | 1 | Fetch → BAC | Microop is the last in its macroop | Combinational |
+| `updatepc_inst_seqnum` | SeqNumWidth | Fetch → BAC | Instruction sequence number | Combinational |
+| `updatepc_inst_branch_type` | BranchTypeWidth | Fetch → BAC | Branch type from pre-decode (valid when `is_control=1`) | Combinational |
+| `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size) | Combinational |
+| `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction size in bytes (for `advancePC`) | Combinational |
+| `updatepc_fetch_pc` | PCStateWidth | Fetch ↔ BAC | Current fetch PC (in); updated next PC (out) | Combinational (in/out) |
+| `updatepc_ft_ptr` | FTQEntryPtrWidth | Fetch → BAC | Current fetch target pointer (decoupled mode). `0` = no active FT (coupled mode). | Combinational |
+
+**Response signals (BAC → Fetch):**
+
+| Signal | Width | Direction | Description | Timing |
+|--------|-------|-----------|-------------|--------|
+| `updatepc_pred_taken` | 1 | BAC → Fetch | Branch predicted taken | Combinational (same cycle) |
+| `updatepc_next_pc` | PCStateWidth | BAC → Fetch | Updated fetch PC (same as `updatepc_fetch_pc` output) | Combinational |
+| `updatepc_pred_target` | PCStateWidth | BAC → Fetch | Predicted branch target (valid when `pred_taken=1`) | Combinational |
+| `updatepc_ft_consumed` | 1 | BAC → Fetch | Current fetch target has been consumed (exit inst reached or FTQ invalid). Fetch should dequeue next FT. Decoupled mode only. | Combinational |
+
+> **Interface width:** The request bundle totals approximately
+> `1 + AddrWidth + 5 + SeqNumWidth + BranchTypeWidth + StaticInstWidth + InstSizeWidth + PCStateWidth + FTQEntryPtrWidth`
+> bits. For a 64-bit ISA: ~200 bits. The response bundle totals
+> `1 + 2 × PCStateWidth + 1` bits ≈ 130 bits. These are wide combinational
+> buses internal to the Fetch stage — not inter-stage signals.
+
+> **Coupled vs. decoupled mode differences:**
+> - **Coupled mode:** `updatepc_ft_ptr` is always `0`. BAC performs a live
+>   BPU prediction via `bpu->predict()` when `is_control=1`. The BPU
+>   prediction interface signals (Section 3.4.1) are driven combinationally
+>   within this interface. `updatepc_ft_consumed` is always `0`.
+> - **Decoupled mode:** `updatepc_ft_ptr` carries the current FTQ entry
+>   pointer. BAC reads the FTQ entry's prediction metadata and reconciles
+>   it with the pre-decoded instruction via `updatePreDecode()`. The BPU
+>   operations within `updatePreDecode()` are **registered** (non-critical;
+>   see Section 2.5 timing table). `updatepc_ft_consumed` is asserted when
+>   the current FT's exit instruction is reached.
+
+> **Timing classification:** See Section 2.6 for the combinational timing
+> budget. In coupled mode, the BPU prediction is on the critical path
+> (405–600 ps). In decoupled mode, only lightweight FTQ metadata reads and
+> comparisons are combinational (35–70 ps); all BPU operations are registered.
+
 ---
 
 ## 4. State Machines
@@ -1319,9 +1412,9 @@ The per-thread state machine governs BAC's fetch target generation behavior.
           |   ftq->isReady()           | drain stall or
           |            |               | !ftq->isReady()
           |            v               |
-     +---------+   +---------+    +---------+
-     | Blocked |--->| Running |--->|Squashing|
-     +---------+   +---------+    +---------+
+     +===========+  +---------+   +---------+
+     | Blocked * |-->| Running |-->|Squashing|
+     +===========+  +---------+   +---------+
           ^         ^  |  |  ^         |
           |         |  |  |  |         |
           |  stall  |  |  |  |  squash |
@@ -1342,6 +1435,9 @@ The per-thread state machine governs BAC's fetch target generation behavior.
           +--- Running <---+
 
   * (any state) --[squash signal]--> Squashing
+
+  * Blocked is UNREACHABLE in current C++ (stalls[].fetch/bpu never set)
+    See Section 7.8. Retained for HW implementations that add back-pressure.
 ```
 
 **Transition table:**
@@ -1387,9 +1483,9 @@ The per-thread state machine governs BAC's fetch target generation behavior.
      |          |
      |          |  checkStall(tid)
      |          v
-     |     +----------+
-     |     | Blocked  |---- ftq->isReady() ----> Running
-     |     +----------+
+     |     +==========+
+     |     | Blocked *|---- ftq->isReady() ----> Running
+     |     +==========+
      |          ^
      |          |  checkStall(tid)
      |          +----------- Running
@@ -1813,9 +1909,96 @@ implementation. The `FetchComm::block` field should be connected to
 `stalls[tid].fetch` in a future C++ update, and a BPU back-pressure signal
 should be connected to `stalls[tid].bpu`.
 
+### 7.9 `alignToCacheBlock()` Dead Code
+
+The `alignToCacheBlock(Addr addr)` inline method
+([bac.hh:420-424](file:///home/cp/gem5/src/cpu/o3/bac.hh#L420-L424))
+is **dead code**. It computes `addr & ~(cacheBlkSize - 1)` to align an
+address to the start of a cache block, but is **never called** anywhere in
+`bac.cc` or any other source file in the codebase.
+
+**Hardware recommendation:** Omit this function entirely. Cache-block
+alignment is not needed by BAC's fetch target generation logic, which
+operates on instruction-address granularity (`minInstSize`), not cache-line
+granularity. If cache-block alignment is needed in a future hardware
+implementation (e.g., for I-cache prefetch hint generation), it should be
+implemented as a simple bitmask operation in the FTQ entry creation path.
+
+### 7.10 `deactivateThread()` Empty Method
+
+The `deactivateThread(ThreadID tid)` method
+([bac.hh:182](file:///home/cp/gem5/src/cpu/o3/bac.hh#L182))
+is an **empty function** (`{}`). It is called from `CPU::deactivateThread()`
+at [cpu.cc:494](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L494) when a thread
+is removed from the active list, but performs no action. Compare with
+`Fetch::deactivateThread()` and `Commit::deactivateThread()`, which contain
+actual cleanup logic.
+
+**Hardware recommendation:** A hardware implementation should include a
+`deactivate_thread` control signal from the CPU's thread management logic to
+BAC. When asserted, BAC should clear the thread's state: set `bacStatus[tid]
+= Idle`, clear all stall flags, and flush the FTQ for that thread (equivalent
+to `clearStates(tid)` followed by `bacStatus[tid] = Idle`). The current C++
+code relies on `clearStates()` being called separately via `bacResteer()` to
+achieve this effect, but an explicit deactivation path is cleaner for
+hardware.
+
 ---
 
-## 8. Function-to-Signal Mapping Summary
+## 8. Hardware Resource Usage Guidance
+
+This section provides area and resource estimates for a hardware implementation
+of BAC, assuming a 64-bit fixed-length ISA (ARM/RISC-V) with
+`fetchTargetWidth=32`, `minInstSize=4`, `maxFTPerCycle=1`, and a 32-entry FTQ.
+
+### 8.1 Storage Resources
+
+| Resource | Size | Width (bits) | Total (bits) | Notes |
+|----------|------|-------------|-------------|-------|
+| `bacPC[MaxThreads]` | MaxThreads | PCStateWidth (64) | 256 | Per-thread PC register. 4 threads × 64 bits. |
+| `bacStatus[MaxThreads]` | MaxThreads | 3 | 12 | Per-thread status enum (6 states → 3 bits). |
+| `stalls[MaxThreads]` | MaxThreads | 3 | 12 | Per-thread stall flags (fetch, drain, bpu). |
+| `wroteToTimeBuffer` | 1 | 1 | 1 | Dead code — omit in hardware (Section 7.7). |
+| FTQ entry metadata | FTQ_depth | ~155 | ~4960 | Per-entry PredictorHistory metadata (Section 3.4.2.1). 32 entries × 155 bits. |
+| FTQ entry data | FTQ_depth | ~200 | ~6400 | start_pc + end_pc + pred_target + flags + seqnum. 32 entries × ~200 bits. |
+| **Total BAC-internal SRAM** | — | — | **~11,641** | ≈ 1.4 KB. Dominated by FTQ storage. |
+
+### 8.2 Combinational Logic Resources
+
+| Logic Block | Estimated Gate Count | Notes |
+|-------------|---------------------|-------|
+| `checkSignalsAndUpdate()` priority chain | 50–100 | 13-priority if/else-if chain with comparisons on SeqNumWidth, PCStateWidth fields. |
+| BTB scan comparator array | N × ways × 50 | N = fetchTargetWidth/minInstSize = 8 for ARM. Per-way: 64-bit comparator + tag match. For 4-way BTB: ~1600 gates. |
+| `generateFetchTargets()` control FSM | 100–200 | Loop counter, branch_found logic, FTQ full check. |
+| `updatePC()` combinational path | 50–100 | isControl check, advancePC, FTQ exit check. BPU prediction path is separate (see below). |
+| `updatePreDecode()` FTQ metadata read | 50–100 | FTQ entry comparison, history pop/swap logic. BPU operations are registered. |
+| **Total BAC-internal combinational** | **~1,900–2,100** | Excludes BPU-internal logic (BTB SRAM, direction predictor, RAS). |
+
+### 8.3 BPU Resources (External to BAC, Referenced for Sizing)
+
+The BPU is a separate block with its own storage. Its size dominates the
+overall frontend area:
+
+| BPU Component | Typical Size | Notes |
+|---------------|-------------|-------|
+| BTB (4-way, 512-entry) | ~32 KB | Tag + data SRAM. Stores target + compact branch descriptor. |
+| Direction predictor (TAGE, 8-component) | ~16 KB | Tagged tables + base predictor. |
+| RAS (16-entry) | ~1 KB | Return address stack with checkpoint SRAM. |
+| History checkpoint SRAM | ~4 KB | Stores per-prediction speculative state for squash recovery. |
+| **Total BPU** | **~53 KB** | Scales with predictor complexity. |
+
+### 8.4 Design Scaling Guidance
+
+| Parameter | Scaling Impact | Recommendation |
+|-----------|---------------|----------------|
+| `fetchTargetWidth` | BTB scan comparators scale linearly: `N = fetchTargetWidth / minInstSize`. Doubling fetchTargetWidth doubles comparator count. | For fixed-length ISAs (N=8–16), fully parallel scan is practical. For variable-length ISAs (N=32–64), use pipelined or banked scan (Section 2.3). |
+| `maxFTPerCycle` | FTQ write port width scales linearly. Multiple FT insertions per cycle require multi-port FTQ SRAM or time-multiplexed writes. | Start with `maxFTPerCycle=1`. Increase only if FTQ underflow is observed. |
+| FTQ depth | FTQ SRAM size scales linearly. Deeper FTQ absorbs more BPU latency but increases squash recovery cost. | Minimum: `BPU_latency_cycles × maxFTPerCycle`. Typical: 16–32 entries. |
+| `numThreads` | All per-thread storage scales linearly. FTQ must be partitioned or banked per thread. | Decoupled mode: currently limited to 1 thread (Section 7.6). Coupled mode: up to MaxThreads with shared BPU. |
+
+---
+
+## 9. Function-to-Signal Mapping Summary
 
 | gem5 Function | Signals Used | Section |
 |---------------|-------------|---------|
@@ -1825,7 +2008,7 @@ should be connected to `stalls[tid].bpu`.
 | `generateFetchTargets(tid, status_change)` | `bpu_btb_lookup_*`, `bpu_predict_*`, `bpu_btb_get_inst_*`, `bac_to_ftq`, `ftq_is_full` | 2.3 |
 | `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_branch_type`, `bpu_predict_ftnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_insert_history_*`, `bpu_placeholder_*` (incl. `bpu_placeholder_resp_hist`), `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
-| `updatePC(inst, fetch_pc, ft)` | Calls `updatePreDecode()` or `bpu_predict_*` depending on mode. Internal to Fetch stage. | 2.6 |
+| `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum`, `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
 | `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` | 2.7.1 |
 | `squash(new_pc, tid)` | `ftq_squash_valid`, `bacPC` update | 2.7.2 |
 | `bacResteer(new_pc, tid)` (Fetch → BAC) | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq` → `bac_resteer_ack` | 3.6 |
@@ -1839,9 +2022,6 @@ should be connected to `stalls[tid].bpu`.
 ---
 
 ## Appendix A: Review Issue Resolutions
-
-This section documents each review issue, whether it was validated against the
-C++ source code, and what change was made to the spec.
 
 ### A.1 CRITICAL BAC-C1: Critical path budget for `requiresBTBHit=true` mode
 
@@ -1975,7 +2155,7 @@ signal processing) to warrant a dedicated section.
 
 **Change:** Added Section 2.11 "Coupled-Mode BPU Signal Processing" with a
 complete signal processing order table and key differences from decoupled
-mode. Updated the function-to-signal mapping table (Section 8) to reference
+mode. Updated the function-to-signal mapping table (Section 9) to reference
 Section 2.11.
 
 ### A.9 Kimi: Thread status enum should be documented with state transition diagram
@@ -2112,3 +2292,137 @@ is unnecessarily restrictive for hardware.
 explaining why the FTQ lock makes registered timing safe. Updated the
 summary paragraph to state all four BPU operations in `updatePreDecode()`
 can be registered.
+
+### A.15 DS/GLM-S1/Kimi: `updatePC()` combinational timing budget not quantified
+
+**Issue:** The `updatePC()` combinational interface lacks a quantified timing
+budget for both the BPU prediction path (coupled mode) and the non-BPU
+portions (instruction classification, PC advance, FTQ exit check).
+
+**Validation:** **VALID.** The C++ code at [bac.cc:903-971](file:///home/cp/gem5/src/cpu/o3/bac.cc#L903-L971)
+shows that in coupled mode, `updatePC()` calls `bpu->predict()` directly
+(line 925), which is a combinational call on Fetch's critical path. The
+spec documented `updatePC()` as "combinational within Fetch stage" in
+Section 2.6 and Section 7.2 but did not provide a quantified timing budget.
+The existing Section 5.2 timing budget covered only the decoupled-mode BTB
+scan path, not the `updatePC()` path.
+
+**Change:** Added a "Combinational timing budget for `updatePC()`" table to
+Section 2.6 with per-stage timing decomposition for both coupled and
+decoupled modes. The coupled-mode branch path totals 405–600 ps (may not
+close timing at 3 GHz), while the decoupled-mode path totals 35–70 ps
+(all BPU operations registered). Added a note recommending registered BPU
+prediction for coupled mode if timing cannot be closed.
+
+### A.16 GLM-L1: FSM diagram does not visually distinguish unreachable `Blocked` state
+
+**Issue:** The FSM diagram in Section 4.1 shows `Blocked` as a regular state
+without indicating it is unreachable in the current C++ implementation.
+
+**Validation:** **VALID.** The spec already documents in Section 7.8 that
+`stalls[tid].fetch` and `stalls[tid].bpu` are never set to `true`, making
+`Blocked` unreachable. However, the FSM diagram did not reflect this.
+
+**Change:** Updated the FSM diagram in Section 4.1 to use double-line
+borders (`===========`) for the `Blocked` state and added a footnote
+marking it as "UNREACHABLE in current C++" with a cross-reference to
+Section 7.8. Retained the state in the diagram since hardware
+implementations should support it.
+
+### A.17 GLM-L2: `status_change` flag semantics could be clearer
+
+**Issue:** The `status_change` flag's purpose is not immediately clear from
+the existing documentation.
+
+**Validation:** **PARTIALLY VALID.** The spec already had a detailed
+callout about `status_change` semantics in Section 2.1, but it lacked a
+concise purpose statement at the beginning.
+
+**Change:** Added a summary sentence to the `status_change` callout:
+"Its sole purpose is to gate the call to `updateBACStatus()` at the end of
+`tick()` — if no status changed, the global `Active`/`Inactive` stage
+status does not need re-evaluation."
+
+### A.18 GLM-L3: `bacToFetchDelay` parameter listed but unused
+
+**Issue:** `bacToFetchDelay` is listed in the Design Parameters table but
+is unused, which could confuse hardware designers.
+
+**Validation:** **ALREADY DOCUMENTED.** The spec already marks this
+parameter as "unused — `toFetch` wire is dead code; see Section 7.1" in
+the Design Parameters table (Section 6). The `toFetch` wire dead code is
+fully documented in Section 7.1. No change needed.
+
+### A.19 GLM-L4: `alignToCacheBlock()` utility function not documented
+
+**Issue:** The `alignToCacheBlock()` utility function in `bac.hh` is dead
+code but not documented in the spec.
+
+**Validation:** **VALID.** The `alignToCacheBlock(Addr addr)` method at
+[bac.hh:420-424](file:///home/cp/gem5/src/cpu/o3/bac.hh#L420-L424)
+computes `addr & ~(cacheBlkSize - 1)` but is never called anywhere in the
+codebase. The spec did not mention it.
+
+**Change:** Added Section 7.9 documenting `alignToCacheBlock()` as dead
+code with a hardware recommendation to omit it.
+
+### A.20 GLM-L5: `deactivateThread()` empty method not documented
+
+**Issue:** The `deactivateThread()` method is an empty function in BAC but
+is called from the CPU. This should be documented.
+
+**Validation:** **VALID.** The `deactivateThread(ThreadID tid)` method at
+[bac.hh:182](file:///home/cp/gem5/src/cpu/o3/bac.hh#L182) is an empty
+function (`{}`). It is called from `CPU::deactivateThread()` at
+[cpu.cc:494](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L494) but performs
+no action. The spec did not mention it.
+
+**Change:** Added Section 7.10 documenting `deactivateThread()` as an
+empty method with a hardware recommendation to implement a proper
+deactivation signal that clears thread state.
+
+### A.21 GLM-L6: Priority 2 non-exclusivity not reflected in main priority table
+
+**Issue:** The main priority table in Section 2.2 does not clearly indicate
+that Priority 2 (commit `doneSeqNum`) is non-exclusive.
+
+**Validation:** **VALID.** The spec had a detailed note about Priority 2
+non-exclusivity below the priority table, but the table row itself did not
+annotate this property.
+
+**Change:** Added "**Non-exclusive:** does not return early; falls through
+to lower-priority checks." to Priority 2's Action column in the main
+priority table.
+
+### A.22 Kimi: Missing `updatePC()` combinational interface signal specification
+
+**Issue:** `updatePC()` is described in pseudocode but lacks a formal signal
+bundle definition with widths, directions, and timing like other interfaces.
+
+**Validation:** **VALID.** The spec described `updatePC()` in Section 2.6
+with pseudocode and noted it as "combinational within Fetch stage" in
+Section 7.2, but did not define it as a formal interface with signal
+widths and directions. This is a significant gap for hardware
+implementation since `updatePC()` is the primary interface between Fetch
+and BAC's PC calculation logic.
+
+**Change:** Added Section 3.7 "Fetch ↔ BAC: `updatePC` Combinational
+Interface" with complete request and response signal tables (11 request
+signals, 4 response signals), interface width calculations, coupled vs.
+decoupled mode differences, and timing classification. Updated the
+Function-to-Signal Mapping table (Section 9) to reference Section 3.7.
+
+### A.23 Kimi: No hardware resource usage guidance
+
+**Issue:** The spec lacks hardware resource usage estimates for area and
+gate count planning.
+
+**Validation:** **VALID.** The spec had area/power discussion for the BTB
+scan in Section 2.3 but no dedicated resource usage section covering
+storage, combinational logic, and scaling guidance.
+
+**Change:** Added Section 8 "Hardware Resource Usage Guidance" with four
+subsections: (8.1) Storage Resources (~1.4 KB dominated by FTQ),
+(8.2) Combinational Logic Resources (~1,900–2,100 gates excluding BPU),
+(8.3) BPU Resources (~53 KB external to BAC), and (8.4) Design Scaling
+Guidance with parameter-specific recommendations.

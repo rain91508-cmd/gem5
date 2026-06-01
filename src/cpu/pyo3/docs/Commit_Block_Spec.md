@@ -292,6 +292,30 @@ the start of `commit()` (before `commitInsts()`). The priority order is:
 Trap and TC squashes are mutually exclusive within a thread (asserted in gem5).
 IEW squashes are processed independently after the above three.
 
+**Interrupt vs. fault priority:** Interrupts and faults interact through the
+commit loop's execution order, not through the squash priority chain above.
+The interrupt check occurs at the **top** of each `commitInsts()` loop
+iteration (before the ROB head is read), while fault detection occurs
+**inside** `commitHead()` (after the ROB head is read). This means:
+
+- If an interrupt is pending and `canHandleInterrupts == true` and
+  `cpu->instList.empty()`, the interrupt is processed **before** any
+  instruction at the ROB head is examined. The interrupt takes the
+  `TrapPending` path, preventing any further commits this cycle.
+- If an interrupt is pending but the conditions are not met (instructions
+  still in flight or delayed-commit microop at head), the instruction at
+  the ROB head is processed normally. If that instruction has a fault, the
+  fault path executes. The interrupt remains pending and is re-checked on
+  the next iteration/cycle.
+- An interrupt and a fault **cannot** be processed in the same cycle —
+  the interrupt check at the top of the loop either handles the interrupt
+  (setting `TrapPending`, which prevents further commits) or defers it,
+  allowing the fault path to execute on the current head instruction.
+
+This priority ordering (interrupt first, then fault) ensures that pending
+interrupts are serviced as soon as the pipeline is quiescent, without
+allowing a faulting instruction to delay interrupt handling.
+
 #### 2.4.1 Trap Squash
 
 When `trapSquash[tid]` is set (by `processTrapEvent`, fired `trapLatency`
@@ -365,6 +389,26 @@ The `squashAll(tid)` helper performs the common squash operations:
 4. Sets `doneSeqNum`, `squash = true`, `robSquashing = true` on backward bus.
 5. Clears `mispredictInst` and `squashInst` (set by caller if needed).
 6. Sets `pc` to the current commit PC.
+
+**`rob_empty` vs `rob_head_seqnum` during drain:** When the pipeline is
+draining (Section 2.3.3 step 14), the ROB may become empty after the last
+instruction commits. In this state, `rob->readHeadInst(tid)` is invalid
+(there is no head instruction), so `squashAll()` uses
+`lastCommitedSeqNum[tid]` as the fallback squash boundary. This is correct
+because `lastCommitedSeqNum[tid]` was updated to the last committed
+instruction's seqNum in the same cycle (Section 2.3.3 step 12), and the
+drain's `squashAfter()` call occurs after the commit. The
+`bc_rob_empty[tid]` signal (Section 2.7) is asserted when the ROB empties
+during drain, which signals Rename to exit `SerializeStall` if it was
+waiting for the ROB to drain. The drain sequence is:
+
+1. Last instruction commits → `lastCommitedSeqNum[tid]` updated.
+2. `drainPending` check triggers `squashAfter(tid, head_inst)`.
+3. `commitStatus[tid] = SquashAfterPending`.
+4. Next cycle: `squashFromSquashAfter()` calls `squashAll()`, which uses
+   `lastCommitedSeqNum[tid]` (ROB is now empty).
+5. `bc_rob_empty[tid]` asserts (four-way conjunction satisfied).
+6. Rename exits `SerializeStall` (if applicable).
 
 gem5 source: [commit.cc:503-535](file:///home/cp/gem5/src/cpu/o3/commit.cc#L503-L535).
 
@@ -628,7 +672,9 @@ a single cycle. Only one thread commits per cycle; the other threads wait.
 **Thread eligibility:** A thread can commit only if its status is `Running`,
 `Idle`, or `FetchTrapPending` and its ROB head is ready (`rob->isHeadReady(tid)`
 returns true). Threads in `ROBSquashing`, `TrapPending`, or `SquashAfterPending`
-states are ineligible.
+states are ineligible. Note: `FetchTrapPending` is dead code in gem5 (never
+entered — see Section 5.1), so in practice only `Running` and `Idle` threads
+are eligible.
 
 **Arbitration priority order** (within `getCommittingThread()`):
 
@@ -868,6 +914,53 @@ On `startupStage()`, Commit broadcasts initial ROB state to earlier stages:
 correct ROB occupancy information from cycle 0
 ([commit.cc:287-304](file:///home/cp/gem5/src/cpu/o3/commit.cc#L287-L304)).
 
+### 2.14 Hardware Reset / Initialization Sequence
+
+On hardware reset (power-on or warm reset), all Commit state variables must
+be initialized to their reset values. The C++ constructor at
+[commit.cc:136-151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L136-L151)
+and `clearStates()` at [commit.cc:307-325](file:///home/cp/gem5/src/cpu/o3/commit.cc#L307-L325)
+define the initialization values:
+
+| Variable | Reset Value | Notes |
+|----------|-------------|-------|
+| `commitStatus[tid]` | `Idle` | All threads start idle ([commit.cc:137](file:///home/cp/gem5/src/cpu/o3/commit.cc#L137)) |
+| `changedROBNumEntries[tid]` | `false` | No ROB changes yet ([commit.cc:138](file:///home/cp/gem5/src/cpu/o3/commit.cc#L138)) |
+| `trapSquash[tid]` | `false` | No trap squash pending ([commit.cc:139](file:///home/cp/gem5/src/cpu/o3/commit.cc#L139)) |
+| `tcSquash[tid]` | `false` | No TC squash pending ([commit.cc:140](file:///home/cp/gem5/src/cpu/o3/commit.cc#L140)) |
+| `squashAfterInst[tid]` | `NULL` | No buffered squashAfter ([commit.cc:141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L141)) |
+| `pc[tid]` | ISA-specific reset PC | From `params.isa[0]->newPCState()` ([commit.cc:142](file:///home/cp/gem5/src/cpu/o3/commit.cc#L142)) |
+| `youngestSeqNum[tid]` | `0` | No instructions in ROB ([commit.cc:143](file:///home/cp/gem5/src/cpu/o3/commit.cc#L143)) |
+| `lastCommitedSeqNum[tid]` | `0` | No committed instructions ([commit.cc:144](file:///home/cp/gem5/src/cpu/o3/commit.cc#L144)) |
+| `trapInFlight[tid]` | `false` | No trap in flight ([commit.cc:145](file:///home/cp/gem5/src/cpu/o3/commit.cc#L145)) |
+| `committedStores[tid]` | `false` | No stores committed ([commit.cc:146](file:///home/cp/gem5/src/cpu/o3/commit.cc#L146)) |
+| `checkEmptyROB[tid]` | `false` | No empty ROB check pending ([commit.cc:147](file:///home/cp/gem5/src/cpu/o3/commit.cc#L147)) |
+| `interrupt` | `NoFault` | No interrupt pending ([commit.cc:152](file:///home/cp/gem5/src/cpu/o3/commit.cc#L152)) |
+| `canHandleInterrupts` | `true` | Interrupts enabled by default ([commit.cc:117](file:///home/cp/gem5/src/cpu/o3/commit.cc#L117)) |
+| `avoidQuiesceLiveLock` | `false` | No prior interrupt pending ([commit.cc:118](file:///home/cp/gem5/src/cpu/o3/commit.cc#L118)) |
+| `drainPending` | `false` | No drain requested ([commit.cc:114](file:///home/cp/gem5/src/cpu/o3/commit.cc#L114)) |
+| `drainImminent` | `false` | No drain imminent ([commit.cc:115](file:///home/cp/gem5/src/cpu/o3/commit.cc#L115)) |
+| `wroteToTimeBuffer` | `false` | No backward bus write yet |
+| `_status` (overall) | `Active` | Commit starts active ([commit.cc:126](file:///home/cp/gem5/src/cpu/o3/commit.cc#L126)) |
+| `_nextStatus` | `Inactive` | Will be updated on first tick ([commit.cc:127](file:///home/cp/gem5/src/cpu/o3/commit.cc#L127)) |
+| `htmStarts[tid]` / `htmStops[tid]` | `0` | No HTM transaction nesting |
+
+**Reset sequence in hardware:**
+1. Assert hardware reset signal (synchronous or asynchronous).
+2. All registers above take their reset values on the next rising clock edge.
+3. The ROB is emptied (head = tail = 0 for all threads).
+4. The `freeingInProgress` FIFO is cleared for all threads.
+5. On the first cycle after reset deassertion, `startupStage()` broadcasts
+   initial ROB state (`usedROB`, `freeROBEntries`, `emptyROB`) to earlier
+   stages via the backward bus (Section 2.13).
+
+**Thread removal (`clearStates`):** When a thread is removed (e.g., on
+context switch), `clearStates(tid)` at [commit.cc:307-325](file:///home/cp/gem5/src/cpu/o3/commit.cc#L307-L325)
+resets all per-thread state for that thread and clears its backward bus
+entries across all TimeBuffer slots. In hardware, this is equivalent to
+resetting the per-thread registers listed above and asserting the backward
+bus clear for the removed thread's slot.
+
 ---
 
 ## 3. Interfaces
@@ -889,6 +982,7 @@ this block spec are missing or have incorrect dimensions in the top-level spec
 | `cmt_fip_write_valid` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
 | `cmt_fip_write_phys_reg` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
 | `cmt_fip_write_thread` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
+| `bc_squash_inst` | 3.5.1 | 3.2.1 (Fetch) | **Semantic mismatch:** Top-level spec describes `bc_squash_inst` as "Instruction causing non-mispredict squash" (implying it is NULL for branch mispredicts), but the C++ code at [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) sets it for **all** IEW-originated squashes including branch mispredicts. The block spec's description (Section 3.5.1) is correct; the top-level spec's description needs updating. |
 
 ### 3.1 IEW → Commit Forward Bus: `iew_to_commit`
 
@@ -1053,7 +1147,7 @@ Section 4 for timing rationale.
 | `branchTarget` | PCWidth | Actual target address of the branch |
 | `isUnconditional` | 1 | Branch is unconditional (always taken) |
 
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. **Note:** The top-level spec (Section 3.2.1) describes this signal as "Instruction causing non-mispredict squash," implying it is NULL for branch mispredicts. This is **incorrect** — the C++ code sets `squashInst` for all IEW-originated squashes, including branch mispredicts. For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
 
 **`bc_squash_inst` field subset (SquashInfoWidth):**
 
@@ -1130,7 +1224,13 @@ sequence, with timing phase annotations:
    is pending.
 1. **[Combinational] Squash check**: Check `trapSquash`, `tcSquash`,
    `SquashAfterPending`, and `fromIEW->squash` for all active threads.
-   Processed in priority order: trap > TC > SquashAfter > IEW.
+   Processed in priority order: trap > TC > SquashAfter > IEW. Count
+   `num_squashing_threads` (threads in `ROBSquashing` state after squash
+   processing). If `num_squashing_threads == numThreads`, skip steps 2–3
+   (all threads are squashing — no commit or ROB insertion possible this
+   cycle). This matches the C++ guard at
+   [commit.cc:858-864](file:///home/cp/gem5/src/cpu/o3/commit.cc#L858-L864):
+   `if (num_squashing_threads != numThreads) { getInsts(); commitInsts(); }`.
 2. **[Registered] ROB squash continue**: For threads in `ROBSquashing` state,
    call `rob->doSquash(tid)` and broadcast `robSquashing`.
 3. **[Sequential] commitInsts**: Loop up to `commitWidth` times:
@@ -1327,7 +1427,71 @@ redirect                                                             └──�
 - The `bc_non_spec_seqnum` guard requires `!hasStoresToWB(tid)` — non-speculative
   instructions cannot be scheduled until all prior stores complete.
 
-### 4.4 freeList Drain Timing
+### 4.4 WB→ROB `canCommit` Visibility Timing
+
+When an instruction completes execution in IEW, its `canCommit` flag must be
+set in the ROB entry before Commit can retire it. The timing depends on the
+writeback-to-ROB update path:
+
+**gem5 behavior:** IEW writes completion information to the `iewQueue`
+TimeBuffer. Commit reads this buffer in `markCompletedInsts()` at
+[commit.cc:1327-1345](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1327-L1345)
+and calls `setCanCommit()` on the ROB entry. The total latency from
+writeback to `canCommit` visibility is `iewToCommitDelay + 1` cycles
+(TimeBuffer pipeline latency).
+
+**This spec (WB→ROB direct update):** Writeback results are written directly
+into the ROB via the `wb_rob_update_set_can_commit` signal (Section 3.3.22
+of the top-level spec; see also Section 7.5). The latency from writeback
+completion to `canCommit` visibility in the ROB is:
+
+| Path | Latency | Description |
+|------|---------|-------------|
+| IEW writeback → ROB `canCommit` set | 1 cycle (registered) | WB writes `canCommit` to ROB SRAM at end of cycle N; Commit reads it at the start of cycle N+1 |
+| IEW writeback → Commit sees `isHeadReady` | 1 cycle | Same as above — `isHeadReady` reads `canCommit` from the ROB entry |
+
+A hardware implementation with combinational WB→ROB update (same-cycle
+`canCommit` assertion) could reduce this to 0 cycles, but this requires
+the ROB SRAM to support a same-cycle write-then-read on the `canCommit`
+bit, which may not be feasible for large ROBs. The recommended default is
+1-cycle registered latency.
+
+### 4.5 ROB Insertion → Commit Eligibility Timing
+
+An instruction must traverse the entire pipeline from Rename to Commit before
+it can be retired. The minimum latency from ROB insertion to commit eligibility
+depends on the pipeline depth:
+
+| Stage Transition | Latency | Parameter |
+|------------------|---------|-----------|
+| Rename → ROB insertion | `renameToROBDelay` cycles | `params.renameToROBDelay` |
+| ROB insertion → IQ dispatch | 0 cycles (same cycle) | — |
+| IQ dispatch → Issue | Variable (dependency-limited) | — |
+| Issue → Writeback | FU latency (1–many cycles) | `params.FU_latency[opClass]` |
+| Writeback → `canCommit` visible | 1 cycle (registered) | See Section 4.4 |
+| `canCommit` visible → Commit retires | 0–1 cycles | Commit reads head same cycle |
+
+**Minimum commit latency (best case):** An instruction that is immediately
+ready to issue (no dependencies), executes on a 1-cycle FU, and is at the
+ROB head with no older instructions ahead of it, can be committed in
+`renameToROBDelay + 1 (FU) + 1 (canCommit) = renameToROBDelay + 2` cycles
+after Rename inserts it into the ROB. With the default `renameToROBDelay = 1`,
+this is 3 cycles.
+
+**Typical commit latency:** Most instructions wait in the IQ for operand
+readiness and may not be at the ROB head when they complete. The commit
+latency is dominated by the dependency chain and ROB head advancement,
+not the pipeline depth.
+
+**Hardware implication:** The `renameToROBDelay` pipeline register between
+Rename and the ROB means that an instruction inserted by Rename in cycle N
+appears in the ROB at the start of cycle N + `renameToROBDelay`. Commit
+cannot see this instruction until it reaches the ROB head and has
+`canCommit` set. This delay is unavoidable and must be accounted for in
+the `emptyROB` / `checkEmptyROB` logic — a newly-inserted instruction
+does not affect `rob->isEmpty()` until it arrives in the ROB.
+
+### 4.6 freeList Drain Timing
 
 When `!squash_in_progress[tid]`:
 - Drain from the `freeingInProgress` buffer using the vectorized
@@ -1377,8 +1541,8 @@ When `!squash_in_progress[tid]`:
                          calls squashAll, sets ROBSquashing)
 
                    +---------------------+
-                   | FetchTrapPending    | (exiting threads only)
-                   +---------------------+
+                   | FetchTrapPending    | (DEAD CODE — never entered
+                   +---------------------+  in gem5; omit in hardware)
 ```
 
 #### State Descriptions
@@ -1389,7 +1553,7 @@ When `!squash_in_progress[tid]`:
 | **Idle** | Initial/reset state. Transitions to `Running` when an ROB squash completes. The commit loop breaks when ROB head is not ready without changing `commitStatus` — the `Idle`/`Running` distinction is primarily used for statistics tracking (the per-cycle status counter at [commit.cc:76-93](file:///home/cp/gem5/src/cpu/o3/commit.cc#L76-L93) records cycles in each state). Functionally, `Idle` and `Running` are equivalent — both allow commit attempts; the difference is only in which stat counter is incremented. | `Idle` at [commit.hh:107](file:///home/cp/gem5/src/cpu/o3/commit.hh#L107) |
 | **ROBSquashing** | ROB is actively squashing younger instructions. No commits allowed. Transitions to Running when `rob->isDoneSquashing(tid)` returns true. During this state, `rob->doSquash(tid)` is called each cycle and `robSquashing` is broadcast. | `ROBSquashing` at [commit.cc:615-626](file:///home/cp/gem5/src/cpu/o3/commit.cc#L615-L626) |
 | **TrapPending** | A trap is being processed. The pipeline is squashed. Commit waits for the trap event to fire (after `trapLatency` cycles). Transitions back via `processTrapEvent()` which sets `trapSquash`. | `TrapPending` at [commit.hh:109](file:///home/cp/gem5/src/cpu/o3/commit.hh#L109) |
-| **FetchTrapPending** | Similar to TrapPending but for fetch-originated traps. Used for exiting threads. | `FetchTrapPending` at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) |
+| **FetchTrapPending** | **Dead code in gem5.** This state is declared in the `ThreadStatus` enum at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) and appears in eligibility checks (`== FetchTrapPending` at [commit.cc:433,1442,1465,1484,1511](file:///home/cp/gem5/src/cpu/o3/commit.cc#L433)), but **no code ever transitions a thread to this state** — there is no `commitStatus[tid] = FetchTrapPending` assignment anywhere in the gem5 codebase. It was likely intended for fetch-originated traps on exiting threads but was never implemented. A hardware implementation should **omit** this state entirely. Threads that are exiting use the `TrapPending` → `ROBSquashing` → `Running` path instead (with `cpu->isThreadExiting(tid)` checked during trap squash processing at [commit.cc:771-772](file:///home/cp/gem5/src/cpu/o3/commit.cc#L771-L772)). | `FetchTrapPending` at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) |
 | **SquashAfterPending** | Phase 1 of squashAfter. The squash-triggering instruction has committed but younger instructions have not been squashed yet. Transitions to `ROBSquashing` on the next cycle when `squashFromSquashAfter()` is called. | `SquashAfterPending` at [commit.hh:111](file:///home/cp/gem5/src/cpu/o3/commit.hh#L111) |
 
 #### Transition Rules
@@ -1399,13 +1563,13 @@ When `!squash_in_progress[tid]`:
 | Idle → Running | ROB squash completes (`rob->isDoneSquashing(tid)` returns true in `tick()` — [commit.cc:617-618](file:///home/cp/gem5/src/cpu/o3/commit.cc#L617-L618)) |
 | Running → ROBSquashing | IEW squash (`fromIEW->squash[tid]`), trap squash, TC squash, or squashFromSquashAfter |
 | Running → TrapPending | Fault handled on committing instruction |
-| Running → FetchTrapPending | Thread is exiting and a fetch-originated trap is generated (`cpu->isThreadExiting(tid)` and `generateTrapEvent()` called at [commit.cc:546-548](file:///home/cp/gem5/src/cpu/o3/commit.cc#L546-L548)). The thread is marked as exiting before the trap event fires. |
+| Running → FetchTrapPending | **Dead transition — never taken in gem5.** No code assigns `commitStatus[tid] = FetchTrapPending`. The original spec referenced [commit.cc:546-548](file:///home/cp/gem5/src/cpu/o3/commit.cc#L546-L548), but those lines are inside `squashFromTrap()` which sets `ROBSquashing`, not `FetchTrapPending`. A hardware implementation should omit this state and transition entirely. |
 | Running → SquashAfterPending | `squashAfter()` called during `commitInsts()` |
 | SquashAfterPending → ROBSquashing | Phase 2 executes at start of next cycle |
 | ROBSquashing → Running | `rob->isDoneSquashing(tid)` returns true |
 | ROBSquashing → Idle | `rob->isDoneSquashing(tid)` returns true and ROB is empty (transition to idle tracking for statistics) |
 | TrapPending → ROBSquashing | `processTrapEvent()` fires, setting `trapSquash[tid]` |
-| FetchTrapPending → ROBSquashing | Same as TrapPending — `processTrapEvent()` fires for the fetch-originated trap, setting `trapSquash[tid]`. After `ROBSquashing` completes, transitions to `Running` (or `Idle` if the thread has finished exiting). |
+| FetchTrapPending → ROBSquashing | **Dead transition — never taken.** Would occur via `processTrapEvent()` if the state were ever entered, but it never is. |
 
 ### 5.2 ROB Changed Entries / emptyROB Gating
 
@@ -1710,3 +1874,191 @@ from the state variables table.
 table (Section 2.11) with full description: flip-flop behavior, set/clear
 timing, role in `emptyROB` conjunction, and note that it is internal to
 Commit (not an interface signal).
+
+### Second-Round Review Issues
+
+#### COMMIT-S5 (SIGNIFICANT): `FetchTrapPending` state is dead code in gem5
+
+**Issue (GLM S1):** The `FetchTrapPending` state transition references wrong
+C++ lines; the state is dead code in gem5 — no code ever assigns
+`commitStatus[tid] = FetchTrapPending`.
+
+**C++ Validation:** Confirmed. Searching the entire gem5 O3 codebase for
+`FetchTrapPending` yields only `== FetchTrapPending` comparisons (5
+occurrences in commit.cc at lines 433, 1442, 1465, 1484, 1511) and the enum
+declaration at commit.hh:110. There is zero `= FetchTrapPending` assignment.
+The state appears only in thread eligibility checks within
+`getCommittingThread()` and `updateStatus()`. It was likely intended for
+fetch-originated traps on exiting threads but was never implemented.
+
+**Validated:** Yes. Dead code confirmed.
+
+**Change:** Updated Section 5.1 state description to mark `FetchTrapPending`
+as dead code with explanation. Updated the state machine diagram to label it
+"DEAD CODE — never entered in gem5; omit in hardware." Updated the transition
+table to mark both `Running → FetchTrapPending` and
+`FetchTrapPending → ROBSquashing` as dead transitions. Added note in
+Section 2.8 thread eligibility that `FetchTrapPending` is never entered.
+
+#### COMMIT-S6 (SIGNIFICANT): Missing `num_squashing_threads` gate on `commitInsts()`
+
+**Issue (GLM S2):** The C++ code skips `commitInsts()` when all threads are
+squashing, but the spec's Section 4.1 per-cycle behavior does not document
+this gate.
+
+**C++ Validation:** Confirmed. At [commit.cc:858-864](file:///home/cp/gem5/src/cpu/o3/commit.cc#L858-L864):
+```cpp
+if (num_squashing_threads != numThreads) {
+    getInsts();
+    commitInsts();
+}
+```
+When all threads are in `ROBSquashing` state, both ROB insertion and commit
+are skipped entirely. This is an optimization — if every thread is squashing,
+there is no useful work for commit to do.
+
+**Validated:** Yes. The gate is present in the C++ code and was missing from
+the spec.
+
+**Change:** Updated Section 4.1 step 1 to include the `num_squashing_threads`
+count and the gate condition. When `num_squashing_threads == numThreads`,
+steps 2–3 (ROB insertion and commit) are skipped.
+
+#### COMMIT-S7 (SIGNIFICANT): `bc_squash_inst` semantic mismatch with top-level spec
+
+**Issue (GLM S3):** The top-level spec (Section 3.2.1) describes
+`bc_squash_inst` as "Instruction causing non-mispredict squash," implying it
+is NULL for branch mispredicts. The C++ code sets `squashInst` for **all**
+IEW-originated squashes, including branch mispredicts.
+
+**C++ Validation:** Confirmed. At [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836):
+```cpp
+toIEW->commitInfo[tid].squashInst = rob->findInst(tid, squashed_inst);
+```
+This line executes unconditionally for all IEW-originated squashes, including
+branch mispredicts. The `mispredictInst` is set separately (only for branch
+mispredicts at line 831-832), but `squashInst` is always set. The block spec's
+existing description (Section 3.5.1) was already correct; the top-level spec's
+description is wrong.
+
+**Validated:** Yes. Semantic mismatch confirmed.
+
+**Change:** Added `bc_squash_inst` to the top-level spec signal consistency
+note table (Section 3) documenting the semantic mismatch. Enhanced the signal
+description in Section 3.5.1 with a note explaining the discrepancy and
+clarifying that for branch mispredicts, both `bc_mispredict_inst` and
+`bc_squash_inst` are non-NULL.
+
+#### COMMIT-S8 (SIGNIFICANT): Missing timing spec for WB→ROB `canCommit` visibility
+
+**Issue (GLM S4):** The spec does not document the latency from writeback
+completion to `canCommit` flag visibility in the ROB, which is critical for
+hardware timing analysis.
+
+**C++ Validation:** In gem5, `markCompletedInsts()` at
+[commit.cc:1327-1345](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1327-L1345)
+reads from the `iewQueue` TimeBuffer and calls `setCanCommit()`. The latency
+is `iewToCommitDelay + 1` cycles. In this spec's WB→ROB direct update model,
+the latency is 1 cycle (registered write).
+
+**Validated:** Yes. The timing was not documented.
+
+**Change:** Added Section 4.4 (WB→ROB `canCommit` Visibility Timing) with a
+latency table comparing gem5 behavior vs. this spec's direct update model,
+and a note on combinational vs. registered update tradeoffs.
+
+#### COMMIT-S9 (SIGNIFICANT): Missing timing spec for ROB insertion → commit eligibility
+
+**Issue (GLM S5):** The spec does not document the minimum latency from ROB
+insertion to commit eligibility, which is needed for pipeline timing analysis.
+
+**C++ Validation:** The pipeline depth from Rename to Commit involves
+`renameToROBDelay` cycles for ROB insertion, variable IQ wait time, FU
+latency, and 1 cycle for `canCommit` visibility. The minimum is
+`renameToROBDelay + 2` cycles.
+
+**Validated:** Yes. The timing was not documented.
+
+**Change:** Added Section 4.5 (ROB Insertion → Commit Eligibility Timing)
+with a stage-by-stage latency table, minimum/typical commit latency
+calculations, and hardware implications for the `emptyROB` logic.
+
+#### COMMIT-S10 (SIGNIFICANT): Missing hardware reset/initialization sequence
+
+**Issue (GLM S6):** The spec lacks a hardware reset sequence documenting the
+initial values of all state variables.
+
+**C++ Validation:** The C++ constructor at
+[commit.cc:136-151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L136-L151)
+and `clearStates()` at
+[commit.cc:307-325](file:///home/cp/gem5/src/cpu/o3/commit.cc#L307-L325)
+define all initialization values.
+
+**Validated:** Yes. The reset sequence was not documented.
+
+**Change:** Added Section 2.14 (Hardware Reset / Initialization Sequence)
+with a complete table of all state variables and their reset values, a
+5-step hardware reset sequence, and thread removal (`clearStates`) behavior.
+
+#### COMMIT-M5 (MINOR): Interrupt/fault priority interaction not documented
+
+**Issue (DS review):** Event handling details for interrupt timing and fault
+priority could be expanded — specifically, what happens when both an interrupt
+and a fault are pending.
+
+**C++ Validation:** The interrupt check occurs at the top of the
+`commitInsts()` loop (before ROB head read), while fault detection occurs
+inside `commitHead()` (after ROB head read). If the interrupt is processable,
+it takes the `TrapPending` path and prevents fault processing. If the
+interrupt is deferred, the fault can be processed on the current head
+instruction. They cannot both be processed in the same cycle.
+
+**Validated:** Yes. The priority interaction was implicit but not explicitly
+documented.
+
+**Change:** Added "Interrupt vs. fault priority" subsection in Section 2.4
+with three bullet points explaining the interaction and a summary of the
+priority ordering.
+
+#### COMMIT-M6 (MINOR): `rob_empty` vs `rob_head_seqnum` interaction during drain unclear
+
+**Issue (DS review):** The interaction between `rob_empty` and
+`rob_head_seqnum` during pipeline drain could be clarified — specifically,
+how `lastCommitedSeqNum` is used as a fallback when the ROB is empty.
+
+**C++ Validation:** In `squashAll()` at
+[commit.cc:509-510](file:///home/cp/gem5/src/cpu/o3/commit.cc#L509-L510),
+when the ROB is empty, `lastCommitedSeqNum[tid]` is used as the squash
+boundary instead of `rob->readHeadInst(tid)->seqNum - 1`. During drain, the
+last instruction commits (updating `lastCommitedSeqNum`), then
+`squashAfter()` is called, and on the next cycle `squashAll()` uses the
+fallback value since the ROB is now empty.
+
+**Validated:** Yes. The drain-specific scenario was not explicitly documented.
+
+**Change:** Added "`rob_empty` vs `rob_head_seqnum` during drain" subsection
+in Section 2.4.4 with a 6-step drain sequence explaining how
+`lastCommitedSeqNum` is used as the fallback and how `bc_rob_empty` asserts
+to signal Rename.
+
+#### Issues Found to Be Already Addressed
+
+The following issues from the reviews were found to be already addressed in
+the current spec (from prior review rounds):
+
+| Issue | Reviewer | Status | Location |
+|-------|----------|--------|----------|
+| Missing `emptyROB` four-way conjunction logic | GLM, Kimi | Already documented | Section 2.7 |
+| Missing `committedStores` flag behavior | GLM, Kimi | Already documented | Section 2.5, Section 2.11 |
+| Missing SMT commit arbitration signals | GLM | Already documented | Section 3.7 |
+| Missing `checkEmptyROB` logic | Kimi | Already documented | Section 2.7 |
+| Missing store writeback timing | GLM | Already documented | Section 4.3 |
+| `cmt_map_set_req_valid` dimension wrong in top-level spec | GLM S7 | Already fixed in block spec | Section 3.3.1; top-level spec gap noted in consistency table |
+| Incomplete signal definitions | GLM, Kimi | Already extensive | Section 3 (all interfaces) |
+
+#### Issues Found to Be Invalid
+
+| Issue | Reviewer | Assessment |
+|-------|----------|------------|
+| Missing detailed signal definitions (widths, directions, names) | GLM | **Invalid** — Section 3 already provides widths, directions, and names for all interface signals. The remaining gaps are in the top-level spec, not this block spec. |
+| Missing timing constraints/latencies | GLM, Kimi | **Partially invalid** — Section 4 already provides substantial timing information (Sections 4.1–4.3, 4.6). The specific gaps (WB→ROB, ROB insertion→commit) are addressed as COMMIT-S8 and COMMIT-S9 above. |

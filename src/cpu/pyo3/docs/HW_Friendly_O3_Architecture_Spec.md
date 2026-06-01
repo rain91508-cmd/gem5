@@ -1194,25 +1194,27 @@ in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if tim
 ##### IEW → IQ (insert / commit / wake)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `iq_insert_valid` | 1 | Insert instruction into IQ |
-| `iq_insert_inst` | DynInstWidth | Instruction to insert |
-| `iq_insert_qualifier` | 2 | Insert type qualifier: `00` = normal speculative, `01` = non-speculative, `10` = barrier (implies non-speculative + MemDepUnit barrier insertion). `11` = reserved. See note below on encoding rationale. |
-| `iq_wakeup_valid` | 1 | Wake up dependents |
-| `iq_wakeup_inst` | DynInstWidth | Completed (producer) instruction |
+| `iq_insert_valid[MaxWidth]` | MaxWidth | Per-slot insert valid. Up to MaxWidth instructions may be inserted per cycle. |
+| `iq_insert_inst[MaxWidth]` | DynInstWidth each | Per-slot instruction payload (see Section 3.4.7 for fields) |
+| `iq_insert_qualifier[MaxWidth]` | 2 each | Per-slot insert type qualifier: `00` = normal speculative, `01` = non-speculative, `10` = barrier (implies non-speculative + MemDepUnit barrier insertion). `11` = reserved. See note below on encoding rationale. |
+| `iq_insert_size` | log2(MaxWidth+1) | Number of valid insert slots this cycle. **Optional** — derivable as `popcount(iq_insert_valid[])`. |
+| `iq_wakeup_valid[MaxWidth]` | MaxWidth | Per-slot wakeup valid. Up to MaxWidth producers may complete per cycle. |
+| `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | Per-slot completed (producer) instruction (see Section 3.4.8 for fields) |
 | `iq_commit_seqnum` | SeqNumWidth | Commit all instructions up to this seqNum (general commit notification; maps to gem5 `IQ::commit(seqNum, tid)`) |
 | `iq_commit_thread` | ThreadIdWidth | Thread to commit for |
 | `iq_non_spec_seqnum` | SeqNumWidth | Non-speculative instruction scheduling trigger (maps to gem5 `CommitComm.nonSpecSeqNum`; when set, the IQ may schedule the instruction at this seqNum that was previously held as non-speculative) |
 | `iq_non_spec_thread` | ThreadIdWidth | Thread for non-speculative scheduling |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | `SerializeAfter` instruction is in-flight but not yet committed. **Produced by Commit, consumed by IQ.** IQ must hold younger instructions until this signal is deasserted. See Section 2.5 HW Implementation Note on `SerializeAfter`. Also defined in the backward control bus (Section 3.2.1). |
 
 ##### IQ → IEW (response / issue / status)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `iq_insert_ack` | 1 | Insertion acknowledged |
+| `iq_insert_ack[MaxWidth]` | MaxWidth | Per-slot insertion acknowledged (1 bit per slot) |
 | `iq_insert_full` | 1 | IQ is full (insertion rejected) |
 | `iq_issue_valid[MaxWidth]` | MaxWidth | Instructions issued this cycle |
 | `iq_issue_insts[MaxWidth]` | DynInstWidth | Issued instructions |
 | `iq_issue_size` | log2(MaxWidth+1) | Number of issued instructions. **Optional** — derivable as `popcount(iq_issue_valid[])`. |
-| `iq_wake_count` | log2(MaxWidth+1) | Number of dependents woken |
+| `iq_wake_count` | log2(IQSize+1) | Number of dependents woken |
 | `iq_free_entries` | log2(IQSize+1) | Available IQ entries |
 | `iq_has_ready` | 1 | Has at least one ready instruction |
 | `iq_deferred_mem_valid` | 1 | Deferred memory instruction ready |
@@ -1383,19 +1385,19 @@ This section is the authoritative top-level reference for the FUPool interface. 
 | `fu_alloc_no_capable` | 1 | Combinational | No FU in the pool provides this capability (gem5: `NoCapableFU = -2` at [fu_pool.hh:156](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L156)) |
 | `fu_alloc_busy` | 1 | Combinational | FU exists but all are busy (gem5: `NoFreeFU = -1` at [fu_pool.hh:163](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L163)) |
 | `fu_op_latency` | LatencyWidth | Combinational | Operation latency for allocated FU (`maxOpLatencies[opClass]`, pool-level maximum). Valid when allocation succeeds. |
-| `fu_op_pipelined` | 1 | Combinational | Pool-level pipelined flag for the op class (`pipelined[opClass]`). `true` only if all FUs for this op class are pipelined; `false` if any FU is non-pipelined. The IQ uses this flag to determine `fu_complete_free_fu` semantics. See FUPool block spec Section 2.8. |
+| `fu_alloc_fu_pipelined` | 1 | Combinational | Per-FU pipelined flag for the allocated FU (`capabilityMatrix[fu_idx][opClass].pipelined`). Valid when allocation succeeds. The IQ uses this flag to determine whether to free the FU at issue time (pipelined) or at completion time (non-pipelined). This is a per-FU flag, not the pool-level `pipelined[opClass]` summary, allowing correct treatment of pipelined FUs in mixed pools. See FUPool block spec Sections 2.4 and 2.8. |
 | `fu_complete_valid` | 1 | Combinational (same cycle as counter→0) | FU operation completed (latency counter reached 0) |
 | `fu_complete_fu_idx` | FUIdxWidth | Combinational | Index of completed FU |
 | `fu_complete_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]` loaded at allocation) |
-| `fu_complete_free_fu` | 1 | Combinational | `1` = pool-level non-pipelined op class, FUPool frees the FU implicitly on completion; `0` = pool-level pipelined op class, FU was already freed at issue via `fu_free_req_valid`. Derived from pool-level `pipelined[opClass]`, not the per-FU pipelined property. See FUPool block spec Sections 2.8 and 3.5. |
+| `fu_complete_free_fu` | 1 | Combinational | **Indicative signal** (not a command): `1` = this FU is non-pipelined (per-FU flag from `completionPipelined[fu_idx]`), and the FUPool is freeing it now as part of the completion process — the IQ must **not** issue a separate `fu_free_req_valid`; `0` = this FU is pipelined (per-FU flag), and was already freed at issue time via `fu_free_req_valid` — no additional free action is needed. Derived from per-FU `completionPipelined[fu_idx]` (stored at allocation time from `fu_alloc_fu_pipelined`), not the pool-level `pipelined[opClass]`. See FUPool block spec Sections 2.8 and 3.5. |
 
 > **Note on `fu_alloc_no_need` removal:** The `NoNeedFU` condition (`opClass == No_OpClass`) is determined by the IQ **before** sending an allocation request — the FUPool never generates this response. The `fu_alloc_no_need` signal from the FUPool→IQ interface has been removed. The IQ skips the FU allocation request entirely for instructions that do not need an FU (e.g., NOPs, register move bypass). See FUPool block spec Sections 2.6 and 3.2.
 
-> **Note on `fu_op_pipelined` (pool-level vs per-FU):** The `fu_op_pipelined` signal returns the **pool-level** `pipelined[opClass]` flag (from `fuPool->isPipelined(opClass)` at [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)), not the per-FU pipelined property. When the pool contains a mix of pipelined and non-pipelined FUs for the same op class, the pool-level flag is conservatively `false`, meaning the IQ treats all FUs for that op class as non-pipelined. This prevents the FU leak that would occur if the IQ freed a pipelined FU at issue but the completion logic expected it to remain busy until completion. See FUPool block spec Sections 2.4 and 2.8.
+> **Note on `fu_alloc_fu_pipelined` (per-FU vs pool-level):** The `fu_alloc_fu_pipelined` signal returns the **per-FU** `capabilityMatrix[fu_idx][opClass].pipelined` flag at allocation time, not the pool-level `pipelined[opClass]` flag (from `fuPool->isPipelined(opClass)` at [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)). This is a hardware improvement over gem5's C++ implementation, which uses the pool-level flag conservatively — when the pool contains a mix of pipelined and non-pipelined FUs for the same op class, the pool-level flag is `false`, causing the IQ to treat all FUs for that op class as non-pipelined. The per-FU flag allows the IQ to correctly free pipelined FUs at issue time even when non-pipelined FUs exist for the same op class, eliminating the throughput penalty for mixed pools. The per-FU flag is stored in `completionPipelined[fu_idx]` at allocation time for use at completion (see `fu_complete_free_fu`). See FUPool block spec Sections 2.4 and 2.8.
 
 > **Note on FU completion timing:** In gem5, `FUCompletion` ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)) is an `Event` scheduled at `curTick() + opLatency - 1` cycles. When it fires, it calls `processFUCompletion()` which places the instruction into the `instsToExecute` list. In hardware, this maps to a **per-FU completion counter** that decrements each cycle. The `fu_complete_valid`/`fu_complete_fu_idx`/`fu_complete_inst_seqnum` signals represent this completion event. For pipelined FUs, a new operation can be issued in the same cycle that the previous one completes; for non-pipelined FUs, the FUPool frees the FU internally on completion (signaled via `fu_complete_free_fu = 1`).
 
-> **Note on `fu_complete_free_fu` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. For **non-pipelined FUs** (`pipelined[opClass] == false`), `freeFU = true` — the FU is freed on completion since it cannot accept new operations until the current one finishes. For **pipelined FUs** (`pipelined[opClass] == true`), `freeFU = false` — the FU was already freed via `freeUnitNextCycle()` at issue time. A hardware implementation must track this distinction: non-pipelined FU completion triggers both `fu_complete_valid` and an implicit FU free (signaled by `fu_complete_free_fu = 1`), while pipelined FU completion only triggers `fu_complete_valid` (the FU was already freed at issue).
+> **Note on `fu_complete_free_fu` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. In hardware, `fu_complete_free_fu` is an **indicative signal** derived from the per-FU `completionPipelined[fu_idx]` register (stored at allocation time from `fu_alloc_fu_pipelined`), not the pool-level `pipelined[opClass]` flag. For **non-pipelined FUs** (`completionPipelined[fu_idx] == false`), `fu_complete_free_fu = 1` — the FUPool is freeing the FU as part of the completion process; the IQ must **not** issue a separate `fu_free_req_valid`. For **pipelined FUs** (`completionPipelined[fu_idx] == true`), `fu_complete_free_fu = 0` — the FU was already freed at issue time via `fu_free_req_valid`; no additional free action is needed. This per-FU derivation replaces gem5's pool-level `pipelined[opClass]` flag, eliminating the conservative treatment of pipelined FUs in mixed pools. See FUPool block spec Sections 2.4, 2.8, and 3.5.
 
 > **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. See FUPool block spec Sections 3.4 and 7.7.
 

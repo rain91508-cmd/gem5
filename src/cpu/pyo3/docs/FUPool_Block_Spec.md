@@ -330,7 +330,7 @@ The gem5 O3 CPU uses a **single global FUPool** shared across all hardware threa
 
 ## 3. Interfaces
 
-All interfaces are defined in the parent spec (Section 3.3.7). This section consolidates and annotates them from the FUPool perspective.
+All interfaces are defined in the parent spec (Section 3.3.7). This section annotates them with FUPool-internal implementation details (data structure sourcing, timing rationale, and behavioral constraints) not present in the top-level spec. For signal definitions (name, width, direction, timing), the parent spec is authoritative; this section focuses on the FUPool's perspective on how each signal is produced or consumed.
 
 ### 3.1 IQ → FUPool: Allocation Request
 
@@ -388,7 +388,7 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section cons
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `fu_squash_valid` | 1 | IQ → FUPool | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. On squash, the FUPool: (1) clears `completionActive[fu_idx]` and `completionCounter[fu_idx]` for all FUs with `completionSeqNum[fu_idx] > fu_squash_seqnum`, cancelling their in-flight completion countdowns; (2) clears `unitBusy[fu_idx]` for those FUs (eager free); (3) flushes the `unitsToBeFreed` list. See Section 3.4 squash behavior pseudocode for details. |
+| `fu_squash_valid` | 1 | IQ → FUPool | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. On squash, the FUPool: (1) clears `completionActive[fu_idx]` and `completionCounter[fu_idx]` for all FUs with `completionSeqNum[fu_idx] > fu_squash_seqnum` and an active counter, eagerly freeing them; (2) clears `unitBusy[fu_idx]` for busy FUs with no active counter but `completionSeqNum[fu_idx] > fu_squash_seqnum` (pipelined/1-cycle FUs of squashed instructions); (3) filters `unitsToBeFreed` to remove eagerly-freed entries while preserving entries for non-squashed FUs. See Section 3.4 squash behavior pseudocode for details. |
 | `fu_squash_seqnum` | `SeqNumWidth` | IQ → FUPool | Combinational | Squash all instructions younger than this sequence number. The FUPool compares this against `completionSeqNum[fu_idx]` for each active FU to determine which FUs to free. |
 
 **Squash behavior (eager-free policy):**
@@ -402,15 +402,22 @@ for fu_idx in 0..numFU-1:
         completionCounter[fu_idx] ← 0
         completionPipelined[fu_idx] ← false
         unitBusy[fu_idx] ← false               // Eager free
-    else if unitBusy[fu_idx] && !completionActive[fu_idx]:
-        // FU is busy but has no active counter (pipelined FU freed at issue,
-        // or 1-cycle op). These FUs were already scheduled for freeing via
-        // freeUnitNextCycle(). They are safe to leave in unitsToBeFreed
-        // since they will be freed at end-of-cycle regardless.
-        pass
+    else if unitBusy[fu_idx] && !completionActive[fu_idx]
+            && completionSeqNum[fu_idx] > fu_squash_seqnum:
+        // FU is busy, has no active counter, and belongs to a squashed
+        // instruction. This is a pipelined/1-cycle FU that was scheduled
+        // for freeing via freeUnitNextCycle(). Eager free: clear
+        // unitBusy directly so the FU is available next cycle.
+        completionPipelined[fu_idx] ← false
+        unitBusy[fu_idx] ← false               // Eager free
 
-unitsToBeFreed ← flush()                        // Clear pending free list
+// Remove entries from unitsToBeFreed for FUs that were eagerly freed
+// (unitBusy already cleared). Preserve entries for non-squashed FUs
+// that still need end-of-cycle freeing via processFreeUnits().
+unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 ```
+
+**Why `filter` instead of `flush`:** A naive `flush()` of `unitsToBeFreed` would discard pending-free entries for non-squashed pipelined/1-cycle FUs that were allocated and freed at issue in the same cycle as the squash. Since those FUs' `unitBusy` flags remain `true` (only `processFreeUnits()` would clear them), flushing the list causes an FU leak — the FU is permanently busy with no mechanism to ever free it. The `filter` preserves entries for FUs that are still busy (non-squashed), while removing entries for eagerly-freed FUs (squashed, `unitBusy` already `false`) to prevent `processFreeUnits()` from asserting on an already-free FU.
 
 **Full squash:** For a full pipeline squash (e.g., branch mispredict where all younger instructions are squashed), `fu_squash_seqnum` is set to the squashing instruction's sequence number, and all FUs with `completionSeqNum > fu_squash_seqnum` are freed. For a complete pipeline flush, `fu_squash_seqnum` can be set to 0 to free all active FUs.
 
@@ -811,9 +818,9 @@ completionPipelined[0..numFU-1] : bool
 6. **Pool-level capability consistency:** `capabilityList[opClass]` must be `1` if and only if at least one FU in `fuPerCapList[opClass]` has the capability. This is set during construction and is immutable.
 
 7. **Squash handling (eager free):** When a pipeline squash occurs (`fu_squash_valid` asserted, Section 3.4), all in-flight FU operations for instructions younger than `fu_squash_seqnum` must be cancelled:
-   - All `completionActive` flags for matching FUs must be cleared.
-   - All `unitBusy` flags for matching FUs must be cleared (eager free).
-   - The `unitsToBeFreed` list must be flushed.
+   - All `completionActive` flags for matching FUs with active counters must be cleared.
+   - All `unitBusy` flags for matching FUs must be cleared (eager free), including pipelined/1-cycle FUs that have no active counter but belong to squashed instructions.
+   - The `unitsToBeFreed` list must be filtered to remove entries for eagerly-freed FUs while preserving entries for non-squashed FUs that still need end-of-cycle freeing. A naive flush of the entire list would cause an FU leak for non-squashed pipelined/1-cycle FUs whose `unitBusy` flags remain `true` with no remaining mechanism to clear them.
    - `fu_complete_valid` must not be asserted for squashed instructions.
    - This is an **eager free** policy that differs from gem5's **lazy free** behavior (see Section 7.7). In gem5, the IQ's `resetState()` at [inst_queue.cc:491-528](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L491) clears IQ-internal state (ready lists, dependency graph) but does **not** directly clear FUPool state. Instead, FUCompletion events for squashed instructions still fire at their scheduled time, and non-pipelined FUs are freed lazily via `freeUnitNextCycle()` when the completion event processes. The eager free policy is more hardware-friendly: it releases FU resources immediately on squash rather than waiting for completion counters to elapse, and avoids the need to track which in-flight operations belong to squashed instructions.
 
@@ -976,3 +983,35 @@ This section documents each review issue, its validation against the C++ O3 sour
 - Section 5.2: Replaced `vector<int>` with `array[FUQueueDepth] of unsigned<FUIdxWidth>`. Added explicit `FUQueueDepth` depth parameter with two approaches (uniform `numFU` recommended, per-op-class alternative). Added depth derivation pseudocode. Updated `idx` and `size` field types to explicit bit widths. Updated `getFU()` operation to specify modulo-`size` circular advance.
 - Section 5.6: Added `fuPerCapList[c].funcUnitsIdx` and `fuPerCapList[c].size` rows to the internal state summary table. Updated `fuPerCapList[c].idx` width from `log2(numFU)` to `ceil(log2(FUQueueDepth))`.
 - Section 6: Added `FUQueueDepth` parameter to the design parameters table.
+
+### GLM S2 (CRITICAL): Squash pseudocode FU leak — `unitsToBeFreed ← flush()` causes FU leak for pipelined/1-cycle FUs
+
+**Issue:** The squash pseudocode's `unitsToBeFreed ← flush()` clears the entire pending free list. Pipelined/1-cycle FUs allocated in the same cycle as the squash have entries in this list (added by `freeUnitNextCycle()` at issue time). Flushing the list discards these entries, but the FUs' `unitBusy` flags remain `true` because only `processFreeUnits()` clears them. Since the entries are gone, `processFreeUnits()` never clears these flags, causing a permanent FU leak. Additionally, the `else if` branch for busy FUs with no active counter did not check `completionSeqNum > fu_squash_seqnum`, so squashed pipelined/1-cycle FUs were not eagerly freed.
+
+**Validation:** VALIDATED. The C++ source confirms that gem5 does not have an explicit FUPool squash — it uses lazy free via `FUCompletion` events ([inst_queue.cc:206-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L206)). The hardware eager-free approach is a design addition, and the pseudocode bug is specific to the hardware spec. The bug manifests in two scenarios: (1) a non-squashed pipelined FU allocated and freed at issue in the same cycle as the squash — its `unitsToBeFreed` entry is flushed while `unitBusy` remains true; (2) a squashed pipelined FU in the same situation — the `else if` branch's `pass` leaves `unitBusy` true, and the subsequent flush removes the entry that would have cleared it. Both scenarios result in a permanently leaked FU.
+
+**Changes made:**
+- Section 3.4 squash pseudocode: Added `completionSeqNum[fu_idx] > fu_squash_seqnum` check to the `else if` branch, so squashed pipelined/1-cycle FUs are eagerly freed (clear `unitBusy`). Replaced `unitsToBeFreed ← flush()` with `unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])`, which preserves entries for non-squashed FUs (still busy) while removing entries for eagerly-freed FUs (unitBusy already cleared). Added "Why `filter` instead of `flush`" explanation paragraph.
+- Section 3.4 `fu_squash_valid` signal description: Updated to describe the three squash actions correctly (filter instead of flush, eager free for pipelined/1-cycle squashed FUs).
+- Section 8 constraint 7: Updated squash handling bullet points to match fixed pseudocode — `unitsToBeFreed` must be filtered (not flushed), and pipelined/1-cycle FUs of squashed instructions must be eagerly freed.
+
+### GLM S1 / DS: Top-level spec Section 3.3.7 out of sync with block spec on pipelined flag handling
+
+**Issue:** The top-level spec still uses `fu_op_pipelined` (pool-level `pipelined[opClass]` flag) and describes `fu_complete_free_fu` as derived from the pool-level flag. The block spec has already moved to per-FU pipelined tracking via `fu_alloc_fu_pipelined` and `completionPipelined[fu_idx]`. This inconsistency violates guideline 6 (keep the spec internally consistent and consistent with the top-level spec).
+
+**Validation:** VALIDATED. The C++ source at [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198) confirms `isPipelined()` returns the pool-level flag, and [inst_queue.cc:956](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L956) confirms the IQ uses this pool-level flag. The block spec's per-FU approach is a documented hardware improvement (Section 2.4, Section 7.7). The top-level spec was not updated when the block spec adopted per-FU tracking, creating an inconsistency.
+
+**Changes made:**
+- Top-level spec Section 3.3.7: Renamed `fu_op_pipelined` to `fu_alloc_fu_pipelined` with updated description reflecting per-FU pipelined flag.
+- Top-level spec Section 3.3.7: Updated `fu_complete_free_fu` signal description to reflect per-FU `completionPipelined[fu_idx]` derivation instead of pool-level `pipelined[opClass]`.
+- Top-level spec Section 3.3.7: Updated note on `fu_op_pipelined` → `fu_alloc_fu_pipelined` to describe per-FU vs pool-level distinction and hardware improvement rationale.
+- Top-level spec Section 3.3.7: Updated note on `fu_complete_free_fu` to describe per-FU derivation and indicative signal semantics.
+
+### GLM L1 / Kimi: Minor redundancy in signal descriptions
+
+**Issue:** Block spec Section 3 signal descriptions overlap with top-level spec Section 3.3.7.
+
+**Validation:** PARTIALLY VALIDATED. The signal tables do repeat Width/Direction/Timing columns from the top-level spec. However, the Description columns contain FUPool-internal implementation details (data structure sourcing, timing rationale, behavioral constraints) not present in the top-level spec. Complete removal of the tables would make the block spec non-self-contained. The redundancy serves a purpose but should be acknowledged.
+
+**Changes made:**
+- Section 3 intro: Updated the section preamble to clarify the relationship to the top-level spec — the parent spec is authoritative for signal definitions (name, width, direction, timing), while this section focuses on FUPool-internal implementation details not present in the top-level spec.

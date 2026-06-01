@@ -131,6 +131,28 @@ The three phases are:
 
 **Drain condition:** Commit drains when `!squash_in_progress[tid]` (an internal flag set when initiating a squash, cleared when the ROB walk completes). This avoids a circular dependency where Commit would read its own `robSquashing` output from the backward bus.
 
+#### Superseding Squash Behavior
+
+A superseding squash occurs when a new squash is initiated for thread `tid` while a prior squash for the same thread is still in progress (Phase 2 or Phase 3). The new squash always targets an earlier (older) sequence number than the in-progress squash, since mispredictions are resolved in program order.
+
+**When the prior squash is in Phase 2 (ROB walk in progress):**
+
+1. The current ROB walk is **abandoned** — the walk state is reset to the new squash point.
+2. The `freeingInProgress[tid]` buffer is **cleared** before the new squash walk begins. Entries from the abandoned walk are discarded because: (a) the new squash walk will re-walk the entire region from the new squash point to the ROB tail, which is a superset of the abandoned walk's region, and (b) keeping partial entries from the abandoned walk would cause double-counting when the new walk re-identifies those same registers.
+3. A new ROB walk begins from the new squash point, populating `freeingInProgress[tid]` with entries from the larger squashed region.
+4. The `squash_in_progress[tid]` flag remains set — it was already set by the prior squash.
+
+**When the prior squash is in Phase 3 (FIP drain in progress):**
+
+1. The FIP drain is **halted** — `squash_in_progress[tid]` is re-set (it may have been cleared if the prior walk had completed).
+2. The `freeingInProgress[tid]` buffer is **cleared** — any entries that were being drained are discarded. These entries correspond to registers from the prior squash region that are a subset of the new squash region. The new squash walk will re-identify all registers that need to be freed, including those that were already partially drained. Since the partially-drained registers have already been returned to the FreeList, the checkpoint restore (Section 2.11.2) will correctly undo this by moving the tail pointer back, removing those entries from the FreeList. The new squash walk then re-populates the FIP buffer with the complete set of squashed registers.
+3. A new ROB walk begins from the new squash point.
+4. The `squash_in_progress[tid]` flag is set.
+
+**Key invariant:** After a superseding squash, the `freeingInProgress[tid]` buffer is always empty before the new walk begins. This ensures the buffer never contains stale entries from an abandoned walk. The worst-case buffer occupancy remains `ROBSize × MaxDestRegs` (same as a single squash), because only one squash per thread is ever in progress at a time.
+
+**gem5 behavior comparison:** In gem5, `doSquash()` at [rename.cc:934](file:///home/cp/gem5/src/cpu/o3/rename.cc#L934) does **not** explicitly clear `freeingInProgress[tid]` on a superseding squash — it continues appending to the buffer. This is safe in gem5 because the history buffer entries are erased as they are processed ([rename.cc:984](file:///home/cp/gem5/src/cpu/o3/rename.cc#L984)), so a new `doSquash()` call only processes entries not yet consumed by the prior call. The hardware model differs because the ROB walk is re-initiated from a new starting point, potentially re-visiting entries that were already walked. Clearing the buffer avoids double-counting in this scenario.
+
 ### 2.6 Squash-Time Register Identification
 
 During squash recovery (Phase 2), the ROB provides the data via the squash walk response interface (`rob_squash_walk_*` signals, Section 3.3.4 of the parent spec). Rename extracts the squashed `newPhysReg` values and writes them to the `freeingInProgress` buffer via the `cmt_fip_write_*` interface:
@@ -279,7 +301,7 @@ The RenameMap block spec (Section 2.9) defines a checkpoint mechanism that snaps
 
 #### 2.11.1 Checkpoint Save — FreeList State
 
-A checkpoint must capture the **full FIFO state** of each per-class free list, not just the head pointer. The FreeList is a FIFO: restoring only the head pointer is insufficient because the tail pointer and entry count are also required to reconstruct the valid entry set. Saving only the head pointer is a correctness bug — it fails to account for registers freed (pushed to tail) after the checkpoint, which would incorrectly remain in the free list after restore.
+A checkpoint must capture the **full FIFO state** of each per-class free list, not just the head pointer. The FreeList is a FIFO: restoring only the head pointer is insufficient because the tail pointer and entry count are also required to reconstruct the valid entry set. Saving only the head pointer is a correctness bug — it fails to account for registers freed (pushed to tail) after the checkpoint, which would incorrectly remain in the free list after restore. In gem5, `SimpleFreeList` uses `std::queue<PhysRegIdPtr>` ([free_list.hh:76](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L76)), which internally maintains head, tail, and size — all three are needed to reconstruct the queue state. gem5 does not checkpoint the FreeList (it recovers via the history buffer walk), so this correctness requirement is specific to the hardware checkpoint mechanism.
 
 The checkpoint saves the following per-class state:
 
@@ -320,7 +342,7 @@ checkpoint_restore_freelist(freeList, slot):
         freeList[c].count ← slot.ckpt_count[c]
 ```
 
-This is combinational — pointer restoration takes one cycle.
+This is a registered 1-cycle operation — the head, tail, and count pointers are restored from the checkpoint slot in the cycle following the restore request. The restore is not combinational because the checkpoint SRAM read and pointer register update require a clock edge to complete.
 
 **Rename stall requirement:** Rename must be stalled during checkpoint restore to prevent inconsistent FIFO state. If Rename were to allocate registers (pop from the FIFO) while the head/tail/count pointers are being restored, the FIFO would be in an undefined intermediate state. In practice, checkpoint restore is always initiated during squash recovery, which already stalls Rename. The `fl_ckpt_restore_done` signal informs Rename when it is safe to resume.
 
@@ -363,7 +385,7 @@ The checkpoint save/restore interface is driven by Rename (which controls checkp
 | `fl_ckpt_save_id` | `log2(NumCheckpoints)` | Rename → FreeList | Combinational | Checkpoint slot ID to save into |
 | `fl_ckpt_restore_valid` | 1 | Rename → FreeList | Combinational | Request to restore FreeList state from checkpoint slot |
 | `fl_ckpt_restore_id` | `log2(NumCheckpoints)` | Rename → FreeList | Combinational | Checkpoint slot ID to restore from |
-| `fl_ckpt_restore_done` | 1 | FreeList → Rename | Combinational | Restore completed (always 1 cycle after request for pointer restore) |
+| `fl_ckpt_restore_done` | 1 | FreeList → Rename | 1-cycle latency | Restore completed (asserted 1 cycle after `fl_ckpt_restore_valid` request) |
 
 These signals are separate from the RenameMap checkpoint signals (`rmap_ckpt_save_valid`, `rmap_ckpt_restore_valid`) but are asserted simultaneously by Rename so that the rename map and FreeList checkpoints are saved/restored atomically.
 
@@ -468,7 +490,7 @@ The `freeingInProgress` buffer is populated by Rename during the ROB squash walk
 | `fl_ckpt_save_id` | `log2(NumCheckpoints)` | Rename → FreeList | Combinational | Checkpoint slot ID to save into |
 | `fl_ckpt_restore_valid` | 1 | Rename → FreeList | Combinational | Request to restore FreeList state from checkpoint slot |
 | `fl_ckpt_restore_id` | `log2(NumCheckpoints)` | Rename → FreeList | Combinational | Checkpoint slot ID to restore from |
-| `fl_ckpt_restore_done` | 1 | FreeList → Rename | Combinational | Restore completed (1 cycle after restore request) |
+| `fl_ckpt_restore_done` | 1 | FreeList → Rename | 1-cycle latency | Restore completed (asserted 1 cycle after `fl_ckpt_restore_valid` request) |
 
 These signals are asserted simultaneously with the RenameMap checkpoint signals (`rmap_ckpt_save_valid`, `rmap_ckpt_restore_valid`) to ensure atomic save/restore of both the rename map and FreeList state. See Section 2.11 for the checkpoint mechanism details.
 
@@ -547,7 +569,7 @@ These signals are asserted simultaneously with the RenameMap checkpoint signals 
 | Rename → Commit | `cmt_fip_write_*` | Combinational (same-cycle) | FIP buffer write during squash walk |
 | Rename → FreeList | `fl_ckpt_save_*` | Combinational (same-cycle) | Checkpoint save of FIFO head/tail/count |
 | Rename → FreeList | `fl_ckpt_restore_*` | 1-cycle latency | Checkpoint restore of FIFO head/tail/count |
-| FreeList → Rename | `fl_ckpt_restore_done` | Combinational (1 cycle after restore request) | Checkpoint restore completion signal |
+| FreeList → Rename | `fl_ckpt_restore_done` | 1-cycle latency (asserted 1 cycle after restore request) | Checkpoint restore completion signal |
 
 ---
 
@@ -586,7 +608,7 @@ freeingInProgress[MaxThreads]:
 | Read ports | `MaxWidth × MaxDestRegs` per cycle (drain rate limited by available `cmt_fl_free_req_*` ports after commit-time frees) |
 | Ownership | **Rename writes** (during ROB squash walk, via `cmt_fip_write_*` signals), **Commit reads/drains** (when `!squash_in_progress[tid]`, via `cmt_fl_free_req_*` signals) |
 | Physical location | Commit (proximity to `cmt_fl_free_req_*` signals and `squash_in_progress[]` flags) |
-| Overflow handling | **Cannot overflow by construction.** The buffer depth `FreeInProgressBufDepth` is sized to hold the worst-case number of entries from a single squash: `ROBSize × MaxDestRegs`. Only one squash per thread can be in progress at a time (a new squash supersedes any prior squash). The maximum number of entries written during a single squash walk is bounded by `ROBSize × MaxDestRegs` (every ROB entry has `MaxDestRegs` destinations with `newPhysReg != prevPhysReg`). Since `FreeInProgressBufDepth ≥ ROBSize × MaxDestRegs`, the buffer can never overflow. In gem5, `freeingInProgress[tid]` is a `std::vector<PhysRegIdPtr>` ([rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367)) that grows dynamically — no overflow is possible in software. The hardware buffer must be pre-allocated to `FreeInProgressBufDepth` entries; if a smaller depth is chosen for area savings, the implementation must guarantee that the worst-case squash never exceeds the buffer depth (e.g., by constraining `MaxDestRegs` or `ROBSize`). |
+| Overflow handling | **Cannot overflow by construction.** The buffer depth `FreeInProgressBufDepth` is sized to hold the worst-case number of entries from a single squash: `ROBSize × MaxDestRegs`. Only one squash per thread can be in progress at a time — a new squash supersedes any prior squash and the FIP buffer is cleared before the new walk begins (see Section 2.5, Superseding Squash Behavior). The maximum number of entries written during a single squash walk is bounded by `ROBSize × MaxDestRegs` (every ROB entry has `MaxDestRegs` destinations with `newPhysReg != prevPhysReg`). Since `FreeInProgressBufDepth ≥ ROBSize × MaxDestRegs`, the buffer can never overflow. In gem5, `freeingInProgress[tid]` is a `std::vector<PhysRegIdPtr>` ([rename.hh:367](file:///home/cp/gem5/src/cpu/o3/rename.hh#L367)) that grows dynamically — no overflow is possible in software. The hardware buffer must be pre-allocated to `FreeInProgressBufDepth` entries; if a smaller depth is chosen for area savings, the implementation must guarantee that the worst-case squash never exceeds the buffer depth (e.g., by constraining `MaxDestRegs` or `ROBSize`). |
 
 ### 5.3 Internal State Summary
 
@@ -690,7 +712,7 @@ The parent spec (Section 3.3.2) originally defined `fl_free_req_valid` and `fl_f
 | FreeList recovery mechanism | No checkpoint for FreeList; recovered by walking the history buffer backward in `doSquash()` | Checkpoint saves full FIFO state (head, tail, count) per class; restore reconstructs FreeList in 1 cycle |
 | Checkpoint state saved | N/A (no FreeList checkpoint) | `ckpt_head[c]`, `ckpt_tail[c]`, `ckpt_count[c]` per class per checkpoint slot |
 | Recovery correctness | History buffer walk is always correct (software model) | Must save head + tail + count (not just head) to correctly restore FIFO state; circular buffer must be oversized to prevent wrap-around corruption (Section 2.11.3) |
-| RenameMap spec cross-reference | N/A | The RenameMap spec (Section 2.9) currently saves only `freeListHead[c]`; this must be updated to save `ckpt_head[c]`, `ckpt_tail[c]`, `ckpt_count[c]` for correctness |
+| RenameMap spec cross-reference | N/A | **[CRITICAL]** The RenameMap spec (Section 2.9) pseudocode currently saves only `freeListHead[c]` (head pointer alone). This is a correctness bug — saving only the head pointer fails to account for registers freed (pushed to tail) after the checkpoint, which would incorrectly remain in the free list after restore. The RenameMap spec must be updated to save `ckpt_head[c]`, `ckpt_tail[c]`, `ckpt_count[c]` for correctness. The FreeList block spec (this document, Section 2.11.1) already correctly specifies all three fields. In gem5, the FreeList uses `std::queue<PhysRegIdPtr>` ([free_list.hh:76](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L76)) which has no checkpoint mechanism — recovery is via the history buffer walk, so this issue does not arise in gem5. It is specific to the hardware checkpoint mechanism introduced by this spec. |
 
 ---
 
@@ -725,6 +747,8 @@ The parent spec (Section 3.3.2) originally defined `fl_free_req_valid` and `fl_f
 14. **Empty-class allocation undefined value:** If Rename issues an allocation request for a class whose free list is empty, `fl_alloc_resp_valid[i]` is deasserted and `fl_alloc_resp_phys_reg[i]` is undefined. Rename must not consume the undefined physical register ID. The `fl_alloc_empty[]` signals provide advance notice to prevent such requests.
 
 15. **`freeingInProgress` ownership handoff:** Rename populates `freeingInProgress[tid]` during Phase 2 (ROB squash walk). Commit drains it during Phase 3. The handoff occurs at `rob_squash_walk_done` — Rename must not write to the buffer after this signal is asserted, and Commit must not drain before it. This is naturally enforced by the three-phase protocol but must be maintained as an invariant if the protocol is modified.
+
+16. **Superseding squash FIP buffer clearing:** When a superseding squash occurs for thread `tid`, the `freeingInProgress[tid]` buffer must be cleared before the new ROB walk begins. This prevents double-counting of registers that were already identified in the abandoned walk and will be re-identified in the new walk. The FIP buffer is always empty at the start of a new squash walk, ensuring the worst-case occupancy is bounded by `ROBSize × MaxDestRegs` entries per thread. See Section 2.5 (Superseding Squash Behavior) for the full specification.
 
 ---
 
@@ -765,3 +789,16 @@ This section documents the review issues raised against the FreeList block spec,
 | CR FL-M1 | Medium | `fl_free_req_valid`/`fl_free_phys_reg` (Rename-side reclamation signals) must be removed from the top-level spec's §3.3.2 since Commit-side reclamation replaces them. | **Already addressed** — The top-level spec §3.3.2 (lines 990–994) already includes a supersession note stating these signals are removed and all reclamation flows through `cmt_fl_free_req_*` (§3.3.14). The block spec §7.5 already documents the removal. The signals do not appear in the §3.3.2 interface table. The `freeList->addReg(phys_reg)` function call mapping remains in the gem5 Function Call Mapping subsection for historical reference only. | Updated §7.5 to acknowledge the top-level spec's existing supersession note and clarify that no further changes to §3.3.2 are needed. |
 | CR FL-M2 | Medium | FreeList checkpoint signals (`fl_ckpt_*`) should be added to the top-level spec's interface tables. | **Yes — gap confirmed** — The top-level spec §3.3.22b defines RenameMap checkpoint signals but omits the FreeList checkpoint signals. The top-level spec's note at §3.3.14 (lines 2063–2077) incorrectly states checkpoint signals "are internal to the Rename block and implementation-specific" — this is wrong for `fl_ckpt_*` signals, which cross block boundaries (Rename → FreeList, FreeList → Rename). The block spec §2.11.5 and §3.6 already define the full `fl_ckpt_*` signal set. | Added a "Top-level spec gap" note in §3.6 documenting the missing signals and recommending the top-level spec extend §3.3.22b or add a new subsection (e.g., "3.3.22c Rename ↔ FreeList Checkpoint Interface"). |
 | CR FL-L1 | Low | The interface title "Commit ↔ FreeList" in the top-level spec §3.3.14 is misleading — it should be "Commit → FreeList" since reclamation is unidirectional. | **Yes — confirmed** — The top-level spec §3.3.14 (line 1906) uses "Commit ↔ FreeList Interface" as the section title, but the interface is unidirectional: Commit → FreeList only. No response channel exists from FreeList back to Commit (the top-level spec itself states this at lines 2090–2093). The block spec already uses the correct title "Commit → FreeList (Reclamation)" in §3.3 and §3.3.1, and already includes a note in §3.3.1 recommending the top-level spec update its title. | No change needed in the block spec — the correct title and the recommendation to the top-level spec are already present (§3.3.1, last paragraph). The top-level spec's §3.3.14 title should be changed from "Commit ↔ FreeList Interface" to "Commit → FreeList Interface". |
+
+### 9.5 Second-Round Review Issues (GLM, DS, Kimi)
+
+| Issue ID | Severity | Description | Validated | Change Made |
+|----------|----------|-------------|-----------|-------------|
+| GLM FL-S1r | SIGNIFICANT | Checkpoint restore timing description contradicts itself — "combinational" vs. "takes one cycle" in Section 2.11.2. | **Yes** — Section 2.11.2 stated "This is combinational — pointer restoration takes one cycle." The term "combinational" implies same-cycle (0-cycle latency), but "takes one cycle" implies 1-cycle registered latency. The timing table in Section 4.5 correctly specifies N+1 (1 cycle after request). The C++ source has no checkpoint mechanism (gem5 recovers via history buffer walk), so the timing is a hardware design choice. A registered 1-cycle operation is the correct specification — checkpoint SRAM read and pointer register update require a clock edge. | Fixed Section 2.11.2 to state "This is a registered 1-cycle operation" with rationale. Updated `fl_ckpt_restore_done` timing in Section 2.11.5, Section 3.6, and Section 4.6 from "Combinational" to "1-cycle latency". |
+| GLM FL-S2r | SIGNIFICANT | Top-level spec omits `fl_ckpt_*` signals from its interface tables and incorrectly labels them as "internal to Rename". | **Yes — gap confirmed** — Same as CR FL-M2. The top-level spec §3.3.22b defines RenameMap checkpoint signals but omits FreeList checkpoint signals. The top-level spec's note at §3.3.14 (lines 2063–2077) incorrectly states checkpoint signals "are internal to the Rename block and implementation-specific" — this is wrong for `fl_ckpt_*` signals, which cross block boundaries (Rename → FreeList, FreeList → Rename). The block spec §3.6 already has a "Top-level spec gap" note documenting this. | No additional change needed in the block spec — the gap note in §3.6 already documents this issue and recommends the top-level spec be updated. |
+| GLM FL-L1r | LOW | FIP buffer behavior on superseding squash is not explicitly specified. | **Yes** — The spec mentioned superseding squash only in passing in the Section 5.2 overflow handling paragraph ("a new squash supersedes any prior squash, and the FIP buffer is cleared before the new squash walk begins") but did not provide a dedicated specification of the behavior. In gem5, `doSquash()` at [rename.cc:934](file:///home/cp/gem5/src/cpu/o3/rename.cc#L934) does NOT clear `freeingInProgress` on a superseding squash — it continues appending because history buffer entries are erased as processed ([rename.cc:984](file:///home/cp/gem5/src/cpu/o3/rename.cc#L984)), so a new call only processes unconsumed entries. The hardware model differs because the ROB walk re-initiates from a new starting point, potentially re-visiting entries. Clearing the buffer avoids double-counting. | Added "Superseding Squash Behavior" subsection in Section 2.5 with explicit specification for both Phase 2 and Phase 3 superseding scenarios. Added constraint 16 in Section 8. Updated Section 5.2 overflow handling to cross-reference the new subsection. |
+| GLM FL-L2r | LOW | Top-level spec Section 3.3.14 title could be clearer — "Commit ↔ FreeList" implies bidirectionality. | **Yes — confirmed** — Same as CR FL-L1. The block spec already notes this in Section 3.3.1. | No change needed in the block spec. The top-level spec's §3.3.14 title should be changed to "Commit → FreeList Interface". |
+| Kimi FL-1r | MINOR | Top-level title inconsistency — Section 3.3.14 title says "Commit ↔ FreeList" but interface is unidirectional. | **Yes** — Same as GLM FL-L2r and CR FL-L1. | No change needed in the block spec. |
+| Kimi FL-2r | MINOR | Missing top-level signals — FreeList checkpoint signals absent from top-level spec. | **Yes** — Same as GLM FL-S2r and CR FL-M2. | No change needed in the block spec. |
+| Kimi FL-3r | MINOR | Signal detail gap — some signal definitions lack explicit class signal in reclamation. | **Not validated** — The spec already documents in Section 2.3, Section 3.3.1, and the `addReg()` description that class dispatch is derived from `cmt_fl_free_phys_reg[j].classValue()` — no explicit class signal is needed on the reclamation path. This matches gem5's `UnifiedFreeList::addReg()` at [free_list.hh:173](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L173), which dispatches by `freed_reg->classValue()`. The existing documentation is sufficient. | No change needed. |
+| GLM C1 (cross-block) | CRITICAL | FreeList checkpoint correctness — saving only the head pointer is insufficient; full FIFO state (head/tail/count) must be captured. | **Already addressed in this spec** — The FreeList block spec Section 2.11.1 already correctly specifies `ckpt_head[c]`, `ckpt_tail[c]`, `ckpt_count[c]`. Section 8 constraint 11 already states the full FIFO state requirement. The issue exists in the RenameMap block spec (Section 2.9), whose pseudocode saves only `freeListHead[c]`. Validated against C++ source: `SimpleFreeList` uses `std::queue<PhysRegIdPtr>` ([free_list.hh:76](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L76)) which internally maintains head, tail, and size — all three are required to reconstruct queue state. gem5 does not checkpoint the FreeList (recovery is via history buffer walk), so this issue is specific to the hardware checkpoint mechanism. | Strengthened the cross-reference note in Section 7.7 to mark it as **[CRITICAL]** with a detailed explanation of the correctness bug and C++ source validation. Added C++ source reference in Section 2.11.1 explaining why all three fields are needed. |

@@ -127,38 +127,39 @@ The `bypass_lookup()` function provides a forwarding path so that same-cycle con
 
 **HW implementation:**
 
-The RenameMap maintains a small, fully-associative write buffer (content-addressable memory) that captures pending registered writes to the speculative map SRAM. Each entry holds:
+The RenameMap maintains **per-class** bypass write buffers — one per renameable register class — co-located with each class's SRAM bank. Each buffer is a small, fully-associative content-addressable memory that captures pending registered writes to that class's speculative map SRAM. Per-class organization matches the per-class SRAM banking (Section 4.3) and simplifies CAM lookup (each buffer only compares against entries of its own class, eliminating the class field from the tag). Each entry holds:
 
 | Field | Width | Description |
 |-------|-------|-------------|
 | `valid` | 1 | Entry is pending (write committed but not yet in SRAM) |
-| `arch_reg` | `RegIdWidth` | Architectural register address (class + index) |
+| `arch_reg_idx` | `RegIndexWidth` | Architectural register index within the class (class is implicit — buffer is per-class) |
 | `phys_reg` | `PhysRegIdWidth` | Physical register value being written |
 
-The write buffer is **cleared each cycle** (all entries invalidated at the cycle boundary after the SRAM write takes effect). It is populated in the same cycle by:
+Each per-class buffer is **cleared each cycle** (all entries invalidated at the cycle boundary after the SRAM write takes effect). It is populated in the same cycle by:
 
-1. **`rename()` operations**: For each destination register, the `(arch_reg, new_phys_reg)` pair is inserted into the write buffer.
-2. **`setEntry()` operations**: For each `(arch_reg, phys_reg)` write, the pair is inserted into the write buffer.
+1. **`rename()` operations**: For each destination register of this class, the `(arch_reg_idx, new_phys_reg)` pair is inserted into the corresponding class buffer.
+2. **`setEntry()` operations**: For each `(arch_reg, phys_reg)` write targeting this class, the pair is inserted into the corresponding class buffer.
 
-**Bypass logic:**
+**Bypass logic (per class):**
 
 ```
 bypass_lookup(arch_reg):
-    for entry in write_buffer:
-        if entry.valid AND entry.arch_reg == arch_reg:
+    class_buf ← bypass_buffer[arch_reg.classValue()]
+    for entry in class_buf:
+        if entry.valid AND entry.arch_reg_idx == arch_reg.index():
             return {valid: true, phys_reg: entry.phys_reg}
     return {valid: false}
 ```
 
 **Priority:** If multiple `rename()` or `setEntry()` operations target the same `arch_reg` in the same cycle, `setEntry()` (commit/squash) takes priority over `rename()`. This matches the SRAM write priority described in Section 4.1.
 
-**Write buffer depth:** Must accommodate the maximum number of per-cycle writes: `MaxWidth × MaxDestRegs` (rename) + `SquashWidth × MaxDestRegs` (squash setEntry) + `MaxDestRegs` (commit setEntry). Since squash and commit writes are mutually exclusive (Section 3.3), the practical maximum is `max(MaxWidth × MaxDestRegs + MaxDestRegs, MaxWidth × MaxDestRegs + SquashWidth × MaxDestRegs)` entries. With `MaxWidth = 8`, `MaxDestRegs = 2`, `SquashWidth = 8`: `max(16 + 2, 16 + 16) = 32` entries × `(1 + RegIdWidth + PhysRegIdWidth)` bits ≈ 32 × (1 + 9 + 9) = 608 bits.
+**Per-class buffer depth:** Each per-class buffer must accommodate the maximum number of per-cycle writes targeting that class. Since not all `MaxWidth` instructions will have destinations in the same class, the worst case is when all rename destinations target one class: `MaxWidth × MaxDestRegs` (rename) + `MaxDestRegs` (commit setEntry) entries during normal operation, or `RmapSquashWidth × MaxDestRegs` entries during squash recovery (rename is stalled). Since rename+commit and squash are mutually exclusive (Section 3.3), the per-class buffer depth is `max(MaxWidth × MaxDestRegs + MaxDestRegs, RmapSquashWidth × MaxDestRegs)`. With `MaxWidth = 8`, `MaxDestRegs = 2`, `RmapSquashWidth = 8`: `max(16 + 2, 16) = 18` entries per class. Total across all `NumRegClasses_renameable = 7` classes: `18 × 7 = 126` entries.
+
+**Per-class buffer entry width:** Each entry is `(1 + RegIndexWidth + PhysRegIdWidth)` bits (no class field needed — class is implicit). For `RegIndexWidth = 6`, `PhysRegIdWidth = 9`: `(1 + 6 + 9) = 16` bits per entry. Per-class buffer storage: `18 × 16 = 288` bits. Total across 7 classes: `288 × 7 = 2016` bits ≈ 2.0 Kbits. The CAM comparators add additional area proportional to the buffer depth × entry width per class.
 
 **gem5 equivalence:** In gem5, `lookup()` in `SimpleRenameMap` reads directly from `map[arch_reg.index()]` which is a `std::vector` — a software data structure where writes take effect immediately. There is no explicit bypass. The bypass path in this spec models the hardware reality that SRAM writes are registered and a combinational forwarding path is needed for same-cycle correctness.
 
 **Checkpoint interaction:** If a checkpoint save (Section 2.9) reads the speculative map SRAM while the bypass write buffer contains uncommitted data from the current cycle, the SRAM read returns stale data and the checkpoint captures inconsistent state. The checkpoint save must either drain the bypass buffer first or merge the bypass buffer contents into the checkpoint copy. See Section 2.9 for the full interaction analysis and recommended merge approach.
-
-**Area cost:** The bypass write buffer storage is `MaxWidth × MaxDestRegs × (ArchRegIdxWidth + PhysRegIdxWidth + 1) × NumRegClasses_renameable` bits (worst case, assuming all entries target different classes). For `MaxWidth = 8`, `MaxDestRegs = 2`, `ArchRegIdxWidth = 9`, `PhysRegIdxWidth = 9`, `NumRegClasses_renameable = 7`: 8 × 2 × (9 + 9 + 1) × 7 = 2128 bits per class ≈ 4.3 Kbits total across all 7 classes. The CAM comparators add additional area proportional to the buffer depth × entry width.
 
 **Bypass write buffer timing diagram:**
 
@@ -430,22 +431,37 @@ checkpoint_restore(squash_seqnum):
         for d in 0..e.num_dests-1:
             if e.new_phys_reg[d] != e.prev_phys_reg[d]:
                 rmap_set_req(e.arch_reg[d], e.prev_phys_reg[d])
+            // Mark the squashed destination register as ready in the
+            // Scoreboard. This is required for fixed-mapping registers
+            // (misc regs) which may be re-referenced as source registers
+            // after the squash. For renameable registers, this is a no-op
+            // in practice (the physical register is unreachable until
+            // recycled), but the Scoreboard's setReg() short-circuits
+            // for isAlwaysReady() registers, so the call is harmless.
+            // Source: gem5 doSquash() at rename.cc:L976.
+            scoreboard.setReg(e.new_phys_reg[d])
 
     // Step 5: Populate freeingInProgress from squash_seqnum to ROB tail
     for each ROB entry e where e.seqNum > squash_seqnum:
         for d in 0..e.num_dests-1:
             if e.new_phys_reg[d] != e.prev_phys_reg[d]:
                 freeingInProgress.push(e.new_phys_reg[d])
+            // Mark squashed destination register as ready in Scoreboard
+            // (same rationale as Step 4 — required for fixed-mapping regs)
+            scoreboard.setReg(e.new_phys_reg[d])
 ```
 
 **Recovery latency breakdown:**
 
 | Phase | Latency | Stalls Pipeline? |
 |-------|---------|------------------|
-| Checkpoint restore (SRAM copy) | `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth)` cycles (typical: 28 cycles) | Yes |
+| Checkpoint restore (SRAM copy) | Per-class banking: `NumRegClasses_renameable + 1` cycles (8 cycles); Bandwidth-limited: `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth)` cycles (typical: 28 cycles) | Yes |
 | ROB gap walk | `ceil((SQ - checkpoint.seqNum) / RmapSquashWidth)` cycles (typical: 0–4 cycles) | Yes |
 | `freeingInProgress` population | Overlapped with gap walk (same ROB entries) | Yes (same stall) |
+| Scoreboard `setReg()` updates | Overlapped with gap walk (same ROB entries, combinational) | Yes (same stall) |
 | **Total squash recovery** | **Checkpoint restore + gap walk** (typical: 28–32 cycles) | Yes |
+
+**Scoreboard interaction during squash recovery:** For each squashed ROB entry, `scoreboard.setReg(newPhysReg)` is called to mark the squashed destination register as ready. This is critical for fixed-mapping (misc) registers: after a squash, the producing instruction is discarded, but the fixed-mapping physical register may be re-referenced as a source register by subsequent instructions. If the scoreboard still marks it as not-ready (from the original `unsetReg()` at rename time), subsequent lookups will incorrectly stall. For renameable registers, the call is harmless — the squashed physical register is unreachable until recycled, and the Scoreboard's `setReg()` short-circuits for `isAlwaysReady()` registers. In gem5, this call is at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976): `scoreboard->setReg(hb_it->newPhysReg)`, applied unconditionally to all squashed entries (not gated by `newPhysReg != prevPhysReg`). The hardware implementation should drive the `sb_set_req_valid` + `sb_set_phys_reg` signals (Section 3.3.10 of the parent spec) during the ROB gap walk, one per destination register per walked entry.
 
 Worst case: `ceil(7 × 64 / CkptRestoreWidth) + SquashCheckpointInterval / RmapSquashWidth` cycles total stalled time, independent of ROB size. With `CkptRestoreWidth = 16`, `SquashCheckpointInterval = 32`, `RmapSquashWidth = 8`: `28 + 4 = 32` cycles — compared to 256+ cycles for a full ROB walk.
 
@@ -457,8 +473,9 @@ For ROBs ≤ 64 entries where checkpointing is optional, squash recovery can use
 
 1. Walk the ROB from the squash point sequence number toward the tail, at `SquashWidth` entries per cycle.
 2. For each entry with `seqNum > squashSeqNum`, issue `rmap_set_req(archReg, prevPhysReg)` for all destination registers where `newPhysReg != prevPhysReg`.
-3. Simultaneously push squashed `newPhysReg` values into `freeingInProgress` via `cmt_fip_write_*` signals.
-4. Stall Rename until the walk completes.
+3. For each squashed entry, call `scoreboard.setReg(newPhysReg)` to mark the destination register as ready (required for fixed-mapping registers — see Section 2.9 Scoreboard interaction note).
+4. Simultaneously push squashed `newPhysReg` values into `freeingInProgress` via `cmt_fip_write_*` signals.
+5. Stall Rename until the walk completes.
 
 This is the pure ROB-walk approach (Option 2 from Section 5.1). Recovery latency is `(ROB_entries_beyond_squash_point) / SquashWidth` cycles.
 
@@ -494,12 +511,9 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Cross-reference note — Rename block spec:** The Rename block spec (Sections 3.3.1–3.3.2) mirrors these signal definitions from the Rename block's perspective and adds `rmap_can_rename_result` and `rmap_free_entries[]`. The RenameMap signal interface is the canonical definition; the Rename block spec provides the consumer-side mapping. Both must be kept in sync.
 >
-> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec does not include checkpoint save/restore signals — these are defined in this block spec as RenameMap-internal state management operations requested by Rename. The top-level spec (Section 3.3.13 note) explicitly states that checkpoint signals are "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." **Gap:** The checkpoint save/restore signals should be added to the top-level spec's Section 3.3.1 interface tables for completeness, even if marked as implementation-optional. This ensures that any block consuming or producing these signals can find their canonical definition without consulting the block spec. The signals that should be added are:
+> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec now includes checkpoint save/restore signals in Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), with signal names `rmap_checkpoint_save_valid`, `rmap_checkpoint_id`, `rmap_checkpoint_tid`, `rmap_checkpoint_save_ack`, `rmap_checkpoint_restore_valid`, `rmap_checkpoint_restore_id`, `rmap_checkpoint_restore_ack`. These are equivalent to this block spec's `rmap_ckpt_save_valid`, `rmap_ckpt_id`, etc. (Section 3.1.1/3.1.2), with minor naming differences. The top-level spec's Section 3.3.1 interface tables still do not include checkpoint signals — they should be cross-referenced there for discoverability.
 >
-> - **RenameMap checkpoint signals** (defined in Section 3.1.1/3.1.2 of this spec): `rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_done`
-> - **FreeList checkpoint signals** (defined in FreeList block spec Section 2.11.5/3.6): `fl_ckpt_save_valid`, `fl_ckpt_save_id`, `fl_ckpt_restore_valid`, `fl_ckpt_restore_id`, `fl_ckpt_restore_done`
->
-> The FreeList checkpoint signals are asserted simultaneously with the RenameMap checkpoint signals by Rename to ensure atomic save/restore of both the rename map and FreeList state.
+> **NumRegClasses vs. NumRegClasses_renameable discrepancy in top-level spec:** The top-level spec uses `NumRegClasses` (= 8, including MiscRegClass) in several checkpoint-related statements where `NumRegClasses_renameable` (= 7) is correct: (1) Section 3.3.14 note: "The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register mappings per checkpoint" — should be `NumRegClasses_renameable` since MiscRegClass is not stored in checkpoints; (2) Section 3.3.22b: "Each checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction; (3) Section 5.1: "one checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction. Similarly, the FreeList interface signal `fl_alloc_empty[NumRegClasses]` (Section 3.3.2) should be `fl_alloc_empty[NumRegClasses_renameable]` since MiscRegClass has no free list. This block spec consistently uses `NumRegClasses_renameable` throughout.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -511,13 +525,13 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 | `rmap_rename_arch_reg[MaxWidth × MaxDestRegs]` | `RegIdWidth × MaxWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Architectural register to rename |
 | `rmap_lookup_req_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Rename → RenameMap | Combinational | Request a lookup (one per source register per instruction) |
 | `rmap_lookup_arch_reg[MaxWidth × MaxSrcRegs]` | `RegIdWidth × MaxWidth × MaxSrcRegs` | Rename → RenameMap | Combinational | Architectural register to look up |
-| `rmap_set_req_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Request to set a mapping (squash recovery). **Coupling note:** `SquashWidth` is the ROB's squash walk bandwidth parameter. A RenameMap-specific parameter `RmapSquashWidth` could decouple the RenameMap's write port count from the ROB's walk width, allowing independent tuning. |
-| `rmap_set_arch_reg[SquashWidth × MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Architectural register |
-| `rmap_set_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Physical register to map to |
-| `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint save |
-| `rmap_ckpt_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into |
-| `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint restore |
-| `rmap_ckpt_restore_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from |
+| `rmap_set_req_valid[RmapSquashWidth × MaxDestRegs]` | `RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Request to set a mapping (squash recovery). `RmapSquashWidth` decouples the RenameMap's write port count from the ROB's squash walk width (see Section 6). |
+| `rmap_set_arch_reg[RmapSquashWidth × MaxDestRegs]` | `RegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Architectural register |
+| `rmap_set_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Physical register to map to |
+| `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint save. Asserted for one cycle. The save operation begins in the same cycle and completes after `NumRegClasses_renameable` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (bandwidth-limited). |
+| `rmap_ckpt_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. |
+| `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint restore. Asserted for one cycle. Rename is stalled until `rmap_ckpt_restore_done` is asserted. The restore operation completes after `NumRegClasses_renameable + 1` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (bandwidth-limited). |
+| `rmap_ckpt_restore_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from. Must be stable while `rmap_ckpt_restore_valid` is asserted. |
 
 #### 3.1.2 RenameMap → Rename (Response)
 
@@ -528,12 +542,12 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 | `rmap_rename_prev_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | RenameMap → Rename | Combinational | Previous physical register (to be freed at commit) |
 | `rmap_lookup_resp_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | RenameMap → Rename | Combinational | Lookup result valid |
 | `rmap_lookup_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | RenameMap → Rename | Combinational | Current physical register mapping |
-| `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | RenameMap → Rename | Combinational | Set mapping acknowledged |
+| `rmap_set_resp_done[RmapSquashWidth × MaxDestRegs]` | `RmapSquashWidth × MaxDestRegs` | RenameMap → Rename | Combinational | Set mapping acknowledged |
 | `rmap_can_rename_result` | 1 | RenameMap → Rename | Combinational | True if sufficient free physical registers exist for all destination register classes used by the instruction(s). Computed from `fl_alloc_empty[c]` per class: when all renameable classes have `fl_alloc_empty[c] == 0`, the result is 0 (cannot rename). Used by `canRenameBundle()` to gate the rename loop. |
 | `rmap_free_entries[NumRegClasses_renameable]` | `log2(NumPhysRegs+1) × NumRegClasses_renameable` | RenameMap → Rename | Combinational | Per-class free physical register count for renameable classes only. Derived from FreeList head/tail pointers. Always valid — not gated by any request. `NumRegClasses_renameable` (=7) is used instead of `NumRegClasses` (=8) because `MiscRegClass` has no free list. |
 | `rmap_min_free_entries` | `PhysRegIdWidth` | RenameMap → Rename | Combinational | Minimum free entries across all register classes (optional, for quick stall check) |
-| `rmap_ckpt_save_done` | 1 | RenameMap → Rename | Combinational | Checkpoint save completed. Asserted on the final cycle of the multi-cycle save operation. |
-| `rmap_ckpt_restore_done` | 1 | RenameMap → Rename | Combinational | Checkpoint restore completed. Asserted on the final cycle of the multi-cycle restore operation. Rename uses this to begin the ROB gap walk. |
+| `rmap_ckpt_save_done` | 1 | RenameMap → Rename | Registered (1 cycle after final SRAM write) | Checkpoint save completed. Asserted for one cycle on the final cycle of the multi-cycle save operation. Rename may request a new checkpoint save in the next cycle after this signal is asserted. |
+| `rmap_ckpt_restore_done` | 1 | RenameMap → Rename | Registered (1 cycle after final SRAM write) | Checkpoint restore completed. Asserted for one cycle on the final cycle of the multi-cycle restore operation. Rename uses this to begin the ROB gap walk. Rename remains stalled until the gap walk completes. |
 
 #### 3.1.3 Operations Supported
 
@@ -564,9 +578,9 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_req_valid` | 1 | Commit → RenameMap | Combinational | Set committed mapping (one request per dest register) |
-| `cmt_map_arch_reg` | `RegIdWidth` | Commit → RenameMap | Combinational | Architectural register (flattened index across all register classes) |
-| `cmt_map_phys_reg` | `PhysRegIdWidth` | Commit → RenameMap | Combinational | Physical register (committed mapping) |
+| `cmt_map_set_req_valid[MaxDestRegs]` | `MaxDestRegs` | Commit → RenameMap | Combinational | Per-destination set committed mapping valid. One request per dest register of the committing instruction. |
+| `cmt_map_arch_reg[MaxDestRegs]` | `RegIdWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Architectural register per dest slot (flattened index across all register classes) |
+| `cmt_map_phys_reg[MaxDestRegs]` | `PhysRegIdWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Physical register per dest slot (committed mapping) |
 | `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. **HW-only signal:** In gem5, both `commit.cc` and `rename.cc` call the same `setEntry()` function with no distinction — the software model does not need this signal. Hardware requires it to distinguish commit writes (which must update the architectural map) from squash recovery writes (which must update only the speculative map). |
 
 **Preconditions:** `phys_reg.classValue() == arch_reg.classValue()` (register class match invariant) and `arch_reg.index() < NumArchRegs` (index within bounds). The RenameMap asserts these invariants on every `setEntry()` call.
@@ -575,14 +589,14 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_ack` | 1 | RenameMap → Commit | Combinational | Set mapping acknowledged |
+| `cmt_map_set_ack[MaxDestRegs]` | `MaxDestRegs` | RenameMap → Commit | Combinational | Per-destination set mapping acknowledged |
 
 #### 3.2.3 Rename → Commit (freeingInProgress Population)
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Per-slot push entry into Commit's `freeingInProgress` buffer. Slot `(e, d)` corresponds to the `d`-th destination of the `e`-th ROB walk entry. Only asserted for entries where `newPhysReg != prevPhysReg`. |
-| `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Physical register to push into `freeingInProgress` per slot |
+| `cmt_fip_write_valid[RmapSquashWidth × MaxDestRegs]` | `RmapSquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Per-slot push entry into Commit's `freeingInProgress` buffer. Slot `(e, d)` corresponds to the `d`-th destination of the `e`-th ROB walk entry. Only asserted for entries where `newPhysReg != prevPhysReg`. |
+| `cmt_fip_write_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Physical register to push into `freeingInProgress` per slot |
 | `cmt_fip_write_thread` | `ThreadIdWidth` | Rename → Commit | Combinational | Thread ID identifying which thread's `freeingInProgress` buffer receives this batch |
 
 These signals are driven by Rename during squash recovery to populate the `freeingInProgress` buffer owned by Commit. Commit drains the buffer when the squash is confirmed complete. See Commit block spec Section 2.9 and FreeList block spec Section 2.5 for the full three-phase protocol.
@@ -598,7 +612,7 @@ for (int i = 0; i < head_inst->numDestRegs(); i++) {
 }
 ```
 
-A hardware implementation must support updating up to `MaxDestRegs` rename map entries per cycle, or pipeline the updates across multiple cycles. The `cmt_map_set_req_valid` / `cmt_map_arch_reg` / `cmt_map_phys_reg` signals are replicated `MaxDestRegs` times (or time-multiplexed).
+A hardware implementation must support updating up to `MaxDestRegs` rename map entries per cycle, or pipeline the updates across multiple cycles. The `cmt_map_set_req_valid` / `cmt_map_arch_reg` / `cmt_map_phys_reg` signals are vectorized to `MaxDestRegs` slots as shown in the signal table above.
 
 When `cmt_map_is_commit` is asserted, a single `setEntry()` call updates **both** the speculative map and the architectural map for the given `arch_reg → phys_reg` mapping. This ensures the two maps remain consistent for committed state. When `cmt_map_is_commit` is deasserted (squash recovery via the `rmap_set_*` interface), only the speculative map is updated.
 
@@ -620,12 +634,12 @@ During squash recovery, Rename walks the ROB and issues `setEntry()` calls to re
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rob_squash_walk_valid[SquashWidth]` | `SquashWidth` | Walk entry is valid |
-| `rob_squash_walk_seqnum[SquashWidth]` | `SeqNumWidth × SquashWidth` | Sequence number of current entry |
-| `rob_squash_walk_num_dests[SquashWidth]` | `log2(MaxDestRegs+1) × SquashWidth` | Number of destination registers |
-| `rob_squash_walk_arch_reg[SquashWidth][MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register for rename map restore |
-| `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Previous physical register (for `rmap_set_req`) |
-| `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Allocated physical register (for `freeingInProgress`) |
+| `rob_squash_walk_valid[RmapSquashWidth]` | `RmapSquashWidth` | Walk entry is valid |
+| `rob_squash_walk_seqnum[RmapSquashWidth]` | `SeqNumWidth × RmapSquashWidth` | Sequence number of current entry |
+| `rob_squash_walk_num_dests[RmapSquashWidth]` | `log2(MaxDestRegs+1) × RmapSquashWidth` | Number of destination registers |
+| `rob_squash_walk_arch_reg[RmapSquashWidth][MaxDestRegs]` | `RegIdWidth × RmapSquashWidth × MaxDestRegs` | Architectural register for rename map restore |
+| `rob_squash_walk_prev_phys_reg[RmapSquashWidth][MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Previous physical register (for `rmap_set_req`) |
+| `rob_squash_walk_new_phys_reg[RmapSquashWidth][MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Allocated physical register (for `freeingInProgress`) |
 | `rob_squash_walk_done` | 1 | Walk complete |
 
 #### 3.3.2 Squash Recovery Data Flow
@@ -657,8 +671,8 @@ Source: gem5's equivalent guard at [rename.cc:957](file:///home/cp/gem5/src/cpu/
 | **`lookup()`** | Combinational (0 cycles) | SRAM read: `map[arch_reg.index()]`. Result available same cycle. A bypass path forwards pending registered writes from the current cycle. |
 | **`rename()`** | Registered write (1 cycle) | The rename response (`new_phys_reg`, `prev_phys_reg`) is available combinationally in the same cycle: SRAM read (get `prev_reg`) and FreeList pop happen in parallel. The SRAM write to update the speculative map (`map[arch_reg] ← new_phys`) is **registered** — it takes effect at the next cycle boundary. A subsequent `lookup()` for the same `arch_reg` in the same cycle receives the new value via the bypass path (Section 2.3.1). |
 | **`setEntry()`** | Registered write (1 cycle) | SRAM write. Takes effect at the next cycle boundary (commit+1 cycle). Specifically: if Commit issues `cmt_map_set_req_valid` in cycle N, the new mapping is written to the speculative and architectural map SRAMs at the start of cycle N+1. A `lookup()` for the same `arch_reg` in cycle N receives the new value via the bypass path (Section 2.3.1). Used for squash recovery (driven by Rename) and commit updates (driven by Commit). |
-| **`checkpoint_save()`** | `NumRegClasses_renameable` cycles (one per class SRAM write) | Copy entire speculative map + FreeList state (head, tail, count) to checkpoint SRAM. With per-class banking, each class's map table is written to the checkpoint SRAM in one cycle (one wide write per class). Total: `NumRegClasses_renameable` = 7 cycles. **The pipeline is NOT stalled** — Rename continues processing instructions in parallel. The checkpoint snapshots the map state at the cycle the save was triggered; new renames occurring during the save operation target the speculative map, not the checkpoint SRAM. For a bandwidth-limited implementation, latency is `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (typical: 28 cycles with `CkptSaveWidth = 16`). |
-| **`checkpoint_restore()`** | `NumRegClasses_renameable + 1` cycles (one per class SRAM write + 1 for FreeList state) | Copy checkpoint (speculative map + FreeList state: head, tail, count) back from checkpoint SRAM. With per-class banking, each class's map table is restored in one cycle, plus one additional cycle to restore all FreeList head/tail/count values. Total: `NumRegClasses_renameable + 1` = 8 cycles. **Rename is stalled** during the entire restore operation. For a bandwidth-limited implementation, latency is `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (typical: 28 cycles with `CkptRestoreWidth = 16`). Total squash recovery latency = checkpoint restore + ROB gap walk + freeingInProgress population (see Section 2.9 for full breakdown). |
+| **`checkpoint_save()`** | `NumRegClasses_renameable` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (bandwidth-limited; typical: 28 cycles with `CkptSaveWidth = 16`) | Copy entire speculative map + FreeList state (head, tail, count) to checkpoint SRAM. With per-class banking, each class's map table is written to the checkpoint SRAM in one cycle (one wide write per class). Total: `NumRegClasses_renameable` = 7 cycles. **The pipeline is NOT stalled** — Rename continues processing instructions in parallel. The checkpoint snapshots the map state at the cycle the save was triggered; new renames occurring during the save operation target the speculative map, not the checkpoint SRAM. |
+| **`checkpoint_restore()`** | `NumRegClasses_renameable + 1` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (bandwidth-limited; typical: 28 cycles with `CkptRestoreWidth = 16`) | Copy checkpoint (speculative map + FreeList state: head, tail, count) back from checkpoint SRAM. With per-class banking, each class's map table is restored in one cycle, plus one additional cycle to restore all FreeList head/tail/count values. Total: `NumRegClasses_renameable + 1` = 8 cycles. **Rename is stalled** during the entire restore operation. Total squash recovery latency = checkpoint restore + ROB gap walk + Scoreboard setReg updates + freeingInProgress population (see Section 2.9 for full breakdown). |
 
 **Design parameter: `CkptSaveWidth`** — number of rename map entries copied per cycle during checkpoint save. Determined by the checkpoint SRAM write port width. Higher values reduce save latency at the cost of wider SRAM ports and wiring. Typical values: 8–32 entries/cycle.
 
@@ -714,10 +728,10 @@ Port counts below are **per register class**. The total across all `NumRegClasse
 | `rename()` (up to `MaxWidth` instructions) | `MaxWidth × MaxDestRegs` | `MaxWidth × MaxDestRegs` | Each instruction reads prev mapping and writes new mapping for each dest reg. |
 | `lookup()` (source register reads) | `MaxWidth × MaxSrcRegs` | 0 | All source register lookups for the rename bundle. |
 | Commit `setEntry()` | 0 | `MaxDestRegs` | One commit per cycle, up to `MaxDestRegs` destination updates. |
-| Squash `setEntry()` (ROB walk) | 0 | `SquashWidth × MaxDestRegs` | ROB walk issues `setEntry` for multiple entries per cycle. |
-| **Total (per class)** | `(MaxWidth × MaxSrcRegs) + (MaxWidth × MaxDestRegs)` | `(MaxWidth × MaxDestRegs) + MaxDestRegs + (SquashWidth × MaxDestRegs)` | Worst case: rename + commit + squash all active. Squash and commit are mutually exclusive, so practical worst case is rename + commit or rename + squash. |
+| Squash `setEntry()` (ROB walk) | 0 | `RmapSquashWidth × MaxDestRegs` | ROB walk issues `setEntry` for multiple entries per cycle. |
+| **Total (per class)** | `(MaxWidth × MaxSrcRegs) + (MaxWidth × MaxDestRegs)` | `(MaxWidth × MaxDestRegs) + MaxDestRegs + (RmapSquashWidth × MaxDestRegs)` | Worst case: rename + commit + squash all active. Squash and commit are mutually exclusive, so practical worst case is rename + commit or rename + squash. |
 
-**N-wide rename port budget:** For `MaxWidth = 8`, `MaxSrcRegs = 4`, `MaxDestRegs = 2`, the per-class read port requirement is `8 × 4 + 8 × 2 = 48` read ports and `8 × 2 + 2 + 8 × 2 = 34` write ports in the worst case. This exceeds typical SRAM port counts (2–4 ports per bank). The following strategies reduce effective port pressure:
+**N-wide rename port budget:** For `MaxWidth = 8`, `MaxSrcRegs = 4`, `MaxDestRegs = 2`, `RmapSquashWidth = 8`, the per-class read port requirement is `8 × 4 + 8 × 2 = 48` read ports and `8 × 2 + 2 + 8 × 2 = 34` write ports in the worst case. This exceeds typical SRAM port counts (2–4 ports per bank). The following strategies reduce effective port pressure:
 
 1. **Per-class banking** — each register class (int, float, vec, etc.) has its own independent SRAM bank, so the 48 read ports are distributed across 7 banks (~7 ports/bank), not concentrated in a single monolithic SRAM.
 2. **Operand caching** — a small register cache (8–16 entries) captures recently-read mappings, reducing map table reads for frequently accessed registers. This can cut read port demand by 30–50% for typical workloads.
@@ -836,6 +850,7 @@ Populated by Rename during squash recovery (via `cmt_fip_write_*` signals). Drai
 | `MaxDestRegs` | Max destination registers per instruction | 2–4 | Determines per-instruction rename bandwidth. |
 | `MaxSrcRegs` | Max source registers per instruction | 4–8 | Determines per-instruction lookup bandwidth. |
 | `SquashWidth` | ROB entries processed per cycle during squash walk | 4–8 | Determines squash recovery throughput. |
+| `RmapSquashWidth` | RenameMap write ports available for squash recovery `setEntry()` per cycle | `SquashWidth` (default) | Decouples RenameMap write port count from ROB walk width. When `RmapSquashWidth < SquashWidth`, the ROB walk produces entries faster than the RenameMap can consume them, requiring a skim buffer. When `RmapSquashWidth > SquashWidth`, extra write ports go unused during squash. Default: equal to `SquashWidth`. |
 | `SquashCheckpointInterval` | Instructions between checkpoints | Per-branch or 16–32 | Must satisfy: `Interval × MaxDestRegs ≤ FreeInProgressBufDepth`. |
 | `NumCheckpoints` | Number of rename map checkpoint slots | 8–128 | ≥ max concurrent branch predictions in flight. |
 | `CkptSaveWidth` | Rename map entries copied per cycle during checkpoint save | 8–32 | Determined by checkpoint SRAM write port width. Larger values reduce save latency. |
@@ -928,12 +943,14 @@ for each ROB entry e where checkpoint.seqNum < e.seqNum ≤ SQ:
     for d in 0..e.num_dests-1:
         if e.newPhysReg[d] != e.prevPhysReg[d]:
             rmap.setEntry(e.archReg[d], e.prevPhysReg[d], is_commit=false)
+        scoreboard.setReg(e.newPhysReg[d])
 
 // Phase 3: Populate freeingInProgress from SQ to ROB tail
 for each ROB entry e where e.seqNum > SQ:
     for d in 0..e.num_dests-1:
         if e.newPhysReg[d] != e.prevPhysReg[d]:
             cmt_fip_write(e.newPhysReg[d])
+        scoreboard.setReg(e.newPhysReg[d])
 
 // Phase 4: After squash confirmed, Commit drains freeingInProgress
 // (executed by Commit, not Rename)
@@ -1046,3 +1063,103 @@ The detailed checkpoint pseudocode in Section 2.9 (both `checkpoint_save()` and 
 - Section 3 (cross-reference note): Expanded the gap description to list both `rmap_ckpt_*` and `fl_ckpt_*` signals with their canonical definitions, and noted that FreeList checkpoint signals are asserted simultaneously with RenameMap checkpoint signals for atomic save/restore.
 - Section 2.9 (Checkpoint Save): Added signal references (`rmap_ckpt_save_valid` + `rmap_ckpt_id` to RenameMap, `fl_ckpt_save_valid` + `fl_ckpt_save_id` to FreeList) to the save operation description.
 - Section 2.9 (Checkpoint Restore): Added signal references (`rmap_ckpt_restore_valid` + `rmap_ckpt_restore_id` to RenameMap, `fl_ckpt_restore_valid` + `fl_ckpt_restore_id` to FreeList, `fl_ckpt_restore_done` from FreeList) to the restore step descriptions.
+
+### GLM-S1: Bypass buffer organization ambiguity (unified vs. per-class)
+
+**Issue:** The bypass write buffer depth calculation (Section 2.3.1) assumes a unified buffer (32 entries total), while the area cost calculation assumes per-class buffers with incorrect math ("2128 bits per class" — 2128 is the total, not per-class; "4.3 Kbits total" does not match 2128 bits). The organization must be clearly specified as either unified or per-class, with consistent depth and area calculations.
+
+**Validation:** **Validated.** The C++ code at [rename_map.hh:74](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L74) uses `std::vector<PhysRegIdPtr>` with unbounded parallel access — no bypass buffer exists in software. The hardware bypass buffer organization is purely a spec design choice. Per-class buffers are the natural hardware choice because: (1) each class SRAM has its own bank (Section 4.3), so the bypass buffer should be co-located; (2) per-class buffers eliminate the class field from the CAM tag, reducing entry width; (3) per-class CAM lookup is simpler and faster. The original spec's depth calculation (32 entries for a unified buffer) and area calculation (2128 bits "per class" with 4.3 Kbits "total") were internally inconsistent.
+
+**Change:** Updated Section 2.3.1:
+- Changed buffer organization from unified to **per-class** (one per renameable register class, co-located with each class's SRAM bank)
+- Changed entry tag from `arch_reg` (RegIdWidth, includes class) to `arch_reg_idx` (RegIndexWidth, class is implicit) — saves 3 bits per entry
+- Updated bypass_lookup() pseudocode to index by class first, then search within the class buffer
+- Fixed depth calculation: per-class depth is `max(MaxWidth × MaxDestRegs + MaxDestRegs, RmapSquashWidth × MaxDestRegs)` = 18 entries per class (not 32 unified)
+- Fixed area calculation: per-class storage is `18 × (1 + 6 + 9) = 288` bits; total across 7 classes is `288 × 7 = 2016` bits ≈ 2.0 Kbits (not the incorrect "2128 bits per class ≈ 4.3 Kbits total")
+
+### GLM-S2: Missing Scoreboard setReg() calls in squash recovery pseudocode
+
+**Issue:** The squash recovery pseudocode in Sections 2.9 and 8.3 does not include `scoreboard->setReg()` calls, but gem5's `doSquash()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) calls `scoreboard->setReg(hb_it->newPhysReg)` for every squashed entry. This call is critical for fixed-mapping (misc) registers: after a squash, the producing instruction is discarded, but the fixed-mapping physical register may be re-referenced as a source register. If the scoreboard still marks it as not-ready, subsequent lookups will incorrectly stall.
+
+**Validation:** **Validated.** The C++ code at [rename.cc:969-976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L969-L976) explicitly calls `scoreboard->setReg(hb_it->newPhysReg)` unconditionally for all squashed entries (not gated by `newPhysReg != prevPhysReg`). The comment explains: "This is not necessary for renameable register as the physical register is unreachable until it gets recycled... This is instead required for fixed mapping registers which could be rereferenced as a source registers after the squash." The `setReg()` function at [scoreboard.hh:112-128](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112-L128) short-circuits for `isAlwaysReady()` registers, so the call is harmless for serializing misc regs. The block spec's Section 2.5 mentioned this interaction in prose ("Squash recovery: The Scoreboard's `setReg()` restores readiness for squashed registers") but the pseudocode in Sections 2.9 and 8.3 omitted it — a critical gap for hardware implementors.
+
+**Change:** Updated three locations:
+- Section 2.9 (`checkpoint_restore` pseudocode): Added `scoreboard.setReg(e.new_phys_reg[d])` in both Step 4 (gap walk) and Step 5 (freeingInProgress population), with inline comments explaining the rationale and C++ source reference
+- Section 2.9 (Recovery latency breakdown table): Added "Scoreboard `setReg()` updates" row noting it is overlapped with the gap walk (combinational)
+- Section 2.9: Added "Scoreboard interaction during squash recovery" paragraph explaining why this call is critical for fixed-mapping registers, harmless for renameable registers, and how to implement it in hardware (drive `sb_set_req_valid` + `sb_set_phys_reg` signals during the ROB gap walk)
+- Section 8.3 (Squash Recovery pseudocode): Added `scoreboard.setReg(e.newPhysReg[d])` in both Phase 2 and Phase 3
+
+### GLM-S3: Top-level spec uses NumRegClasses (8) where NumRegClasses_renameable (7) is correct
+
+**Issue:** The top-level spec uses `NumRegClasses` (= 8, including MiscRegClass) in several checkpoint-related statements where `NumRegClasses_renameable` (= 7) is correct, because MiscRegClass is not stored in checkpoints (it uses fixed identity mapping).
+
+**Validation:** **Validated.** The C++ code at [rename_map.hh:171](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L171) uses `std::array<SimpleRenameMap, CCRegClass + 1> renameMaps` — only 7 maps (IntRegClass through CCRegClass), not 8. MiscRegClass is handled separately via `regFile->getMiscRegId()` at [rename_map.hh:240](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L240) and is never stored in the rename map. The top-level spec's lines 2074, 2543, and 3191 all use `NumArchRegs × NumRegClasses` for checkpoint SRAM sizing, which overcounts by one class. Additionally, the FreeList signal `fl_alloc_empty[NumRegClasses]` (top-level spec Section 3.3.2, line 1012) should be `fl_alloc_empty[NumRegClasses_renameable]` since MiscRegClass has no free list. This is a top-level spec issue, but the block spec should document the discrepancy.
+
+**Change:** Updated Section 3 (cross-reference note) to add a "NumRegClasses vs. NumRegClasses_renameable discrepancy in top-level spec" paragraph listing the three affected locations in the top-level spec and the FreeList signal, noting that this block spec consistently uses `NumRegClasses_renameable`.
+
+### GLM-L1: Checkpoint restore latency inconsistency between sections
+
+**Issue:** Section 4.1 states checkpoint restore latency as `NumRegClasses_renameable + 1` = 8 cycles (per-class banking), while Section 2.9 states `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth)` = 28 cycles (bandwidth-limited). These are two different implementation options but the spec presents them inconsistently — Section 4.1 leads with 8 cycles then mentions 28 cycles as an alternative, while Section 2.9 only mentions 28 cycles.
+
+**Validation:** **Validated.** Both latency values are correct for their respective implementation approaches (per-class banking vs. bandwidth-limited), but the presentation is inconsistent. The C++ code has no checkpoint mechanism (uses history buffer), so there is no C++ reference for these latencies — they are hardware design parameters. The inconsistency could confuse implementors about which latency to expect.
+
+**Change:** Updated two locations:
+- Section 4.1 (Operation Latencies table): Changed the latency column for `checkpoint_save()` and `checkpoint_restore()` to explicitly present both options: "Per-class banking: N cycles; Bandwidth-limited: M cycles (typical: 28 cycles)"
+- Section 2.9 (Recovery latency breakdown table): Updated the "Checkpoint restore" row to include both implementation options with their respective latencies
+- Section 4.1 (`checkpoint_restore()` description): Added "Scoreboard setReg updates" to the total squash recovery latency components
+
+### GLM-L2: Commit signal width ambiguity
+
+**Issue:** The Commit → RenameMap signals in Section 3.2.1 use scalar widths (e.g., `cmt_map_set_req_valid` width 1), but Section 3.2.4 says "The signals are replicated `MaxDestRegs` times (or time-multiplexed)." The scalar widths are ambiguous for hardware implementation.
+
+**Validation:** **Validated.** The C++ code at [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265) iterates over all destination registers in a loop — software has no width constraint. For hardware, the signals must be vectorized to `MaxDestRegs` slots to support updating all destination registers of a committing instruction in one cycle. The block spec's convention (stated in the Section 3 signal width convention note) is to use vectorized widths. The scalar widths in Section 3.2.1 violated this convention.
+
+**Change:** Updated Section 3.2.1 signal table:
+- `cmt_map_set_req_valid`: width 1 → `MaxDestRegs`
+- `cmt_map_arch_reg`: width `RegIdWidth` → `RegIdWidth × MaxDestRegs`
+- `cmt_map_phys_reg`: width `PhysRegIdWidth` → `PhysRegIdWidth × MaxDestRegs`
+Updated Section 3.2.2:
+- `cmt_map_set_ack`: width 1 → `MaxDestRegs`
+Updated Section 3.2.4: Changed "replicated `MaxDestRegs` times (or time-multiplexed)" to "vectorized to `MaxDestRegs` slots as shown in the signal table above"
+
+### GLM-L3: Missing RmapSquashWidth parameter definition
+
+**Issue:** The coupling note in Section 3.1.1 mentions `RmapSquashWidth` as a parameter that "could decouple the RenameMap's write port count from the ROB's walk width," but it is not defined in Section 6 (Design Parameters). The signal widths use `SquashWidth` instead of `RmapSquashWidth`.
+
+**Validation:** **Validated.** The C++ code has no concept of separate squash widths — `doSquash()` processes one history buffer entry per loop iteration with no bandwidth parameter. In hardware, the ROB walk bandwidth (`SquashWidth`) and the RenameMap write port count for squash recovery are independent design parameters. Decoupling them allows tuning the RenameMap write port count independently of the ROB read port count. The parameter was mentioned but not formally defined, and signal widths still used `SquashWidth`.
+
+**Change:** Updated four locations:
+- Section 6 (Design Parameters): Added `RmapSquashWidth` parameter with description, typical value (`SquashWidth` default), and constraints (decoupling rationale, skim buffer requirement when `RmapSquashWidth < SquashWidth`)
+- Section 3.1.1 (signal table): Changed `rmap_set_req_valid`, `rmap_set_arch_reg`, `rmap_set_phys_reg` widths from `SquashWidth` to `RmapSquashWidth`
+- Section 3.1.2 (signal table): Changed `rmap_set_resp_done` width from `SquashWidth` to `RmapSquashWidth`
+- Section 3.2.3 (signal table): Changed `cmt_fip_write_valid`, `cmt_fip_write_phys_reg` widths from `SquashWidth` to `RmapSquashWidth`
+- Section 3.3.1 (ROB walk signals): Changed all `SquashWidth` references to `RmapSquashWidth`
+- Section 4.3 (port requirements): Changed `SquashWidth` to `RmapSquashWidth` in squash port counts and total calculations
+
+### DS/Kimi: Checkpoint signals in top-level spec
+
+**Issue:** Checkpoint save/restore signals should be added to the top-level spec's Section 3.3.1 interface tables for completeness. The top-level spec previously stated these signals were "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific."
+
+**Validation:** **Validated.** The top-level spec now includes Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface) with full signal tables for save and restore operations. However, these signals are still not cross-referenced in Section 3.3.1 (the main Rename ↔ RenameMap interface section), which reduces discoverability. The block spec's cross-reference note was outdated — it still stated that the top-level spec "does not include checkpoint save/restore signals" when in fact Section 3.3.22b now defines them (with slightly different signal names: `rmap_checkpoint_save_valid` vs. this spec's `rmap_ckpt_save_valid`).
+
+**Change:** Updated Section 3 (cross-reference note) to:
+- Acknowledge that the top-level spec now has Section 3.3.22b with checkpoint signals
+- Map the top-level spec's signal names to this block spec's signal names (minor naming differences)
+- Note that Section 3.3.1 still does not cross-reference checkpoint signals (recommendation to add)
+- Removed the outdated statement that "The top-level spec does not include checkpoint save/restore signals"
+
+### Kimi: Signal timing brevity and checkpoint interaction timing
+
+**Issue:** Some interface signal timing descriptions are too brief (just "Combinational"), and checkpoint signal timing could be more explicit about cycle boundaries and latency.
+
+**Validation:** **Partially validated.** The "Combinational" timing label is accurate for most request signals — they are asserted combinationally and take effect in the same cycle. However, checkpoint signals have multi-cycle latency that should be documented in the signal description. The response signals `rmap_ckpt_save_done` and `rmap_ckpt_restore_done` were labeled "Combinational" but should be "Registered" since they are asserted after the multi-cycle operation completes (which involves registered SRAM writes).
+
+**Change:** Updated Section 3.1.1 (checkpoint request signals):
+- `rmap_ckpt_save_valid`: Added "Asserted for one cycle" and latency information
+- `rmap_ckpt_id`: Added "Must be stable while `rmap_ckpt_save_valid` is asserted"
+- `rmap_ckpt_restore_valid`: Added "Asserted for one cycle", "Rename is stalled until `rmap_ckpt_restore_done` is asserted", and latency information
+- `rmap_ckpt_restore_id`: Added "Must be stable while `rmap_ckpt_restore_valid` is asserted"
+
+Updated Section 3.1.2 (checkpoint response signals):
+- `rmap_ckpt_save_done`: Changed timing from "Combinational" to "Registered (1 cycle after final SRAM write)", added "Asserted for one cycle" and next-action guidance
+- `rmap_ckpt_restore_done`: Changed timing from "Combinational" to "Registered (1 cycle after final SRAM write)", added "Asserted for one cycle" and next-action guidance
