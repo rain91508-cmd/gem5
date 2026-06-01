@@ -64,16 +64,16 @@ the routing; an instruction matches exactly one row.
 
 For each instruction entering dispatch:
 
-| Instruction Type | IQ Insertion | LSQ Insertion | IQ Insert Qualifier | gem5 Function |
-|-----------------|--------------|---------------|---------------------|---------------|
-| **Non-memory op** | Yes (`iq_insert_valid`) | — | `00` (normal) | `instQueue.insert(inst)` |
-| **Load** | Yes | Yes (LQ) | `00` (normal) | `ldstQueue.insertLoad()` + `instQueue.insert()` |
-| **Store** | Yes | Yes (SQ) | `00` (normal) | `ldstQueue.insertStore()` + `instQueue.insert()` |
-| **Store conditional** | Yes | Yes (SQ) | `01` (non-speculative) | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
-| **Atomic (AMO)** | Yes | Yes (SQ) | `01` (non-speculative) | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
-| **Barrier (read/write)** | Yes | — | `10` (barrier) | `instQueue.insertBarrier()` |
-| **Non-speculative non-mem** | Yes | — | `01` (non-speculative) | `instQueue.insertNonSpec(inst)` |
-| **NOP** | No (bypass) | — | — | `instQueue.recordProducer()` (effectively no-op for NOPs) |
+| Instruction Type | IQ Insertion | LSQ Insertion | IQ Insert Qualifier | `setCanCommit()` | gem5 Function |
+|-----------------|--------------|---------------|---------------------|-------------------|---------------|
+| **Non-memory op** | Yes (`iq_insert_valid`) | — | `00` (normal) | — | `instQueue.insert(inst)` |
+| **Load** | Yes | Yes (LQ) | `00` (normal) | — | `ldstQueue.insertLoad()` + `instQueue.insert()` |
+| **Store** | Yes | Yes (SQ) | `00` (normal) | — | `ldstQueue.insertStore()` + `instQueue.insert()` |
+| **Store conditional** | Yes | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
+| **Atomic (AMO)** | Yes | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
+| **Barrier (read/write)** | Yes | — | `10` (barrier) | Yes | `instQueue.insertBarrier()` |
+| **Non-speculative non-mem** | Yes | — | `01` (non-speculative) | Yes | `instQueue.insertNonSpec(inst)` |
+| **NOP** | No (bypass) | — | — | Yes | `instQueue.recordProducer()` (effectively no-op for NOPs) |
 
 > **NOP bypass semantics (gem5 behavior):** NOPs have `numDestRegs() == 0`, so
 > `recordProducer()` never executes the `addToProducers()` loop. NOPs are
@@ -86,6 +86,28 @@ For each instruction entering dispatch:
 > does not receive a `setReg` for NOPs — their destination registers were
 > never marked busy by Rename in the first place (NOPs have no physical
 > destination registers).
+
+> **`setCanCommit()` at dispatch time (non-speculative instructions):**
+> Store conditionals, atomics, barriers, and non-speculative non-memory ops
+> have `setCanCommit()` called at dispatch time
+> ([iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035) for store
+> conditionals,
+> [iew.cc:1047](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1047) for barriers,
+> [iew.cc:1073](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1073) for
+> non-speculative non-memory ops). This is critical for correct commit
+> scheduling: these instructions are inserted into the IQ as non-speculative
+> (qualifier `01` or `10`) and are not scheduled until Commit triggers them
+> via `bc_non_spec_seqnum` (Section 2.9). Without `setCanCommit()` at
+> dispatch, the ROB would not recognize these instructions as commit-eligible
+> when they reach the head, and Commit would never assert
+> `bc_non_spec_seqnum` to schedule them — resulting in deadlock. The
+> `setCanCommit()` flag at dispatch does **not** mean the instruction has
+> executed; it means the instruction is eligible for commit processing once it
+> reaches the ROB head. Commit still waits for the instruction to complete
+> execution before actually committing it. In the hardware interface, this
+> maps to asserting `wb_rob_update_set_can_commit` at dispatch time for
+> non-speculative instruction types, separate from the writeback-phase
+> assertion for normal instructions.
 
 > **`iq_insert_qualifier` encoding (Section 3.3.5):** `00` = normal speculative,
 > `01` = non-speculative (no source dependency edges registered; waits for
@@ -386,10 +408,18 @@ which:
 This path is **asynchronous** with respect to `IEW::tick()` — it can fire in
 any cycle when the D-cache response arrives, not just during Phase 4.
 
-> **Async writeback port conflict:** When `wbNumInst` is reset to 0 at the end
-> of `executeInsts()` ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)),
-> all async load writebacks target slot 0 of the writeback pipeline register
-> via `instToCommit()`. If multiple D-cache responses arrive in the same cycle
+> **Async writeback port conflict:** `wbNumInst` is reset to 0 at three
+> locations each cycle: (1) at the start of `tick()`
+> ([iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)),
+> (2) at the start of `executeInsts()`
+> ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140)), and
+> (3) at the end of `executeInsts()`
+> ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)).
+> The end-of-`executeInsts()` reset (location 3) is the one relevant to
+> async load writebacks — after synchronous writeback processing completes,
+> `wbNumInst` is reset so that async load writeback events (Section 2.3.7)
+> can correctly place instructions into the writeback pipeline register
+> starting at slot 0. If multiple D-cache responses arrive in the same cycle
 > (e.g., two loads completing simultaneously), each `LdWritebackEvent` fires
 > sequentially within that cycle, and `instToCommit()` increments `wbNumInst`
 > for each. However, if the total number of async writebacks exceeds `wbWidth`,
@@ -566,10 +596,15 @@ arbitration instead of the time-buffer-indexed approach, which would provide
 more flexible writeback scheduling at the cost of additional comparator
 logic.
 
-The `wbNumInst` counter is reset to 0 at the end of `executeInsts()`
-([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)) so that
-asynchronous load writeback events (Section 2.3.7) can correctly place
-instructions into the writeback pipeline register outside of Phase 4.
+The `wbNumInst` counter is reset to 0 at three points each cycle: at the
+start of `tick()` ([iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)),
+at the start of `executeInsts()`
+([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140)), and at the
+end of `executeInsts()`
+([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)). The
+end-of-`executeInsts()` reset ensures that asynchronous load writeback events
+(Section 2.3.7) can correctly place instructions into the writeback pipeline
+register outside of Phase 4.
 
 Instructions are marked ready for commit when they are placed into the
 writeback pipeline register by `instToCommit()`. The `writebackInsts()` function processes them
@@ -746,11 +781,14 @@ load-vs-non-load asymmetry in mispredict detection timing:
    (`!fetchRedirect[tid] || !toCommit->squash[tid] || toCommit->squashedSeqNum[tid] > inst->seqNum`)
    prevents overwriting it unless the load is older.
 
-3. **`wbNumInst` reset:** The `wbNumInst` counter is reset to 0 at the end of
-   `executeInsts()` ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375))
-   specifically so that async load writebacks can use `instToCommit()` to place
-   instructions into the writeback pipeline register without conflicting with
-   Phase 4 writeback slot allocation.
+3. **`wbNumInst` reset:** The `wbNumInst` counter is reset to 0 at three
+   points each cycle
+   ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140),
+   [iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375),
+   [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)).
+   The end-of-`executeInsts()` reset specifically ensures async load writebacks
+   can use `instToCommit()` to place instructions into the writeback pipeline
+   register without conflicting with Phase 4 writeback slot allocation.
 
 4. **Activity wakeup:** The async path calls `iewStage->activityThisCycle()`
    to ensure the CPU ticks if the IEW stage is currently idle, preventing
@@ -1581,7 +1619,7 @@ immediately:
 | `mdu_violation_valid` | Same cycle as `lsq_store_violation` | StoreSet predictor misses a training opportunity; future violations possible |
 | `bc_non_spec_seqnum` | Asserted for 1 cycle when a non-speculative instruction reaches commit head | Non-speculative instruction remains unscheduled; pipeline deadlock |
 | `bc_strictly_ordered_load` | Asserted for 1 cycle when strictly-ordered load is cleared at commit | Load not replayed; pipeline stalls indefinitely |
-| `fetchRedirect[tid]` | Set true when a squash signal is written; never explicitly cleared (reset per-thread on new execution) | Multiple squashes for the same thread in the same cycle are suppressed |
+| `fetchRedirect[tid]` | Set true when a squash signal is written; explicitly cleared to `false` at the start of `executeInsts()` every cycle ([iew.cc:1144](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1144)) | Multiple squashes for the same thread in the same cycle are suppressed |
 
 #### 4.6.4 Multi-Cycle Stretched Signals
 
@@ -1598,9 +1636,12 @@ The LSQ's `LdWritebackEvent` (Section 2.3.7) fires asynchronously and
 interacts with synchronous IEW state:
 
 1. **`toCommit` wire write:** Async events write directly to `toCommit->insts[wbNumInst]`
-   via `instToCommit()`. If `wbNumInst` has been reset (end of `executeInsts()`),
-   the write targets slot 0. This is safe because same-cycle writebacks were
-   already processed in Phase 4.
+   via `instToCommit()`. `wbNumInst` is reset to 0 at three points each cycle
+   ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140),
+   [iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375),
+   [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432));
+   after the end-of-`executeInsts()` reset, the write targets slot 0.
+   This is safe because same-cycle writebacks were already processed in Phase 4.
 
 2. **`checkMisprediction()` guard:** The async call uses the same `fetchRedirect[tid]`
    and `toCommit->squash[tid]` guards as the synchronous path (Section 2.5).
@@ -1939,3 +1980,11 @@ This section documents the review issues that were validated against the C++ sou
 |-------|-----------|-------------|
 | **ROB insertion deviation** should be consistently reflected in all specs. | **Partially validated.** The deviation is already documented in Section 7 (gem5 Deviations Summary) as deviation #3, but the reference "Section 2.6" was incorrect — Section 2.6 in the IEW spec covers Memory Ordering Violation Handling, not ROB insertion. | Fixed the reference in deviation #3 from "Section 2.6" to "Top-level spec Section 2.6, Rename block spec" to correctly point to where ROB insertion is defined. |
 | **Multi-cycle execution pipeline** needs more detail. | **Validated.** Same as GLM IEW-S2. | Same change as GLM IEW-S2 — added multi-cycle execution pipeline detail to Section 2.3.2. |
+
+### CP Review Issues
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **CP-C1** [Critical]: `wbNumInst` reset location reference incorrect — spec cites only L1375, but actual resets occur at L1140, L1375, and L1432. | **Validated.** All three reset locations confirmed in iew.cc: L1140 (start of `executeInsts()`), L1375 (end of `executeInsts()`, with comment about async writeback), L1432 (start of `tick()`). The L1375 reference was correct for the async writeback context but incomplete — the other two resets were not documented. | Updated all four references to `wbNumInst` reset (Sections 2.3.7, 2.4.3, 2.5, and 4.6.5) to cite all three locations with line numbers and explain the role of each reset. |
+| **CP-C2** [Critical]: `setCanCommit()` for atomics/barriers at dispatch time not documented — at iew.cc:1047 and iew.cc:1073, `setCanCommit()` is called for atomics and barriers at dispatch. Without it, these instructions would deadlock at commit. | **Validated.** `setCanCommit()` is called at dispatch for: store conditionals (L1035), barriers (L1047), non-speculative non-memory ops (L1073), and NOPs (L1056). This is essential for non-speculative instructions because they are inserted into the IQ with qualifier `01`/`10` and are not scheduled until Commit triggers `bc_non_spec_seqnum`. Without `setCanCommit()`, the ROB would never recognize them as commit-eligible, and Commit would never trigger their scheduling — causing deadlock. | Added `setCanCommit()` column to the dispatch routing table (Section 2.1). Added detailed blockquote note explaining the semantics, rationale, deadlock scenario, and hardware interface mapping (`wb_rob_update_set_can_commit` at dispatch time). |
+| **CP-M1** [Medium]: `fetchRedirect[tid]` is explicitly cleared to `false` every cycle at iew.cc:1144, contradicting the spec's statement that it is "never explicitly cleared." | **Validated.** At iew.cc:1144, `fetchRedirect[tid] = false` is executed for all active threads at the start of `executeInsts()` every cycle. The spec's Section 4.6.3 stated "never explicitly cleared (reset per-thread on new execution)" which was incorrect. | Updated Section 4.6.3 one-shot signal table to state that `fetchRedirect[tid]` is "explicitly cleared to `false` at the start of `executeInsts()` every cycle" with code reference to iew.cc:1144. |

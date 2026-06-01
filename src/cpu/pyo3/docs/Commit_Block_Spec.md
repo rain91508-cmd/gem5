@@ -847,6 +847,7 @@ polling and acknowledgment.
 | `lastCommitedSeqNum[MaxThreads]` | Per-thread | Sequence number of the last committed instruction. Updated on each commit. Used by `squashAll()` when ROB is empty. | [commit.hh:431](file:///home/cp/gem5/src/cpu/o3/commit.hh#L431) |
 | `squash_in_progress[MaxThreads]` | Per-thread | Derived from `commitStatus[tid] == ROBSquashing`. True while the ROB is actively squashing (between squash initiation and `rob->isDoneSquashing(tid)` returning true). Used as the drain condition for `freeingInProgress` buffer (Section 2.9) — when false, the squash is confirmed complete and Commit can drain buffered physical registers to the FreeList. In gem5, the equivalent check is `fromCommit->commitInfo[tid].robSquashing` read by Rename; this spec internalizes it as a Commit-local flag since Commit itself produces `robSquashing`. | Derived from `commitStatus[tid]` at [commit.hh:108](file:///home/cp/gem5/src/cpu/o3/commit.hh#L108) |
 | `noSquashFromTC[MaxThreads]` | Per-thread | Temporarily set to `true` during trap execution and interrupt processing to prevent state updates from triggering TC squashes. Cleared after the critical section. | `thread[tid]->noSquashFromTC` at [commit.cc:691,1210,1223](file:///home/cp/gem5/src/cpu/o3/commit.cc#L691) |
+| `committedStores[MaxThreads]` | Per-thread | Per-thread flip-flop: set when a store or atomic instruction commits ([commit.cc:1287-1288](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1287-L1288)); cleared at the start of each tick ([commit.cc:613](file:///home/cp/gem5/src/cpu/o3/commit.cc#L613)). Participates in the `emptyROB` four-way conjunction (Section 2.7) to prevent a race where the ROB empties on the same cycle a store commits. Not an interface signal — internal to Commit. Affects `bc_rob_empty` output. | [commit.hh:437](file:///home/cp/gem5/src/cpu/o3/commit.hh#L437) |
 
 ### 2.12 HTM Support (Omitted)
 
@@ -870,6 +871,24 @@ correct ROB occupancy information from cycle 0
 ---
 
 ## 3. Interfaces
+
+**Top-level spec signal consistency note:** The following signals defined in
+this block spec are missing or have incorrect dimensions in the top-level spec
+(HW_Friendly_O3_Architecture_Spec.md) and should be added in a future update:
+
+| Signal | Block Spec Section | Top-Level Spec Section | Gap |
+|--------|-------------------|----------------------|-----|
+| `rob_clear_can_commit_req` | 3.2.1 | 3.3.12 | Missing from Commit → ROB table |
+| `rob_clear_can_commit_thread` | 3.2.1 | 3.3.12 | Missing from Commit → ROB table |
+| `cmt_map_set_req_valid` | 3.3.1 | 3.3.13 | Width should be `[commitWidth × MaxDestRegs]`, not `1` |
+| `cmt_map_arch_reg` | 3.3.1 | 3.3.13 | Width should be `RegIdWidth × commitWidth × MaxDestRegs` |
+| `cmt_map_phys_reg` | 3.3.1 | 3.3.13 | Width should be `PhysRegIdWidth × commitWidth × MaxDestRegs` |
+| `bc_non_spec_seqnum` | 3.5.4 | 3.2.1 (IEW) | Missing from IEW section |
+| `bc_strictly_ordered_load` | 3.5.4 | 3.2.1 (IEW) | Missing from IEW section |
+| `bc_strictly_ordered` | 3.5.4 | 3.2.1 (IEW) | Missing from IEW section |
+| `cmt_fip_write_valid` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
+| `cmt_fip_write_phys_reg` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
+| `cmt_fip_write_thread` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
 
 ### 3.1 IEW → Commit Forward Bus: `iew_to_commit`
 
@@ -1167,6 +1186,39 @@ sequence, with timing phase annotations:
    access schedule (see ROB block spec Section on SRAM port arbitration).
    The registered head pointer is updated at the end of the cycle with
    `head_ptr <= head_ptr + num_committed`.
+
+   **Critical path mitigation for wide commit:** The combinational cascade from
+   stage 0 through stage `commitWidth-1` creates a critical path that scales
+   linearly with `commitWidth`. For `commitWidth ≤ 4`, this path is typically
+   manageable. For `commitWidth ≥ 8`, the following mitigations are recommended:
+
+   1. **Eligibility pre-compute:** Compute commit eligibility for the next
+      `commitWidth` ROB entries in the previous cycle (during the ROB head
+      read phase). This converts the eligibility check from a sequential
+      dependency to a parallel operation, reducing the cascade to just the
+      head-pointer advancement chain.
+   2. **Speculative head offset fast path:** The effective head address for
+      stage `i` is `head_ptr + i`. This addition can be pre-computed in
+      parallel for all stages using a carry-save adder tree, rather than
+      relying on the sequential increment from stage `i-1`. The ROB SRAM
+      must support `commitWidth` parallel read addresses.
+   3. **Two-phase commit (cycle splitting):** For very wide commits
+      (`commitWidth ≥ 16`), split the commit loop across two half-cycles
+      using a two-phase clock: phase 1 reads ROB entries and checks
+      eligibility; phase 2 performs commit actions (RenameMap update,
+      FreeList free, ROB retire). This doubles the available evaluation
+      time at the cost of clock routing complexity.
+   4. **Commit-width throttling:** Dynamically reduce the effective commit
+      width in high-frequency designs. For example, commit up to 4
+      instructions per cycle even if `commitWidth = 8`, processing the
+      remaining instructions in the next cycle. This trades throughput for
+      frequency and is appropriate when the commit loop is not the
+      bottleneck (e.g., memory-bound workloads).
+   5. **Banked ROB SRAM:** Partition the ROB SRAM into `commitWidth` banks
+      with interleaved addressing (entry `i` maps to bank `i % commitWidth`).
+      This allows all `commitWidth` head entries to be read simultaneously
+      without multi-port SRAM overhead. The head pointer advancement is a
+      simple bank-select increment.
 4. **[Combinational] Broadcast**: Update backward bus signals
    (`freeROBEntries`, `emptyROB`, `usedROB`, `doneSeqNum`, squash signals).
    Clear `changedROBNumEntries[tid]` after broadcasting.
@@ -1590,3 +1642,71 @@ C++ source code, and what change was made to the spec.
 |-------|-----------|--------|
 | SerializeAfter deviation should be cross-referenced in both Rename and IQ specs | **Yes** — The deviation is documented in IQ block spec Section 2.13/7.6 and Rename block spec Section 2.7.2/7.4, but the Commit spec's Section 7.2 lacked cross-references to these. | Added cross-references in Section 7.2 |
 | Commit-width arbitration for SMT needs more detail | **Yes** — Overlaps with DS COMMIT-S2. | Merged with DS COMMIT-S2 resolution (Section 2.8) |
+
+### Current Review Issues
+
+#### COMMIT-S3 (SIGNIFICANT): Commit loop combinational critical path lacks mitigation strategies
+
+**Issue:** Section 4.1 documents the commit loop as a combinational cascade
+that scales with `commitWidth` and notes that "this may require timing
+optimization or splitting across multiple phases within the cycle," but does
+not provide concrete mitigation strategies for wide commit widths.
+
+**C++ Validation:** The C++ commit loop at
+[commit.cc:899-1108](file:///home/cp/gem5/src/cpu/o3/commit.cc#L899-L1108)
+is a sequential `for` loop with no timing concern (software executes in zero
+simulated time). The combinational cascade is a hardware-only concern arising
+from loop unrolling.
+
+**Validated:** Yes. The combinational critical path is real for hardware
+implementations with `commitWidth ≥ 8`.
+
+**Change:** Added "Critical path mitigation for wide commit" subsection in
+Section 4.1 with five concrete strategies: (1) eligibility pre-compute,
+(2) speculative head offset fast path with carry-save adder tree, (3) two-phase
+commit with cycle splitting, (4) commit-width throttling, (5) banked ROB SRAM
+with interleaved addressing.
+
+#### COMMIT-S4 (SIGNIFICANT): Commit signals missing from top-level spec interface tables
+
+**Issue:** Several signals defined in this block spec's interface sections are
+missing from or have incorrect dimensions in the top-level spec's interface
+signal tables (Sections 3.2.1, 3.3.12–3.3.14).
+
+**C++ Validation:** Cross-referenced the top-level spec against this block
+spec. The gaps are documentation inconsistencies between the two specs, not
+C++ validation issues.
+
+**Validated:** Yes. 11 signals have gaps: 2 missing from Commit → ROB
+(`rob_clear_can_commit_req`, `rob_clear_can_commit_thread`), 3 with incorrect
+dimensions in Commit → RenameMap (`cmt_map_set_req_valid`,
+`cmt_map_arch_reg`, `cmt_map_phys_reg`), 3 missing from the IEW backward bus
+section (`bc_non_spec_seqnum`, `bc_strictly_ordered_load`,
+`bc_strictly_ordered`), and 3 missing from Commit ↔ FreeList
+(`cmt_fip_write_valid`, `cmt_fip_write_phys_reg`, `cmt_fip_write_thread`).
+
+**Change:** Added "Top-level spec signal consistency note" table at the start
+of Section 3, listing all 11 signals with their block spec section, top-level
+spec section, and the nature of the gap.
+
+#### COMMIT-M4 (MINOR): `committedStores` not in Key State Variables table
+
+**Issue:** `committedStores[tid]` is documented in Section 2.5 as a
+per-thread register (flip-flop) and participates in the `emptyROB` four-way
+conjunction (Section 2.7), but it is not listed in the Key State Variables
+table (Section 2.11). This makes it easy to overlook when implementing the
+`emptyROB` logic.
+
+**C++ Validation:** C++ declares `bool committedStores[MaxThreads]` at
+[commit.hh:437](file:///home/cp/gem5/src/cpu/o3/commit.hh#L437), set during
+commit loop at [commit.cc:1287-1288](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1287-L1288),
+cleared at tick start at [commit.cc:613](file:///home/cp/gem5/src/cpu/o3/commit.cc#L613).
+It is an internal Commit state variable, not an interface signal.
+
+**Validated:** Yes. The variable was documented in Section 2.5 but omitted
+from the state variables table.
+
+**Change:** Added `committedStores[MaxThreads]` to the Key State Variables
+table (Section 2.11) with full description: flip-flop behavior, set/clear
+timing, role in `emptyROB` conjunction, and note that it is internal to
+Commit (not an interface signal).

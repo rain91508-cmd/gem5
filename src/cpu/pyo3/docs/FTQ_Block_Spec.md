@@ -611,7 +611,43 @@ The FTQ maintains fully independent per-thread state for SMT support.
 | `ftq[tid]` | `list<FetchTargetPtr>` (gem5) / Circular SRAM buffer (HW) | Per-thread queue of fetch targets |
 | `ftqStatus[tid]` | `Status` enum | Per-thread FTQ status (Invalid, Valid, Locked) |
 | `count[tid]` | `unsigned` (implicit in gem5 via `list.size()`) | Number of entries in per-thread queue |
-| `ftq_head_reg[tid]` | N/A (gem5 returns pointer) / FetchTarget struct register (HW) | Registered copy of the head entry for combinational access by Fetch. In gem5, `readHead()` returns `ftq[tid].front()` — a direct pointer providing zero-latency access. In hardware, a pure SRAM read has 1-cycle latency, so the head entry must be held in a register to enable same-cycle combinational output on the `ftq_to_fetch` interface. Updated when: (a) a new entry becomes head after `popHead()` advances the head pointer, (b) an `insert()` into an empty queue makes the new entry the head, (c) `squash()` or `resetState()` clears the queue (register invalidated). The register is gated by `ftq_head_valid`: when the FTQ is Invalid or empty, the register contents are don't-care and Fetch must not consume them. |
+| `ftq_head_reg[tid]` | N/A (gem5 returns pointer) / FetchTarget struct register (HW) | Registered copy of the head entry for combinational access by Fetch. In gem5, `readHead()` returns `ftq[tid].front()` — a direct pointer providing zero-latency access. In hardware, a pure SRAM read has 1-cycle latency, so the head entry must be held in a register to enable same-cycle combinational output on the `ftq_to_fetch` interface. Updated when: (a) a new entry becomes head after `popHead()` advances the head pointer — requires a 1-cycle SRAM read of the new head entry before the register is updated (see SRAM read latency note below), (b) an `insert()` into an empty queue makes the new entry the head — the entry is written to SRAM in the same cycle and can be forwarded to `ftq_head_reg` without an additional SRAM read, (c) `squash()` or `resetState()` clears the queue (register invalidated). The register is gated by `ftq_head_valid`: when the FTQ is Invalid or empty, the register contents are don't-care and Fetch must not consume them. |
+
+> **SRAM read latency for `ftq_head_reg` update after `popHead()`:** After a
+> successful `popHead()`, the head pointer advances to the next entry. In gem5,
+> `ftq[tid].front()` immediately returns the new head (linked list, O(1), zero
+> latency). In hardware, the circular SRAM buffer requires a read cycle to
+> access the new head entry at the updated `head[tid]` address. With a
+> synchronous SRAM:
+>
+> | Cycle | Event |
+> |-------|-------|
+> | N | `popHead()` request. Head pointer advances: `head[tid] = (head[tid] + 1) mod FTQSize`. SRAM read initiated at new `head[tid]` address. |
+> | N+1 | SRAM read data available. `ftq_head_reg[tid]` updated at clock edge. New head entry available combinationally to Fetch. |
+>
+> This introduces a **1-cycle bubble** after `popHead()` where the new head
+> entry is not yet available in `ftq_head_reg`. During this bubble,
+> `ftq_head_valid[tid]` must be deasserted (or held from the previous value if
+> the queue is now empty). Fetch must wait one cycle before reading the new
+> head entry. This latency is unavoidable with synchronous SRAM; it can be
+> hidden by prefetching the next entry speculatively when the current head is
+> first read (read-ahead of the head pointer), at the cost of a second read
+> port or a small shadow register.
+>
+> **Alternative — asynchronous SRAM (combinational read):** If the FTQ SRAM
+> supports combinational (asynchronous) read, the new head entry is available
+> in the same cycle as the pointer advance. In this case, `ftq_head_reg` can
+> be updated combinationally within Cycle N, and no bubble occurs. However,
+> asynchronous SRAM has timing and area implications that may not be suitable
+> for all implementations. The spec assumes synchronous SRAM (1-cycle read
+> latency) as the default; implementations using asynchronous SRAM may reduce
+> the bubble to zero.
+>
+> **`insert()` into empty queue — no SRAM read needed:** When BAC inserts an
+> entry into an empty queue, the entry data is available from the `bac_to_ftq`
+> pipeline register in the same cycle. The FTQ can forward this data directly
+> to `ftq_head_reg` without an additional SRAM read, avoiding the 1-cycle
+> bubble.
 
 ### 2.8 Query Operations
 
@@ -836,6 +872,55 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 | `fetch → ftq` (control) | `ftq_invalidate` | **Combinational** | Invalidate must take effect immediately |
 | `bac → ftq` (control) | `ftq_squash`, `ftq_lock` | **Combinational** | Squash/lock must take effect immediately |
 
+### 4.2.1 Concurrent Control Signal Arbitration
+
+In gem5 C++, `invalidate()` (called by Fetch) and `squash()` (called by BAC)
+are sequential function calls within their respective stage `tick()` functions.
+The O3 CPU evaluates stages in a fixed order within each cycle, so there is no
+true concurrency. In hardware, however, `ftq_invalidate[tid]` (from Fetch) and
+`ftq_squash[tid]` (from BAC) are combinational signals that may be asserted in
+the same cycle. An explicit arbitration rule is required.
+
+**Scenario:** A Commit or Decode squash signal arrives at BAC in the same cycle
+that Fetch detects a `popHead()` failure or PC out-of-range condition. BAC
+asserts `ftq_squash[tid]` while Fetch asserts `ftq_invalidate[tid]`.
+
+**Arbitration rule — squash takes priority over invalidate:**
+
+| Priority | Signal | Rationale |
+|----------|--------|-----------|
+| 1 (highest) | `ftq_squash[tid]` | Correctness operation: fully clears all entries and restores `Valid` state. Subsumes invalidate's effect (Invalid → Valid is strictly stronger than Valid → Invalid). |
+| 2 | `ftq_invalidate[tid]` | Blocks Fetch consumption but does not clear entries. If squash is also asserted, invalidate is redundant — squash already restores Valid state. |
+
+**Implementation:**
+
+```
+if (ftq_squash[tid]):
+    // Squash takes priority: clear all entries, restore Valid
+    head[tid] = 0; tail[tid] = 0; count[tid] = 0
+    ftqStatus[tid] = Valid
+elif (ftq_invalidate[tid] && count[tid] > 0):
+    // Invalidate only if squash is not asserted
+    ftqStatus[tid] = Invalid
+```
+
+**Interaction with `ftq_lock[tid]`:** If both `ftq_squash[tid]` and
+`ftq_lock[tid]` are asserted in the same cycle, squash also takes priority
+over lock. Squash clears all entries and restores Valid, making the lock
+request moot. The priority order is: `ftq_squash` > `ftq_lock` > `ftq_invalidate`.
+
+**Validation against C++ code:** In gem5, this scenario cannot cause
+inconsistency because stages execute sequentially. If BAC's `tick()` runs
+after Fetch's `tick()` in the same cycle, BAC's `squash()` overwrites
+Fetch's `invalidate()` — the FTQ ends in `Valid` state, which is the correct
+outcome matching the hardware arbitration rule. The C++ code at
+[bac.cc:290-371](file:///home/cp/gem5/src/cpu/o3/bac.cc#L290-L371) shows that
+BAC processes squash signals from Commit, Decode, and Fetch in
+`checkAndUpdateBPUSignals()`, always calling `squashBpuHistories()` then
+`ftq->squash()` regardless of the FTQ's current state. This confirms that
+squash is designed to work from any state, making it safe to prioritize over
+invalidate.
+
 ### 4.3 Recovery Timing — Cycle-Accurate Protocol
 
 This section provides a register-transfer-level (RTL) cycle-by-cycle description
@@ -972,10 +1057,13 @@ in the same cycle, the net effect is:
    The head entry is held in a registered head buffer (`ftq_head_reg[tid]`,
    see Section 2.7) that provides combinational output on the `ftq_to_fetch`
    interface. Without this register, a pure SRAM read would add 1-cycle
-   latency to every head access, reducing fetch throughput. The head buffer
-   is updated in the same cycle as the head pointer advances (after
-   `popHead()` or `insert()` into an empty queue), so the next head entry
-   is available combinationally in the following cycle.
+   latency to every head access, reducing fetch throughput. After a successful
+   `popHead()`, the head pointer advances and a 1-cycle SRAM read is required
+   to populate `ftq_head_reg` with the new head entry (see Section 2.7 SRAM
+   read latency note). This introduces a 1-cycle bubble between consecutive
+   fetch target consumptions with synchronous SRAM. The bubble can be
+   eliminated with asynchronous (combinational-read) SRAM or by speculatively
+   prefetching the next entry when the current head is first read.
 
 2. **popHead failure → bacResteer → FTQ invalidate** — The popHead failure
    detection, Fetch's mispredict flag, and the invalidate signal to FTQ
@@ -1087,15 +1175,20 @@ in the same cycle, the net effect is:
 |-------|-----------------|-------------|-----------------|----------------|
 | **Invalid** | `0` | FTQ is not ready. Fetch cannot consume entries. Requires squash to recover. | `popHead()` failure (both cases); `invalidate()` on non-empty queue | `squash()` restores to Valid; `resetState()` |
 | **Valid** | `1` | Normal operational state. FTQ has 0 or more entries and can accept/dequeue. | `squash()` or `resetState()` | `lock()` → Locked; `popHead()` failure → Invalid; `invalidate()` → Invalid |
+| **Full** | `2` | **⚠️ DEAD CODE** — never assigned in C++. `isFull()` uses `ftq[tid].size() >= numEntries` ([ftq.cc:133](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L133)) instead. Omit from HW status enum; use counter comparison (`count[tid] >= FTQSize`). When the FTQ is "full", `ftqStatus` remains `Valid`. | N/A (never entered) | N/A |
 | **Locked** | `3` | Head entry is still accessible but queue is blocked. All non-head entries are stale. | `lock(tid)` called by BAC | `popHead()` → Invalid (then squash recovers) |
 
 > **HW note on `Full` state:** The gem5 `Status` enum defines `Full = 2` at
 > [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243), but this value
-> is **never assigned** to `ftqStatus` — it is dead code. Instead, `isFull()`
-> checks `ftq[tid].size() >= numEntries` directly. A hardware implementation
-> should not include `Full` in the status enum; use a counter comparison
-> (`count[tid] >= FTQSize`) to detect the full condition. When the FTQ is
-> "full", `ftqStatus` remains `Valid`.
+> is **never assigned** to `ftqStatus` — it is dead code. Validation confirms
+> that all `ftqStatus` assignments in [ftq.cc](file:///home/cp/gem5/src/cpu/o3/ftq.cc)
+> use only `Valid` (lines 100, 206), `Invalid` (lines 147, 244, 257), or
+> `Locked` (line 160). No comparison against `Full` exists either. Instead,
+> `isFull()` checks `ftq[tid].size() >= numEntries` directly
+> ([ftq.cc:133](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L133)). A hardware
+> implementation should not include `Full` in the status enum; use a counter
+> comparison (`count[tid] >= FTQSize`) to detect the full condition. When the
+> FTQ is "full", `ftqStatus` remains `Valid`.
 
 ### 5.4 State Transition Details
 
@@ -1606,3 +1699,98 @@ Section 2.1 after the entry structure table, explaining the encoding strategy
 for hardware (fixed-width `PCStateWidth`-bit values per Section 5.5 of the
 parent spec), handling of the `nullptr` state for `end_pc` (dedicated valid
 bit or `MaxAddr` sentinel), and ISA-specific considerations.
+
+### 10.8 FTQ-M4: `Full` status enum value is dead code
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `Full` enum value at [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243)
+is declared but never assigned. Verify by searching for all uses of `Full` in
+ftq.cc and ftq.hh in the context of FTQ status.
+
+**Validation against C++ code:** Comprehensive search confirms `Full` is dead
+code:
+
+- **All `ftqStatus` assignments** in [ftq.cc](file:///home/cp/gem5/src/cpu/o3/ftq.cc)
+  use only three values: `Valid` (lines 100, 206), `Invalid` (lines 147, 244,
+  257), and `Locked` (line 160). No assignment sets `ftqStatus[tid] = Full`.
+- **All `ftqStatus` comparisons** check only `!= Invalid` (line 154), `== Locked`
+  (line 166), and `== Invalid` (line 227). No comparison against `Full` exists.
+- **`isFull()`** at [ftq.cc:131-134](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L131-L134)
+  uses `ftq[tid].size() >= numEntries` — a counter comparison, not a status
+  enum check.
+- **Grep for `Full`** across all O3 source files returns only the enum
+  declaration at [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243) and
+  an unrelated IEW debug message.
+
+**Change:** Added `Full` as an explicit row in the state descriptions table
+(Section 5.3) with a "⚠️ DEAD CODE" flag, entry/exit conditions of "N/A
+(never entered)", and a note to omit from HW status enum. Updated the HW note
+below the table with validation details citing specific line numbers for all
+`ftqStatus` assignments.
+
+### 10.9 FTQ-M5: Concurrent `ftq_invalidate` and `ftq_squash` arbitration undefined
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** When Fetch calls `invalidate()` and BAC calls `squash()` in
+the same cycle, no arbitration rule is defined. In C++ these are sequential
+function calls, but hardware needs explicit priority.
+
+**Validation against C++ code:** In gem5, `invalidate()` and `squash()` are
+called by different pipeline stages in their respective `tick()` functions:
+
+- `invalidate()` is called by Fetch in `bacResteer()` at
+  [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769).
+- `squash()` is called by BAC in `checkAndUpdateBPUSignals()` at
+  [bac.cc:301](file:///home/cp/gem5/src/cpu/o3/bac.cc#L301),
+  [bac.cc:344](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344),
+  [bac.cc:368](file:///home/cp/gem5/src/cpu/o3/bac.cc#L368), and in
+  `checkSignalsAndUpdate()` at
+  [bac.cc:389](file:///home/cp/gem5/src/cpu/o3/bac.cc#L389).
+
+The O3 CPU evaluates stages sequentially within a cycle, so there is no true
+concurrency in C++. If BAC's `tick()` runs after Fetch's `tick()`, BAC's
+`squash()` overwrites Fetch's `invalidate()` — the FTQ ends in `Valid` state.
+This is the correct outcome because squash is a stronger operation.
+
+The concurrent scenario can arise in hardware when: a Commit or Decode squash
+signal arrives at BAC in the same cycle that Fetch detects a `popHead()`
+failure or PC out-of-range condition. Both `ftq_invalidate[tid]` and
+`ftq_squash[tid]` would be asserted simultaneously.
+
+**Change:** Added Section 4.2.1 (Concurrent Control Signal Arbitration) with
+the arbitration rule: `ftq_squash` > `ftq_lock` > `ftq_invalidate`. Squash
+takes priority because it is a correctness operation that fully clears entries
+and restores Valid state, subsuming invalidate's effect. Includes pseudocode
+implementation and validation against C++ code confirming the rule matches
+gem5's sequential execution semantics.
+
+### 10.10 FTQ-L1: SRAM read latency for `ftq_head_reg` update after `popHead()`
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** After `popHead()`, the `ftq_head_reg` update requires an
+SRAM read of the new head entry. Check C++ code for how the head register is
+updated after popHead().
+
+**Validation against C++ code:** In gem5, `popHead()` calls
+`ftq[tid].pop_front()` at [ftq.cc:262](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L262).
+After this, the new head is `ftq[tid].front()` which is immediately accessible
+— a linked list `front()` operation is O(1) with zero latency. The C++ code
+provides no read latency; the pointer to the next element is already available.
+
+In hardware with a circular SRAM buffer, advancing the head pointer
+(`head[tid] = (head[tid] + 1) mod FTQSize`) does not make the new head
+entry's data immediately available. A synchronous SRAM read at the new
+`head[tid]` address takes 1 cycle, introducing a bubble where the new head
+entry is not yet in `ftq_head_reg[tid]`.
+
+**Change:** Updated the `ftq_head_reg[tid]` description in Section 2.7
+(Per-Thread State) to explicitly document the 1-cycle SRAM read latency after
+`popHead()`, with a cycle-by-cycle table showing the bubble. Added notes on:
+(a) the 1-cycle bubble with synchronous SRAM, (b) the alternative of
+asynchronous (combinational-read) SRAM that eliminates the bubble, (c) the
+`insert()` into empty queue case where data forwarding from `bac_to_ftq`
+avoids the SRAM read. Updated Critical Path 1 in Section 4.5 to reference
+the SRAM read latency and the bubble.

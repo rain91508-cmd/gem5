@@ -14,7 +14,7 @@ The block is organized as an array of per-class, per-thread mapping tables. Each
 
 - **Speculative map** — the active working map, updated on every `rename()` call. This reflects the most recent rename state including uncommitted instructions.
 - **Architectural (commit) map** — a shadow copy updated only when instructions commit via `setEntry()`. Serves as a verification anchor (after squash recovery, the speculative map's committed-prefix entries should match the architectural map) and provides a safe read port for Commit to read committed mappings without accessing the speculative map.
-- **Checkpoint maps** — periodic snapshots of the speculative map and FreeList head pointers taken at branch prediction points. On squash, the nearest checkpoint is restored, eliminating the need to walk the entire ROB to reconstruct the rename map.
+- **Checkpoint maps** — periodic snapshots of the speculative map and FreeList state (head, tail, count) taken at branch prediction points. On squash, the nearest checkpoint is restored, eliminating the need to walk the entire ROB to reconstruct the rename map.
 
 The RenameMap block is **not** a pipeline stage — it is a shared resource accessed by the Rename stage (for `rename()` and `lookup()`) and the Commit stage (for `setEntry()` at commit and squash recovery). In gem5, this is implemented as `UnifiedRenameMap` wrapping an array of `SimpleRenameMap` instances ([rename_map.hh](file:///home/cp/gem5/src/cpu/o3/rename_map.hh)).
 
@@ -364,7 +364,7 @@ A checkpoint is a snapshot of the entire speculative rename map and the FreeList
 
 The interval counter resets to zero after each checkpoint save.
 
-**Save operation:** Copy the current speculative map and FreeList state (head, tail, count) into the next free checkpoint slot (circular buffer of checkpoint slots).
+**Save operation:** Copy the current speculative map and FreeList state (head, tail, count) into the next free checkpoint slot (circular buffer of checkpoint slots). Rename asserts `rmap_ckpt_save_valid` + `rmap_ckpt_id` to the RenameMap and `fl_ckpt_save_valid` + `fl_ckpt_save_id` to the FreeList simultaneously, ensuring atomic capture of both structures.
 
 ```
 checkpoint_save(speculative_map, freeList):
@@ -403,8 +403,8 @@ The recommended approach is (1) — snapshot buffer — because it avoids stalli
 On a squash at sequence number `SQ`:
 
 1. **Find the nearest checkpoint** with `checkpoint.seqNum ≤ SQ`. This is a CAM lookup on the checkpoint sequence numbers.
-2. **Restore the speculative map** from that checkpoint (combinational or multi-cycle depending on implementation).
-3. **Restore the FreeList head pointers** from the checkpoint, returning all registers allocated after the checkpoint to the FreeList.
+2. **Restore the speculative map** from that checkpoint (combinational or multi-cycle depending on implementation). Rename asserts `rmap_ckpt_restore_valid` + `rmap_ckpt_restore_id` to the RenameMap.
+3. **Restore the FreeList state (head, tail, count)** from the checkpoint, returning all registers allocated after the checkpoint to the FreeList and removing any registers freed after the checkpoint. Rename asserts `fl_ckpt_restore_valid` + `fl_ckpt_restore_id` to the FreeList simultaneously with the RenameMap restore. The FreeList asserts `fl_ckpt_restore_done` one cycle after the restore request.
 4. **Walk the ROB** from the checkpoint's sequence number to `SQ`, issuing `setEntry()` for each entry's `prevPhysReg`. This walk covers only the gap between the checkpoint and the squash point — typically 0–32 instructions instead of the full ROB.
 5. **Populate `freeingInProgress`** during the walk for all entries from `SQ` to the ROB tail (these are the squashed instructions whose `newPhysReg` must eventually be freed).
 
@@ -494,7 +494,12 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Cross-reference note — Rename block spec:** The Rename block spec (Sections 3.3.1–3.3.2) mirrors these signal definitions from the Rename block's perspective and adds `rmap_can_rename_result` and `rmap_free_entries[]`. The RenameMap signal interface is the canonical definition; the Rename block spec provides the consumer-side mapping. Both must be kept in sync.
 >
-> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec does not include checkpoint save/restore signals — these are defined in this block spec as RenameMap-internal state management operations requested by Rename. The top-level spec (Section 3.3.13 note) explicitly states that checkpoint signals are "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." **Gap:** The checkpoint save/restore signals (`rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_done`) should be added to the top-level spec's Section 3.3.1 interface tables for completeness, even if marked as implementation-optional. This ensures that any block consuming or producing these signals can find their canonical definition without consulting the block spec.
+> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec does not include checkpoint save/restore signals — these are defined in this block spec as RenameMap-internal state management operations requested by Rename. The top-level spec (Section 3.3.13 note) explicitly states that checkpoint signals are "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." **Gap:** The checkpoint save/restore signals should be added to the top-level spec's Section 3.3.1 interface tables for completeness, even if marked as implementation-optional. This ensures that any block consuming or producing these signals can find their canonical definition without consulting the block spec. The signals that should be added are:
+>
+> - **RenameMap checkpoint signals** (defined in Section 3.1.1/3.1.2 of this spec): `rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_done`
+> - **FreeList checkpoint signals** (defined in FreeList block spec Section 2.11.5/3.6): `fl_ckpt_save_valid`, `fl_ckpt_save_id`, `fl_ckpt_restore_valid`, `fl_ckpt_restore_id`, `fl_ckpt_restore_done`
+>
+> The FreeList checkpoint signals are asserted simultaneously with the RenameMap checkpoint signals by Rename to ensure atomic save/restore of both the rename map and FreeList state.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -1015,3 +1020,29 @@ This section documents each review issue, whether it was validated against the C
 **Issue:** Bypass for pending writes in same cycle should be documented.
 
 **Validation:** **Already addressed.** Section 2.3.1 already documents the bypass write buffer with CAM lookup logic, priority rules, and depth calculation. The RMAP-M3 changes above add a timing diagram. No additional change needed beyond RMAP-M3.
+
+### RMAP-C1: Checkpoint pseudocode must save all three FreeList fields (head, tail, count)
+
+**Issue:** [Critical] Checkpoint pseudocode must save all three FreeList fields (head, tail, count), not just the head pointer. Saving only the head is a correctness bug for checkpoint-based recovery.
+
+**Validation:** **Validated.** The C++ `SimpleFreeList` at [free_list.hh:71-108](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L71-L108) uses `std::queue<PhysRegIdPtr> freeRegs`, which has implicit head (`front()`), tail (`back()`), and count (`size()`) fields. The `getReg()` method pops from the front (advancing head), `addReg()` pushes to the back (advancing tail), and `numFreeRegs()` returns the size. The FreeList block spec (Section 2.11) correctly documents all three fields and explains why saving only head is insufficient: registers freed after the checkpoint (pushes advancing tail) would be incorrectly included in the free pool on restore if the tail pointer is not also restored.
+
+The detailed checkpoint pseudocode in Section 2.9 (both `checkpoint_save()` and `checkpoint_restore()`) already correctly saves and restores all three fields. However, two high-level descriptions in the spec still referred to "head pointers" only:
+
+1. Section 1 (Block Overview, line 17): "FreeList head pointers" — inconsistent with the detailed pseudocode.
+2. Section 2.9 (Checkpoint Restore, step 3): "Restore the FreeList head pointers" — inconsistent with the detailed pseudocode and the correctness explanation in the same section.
+
+**Change:** Updated two locations:
+- Section 1 (Block Overview): Changed "FreeList head pointers" to "FreeList state (head, tail, count)".
+- Section 2.9 (Checkpoint Restore, step 3): Changed "Restore the FreeList head pointers" to "Restore the FreeList state (head, tail, count)" and added explanation that restore also removes registers freed after the checkpoint (undoing pushes by moving the tail back).
+
+### RMAP-C2: Checkpoint signals should be added to the top-level spec's interface tables
+
+**Issue:** [Medium] Checkpoint signals (`rmap_ckpt_*`, `fl_ckpt_*`) should be added to the top-level spec's interface tables. This is a top-level spec issue but the RenameMap block spec should reference these signals.
+
+**Validation:** **Validated.** The top-level spec at Section 3.3.13 (line 2075) explicitly states checkpoint signals are "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific." The RenameMap block spec already defined `rmap_ckpt_*` signals in Section 3.1.1/3.1.2, and the FreeList block spec already defined `fl_ckpt_*` signals in Section 2.11.5/3.6. However, the RenameMap block spec's cross-reference note only listed `rmap_ckpt_*` signals and did not reference the `fl_ckpt_*` signals. Additionally, the checkpoint save/restore descriptions in Section 2.9 did not mention the specific signals used for the FreeList checkpoint operations.
+
+**Change:** Updated three locations:
+- Section 3 (cross-reference note): Expanded the gap description to list both `rmap_ckpt_*` and `fl_ckpt_*` signals with their canonical definitions, and noted that FreeList checkpoint signals are asserted simultaneously with RenameMap checkpoint signals for atomic save/restore.
+- Section 2.9 (Checkpoint Save): Added signal references (`rmap_ckpt_save_valid` + `rmap_ckpt_id` to RenameMap, `fl_ckpt_save_valid` + `fl_ckpt_save_id` to FreeList) to the save operation description.
+- Section 2.9 (Checkpoint Restore): Added signal references (`rmap_ckpt_restore_valid` + `rmap_ckpt_restore_id` to RenameMap, `fl_ckpt_restore_valid` + `fl_ckpt_restore_id` to FreeList, `fl_ckpt_restore_done` from FreeList) to the restore step descriptions.

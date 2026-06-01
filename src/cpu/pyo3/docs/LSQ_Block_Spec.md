@@ -100,6 +100,31 @@ a load is rescheduled due to partial forwarding stall or strictly-ordered
 delay ([lsq_unit.cc:1361](../../../../src/cpu/o3/lsq_unit.cc#L1361),
 [lsq_unit.cc:1576](../../../../src/cpu/o3/lsq_unit.cc#L1576)).
 
+**`effAddrValid` flag transition table:**
+
+| Transition | Condition | Source |
+|-----------|-----------|--------|
+| `false → true` | Translation completes and memory access is required: `pushRequest()` sets `effAddrValid(true)` when `request->isTranslationComplete() && request->isMemAccessRequired()`. This occurs after the DTLB returns the physical address. The effective address (`effAddr`) and size (`effSize`) are populated from the translated request at the same time ([lsq.cc:811-813](../../../../src/cpu/o3/lsq.cc#L811-L813)). | [lsq.cc:813](../../../../src/cpu/o3/lsq.cc#L813) |
+| `true → false` | Strictly-ordered load not at commit head: `read()` calls `effAddrValid(false)` when the load is strictly ordered and not yet at the LQ head or ROB commit head. The load is rescheduled via `rescheduleMemInst()` and will re-execute when it reaches the commit head ([lsq_unit.cc:1355-1374](../../../../src/cpu/o3/lsq_unit.cc#L1355-L1374)). | [lsq_unit.cc:1361](../../../../src/cpu/o3/lsq_unit.cc#L1361) |
+| `true → false` | Partial store-to-load forwarding stall: `read()` calls `effAddrValid(false)` when a load partially overlaps a store in the SQ and must be stalled. The load is rescheduled via `rescheduleMemInst()` and will re-execute after the blocking store completes ([lsq_unit.cc:1563-1588](../../../../src/cpu/o3/lsq_unit.cc#L1563-L1588)). | [lsq_unit.cc:1576](../../../../src/cpu/o3/lsq_unit.cc#L1576) |
+| Initial value | `false` — set by DynInst constructor. Not set during `insertLoad()` or `insertStore()`; remains false until translation completes. | — |
+
+**Key invariant:** `effAddrValid` is only meaningful for loads and stores that
+have completed address translation. Once set `true`, it remains `true` until
+the instruction is explicitly rescheduled (strictly-ordered or partial
+forwarding). It is **not** cleared on squash — squashed instructions are
+removed from the queue entirely, so the flag value is irrelevant after squash.
+
+**Downstream consumers of `effAddrValid`:**
+
+| Consumer | Location | Behavior when `effAddrValid = false` |
+|----------|----------|--------------------------------------|
+| `executeLoad()` violation check | [lsq_unit.cc:665](../../../../src/cpu/o3/lsq_unit.cc#L665) | Skips `checkViolations()` — no violation scan for loads without a valid address |
+| `checkSnoop()` head load LL/SC check | [lsq_unit.cc:470](../../../../src/cpu/o3/lsq_unit.cc#L470) | Skips LL/SC reservation check for head load |
+| `checkSnoop()` LQ scan | [lsq_unit.cc:482](../../../../src/cpu/o3/lsq_unit.cc#L482) | Skips entry — loads without valid addresses cannot match snoop |
+| `checkViolations()` LQ scan | [lsq_unit.cc:539](../../../../src/cpu/o3/lsq_unit.cc#L539) | Skips entry — no violation check for loads without valid addresses |
+| `read()` forwarding scan | [lsq_unit.cc:1425](../../../../src/cpu/o3/lsq_unit.cc#L1425) | Asserts `effAddrValid()` for stores — stores in the SQ must have valid addresses for forwarding |
+
 #### 2.1.2 SQ Entry (`SQEntry`)
 
 All `LQEntry` fields plus:
@@ -1167,12 +1192,24 @@ Source: Section 3.3.8 of the parent spec.
 
 ### 3.2 LSQ → IEW (Response / Status)
 
-> **Cross-reference note:** The top-level spec's Section 3.3.8 (LSQ → IEW
-> response/status table) omits several signals that are defined in this
-> section. The following signals present in this block spec are not listed in
-> the top-level spec's LSQ → IEW interface table: `lsq_load_retry_valid`,
-> `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`,
-> `lsq_load_retry_ready`, `lsq_update_next_cycle`, `mdu_violation_valid`.
+> **⚠ Consistency Gap — LSQ → IEW signals missing from top-level spec:**
+>
+> The top-level spec's Section 3.3.8 (LSQ → IEW response/status table) omits
+> seven signals that are defined in this block spec's Section 3.2. These
+> signals are all validated against the C++ source code (each maps to an
+> `iewStage->` call in `lsq_unit.cc` or `lsq.cc`) and are required for
+> correct hardware implementation:
+>
+> | Missing Signal | C++ Source | Function |
+> |----------------|-----------|----------|
+> | `lsq_load_retry_valid` | `iewStage->retryMemInst()` at [lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625) | Load D-cache NAK (cache not blocked); IQ retry list |
+> | `lsq_load_retry_seqnum` | Same as above | SeqNum of load to retry |
+> | `lsq_load_block_valid` | `iewStage->blockMemInst()` at [lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627) | Load D-cache NAK (cache blocked); IQ blocked list |
+> | `lsq_load_block_seqnum` | Same as above | SeqNum of blocked load |
+> | `lsq_load_retry_ready` | `iewStage->cacheUnblocked()` at [lsq.cc:226](../../../../src/cpu/o3/lsq.cc#L226) | D-cache unblocked; move blocked→retry |
+> | `lsq_update_next_cycle` | `iewStage->updateLSQNextCycle = true` at [lsq_unit.cc:1183](../../../../src/cpu/o3/lsq_unit.cc#L1183) | SQ head popped; IEW must update LSQ state |
+> | `mdu_violation_valid` | Violation path via IEW→IQ→MemDepUnit | StoreSet predictor training trigger |
+>
 > The top-level spec should be updated to include these signals for
 > consistency. In case of discrepancy, the tables in this section take
 > precedence (see authoritativeness note at the start of Section 3).
@@ -1314,13 +1351,54 @@ Port accounting in gem5 ([lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L93
 | `usedStorePorts` | int counter | Each cycle (tick) | `cachePortBusy(false)` on successful store send |
 | `cacheBlocked` | bool flag | Cleared on `recvReqRetry()` callback | Set when `sendTimingReq()` returns false (NAK) |
 
-### 3.7 LL/SC Signals
+### 3.7 LL/SC Interface
 
-| Signal | Direction | Description |
-|--------|-----------|-------------|
-| `lsq_ll_set_reservation` | LSQ internal | Set linked address when LL executes |
-| `lsq_sc_check_reservation` | LSQ internal | Check reservation when SC executes; returns pass/fail |
-| `lsq_ll_clear_reservation` | LSQ internal | Clear reservation on snoop hit or squash |
+The LL/SC (Load-Linked / Store-Conditional) protocol is implemented through
+ISA-level callbacks in gem5 (`handleLockedRead`, `handleLockedWrite`,
+`handleLockedSnoop`, `handleLockedSnoopHit`). In hardware, these map to
+a reservation register and comparison logic within the LSQ. The signals
+below define the formal hardware interface.
+
+#### 3.7.1 LL/SC Reservation Signals
+
+| Signal | Direction | Width | Description |
+|--------|-----------|-------|-------------|
+| `lsq_ll_set_reservation` | LSQ Execute → Reservation Reg | 1 + AddrWidth | Set the linked address reservation. Asserted when an LL load executes successfully. Carries the physical address of the linked location. In gem5: `handleLockedRead()` at [lsq_unit.cc:1387-1389](../../../../src/cpu/o3/lsq_unit.cc#L1387-L1389), called from `read()` when `request->mainReq()->isLLSC()` is true. The ISA's per-thread lock flag is set atomically with the load. |
+| `lsq_ll_addr` | LSQ Execute → Reservation Reg | AddrWidth | Physical address of the LL reservation. Valid when `lsq_ll_set_reservation` is asserted. Derived from the translated physical address (`inst->physEffAddr`). |
+| `lsq_sc_check_reservation` | LSQ Writeback → Reservation Reg | 1 | Check whether the SC's address matches the current reservation. Asserted when an SC store enters writeback. Returns pass/fail via `lsq_sc_reservation_result`. In gem5: `handleLockedWrite()` at [lsq_unit.cc:891-892](../../../../src/cpu/o3/lsq_unit.cc#L891-L892), called from `writebackStores()` when `inst->isStoreConditional()` is true. The `recordResult(false)` / `recordResult(true)` pair around the call prevents the SC result from being overwritten by misc-reg updates during the check. |
+| `lsq_sc_reservation_result` | Reservation Reg → LSQ Writeback | 1 | Result of SC reservation check. 1 = reservation valid (SC succeeds, store proceeds to D-cache); 0 = reservation invalid (SC fails, store completes immediately with failure result). In gem5: `handleLockedWrite()` returns `bool success`. On failure, `completeStore()` is called immediately and a `WritebackEvent` is scheduled at `curTick() + 1` to write the failure result to the destination register ([lsq_unit.cc:896-911](../../../../src/cpu/o3/lsq_unit.cc#L896-L911)). |
+| `lsq_ll_clear_reservation` | Snoop/Squash → Reservation Reg | 1 | Clear the LL reservation unconditionally. Asserted on: (1) snoop invalidation matching the reserved address — `handleLockedSnoop()` at [lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454) (called for all CPU contexts on every snoop) and `handleLockedSnoopHit()` at [lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473) / [lsq_unit.cc:511](../../../../src/cpu/o3/lsq_unit.cc#L511) (called on specific LQ entries with matching address and `memReqFlags & Request::LLSC`); (2) squash of the LL instruction or any younger instruction. |
+
+#### 3.7.2 LL/SC Timing
+
+| Event | Latency | Description |
+|-------|---------|-------------|
+| `lsq_ll_set_reservation` assertion | Same cycle as LL execute | Reservation set combinationally when LL load's `read()` completes. The LL flag is visible to subsequent snoop checks in the same cycle. |
+| `lsq_sc_check_reservation` → `lsq_sc_reservation_result` | 0 cycles (combinational) | Reservation comparison is combinational within the writeback path. The SC proceeds or fails in the same cycle. |
+| SC success → D-cache request | 1 cycle | On success, the store packet is sent to D-cache via the normal store writeback path. |
+| SC failure → writeback event | 1 cycle | On failure, `completeStore()` is called immediately and a `WritebackEvent` is scheduled at `curTick() + 1` ([lsq_unit.cc:905](../../../../src/cpu/o3/lsq_unit.cc#L905)). The failure result (typically 0 written to the destination register) is available after this 1-cycle delay. |
+| `lsq_ll_clear_reservation` from snoop | Same cycle as snoop | Reservation cleared in the same cycle as the snoop invalidation. Any subsequent SC will observe the cleared reservation. |
+
+#### 3.7.3 LL/SC Reservation Register
+
+| Field | Width | Description |
+|-------|-------|-------------|
+| `reservation_valid` | 1 | Reservation is active (set by LL, cleared by SC, snoop, or squash) |
+| `reservation_addr` | AddrWidth | Physical address of the reserved cache line (aligned to `cacheBlockMask`) |
+| `reservation_tid` | ThreadIdWidth | Thread ID that owns the reservation (per-thread in SMT) |
+
+**Per-thread reservation:** Each thread has its own reservation register. In
+gem5, the reservation is maintained in the ISA's per-thread state
+(`tc->getIsaPtr()->handleLocked*`). A snoop invalidation checks all threads'
+reservations — `handleLockedSnoop()` is called for all CPU contexts
+([lsq_unit.cc:450-456](../../../../src/cpu/o3/lsq_unit.cc#L450-L456)).
+
+**SC writeback ordering constraint:** SC stores must be at the head of the SQ
+before writeback, same as release stores
+([lsq_unit.cc:855-865](../../../../src/cpu/o3/lsq_unit.cc#L855-L865)). This
+ensures all prior stores have been observed before the SC is evaluated,
+preventing the SC from succeeding while an earlier store to the same address
+is still pending.
 
 ### 3.8 Strictly-Ordered Load Interface
 
@@ -1707,3 +1785,11 @@ were made.
 | Store queue forwarding priority for multiple matching stores | **Yes** — Same as GLM-S2. Already documented in Section 2.2 point 7. | Already documented. Reinforced by new point 8 (single-store constraint). |
 | D-cache miss handling path | **Yes** — The C++ code has no special miss handling in the LSQ. Loads wait in the LQ for the asynchronous `recvTimingResp()` callback. Squashed loads with outstanding misses have responses discarded. | Added "D-cache miss handling path" to Section 2.5 with step-by-step flow table and key properties (no LSQ visibility into hit/miss, LQ entry occupancy during miss, no MSHR interface, store miss behavior under TSO). |
 | AMO atomicity guarantees | **Yes** — The C++ code confirms AMOs are non-speculative, skip `_data[]` copy, cannot forward, set `canWB` at execute time, and are serialized under TSO. | Added "AMO atomicity guarantees" table to Section 2.8 with seven properties: indivisible read-modify-write, non-speculative execution, no forwarding from AMOs, no data in `_data[]`, immediate writeback eligibility, TSO serialization, and squash immunity. |
+
+### 9.4 Consistency Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `effAddrValid` transition table missing | MEDIUM | **Yes** — The C++ code sets `effAddrValid(true)` in `pushRequest()` when translation completes ([lsq.cc:813](../../../../src/cpu/o3/lsq.cc#L813)), and clears it `false` in two places: `read()` for strictly-ordered loads ([lsq_unit.cc:1361](../../../../src/cpu/o3/lsq_unit.cc#L1361)) and partial forwarding stalls ([lsq_unit.cc:1576](../../../../src/cpu/o3/lsq_unit.cc#L1576)). Five downstream consumers guard on this flag. | Added `effAddrValid` flag transition table to Section 2.1.1 (analogous to the `canWB` transition table in Section 2.1.2), with all transitions, conditions, source references, key invariant, and downstream consumer table. |
+| Seven LSQ→IEW signals missing from top-level spec | MEDIUM | **Yes** — All seven signals (`lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `mdu_violation_valid`) map to verified `iewStage->` calls in the C++ source. The top-level spec's Section 3.3.8 omits them. | Upgraded the existing cross-reference note in Section 3.2 to a formal "⚠ Consistency Gap" note with a per-signal table showing C++ source mapping and function. |
+| LL/SC protocol signals not formally defined | MEDIUM | **Yes** — The C++ code implements LL/SC via `handleLockedRead()` ([lsq_unit.cc:1387](../../../../src/cpu/o3/lsq_unit.cc#L1387)), `handleLockedWrite()` ([lsq_unit.cc:891](../../../../src/cpu/o3/lsq_unit.cc#L891)), `handleLockedSnoop()` ([lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454)), and `handleLockedSnoopHit()` ([lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473), [lsq_unit.cc:511](../../../../src/cpu/o3/lsq_unit.cc#L511)). The previous Section 3.7 listed three signals as "LSQ internal" without widths, timing, or formal definitions. | Replaced Section 3.7 with formal LL/SC interface definition including: (1) Section 3.7.1 — reservation signal table with directions, widths, and C++ source references; added `lsq_ll_addr` and `lsq_sc_reservation_result` signals; (2) Section 3.7.2 — LL/SC timing table; (3) Section 3.7.3 — reservation register field table with per-thread SMT notes and SC writeback ordering constraint. |

@@ -358,6 +358,16 @@ per-class port availability. Under the single-bit model, a port overflow on
 any one class penalizes all classes; this is acceptable because the IQ must
 prevent port overflow structurally (see cross-block invariant below).
 
+**Default recommendation:** Use the single-bit `rf_read_ready` model as the
+default. Rationale: (1) the IQ must structurally prevent port overflow for
+each class (see cross-block invariant), making backpressure a rare safety
+net rather than a normal flow-control mechanism; (2) per-class
+`rf_read_ready[c]` adds N signals and corresponding IQ tracking logic for a
+scenario that should not occur in correctly-parameterized designs; (3) if
+per-class backpressure is needed (e.g., a design with highly imbalanced
+register-class port demands), it can be added as a parameterized option
+without changing the single-bit default interface.
+
 **Cross-block invariant — read port count:** The IQ select logic must limit the
 number of source-operand reads issued per cycle to the total available read
 ports across all register class sub-files. In gem5, the IQ issues up to
@@ -720,7 +730,7 @@ the following overheads beyond the raw data beats:
 |----------|--------|-------------|
 | Request phase | 1 | `rf_read_req_valid` / `rf_write_req_valid` + phys_reg assertion |
 | Beat transfer | `WideBeats` | One beat per cycle over the `DataWidth` bus |
-| Total write latency | 1 + WideBeats | Request cycle + beat cycles (data committed on final beat) |
+| Total write latency | WideBeats | First beat delivered in request cycle; data committed on each beat |
 | Total read latency | 1 + RF_READ_LATENCY + WideBeats | Request cycle + SRAM access latency + beat delivery cycles |
 
 **Sub-file lock duration:** A multi-beat write locks its sub-file write port
@@ -743,8 +753,8 @@ for a wider SRAM interface, (b) banking wide registers separately, or
 
 **Example:** ARM SVE with 2048-bit vectors (`VecDataWidth = 2048`) on a 64-bit
 `DataWidth` bus → `WideBeats = 32`. A single vector write consumes the vector
-sub-file write port for 33 cycles (1 request + 32 beats). With
-`WritebackWidth = 2`, one writeback slot is effectively blocked for 33 cycles.
+sub-file write port for 32 cycles (first beat delivered in request cycle). With
+`WritebackWidth = 2`, one writeback slot is effectively blocked for 32 cycles.
 
 ### 4.7 Multi-Beat Interaction with Registered Read Latency
 
@@ -776,7 +786,7 @@ Key implications of this interaction:
    still being delivered.
 3. **Scoreboard timing:** The Scoreboard bit for the destination register of
    a wide-register-producing instruction must be set only after the final
-   write beat completes. For `RF_READ_LATENCY = 0`, this is `1 + WideBeats`
+   write beat completes. For `RF_READ_LATENCY = 0`, this is `WideBeats`
    cycles after write request; for `RF_READ_LATENCY = 1`, add one cycle for
    the registered SRAM write path.
 
@@ -833,8 +843,9 @@ rf_read_wide_last                                            │   1   │
                     ├─────────┤─────────┤─────────┤─────────┤         ├─────────┤
                     Cycle N    N+1       N+2       N+3       ...      N+WideB
 
-Sub-file read port: locked from cycle N+1 through N+WideBeats
-  (SRAM access completes in cycle N; port released after SRAM read)
+Sub-file read port: locked in cycle N; released in cycle N+1
+  (SRAM access completes in cycle N for RF_READ_LATENCY = 0; port released
+  after SRAM read; beat delivery continues after lock release; see Section 4.7)
 Execute staging buffer: assembles beats 0..WideBeats-1; full operand
   available at end of cycle N+WideBeats
 ```
@@ -1250,17 +1261,17 @@ perform a read-modify-write (RMW) operation:
 In `MULTI_BEAT` mode, the RMW cycle count is:
 - Read: `1 + RF_READ_LATENCY + WideBeats` to deliver full register
 - Merge: 1 cycle (combinational MUX or byte-enable logic)
-- Write: `1 + WideBeats` to write modified register back
-- Total: `3 + RF_READ_LATENCY + 2×WideBeats` cycles
+- Write: `WideBeats` to write modified register back (first beat in request cycle)
+- Total: `2 + RF_READ_LATENCY + 2×WideBeats` cycles
 
 This RMW overhead is significant. For example, with `WideBeats = 32` and
-`RF_READ_LATENCY = 1`, a partial update takes `3 + 1 + 2×32 = 68` cycles.
+`RF_READ_LATENCY = 1`, a partial update takes `2 + 1 + 2×32 = 67` cycles.
 **Recommendation:** Hardware implementations should use SRAM macros with
 per-byte write strobes (byte-write enables) to update only the modified
 bytes in a single write pass, avoiding the full RMW sequence entirely. This
 requires SRAM compiler support for per-byte write strobes but reduces partial
-wide-register update latency from `3 + RF_READ_LATENCY + 2×WideBeats` cycles
-to `1 + WideBeats` cycles (a single multi-beat write with the unmodified
+wide-register update latency from `2 + RF_READ_LATENCY + 2×WideBeats` cycles
+to `WideBeats` cycles (a single multi-beat write with the unmodified
 beats masked off). If byte-write strobes are not available, the full RMW
 sequence must be used.
 
@@ -1764,3 +1775,72 @@ documented.
 Section 6.3, covering lane-level banking (MULTI_BEAT), register-level banking
 (WIDE_BUS), and dedicated vector ports (DEDICATED_PORT), with a recommendation
 for multi-EU designs.
+
+### Current Review Issues
+
+#### PRF-S2 (SIGNIFICANT): Multi-beat write latency inconsistency — 1 + WideBeats vs WideBeats
+
+**Issue:** Section 4.6 states "Total write latency | 1 + WideBeats" but the
+timing diagram in Section 4.8.1 shows "Total write latency: WideBeats cycles"
+with beats 0..WideBeats-1 delivered in cycles N..N+WideBeats-1. The
+"1 + WideBeats" formula double-counts the first beat, which is delivered in
+the same cycle as the write request.
+
+**C++ Validation:** In gem5, wide register writes use `setReg(phys_reg, const
+void*)` with `memcpy` ([regfile.hh:297-332](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L297-L332)),
+which is atomic — no multi-beat concept. The timing diagram is the hardware
+specification; the "1 + WideBeats" formula was an error in the overhead table
+that treated the request phase as a separate cycle from beat 0.
+
+**Validated:** Yes. The timing diagram is correct: `WideBeats` cycles. The
+"1 + WideBeats" entries in Sections 4.6, 4.7, and 6.3.3 were incorrect.
+
+**Change:** Fixed Section 4.6 table: "Total write latency" changed from
+`1 + WideBeats` to `WideBeats` with updated description. Fixed Section 4.6
+example: 33 cycles → 32 cycles. Fixed Section 4.7 scoreboard timing:
+`1 + WideBeats` → `WideBeats` for `RF_READ_LATENCY = 0`. Fixed Section 6.3.3
+RMW write latency and totals: write `1 + WideBeats` → `WideBeats`, total
+`3 + RF_READ_LATENCY + 2×WideBeats` → `2 + RF_READ_LATENCY + 2×WideBeats`,
+example 68 → 67 cycles, byte-strobe optimization `1 + WideBeats` → `WideBeats`.
+
+#### PRF-S3 (SIGNIFICANT): Read port lock duration inconsistency in Section 4.8.2
+
+**Issue:** Section 4.8.2 states "Sub-file read port: locked from cycle N+1
+through N+WideBeats", but Sections 4.5 and 4.7 specify early release — the
+read port is released after the SRAM read completes, not after the last beat.
+For `RF_READ_LATENCY = 0`, the SRAM read completes in cycle N, so the port
+should be released in cycle N+1, not locked through N+WideBeats.
+
+**C++ Validation:** No port locking concept in gem5 — reads are direct array
+accesses. The early-release behavior described in Sections 4.5 and 4.7 is the
+intended hardware design: the SRAM read port is a scarce resource, and
+releasing it after the SRAM access (not after beat delivery) allows higher
+read throughput. Beat delivery uses a separate output pipeline register, not
+the SRAM read port.
+
+**Validated:** Yes. Sections 4.5 and 4.7 (early release) are correct. Section
+4.8.2's "locked from cycle N+1 through N+WideBeats" was incorrect.
+
+**Change:** Fixed Section 4.8.2 read port lock annotation: changed from
+"locked from cycle N+1 through N+WideBeats" to "locked in cycle N; released
+in cycle N+1" with explicit note that beat delivery continues after lock
+release and cross-reference to Section 4.7.
+
+#### PRF-M5 (MINOR): Backpressure model default not recommended
+
+**Issue:** The spec describes both single-bit `rf_read_ready` and per-class
+`rf_read_ready[c]` backpressure models but does not recommend a default,
+leaving the implementer without guidance on which to choose.
+
+**C++ Validation:** No backpressure concept in gem5 — reads are synchronous
+function calls. Backpressure is a hardware-only concern.
+
+**Validated:** Yes. A default recommendation is appropriate because the IQ
+must structurally prevent port overflow, making backpressure a rare safety
+net rather than a normal operating mode.
+
+**Change:** Added "Default recommendation" paragraph in Section 3.1,
+recommending the single-bit `rf_read_ready` model as the default with
+rationale: (1) structural prevention makes backpressure rare, (2) per-class
+signals add complexity for a scenario that should not occur, (3) per-class
+can be added as a parameterized option if needed.

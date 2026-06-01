@@ -68,6 +68,10 @@ for i in 0 .. InsertWidth-1:
 - **`youngest_seqnum` update:** On each insert, `youngest_seqnum[tid]` is updated to the inserted instruction's sequence number. This replaces the gem5 mechanism where Commit updates `youngestSeqNum[tid]` during `getInsts()` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). Since this spec deviates by having Rename insert directly (Section 7.2), the ROB is the natural owner of this state. Commit reads `rob_youngest_seqnum[tid]` (Section 3.6) for squash validation: a squash from IEW is only accepted if `squashedSeqNum <= youngestSeqNum[tid]` ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)).
 
 > **`youngest_seqnum` dual-writer arbitration:** The ROB updates `youngest_seqnum[tid]` on each insert (this section). Commit may also need to update it during squash processing (e.g., setting it to the squash point sequence number or `lastCommittedSeqNum` on `squashAll`). The arbitration rule is: **Commit's squash-time update takes priority over the ROB's insert-time update in the same cycle.** This is implemented by a write-enable mux: when `rob_squash_req` is asserted, Commit's value is written; otherwise, the insert value is written. Since squash stalls Rename (via `bc_rob_squashing`), no insert occurs during active squash processing, so the dual-writer conflict window is limited to the single cycle when squash is initiated while an insert is also in flight. In that cycle, the squash update takes priority because the inserted instruction will be squashed anyway.
+>
+> **C++ validation of `youngest_seqnum` ownership and update scenarios:** In gem5, `youngestSeqNum[tid]` is owned by Commit ([commit.hh:428](file:///home/cp/gem5/src/cpu/o3/commit.hh#L428)), not the ROB. It is updated in three scenarios: (1) on ROB insertion via `getInsts()` at [commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318), (2) on IEW squash at [commit.cc:818](file:///home/cp/gem5/src/cpu/o3/commit.cc#L818) where it is set to `squashed_inst` (the squash-causing instruction's seqnum), and (3) on `squashAll()` at [commit.cc:515](file:///home/cp/gem5/src/cpu/o3/commit.cc#L515) where it is reset to `lastCommitedSeqNum[tid]`. This spec deviates by moving ownership to the ROB (since Rename inserts directly, per Section 7.2), but the three update scenarios remain: (1) insert-time update maps to the ROB's insert logic, (2) IEW squash update maps to Commit writing via `rob_squash_req`, and (3) `squashAll` update maps to Commit writing `lastCommittedSeqNum` via the same squash interface. The dual-writer arbitration rule ensures that Commit's squash-time writes (scenarios 2 and 3) take priority over the ROB's insert-time write (scenario 1) in the conflict cycle.
+>
+> **Hardware implementation note:** The write-enable mux for `youngest_seqnum` must resolve in the same cycle as the squash request. Since `rob_squash_req` is a combinational signal from Commit, the mux select is available early in the cycle. The `youngest_seqnum` register is written at the rising edge with the selected value. No additional pipeline stages are needed — the arbitration is a single mux before the register write port.
 
 - **`rob_insert_set_can_commit[i]` — early commit-ready flag:** Asserted at rename time (same cycle as insert, no separate pipeline stage required) for instructions that must be marked commit-ready early. The IEW determines the instruction type during dispatch and asserts this flag on the insert interface; the ROB writes it to the entry in the same cycle as insertion. Used for two categories:
   1. **Instructions that bypass IQ entirely (NOPs):** NOPs call `setIssued()`, `setExecuted()`, and `setCanCommit()` at dispatch time ([iew.cc:1050-1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1056)) and are **never inserted into the IQ** (`add_to_iq = false`). Since they never issue, execute, or go through writeback, they never receive WB→ROB updates. The `rob_insert_set_can_commit` flag combined with `rob_insert_set_executed` (see below) are the **only** mechanism by which NOPs become commit-eligible — without both flags, a NOP would remain stuck at the ROB head forever.
@@ -603,6 +607,19 @@ In a circular SRAM with monotonic sequence numbers, this can be optimized to a d
 
 ## 3. Interfaces
 
+**Top-level spec signal consistency note:** The following signals defined in
+this block spec are missing from the top-level spec's interface signal tables
+and should be added in a future update:
+
+| Signal | Block Spec Section | Top-Level Spec Section | Gap |
+|--------|-------------------|----------------------|-----|
+| `rob_clear_can_commit_req` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
+| `rob_clear_can_commit_seqnum` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
+| `rob_clear_can_commit_thread` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
+| `rob_youngest_seqnum` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
+| `rob_entries_changed` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
+| `rob_clear_can_commit_ack` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
+
 ### 3.1 Rename → ROB (Insert Request — up to InsertWidth per cycle)
 
 > **Cross-reference:** The signal definitions in this section correspond to the top-level spec's Rename↔ROB interface (Section 3.3.4 of [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md)). The top-level spec provides the interface overview and rationale for the Rename→ROB direct insertion deviation; this block spec provides the definitive signal-level detail including per-field widths and semantics.
@@ -1028,3 +1045,50 @@ This section documents each review issue, whether it was validated against the C
 | Squash walk bandwidth should be sized based on ROB depth | **Validated.** The spec had `SquashWidth` as 4–8 without explicit sizing guidance relative to ROB depth. The top-level spec Section 5.1 discusses the concern but does not provide a formula. | Added a sizing guideline to Section 5.2: `SquashWidth ≥ ROBSize / 32` for ≤32-cycle worst-case, with a table showing latency for various ROB sizes with and without checkpointing. Also added the sizing guideline to the `SquashWidth` parameter description in Section 6. |
 | ROB entry structure width should be minimized | **Partially validated.** The spec already had the `dest_misc_reg_val` sparse SRAM recommendation in Section 8 but lacked other optimization strategies. | Added four additional entry width minimization strategies to Section 8: PC field compression, seqnum field width reduction, flat_dest_reg field compression, and prev_phys_reg/phys_dest_reg dynamic allocation. Estimated minimum entry width of ~250–300 bits with all optimizations. |
 | SMT dynamic partitioning arbitration needs detail | **Validated.** The spec described the Dynamic policy as "first-come-first-served" in Section 2.9 but did not specify arbitration rules for concurrent inserts, capacity allocation, starvation prevention, or thread activation/deactivation. C++ source uses `maxEntries[tid] = numEntries` for Dynamic ([rob.cc:69-73](file:///home/cp/gem5/src/cpu/o3/rob.cc#L69-L73)) with no per-thread arbitration — it relies on the software scheduler. | Added a "Dynamic policy arbitration detail" table to Section 2.9.1 specifying: round-robin insert contention resolution, no per-thread capacity reservation, starvation prevention for empty-thread priority, squash interaction, and thread activation/deactivation behavior. |
+
+### Current Review Issues
+
+#### ROB-S3 (SIGNIFICANT): ROB signals missing from top-level spec interface tables
+
+**Issue:** Several signals defined in this block spec's interface sections (3.5
+and 3.6) are missing from the top-level spec's Commit ↔ ROB interface table
+(Section 3.3.12).
+
+**C++ Validation:** Cross-referenced the top-level spec against this block
+spec. The gaps are documentation inconsistencies between the two specs, not
+C++ validation issues.
+
+**Validated:** Yes. 6 signals are missing from the top-level spec: 3 in the
+Commit → ROB direction (`rob_clear_can_commit_req`, `rob_clear_can_commit_seqnum`,
+`rob_clear_can_commit_thread`) and 3 in the ROB → Commit direction
+(`rob_youngest_seqnum`, `rob_entries_changed`, `rob_clear_can_commit_ack`).
+
+**Change:** Added "Top-level spec signal consistency note" table at the start
+of Section 3, listing all 6 signals with their block spec section, top-level
+spec section, and the nature of the gap.
+
+#### ROB-M4 (MINOR): `youngest_seqnum` dual-writer arbitration lacks C++ validation references
+
+**Issue:** Section 2.2 documents the `youngest_seqnum` dual-writer arbitration
+rule (Commit squash priority over ROB insert) but does not reference the C++
+source code that validates this behavior, nor does it enumerate the specific
+update scenarios.
+
+**C++ Validation:** In gem5, `youngestSeqNum[tid]` is owned by Commit
+([commit.hh:428](file:///home/cp/gem5/src/cpu/o3/commit.hh#L428)), not the
+ROB. It is updated in three scenarios: (1) on ROB insertion via `getInsts()`
+at [commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318), (2) on
+IEW squash at [commit.cc:818](file:///home/cp/gem5/src/cpu/o3/commit.cc#L818),
+and (3) on `squashAll()` at [commit.cc:515](file:///home/cp/gem5/src/cpu/o3/commit.cc#L515).
+The spec's deviation (moving ownership to the ROB) preserves all three update
+scenarios, with the dual-writer arbitration rule ensuring correctness.
+
+**Validated:** Yes. The arbitration rule is correct. The three C++ update
+scenarios map cleanly to the hardware model.
+
+**Change:** Added two new paragraphs to Section 2.2's `youngest_seqnum`
+arbitration note: (1) "C++ validation of `youngest_seqnum` ownership and
+update scenarios" paragraph with specific source line references for all three
+update scenarios and their mapping to the hardware model, and (2) "Hardware
+implementation note" paragraph specifying that the write-enable mux resolves
+in the same cycle with no additional pipeline stages needed.

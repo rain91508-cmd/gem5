@@ -340,10 +340,10 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 > **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (set busy)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.1).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_unset_req_valid` | `MaxRenameWidth × MaxDestRegs` | Rename → Scoreboard | Registered (end-of-cycle) | Assert per-instruction per-destination to mark register as not-ready |
-| `sb_unset_phys_reg` | `MaxRenameWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | Flat physical register ID of each destination being allocated |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_unset_req_valid` | `MaxRenameWidth × MaxDestRegs` | Rename → Scoreboard | Registered (end-of-cycle) | No | Assert per-instruction per-destination to mark register as not-ready |
+| `sb_unset_phys_reg` | `MaxRenameWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | — | Flat physical register ID of each destination being allocated |
 
 **Source:** [scoreboard.hh:L132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) (`unsetReg`). Called at Rename when a writing instruction's destination register is allocated.
 
@@ -351,18 +351,18 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 > **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (query readiness)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.2).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_rename_query_valid` | `MaxRenameWidth × MaxSrcRegs` | Rename → Scoreboard | Combinational (same-cycle) | Assert per-instruction per-source to query register readiness |
-| `sb_rename_query_phys_reg` | `MaxRenameWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | Physical register ID to check |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_rename_query_valid` | `MaxRenameWidth × MaxSrcRegs` | Rename → Scoreboard | Combinational (same-cycle) | — | Assert per-instruction per-source to query register readiness |
+| `sb_rename_query_phys_reg` | `MaxRenameWidth × MaxSrcRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | — | Physical register ID to check |
 
 ### 3.3 Scoreboard → Rename (readiness response)
 
 > **Top-level spec reference:** Section 3.3.3, "Scoreboard → Rename (readiness response)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.3).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_rename_query_ready` | `MaxRenameWidth × MaxSrcRegs` | Scoreboard → Rename | Combinational (same-cycle) | Per-query readiness result — **parallel vector of one bit per query slot**. Each bit corresponds to the same-index `sb_rename_query_valid`/`sb_rename_query_phys_reg` slot. `true` if register is ready (or `isAlwaysReady()`). Response is available in the same cycle as the query assertion — no registration delay. This is not a serialized single-bit response; all `MaxRenameWidth × MaxSrcRegs` results are available simultaneously. |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_rename_query_ready` | `MaxRenameWidth × MaxSrcRegs` | Scoreboard → Rename | Combinational (same-cycle) | **Yes — squash recovery writes** | Per-query readiness result — **parallel vector of one bit per query slot**. Each bit corresponds to the same-index `sb_rename_query_valid`/`sb_rename_query_phys_reg` slot. `true` if register is ready (or `isAlwaysReady()`). Response is available in the same cycle as the query assertion — no registration delay. This is not a serialized single-bit response; all `MaxRenameWidth × MaxSrcRegs` results are available simultaneously. **Same-cycle bypass:** If a squash recovery `setReg` (Section 3.4) targets the same register in the same cycle, the readiness response reflects the squash-recovered value (ready), not the pre-cycle value. This bypass is required because `Rename::doSquash()` executes before `Rename::renameSrcRegs()` within the same tick — see Section 4.4. |
 
 **Source:** [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97) (`getReg`). Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). Also used for WAW hazard detection on non-serializing misc registers — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201).
 
@@ -370,10 +370,10 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 > **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (squash recovery set ready)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.4).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sq_sb_set_req_valid` | `SquashWidth × MaxDestRegs` | Rename → Scoreboard | Registered (end-of-cycle) | Assert per-squashed-instruction per-destination to mark register as ready during squash recovery |
-| `sq_sb_set_phys_reg` | `SquashWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), **not** `prevPhysReg`. The `newPhysReg` is the register that was allocated by the squashed instruction and needs its readiness restored so that it can be correctly re-used after recycling. See [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976): `scoreboard->setReg(hb_it->newPhysReg)`. |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sq_sb_set_req_valid` | `SquashWidth × MaxDestRegs` | Rename → Scoreboard | Registered (end-of-cycle) | **Yes — visible to Rename reads** | Assert per-squashed-instruction per-destination to mark register as ready during squash recovery. Although the write is registered (takes effect at end-of-cycle for cross-stage consumers), it **must** be visible to same-cycle Rename `getReg` queries via a bypass path — see Section 4.4. |
+| `sq_sb_set_phys_reg` | `SquashWidth × MaxDestRegs × PhysRegIdWidth` | Rename → Scoreboard | Combinational (same-cycle index) | — | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), **not** `prevPhysReg`. The `newPhysReg` is the register that was allocated by the squashed instruction and needs its readiness restored so that it can be correctly re-used after recycling. See [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976): `scoreboard->setReg(hb_it->newPhysReg)`. |
 
 **Source:** [scoreboard.hh:L112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) (`setReg`). Called during `Rename::doSquash()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) to restore readiness for all squashed registers.
 
@@ -391,18 +391,18 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 > **Top-level spec reference:** Section 3.3.6, "IQ ↔ Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IQ block spec (Section 3.3).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | IQ → Scoreboard | Combinational (same-cycle) | Assert per-instruction per-source at dispatch time |
-| `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | IQ → Scoreboard | Combinational (same-cycle index) | Physical register ID to check |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | IQ → Scoreboard | Combinational (same-cycle) | — | Assert per-instruction per-source at dispatch time |
+| `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | IQ → Scoreboard | Combinational (same-cycle index) | — | Physical register ID to check |
 
 ### 3.6 Scoreboard → IQ (readiness response)
 
 > **Top-level spec reference:** Section 3.3.6, "IQ ↔ Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IQ block spec (Section 3.3).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_query_ready` | `MaxDispatchWidth × MaxSrcRegs` | Scoreboard → IQ | Combinational (same-cycle) | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Response is available in the same cycle as the query assertion — no registration delay. |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_query_ready` | `MaxDispatchWidth × MaxSrcRegs` | Scoreboard → IQ | Combinational (same-cycle) | No | Per-query readiness result. `true` if register is ready (or `isAlwaysReady()`). Response is available in the same cycle as the query assertion — no registration delay. |
 
 **Source:** IQ dispatch-time initialization — see parent spec Section 3.3.6. The IQ uses this to initialize its internal dependency graph. After dispatch, the IQ tracks readiness via its own internal `regScoreboard` shadow (see [inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)). The IQ does **not** re-query the main Scoreboard for scheduling decisions — it uses local wakeup from `wakeDependents()`. The IQ's shadow is a write-through copy: cleared in `addToProducers()` on dispatch, set in `wakeDependents()` on producer completion. Squash recovery of the main Scoreboard does not require a separate IQ-side recovery pass (see parent spec Section 3.3.6).
 
@@ -416,7 +416,32 @@ The IQ maintains an internal `regScoreboard` ([inst_queue.hh:533](file:///home/c
 | Writeback (wakeDependents) | `regScoreboard[dest_flat] ← true` ([inst_queue.cc:1168](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1168)) | `setReg(dest)` by IEW (same cycle) | Both set ready in same cycle — consistent |
 | Dispatch (addToDependents) | Reads `regScoreboard[src_flat]` to check if source became ready in flight ([inst_queue.cc:1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1475)) | No update | IQ shadow may be **more up-to-date** than `_readySrcIdx` (set by Rename earlier) — this is the purpose of the two-level check |
 | Squash | No explicit IQ shadow correction | `setReg(newPhysReg)` by Rename squash recovery | IQ shadow is **not** corrected on squash. This is safe because: (1) squashed instructions are removed from the IQ, so their destination registers' shadow entries are no longer referenced; (2) when the register is re-allocated, `addToProducers()` sets the shadow to `false`; (3) when a new producer writes back, `wakeDependents()` sets the shadow to `true`. The shadow converges to the correct state without an explicit squash correction pass. |
-| Reset | All entries set to `false` ([inst_queue.cc:508-510](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L508-L510)) | All entries set to `true` ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)) | Intentionally different: IQ shadow starts all-busy (conservative), main Scoreboard starts all-ready. The IQ relies on Rename's `_readySrcIdx` bits and its own `addToDependents()` check to correctly initialize readiness for each dispatched instruction. |
+| Reset | All entries set to `false` ([inst_queue.cc:508-510](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L508-L510)) | All entries set to `true` ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)) | **Intentionally different** — see Section 3.6.1 for the rationale and convergence mechanism. |
+
+#### 3.6.1 IQ Shadow Reset State and Convergence
+
+**Reset state asymmetry:** The IQ shadow `regScoreboard` initializes to all-`false` (all busy), while the main Scoreboard initializes to all-`true` (all ready). This asymmetry is intentional and safe:
+
+| Structure | Reset State | Semantic Meaning | Rationale |
+|-----------|------------|------------------|-----------|
+| Main Scoreboard | All `true` (ready) | All physical registers are ready | Architectural registers mapped at reset have valid data; free registers are not referenced until allocated by Rename. See Section 2.7.1. |
+| IQ shadow `regScoreboard` | All `false` (busy) | All physical registers are not-ready | Conservative default — no instruction in the IQ should be incorrectly considered ready. The IQ comment at [inst_queue.cc:503-507](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L503-L507) states: "the registers corresponding to the logical registers start off as ready. However this doesn't matter for the IQ as the instruction should have been correctly told if those registers are ready in rename. Thus it can all be initialized as unready." |
+
+**Convergence mechanism:** The IQ shadow converges to the correct state through normal pipeline operation — no explicit synchronization with the main Scoreboard is required at or after reset:
+
+1. **Dispatch (`addToProducers`):** For each dispatched instruction's destination register, the IQ shadow is explicitly set to `false` ([inst_queue.cc:1531](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1531)). This overwrites the reset-state `false` with an authoritative `false`, which is consistent. The main Scoreboard's `unsetReg` was already applied by Rename earlier in the same cycle.
+
+2. **Dispatch (`addToDependents`):** For each source register, the IQ checks two readiness indicators in order:
+   - **First:** `_readySrcIdx[src_idx]` — set by Rename's `getReg()` query (which reads the main Scoreboard). If the source was ready at rename time, the instruction marks it ready and skips the dependency check.
+   - **Second:** `regScoreboard[src_flat]` — the IQ shadow, read at [inst_queue.cc:1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1475). If the source was not ready at rename time but became ready in flight (writeback occurred between rename and dispatch), the IQ shadow's `true` value catches this and marks the source ready. If the IQ shadow is still `false` (not yet written back), the instruction is added to the dependency graph.
+
+   The all-`false` reset state of the IQ shadow is safe because: any source that was ready at rename time is already captured by `_readySrcIdx` (first check), so the IQ shadow's `false` value for that register is never consulted. Any source that was not ready at rename time will have its IQ shadow entry set to `true` by `wakeDependents()` when the producer completes — the `false` reset state is the correct initial value for these registers.
+
+3. **Writeback (`wakeDependents`):** Sets `regScoreboard[dest_flat] ← true` ([inst_queue.cc:1168](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1168)). This transitions the IQ shadow from `false` to `true`, matching the main Scoreboard's `setReg` in the same cycle.
+
+4. **Squash:** No explicit IQ shadow correction. Squashed instructions are removed from the IQ; their destination registers' shadow entries are no longer referenced. When the register is re-allocated, `addToProducers()` sets the shadow to `false`; when the new producer writes back, `wakeDependents()` sets it to `true`.
+
+**Key insight:** The IQ shadow's all-`false` reset state is a **conservative over-approximation** of the main Scoreboard's all-`true` state. It never causes an instruction to be incorrectly marked ready (which would be a correctness issue). It may cause an instruction to be incorrectly marked not-ready (which is a performance issue — the instruction waits for wakeup instead of issuing immediately), but this is resolved by the two-level readiness check in `addToDependents()`: the `_readySrcIdx` bits from Rename capture the correct readiness state at rename time, and the IQ shadow's `true` entries capture readiness changes that occur between rename and dispatch.
 
 The IQ shadow is a **write-through** copy: it is cleared on dispatch and set on writeback, mirroring the main Scoreboard's transitions but with different timing (the IQ shadow update happens within the IQ's own processing, not via the main Scoreboard's write port). The shadow never needs to be explicitly synchronized with the main Scoreboard because the IQ's dependency graph ensures that readiness is tracked correctly through the producer-consumer chain.
 
@@ -424,10 +449,10 @@ The IQ shadow is a **write-through** copy: it is cleared on dispatch and set on 
 
 > **Top-level spec reference:** Section 3.3.10, "IEW/Writeback → Scoreboard Interface" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the IEW block spec (Section 3.9).
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `wb_sb_set_req_valid` | `wbWidth × MaxDestRegs` | IEW → Scoreboard | Registered (end-of-cycle) | Assert per-instruction per-destination when last pinned write completes and writeback preconditions are met (non-squashed, executed, no-fault — see Section 2.4) |
-| `wb_sb_set_phys_reg` | `wbWidth × MaxDestRegs × PhysRegIdWidth` | IEW → Scoreboard | Combinational (same-cycle index) | Physical register whose result is now available |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `wb_sb_set_req_valid` | `wbWidth × MaxDestRegs` | IEW → Scoreboard | Registered (end-of-cycle) | No | Assert per-instruction per-destination when last pinned write completes and writeback preconditions are met (non-squashed, executed, no-fault — see Section 2.4) |
+| `wb_sb_set_phys_reg` | `wbWidth × MaxDestRegs × PhysRegIdWidth` | IEW → Scoreboard | Combinational (same-cycle index) | — | Physical register whose result is now available |
 
 **Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts`). The `wb_sb_set_req_valid` signal is suppressed when `pinned_writes_remaining > 0` or when writeback preconditions are not met. The pinned-writes gating and precondition checks are performed entirely within the IEW writeback logic before asserting `wb_sb_set_req_valid`; the Scoreboard does not need to read the pinned-writes counter.
 
@@ -435,9 +460,9 @@ The IQ shadow is a **write-through** copy: it is cleared on dispatch and set on 
 
 ### 3.8 CPU Control → Scoreboard (reset)
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `sb_reset_valid` | 1 | CPU control → Scoreboard | Registered (end-of-cycle) | Pulse-signaled reset. When asserted, all entries are set to ready on the next clock edge |
+| Signal | Width | Direction | Timing | Same-cycle Bypass | Description |
+|--------|-------|-----------|--------|-------------------|-------------|
+| `sb_reset_valid` | 1 | CPU control → Scoreboard | Registered (end-of-cycle) | No | Pulse-signaled reset. When asserted, all entries are set to ready on the next clock edge |
 
 See Section 2.7 for reset protocol details.
 
@@ -672,3 +697,10 @@ This section documents the resolution of review issues raised during the DS, GLM
 | isAlwaysReady per-register static ROM/LUT (Option 1) recommended as default | **Already addressed** | The spec already recommends Option 1 in Section 7.4. No change needed. |
 | Read port sharing: Separate ports recommended | **Already addressed** | The spec already recommends separate read ports (option 2) in Section 2.6. No change needed. |
 | Storage size is negligible (~1 Kb) — banking is optional | **Already addressed** | The spec already notes the storage size is negligible and banking is optional in Sections 2.6.1 and 5. No change needed. |
+
+### 8.4 Follow-up Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Same-cycle bypass requirement for squash recovery writes not reflected in interface signal tables | Medium | **Yes** | Added "Same-cycle Bypass" column to all interface signal tables (Sections 3.1–3.8). The `sq_sb_set_req_valid` signal (Section 3.4) is marked "Yes — visible to Rename reads" and the `sb_rename_query_ready` signal (Section 3.3) is marked "Yes — squash recovery writes". All other signals are marked "No" or "—". The C++ code confirms: `Rename::doSquash()` calls `scoreboard->setReg()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) before `Rename::renameSrcRegs()` calls `scoreboard->getReg()` at [rename.cc:1099](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099) within the same tick (both called from `Rename::tick()` at [rename.cc:426](file:///home/cp/gem5/src/cpu/o3/rename.cc#L426), with `checkSignalsAndUpdate()` at line 442 preceding `rename()` at line 444). Since C++ executes sequentially, the `setReg` from `doSquash` is visible to the `getReg` in `renameSrcRegs` in the same tick. A hardware implementation must provide a same-cycle bypass path from the squash recovery write port to the Rename read port, as documented in Section 4.4. |
+| IQ shadow `regScoreboard` reset state (all-`false`) vs. main Scoreboard (all-`true`) and convergence mechanism should be documented more clearly | Medium | **Yes** | Added Section 3.6.1 ("IQ Shadow Reset State and Convergence") with a dedicated reset state asymmetry table and step-by-step convergence mechanism. The C++ code confirms: main Scoreboard initializes to all-`true` at [scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40) (`regScoreBoard(_numPhysicalRegs, true)`), while the IQ shadow initializes to all-`false` at [inst_queue.cc:508-510](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L508-L510) (`regScoreboard[i] = false`). The IQ's own comment (lines 503-507) explains the rationale: readiness is determined by Rename's `_readySrcIdx` bits, so the IQ shadow's conservative all-busy default is safe. The convergence mechanism is documented through four pipeline events (dispatch addToProducers, dispatch addToDependents, writeback wakeDependents, squash) with the key insight that the all-`false` reset state is a conservative over-approximation that never causes incorrect readiness but may cause unnecessary dependency tracking, which is resolved by the two-level readiness check in `addToDependents()`. |

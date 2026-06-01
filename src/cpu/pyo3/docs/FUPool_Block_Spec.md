@@ -471,6 +471,12 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 
 Returns `pipelined[capability]` (pool-level flag). In gem5, the IQ uses this to determine `FUCompletion::setFreeFU()`. In hardware, this is replaced by the per-FU `fu_alloc_fu_pipelined` signal (Section 3.2) and `completionPipelined[fu_idx]` register (Section 5.5), which use the per-FU pipelined property from `capabilityMatrix[fu_idx][opClass].pipelined` instead of the pool-level conservative flag — see Section 2.4 and Section 2.8.
 
+**`fuPool->isDrained()` → returns `bool`** *(simulation-only, omitted from hardware spec)*
+
+Source: [fu_pool.hh:203](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L203), [fu_pool.cc:247](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L247)
+
+Returns `true` when all FUs are free (`!unitBusy[i]` for all `i`). This is a simulation drain method used by gem5's `Drainable` interface for checkpointing and CPU switching. It has no hardware equivalent — hardware does not need to "drain" for simulation purposes. Omitted from the hardware spec interfaces and data structures. See Section 7.9 for rationale.
+
 ---
 
 ## 4. Timing
@@ -553,19 +559,45 @@ This is a **read-only** structure after construction. It is indexed by `(fu_idx,
 ```
 FUIdxQueue[Num_OpClasses]:
     Each queue:
-        funcUnitsIdx : vector<int>   // Fixed list of FU indices with this capability
-        idx          : int           // Current head pointer (advances on each getFU())
-        size         : int           // Number of FUs in this queue
+        funcUnitsIdx : array[FUQueueDepth] of unsigned<FUIdxWidth>  // Fixed-size array of FU indices with this capability
+        idx          : unsigned<ceil(log2(FUQueueDepth))>           // Current head pointer (advances on each getFU())
+        size         : unsigned<ceil(log2(numFU + 1))>              // Number of valid entries in this queue (≤ FUQueueDepth)
+```
+
+**Depth parameter — `FUQueueDepth`:**
+
+In gem5's C++ implementation, `FUIdxQueue` uses `std::vector<int>` (dynamically sized). In hardware, each queue must be a fixed-size array. The depth of each per-op-class queue equals the number of FU instances supporting that op class, which varies per op class. Two approaches:
+
+| Approach | `FUQueueDepth` | Area | Notes |
+|----------|----------------|------|-------|
+| **Uniform (recommended)** | `numFU` | `Num_OpClasses × numFU × FUIdxWidth` | All queues allocated to maximum depth. Wastes area for op classes with few FUs, but simplifies design — all queues have identical structure and the `idx` pointer width is uniform (`ceil(log2(numFU))`). The `size` field per queue tracks valid entries. |
+| **Per-op-class** | `fuCountPerOpClass[opClass]` (actual count) | `Σ(fuCountPerOpClass[c]) × FUIdxWidth` | Each queue sized to its exact entry count. Saves area but requires per-queue depth parameterization and variable-width `idx` pointers. Only worthwhile when `numFU` is large and most op classes have very few FUs. |
+
+**Recommended:** Uniform depth of `numFU`. The area overhead is modest: for `numFU = 8` and `Num_OpClasses = 80`, the total storage is `80 × 8 × 3 = 1920 bits` (240 bytes), which is negligible compared to the `capabilityMatrix` (`8 × 80 × ~7 = 4480 bits`). The `size` field per queue ensures only valid entries are traversed during `getUnit()`.
+
+**Depth derivation at construction time:**
+
+```
+fuCountPerOpClass[opClass] = 0 for all opClasses
+for each FUDesc in FUList:
+    for each OpDesc in FUDesc.opDescList:
+        fuCountPerOpClass[OpDesc.opClass] += FUDesc.count
+
+FUQueueDepth = numFU   // (uniform approach)
+// For each opClass c:
+//   fuPerCapList[c].size = fuCountPerOpClass[c]
+//   fuPerCapList[c].funcUnitsIdx[0..size-1] populated by addFU()
+//   fuPerCapList[c].funcUnitsIdx[size..FUQueueDepth-1] = don't care
 ```
 
 **Operations:**
 
 | Operation | Latency | Description |
 |-----------|---------|-------------|
-| `addFU(fu_idx)` | O(1) | Append FU index to queue (construction only) |
-| `getFU()` | O(1) | Return FU at current head, advance head (circular) |
+| `addFU(fu_idx)` | O(1) | Append FU index to queue at position `size`, increment `size` (construction only) |
+| `getFU()` | O(1) | Return FU at `funcUnitsIdx[idx]`, advance `idx ← (idx + 1) % size` (circular within valid entries) |
 
-**Key property:** `getFU()` does **not** check `unitBusy`. The caller (`getUnit()`) is responsible for iterating until a free FU is found or the queue wraps around.
+**Key property:** `getFU()` does **not** check `unitBusy`. The caller (`getUnit()`) is responsible for iterating until a free FU is found or the queue wraps around. The circular advance is modulo `size` (valid entries), not `FUQueueDepth` (array capacity), ensuring the pointer never indexes into don't-care entries.
 
 ### 5.3 Per-FU State
 
@@ -645,7 +677,9 @@ completionPipelined[0..numFU-1] : bool
 | `capabilityList` | Register (read-only after init) | `Num_OpClasses` | 1 | `IssueWidth` | 0 (static) |
 | `maxOpLatencies` | Register (read-only after init) | `Num_OpClasses` | `LatencyWidth` | `IssueWidth` | 0 (static) |
 | `pipelined` | Register (read-only after init) | `Num_OpClasses` | 1 | `IssueWidth` | 0 (static) |
-| `fuPerCapList[c].idx` | Register | `Num_OpClasses` | `log2(numFU)` | `IssueWidth` | `IssueWidth` (advanced on each `getFU()`) |
+| `fuPerCapList[c].funcUnitsIdx` | ROM (read-only after init) | `Num_OpClasses × FUQueueDepth` | `FUIdxWidth` | `IssueWidth` (parallel allocation lookups) | 0 (static) |
+| `fuPerCapList[c].size` | ROM (read-only after init) | `Num_OpClasses` | `ceil(log2(numFU + 1))` | `IssueWidth` | 0 (static) |
+| `fuPerCapList[c].idx` | Register | `Num_OpClasses` | `ceil(log2(FUQueueDepth))` | `IssueWidth` | `IssueWidth` (advanced on each `getFU()`) |
 | `unitBusy` | Register file | `numFU` | 1 | `IssueWidth` (busy check in `getUnit()`) | `IssueWidth` (set on alloc) + `numFU` (clear on free) + `numFU` (clear on squash) |
 | `unitsToBeFreed` | FIFO | `numFU` (worst case) | `FUIdxWidth` | 1 (drain in `processFreeUnits()`) | `IssueWidth` (enqueue from `freeUnitNextCycle()`) |
 | `completionCounter` | Register file | `numFU` | `LatencyWidth` | `numFU` (decrement + zero check) | `IssueWidth` (load at issue) + `numFU` (decrement) + `numFU` (clear on squash) |
@@ -660,6 +694,7 @@ completionPipelined[0..numFU-1] : bool
 | Parameter | Description | Typical Value | Defined In |
 |-----------|-------------|---------------|------------|
 | `NumFUs` | Total number of FU instances in the pool | 8–32 | CPU configuration (`FUList` parameter) |
+| `FUQueueDepth` | Depth of each per-op-class circular queue (`fuPerCapList[c].funcUnitsIdx`). Uniform approach: `FUQueueDepth = numFU`. Per-op-class approach: `fuCountPerOpClass[opClass]` (actual count per op class). | `numFU` (uniform) | Section 5.2 |
 | `Num_OpClasses` | Number of operation classes | ISA-dependent (gem5 ARM: ~80) | Parent spec Section 5.7; [op_class.hh](file:///home/cp/gem5/src/cpu/op_class.hh) |
 | `OpClassWidth` | Bit width of op class selector | `ceil(log2(Num_OpClasses))` | Parent spec Section 3.3.7 |
 | `FUIdxWidth` | Bit width of FU index | `ceil(log2(NumFUs))` | Parent spec Section 3.3.7 |
@@ -749,6 +784,15 @@ completionPipelined[0..numFU-1] : bool
 | Resource availability | Squashed FUs remain busy until their completion events fire, wasting FU cycles | Squashed FUs are freed immediately, available for re-allocation next cycle |
 | Squash interface | None — FUPool has no squash method | `fu_squash_valid` + `fu_squash_seqnum` input signals |
 | Completion suppression | Squashed instruction completions still fire; IQ must check `isSquashedInIQ()` to ignore them | `fu_complete_valid` is never asserted for squashed FUs because counters are cleared |
+
+### 7.9 `isDrained()` — Simulation-Only Method Omitted from Hardware Spec
+
+| Aspect | gem5 | This Spec |
+|--------|------|-----------|
+| Method | `FUPool::isDrained()` at [fu_pool.hh:203](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L203), [fu_pool.cc:247](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L247) | Omitted — no hardware equivalent |
+| Purpose | Returns `true` when all FUs are free (`!unitBusy[i]` for all `i`). Used by gem5's `Drainable` interface to determine when the simulation can safely checkpoint or switch CPUs. | Not applicable — hardware has no concept of simulation drain |
+| Semantics | Part of gem5's `SimObject::drain()` protocol. Called during `drain()` to ensure all in-flight operations have completed before taking a checkpoint or handing off to a different CPU model. | The hardware FUPool's `unitBusy` vector is always accessible internally; an external "are all FUs free?" query could be implemented as a NOR reduction of `unitBusy[]` if needed for debug, but this is not a functional requirement |
+| Hardware alternative | N/A | If a "drain" signal is needed for power gating or clock gating (all FUs idle → safe to gate), it maps to `~(|unitBusy)` — a simple NOR reduction of the busy vector. This is an implementation detail, not a spec interface. |
 
 ---
 
@@ -911,3 +955,24 @@ This section documents each review issue, its validation against the C++ O3 sour
 **Validation:** ALREADY ADDRESSED. The spec already parameterizes the completion counter width in Section 5.5: `LatencyWidth = ceil(log2(max(maxOpLatencies[c] for all c)))`, and this parameter is documented in Section 6 (Design Parameters). The width is derived from the maximum op latency across the entire FU pool configuration.
 
 **Changes made:** None — already addressed in spec.
+
+### Low-1: `FUPool::isDrained()` not documented
+
+**Issue:** The C++ `isDrained()` method is not mentioned in the spec. This is a simulation-only method but should be noted for completeness.
+
+**Validation:** VALIDATED. `isDrained()` is declared at [fu_pool.hh:203](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L203) and implemented at [fu_pool.cc:247-254](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L247). It iterates all FUs checking `!unitBusy[i]`, returning `true` only when every FU is free. It is part of gem5's `Drainable` interface (inherited via `SimObject`), used during simulation drain operations for checkpointing and CPU switching. It has no hardware equivalent — hardware does not need to "drain" for simulation purposes. The omission from the hardware spec is correct, but a note should be added for completeness so that spec readers are aware of the method's existence and purpose.
+
+**Changes made:**
+- Section 3.6: Added `fuPool->isDrained()` entry to the gem5 function call mapping table, marked as simulation-only and omitted from hardware spec, with cross-reference to Section 7.9.
+- Section 7.9: Added new gem5 deviation entry documenting `isDrained()` — its purpose, semantics, and the hardware alternative (`~(|unitBusy)` NOR reduction for power/clock gating if needed).
+
+### Low-2: Per-op-class circular queues should have explicit depth parameters
+
+**Issue:** The per-op-class circular queues (`FUIdxQueue`) for round-robin FU selection should have explicit depth parameters. The C++ code uses `std::vector<int>` (dynamically sized), but hardware requires fixed-size arrays with known maximum depth.
+
+**Validation:** VALIDATED. The C++ `FUIdxQueue` at [fu_pool.hh:98-123](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L98) uses `std::vector<int> funcUnitsIdx` with a `size` field tracking the number of entries. Each `fuPerCapList[opClass]` queue depth equals the number of FU instances supporting that op class, populated during construction at [fu_pool.cc:118-119](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L118): `for (int k = 0; k < i->number; ++k) fuPerCapList[j->opClass].addFU(numFU + k);`. The depth varies per op class — some may have many FUs (e.g., 4 integer ALUs) while others have just 1. The spec's Section 5.2 described the structure but used `vector<int>` notation without explicit hardware depth parameters.
+
+**Changes made:**
+- Section 5.2: Replaced `vector<int>` with `array[FUQueueDepth] of unsigned<FUIdxWidth>`. Added explicit `FUQueueDepth` depth parameter with two approaches (uniform `numFU` recommended, per-op-class alternative). Added depth derivation pseudocode. Updated `idx` and `size` field types to explicit bit widths. Updated `getFU()` operation to specify modulo-`size` circular advance.
+- Section 5.6: Added `fuPerCapList[c].funcUnitsIdx` and `fuPerCapList[c].size` rows to the internal state summary table. Updated `fuPerCapList[c].idx` width from `log2(numFU)` to `ceil(log2(FUQueueDepth))`.
+- Section 6: Added `FUQueueDepth` parameter to the design parameters table.

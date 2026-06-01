@@ -951,7 +951,10 @@ The `tick()` function orchestrates the entire fetch stage each cycle:
 
 3. **Interrupt handling** (FullSystem only): `interruptPending` is set/cleared
    from `fromCommit->commitInfo[0].interruptPending` and
-   `fromCommit->commitInfo[0].clearInterrupt`. See note in Section 3.6.
+   `fromCommit->commitInfo[0].clearInterrupt`. **C++ limitation:** gem5
+   hardcodes thread 0 here ([fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841));
+   the spec's per-thread `bc_interrupt_pending[tid]`/`bc_clear_interrupt[tid]`
+   is a deliberate SMT improvement (see Section 3.6).
 
 4. **Fetch loop**: For up to `numFetchingThreads` iterations, `fetch()` is
    called to perform instruction extraction for the selected thread.
@@ -1230,17 +1233,27 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |
-| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem mode, this signal is ignored) |
-| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt (**FullSystem only**) |
+| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem mode, this signal is ignored). **C++ limitation:** gem5 hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841), reading only thread 0's interrupt status. The per-thread array `[MaxThreads]` in this spec is a **deliberate SMT improvement** — a hardware implementation should read `bc_interrupt_pending[tid]` for each thread independently, matching the per-thread semantics of all other Commit→Fetch signals. |
+| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt (**FullSystem only**). **C++ limitation:** same thread-0 hardcoding as `bc_interrupt_pending` at [fetch.cc:845](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L845). The per-thread array is a deliberate SMT improvement. |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Commit (*C) | Trap is pending; sets `fetchStatus[tid] = TrapPending` |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected squash (redirects Fetch) |
 | `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode (*D) | Decode squash-causing instruction |
-| `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch mispredict flag (consumed by BAC for BPU recovery) |
-| `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch taken flag (consumed by BAC for BPU update) |
-| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | SeqNum of decode-squashed instruction (consumed by BAC) |
+| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | SeqNum of decode-squashed instruction. **Shared consumer:** Fetch reads this in `squashFromDecode()` at [fetch.cc:959](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L959) to call `cpu->removeInstsUntil()`. BAC also reads this at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355) for BPU squash/recovery. This signal is consumed by **both** Fetch and BAC — it is a pass-through on the backward bus that both stages read. |
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (*D) | Corrected PC from decode mispredict |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to stop draining fetchQueue |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to resume draining fetchQueue |
+
+> **BAC-consumed pass-through signals on the backward bus:** The following
+> Decode→backward-bus signals are **not consumed by Fetch** — they are
+> consumed exclusively by BAC for BPU recovery and are listed here for
+> backward bus documentation completeness. They travel on the same backward
+> time buffer as the Fetch-consumed signals but Fetch's `checkSignalsAndUpdate()`
+> does not read them:
+>
+> | Signal | Width | Source | Description |
+> |--------|-------|--------|-------------|
+> | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch mispredict flag. Consumed by BAC at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347) to determine whether to call `bpu->squash()` with branch direction info. Not read by Fetch. |
+> | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch taken flag. Consumed by BAC at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351) as the `branchTaken` argument to `bpu->squash()`. Not read by Fetch. |
 
 ### 3.6a Fetch → BAC: `fetch_to_bac` Backward Bus Signals
 
@@ -1417,8 +1430,8 @@ and the pipeline register delay from the source to Fetch's read point.
 | `bc_mispredict_inst` | `commitToFetchDelay` | 1 cycle | Mispredicting branch instruction. |
 | `bc_done_seqnum` | `commitToFetchDelay` | 1 cycle | Latest retired/squashed seqNum. |
 | `bc_branch_taken` | `commitToFetchDelay` | 1 cycle | Branch actually taken. |
-| `bc_interrupt_pending` | `commitToFetchDelay` | 1 cycle | FullSystem only. |
-| `bc_clear_interrupt` | `commitToFetchDelay` | 1 cycle | FullSystem only. |
+| `bc_interrupt_pending` | `commitToFetchDelay` | 1 cycle | FullSystem only. **C++ limitation:** gem5 hardcodes `commitInfo[0]`; per-thread is a deliberate SMT improvement (see Section 3.6). |
+| `bc_clear_interrupt` | `commitToFetchDelay` | 1 cycle | FullSystem only. **C++ limitation:** same thread-0 hardcoding as `bc_interrupt_pending` (see Section 3.6). |
 | `bc_trap_pending` | `commitToFetchDelay` | 1 cycle | Trap pending flag. |
 
 **Decode → Fetch** (consumed in `checkSignalsAndUpdate()`, [fetch.cc:922-962](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L962)):
@@ -1429,7 +1442,16 @@ and the pipeline register delay from the source to Fetch's read point.
 | `bc_decode_unblock_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode unblocks fetchQueue drain. |
 | `bc_decode_squash_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected squash. |
 | `bc_decode_squash_inst_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode squash-causing instruction. |
+| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum of decode-squashed instruction. **Shared consumer:** also consumed by BAC for BPU squash/recovery (see "Decode → BAC" below). |
 | `bc_decode_next_pc` | `decodeToFetchDelay` | 1 cycle | Corrected PC from decode mispredict. |
+
+**Decode → BAC** (consumed by BAC at [bac.cc:347-357](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347-L357); pass-through on the backward bus, not consumed by Fetch):
+
+| Signal | Delay Parameter | Default | Notes |
+|--------|----------------|---------|-------|
+| `bc_decode_branch_mispredict_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected branch mispredict. Consumed by BAC to determine BPU squash type. Not read by Fetch. |
+| `bc_decode_branch_taken_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected branch taken direction. Consumed by BAC as `branchTaken` arg to `bpu->squash()`. Not read by Fetch. |
+| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum for BPU squash. **Shared with Fetch** — also consumed by Fetch in `squashFromDecode()` (see "Decode → Fetch" above). |
 
 **Fetch → BAC** (originated by Fetch, consumed by BAC):
 
@@ -1663,6 +1685,8 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `drainStall()` | Same-cycle CPU-internal call (no TimeBuffer delay). | Model as same-cycle wire from Commit to Fetch, bypassing the pipeline register. |
 | `wakeFromQuiesce()` | Hardcodes thread 0. | **Must be extended for SMT:** `wakeFromQuiesce(tid)` should accept a thread ID parameter and set `fetchStatus[tid] = Running`. The gem5 code has a `@todo` comment acknowledging this limitation ([fetch.cc:474](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L474)). |
 | `interruptPending` | Only read in `FullSystem` mode. | Gate with FullSystem flag; ignore in non-FullSystem configurations. |
+| `bc_interrupt_pending` / `bc_clear_interrupt` | gem5 hardcodes `commitInfo[0]` at [fetch.cc:841-847](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841-L847), reading only thread 0's interrupt status. | **Deliberate SMT improvement:** Per-thread `bc_interrupt_pending[tid]`/`bc_clear_interrupt[tid]` arrays. Each thread should read its own interrupt signal independently, matching the per-thread semantics of all other Commit→Fetch signals. |
+| `bc_decode_branch_mispredict` / `bc_decode_branch_taken` | Listed on the backward bus but consumed only by BAC ([bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347), [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351)), not by Fetch. | Reclassified as **BAC-consumed pass-through signals** on the backward bus. Fetch's `checkSignalsAndUpdate()` does not read them. Documented in Section 3.6 for backward bus completeness. |
 | Stale I-cache response detection | `processCacheCompletion()` checks `fetchStatus[tid] == IcacheWaitResponse` AND `pkt->req == memReq[tid]` before accepting. If either fails, the response is silently discarded. | Hardware must implement equivalent stale-response detection: compare the response's request ID against the outstanding request register, and verify the thread is still in `IcacheWaitResponse`. This prevents stale responses (from squashed or superseded requests) from corrupting the fetch buffer. |
 | `FinishTranslationEvent` | gem5 uses a scheduled `Event` to defer fault injection when the fetchQueue is full. | Mapped to a per-thread `fault_pending_valid` register + `fault_pending_data` register with one-cycle retry logic (see Section 2.3 HW Mechanism). This is a structural deviation from gem5's event-queue model and should be listed here for completeness. |
 
@@ -1830,3 +1854,49 @@ sees the variable-latency response.
 **Change:** Added "Overflow prevention" paragraph in Section 2.7 documenting
 that overflow is prevented by the loop termination condition, with source
 references. Documented the ITLB fault deferral as the only edge case.
+
+### MEDIUM FETCH-M4: `bc_interrupt_pending` per-thread vs. thread 0
+
+**Source:** Spec review
+
+**Issue:** The spec lists `bc_interrupt_pending[MaxThreads]` as a per-thread
+array, but C++ hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841),
+reading only thread 0's interrupt status. The per-thread array may be
+inconsistent with the C++ implementation.
+
+**Validation:** **VALIDATED.** The C++ code confirms the thread-0 limitation:
+- `fromCommit->commitInfo[0].interruptPending` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841) — hardcoded index 0
+- `fromCommit->commitInfo[0].clearInterrupt` at [fetch.cc:845](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L845) — hardcoded index 0
+- All other Commit→Fetch signals in `checkSignalsAndUpdate()` use `commitInfo[tid]` per-thread
+- The thread-0 hardcoding is an oversight, not a design choice — interrupts are per-thread in FullSystem mode
+
+**Change:** Documented the C++ limitation in Section 3.6 (signal table),
+Section 2.20 (tick() interrupt handling step), Section 4.5 (timing
+classification), and Section 7.2 (structural differences). The per-thread
+`bc_interrupt_pending[tid]`/`bc_clear_interrupt[tid]` arrays are retained as
+a **deliberate SMT improvement** — each thread should read its own interrupt
+signal independently, consistent with all other Commit→Fetch signals.
+
+### MEDIUM FETCH-M5: Backward bus signals misclassified as Fetch-consumed
+
+**Source:** Spec review
+
+**Issue:** `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`,
+and `bc_decode_done_seqnum_to_fetch` are listed as "Consumed by Fetch" but
+Fetch's `checkSignalsAndUpdate()` does not read `branchMispredict` or
+`branchTaken` — they are consumed by BAC for BPU recovery.
+
+**Validation:** **PARTIALLY VALIDATED.** The C++ code confirms:
+- `checkSignalsAndUpdate()` (lines 919–997) does NOT read `fromDecode->decodeInfo[tid].branchMispredict` or `fromDecode->decodeInfo[tid].branchTaken`
+- BAC reads `branchMispredict` at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347) and `branchTaken` at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351)
+- However, `doneSeqNum` IS consumed by Fetch at [fetch.cc:959](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L959) (passed to `squashFromDecode()` → `cpu->removeInstsUntil()`)
+- BAC also reads `doneSeqNum` at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355) for BPU squash
+- Therefore: `branchMispredict` and `branchTaken` are BAC-only; `doneSeqNum` is shared by both Fetch and BAC
+
+**Change:** Reclassified `bc_decode_branch_mispredict_to_fetch` and
+`bc_decode_branch_taken_to_fetch` as **BAC-consumed pass-through signals**
+on the backward bus (not consumed by Fetch). Moved them from the main
+Section 3.6 signal table to a dedicated note block. Added `bc_decode_done_seqnum_to_fetch`
+to the Fetch-consumed table with a "Shared consumer" note indicating BAC also
+reads it. Added a new "Decode → BAC" timing group in Section 4.5. Updated
+Section 7.2 structural differences table.

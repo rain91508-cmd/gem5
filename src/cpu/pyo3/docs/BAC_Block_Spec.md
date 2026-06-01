@@ -418,16 +418,17 @@ whose timing classification differs:
 | BPU Operation | gem5 Method | Timing Classification | Notes |
 |---------------|-------------|-----------------------|-------|
 | History squash | `bpu->squashHistory()` | **Registered** (non-critical) | Called during branch type mismatch ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815)) and multi-branch microcoded paths ([bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840)). Rolls back speculative history — multi-cycle OK. |
-| Fresh prediction | `bpu->predict()` | **Combinational** (critical) | Called in multi-branch microcoded path ([bac.cc:849](file:///home/cp/gem5/src/cpu/o3/bac.cc#L849)). Must complete within the Fetch stage's combinational boundary. |
+| Fresh prediction | `bpu->predict()` | **Registered** (non-critical) | Called in multi-branch microcoded path ([bac.cc:849](file:///home/cp/gem5/src/cpu/o3/bac.cc#L849)). **Must be registered in hardware** — the FTQ is already locked when this path is taken (line 846), so BAC is halted in `FTQLocked` state and cannot generate new fetch targets. The prediction result is consumed only after the FTQ is unlocked via `bacResteer()`/`clearStates()`, which occurs at least one cycle later. This means the prediction can be pipelined without stalling Fetch. In gem5 C++, the call is synchronous within `updatePreDecode()`, but hardware should register this operation to avoid adding the full BPU prediction latency to the Fetch stage's combinational critical path. |
 | Placeholder allocation | `bpu->branchPlaceholder()` | **Registered** (non-critical) | Called when no history exists for a BTB-miss branch ([bac.cc:873](file:///home/cp/gem5/src/cpu/o3/bac.cc#L873)). Allocates a dummy history — off critical path. |
 | History insertion | `bpu->insertPredictorHistory()` | **Registered** (non-critical) | Called in normal path ([bac.cc:886](file:///home/cp/gem5/src/cpu/o3/bac.cc#L886)). Inserts history into BPU main queue — off critical path. |
 
-In hardware, the registered operations (`squashHistory`, `branchPlaceholder`,
-`insertPredictorHistory`) can be pipelined and do not need to complete within
-the same Fetch cycle. They may be launched as registered operations and
-complete in subsequent cycles. However, the combinational `predict()` call in
-the multi-branch microcoded path must complete within the Fetch stage's
-combinational boundary to avoid stalling the fetch pipeline.
+In hardware, all four operations (`squashHistory`, `predict`, `branchPlaceholder`,
+`insertPredictorHistory`) can be registered and pipelined — none need to complete
+within the same Fetch cycle. The `predict()` call in the multi-branch path is
+particularly important to register: since the FTQ is locked and BAC is halted,
+the prediction latency is fully hidden by the FTQLocked→Running transition
+sequence. The prediction result can be written to a register and consumed when
+the FTQ is unlocked.
 
 **Cases handled:**
 
@@ -510,9 +511,11 @@ This must be called **before** flushing the FTQ to ensure predictor history
 is reverted in the correct order (youngest first).
 
 > **Hardware optimization — bulk squash:** The iterative tail-to-head
-> rollback takes O(FTQSize) cycles in a naive hardware implementation,
-> since each entry requires a separate `bpu->squashHistory()` call. A
-> hardware implementation should support a **bulk squash** mechanism that
+> rollback takes O(FTQSize) combinational logic depth in a naive hardware
+> implementation, since each of the 16–32 FTQ entries requires a separate
+> `bpu->squashHistory()` call with dependent state (each squash modifies
+> BPU checkpoint state that the next squash depends on). A hardware
+> implementation should support a **bulk squash** mechanism that
 > clears all FTQ-anchored speculative histories in one cycle by resetting
 > the BPU checkpoint SRAM tail pointer to the oldest committed checkpoint
 > index, rather than iterating individual entries. This requires the BPU to
@@ -522,6 +525,18 @@ is reverted in the correct order (youngest first).
 > entries. The per-entry `squashHistory()` calls are then unnecessary.
 > This optimization reduces squash latency from O(FTQSize) to O(1) cycles,
 > which is critical for deep pipelines with large FTQs.
+>
+> **Alternative — background drain:** If bulk squash is infeasible (e.g.,
+> BPU checkpoint SRAM does not support pointer-based reset), the squash
+> can be performed as a background drain over multiple cycles. BAC
+> transitions to `Squashing` immediately (gating `generateFetchTargets()`)
+> and drains the FTQ-anchored histories over subsequent cycles. The FTQ
+> is flushed immediately (single-cycle `ftq->squash()`), but the BPU
+> checkpoint SRAM is drained one entry per cycle. This increases the
+> squash recovery latency by O(FTQSize) cycles but avoids the
+> combinational logic depth. The BPU must not accept new predictions
+> until the drain completes, which is signaled by a `bpu_drain_complete`
+> status signal.
 
 #### 2.7.2 FTQ Squash (`squash`)
 
@@ -573,6 +588,34 @@ They are **not** branch mispredicts, so no `bpu->squash()` correction is needed.
 The BPU main history queue (`predHist`) is **not** modified — only the
 FTQ-anchored speculative histories are rolled back.
 
+#### 2.7.3.1 Redirect Arbitration in Decoupled Mode
+
+In decoupled mode, both Fetch (via `bacResteer()`) and BAC itself (via
+`generateFetchTargets()`) may attempt to redirect the frontend simultaneously.
+The C++ code resolves this ambiguity through the execution order within
+`tick()` ([bac.cc:514-524](file:///home/cp/gem5/src/cpu/o3/bac.cc#L514-L524)):
+
+```
+for each active thread tid:
+    1. checkSignalsAndUpdate(tid)    — processes ALL squash signals first
+    2. if bacStatus[tid] == Running: — only runs if no squash was detected
+        generateFetchTargets(tid)
+```
+
+**Arbitration rules (derived from C++ execution order):**
+
+| Scenario | Resolution | Rationale |
+|----------|-----------|-----------|
+| Commit squash + Fetch resteer in same cycle | Commit squash wins | `checkAndUpdateBPUSignals()` checks Commit first (priority 1); Fetch squash (priority 3) is skipped via the if/else-if chain |
+| Decode squash + Fetch resteer in same cycle | Decode squash wins | Decode squash (priority 2) is checked before Fetch squash (priority 3) |
+| Fetch resteer only | Fetch squash processed | No higher-priority squash; Fetch squash (priority 3) is processed |
+| BAC generates FT + Fetch resteer in same cycle | Fetch resteer wins | `checkSignalsAndUpdate()` runs before `generateFetchTargets()`; if squash is detected, BAC transitions to `Squashing` and `generateFetchTargets()` is skipped |
+
+**Key invariant:** `generateFetchTargets()` is called **only when**
+`bacStatus[tid] == Running`, which is never the case when a squash signal
+has been detected in the same cycle. This ensures BAC never generates fetch
+targets that conflict with a pending redirect.
+
 #### 2.7.4 RAS Correction During Corrective Squash
 
 When a corrective squash occurs (`bpu_squash_type=Corrective`), the BPU
@@ -621,9 +664,22 @@ BAC tracks three per-thread stall sources ([bac.hh:369-374](file:///home/cp/gem5
 
 | Stall Source | Set By | Effect |
 |-------------|--------|--------|
-| `stalls[tid].fetch` | Fetch stage (via backward bus or direct signal) | Blocks BAC from generating new fetch targets. Transitions to `Blocked`. |
-| `stalls[tid].bpu` | BPU stall (e.g., predictor pipeline busy) | Blocks BAC from making predictions. Transitions to `Blocked`. |
+| `stalls[tid].fetch` | Fetch stage (via backward bus or direct signal) | Blocks BAC from generating new fetch targets. Transitions to `Blocked`. **Dead code in C++** — never set to `true` (see Section 7.8). |
+| `stalls[tid].bpu` | BPU stall (e.g., predictor pipeline busy) | Blocks BAC from making predictions. Transitions to `Blocked`. **Dead code in C++** — never set to `true` (see Section 7.8). |
 | `stalls[tid].drain` | CPU drain mechanism (`drainStall(tid)`) | Forces `Idle` after squashing FTQ. Used for simulation drain. |
+
+**`checkStall(tid)` decomposition** ([bac.cc:242-258](file:///home/cp/gem5/src/cpu/o3/bac.cc#L242-L258)):
+The `Blocked` state entry condition `checkStall(tid)` returns `true` when
+**either** of the following signals is asserted:
+
+| Signal | Condition | Source | Description |
+|--------|-----------|--------|-------------|
+| `stalls[tid].fetch` | Fetch stage asserts fetch stall | Fetch → BAC (backward bus) | Fetch is unable to consume FTQ entries (e.g., I-cache miss, Fetch pipeline stall). BAC must stop generating fetch targets to avoid FTQ overflow. |
+| `stalls[tid].bpu` | BPU asserts stall | BPU → BAC (internal) | BPU prediction pipeline is busy (e.g., multi-cycle predictor in flight, BPU SRAM port conflict). BAC must wait before issuing new predictions. |
+
+> **Note:** `stalls[tid].drain` is checked separately from `checkStall()`
+> at a higher priority level (priority 5 in Section 2.2). It transitions to
+> `Idle`, not `Blocked`.
 
 ### 2.10 BAC Reset (`clearStates`)
 
@@ -652,6 +708,46 @@ clearStates(tid):
 - Sets `bacStatus[tid] = Running` so that BAC immediately starts
   generating fetch targets on the next cycle (assuming no other stall
   conditions).
+
+### 2.11 Coupled-Mode BPU Signal Processing
+
+In coupled mode (`decoupledFrontEnd == false`), BAC is passive — it does
+not generate fetch targets and the FTQ is unused. The `tick()` function
+calls `checkAndUpdateBPUSignals(tid)` directly (not through
+`checkSignalsAndUpdate()`) and then forces `bacStatus[tid] = Idle`
+([bac.cc:532-539](file:///home/cp/gem5/src/cpu/o3/bac.cc#L532-L539)).
+
+**`checkAndUpdateBPUSignals()` in coupled mode** processes only BPU-relevant
+signals. The squash actions (`squashBpuHistories()`, `squash()`) are no-ops
+in coupled mode — they return early when `!decoupledFrontEnd`
+([bac.cc:466-468](file:///home/cp/gem5/src/cpu/o3/bac.cc#L466-L468),
+[bac.cc:486-488](file:///home/cp/gem5/src/cpu/o3/bac.cc#L486-L488)).
+Only the `bpu->squash()` / `bpu->update()` calls have effect.
+
+**Signal processing order (same as decoupled mode priorities 1–4):**
+
+| Priority | Condition | BPU Action | Return |
+|----------|-----------|------------|--------|
+| 1 | Commit squash + mispredict on control | `bpu->squash(doneSeqNum, pc, branchTaken, tid, true)` (corrective) | `true` |
+| 1 | Commit squash, non-control or trap | `bpu->squash(doneSeqNum, tid)` (simple) | `true` |
+| 2 | Commit `doneSeqNum` (no squash) | `bpu->update(doneSeqNum, tid)` (training) | Does **not** return — falls through |
+| 3 | Decode squash + `branchMispredict` | `bpu->squash(doneSeqNum, nextPC, branchTaken, tid, false)` (corrective) | `true` |
+| 3 | Decode squash, no mispredict | `bpu->squash(doneSeqNum, tid)` (simple) | `true` |
+| 4 | Fetch squash | No `bpu->squash()` call | `true` |
+| — | No squash | — | `false` |
+
+**Key differences from decoupled mode:**
+1. **No FTQ operations:** `squashBpuHistories()` and `squash()` are no-ops.
+   There is no FTQ to flush and no FTQ-anchored histories to revert.
+2. **No BAC state transitions:** After `checkAndUpdateBPUSignals()`, `tick()`
+   forces `bacStatus[tid] = Idle` regardless of the function's return value.
+   BAC never enters `Squashing`, `Blocked`, `FTQFull`, or `FTQLocked`.
+3. **No `bacResteer()` path:** Fetch does not call `bacResteer()` in coupled
+   mode. Redirects are handled inline by Fetch's own PC calculation logic.
+4. **Prediction is inline:** Branch predictions are made by Fetch calling
+   `bpu->predict()` directly via `updatePC()`
+   ([bac.cc:922-926](file:///home/cp/gem5/src/cpu/o3/bac.cc#L922-L926)),
+   not by BAC's `generateFetchTargets()`.
 
 ---
 
@@ -1084,6 +1180,10 @@ into its constituent wires. The following table maps the naming differences:
 | `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (3 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_branch_type`, `bpu_predict_hist` (6 signals with `_is_branch` and `_branch_type`) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds them as request-side inputs (`bpu_predict_branch_type`). The parent spec includes them in the response for generality. |
 | `bpu_squash_*` full corrective squash bundle (7 signals) | `bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc` (4 signals) | Parent spec shows a simplified squash interface. Block spec decomposes into simple vs. corrective squash with full `actuallyTaken`, `corr_target`, `from_commit` signals needed for RAS correction. |
 | `bpu_update_*` full PredictorHistory bundle (17 signals) | `bpu_update_valid`, `bpu_update_tid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` (6 signals) | Parent spec shows core commit-training signals. Block spec provides all PredictorHistory fields needed to replace seqNum-based CAM lookup. |
+| `bpu_squash_history_anchor` (BPUHistIdxWidth) | `bpu_squash_history_anchor` (HistPtrWidth) | Same signal, different width name. Block spec uses `BPUHistIdxWidth` consistently; parent spec uses `HistPtrWidth`. Both refer to `log2(MaxBPUHistoryDepth+1)`. |
+| `bpu_insert_history_ptr` (BPUHistIdxWidth) | `bpu_insert_history_ptr` (HistPtrWidth) | Same signal, different width name. Same rationale as `bpu_squash_history_anchor` above. |
+| `bpu_placeholder_resp_hist` (BPUHistIdxWidth) | Not present in parent spec | Block spec adds the BPU response signal for `branchPlaceholder()`; parent spec only lists request-side signals. |
+| `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, `bac_resteer_ack` (5 signals) | `bc_fetch_squash`, `bc_fetch_next_pc` (2 signals on shared backward bus) | Block spec defines a dedicated point-to-point `bac_resteer` bundle; parent spec routes the same logical redirect through the shared backward control bus. See Section 3.6 and M2 resolution. |
 | `ftq_bpred_hist` (BPUHistIdxWidth) | `ftq_bpred_hist` (HistWidth) | Same signal, refined width name for consistency with other `BPUHistIdxWidth` signals. |
 | `bac_to_ftq` (Section 3.1) | `bac_to_ftq` (Section 3.1.1) | Identical interface; block spec adds timing classification and `ftq_is_*` combinational control signals. |
 
@@ -1121,13 +1221,27 @@ the backward bus signals (`squash` and `nextPC`) directly. In hardware, this
 must be formalized as a distinct point-to-point signal bundle between Fetch
 and BAC, separate from the generic backward bus:
 
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `bac_resteer_req_valid` | 1 | Fetch → BAC | Resteer request: redirect BAC to a new PC |
-| `bac_resteer_req_pc` | PCStateWidth | Fetch → BAC | New PC to redirect to |
-| `bac_resteer_req_tid` | ThreadIdWidth | Fetch → BAC | Thread being resteered |
-| `bac_resteer_req_invalidate_ftq` | 1 | Fetch → BAC | Also invalidate the FTQ (gem5 calls `ftq->invalidate(tid)`) |
-| `bac_resteer_ack` | 1 | BAC → Fetch | Acknowledged (BAC has processed the redirect) |
+> **Top-level spec cross-reference:** The `bac_resteer` signal bundle is
+> **not listed** in the top-level spec's interface signal bundle section
+> (Section 3.2.1 `backward_control`). The top-level spec routes Fetch-initiated
+> redirects through the generic `bc_fetch_squash` / `bc_fetch_next_pc` signals
+> on the shared backward bus. This block spec defines `bac_resteer_*` as a
+> **dedicated point-to-point signal bundle** (Section 3.6) to avoid the
+> round-trip latency of the shared backward control bus. A hardware
+> implementation should use the dedicated bundle; the top-level spec should
+> be updated to include this interface in its signal bundle section.
+
+| Signal | Width | Direction | Description | Timing |
+|--------|-------|-----------|-------------|--------|
+| `bac_resteer_req_valid` | 1 | Fetch → BAC | Resteer request: redirect BAC to a new PC. Maps to `toBAC->fetchInfo[tid].squash` ([fetch.cc:766](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L766)). Always set to `1` when `bacResteer()` is called. | Registered (0-cycle wire in gem5 via `timeBuffer->getWire(0)` at [fetch.cc:258](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L258); hardware: combinational or 1-cycle registered) |
+| `bac_resteer_req_pc` | PCStateWidth | Fetch → BAC | New PC to redirect to. Maps to `toBAC->fetchInfo[tid].nextPC` ([fetch.cc:767](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L767)). Carries full PC state including microPC for variable-length ISAs. | Same as `bac_resteer_req_valid` |
+| `bac_resteer_req_tid` | ThreadIdWidth | Fetch → BAC | Thread being resteered. Implicit from `fetchInfo[tid]` array index in gem5; explicit in hardware point-to-point bundle. | Same as `bac_resteer_req_valid` |
+| `bac_resteer_req_invalidate_ftq` | 1 | Fetch → BAC | Invalidate the FTQ. Maps to `ftq->invalidate(tid)` ([fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769)). **Always `1`** in current C++ code — `bacResteer()` unconditionally invalidates the FTQ. A hardware implementation may hardwire this to `1` or retain it as a configurable flag for future use (e.g., partial FTQ invalidation). | Same as `bac_resteer_req_valid` |
+| `bac_resteer_ack` | 1 | BAC → Fetch | Acknowledged (BAC has processed the redirect). Asserted one cycle after resteer request when `Squashing` → `Running` transition completes. | Registered (1 cycle) |
+
+> **Signal bundle total width:** `1 + PCStateWidth + ThreadIdWidth + 1 + 1` = `3 + PCStateWidth + ThreadIdWidth` bits per thread. For a 64-bit ISA with `ThreadIdWidth=3`: 70 bits.
+
+> **Dead `block` field in `FetchComm`:** The `FetchComm` struct ([comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121)) also contains a `bool block` field that is **never written** by any stage in the current C++ code. It is declared but unused — no code sets `toBAC->fetchInfo[tid].block`. A hardware implementation should omit this field.
 
 **Protocol:** Fetch asserts `bac_resteer_req_valid` with the new PC. BAC
 processes it on the next cycle by calling `squashBpuHistories(tid)` +
@@ -1135,6 +1249,32 @@ processes it on the next cycle by calling `squashBpuHistories(tid)` +
 `bac_resteer_req_invalidate_ftq` is set, BAC also calls `ftq->squash(tid)`.
 BAC asserts `bac_resteer_ack` when the squash is complete (after the one-cycle
 `Squashing` → `Running` transition).
+
+**Stale-target window:** Because `bacResteer()` writes the backward bus
+(`toBAC->fetchInfo[tid].squash`) which BAC reads on the **next** cycle via
+the time buffer wire, there is a one-cycle window where BAC may still be in
+`Running` state and generate fetch targets based on the pre-redirect PC.
+In the C++ code, `checkSignalsAndUpdate()` is called **before**
+`generateFetchTargets()` within `tick()` ([bac.cc:516-521](file:///home/cp/gem5/src/cpu/o3/bac.cc#L516-L521)),
+so if the squash signal is visible this cycle, BAC transitions to `Squashing`
+and `generateFetchTargets()` is skipped. The stale-target window therefore
+occurs only in the cycle between Fetch's `bacResteer()` call and BAC's
+observation of the squash signal (i.e., the time buffer propagation delay).
+In a hardware implementation with a dedicated point-to-point `bac_resteer`
+signal (bypassing the time buffer), this window can be eliminated by making
+`bac_resteer_req_valid` a combinational signal that immediately gates
+`generateFetchTargets()`:
+
+```
+if (bac_resteer_req_valid):
+    skip generateFetchTargets() this cycle
+    process squash on next cycle
+```
+
+This ensures BAC never generates fetch targets from a stale PC after a
+resteer request. The `bac_resteer_ack` timing remains unchanged (asserted
+one cycle after the resteer request, when the `Squashing` → `Running`
+transition completes).
 
 **Ack protocol — Fetch must wait for acknowledgment:** Fetch **must not**
 issue a new `bac_resteer_req_valid` request until the previous request's
@@ -1222,6 +1362,81 @@ The per-thread state machine governs BAC's fetch target generation behavior.
 > completes (FTQ flushed, `bacPC` redirected), BAC automatically transitions
 > to `Running` on the next cycle. This ensures the new PC is used for the
 > first fetch target after redirect.
+
+**Complete state transition diagram:**
+
+```
+                              squash signal
+                    +-----------------------------------+
+                    |                                   |
+                    v                                   |
+              +-----------+  ftq->isReady()   +-----------+
+     +------->|   Idle    |------------------>|  Running  |
+     |        +-----------+                   +-----------+
+     |          |       ^                       |  ^  |  ^
+     |          |       |                       |  |  |  |
+     |          |       +---- ftq->isReady() ---+  |  |  |
+     |          |              (Idle/Blocked->Running) |  |  |
+     |          |                                  |  |  |
+     |   !ftq->isReady()                    ftq full  |  |  ftq not full
+     |          |                             (Running->FTQFull)
+     |          |                                  v  |  |
+     |          |                           +----------+  |
+     |          |                           | FTQFull  |--+
+     |          |                           +----------+
+     |          |
+     |          |  checkStall(tid)
+     |          v
+     |     +----------+
+     |     | Blocked  |---- ftq->isReady() ----> Running
+     |     +----------+
+     |          ^
+     |          |  checkStall(tid)
+     |          +----------- Running
+     |
+     +--- drain stall (from any state)
+     
+     Running --[ftq->isLocked()]--> FTQLocked
+     FTQLocked --[!ftq->isLocked()]--> Running
+     
+     Any state --[squash signal]--> Squashing --[next cycle]--> Running
+```
+
+**FTQLocked timing diagram:**
+
+```
+Cycle:        N       N+1     N+2     N+3     N+4     N+5
+             ┌───────┬───────┬───────┬───────┬───────┬───────┐
+BAC Status:  │Running │Running │FTQLck │FTQLck │FTQLck │Running│
+             └───────┴───────┴───────┴───────┴───────┴───────┘
+                     ↑               ↑               ↑
+                     │               │               │
+Fetch pre-decode:    │   type        │   last        │
+                     │   mismatch    │   uOp done    │
+                     │   detected    │               │
+                     │               │               │
+FTQ:            [entries...] [LOCKED] [LOCKED] [LOCKED] [reset]
+                             ↑                       ↑
+                             │                       │
+BAC actions:         squashBpuHistories()     bacResteer() called
+                     ftq->lock(tid)           clearStates(tid)
+                     (by updatePreDecode)     ftq->resetState(tid)
+                                               → unlocks FTQ
+                                             
+Fetch actions:                          completes complex  calls
+                                        instruction         bacResteer()
+
+Cycle N:   BAC is Running, generating fetch targets
+Cycle N+1: Fetch pre-decodes branch with type mismatch (or multi-branch uOp)
+           → updatePreDecode() calls squashBpuHistories() + ftq->lock(tid)
+           → BAC detects ftq->isLocked() in checkSignalsAndUpdate()
+           → transitions to FTQLocked
+Cycle N+2 to N+4: BAC halts in FTQLocked. Fetch continues processing
+           the complex instruction's remaining uOps.
+Cycle N+5: Fetch completes the complex instruction, calls bacResteer()
+           → clearStates(tid) resets FTQ (unlocks), sets status=Running
+           → BAC resumes fetch target generation from committed PC
+```
 
 ### 4.2 BAC Stage Activity FSM
 
@@ -1553,15 +1768,50 @@ BAC thread scheduling logic.
 
 The `wroteToTimeBuffer` member variable ([bac.hh:366](file:///home/cp/gem5/src/cpu/o3/bac.hh#L366))
 is **dead code**. It is set to `true` in `generateFetchTargets()`
-([bac.cc:733](file:///home/cp/gem5/src/cpu/o3/bac.cc#L733)) but is **never
-read** for functional purposes in `tick()`. The actual activity tracking
-uses the local `activity` flag ([bac.cc:505](file:///home/cp/gem5/src/cpu/o3/bac.cc#L505)),
-which is set when `bacStatus[tid] == Running` ([bac.cc:521](file:///home/cp/gem5/src/cpu/o3/bac.cc#L521)).
+([bac.cc:733](file:///home/cp/gem5/src/cpu/o3/bac.cc#L733)) and reset to
+`false` in `resetStage()` ([bac.cc:169](file:///home/cp/gem5/src/cpu/o3/bac.cc#L169)),
+but is **never read** for functional purposes in `tick()` or any other method.
+The actual activity tracking uses the local `activity` flag
+([bac.cc:505](file:///home/cp/gem5/src/cpu/o3/bac.cc#L505)), which is set
+when `bacStatus[tid] == Running` ([bac.cc:521](file:///home/cp/gem5/src/cpu/o3/bac.cc#L521)).
 The `wroteToTimeBuffer` variable is a remnant from when BAC wrote to the
 `toFetch` time buffer wire (which is also dead code; see Section 7.1).
 
 **Hardware recommendation:** Omit `wroteToTimeBuffer`. Use the `Running`
 status check for activity reporting.
+
+### 7.8 `stalls[tid].bpu` and `stalls[tid].fetch` Dead Code
+
+The `stalls[tid].bpu` and `stalls[tid].fetch` stall flags
+([bac.hh:369-374](file:///home/cp/gem5/src/cpu/o3/bac.hh#L369-L374))
+are **dead code** in the current C++ implementation. They are:
+
+- **Declared** in the `Stalls` struct ([bac.hh:369-374](file:///home/cp/gem5/src/cpu/o3/bac.hh#L369-L374))
+- **Initialized to `false`** in the constructor ([bac.cc:104](file:///home/cp/gem5/src/cpu/o3/bac.cc#L104))
+- **Cleared to `false`** in `clearStates()` ([bac.cc:153-155](file:///home/cp/gem5/src/cpu/o3/bac.cc#L153-L155))
+- **Checked** in `checkStall()` ([bac.cc:247-255](file:///home/cp/gem5/src/cpu/o3/bac.cc#L247-L255))
+- **Never set to `true`** anywhere in the codebase
+
+A codebase-wide search confirms no assignment of `stalls[...].bpu = true` or
+`stalls[...].fetch = true` exists in any source file. The `FetchComm::block`
+field in the backward bus ([comm.hh:117](file:///home/cp/gem5/src/cpu/o3/comm.hh#L117)),
+which could have been the intended mechanism for Fetch to signal stalls to BAC,
+is also never written (see Section 3.6 dead `block` field note).
+
+**Consequence:** The `Blocked` thread status is **unreachable** in the current
+C++ implementation. `checkStall(tid)` always returns `false`, so BAC never
+transitions to `Blocked` via priority 6 in Section 2.2. The only stall source
+that is functional is `stalls[tid].drain`, which is set by `drainStall()`
+([bac.cc:219](file:///home/cp/gem5/src/cpu/o3/bac.cc#L219)).
+
+**Hardware recommendation:** A hardware implementation **should retain** the
+`stalls[tid].bpu` and `stalls[tid].fetch` stall mechanisms as they represent
+valid back-pressure scenarios (BPU pipeline busy, Fetch unable to consume FTQ
+entries). However, the C++ code must be updated to actually set these flags
+before the hardware spec can be considered fully validated against the
+implementation. The `FetchComm::block` field should be connected to
+`stalls[tid].fetch` in a future C++ update, and a BPU back-pressure signal
+should be connected to `stalls[tid].bpu`.
 
 ---
 
@@ -1571,7 +1821,7 @@ status check for activity reporting.
 |---------------|-------------|---------|
 | `tick()` | All — orchestrates per-cycle processing | 2.1 |
 | `checkSignalsAndUpdate(tid)` | `bc_commit_squash`, `bc_commit_pc`, `bc_mispredict_inst`, `bc_done_seqnum`, `bc_branch_taken`, `bc_decode_*`, `bc_fetch_*`, `ftq_is_full`, `ftq_is_locked`, `ftq_is_ready`, stall signals | 2.2 |
-| `checkAndUpdateBPUSignals(tid)` | `bc_commit_*`, `bc_decode_*`, `bc_fetch_*` + BPU squash/update signals | 2.2, 3.4.2, 3.4.3 |
+| `checkAndUpdateBPUSignals(tid)` | `bc_commit_*`, `bc_decode_*`, `bc_fetch_*` + BPU squash/update signals | 2.2, 2.11, 3.4.2, 3.4.3 |
 | `generateFetchTargets(tid, status_change)` | `bpu_btb_lookup_*`, `bpu_predict_*`, `bpu_btb_get_inst_*`, `bac_to_ftq`, `ftq_is_full` | 2.3 |
 | `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_branch_type`, `bpu_predict_ftnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_insert_history_*`, `bpu_placeholder_*` (incl. `bpu_placeholder_resp_hist`), `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
@@ -1585,3 +1835,280 @@ status check for activity reporting.
 ---
 
 *End of specification.*
+
+---
+
+## Appendix A: Review Issue Resolutions
+
+This section documents each review issue, whether it was validated against the
+C++ source code, and what change was made to the spec.
+
+### A.1 CRITICAL BAC-C1: Critical path budget for `requiresBTBHit=true` mode
+
+**Issue:** BTB lookup, RAS access, and target mux must all complete in a single
+cycle when `requiresBTBHit=true`. Recommend pipelining BTB+RAS over 2 cycles
+or parallel RAS access.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:640-678](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L678)
+shows the serial dependency: `BTBValid()` → `BTBGetInst()` → `predict()`
+(which internally accesses RAS and direction predictor). When
+`requiresBTBHit=true`, the RAS cannot be accessed until the BTB confirms the
+branch type. The spec already documented the timing budget (460–720 ps) in
+Section 5.2 but did not provide explicit mitigation strategies.
+
+**Change:** Added a "Critical path mitigation for `requiresBTBHit=true` mode"
+note to Section 5.2 with three ranked strategies: (1) parallel RAS access
+(speculatively read RAS for all candidate PCs), (2) two-cycle pipelined
+BTB+RAS, (3) `requiresBTBHit=false` mode with pre-decode.
+
+### A.2 SIGNIFICANT BAC-S1: `squashBpuHistories()` O(FTQSize) latency
+
+**Issue:** 16–32 iterations of combinational logic per squash. Recommend
+bulk-clear or background drain.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:463-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L463-L481)
+shows `ftq->forAllBackward()` iterating over all FTQ entries, calling
+`bpu->squashHistory()` for each. Each call modifies BPU checkpoint state that
+the next call depends on, creating O(FTQSize) combinational logic depth. The
+spec already had a "Hardware optimization — bulk squash" note but did not
+mention the combinational logic depth concern or the background drain
+alternative.
+
+**Change:** Updated the "Hardware optimization — bulk squash" note in
+Section 2.7.1 to clarify the combinational logic depth issue (not just cycle
+count) and added an "Alternative — background drain" option for BPU
+implementations that cannot support pointer-based checkpoint reset.
+
+### A.3 SIGNIFICANT BAC-S2: `bac_resteer_ack` timing contradicts squash latency
+
+**Issue:** `bacResteer()` takes effect immediately but squash processing takes
+one cycle. Clarify whether `bacResteer()` immediately gates
+`generateFetchTargets()`.
+
+**Validation:** **VALID.** The C++ code shows that `bacResteer()` writes
+`toBAC->fetchInfo[tid].squash = true` at [fetch.cc:766](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L766),
+which BAC reads on the **next** cycle via the time buffer wire. During the
+gap cycle, BAC may still be in `Running` state and generate fetch targets from
+the stale PC. However, `checkSignalsAndUpdate()` is called before
+`generateFetchTargets()` in `tick()` ([bac.cc:516-521](file:///home/cp/gem5/src/cpu/o3/bac.cc#L516-L521)),
+so if the squash signal is visible, BAC transitions to `Squashing` and skips
+fetch target generation.
+
+**Change:** Added a "Stale-target window" section to Section 3.6 that
+documents the one-cycle gap, explains the C++ execution order that limits the
+window, and recommends making `bac_resteer_req_valid` a combinational signal
+that immediately gates `generateFetchTargets()` in hardware implementations.
+
+### A.4 SIGNIFICANT BAC-S3: Dual-path redirect ambiguity in decoupled mode
+
+**Issue:** Both Fetch and BAC may redirect simultaneously in decoupled mode.
+Need explicit arbitration.
+
+**Validation:** **PARTIALLY VALID.** The C++ code resolves this through
+execution order: `checkSignalsAndUpdate()` runs before
+`generateFetchTargets()` in `tick()`, and the priority-ordered if/else-if
+chain in `checkAndUpdateBPUSignals()` ensures Commit > Decode > Fetch squash
+priority. There is no actual ambiguity in the C++ implementation, but the
+spec did not document this arbitration explicitly.
+
+**Change:** Added Section 2.7.3.1 "Redirect Arbitration in Decoupled Mode"
+with an arbitration rules table covering all simultaneous-redirect scenarios
+and the key invariant that `generateFetchTargets()` only runs when
+`bacStatus[tid] == Running`.
+
+### A.5 MINOR BAC-M1: `checkStall(tid)` does not enumerate specific signals
+
+**Issue:** The `Blocked` state entry condition `checkStall(tid)` does not
+enumerate the specific signals that constitute a "BPU stall."
+
+**Validation:** **VALID.** The C++ code at [bac.cc:242-258](file:///home/cp/gem5/src/cpu/o3/bac.cc#L242-L258)
+shows `checkStall()` checks two boolean flags: `stalls[tid].fetch` and
+`stalls[tid].bpu`. The spec's Section 2.9 listed these flags but did not
+explain what conditions set `stalls[tid].bpu` or distinguish it from
+`stalls[tid].drain`.
+
+**Change:** Added a "`checkStall(tid)` decomposition" table to Section 2.9
+that enumerates each signal, its source, and its description. Added a note
+that `stalls[tid].drain` is checked separately at a higher priority level.
+
+### A.6 MINOR BAC-M2: `bac_resteer` signal not in top-level spec interface bundle
+
+**Issue:** The `bac_resteer` signal bundle is not listed in the top-level
+spec's interface signal bundle section.
+
+**Validation:** **VALID.** The top-level spec (Section 3.2.1
+`backward_control`) routes Fetch-initiated redirects through the generic
+`bc_fetch_squash` / `bc_fetch_next_pc` signals. The block spec defines
+`bac_resteer_*` as a dedicated point-to-point bundle (Section 3.6) but did
+not cross-reference this gap.
+
+**Change:** Added a "Top-level spec cross-reference" note to Section 3.6
+documenting that `bac_resteer` is not in the top-level spec's signal bundle
+section and recommending that the top-level spec be updated. Also added the
+`bac_resteer_*` ↔ `bc_fetch_squash`/`bc_fetch_next_pc` mapping to the
+cross-reference table in Section 3.4.6.
+
+### A.7 MINOR BAC-M3: Signal naming inconsistency between BAC spec and top-level spec
+
+**Issue:** Signal naming inconsistency between BAC block spec and top-level
+spec.
+
+**Validation:** **VALID.** The spec already had a cross-reference table in
+Section 3.4.6, but it was missing several naming differences:
+`bpu_squash_history_anchor` (BPUHistIdxWidth vs HistPtrWidth),
+`bpu_insert_history_ptr` (BPUHistIdxWidth vs HistPtrWidth),
+`bpu_placeholder_resp_hist` (not present in parent spec), and the
+`bac_resteer_*` vs `bc_fetch_squash`/`bc_fetch_next_pc` mapping.
+
+**Change:** Added four missing rows to the cross-reference table in
+Section 3.4.6 documenting these naming inconsistencies.
+
+### A.8 MINOR BAC-M4: Coupled-mode `checkAndUpdateBPUSignals()` behavior needs separate section
+
+**Issue:** Coupled-mode behavior is documented inline within Section 2.2 but
+could benefit from a separate section.
+
+**Validation:** **VALID.** The coupled-mode behavior was documented in a
+callout box within Section 2.2 and in the coupled-mode `tick()` pseudocode.
+The behavior is distinct enough (no FTQ, no state transitions, different
+signal processing) to warrant a dedicated section.
+
+**Change:** Added Section 2.11 "Coupled-Mode BPU Signal Processing" with a
+complete signal processing order table and key differences from decoupled
+mode. Updated the function-to-signal mapping table (Section 8) to reference
+Section 2.11.
+
+### A.9 Kimi: Thread status enum should be documented with state transition diagram
+
+**Issue:** The thread status enum should be documented with a state transition
+diagram.
+
+**Validation:** **VALID.** The spec had an ASCII FSM diagram and transition
+table in Section 4.1, but the diagram was incomplete — it did not show all
+transitions (e.g., drain stall from any state to Idle, Blocked from Running,
+Idle/Blocked to Running via ftq->isReady()).
+
+**Change:** Added a "Complete state transition diagram" to Section 4.1 that
+shows all transitions including drain stall, checkStall, and the
+Idle/Blocked→Running path.
+
+### A.10 Kimi: FTQLocked state handling could benefit from explicit timing diagram
+
+**Issue:** `FTQLocked` state handling could benefit from an explicit timing
+diagram showing the lock→unlock sequence.
+
+**Validation:** **VALID.** The spec described the lock/unlock sequence
+textually in Sections 2.5 and 2.10 but did not provide a timing diagram
+showing the cycle-by-cycle behavior.
+
+**Change:** Added an "FTQLocked timing diagram" to Section 4.1 showing the
+cycle-by-cycle progression from Running → FTQLocked → Running, including
+the updatePreDecode() lock trigger, the multi-cycle halt, and the
+bacResteer()/clearStates() unlock path.
+
+### A.11 CRITICAL BAC-C2: `bacResteer` lacks formal signal bundle definition
+
+**Issue:** `bacResteer` is described as a registered interface but does not
+define a formal signal bundle with field widths. Need to check the C++ code
+to understand what data `bacResteer()` passes and define the signal bundle.
+
+**Validation:** **VALID.** The C++ `bacResteer()` at
+[fetch.cc:762-770](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L762-L770)
+writes two fields to the backward bus:
+1. `toBAC->fetchInfo[tid].squash = true` — the redirect request signal (1 bit)
+2. `set(toBAC->fetchInfo[tid].nextPC, new_pc)` — the new PC (PCStateWidth)
+
+It also calls `ftq->invalidate(tid)` as a side effect. The `toBAC` wire uses
+`timeBuffer->getWire(0)` ([fetch.cc:258](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L258)),
+meaning 0-cycle delay in gem5 (same-cycle visibility). The `FetchComm` struct
+([comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121)) also
+contains a `bool block` field that is never written by any stage — dead code.
+
+The existing spec Section 3.6 had a signal bundle table but was missing the
+**Timing** column that other interface tables include, and lacked field-width
+provenance details mapping each signal to its C++ source.
+
+**Change:** Updated Section 3.6 signal bundle table to include a Timing
+column with gem5 wire delay provenance, added per-signal C++ source mapping,
+noted that `bac_resteer_req_invalidate_ftq` is always `1` in current C++ code,
+added total bundle width calculation, and documented the dead `block` field
+in `FetchComm`.
+
+### A.12 MEDIUM BAC-S4: `wroteToTimeBuffer` is dead code
+
+**Issue:** `wroteToTimeBuffer` is set but never read in the C++ code.
+
+**Validation:** **VALID.** Codebase search confirms:
+- Declared at [bac.hh:366](file:///home/cp/gem5/src/cpu/o3/bac.hh#L366)
+- Initialized to `false` at [bac.cc:81](file:///home/cp/gem5/src/cpu/o3/bac.cc#L81)
+- Set to `true` at [bac.cc:733](file:///home/cp/gem5/src/cpu/o3/bac.cc#L733)
+- Reset to `false` at [bac.cc:169](file:///home/cp/gem5/src/cpu/o3/bac.cc#L169)
+- **Never read** for functional purposes
+
+The actual activity tracking uses the local `activity` variable in `tick()`
+([bac.cc:505](file:///home/cp/gem5/src/cpu/o3/bac.cc#L505)). The spec
+already documented this in Section 7.7.
+
+**Change:** Updated Section 7.7 to include the `resetStage()` reset location
+and clarify that the variable is never read in any method (not just `tick()`).
+
+### A.13 MEDIUM BAC-S5: `stalls[tid].bpu` is never set in C++
+
+**Issue:** The `stalls[tid].bpu` stall condition is declared in `bac.hh` but
+never actually set to `true` in `bac.cc`.
+
+**Validation:** **VALID.** Codebase-wide search confirms:
+- `stalls[tid].bpu` is only ever assigned `false` at
+  [bac.cc:155](file:///home/cp/gem5/src/cpu/o3/bac.cc#L155) (in `clearStates()`)
+- No assignment of `stalls[...].bpu = true` exists anywhere in the codebase
+- Similarly, `stalls[tid].fetch` is only ever assigned `false` at
+  [bac.cc:153](file:///home/cp/gem5/src/cpu/o3/bac.cc#L153) — also never set to `true`
+- The `FetchComm::block` field ([comm.hh:117](file:///home/cp/gem5/src/cpu/o3/comm.hh#L117)),
+  which could have been the intended mechanism for Fetch→BAC stall signaling,
+  is also never written
+
+**Consequence:** The `Blocked` thread status is unreachable — `checkStall()`
+always returns `false`. The only functional stall source is `stalls[tid].drain`,
+set by `drainStall()`.
+
+**Change:** Added Section 7.8 documenting `stalls[tid].bpu` and
+`stalls[tid].fetch` as dead code, with the consequence that the `Blocked`
+state is unreachable. Recommended that hardware implementations retain these
+stall mechanisms (they represent valid back-pressure scenarios) but noted that
+the C++ code must be updated to actually set these flags.
+
+### A.14 MEDIUM BAC-S6: Multi-branch `bpu->predict()` in `updatePreDecode()` requires registered timing
+
+**Issue:** The `bpu->predict()` call in the multi-branch microcoded path of
+`updatePreDecode()` should be documented as requiring registered (multi-cycle)
+timing in hardware, not combinational.
+
+**Validation:** **VALID.** The C++ code at
+[bac.cc:833-849](file:///home/cp/gem5/src/cpu/o3/bac.cc#L833-L849) shows:
+
+```cpp
+if (inst->isMicroop() && !inst->isLastMicroop() && (hist == nullptr)) {
+    squashBpuHistories(tid);     // line 840
+    ftq->lock(tid);              // line 846
+    bpu->predict(inst, ft->ftNum(), pc, tid, hist);  // line 849
+}
+```
+
+The FTQ is locked **before** the prediction call (line 846). Once locked,
+BAC transitions to `FTQLocked` and halts fetch target generation. The
+prediction result is consumed only after the FTQ is unlocked via
+`bacResteer()`/`clearStates()`, which occurs at least one cycle later.
+Therefore, the prediction does not need to complete within the Fetch stage's
+combinational boundary — its latency is hidden by the FTQLocked state.
+
+The previous spec classified this as "Combinational (critical)," which would
+require the full BPU prediction latency (BTB lookup + direction predictor +
+RAS + target mux) to fit within the Fetch stage's combinational path. This
+is unnecessarily restrictive for hardware.
+
+**Change:** Updated the timing classification of `bpu->predict()` in
+`updatePreDecode()` from "Combinational (critical)" to "Registered
+(non-critical)" in Section 2.5's timing table. Added detailed justification
+explaining why the FTQ lock makes registered timing safe. Updated the
+summary paragraph to state all four BPU operations in `updatePreDecode()`
+can be registered.

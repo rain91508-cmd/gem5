@@ -351,6 +351,8 @@ If multiple instructions become ready in the same cycle (e.g., multiple dependen
 
 Within each priority level, wakeups are ordered by sequence number (older instructions first). Up to `MDU_WakeupWidth` wakeups are pushed per cycle; excess wakeups are held in `pendingWakeups` and pushed in subsequent cycles.
 
+> **Hardware design choice note:** This priority order is a hardware design decision, not derived from the gem5 C++ implementation. In gem5 C++, all wakeup sources call the same `moveToReady()` → `iqPtr->addReadyMemInst()` path with no priority arbitration — events are processed sequentially based on when the pipeline calls each function. The priority ordering above is chosen for hardware because: (1) completion wakeups are on the critical path (a completing store unblocks dependent loads), (2) regs-ready wakeups are latency-sensitive but less critical than completion, (3) replay wakeups are lower priority since they represent re-execution of already-attempted instructions, and (4) non-spec-ready wakeups are rare and can tolerate extra latency. Alternative priority orderings are valid hardware design choices that trade off different latency scenarios.
+
 **Source:** [mem_dep_unit.cc:L603-L612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)
 
 ### 2.12 Periodic Predictor Clear
@@ -378,6 +380,8 @@ checkClear():
 ```
 
 **Side effect summary:** Every call to `depPred.insertStore()` (invoked from `insert()` for stores/atomics and from `insertNonSpec()` for stores/atomics) triggers `checkClear()`, which may reset the entire predictor state. This is the only path that increments the `memOpsPred` counter in the current MemDepUnit implementation. The `StoreSet::insertLoad()` method also calls `checkClear()` but is not invoked by the MemDepUnit.
+
+**⚠ Performance hazard:** The `checkClear()` mechanism is a potential performance hazard. When the counter exceeds `clearPeriod`, the entire predictor state (SSIT, LFST, storeList) is wiped in a single operation. This causes a **cold-start penalty** where all previously-learned dependencies are lost and the predictor must re-train from subsequent violations. During the cold-start window, the predictor effectively disables memory dependence prediction — loads issue without waiting for predicted stores, which can cause a burst of memory ordering violations detected by the LSQ. Each violation triggers a pipeline squash, compounding the performance impact. The hazard is most acute for workloads with high store-set locality (e.g., pointer-chasing codes) where the predictor has learned many accurate dependencies that are all lost simultaneously. Mitigation strategies include: (1) using a longer `clearPeriod` to reduce clear frequency (trading saturation risk for cold-start frequency), (2) partial clear that resets only a fraction of entries per trigger, or (3) generational clear that preserves the most-recently-used SSID entries. The current gem5 implementation uses a full clear with no partial/generational support.
 
 **Performance impact of `checkClear()`:** The `checkClear()` counter increment is a single adder on every store insertion — negligible overhead. When the counter exceeds `clearPeriod` (default 250K), the clear operation resets all SSIT valid bits and all LFST valid bits. This is a one-cycle operation in hardware (assert a global clear signal). The performance cost is not the clear operation itself but the **cold-start penalty** after the clear: all previously-learned dependencies are lost, and the predictor must re-train from subsequent violations. With `clearPeriod = 250K`, the predictor is cleared approximately every 250K memory operations. For typical workloads, this means a clear every ~50K–100K cycles (assuming 2–5 memory ops per cycle). The cold-start window lasts until the predictor re-accumulates enough violations to rebuild its SSIT entries, typically a few thousand cycles. The StoreSet paper reports that periodic clear with a 256K period incurs less than 1% performance loss compared to no clear, while preventing the predictor from saturating (which would cause all loads to stall on every store). The clear period is a tunable tradeoff: shorter periods reduce saturation risk but increase cold-start frequency; longer periods reduce cold-start but risk saturation.
 
@@ -826,6 +830,17 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 - Read/write: Single-cycle SRAM read; write on SSID allocation (violation training) and SSID merge.
 - Total SRAM size: `SSITSize × (tag_width + 1 + log2(LFSTSize))` bits, where `tag_width` depends on the indexing function.
 
+**SSIT sizing formula (default: SSITSize=1024, SSITAssoc=1, LFSTSize=1024):**
+```
+num_sets       = SSITSize / SSITAssoc = 1024 / 1 = 1024
+set_index_bits = log2(num_sets) = 10
+ssid_bits      = log2(LFSTSize) = 10
+tag_bits       = AddrWidth - set_index_bits - 2 = 64 - 10 - 2 = 52  (for 64-bit AddrWidth)
+entry_bits     = tag_bits + 1 (valid) + ssid_bits = 52 + 1 + 10 = 63
+total_sram     = SSITSize × entry_bits = 1024 × 63 = 64,512 bits ≈ 8 KB
+```
+For a 32-bit address space: `tag_bits = 32 - 10 - 2 = 20`, `entry_bits = 20 + 1 + 10 = 31`, `total_sram = 1024 × 31 = 31,744 bits ≈ 4 KB`.
+
 **LFST (Last Fetched Store Table):**
 - Organization: Direct-indexed SRAM array, `LFSTSize` entries (default: 1024).
 - Entry format: Each entry contains a valid bit and a sequence number field (width = `SeqNumWidth` bits).
@@ -833,6 +848,19 @@ When `checkClear()` fires (counter exceeds `clearPeriod`), the SSIT is cleared i
 - Replacement: No replacement policy needed — direct-indexed. Writes overwrite the previous entry for the same SSID.
 - Read/write: Single-cycle SRAM read/write.
 - Total SRAM size: `LFSTSize × (1 + SeqNumWidth)` bits.
+
+**LFST sizing formula (default: LFSTSize=1024, SeqNumWidth=64):**
+```
+valid_bits  = LFSTSize × 1 = 1024 bits
+sn_bits     = LFSTSize × SeqNumWidth = 1024 × 64 = 65,536 bits
+total_sram  = valid_bits + sn_bits = 1,024 + 65,536 = 66,560 bits ≈ 8.5 KB
+```
+Note: `SeqNumWidth` is typically 64 bits in gem5 (matching `InstSeqNum = uint64_t`), but can be reduced in hardware. With `SeqNumWidth = 32`: `total_sram = 1024 × (1 + 32) = 33,792 bits ≈ 4.1 KB`.
+
+**Total predictor SRAM (default config, 64-bit SeqNumWidth, 64-bit AddrWidth):**
+```
+SSIT + LFST = 64,512 + 66,560 = 131,072 bits ≈ 16 KB
+```
 
 **StoreList:**
 - In hardware, the storeList can be implemented as a content-addressable structure keyed by sequence number, or eliminated entirely if the squash logic is redesigned to invalidate LFST entries by scanning the LFST directly (trading area for logic complexity).
@@ -996,3 +1024,11 @@ This section documents each review issue, whether it was validated against the C
 | SSIT/LFST table sizes should be parameterized | **Already addressed** | Section 6 already has `SSITSize`, `SSITAssoc`, `LFSTSize` as configurable parameters. No change needed. |
 | Hash function for PC→set mapping should be documented | **Yes** | Added precise SSIT indexing function to Section 2.1.1 and Section 7.2 with pseudocode for `set_index` and `tag` computation. |
 | False dependency handling should be quantified | **Yes** | Added false dependency quantification to Section 2.1.1: ~5–10% false positive rate with default sizes, < 2% performance loss vs. ideal predictor, per the StoreSet paper. Primary source is LFST SSID collisions. |
+
+### B.4 Current Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Wakeup arbitration priority should be explicitly marked as a hardware design choice, not C++-derived behavior | Medium | **Yes** — In gem5 C++, all wakeup sources call the same `moveToReady()` → `iqPtr->addReadyMemInst()` path with no priority arbitration; events are processed sequentially based on pipeline call order. The priority order (completion > regs-ready > replay > non-spec-ready) is a hardware design choice. | Added a "Hardware design choice note" block to Section 2.11 explaining that the priority order is a hardware design decision, not derived from C++ sequential behavior, with rationale for each priority level and a note that alternative orderings are valid. |
+| `checkClear()` side effect (resetting SSIT/LFST when memory operation counter exceeds threshold) should be documented as a potential performance hazard | Medium | **Yes** — In `store_set.cc`, `checkClear()` (lines 181-190) wipes SSIT, validLFST, and storeList when `memOpsPred > clearPeriod`. This causes cold-start penalty where all learned dependencies are lost, potentially causing a burst of LSQ violations and pipeline squashes. | Added a "⚠ Performance hazard" paragraph to Section 2.12 documenting: cold-start penalty, burst of violations during re-training, compounding squash impact, workload sensitivity (pointer-chasing codes), and three mitigation strategies (longer clearPeriod, partial clear, generational clear). |
+| SSIT and LFST table sizing formulas should be explicitly provided | Low | **Yes** — The C++ code uses `AssociativeCache<SSITEntry>` with configurable size/assoc and `vector<InstSeqNum>` of size `LFSTSize`. SSID width = `log2(LFSTSize)`. The spec had general formulas but no concrete default calculations. | Added explicit sizing formulas with concrete default values to Section 7.2: SSIT formula (entry_bits = tag + valid + ssid, total for 64-bit/32-bit AddrWidth), LFST formula (entry_bits = valid + SeqNumWidth, total for 64-bit/32-bit SeqNumWidth), and total predictor SRAM summary (~16 KB for default config). |
