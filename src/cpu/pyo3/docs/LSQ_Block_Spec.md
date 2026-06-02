@@ -40,6 +40,18 @@ governed by `SMTQueuePolicy`:
 | `Partitioned` | `entries / numThreads` | Equal static partition per thread |
 | `Threshold` | `SMTThreshold` | Each thread capped at threshold; remainder shared |
 
+**Cross-thread ordering:** Each thread's LSQUnit operates independently — there
+are no cross-thread ordering constraints enforced within the LSQ itself. Memory
+ordering between threads is maintained by the D-cache coherence protocol: a
+store from thread T0 becomes visible to thread T1 only after the store
+writeback completes and the coherence protocol propagates the update. Snoop
+invalidations from the coherence subsystem are broadcast to all threads'
+`checkSnoop()` methods ([lsq.cc:472-474](../../../../src/cpu/o3/lsq.cc#L472-L474)),
+ensuring that loads in any thread observe coherence events. Under TSO, the
+per-thread `storeInFlight` flag serializes stores within a single thread but
+does not constrain cross-thread store ordering — that responsibility belongs to
+the cache coherence protocol.
+
 ### 1.2 Top-Level Block Diagram
 
 ```
@@ -608,6 +620,21 @@ this constraint is redundant because `storeInFlight` already serializes all
 stores. Under relaxed models, this is the *only* ordering constraint on store
 writeback — all non-release, non-SC stores may complete in any order.
 
+**HW Design Note — Multi-beat store writeback under TSO:** The gem5 C++ model
+sends each store as a single packet, so `storeInFlight` is held for exactly one
+D-cache round-trip. A hardware implementation that uses multi-beat (burst)
+transfers for wide stores or cache-line fills must hold `storeInFlight = true`
+for the **entire burst duration**, not just the first beat. This serializes all
+subsequent store writebacks behind the multi-beat transfer, potentially reducing
+store throughput below the single-beat baseline. Mitigations include: (a) using
+a wide single-beat interface (e.g., full cache-line width) to avoid multi-beat
+transfers entirely; (b) tracking `storeInFlight` per beat with a beat counter
+and allowing the next store to begin after the last beat is sent (not after the
+response returns) — this weakens TSO to store-store ordering only and may not
+be correct for all TSO implementations; (c) using a store buffer with multiple
+entries that can merge consecutive stores to the same cache line before
+writeback, reducing the number of separate `storeInFlight` episodes.
+
 ### 2.10 Snoop Invalidation
 
 The D-cache port is a **snooping port** (`isSnooping() = true`). Snoop
@@ -723,7 +750,41 @@ as potentially stale. The mechanism is:
 
 ### 2.14 Data Prefetch Handling
 
+Data prefetch instructions interact with the LSQ as follows:
+
+- **Load prefetches**: Execute through the normal load path but skip the
+  SQ forwarding scan entirely
+  ([lsq_unit.cc:1412](../../../../src/cpu/o3/lsq_unit.cc#L1412)).
+  After D-cache access, the response is processed normally but the data
+  is not written to a destination register. `lsq_execute_resp_valid` is
+  asserted when the D-cache response arrives (asynchronous, same timing as
+  a normal D-cache load). `lsq_execute_resp_is_load = 1` and
+  `lsq_execute_result` carries the prefetched data (which the consumer
+  discards).
+- **Store prefetches**: During writeback, data prefetch stores are skipped
+  — the `storeWBIt` is advanced without sending a packet to D-cache
+  ([lsq_unit.cc:842-844](../../../../src/cpu/o3/lsq_unit.cc#L842-L844)).
+  The store prefetch is completed immediately via `completeStore(storeWBIt++)`
+  without D-cache access.
+- Prefetch entries still occupy LQ/SQ slots and are freed at commit
+  (loads) or writeback (stores).
+
 ### 2.15 Hardware Transactional Memory (HTM)
+
+**Scope:** This section documents the LSQ's role in HTM transaction
+management — specifically, how the LSQ tracks transactional state, marks
+packets, handles cache-initiated aborts, and restores transaction UIDs on
+squash. The following HTM aspects are **in scope**: (1) per-instruction HTM
+metadata (`htmUid`, `htmDepth`), (2) per-thread HTM state in LSQUnit
+(`htmStarts`, `htmStops`, `lastRetiredHtmUid`), (3) HTM-aware packet marking,
+(4) store-to-load forwarding within transactions, (5) cache-initiated abort
+handling, (6) squash recovery of transaction UIDs, (7) UnsquashableDirectRequest
+for HTM commands. The following HTM aspects are **out of scope** for this block
+spec: (a) the cache hierarchy's transactional write-set/read-set tracking,
+(b) transaction conflict detection and resolution policy, (c) HTM checkpoint
+and register-state rollback mechanisms, (d) ISA-specific HTM semantics beyond
+what the LSQ observes. These out-of-scope aspects are handled by the cache
+hierarchy and ISA layer, not by the LSQ.
 
 The LSQ tracks HTM transactional state for load and store instructions. Two per-instruction fields in `DynInst` carry HTM metadata ([dyn_inst.hh:1013-1014](../../../../src/cpu/o3/dyn_inst.hh#L1013-L1014)):
 
@@ -759,24 +820,7 @@ When a HtmStop instruction is inserted: `htmStops++`.
 
 **UnsquashableDirectRequest for HTM commands** ([lsq.hh:627-642](../../../../src/cpu/o3/lsq.hh#L627-L642)): HTM commands (e.g., transaction begin/end sent to the cache) and TLBI operations use `UnsquashableDirectRequest`, which bypasses translation entirely. Translation is marked as started and finished immediately with a dummy physical address of 0x0. These requests are not subject to squash or stale translation checks.
 
-Data prefetch instructions interact with the LSQ as follows:
-
-- **Load prefetches**: Execute through the normal load path but skip the
-  SQ forwarding scan entirely
-  ([lsq_unit.cc:1412](../../../../src/cpu/o3/lsq_unit.cc#L1412)).
-  After D-cache access, the response is processed normally but the data
-  is not written to a destination register. `lsq_execute_resp_valid` is
-  asserted when the D-cache response arrives (asynchronous, same timing as
-  a normal D-cache load). `lsq_execute_resp_is_load = 1` and
-  `lsq_execute_result` carries the prefetched data (which the consumer
-  discards).
-- **Store prefetches**: During writeback, data prefetch stores are skipped
-  — the `storeWBIt` is advanced without sending a packet to D-cache
-  ([lsq_unit.cc:842-844](../../../../src/cpu/o3/lsq_unit.cc#L842-L844)).
-  The store prefetch is completed immediately via `completeStore(storeWBIt++)`
-  without D-cache access.
-- Prefetch entries still occupy LQ/SQ slots and are freed at commit
-  (loads) or writeback (stores).
+Data prefetch instructions are documented in Section 2.14.
 
 ### 2.16 Squash Handling
 
@@ -833,6 +877,17 @@ committed in cycle N are not written back to the D-cache until cycle N+1 at
 the earliest. The `lsq_writeback_req` signal is an internal LSQ trigger —
 it is not a separate D-cache request signal but rather enables the
 `writebackStores()` loop which uses the `dcache_req_*` interface.
+
+**HW Design Note — Writeback bypass path:** A hardware implementation may
+eliminate the 1-cycle writeback pipeline delay by processing `commitStores()`
+before `writebackStores()` within the same cycle, or by providing a fast-path
+from the commit stage to the writeback logic that allows a store committed in
+cycle N to be issued to the D-cache in the same cycle. This requires the
+commit-to-writeback data path (SQ entry read → packet build → D-cache port
+arbitration) to complete within a single cycle, which may be on the critical
+timing path. If the bypass path cannot meet timing, the 1-cycle delay is
+unavoidable and the store writeback throughput is limited to one store every
+`1 + DCACHE_HIT_CYCLES` cycles under TSO.
 
 **Writeback → commit notification path:** When a load or store completes
 (`completeDataAccess()` or `completeStore()`), the LSQ calls
@@ -1064,7 +1119,11 @@ be parameterized (see Section 8.6).
 
 **CAM power and area considerations:** With SQ depth 32 and physical address
 width 48 bits, the full-associative CAM requires 32 × (2 × 48) = 3,072 bits
-of comparator state per load port, plus the data mux and byte-select logic.
+of stored address state per load port. The comparison logic requires 4 × 48 =
+192 bit-comparators per entry (for `store_has_lower_limit`, `store_has_upper_limit`,
+`lower_load_has_store_part`, `upper_load_has_store_part`), totaling
+32 × 192 = 6,144 bit-comparisons per load port, plus 2 × 48-bit adders for
+range endpoint computation (`req_e = req_s + size`, `st_e = st_s + size`).
 This is large and power-hungry — every load execution activates all SQ entries
 for address comparison. A hardware implementation may consider the following
 optimizations:
@@ -1166,6 +1225,15 @@ When `FORWARDING_LATENCY = 1`, the load's result is available 1 cycle later.
 This increases the load-to-use latency for forwarded loads by 1 cycle but
 relaxes the critical timing path through the SQ CAM.
 
+**Recommendation:** `FORWARDING_LATENCY = 1` is recommended for hardware
+implementations with `SQSize ≥ 16`. The 0-cycle forwarding path requires the
+full SQ CAM search (6,144 bit-comparisons for SQSize=32), data mux, and
+byte-select logic to complete within a single cycle, which is unlikely to
+close timing at moderate clock frequencies. The gem5 `@todo` comment at
+[lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545)
+("1 cycle load-store forwarding latency") also suggests the developers
+intended to change the default to 1 cycle.
+
 ---
 
 ## 3. Interface Signal Tables
@@ -1234,7 +1302,7 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_free_lq_entries` | log2(LQSize+1) | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected — triggers full pipeline squash |
-| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. **Hardware alternative:** A hardware implementation may prefer a **sticky-bit** design where `lsq_store_violation` remains asserted until explicitly cleared by an acknowledgment signal (`lsq_store_violation_ack`) from IEW. This relaxes the timing constraint on the consumer but requires an additional handshake signal and a clear mechanism. The one-shot design matches gem5's `getMemDepViolator()` semantics ([lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423)) which atomically reads and clears `memDepViolator`. |
 | `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data from **exactly one** SQ entry (the youngest store with full address coverage). Valid when `lsq_forwarding_valid = 1`. The LSQ does not merge data from multiple overlapping stores — if the youngest overlapping store has only partial coverage, the load is stalled (see Section 2.2 point 8). When forwarding occurs, `lsq_forwarding_data` carries the load result and `lsq_execute_result` is **not** valid — the consumer must use `lsq_forwarding_data` instead. When no forwarding occurs (`lsq_forwarding_valid = 0`), `lsq_execute_result` carries the D-cache response data. The two signals are mutually exclusive: a load receives data from either the SQ forwarding path or the D-cache path, never both. |
 | `lsq_forwarding_valid` | 1 | Forwarding data is valid — indicates data from a **single** matching SQ entry is available. When asserted concurrently with `lsq_execute_resp_valid`, indicates the load's data came from the SQ rather than the D-cache. The consumer must check this signal to select between `lsq_forwarding_data` and `lsq_execute_result`. |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port is in progress. Asserted when `writebackStores()` sends a store packet to D-cache. Remains asserted until the D-cache response completes the store. |
@@ -1890,3 +1958,24 @@ were made.
 | Seven LSQ→IEW signals missing from top-level spec | MEDIUM | **Yes** — All seven signals (`lsq_load_retry_valid`, `lsq_load_retry_seqnum`, `lsq_load_block_valid`, `lsq_load_block_seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `mdu_violation_valid`) map to verified `iewStage->` calls in the C++ source. The top-level spec's Section 3.3.8 omits them. | Upgraded the existing cross-reference note in Section 3.2 to a formal "⚠ Consistency Gap" note with a per-signal table showing C++ source mapping and function. |
 | Two D-Cache request signals missing from top-level spec | MEDIUM | **Yes** — `dcache_req_byte_enable` and `dcache_req_tid` are present in the block spec's Section 3.3 but missing from the top-level spec's Section 3.3.9 LSQ → D-Cache request table. `dcache_resp_retry` IS present in the top-level spec and was incorrectly reported as missing by the GLM review. | Added "⚠ Consistency Gap" note to Section 3.3 listing the two missing signals with C++ source mapping and function descriptions. |
 | LL/SC protocol signals not formally defined | MEDIUM | **Yes** — The C++ code implements LL/SC via `handleLockedRead()` ([lsq_unit.cc:1387](../../../../src/cpu/o3/lsq_unit.cc#L1387)), `handleLockedWrite()` ([lsq_unit.cc:891](../../../../src/cpu/o3/lsq_unit.cc#L891)), `handleLockedSnoop()` ([lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454)), and `handleLockedSnoopHit()` ([lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473), [lsq_unit.cc:511](../../../../src/cpu/o3/lsq_unit.cc#L511)). The previous Section 3.7 listed three signals as "LSQ internal" without widths, timing, or formal definitions. | Replaced Section 3.7 with formal LL/SC interface definition including: (1) Section 3.7.1 — reservation signal table with directions, widths, and C++ source references; added `lsq_ll_addr` and `lsq_sc_reservation_result` signals; (2) Section 3.7.2 — LL/SC timing table; (3) Section 3.7.3 — reservation register field table with per-thread SMT notes and SC writeback ordering constraint. |
+
+### 9.5 Second-Round Review Issues (DS, GLM, Kimi, MM)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| SQ CAM critical path for 0-cycle forwarding (~6144 bit-comparisons) | DS §11.5, MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` function performs a linear scan with 4 address comparisons per entry ([lsq_unit.cc:1434-1437](../../../../src/cpu/o3/lsq_unit.cc#L1434-L1437)). For SQSize=32 and AddrWidth=48, this requires 32 × 4 × 48 = 6,144 bit-comparisons per load port. The spec previously stated only 3,072 bits of "comparator state" (stored address bits) without clarifying the total comparison count. | Updated Section 2.22 CAM power/area considerations to explicitly state the 6,144 bit-comparison count, breaking down the 4 × 48-bit comparators per entry and the 2 × 48-bit adders for range endpoint computation. |
+| Same-cycle snoop processing scalability for LQSize > 32 | DS §11.5 | MEDIUM | **Yes** — The C++ `checkSnoop()` iterates all LQ entries in a single call ([lsq_unit.cc:478-521](../../../../src/cpu/o3/lsq_unit.cc#L478-L521)). For large LQ sizes, this requires parallel address comparison across all entries. | Already addressed in Section 2.10 "Hardware cost of same-cycle snoop processing" paragraph with 2-cycle pipelined alternative. No additional change needed. |
+| Partial forwarding stall unbounded duration | DS §11.5, GLM §8.6 | MEDIUM | **Yes** — The C++ code has no timeout mechanism. The `stalled` flag remains true until `storePostSend()` or `completeStore()` detects the stalling store ([lsq_unit.cc:1071-1078](../../../../src/cpu/o3/lsq_unit.cc#L1071-L1078), [lsq_unit.cc:1194-1201](../../../../src/cpu/o3/lsq_unit.cc#L1194-L1201)). Under TSO, the stall may be further extended by `storeInFlight` blocking the stalling store's writeback. | Already addressed in Section 2.2 "Partial forwarding stall semantics" table with "Unbounded" max stall duration and hardware implementation note about per-load stall alternative. No additional change needed. |
+| Multi-beat store writeback vs. TSO `storeInFlight` interaction | DS §11.5 | SIGNIFICANT | **Yes** — The C++ model sends each store as a single packet; `storeInFlight` is held for one D-cache round-trip. A hardware implementation with multi-beat transfers must hold `storeInFlight` for the entire burst, serializing all subsequent stores. This is not modeled in gem5 but is a valid hardware concern. | Added "HW Design Note — Multi-beat store writeback under TSO" to Section 2.9 with three mitigation strategies: wide single-beat interface, per-beat `storeInFlight` tracking, and store buffer merging. |
+| Store writeback pipeline delay bypass path | DS §11.5 | MEDIUM | **Yes** — The C++ code calls `writebackStores()` before `commitStores()` in the same tick ([iew.cc:1480](../../../../src/cpu/o3/iew.cc#L1480) vs [iew.cc:1494](../../../../src/cpu/o3/iew.cc#L1494)), creating a 1-cycle delay. A hardware implementation could reorder these or provide a fast-path bypass. | Added "HW Design Note — Writeback bypass path" to Section 2.17 describing the bypass optimization and its timing constraints. |
+| 7 LSQ→IEW signals missing from top-level spec | DS §11.6, GLM §8.6 | SIGNIFICANT | **Yes** — All seven signals map to verified `iewStage->` calls. | Already addressed with "⚠ Consistency Gap" note in Section 3.2. No additional change needed. |
+| 2 D-Cache interface signals missing from top-level spec | DS §11.6, GLM §8.6 | MEDIUM | **Yes** — `dcache_req_byte_enable` and `dcache_req_tid` are present in block spec but missing from top-level spec. | Already addressed with "⚠ Consistency Gap" note in Section 3.3. No additional change needed. |
+| `lsq_execute_resp_valid` timing description inconsistency | GLM §8.6 | MEDIUM | **Yes** — The top-level spec states only `DCACHE_HIT_CYCLES` for loads, but the block spec's timing classification table correctly documents six timing classes. | Already addressed by the authoritativeness note at the start of Section 3 and the timing classification table in Section 3.2. No additional change needed. |
+| Data prefetch section empty | GLM §8.6 | LOW | **Yes** — Section 2.14 heading existed but content was misplaced after Section 2.15 (HTM). The data prefetch content was present in the document but under the wrong section. | Moved data prefetch content from after Section 2.15 to under Section 2.14. Replaced the orphaned content with a cross-reference to Section 2.14. |
+| `FORWARDING_LATENCY` default ambiguity | GLM §8.6 | LOW | **Yes** — gem5 schedules forwarding at `curTick()` (0 cycles) but the `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) states "1 cycle load-store forwarding latency". The spec documented the parameter but did not make a recommendation. | Added recommendation to Section 2.23.5: `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` due to the 6,144 bit-comparison critical path. Cited the gem5 `@todo` comment as supporting evidence. |
+| Store-to-load forwarding comparator timing analysis | MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` scan is O(SQSize) with 4 address comparisons per entry. The spec already has detailed CAM parameters in Section 2.22 but the total bit-comparison count was understated. | Updated Section 2.22 to clarify the 6,144 bit-comparison count (same as DS SQ CAM issue above). |
+| TSO store-writeback pipeline diagram | MM §11.5 | MEDIUM | **Yes** — The spec documents the 1-cycle delay in Section 2.17 and Section 4.3 but does not provide a cycle-by-cycle pipeline diagram showing the commit→writeback interaction under TSO. | Added "HW Design Note — Writeback bypass path" to Section 2.17 which describes the commit→writeback timing and the bypass optimization. A full pipeline diagram was not added as the timing tables in Section 4 already capture the information; the bypass note provides the key design insight. |
+| HTM coverage partially out of scope | MM §11.5 | MEDIUM | **Yes** — The spec had substantial HTM content in Section 2.15 but no explicit scope delineation. The C++ code has full HTM abort handling in the LSQ (`completeDataAccess()` at [lsq_unit.cc:111-160](../../../../src/cpu/o3/lsq_unit.cc#L111-L160), squash recovery at [lsq_unit.cc:964-1020](../../../../src/cpu/o3/lsq_unit.cc#L964-L1020)), but some aspects (cache conflict detection, checkpoint rollback) are outside the LSQ's responsibility. | Added explicit scope statement to Section 2.15 listing seven in-scope aspects and four out-of-scope aspects with rationale. |
+| `lsq_store_violation` one-shot semantics | MM §11.5 | MEDIUM | **Yes** — The C++ `getMemDepViolator()` at [lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423) atomically reads and clears `memDepViolator`. The spec documented this as "one-shot" but did not discuss hardware alternatives. | Added "Hardware alternative" paragraph to `lsq_store_violator_seqnum` signal description in Section 3.2, describing the sticky-bit design with explicit acknowledgment signal (`lsq_store_violation_ack`) as an alternative to the one-shot design. |
+| Per-thread LQ/SQ partitioning for SMT — cross-thread ordering | MM §11.5 | MEDIUM | **Yes** — The C++ code has per-thread LSQUnits with independent state. Cross-thread ordering is handled by the D-cache coherence protocol: snoop invalidations are broadcast to all threads ([lsq.cc:472-474](../../../../src/cpu/o3/lsq.cc#L472-L474)), and `storeInFlight` is per-thread. The spec's Section 1.1 described SMT queue policies but not cross-thread ordering constraints. | Added "Cross-thread ordering" paragraph to Section 1.1 explaining: (1) no cross-thread ordering within the LSQ, (2) coherence protocol maintains inter-thread ordering, (3) snoop broadcast to all threads, (4) `storeInFlight` is per-thread only. |
+| Kimi review — no specific issues | Kimi §13.1 | — | **N/A** — Kimi review approved the spec with no specific issues. | No change needed. |

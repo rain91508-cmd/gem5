@@ -212,6 +212,18 @@ inclusive**. This has the following implications:
   meaning `addr == endAddress()` is still in range but `endAddress() + 1` has
   exceeded it.
 
+> **Cross-reference with Fetch spec terminology:** The Fetch stage navigates
+> within a fetch target's PC range using two internal offset variables:
+> `pcOffset` (byte offset from `start_pc` to the current fetch address,
+> at [fetch.cc:1092](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1092)) and
+> `blkOffset` (index offset within the I-cache fetch buffer line,
+> at [fetch.cc:1188](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1188)). The
+> FTQ's `inRange(addr)` check corresponds to Fetch's boundary test
+> `pcOffset < curFT->size()`, and `hasExceeded(addr)` corresponds to
+> `pcOffset >= curFT->size()`. The authoritative definitions of `pcOffset`
+> and `blkOffset` are in the Fetch block spec; this cross-reference is
+> provided for readers navigating between the two specs.
+
 **FetchTarget lifecycle in gem5:**
 
 1. **Created** by BAC via `FetchTarget(tid, start_pc, seqNum)` — constructor
@@ -343,6 +355,15 @@ procedure popHead(tid) -> bool:
   BAC then calls `squashBpuHistories()` followed by `ftq->squash(tid)`.
 - **HW implication:** The FTQ entry with attached history is left in place;
   the squash path must clear it along with all other entries.
+- **Timing guarantee:** After a `popHead()` failure (Case 1), the FTQ
+  transitions to `Invalid` state. While `Invalid`, Fetch cannot call
+  `readHead()` or `popHead()` — both return `nullptr`/no-op. BAC must
+  complete the full recovery sequence (`squashBpuHistories()` →
+  `ftq->squash(tid)`) before the FTQ returns to `Valid` state. This
+  guarantees that `squashBpuHistories()` — which clears
+  `bpu_history_valid` on all entries — **always runs before the next
+  `popHead()` attempt**. The `bpu_history_valid` flag will be `0` on all
+  entries when the FTQ next becomes ready for consumption.
 - **HW optimization — making Failure Case 1 structurally impossible:** In
   gem5, this failure case arises because the BPU processes history
   asynchronously relative to Fetch's consumption. In hardware, this can be
@@ -693,6 +714,20 @@ The FTQ maintains fully independent per-thread state for SMT support.
 > first read (read-ahead of the head pointer), at the cost of a second read
 > port or a small shadow register.
 >
+> **Speculative prefetch — concrete read-port requirements:**
+>
+> | Option | SRAM Ports Required | Mechanism | Trade-off |
+> |--------|---------------------|-----------|-----------|
+> | **A: Second read port** | 1W + 2R | Read `buffer[(head+1) mod FTQSize]` on Read port 2 while Fetch reads `buffer[head]` on Read port 1. Store in `ftq_next_reg` shadow register. On `popHead()`, promote `ftq_next_reg` → `ftq_head_reg` combinationally (0-cycle bubble). | Highest area cost (2R SRAM), but eliminates bubble entirely. |
+> | **B: Shadow register with idle-cycle prefetch** | 1W + 1R | During cycles where Read port 1 is idle (Fetch not consuming, e.g., I-cache miss stall), prefetch `buffer[(head+1) mod FTQSize]` into `ftq_next_reg`. On `popHead()`, promote if valid; otherwise fall back to 1-cycle SRAM read. | Low area cost (1R SRAM + 1 register), but prefetch only available if there was an idle cycle. |
+> | **C: Time-multiplexed read** | 1W + 1R (shared) | In the same cycle as `popHead()`, issue two SRAM reads: (1) the current head for the pop operation (first half-cycle), (2) the next head for the register update (second half-cycle). Requires dual-edge or time-multiplexed SRAM. | Moderate complexity; depends on SRAM timing characteristics. |
+>
+> **Recommendation:** Option B (shadow register with idle-cycle prefetch) offers
+> the best area/performance trade-off for typical workloads — I-cache miss
+> stalls provide frequent idle cycles for prefetching. Option A is justified
+> only for designs where the 1-cycle bubble on every `popHead()` is
+> unacceptable (e.g., very short basic blocks with high branch density).
+>
 > **Alternative — asynchronous SRAM (combinational read):** If the FTQ SRAM
 > supports combinational (asynchronous) read, the new head entry is available
 > in the same cycle as the pointer advance. In this case, `ftq_head_reg` can
@@ -707,6 +742,24 @@ The FTQ maintains fully independent per-thread state for SMT support.
 > pipeline register in the same cycle. The FTQ can forward this data directly
 > to `ftq_head_reg` without an additional SRAM read, avoiding the 1-cycle
 > bubble.
+
+> **Throughput impact of the 1-cycle `popHead()` bubble:** With synchronous
+> SRAM, the 1-cycle bubble after each `popHead()` reduces effective FTQ
+> dequeue throughput. The impact depends on the average number of cycles Fetch
+> spends consuming each fetch target:
+>
+> | Scenario | Cycles per FT (consume + bubble) | Effective Throughput | Utilization |
+> |----------|----------------------------------|---------------------|-------------|
+> | Single-instruction FTs (back-to-back branches) | 1 + 1 = 2 | 0.5 FT/cycle | 50% |
+> | 2-instruction FTs | 2 + 1 = 3 | 0.33 FT/cycle | 67% |
+> | 4-instruction FTs (typical basic block) | 4 + 1 = 5 | 0.2 FT/cycle | 80% |
+> | 8-instruction FTs | 8 + 1 = 9 | 0.11 FT/cycle | 89% |
+>
+> The bubble is most impactful for short basic blocks (1–2 instructions),
+> where it reduces throughput by 33–50%. For typical basic blocks (4+
+> instructions), the bubble overhead is ≤20%. The speculative prefetch
+> options above can eliminate this bubble entirely at the cost of additional
+> SRAM ports or registers.
 
 ### 2.8 Query Operations
 
@@ -738,9 +791,12 @@ thread. These are used by BAC during squash recovery and history management:
   gem5 O3 codebase (as of the current implementation). It is defined in
   [ftq.hh:301](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L301) and implemented in
   [ftq.cc:170-175](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L170-L175) but is
-  never invoked. **Recommendation: Omit from hardware implementation.** If a
-  future use case arises, it can be added as a sequential SRAM read from head
-  to tail (same mechanism as `forAllBackward` but in the opposite direction).
+  never invoked. **Verification:** `grep -rn 'forAllForward' src/cpu/o3/`
+  returns only the declaration at `ftq.hh:301` and the definition at
+  `ftq.cc:170` — zero call sites. **Recommendation: Omit from hardware
+  implementation.** If a future use case arises, it can be added as a
+  sequential SRAM read from head to tail (same mechanism as
+  `forAllBackward` but in the opposite direction).
 - **`forAllBackward(tid, f)`** — Applies function `f` to each entry from
   tail to head. Used by BAC's `squashBpuHistories()` to detach history
   entries in reverse order (newest first), ensuring correct BPU state
@@ -864,13 +920,14 @@ must be a formal request/response handshake with failure signaling.
 3. FTQ asserts `pop_head_resp_valid` in the same cycle.
 4. Fetch must not assert `pop_head_req_valid` when the FTQ is empty (`ftq_empty[tid] == 1` or `ftq_head_ready[tid] == 0`). This is a precondition enforced by Fetch's own state machine.
 
-> **HW Design Note:** The `pop_head_resp_fail_reason` signal is **recommended** for
-> inclusion. While Fetch can infer the failure reason by checking `ftq_head_ready[tid]`
-> after the failed pop (head still ready = Failure Case 1, entry not removed; head
-> not ready = Failure Case 2, entry removed), the explicit encoding simplifies
-> Fetch's control logic and avoids a combinational dependency on the post-pop FTQ
-> state. The 2-bit encoding is negligible area cost. A minimal implementation may
-> omit it, but the recommended configuration includes it.
+> **HW Design Note:** The `pop_head_resp_fail_reason` signal is **mandatory**.
+> The two failure cases have different effects on FTQ state: Failure Case 1
+> leaves the entry at the head (not removed), while Failure Case 2 removes the
+> entry. Fetch must know which case occurred to correctly handle the post-pop
+> state — inferring the failure reason from post-pop FTQ state (checking
+> `ftq_head_ready` after the failed pop) creates a combinational dependency on
+> the FTQ's internal state update and is fragile. The explicit 2-bit encoding
+> is negligible area cost and simplifies Fetch's control logic.
 
 ### 3.5 BAC → FTQ: Control Signals
 
@@ -2031,3 +2088,191 @@ cross-reference but not a functional cross-reference for the squash trigger.
 responsibility description (Section 1.1, item 4), noting that BAC detects
 mispredictions and orchestrates the `squashBpuHistories()` → `ftq->squash()`
 recovery sequence.
+
+### 10.21 MM: `forAllForward` dead-code note should include verification reference
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `forAllForward` dead-code note should include a
+verification reference (e.g., grep result) to strengthen the claim that it
+has no callers.
+
+**Validation against C++ code:** `grep -rn 'forAllForward' src/cpu/o3/`
+returns only the declaration at [ftq.hh:301](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L301)
+and the definition at [ftq.cc:170](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L170) —
+zero call sites. The dead-code claim is confirmed.
+
+**Change:** Added a "Verification" note to the `forAllForward` entry in
+Section 2.10, documenting the grep command and result (zero call sites).
+
+### 10.22 MM: `pop_head_resp_fail_reason` should be mandatory, not recommended
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `pop_head_resp_fail_reason` signal is marked as
+"recommended" but should be mandatory. Fetch needs to know the failure
+reason explicitly rather than inferring it from post-pop FTQ state.
+
+**Validation against C++ code:** In gem5, `popHead()` at
+[ftq.cc:237-265](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L237-L265) returns
+only a `bool` — Fetch does not receive an explicit failure reason. The two
+failure cases have different effects on FTQ state: Case 1 (bpuHistory not
+null) leaves the entry at the head, while Case 2 (Locked) removes it. In
+gem5, Fetch handles both cases identically (sets `mispredict = true`, calls
+`bacResteer()`), so the distinction is not functionally required in the
+current C++ code. However, in hardware, the two cases produce different
+FTQ states after the failed pop, and Fetch's control logic benefits from
+explicit knowledge of which case occurred rather than inferring it from
+post-pop state (which creates a combinational dependency on FTQ's internal
+state update). The 2-bit encoding is negligible area cost.
+
+**Change:** Changed the `pop_head_resp_fail_reason` HW Design Note in
+Section 3.4 from "recommended" to "mandatory", with justification that
+the two failure cases have different FTQ state effects and explicit
+encoding avoids fragile post-pop state inference.
+
+### 10.23 MM: `bpu_history_valid` flag interaction with `popHead` Failure Case 1 timing should be explicit
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec says `bpu_history_valid` is cleared by
+`squashBpuHistories()`, but doesn't explicitly state that BAC's
+`squashBpuHistories()` is called before the next `popHead()` attempt.
+
+**Validation against C++ code:** After `popHead()` fails (Case 1), the FTQ
+transitions to `Invalid` state ([ftq.cc:244](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L244)).
+While `Invalid`, `readHead()` returns `nullptr` ([ftq.cc:227-228](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L227-L228))
+and Fetch cannot call `popHead()` (precondition: queue non-empty). BAC must
+complete `squashBpuHistories()` → `ftq->squash(tid)` before the FTQ returns
+to `Valid` state. This guarantees `squashBpuHistories()` always runs before
+the next `popHead()` attempt. The timing guarantee is implicit in the state
+machine (Invalid blocks consumption) but was not stated explicitly.
+
+**Change:** Added a "Timing guarantee" note to Failure Case 1 in Section
+2.3.2, explicitly stating that `squashBpuHistories()` always runs before
+the next `popHead()` attempt because the FTQ is `Invalid` (blocking
+consumption) until BAC completes the full recovery sequence.
+
+### 10.24 MM: Speculative prefetch should include concrete read-port requirement
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The speculative prefetch mention in Section 2.7 says "at
+the cost of a second read port or a small shadow register" but doesn't
+provide concrete read-port requirements or implementation options.
+
+**Validation against C++ code:** In gem5, `readHead()` returns
+`ftq[tid].front()` — a direct pointer with zero latency. No prefetch is
+needed. In hardware with synchronous SRAM, the 1-cycle read latency after
+`popHead()` creates a bubble. Speculative prefetch of the next entry can
+eliminate this bubble, but the implementation requires specific SRAM port
+configurations that were not documented.
+
+**Change:** Added a "Speculative prefetch — concrete read-port requirements"
+table in Section 2.7 with three options: (A) second read port (1W+2R SRAM),
+(B) shadow register with idle-cycle prefetch (1W+1R SRAM + register), (C)
+time-multiplexed read (1W+1R shared). Includes a recommendation for Option B
+as the best area/performance trade-off.
+
+### 10.25 MM: 1-cycle bubble after `popHead()` impact on Fetch throughput should be quantified
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The 1-cycle bubble after `popHead()` is well-documented,
+but the impact on Fetch throughput (effective throughput reduction for
+back-to-back pops) should be quantified.
+
+**Validation against C++ code:** In gem5, there is no bubble —
+`ftq[tid].front()` after `pop_front()` provides immediate access to the
+new head. The bubble is a hardware-specific concern arising from synchronous
+SRAM read latency. The throughput impact depends on the average number of
+cycles Fetch spends consuming each fetch target, which varies by workload.
+
+**Change:** Added a "Throughput impact of the 1-cycle `popHead()` bubble"
+table in Section 2.7, quantifying effective throughput for different FT
+sizes: single-instruction FTs (50% utilization), 2-instruction FTs (67%),
+4-instruction FTs (80%), 8-instruction FTs (89%). Noted that the bubble is
+most impactful for short basic blocks.
+
+### 10.26 MM: `pcOffset`/`blkOffset` cross-reference with Fetch spec should be explicit
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The FTQ spec's `pcOffset`/`blkOffset` terminology is
+duplicated with the Fetch spec's own definitions. A cross-reference should
+be made explicit.
+
+**Validation against C++ code:** The Fetch stage uses `pcOffset` (byte
+offset from `start_pc` to current fetch address, at
+[fetch.cc:1092](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1092)) and
+`blkOffset` (index within I-cache fetch buffer, at
+[fetch.cc:1188](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1188)) to
+navigate within a fetch target's PC range. The FTQ's `inRange()` and
+`hasExceeded()` methods correspond to Fetch's boundary checks against these
+offsets. The FTQ spec documented its boundary semantics independently but
+did not cross-reference the Fetch spec's terminology.
+
+**Change:** Added a "Cross-reference with Fetch spec terminology" note in
+Section 2.1 after the boundary semantics discussion, mapping FTQ's
+`inRange()`/`hasExceeded()` to Fetch's `pcOffset`/`blkOffset` checks, with
+C++ source line references. Noted that the Fetch block spec provides the
+authoritative definitions.
+
+### 10.27 DS: Head buffer update on enqueue-to-empty-FTQ
+
+**Status:** Already addressed. **No change needed.**
+
+**Review claim:** The spec should document how `ftq_head_reg` is updated
+when BAC inserts into an empty queue.
+
+**Validation:** Section 2.7 already contains an explicit "`insert()` into
+empty queue — no SRAM read needed" note documenting data forwarding from
+`bac_to_ftq` to `ftq_head_reg` without an additional SRAM read cycle.
+
+### 10.28 DS: SRAM port conflict during concurrent enqueue+dequeue with single-entry FTQ
+
+**Status:** Already addressed. **No change needed.**
+
+**Review claim:** Concurrent enqueue+dequeue with a single-entry FTQ may
+cause SRAM port conflicts.
+
+**Validation:** Section 4.4 already contains a detailed "Corner case —
+single-entry FTQ with concurrent enqueue and dequeue" subsection with
+count update logic and implementation notes.
+
+### 10.29 DS: FTQSize sizing guidance
+
+**Status:** Already addressed. **No change needed.**
+
+**Review claim:** The spec should provide FTQSize sizing guidance.
+
+**Validation:** Section 6 (Design Parameters) already contains a detailed
+"FTQSize practical range" note with sizing guidance for 4, 8, 16, and >16
+entries, including BPU-squash impact and a reference to the BAC spec's
+sizing formula.
+
+### 10.30 GLM: Top-level spec vs. block spec FTQ interface discrepancy
+
+**Status:** Already addressed. **No change needed.**
+
+**Review claim:** The top-level spec defines `ftq_entries[MaxWidth]` as a
+parallel array, while the block spec models a single-entry iterative
+interface.
+
+**Validation:** Section 7.7 already provides a detailed reconciliation
+rationale. The top-level spec has been updated to note that
+`ftq_entries[MaxWidth]` is a logical array implemented as a single-entry
+`ftq_head_entry` struct.
+
+### 10.31 GLM: `actuallyTaken` write-back mechanism not fully specified
+
+**Status:** Already addressed. **No change needed.**
+
+**Review claim:** The mechanism for locating FTQ entry by seqNum for
+`actuallyTaken` write-back is not fully specified.
+
+**Validation:** Section 7.1 already contains a detailed
+"`actuallyTaken` write-back — no additional FTQ SRAM write port required"
+subsection explaining that `actuallyTaken` is stored in the BPU's metadata
+SRAM (not the FTQ entry), matching the C++ implementation. A fallback
+recommendation for designs requiring it in the FTQ is also provided.

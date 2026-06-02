@@ -238,6 +238,8 @@ The select logic picks the oldest ready instruction(s) per operation class, subj
    c. **FU allocation**: Call `fu_pool->getUnit(op_class)`. Four outcomes:
       - `NoNeedFU` (e.g., NOP): proceed without FU.
       - `NoCapableFU`: no FU in the pool provides this operation class. The instruction is **still issued** (placed into `instsToExecute`) with latency 1 and `setNoCapableFU()` is called on it. Since no FU was actually allocated (`idx < 0`), `freeUnitNextCycle` is **not** called — there is no FU to free. If the instruction is later squashed before reaching Commit, no harm results. If it reaches Commit without being squashed, Commit will treat this as a fatal error (unsupported instruction). This allows speculative execution past unsupported instructions that may be on a wrong-path.
+
+        **NoCapableFU dependency graph interaction:** A `NoCapableFU` instruction's destination registers were marked busy in `addToProducers()` at insert time, and `regScoreboard[dest_reg]` was set to `false`. Since no FU can execute the instruction, `wakeDependents()` will never be called for it, and its destination registers remain busy indefinitely. This is correct because: (1) `NoCapableFU` instructions are expected to be on the wrong path and will be squashed; (2) keeping destination registers busy prevents dependent instructions from issuing with stale data; (3) squash cleanup (Section 2.11) properly clears the dependency graph head nodes for the squashed instruction's destination registers, releasing the `DynInstPtr` and allowing the physical registers to be reclaimed by Rename. If a `NoCapableFU` instruction is NOT squashed (correct path), the destination registers remain permanently busy and dependent instructions are permanently blocked — but this is a fatal error condition (unsupported instruction reaching Commit), so the system is already in an unrecoverable state.
       - `NoFreeFU`: all FUs of this class are busy; skip this instruction (try next in round-robin).
       - Valid `fu_idx`: FU allocated.
    d. **Issue**:
@@ -260,6 +262,37 @@ Issued instructions are placed onto the `issueToExecuteQueue` (`TimeBuffer<Issue
 Each issued instruction carries the allocated `fu_idx` so Execute knows which FU to route to. The instruction remains in the IQ's `instList` until it completes (for memory instructions) or until commit (for non-memory instructions, which are removed at issue via `clearInIQ()`).
 
 **FU completion tracking (`wbOutstanding`):** The IQ maintains a `wbOutstanding` counter that tracks the number of multi-cycle FU operations currently in flight. This counter is incremented when an instruction with `op_latency > 1` is issued and a `FUCompletion` event is scheduled, and decremented when the `FUCompletion` event fires in `processFUCompletion()`. The counter is used for drain detection: the IQ is considered drained when `wbOutstanding == 0` and all other queues (instList, deferredMemInsts, blockedMemInsts, retryMemInsts) are empty.
+
+**FU completion → issue timing for multi-cycle operations:** When an instruction with `op_latency > 1` is issued, the following sequence occurs:
+
+```
+Cycle N:   scheduleReadyInsts() selects inst
+           FU allocated (fu_idx), op_latency > 1
+           wbOutstanding++
+           FUCompletion event scheduled at cycle N + op_latency - 1
+           inst->setIssued()
+           For pipelined FU: fu_pool->freeUnitNextCycle(fu_idx)  (FU freed at N+1)
+           For non-pipelined FU: execution->setFreeFU()  (FU freed at completion)
+
+Cycle N+1: FU available for re-allocation (pipelined only)
+           inst still in flight (wbOutstanding > 0)
+
+Cycle N + op_latency - 1:
+           FUCompletion event fires
+           processFUCompletion(inst, fu_pool, fu_idx):
+             wbOutstanding--
+             If non-pipelined: fu_pool->freeUnitNextCycle(fu_idx)
+             instsToExecute.push_back(inst)
+             issueToExecuteQueue->access(-1)->size++
+
+Cycle N + op_latency:
+           inst visible to Execute stage via issueToExecuteQueue
+           Execute calls inst->execute()
+           Writeback: inst->setExecuted(), inst->setCanCommit()
+           wakeDependents(inst) wakes consumers
+```
+
+**Key timing invariant:** An instruction issued with `op_latency > 1` does NOT produce writeback results until `op_latency` cycles after issue. Its consumers remain blocked in the dependency graph until `wakeDependents()` is called at writeback time. The `wbOutstanding` counter ensures that the IQ does not report itself as drained while multi-cycle operations are still in flight.
 
 ---
 
@@ -393,6 +426,102 @@ The IQ handles four distinct memory replay paths:
 **Deferred memory instructions** (`deferMemInst`): When a memory instruction's DTLB translation requires a hardware page table walk, the instruction is pushed onto `deferredMemInsts`. During `scheduleReadyInsts()`, `getDeferredMemInstToExecute()` checks each entry: if `translationCompleted()` or `isSquashed()`, the instruction is moved to `addReadyMemInst()`.
 
 **Blocked memory instructions** (`blockMemInst`): When the cache is blocked (e.g., MSHR full), the instruction is held on `blockedMemInsts`. When `cacheUnblocked()` is called, all blocked instructions are moved to `retryMemInsts` and the CPU is woken.
+
+**Memory instruction state diagram:**
+
+```
+                    ┌─────────────────────────────────────────────────────┐
+                    │              READY (in readyInsts queue)             │
+                    │  regs_ready && mem_deps_ready                       │
+                    │  can_issue = true                                    │
+                    └──────────────────────────┬──────────────────────────┘
+                                               │
+                                      Selected by scheduleReadyInsts()
+                                      FU allocated, setIssued()
+                                               │
+                                               ▼
+                    ┌─────────────────────────────────────────────────────┐
+                    │              ISSUED                                  │
+                    │  Dispatched to LSQ/Execute                          │
+                    │  Non-mem: clearInIQ()                                │
+                    │  Mem: memDepUnit.issue(inst)                         │
+                    └──────┬──────────┬──────────┬──────────┬─────────────┘
+                           │          │          │          │
+                  Success  │   TLB    │  Cache   │  Cache   │  Partial
+                  (WB)     │  miss/   │  miss,   │  NAK,    │  store
+                           │  fault   │  cache   │  cache   │  forward
+                           │          │  blocked │  not     │  stall
+                           │          │          │  blocked │
+                           ▼          ▼          ▼          ▼
+                 ┌──────────┐ ┌────────────┐ ┌────────────┐ ┌──────────────┐
+                 │ WRITEBACK│ │ RESCHEDULE  │ │ BLOCK      │ │ RETRY        │
+                 │ (normal  │ │ deferMem    │ │ blockMem   │ │ retryMem     │
+                 │ path)    │ │ Inst()      │ │ Inst()     │ │ Inst()       │
+                 │          │ │             │ │             │ │              │
+                 │ memDep   │ │ Reset xlat  │ │ clearIssued │ │ Next cycle:  │
+                 │ Unit.    │ │ state       │ │ clearCan    │ │ addReady     │
+                 │ complete │ │ clearCan    │ │ Issue       │ │ MemInst()    │
+                 │ Inst()   │ │ Issue       │ │ Issue       │ │ via          │
+                 │          │ │ MDU.        │ │             │ │ getBlocked   │
+                 │          │ │ reschedule()│ │ Held until  │ │ MemInst      │
+                 │          │ │             │ │ cache       │ │ ToExecute()  │
+                 │          │ │             │ │ Unblocked() │ │              │
+                 └──────────┘ └──────┬──────┘ └──────┬──────┘ └──────┬───────┘
+                                     │               │               │
+                                     │               │    cacheUn    │
+                                     │               │    blocked()  │
+                                     │               │               │
+                                     │               ▼               │
+                                     │      ┌────────────────┐      │
+                                     │      │ BLOCKED        │      │
+                                     │      │ blockedMem     │      │
+                                     │      │ Insts list     │      │
+                                     │      └───────┬────────┘      │
+                                     │              │               │
+                                     │              └───────┬───────┘
+                                     │                      │
+                                     │                      ▼
+                                     │           ┌────────────────────┐
+                                     │           │ RETRY              │
+                                     │           │ retryMemInsts list │
+                                     │           │ Next cycle:        │
+                                     │           │ addReadyMemInst()  │
+                                     │           └────────────────────┘
+                                     │
+                          TLB walk completes
+                          (translationCompleted())
+                                     │
+                                     ▼
+                          ┌────────────────────┐
+                          │ DEFERRED           │
+                          │ deferredMemInsts   │
+                          │ list               │
+                          │ Next cycle:        │
+                          │ addReadyMemInst()  │
+                          │ via                │
+                          │ getDeferredMem     │
+                          │ InstToExecute()    │
+                          └────────────────────┘
+```
+
+**State descriptions:**
+
+| State | List | `can_issue` | `issued` | Transition out |
+|-------|------|-------------|----------|----------------|
+| READY | `readyInsts[op_class]` | `true` | `false` | Selected by `scheduleReadyInsts()` |
+| ISSUED | `instList` (mem: still in IQ) | — | `true` | Execute result determines path |
+| WRITEBACK | — | — | `true` | Normal completion; `wakeDependents()` |
+| RESCHEDULE | `deferredMemInsts` | `false` | `false` | `translationCompleted()` → DEFERRED drain → READY |
+| DEFERRED | `deferredMemInsts` | `false` | `false` | `getDeferredMemInstToExecute()` → `addReadyMemInst()` → READY |
+| BLOCK | `blockedMemInsts` | `false` | `false` | `cacheUnblocked()` → move to `retryMemInsts` |
+| BLOCKED | `blockedMemInsts` | `false` | `false` | `cacheUnblocked()` → splice to `retryMemInsts` |
+| RETRY | `retryMemInsts` | `false` | `false` | `getBlockedMemInstToExecute()` → `addReadyMemInst()` → READY |
+
+**Key observations:**
+- The RESCHEDULE and DEFERRED states are the same list (`deferredMemInsts`) — `rescheduleMemInst()` pushes onto `deferredMemInsts`, and `deferMemInst()` also pushes onto `deferredMemInsts`. The distinction is the entry condition: RESCHEDULE resets translation state (TLB miss/fault), while DEFER simply holds the instruction (hardware page table walk in progress).
+- The BLOCK and BLOCKED states are the same list (`blockedMemInsts`) — `blockMemInst()` pushes onto `blockedMemInsts`. The `cacheUnblocked()` signal moves all entries to `retryMemInsts`.
+- The RETRY state uses `retryMemInsts`, which is also the destination for `retryMemInst()` (cache NAK, cache not blocked) and for `cacheUnblocked()` (splicing from `blockedMemInsts`).
+- All replay paths converge back to READY via `addReadyMemInst()`, which pushes the instruction onto `readyInsts[op_class]` and updates `listOrder`.
 
 ---
 
@@ -569,7 +698,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `iq_insert_valid[MaxWidth]` | MaxWidth | IEW → IQ | Dispatch cycle | Per-slot insert valid. Up to MaxWidth instructions may be inserted per cycle. |
 | `iq_insert_inst[MaxWidth]` | DynInstWidth each | IEW → IQ | Dispatch cycle | Per-slot instruction payload (see Section 3.4.7 for fields) |
 | `iq_insert_qualifier[MaxWidth]` | 2 each | IEW → IQ | Dispatch cycle | Per-slot qualifier: `00` = normal, `01` = non-spec, `10` = barrier, `11` = reserved |
-| `iq_insert_size` | log2(MaxWidth+1) | IEW → IQ | Dispatch cycle | Number of valid insert slots this cycle |
+| `iq_insert_size` | log2(MaxWidth+1) | IEW → IQ | Dispatch cycle | Number of valid insert slots this cycle. **Optional:** This signal can be omitted when the IQ internally counts the asserted bits in `iq_insert_valid[MaxWidth]` to determine the number of valid inserts. It is provided for hardware convenience — the IQ can use `iq_insert_size` to avoid a population-count operation on `iq_insert_valid[]`. If omitted, the IQ must implement an internal popcount on `iq_insert_valid[]` at the beginning of the insert phase. |
 | `iq_wakeup_valid[MaxWidth]` | MaxWidth | IEW → IQ | Writeback cycle | Per-slot wakeup valid. Up to MaxWidth producers may complete per cycle. |
 | `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | IEW → IQ | Writeback cycle | Per-slot completed instruction (see Section 3.4.8 for fields) |
 | `iq_commit_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle (delayed by `commitToIEWDelay`) | Commit all instructions ≤ this seqNum |
@@ -586,6 +715,13 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 |--------|-------|-----------|--------|-------------|
 | `iq_insert_ack[MaxWidth]` | MaxWidth | IQ → IEW | Dispatch cycle | Per-slot insertion acknowledgment (1 bit per slot). Asserted when the corresponding slot's instruction is successfully inserted; deasserted if the slot's insertion was rejected (e.g., IQ full for that thread, SMT policy limit reached). A per-slot bitmap is required because up to MaxWidth instructions may be inserted in parallel and individual slots may succeed or fail independently. |
 | `iq_insert_full` | 1 | IQ → IEW | Dispatch cycle | IQ is full; insertion rejected |
+
+**Partial failure semantics for parallel inserts:** When up to `MaxWidth` instructions are presented simultaneously, some slots may succeed while others fail. The IQ processes inserts in program order within each thread (slot 0 first, then slot 1, etc.). The following rules govern partial failure:
+
+1. **In-order processing within a thread:** Slots are evaluated in ascending index order. If slot N fails for thread T (e.g., IQ full for thread T, or SMT policy limit reached), all subsequent slots for the same thread T also fail. This matches the C++ implementation's sequential dispatch loop, where inserts are processed one at a time and a full IQ stops further inserts for that thread.
+2. **Cross-thread independence:** A failure for thread T does not affect inserts for a different thread T'. Each thread's insert capacity is evaluated independently based on its per-thread free entries and SMT policy.
+3. **No rollback:** Successfully inserted instructions (slots with `iq_insert_ack[i] = 1`) are committed to the IQ even if later slots fail. The IQ does not roll back successful inserts upon a later slot's failure.
+4. **IEW dispatch handling:** The IEW dispatch stage uses `iq_insert_ack[]` to determine which instructions were accepted. Rejected instructions remain in the dispatch buffer and are retried in the next cycle. The dispatch stage must not advance its pointer past rejected slots for a given thread.
 | `iq_issue_valid[MaxWidth]` | MaxWidth | IQ → IEW | Issue cycle (registered, available next cycle) | Per-slot issue valid |
 | `iq_issue_insts[MaxWidth]` | DynInstWidth each | IQ → IEW | Issue cycle (registered, available next cycle) | Issued instruction payload (see Section 3.4.9 for fields) |
 | `iq_issue_size` | log2(MaxWidth+1) | IQ → IEW | Issue cycle (registered, available next cycle) | Number of instructions issued this cycle |
@@ -847,6 +983,15 @@ Sorted by `oldestInst` ascending (oldest first). Updated on every `addReadyInst`
 **Maintenance cost analysis:** In the gem5 C++ implementation, `addToOrderList()` ([inst_queue.cc:772-795](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L772)) performs a linear scan of the `listOrder` list to find the sorted insertion point — O(Num_OpClasses) per call. Similarly, `moveToYoungerInst()` ([inst_queue.cc:798-820](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L798)) performs a linear scan from the current position. These are called on every `addIfReady()` (when a new instruction becomes ready) and on every issue (when the top of a per-op-class queue changes). For `Num_OpClasses ≈ 30`, this is acceptable in software but impractical in hardware — a sorted linked list with O(N) insertion is not a synthesizable pattern.
 
 The comparator tree approach eliminates sorted-list maintenance entirely: the tree dynamically finds the minimum age across all valid op-class entries each cycle. The cost shifts from O(N) insertion sort per update to O(log N) comparator tree depth per select cycle. For `Num_OpClasses = 30`, a 5-level comparator tree completes in a single cycle. The tradeoff is that the comparator tree evaluates all entries every cycle (even if no update occurred), consuming dynamic power. However, this is the standard approach in hardware schedulers and is well-understood — the comparator tree is a simple reduction network with no sequential dependencies within a cycle.
+
+**Alternative implementation options for the age-ordered select:**
+
+| Approach | Description | Trade-off |
+|----------|-------------|-----------|
+| **Per-op-class age CAM + global comparator tree** (recommended) | Each op-class queue stores ready instructions in an age-ordered CAM; a global comparator tree selects the oldest across classes. Described in Sections 5.2 and 5.3. | Balanced area/latency; O(log N) select; standard approach |
+| **Single unified age CAM with op-class mask** | All ready instructions share a single age-ordered CAM. Select finds the globally oldest, then checks FU availability for its op-class. If FU busy, mask that entry and re-evaluate. | Simpler structure (one CAM instead of Num_OpClasses CAMs); but re-evaluation on FU busy increases select latency; mask-and-retry may require multiple cycles for NoFreeFU |
+| **Two-stage select: age-first then op-class** | First stage: single comparator tree finds the globally oldest ready instruction. Second stage: check FU availability for that instruction's op-class. If FU busy, advance to next-oldest. | Reduces comparator count (one tree instead of per-class trees); but sequential dependency between age-select and FU-check may lengthen critical path; worst-case latency proportional to number of NoFreeFU encounters |
+| **Matrix arbiter** | A priority matrix tracks which op-class was last granted; round-robin with age priority within each class. | Lower power than comparator tree for small Num_OpClasses; but does not guarantee strict age ordering across classes; complexity grows as O(Num_OpClasses²) |
 
 **Helper arrays:**
 ```
@@ -1159,3 +1304,14 @@ This section documents each review issue, whether it was validated against the C
 | SerializeAfter × squash interaction incomplete | GLM L4 | LOW | Yes | Section 2.13 point 5 only stated that "the `SerializeAfter` instruction itself may be squashed" without distinguishing the three possible cases: (1) SerializeAfter is younger than squash point (squashed), (2) SerializeAfter is older than squash point (survives), (3) SerializeAfter is at the squash boundary. Each case has different implications for the signal state and IQ behavior. | Expanded Section 2.13 point 5 from one sentence to a structured three-case analysis: (1) SerializeAfter squashed → signal deasserted, all gated instructions also squashed, no timing hazard; (2) SerializeAfter survives → signal remains asserted, IQ continues gating new instructions; (3) SerializeAfter at boundary → equivalent to survives case. Added summary statement that squash and `bc_serialize_after_active` are independent mechanisms that compose correctly. |
 | Timing ambiguity for simultaneous wakeup + squash | Kimi | MEDIUM | Yes | The spec did not document the priority/timing when a wakeup (producer writeback) and a squash occur simultaneously. In the C++ implementation, `checkSignalsAndUpdate()` (squash) runs before `writebackInsts()` (wakeup), and when `exeStatus == Squashing`, the execute/writeback/schedule path is skipped entirely ([iew.cc:1455](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1455)). Hardware needs explicit priority arbitration for simultaneous events. | Added "Simultaneous wakeup and squash" section to Section 4.2.1 documenting: (1) squash takes priority over wakeup, matching C++ behavior; (2) squash invalidates entries first, wakeup operates on post-squash state; (3) select sees only valid entries; (4) design rationale explaining why squash priority is correct (mis-speculation recovery must take precedence). Also covered in Section 4.2.2 for the pipelined case. |
 | Dependency graph implementation not prescriptive | Kimi | LOW | Partially | The spec described the dependency graph behavior and mentioned "producer CAM" and "consumer list SRAM" but did not prescribe a specific hardware structure. The reviewer wanted a more prescriptive recommendation. However, being too prescriptive about implementation details may conflict with guideline 5 (hardware-friendly, can deviate from C++). A middle ground is to provide a recommended structure while noting alternatives. | Added "Recommended hardware structure" subsection to Section 2.2 prescribing a **producer SRAM + consumer pool SRAM** hybrid: (1) producer table (SRAM indexed by phys reg, storing valid/seqnum/consumer_head_ptr), (2) consumer pool (fixed-size SRAM with free-list allocator, linked-list chains), (3) explanation that wakeup is an SRAM lookup (not CAM) because the dependency graph is indexed by physical register. Noted that this avoids the O(IQSize) CAM scan of flat instruction-entry CAMs. Marked as "recommended" rather than mandatory to preserve implementation flexibility. |
+
+### Round 4 Review (DS, GLM, Kimi, MM)
+
+| Issue | Source | Severity | Validated | Summary | Change |
+|-------|--------|----------|-----------|---------|--------|
+| `iq_insert_ack` partial failure semantics not specified | GLM | MEDIUM | Yes | The spec described `iq_insert_ack[MaxWidth]` as a per-slot bitmap but did not specify what happens when some slots succeed and others fail during parallel insert. In C++, inserts are sequential (iew.cc dispatch loop) and a full IQ stops further inserts for that thread. In hardware with parallel inserts, the ordering and failure propagation must be explicit. | Added "Partial failure semantics for parallel inserts" subsection to Section 3.2 with four rules: (1) in-order processing within a thread (slot N failure causes all subsequent same-thread slots to fail), (2) cross-thread independence, (3) no rollback of successful inserts, (4) IEW dispatch handling of rejected instructions. |
+| `NoCapableFU` dependency graph interaction | GLM | LOW | Yes | A `NoCapableFU` instruction's destination registers were marked busy in `addToProducers()` at insert time, but since no FU can execute the instruction, `wakeDependents()` will never be called, and the registers remain busy indefinitely. The spec did not document this interaction. C++ code at [inst_queue.cc:943-944](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L943) guards `freeUnitNextCycle` with `if (idx >= 0)`, confirming no FU is freed for `NoCapableFU`. The behavior is correct: NoCapableFU instructions are on the wrong path and will be squashed, which clears the dep graph heads (Section 2.11). | Added "NoCapableFU dependency graph interaction" note to Section 2.5 explaining: (1) dest regs remain busy until squash, (2) this prevents dependent instructions from issuing with stale data, (3) squash cleanup properly clears dep graph heads, (4) if not squashed (correct path), it's a fatal error condition anyway. |
+| Memory replay paths lack state diagram | MM | MEDIUM | Yes | Section 2.8 described four memory replay paths (reschedule, replay, retry, block) in text but lacked a state diagram, making the transitions between states difficult to follow for hardware implementation. | Added "Memory instruction state diagram" to Section 2.8 with: (1) ASCII state diagram showing all transitions from READY → ISSUED → {WRITEBACK, RESCHEDULE, BLOCK, RETRY}, (2) state description table with list membership, `can_issue`/`issued` flags, and transition-out conditions, (3) key observations about list sharing between RESCHEDULE/DEFERRED and BLOCK/BLOCKED. |
+| `iq_insert_size` Optional conditions not specified | GLM | LOW | Yes | The `iq_insert_size` signal was described but conditions for omission were not specified. The signal is derivable from `iq_insert_valid[]` by popcount, so its necessity depends on whether the IQ implements internal popcount logic. | Updated `iq_insert_size` description in Section 3.1 to mark it as **Optional** with explanation: can be omitted when the IQ internally counts valid bits in `iq_insert_valid[]`; provided for hardware convenience to avoid popcount operation. |
+| Age-ordered priority arbiter implementation alternatives | MM | LOW | Yes | The spec described the comparator tree approach in detail but did not discuss alternative implementations. Hardware teams may want to evaluate trade-offs between per-op-class CAMs, unified CAMs, two-stage select, or matrix arbiters. | Added "Alternative implementation options for the age-ordered select" table to Section 5.3 with four approaches: (1) per-op-class age CAM + global comparator tree (recommended), (2) single unified age CAM with op-class mask, (3) two-stage select (age-first then op-class), (4) matrix arbiter. Each includes description and trade-off analysis. |
+| `wbOutstanding` and FU-completion timing not explicit | MM | LOW | Yes | The `wbOutstanding` counter and FU-completion → writeback timing was described in text but the cycle-by-cycle sequence was not explicit, making it difficult for hardware teams to verify timing correctness. | Added "FU completion → issue timing for multi-cycle operations" subsection to Section 2.6 with: (1) cycle-by-cycle timing diagram from issue (cycle N) through FUCompletion (cycle N + op_latency - 1) to writeback (cycle N + op_latency), (2) pipelined vs non-pipelined FU freeing timing, (3) key timing invariant stating that consumers remain blocked until `wakeDependents()` at writeback. |

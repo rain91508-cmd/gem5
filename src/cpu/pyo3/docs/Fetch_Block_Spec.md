@@ -252,6 +252,31 @@ asynchronously in `finishTranslation()`:
    (stat: `tlbSquashes`). This prevents stale translations (from squashed
    requests or superseded requests) from being applied.
 
+   **Stale-check pipeline timing:** The three-way stale check is performed
+   in `finishTranslation()` ([fetch.cc:588-593](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L588-L593)),
+   which fires as an asynchronous callback from the MMU. This callback can
+   arrive at any point during or between `tick()` cycles:
+   - **Before `tick()`**: The callback fires between cycles. `finishTranslation()`
+     updates `fetchStatus[tid]` (e.g., to `IcacheWaitResponse` or `TrapPending`)
+     and sets `fetchBufferPC[tid]`/`fetchBufferValid[tid]`. The next `tick()`
+     will see the updated state.
+   - **During `tick()`**: In gem5, the callback can fire during the same cycle
+     if the ITLB hit is combinational. In this case, `finishTranslation()` runs
+     before `fetch()` is called in step 4, so the fetch loop sees the updated
+     state immediately.
+   - **After squash**: If `doSquash()` sets `memReq[tid] = NULL` between the
+     translation request and the callback, the stale check's second condition
+     (`mem_req != memReq[tid]`) catches it because `memReq[tid]` is now null
+     while `mem_req` still holds the original request pointer.
+   - **After superseding request**: If a new `fetchCacheLine()` replaces
+     `memReq[tid]` with a new request before the old callback fires, the
+     second and third conditions both catch the stale result.
+
+   For hardware implementation, the stale check maps to a comparison of the
+   response's request ID against the outstanding request register
+   (`memReq[tid]`), plus a status check. The check is combinational and
+   occurs in the same cycle the ITLB response arrives.
+
 3. **Fault path**: If `fault != NoFault`, Fetch cannot proceed with an
    I-cache access. Instead:
    - If the fetchQueue has room (`fetchQueue[tid].size() < fetchQueueSize`)
@@ -369,6 +394,26 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
 > implementation should model the decoder as a pipeline stage with internal
 > byte-accumulation state. The `instSize` parameter determines the byte-width
 > of each feed operation.
+>
+> **Variable-width ISA decoder pipelining:** For fixed-width ISAs (ARM,
+> RISC-V), the decoder produces one instruction per cycle with 1-cycle
+> latency (`dec_latency = 1`). For variable-width ISAs (x86), the decoder
+> may require multiple `moreBytes()` feeds before `instReady()` returns true.
+> Two hardware implementation options exist:
+>
+> | Option | Latency | Throughput | Description |
+> |--------|---------|------------|-------------|
+> | **Single-cycle decoder** | 1 cycle (after all bytes accumulated) | 1 inst/cycle (fixed-width), variable (variable-width) | Decoder completes decode in the same cycle the last byte chunk is fed. Simpler control but longer critical path for complex ISAs. |
+> | **Two-cycle pipelined decoder** | 2 cycles (after all bytes accumulated) | 1 inst/cycle (steady state) | Decoder splits into pre-decode (cycle 1: prefix/opcode parsing) and full-decode (cycle 2: operand decode, micro-op selection). Adds one cycle of decode latency but shortens the critical path, enabling higher clock frequencies for complex ISAs. |
+>
+> With the 2-cycle option, the fetch pipeline (Section 2.21) becomes F0–F5
+> with F3 expanded to 2 cycles. The `buildInst` stage (F4) is delayed by one
+> cycle for each instruction, but the decoder can accept new bytes in the
+> first cycle while producing the previous instruction's result in the second
+> cycle, maintaining 1 inst/cycle throughput in steady state. The
+> `dec_inst_ready` signal is asserted in the second cycle of the 2-cycle
+> decode. A hardware implementation should choose the decoder latency based
+> on the target ISA complexity and clock frequency target.
 
 ### 2.5 DynInst Creation (`buildInst`)
 
@@ -453,6 +498,20 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
    the front of the fetch queues into the `toDecode` TimeBuffer. Drain order
    is round-robin across active, non-stalled threads (random starting thread
    each cycle).
+
+   > **HW note on drain randomization:** gem5 uses a pseudo-random number
+   > generator (`rng->random<uint8_t>`) to select the starting thread for
+   > round-robin drain each cycle ([fetch.cc:884-885](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L884-L885)).
+   > A hardware implementation can replace this with simpler alternatives:
+   > - **Rotating priority**: A counter that increments each cycle, selecting
+   >   the starting thread. Provides fairness without a PRNG.
+   > - **Oldest-first**: Drain the thread whose oldest instruction has the
+   >   lowest sequence number. Maximizes in-order progress but requires a
+   >   comparison tree.
+   > - **Fixed round-robin**: Always start from thread 0. Simplest but may
+   >   introduce fairness bias under sustained multi-thread load.
+   > The random starting point is a fairness mechanism, not a correctness
+   > requirement — any scheme that prevents indefinite starvation is acceptable.
 
 - **Depth**: In gem5, the `std::deque` has no hard size limit beyond the
   `fetchQueueSize` parameter. A hardware implementation should size the
@@ -630,6 +689,16 @@ Fetch handles squashes from two sources:
    remains set until `recvReqRetry()` fires and finds `retryPkt == NULL`
    (at which point it clears `cacheBlocked`). This ensures the I-cache
    port remains quiescent until the retry callback arrives.
+   **Per-thread deviation:** With per-thread `cacheBlocked[tid]`, the
+   global serialization concern no longer applies. A hardware
+   implementation using per-thread miss tracking **should clear
+   `cacheBlocked[tid]` on squash** for the squashed thread, since no
+   other thread's I-cache access is blocked by this thread's outstanding
+   miss. This eliminates the unnecessary stall window between squash and
+   `recvReqRetry()` that exists in gem5's global-flag design. The stale
+   response from the squashed request will still be discarded by
+   `processCacheCompletion()` (the `fetchStatus != IcacheWaitResponse`
+   check), so clearing `cacheBlocked[tid]` on squash is safe.
 7. Set `fetchStatus[tid] = Squashing`.
 8. Clear `fetchQueue[tid]`.
 9. Set `delayedCommit[tid] = true` (conservative — prevents interrupt
@@ -764,6 +833,37 @@ different path:
 > `StaticInst` equivalent. The ROM size is ISA-dependent (x86 typically has
 > 64–256 entries). The `isRomMicroPC()` check is a simple range comparison
 > on the micro-PC field.
+>
+> **`inRom` and fetch loop termination:** ROM micro-ops count against the
+> `numInst < fetchWidth` loop termination condition exactly like normal
+> instructions — each ROM micro-op increments `numInst` by 1 via `buildInst()`
+> ([fetch.cc:1276-1280](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1276-L1280)).
+> When `numInst` reaches `fetchWidth`, the loop terminates even if more ROM
+> micro-ops remain in the sequence. The remaining micro-ops will be extracted
+> in subsequent cycles. The `curMacroop` state is preserved across cycles via
+> `macroop[tid]` ([fetch.cc:1383](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1383)),
+> and `inRom` is re-evaluated at the start of the next cycle's fetch loop.
+> Similarly, `fetchQueue[tid].size() >= fetchQueueSize` terminates the loop
+> even during a ROM sequence.
+>
+> **FSM behavior during macro-op/ROM sequences:** While extracting micro-ops
+> from a macro-op or ROM sequence, the thread remains in the `Running` state.
+> The FSM does not transition — the extraction is entirely within the inner
+> `do` loop of `fetch()`. The FSM only transitions when:
+> - The loop terminates due to `numInst >= fetchWidth` or `fetchQueue` full
+>   (thread stays `Running`, resumes next cycle)
+> - A `predictedBranch` is detected from `bac->updatePC()` (thread stays
+>   `Running` but the loop breaks; BAC redirect occurs)
+> - A quiesce instruction is detected (thread transitions to `QuiescePending`)
+> - A squash arrives from Commit or Decode (thread transitions to `Squashing`,
+>   which clears `macroop[tid]` and resets the decoder)
+> - An I-cache miss occurs when `newMacro` triggers a new I-cache access
+>   (thread transitions to `ItlbWait`/`IcacheWaitResponse`)
+>
+> The key invariant is: macro-op/ROM extraction is a *within-cycle* loop
+> iteration, not an FSM state transition. The FSM state (`Running`) remains
+> stable throughout the sequence unless an external event (squash, interrupt)
+> or a new I-cache access requirement causes a transition.
 
 ### 2.15 `newMacro` Flag and Macroop Transition Logic
 
@@ -881,6 +981,15 @@ instruction bytes, accounting for any partial decode from the previous cycle.
 > reset to 0 (for non-macro-ops) or preserved (for macro-op continuations).
 > The key invariant is: `this_pc.instAddr() + pcOffset` always points to the
 > next byte the decoder has not yet consumed for the current instruction.
+>
+> **Cross-reference with FTQ spec:** The `fetchOffset[tid]` value is used in
+> conjunction with the FTQ's fetch target range (`start_pc` to `end_pc`) to
+> compute the effective fetch address. When a new FTQ entry is consumed
+> (`popHead()` succeeds), `fetchOffset[tid]` is carried forward from the
+> previous cycle — it is not reset by FTQ entry transitions. Only `doSquash()`
+> resets `fetchOffset[tid]` to 0. The FTQ block spec (Section 2.2) defines
+> the `start_pc`/`end_pc` fields that bound the fetch address computed from
+> `fetchOffset`.
 
 ### 2.18 `blkOffset` and `numInsts` Calculations
 
@@ -920,6 +1029,16 @@ memcpy(dec_ptr->moreBytesPtr(), fetchBuffer[tid] + blkOffset * instSize, instSiz
 > non-power-of-2 `instSize` is needed, `blkOffset` should be maintained
 > incrementally (incrementing by 1 each iteration) rather than recalculated
 > from the address difference.
+>
+> **Cross-reference with FTQ spec:** The `blkOffset` calculation depends on
+> `fetchBufferPC[tid]`, which is set from the aligned fetch address at
+> translation completion time (Section 2.2). The FTQ's fetch target range
+> determines when `fetchAddr` crosses a fetch target boundary, which triggers
+> `curFT = nullptr` and a `popHead()` operation. The `blkOffset` is
+> recalculated after `newMacro` processing (Section 2.15) when the PC jumps
+> to a new address, potentially in a different fetch buffer segment. The FTQ
+> block spec (Section 2.2) defines the `start_pc`/`end_pc` fields that
+> determine when the fetch target is exhausted.
 
 ### 2.19 Drain Stall Mechanism
 
@@ -1152,6 +1271,23 @@ Branch prediction interacts with fetch bandwidth in two ways:
 > same cycle. The `maxFTPerCycle` and `maxTakenPredPerCycle` parameters map
 > to credit counters that decrement on each FTQ pop and taken prediction
 > respectively, gating further FTQ consumption when exhausted.
+>
+> **Performance note on `maxFTPerCycle`/`maxTakenPredPerCycle` defaults:**
+> Both parameters default to 1 in gem5, which severely limits decoupled-mode
+> throughput when the FTQ contains multiple small basic blocks. With
+> `maxFTPerCycle = 1`, Fetch can consume only one FTQ entry per cycle even
+> if the entry contains a single instruction — this means a taken branch
+> that ends a 1-instruction basic block limits effective fetch bandwidth to
+> 1 instruction/cycle regardless of `fetchWidth`. A hardware implementation
+> targeting high decoupled-mode throughput should consider:
+> - `maxFTPerCycle ≥ 2` to allow consuming the next FTQ entry in the same
+>   cycle when the current entry is exhausted early
+> - `maxTakenPredPerCycle ≥ 2` to allow crossing multiple taken predictions
+>   per cycle
+> - The tradeoff is increased FTQ read port bandwidth and more complex
+>   `bac->updatePC()` call sequencing within a single cycle
+> - For single-threaded or coupled-mode configurations, these parameters have
+>   no effect and can remain at 1
 
 ### 2.24 Fetch Redirect: Consolidated Timeline
 
@@ -1342,6 +1478,17 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_micro_pc` | MicroPCWidth | Micro-op PC within a macro-op sequence | Fetch |
 | `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs to the faulting PC) | Fetch |
 | `fd_inst_fetch_tick` | TickWidth | Cycle timestamp when instruction was fetched | Fetch |
+
+> **Cross-reference with Decode spec:** The `dr_insts` field set on the
+> `decode_to_rename` interface (Decode Block Spec, Section 4.2) mirrors
+> `fd_insts` with two exceptions: (1) `decodeTick` is omitted in hardware
+> (software-only profiling field); (2) `setCanIssue()` for zero-source
+> instructions is implicitly captured by Rename's source-ready flags. No new
+> DynInst fields are added by Decode. Every field present in `fd_insts` is
+> forwarded unchanged on `dr_insts` except these two. A hardware
+> implementation should ensure that the `fd_insts` field widths are
+> consistent with the `dr_insts` field widths defined in the Decode block
+> spec to avoid interface mismatches at the Fetch→Decode boundary.
 
 ### 3.4 Fetch ↔ ITLB
 
@@ -2256,3 +2403,165 @@ prediction limits effective fetch bandwidth. The C++ code confirms:
 Prediction" documenting the two mechanisms (predicted-taken branch termination
 and decoupled mode bandwidth limits) with a bandwidth summary table and HW
 design note.
+
+### MEDIUM FETCH-M6: `cacheBlocked` not cleared on squash causes unnecessary stalls
+
+**Source:** GLM review
+
+**Issue:** `doSquash()` does NOT clear `cacheBlocked` — it remains set until
+`recvReqRetry()` fires. This could cause unnecessary I-cache access stalls for
+other threads in gem5's global-flag design, and for the squashed thread itself
+in the per-thread deviation.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `doSquash()` at [fetch.cc:710-759](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L710-L759) does not clear `cacheBlocked`
+- `cacheBlocked` is only cleared in `recvReqRetry()` at [fetch.cc:1424](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1424) and [fetch.cc:1430](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1430)
+- In gem5's global-flag design, this is intentional: the I-cache port must remain quiescent until the retry callback arrives, preventing new requests from interfering with the outstanding retry
+- In the per-thread deviation (Section 2.2), clearing `cacheBlocked[tid]` on squash is safe because no other thread is affected, and stale responses are discarded by `processCacheCompletion()`
+
+**Change:** Added per-thread deviation recommendation in Section 2.11 (step 6)
+to clear `cacheBlocked[tid]` on squash when using per-thread miss tracking,
+eliminating the unnecessary stall window between squash and `recvReqRetry()`.
+
+### MEDIUM FETCH-M7: `maxFTPerCycle`/`maxTakenPredPerCycle` defaults of 1 limit decoupled-mode throughput
+
+**Source:** GLM review
+
+**Issue:** `maxFTPerCycle` and `maxTakenPredPerCycle` both default to 1, which
+severely limits decoupled front-end throughput when the FTQ contains multiple
+small basic blocks. No performance analysis or recommendation for higher values
+is provided.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- Both parameters default to 1 (from `BaseO3CPUParams`)
+- The check at [fetch.cc:1341-1342](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1341-L1342) enforces both limits
+- With `maxFTPerCycle = 1`, only one FTQ entry can be consumed per cycle, limiting effective bandwidth to 1 instruction/cycle for single-instruction basic blocks
+- These parameters only affect decoupled front-end mode
+
+**Change:** Added performance note in Section 2.23 documenting the throughput
+implications of the default values and recommending `maxFTPerCycle ≥ 2` and
+`maxTakenPredPerCycle ≥ 2` for high-throughput decoupled-mode implementations,
+with tradeoff analysis.
+
+### MINOR FETCH-M8: ITLB stale-check pipeline timing not explicit
+
+**Source:** MM review
+
+**Issue:** The ITLB three-way stale-check mechanism is correct but the timing
+of when each check is performed should be more explicit.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- The stale check is in `finishTranslation()` at [fetch.cc:588-593](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L588-L593)
+- The callback can fire asynchronously (between cycles or during a cycle)
+- The three conditions cover: status change, request pointer mismatch, and virtual address mismatch
+- Each condition corresponds to a specific stale scenario (squash, superseded request)
+
+**Change:** Added "Stale-check pipeline timing" subsection in Section 2.3
+documenting when each check is performed relative to the `tick()` cycle,
+covering before-tick, during-tick, post-squash, and post-superseding-request
+scenarios. Added HW mapping to combinational comparison logic.
+
+### MINOR FETCH-M9: Variable-width ISA 2-cycle pipelined decoder option not elaborated
+
+**Source:** DS review, MM review
+
+**Issue:** The decoder interface mentions 1–2 cycle latency but does not
+elaborate on the 2-cycle pipelined decoder option for variable-width ISAs.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- The decoder accumulates bytes via `moreBytes()` until `instReady()` returns true
+- For variable-width ISAs, multiple `moreBytes()` calls may be needed
+- The spec's decoder interface table lists `dec_latency` as "1 cycle" typical, "1–2 cycles for variable-width" but provides no further detail
+- A 2-cycle pipelined decoder is a valid hardware optimization for complex ISAs
+
+**Change:** Added "Variable-width ISA decoder pipelining" subsection in
+Section 2.4 with a comparison table of single-cycle vs. two-cycle pipelined
+decoder options, including latency, throughput, and pipeline integration
+details.
+
+### MINOR FETCH-M10: `inRom` interaction with fetch loop termination not explicit
+
+**Source:** MM review
+
+**Issue:** The `inRom` handling does not explicitly state how ROM micro-ops
+interact with the `numInst < fetchWidth` loop termination condition.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- ROM micro-ops increment `numInst` via `buildInst()` at [fetch.cc:1276-1280](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1276-L1280)
+- The `numInst < fetchWidth` condition applies equally to ROM and non-ROM instructions
+- `curMacroop` is preserved across cycles via `macroop[tid]` at [fetch.cc:1383](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1383)
+- `fetchQueue[tid].size() >= fetchQueueSize` also terminates the loop during ROM sequences
+
+**Change:** Added "`inRom` and fetch loop termination" note in Section 2.14
+documenting that ROM micro-ops count against `fetchWidth` and `fetchQueueSize`
+exactly like normal instructions, with source references.
+
+### MINOR FETCH-M11: Macro-op/ROM FSM impact not explicit
+
+**Source:** MM review
+
+**Issue:** The macro-op and ROM micro-op handling is documented but the FSM
+impact (state transitions when entering/leaving a macro-op) could be more
+explicit.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- During macro-op/ROM extraction, the thread stays in `Running` state
+- No FSM transitions occur during the inner `do` loop
+- FSM transitions only happen on: loop termination (stay `Running`), squash
+  (→ `Squashing`), quiesce (→ `QuiescePending`), or new I-cache miss
+  (→ `ItlbWait`/`IcacheWaitResponse`)
+- The `doSquash()` function clears `macroop[tid]` and resets the decoder,
+  properly handling mid-sequence squashes
+
+**Change:** Added "FSM behavior during macro-op/ROM sequences" note in
+Section 2.14 documenting that macro-op/ROM extraction is a within-cycle loop
+iteration (not an FSM state transition), with a list of conditions that do
+cause FSM transitions during sequences.
+
+### MINOR FETCH-M12: Fetch queue drain pseudo-random hardware cost
+
+**Source:** DS review
+
+**Issue:** The fetch queue drain uses a pseudo-random number generator to
+select the starting thread each cycle, which has non-trivial hardware cost.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `rng->random<uint8_t>(0, activeThreads->size() - 1)` at [fetch.cc:884-885](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L884-L885)
+- This is a fairness mechanism, not a correctness requirement
+- Simpler alternatives (rotating priority, fixed round-robin) provide adequate fairness
+
+**Change:** Added "HW note on drain randomization" in Section 2.7 documenting
+the PRNG usage and listing simpler hardware alternatives (rotating priority,
+oldest-first, fixed round-robin) with tradeoffs.
+
+### MINOR FETCH-M13: DynInst fields cross-reference with Decode spec
+
+**Source:** MM review
+
+**Issue:** The `fd_insts` DynInst field set should be cross-referenced with
+the Decode spec's `dr_insts` field set to ensure consistency.
+
+**Validation:** **VALIDATED.** The Decode Block Spec (Section 4.2) confirms:
+- `dr_insts` mirrors `fd_insts` with two exceptions: `decodeTick` omitted
+  (software-only), `setCanIssue()` implicit (captured by Rename)
+- No new DynInst fields are added by Decode
+- Field widths must be consistent between `fd_insts` and `dr_insts`
+
+**Change:** Added cross-reference note in Section 3.3 documenting the
+relationship between `fd_insts` and `dr_insts`, the two exceptions, and the
+requirement for consistent field widths.
+
+### MINOR FETCH-M14: `fetchOffset`/`blkOffset` cross-references with FTQ spec
+
+**Source:** MM review
+
+**Issue:** The `pcOffset`/`blkOffset`/`fetchOffset` cross-references with
+the FTQ spec should be made explicit.
+
+**Validation:** **VALIDATED.** The `fetchOffset` and `blkOffset` calculations
+depend on FTQ fetch target boundaries (`start_pc`/`end_pc`), and FTQ entry
+transitions affect when these values are recalculated.
+
+**Change:** Added cross-reference notes in Section 2.17 (for `fetchOffset`)
+and Section 2.18 (for `blkOffset`) documenting the dependency on FTQ fetch
+target range fields and the FTQ block spec section that defines them.

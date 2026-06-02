@@ -43,13 +43,14 @@ through unchanged; Rename detects them and handles all serialization logic
 |-----------|------|-------------|
 | `MaxWidth` | int | Maximum instructions per cycle (pipeline width). `decodeWidth <= MaxWidth`. |
 | `MaxThreads` | int | Maximum number of simultaneous hardware threads (SMT). |
-| `SkidBufferMax` | uint | Per-thread skid buffer capacity. Computed as `(fetchToDecodeDelay + 1) * decodeWidth`. Typical: `2 * decodeWidth` when `fetchToDecodeDelay = 1`. |
+| `SkidBufferMax` | uint | Per-thread skid buffer capacity. Computed as `(fetchToDecodeDelay + 1) * decodeWidth`. Typical: `2 * decodeWidth` when `fetchToDecodeDelay = 1`. **Derivation:** When Decode asserts `bc_decode_block_to_fetch[tid]`, Fetch stops sending new instructions, but instructions already in the `fetch_to_decode` pipeline registers continue to arrive. The TimeBuffer has `fetchToDecodeDelay + 1` slots (indices `-fetchToDecodeDelay` through `0`), each carrying up to `decodeWidth` instructions. In the worst case, all slots contain valid instructions for the blocked thread, so the skid buffer must hold `(fetchToDecodeDelay + 1) * decodeWidth` entries. This matches the C++ assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436) and the constructor computation at [decode.cc:100](file:///home/cp/gem5/src/cpu/o3/decode.cc#L100). |
 | `FetchToDecodeDelay` | Cycles | Pipeline latency from Fetch to Decode (TimeBuffer offset for `fromFetch` wire). |
 | `RenameToDecodeDelay` | Cycles | Pipeline latency from Rename to Decode (TimeBuffer offset for `fromRename` wire). |
 | `CommitToDecodeDelay` | Cycles | Pipeline latency from Commit to Decode (TimeBuffer offset for `fromCommit` wire). |
 | `IewToDecodeDelay` | Cycles | Pipeline latency from IEW to Decode (TimeBuffer offset for `fromIEW` wire — unused by current logic but wire is allocated). |
 | `decodeWidth` | int | Instructions forwarded per cycle by Decode. Must satisfy `decodeWidth <= MaxWidth`. Independent from Rename `renameWidth` and IEW `issueWidth`; determined by pipeline balancing. Typical: same as `MaxWidth`. |
 | `DecodeToRenameDelay` | Cycles | Pipeline latency from Decode to Rename on the `decodeQueue` (forward path). Instructions written by Decode arrive at Rename after this delay. Typical: `1`. |
+| `DecodeQueueDepth` | int | Depth of the Decode-to-Rename pipeline register (FIFO). Computed as `DecodeToRenameDelay + 1`. This is the number of pipeline register stages in the `decodeQueue` TimeBuffer — Decode writes to slot 0 and Rename reads from slot `-DecodeToRenameDelay`, so the buffer must hold `DecodeToRenameDelay + 1` entries. Under the combinational backpressure model (Section 8.2), this depth is sufficient. If a registered (1-cycle delayed) backward bus is used instead, the effective depth must be at least `DecodeToRenameDelay + 2` to absorb one additional cycle of Decode output (see Section 4.3). |
 | `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. In hardware, backward bus signals should be combinational (see Section 8.2). |
 
 > **Bandwidth mismatch: `decodeWidth` vs. `renameWidth`.** These are
@@ -118,7 +119,12 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 | `dr_insts[MaxWidth]` | MaxWidth × DynInstWidth | Output | Registered (DecodeToRenameDelay) | Dynamic instruction data — nearly identical to `fd_insts` field set (Section 3.4.2 of top-level spec) |
 | `dr_size` | log2(MaxWidth+1) bits | Output | Registered (DecodeToRenameDelay) | Number of valid instructions this cycle. **Derivable** from the set-bit count of `dr_valid[]` — included for consistency with the top-level spec (Section 3.1.4); a hardware implementation may omit and derive from `dr_valid[]`. |
 
-The `dr_insts` field set mirrors `fd_insts` (see top-level spec Section 3.4.1).
+The `dr_insts` field set mirrors `fd_insts` (see top-level spec Section 3.4.1
+for the complete DynInst field list carried on forward pipeline interfaces).
+Specifically, every field present in `fd_insts` is forwarded unchanged on
+`dr_insts` except: (1) `decodeTick` is omitted (software-only, see HW Note
+below); (2) `setCanIssue()` is implicit (captured by Rename source-ready flags).
+No new DynInst fields are added by Decode.
 Decode does **not** add significant new DynInst fields. Two minor modifications
 occur during forwarding:
 
@@ -154,8 +160,9 @@ and when Rename reads.
   cleared thread, adjusting `size` accordingly
   ([decode.cc:123-127](file:///home/cp/gem5/src/cpu/o3/decode.cc#L123-L127)).
 - **Hardware mapping:** Replace with a simple pipeline register or FIFO of
-  depth `DecodeToRenameDelay + 1`. The `removeCommThreadInsts` cleanup is
-  only needed for thread teardown; normal operation writes only to slot 0.
+  depth `DecodeQueueDepth = DecodeToRenameDelay + 1` (see Section 2). The
+  `removeCommThreadInsts` cleanup is only needed for thread teardown; normal
+  operation writes only to slot 0.
 
 **Decode-to-Rename skid buffer:** No separate skid buffer is required on the
 Decode-to-Rename path under the combinational backpressure model (Section 8.2).
@@ -165,15 +172,14 @@ is called before `decodeInsts(tid)` executes, so no new instructions are
 enqueued into `toRename` while stalled. Instructions already written to the
 `decodeQueue` pipeline registers in prior cycles remain in place and are
 consumed by Rename when it deasserts the stall. The `decodeQueue` pipeline
-registers (depth `DecodeToRenameDelay + 1`) naturally absorb these in-flight
+registers (depth `DecodeQueueDepth`) naturally absorb these in-flight
 instructions.
 
 If a hardware implementation uses a registered (1-cycle delayed) backward bus
 instead of combinational backpressure, Decode will continue producing for one
 additional cycle after Rename asserts the stall, because the stall signal is
-not visible until the next cycle. In that case, the `decodeQueue` pipeline
-registers must absorb this overflow: the effective depth must be at least
-`DecodeToRenameDelay + 2`, or a 1-entry skid buffer must be added at the
+not visible until the next cycle. In that case, the `decodeQueue` pipeline registers must absorb this overflow: the effective depth must be at least
+`DecodeQueueDepth + 1`, or a 1-entry skid buffer must be added at the
 Decode output to capture the extra cycle of production. The overflow is bounded
 to at most `decodeWidth` instructions because Decode stops producing on the
 cycle after the stall becomes visible.
@@ -295,8 +301,34 @@ This is the `squash(tid)` overload at [decode.cc:368-413](file:///home/cp/gem5/s
 > the `decodeInsts()` call that could detect a mispredict. A
 > decode-initiated mispredict can only be detected in cycles where no
 > commit squash is active for the same thread.
+>
+> **Commit-squash vs. rename-block same-cycle interaction:** When both
+> `bc_decode_squash[tid]` and `bc_rename_block[tid]` are asserted in the
+> same cycle, the commit squash takes priority. `readStallSignals(tid)`
+> still executes first and sets `stalls[tid].rename = true`, but the
+> subsequent squash check causes `squash(tid)` to be called immediately,
+> transitioning the thread to `Squashing` and returning before the stall
+> check is reached. The stall flag `stalls[tid].rename` remains set but
+> has no effect while `Squashing`. On the following cycle, if the squash
+> is no longer active (`bc_decode_squash[tid]` deasserted), the thread
+> transitions to `Running` (not `Blocked`), because the `Squashing → Running`
+> transition in `checkSignalsAndUpdate()` is checked before the stall
+> check. The rename stall will then be re-detected on the subsequent
+> cycle via `readStallSignals()` and `checkStall()`, causing the thread
+> to transition `Running → Blocked`. This means there is a one-cycle
+> window where the thread is `Running` despite the rename stall still
+> being active — `decodeInsts(tid)` may forward instructions to Rename
+> during this window, which is safe because Rename's own stall logic
+> will absorb them.
 
 ### 5.4 Early Mispredict Detection (`decodeInsts`)
+
+> **Phase reference:** The cycle-accurate timing tables below reference
+> "phase 2", "phase 3", "phase 4" corresponding to the per-cycle signal
+> evaluation order defined in Section 8.1. Briefly: phase 1 = reset,
+> phase 2 = input sort (`sortInsts`), phase 3 = signal check
+> (`checkSignalsAndUpdate`), phase 4 = decode (`decodeInsts`), phase 5 =
+> status update, phase 6 = activity check.
 
 The core decode logic per cycle, for each thread:
 
@@ -434,6 +466,25 @@ The core decode logic per cycle, for each thread:
 > the target computation into a second stage if the adder+comparator path
 > exceeds timing budget, at the cost of one additional cycle of mispredict
 > detection latency.
+>
+> **Branch target adder input widths by ISA:** The adder width equals
+> `AddrWidth` (the virtual address width). The sign-extended immediate width
+> varies by ISA and instruction encoding:
+>
+> | ISA | AddrWidth | Conditional branch immediate | Unconditional branch immediate | Adder effective width |
+> |-----|-----------|------------------------------|-------------------------------|----------------------|
+> | RISC-V (RV64) | 64 bits | 12 bits (B-type) | 20 bits (J-type for JAL), 12 bits (C.J) | 64-bit adder |
+> | RISC-V (RV32) | 32 bits | 12 bits (B-type) | 20 bits (J-type for JAL) | 32-bit adder |
+> | ARM A64 | 64 bits | 19 bits (B.cond), 14 bits (TBZ/TBNZ) | 26 bits (B), 14 bits (B.cond unconditional) | 64-bit adder |
+> | ARM A32 | 32 bits | 24 bits (B.cond) | 24 bits (B) | 32-bit adder |
+> | x86-64 | 64 bits | 8/32 bits (relative) | 8/32 bits (relative) | 64-bit adder |
+>
+> For fixed-width ISAs (RISC-V, ARM), the immediate field position and width
+> are known at decode time from the instruction encoding, so the sign-extension
+> logic is a simple bit-select + replicate. For variable-width ISAs (x86), the
+> pre-decode stage in Fetch must extract and align the immediate before it
+> reaches Decode; the adder input is then a fixed-width sign-extended value
+> carried as part of the instruction metadata on `fd_insts`.
 
 3. If instructions remain unconsumed (output bandwidth exhausted), call
    `block(tid)` to backpressure Fetch.
@@ -943,7 +994,7 @@ to the Decode pipeline stage:
 - [ ] No separate Decode-to-Rename skid buffer needed under combinational
       backpressure; `decodeQueue` pipeline registers absorb in-flight
       instructions. If using registered backpressure, size `decodeQueue`
-      to depth `DecodeToRenameDelay + 2` or add 1-entry output skid buffer.
+      to depth `DecodeQueueDepth + 1` or add 1-entry output skid buffer.
 - [ ] Thread teardown (`clearStates` equivalent): flush `decodeQueue` and
       backward bus pipeline registers for torn-down thread, reset per-thread
       state, drain internal queues.
@@ -987,3 +1038,11 @@ to the Decode pipeline stage:
 | Kimi-3 | Kimi | Micro-op expansion timing could be more explicit. | **Yes** — Same as GLM-S2. The spec did not document that micro-op expansion happens in Fetch or how Decode handles micro-ops that span multiple cycles. | Same change as GLM-S2. Additionally, the new Section 5.7 notes that if a macro-op expands to more micro-ops than `decodeWidth`, the excess remains in Fetch's output buffer and is forwarded in subsequent cycles through the normal back-pressure mechanism. |
 | Kimi-4 | Kimi | Serialize instruction handling could benefit from a state machine diagram. | **No** — Decode has no serialization states. Serialization flags pass through unchanged; the state machine is in Rename (`SerializeStall`). Adding a state machine diagram for serialization in the Decode spec would be misleading — it would imply Decode has serialization logic. The enhanced Section 5.8 now explains how serialization indirectly affects Decode (through Rename back-pressure) without implying Decode has serialization states. | No state machine diagram added. Enhanced Section 5.8 with a note explaining the indirect pipeline impact of serialization on Decode through the back-pressure path. |
 | Kimi-5 | Kimi | Missing discussion of Decode-to-Rename bandwidth mismatch. | **Yes** — Same as GLM-L1. | Same change as GLM-L1 — added bandwidth mismatch table in Section 2. |
+| MM-1 | MM | Branch target adder width and comparison logic should be specified for variable-width ISAs; `inst.size` derivation should be more concrete. | **Yes** — The spec had a general note about `inst.size` availability (Section 5.4 step 2d) and a critical path note about the adder array, but did not provide ISA-specific adder input widths or explain how variable-width ISAs handle the immediate extraction. C++ code confirms `inst.branchTarget()` dispatches to ISA-specific `StaticInst::branchTarget()` implementations with varying immediate widths. | Added ISA-specific branch target adder input width table in Section 5.4 step 2e, covering RISC-V (RV64/RV32), ARM (A64/A32), and x86-64 with immediate widths and adder effective widths. Added note on sign-extension logic for fixed-width vs. variable-width ISAs. |
+| MM-2 | MM | `decodeQueue` hardware mapping should specify the exact number of pipeline stages (`DecodeToRenameDelay + 1`). | **Yes** — The spec mentioned the depth in Section 4.3 but not as a named parameter in Section 2. C++ code at [decode.cc:202-207](file:///home/cp/gem5/src/cpu/o3/decode.cc#L202-L207) confirms `toRename = decodeQueue->getWire(0)` and Rename reads from `-DecodeToRenameDelay`, requiring `DecodeToRenameDelay + 1` slots. | Added `DecodeQueueDepth` as a derived parameter in Section 2 with explicit computation and backpressure model notes. Updated Section 4.3 and Section 12 checklist to reference `DecodeQueueDepth` instead of inline `DecodeToRenameDelay + 1`. |
+| MM-3 | MM | Squash priority table should include the case where both commit-squash and rename-block are asserted in the same cycle. | **Yes** — The spec documented commit-squash priority over decode-mispredict (Section 5.3) but not the commit-squash vs. rename-block interaction. C++ code at [decode.cc:517-531](file:///home/cp/gem5/src/cpu/o3/decode.cc#L517-L531) confirms `readStallSignals()` sets `stalls[tid].rename = true` before the squash check, and the squash check returns immediately, leaving the stall flag set but ineffective during Squashing. The one-cycle `Running` window after Squashing ends is safe because Rename absorbs the extra instructions. | Added "Commit-squash vs. rename-block same-cycle interaction" note in Section 5.3, documenting the full behavior: stall flag set but deferred, one-cycle Running window after squash ends, and why this is safe. |
+| MM-4 | MM | `SkidBufferMax` formula `(fetchToDecodeDelay + 1) * decodeWidth` should include a derivation. | **Yes** — The formula was stated without explanation. C++ code at [decode.cc:100](file:///home/cp/gem5/src/cpu/o3/decode.cc#L100) computes `skidBufferMax = (fetchToDecodeDelay + 1) * params.decodeWidth` and [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436) asserts the limit. The derivation follows from the TimeBuffer having `fetchToDecodeDelay + 1` slots, each carrying up to `decodeWidth` instructions. | Added derivation to the `SkidBufferMax` parameter description in Section 2, explaining the TimeBuffer slot count and worst-case instruction accumulation. |
+| MM-5 | MM | `dr_insts` field set cross-reference with top-level spec Section 3.4.1 should be made more explicit. | **Yes** — The spec had a brief cross-reference ("mirrors `fd_insts` (see top-level spec Section 3.4.1)") without specifying what changes Decode makes to the field set. | Enhanced the `dr_insts` description in Section 4.2 with explicit statement that every `fd_insts` field is forwarded unchanged except `decodeTick` (omitted) and `setCanIssue()` (implicit), and that no new DynInst fields are added by Decode. |
+| MM-6 | MM | Cycle-accurate timing tables reference "phase 4" without defining the phases — phase ordering should be defined upfront. | **Yes** — The phase ordering was defined in Section 8.1 but referenced in Section 5.4 timing tables without a forward reference, making the tables hard to interpret when read sequentially. | Added a phase reference note at the beginning of Section 5.4 with a brief summary of all 6 phases and a cross-reference to Section 8.1 for full details. |
+| DS-1 | DS | `Running`/`Idle` state merging — functionally identical states should be merged for hardware simplicity. | **Yes** — C++ code at [decode.cc:609-614](file:///home/cp/gem5/src/cpu/o3/decode.cc#L609-L614) confirms both states call `decodeInsts(tid)` with identical code paths; the only difference is stats tracking. | Already documented in Section 6 state table and Section 12 checklist. No additional change needed — the spec already recommends merging for hardware implementations that don't need per-state cycle counting. |
+| DS-2 | DS | `dr_stall_cause` optional signal clarification — should specify whether mandatory or optional. | **Yes** — The signal is already documented as "Debug / Perf" with "does not affect pipeline control" in Section 4.6. | Already adequately addressed. No change needed — the spec clearly marks it as debug-only and optional. |

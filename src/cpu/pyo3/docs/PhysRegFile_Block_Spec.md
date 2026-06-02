@@ -91,6 +91,20 @@ use `MULTI_BEAT` for wider registers where bus routing area dominates; use
 `DEDICATED_PORT` when wide and scalar accesses are known to issue in the same
 cycle frequently.
 
+**WIDE_REGISTER_MODE decision table:**
+
+| Condition | Recommended Mode | Rationale |
+|-----------|-----------------|-----------|
+| `MaxDataWidth ≤ 256b` | `WIDE_BUS` | Bus width manageable; simplest control logic |
+| `MaxDataWidth > 256b` and wide ops ≤ 10% of dynamic mix | `MULTI_BEAT` | Area-efficient; throughput cost acceptable for infrequent wide ops |
+| `MaxDataWidth > 256b` and wide ops > 10% of dynamic mix | `DEDICATED_PORT` | Avoids scalar port contention for frequent wide accesses |
+| Wide and scalar ops frequently issue same cycle | `DEDICATED_PORT` | Eliminates port contention between wide and scalar paths |
+| `WideBeats > 16` and back-to-back wide deps common | `WIDE_BUS` (if area allows) or `DEDICATED_PORT` | `MULTI_BEAT` latency too high for dependent chains; wide bypass only available in `WIDE_BUS`/`DEDICATED_PORT` |
+
+The 10% threshold is a design guideline, not a hard rule. The actual crossover
+depends on the target frequency, SRAM area budget, and the criticality of
+wide-register latency for the target workload.
+
 Wide register topics are covered across multiple sections of this spec. For
 reference: mode selection and data-transfer semantics (this section); multi-beat
 write interface signals (Section 3.6); multi-beat read interface signals
@@ -284,6 +298,37 @@ data must be explicitly written before it is read. The Scoreboard's all-ready
 reset state (see Phase 2, item 2) relies on Rename to mark destination
 registers as not-ready when they are allocated, preventing the IQ from
 issuing instructions that read unwritten registers.
+
+**Interaction with main pipeline reset:** The PhysRegFile's `rst_n` signal is
+driven by the CPU's global reset. The two-phase reset protocol described
+above must be coordinated with the pipeline-wide reset sequence:
+
+1. **Global reset assertion:** The CPU's global reset drives `rst_n` low.
+   All pipeline stages (Fetch, Decode, Rename, IQ, Execute, Writeback,
+   Commit) enter their reset states simultaneously. The PhysRegFile enters
+   Phase 1 (undefined SRAM state, outputs driven to reset values).
+
+2. **Global reset deassertion:** When `rst_n` is deasserted, the pipeline
+   stages begin their post-reset initialization in a defined order:
+   - PhysRegFile is ready to accept reads and writes immediately (no
+     initialization latency).
+   - FreeList population occurs before Rename is enabled.
+   - Scoreboard initialization (all-ready) occurs before the IQ is enabled.
+   - Architected register state loading occurs before Fetch is enabled.
+   - The CPU's `init_done` signal is asserted only after all blocks have
+     completed their initialization, at which point Fetch begins.
+
+3. **Squash during initialization:** If a squash event occurs during the
+   post-reset initialization sequence (e.g., due to an interrupt), the
+   PhysRegFile is unaffected — it simply accepts whatever writes are
+   presented. The FreeList and Scoreboard must handle the squash
+   coordination.
+
+The PhysRegFile itself has no knowledge of the pipeline reset state machine.
+It is a passive storage element that responds to reads and writes whenever
+`rst_n` is deasserted. The pipeline control logic is responsible for ensuring
+that no reads or writes are presented to the PhysRegFile before the
+appropriate initialization steps have completed.
 
 ---
 
@@ -638,10 +683,32 @@ request is available on `rf_read_data`. The execute stage must not consume
 
 ### 4.2 Write Latency
 
-Writes are **single-cycle**: `rf_write_req_valid` is asserted in cycle N and
-the data is committed to the SRAM by the end of cycle N. The written value is
-available for forwarding/bypass in cycle N+1 (or cycle N if bypass paths are
-combinational).
+Writes are **single-cycle** by default: `rf_write_req_valid` is asserted in
+cycle N and the data is committed to the SRAM by the end of cycle N. The
+written value is available for forwarding/bypass in cycle N+1 (or cycle N if
+bypass paths are combinational).
+
+**Registered write input stage (`RF_WRITE_LATENCY`):** For high-frequency
+designs where the SRAM write path cannot meet timing in a single cycle, a
+registered input stage may be inserted between the write request signals and
+the SRAM write ports. This is controlled by the `RF_WRITE_LATENCY` parameter:
+
+- **`RF_WRITE_LATENCY = 0` (default):** Write data is committed to the SRAM
+  in the same cycle as the request. The Scoreboard is updated in cycle N+1
+  (one cycle after the write request, to allow the SRAM write to complete).
+
+- **`RF_WRITE_LATENCY = 1`:** Write data is registered at the SRAM input and
+  committed in cycle N+1. The Scoreboard is updated in cycle N+2. This adds
+  one cycle of write-to-wakeup latency for all dependent instructions. The
+  bypass path must forward from the registered write data (cycle N+1), not
+  from the request (cycle N).
+
+`RF_WRITE_LATENCY` is independent of `RF_READ_LATENCY`. A design may have
+`RF_READ_LATENCY = 1` and `RF_WRITE_LATENCY = 0`, or both set to 1. The
+bypass logic must account for both parameters: when both are non-zero, the
+bypass comparison uses the registered write data (available after
+`RF_WRITE_LATENCY` cycles) and the registered read data (available after
+`RF_READ_LATENCY` cycles).
 
 ### 4.3 Port Arbitration Timing
 
@@ -813,10 +880,10 @@ Key implications of this interaction:
    a wide-register-producing instruction must be set only after the final
    write beat completes. This is `WideBeats` cycles after the write request
    (the last beat is committed to SRAM at the end of cycle N+WideBeats-1,
-   and the Scoreboard is updated in cycle N+WideBeats). The write path
-   latency is independent of `RF_READ_LATENCY`; if the SRAM write path has
-   a registered input stage (a separate design choice from read latency
-   pipelining), add one cycle to the Scoreboard update timing.
+   and the Scoreboard is updated in cycle N+WideBeats). If
+   `RF_WRITE_LATENCY = 1`, add one cycle to the Scoreboard update timing
+   (the write data is registered at the SRAM input, so the last beat is
+   committed one cycle later; see Section 4.2).
 
 ### 4.8 Multi-Beat Transfer Timing Diagrams
 
@@ -1008,6 +1075,43 @@ CSR file is:
 - Width: `DataWidth` (arch-width, e.g., 64 bits)
 - Written only at commit time (non-speculative)
 - Read by execution units for CSR-reading instructions
+
+**CSR File Interface — Write (Commit → CSR File):**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `cmt_csr_write_valid` | 1 | Commit → CSR | CSR write request valid |
+| `cmt_csr_write_idx` | `log2(NumMiscRegs)` | Commit → CSR | Architectural misc register index to write |
+| `cmt_csr_write_data` | `DataWidth` | Commit → CSR | Data to write |
+
+Writes occur only at commit time via `updateMiscRegs()`
+([commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025)). The
+CSR file is non-speculative — no rollback is needed on squash. Only one CSR
+write per cycle is supported (commit is single-threaded per cycle for misc
+register updates). The write is committed to the CSR SRAM in the same cycle.
+
+**CSR File Interface — Read (Execute → CSR File):**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `csr_read_valid` | 1 | Execute → CSR | CSR read request valid |
+| `csr_read_idx` | `log2(NumMiscRegs)` | Execute → CSR | Architectural misc register index to read |
+| `csr_read_data` | `DataWidth` | CSR → Execute | Read data response |
+| `csr_read_data_valid` | 1 | CSR → Execute | Read data valid (1 cycle after request for registered CSR SRAM) |
+
+Reads occur at execute time via `ThreadContext::readMiscReg()`. The CSR read
+latency is typically 1 cycle (registered SRAM output). The execute unit must
+account for this latency when scheduling CSR-reading instructions. For
+ISAs where misc register reads are rare (e.g., ARM system registers), the
+read port may be shared with other CSR access mechanisms.
+
+**ISA-specific considerations:** Some ISAs (e.g., ARM) have non-serializing
+misc registers that can be read speculatively and need Scoreboard tracking.
+For these registers, the Scoreboard must include the misc register flat index
+range (see Section 5.4) and the CSR read must update the Scoreboard on
+completion. For ISAs where all misc register reads are serializing (e.g.,
+x86 `WRMSR`/`RDMSR`), Scoreboard tracking is not needed — the pipeline
+serializes around the CSR access.
 
 ### 5.4 Flat Index Offset Table
 
@@ -1405,6 +1509,7 @@ back-to-back wide register dependencies.
 | `MaxSrcRegs` | Max source operands per instruction | 3–4 | ISA-specific |
 | `WritebackWidth` | Max simultaneous writes | 2–4 | Top-level spec |
 | `RF_READ_LATENCY` | Read latency in cycles | 0, 1, or 2 | Design choice (Section 4.1) |
+| `RF_WRITE_LATENCY` | Write latency in cycles (0=same-cycle commit, 1=registered input) | 0 or 1 | Design choice (Section 4.2) |
 | `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3) |
 | `WideBeats` | Beats per wide register (if multi-beat) | `ceil(MaxDataWidth / DataWidth)` | Derived |
 
@@ -1515,6 +1620,28 @@ register class and the target reliability level:
   `rf_ecc_uncorrectable`, which triggers a machine check or pipeline flush.
   Write paths compute and store ECC check bits alongside data.
 
+- **ECC error handling during multi-beat transfers:** When an uncorrectable
+  ECC error is detected during a multi-beat read transfer:
+  1. The current beat's data is returned with the error indication — the
+     PhysRegFile does not suppress the beat.
+  2. `rf_ecc_uncorrectable` is asserted in the cycle where the error is
+     detected (coincident with the errored beat on `rf_read_wide_data`).
+  3. The multi-beat transfer continues to completion — the PhysRegFile
+     delivers all remaining beats so the execute unit receives the full
+     register (with corrupted data in the errored beat). Aborting the
+     transfer mid-stream would leave the execute unit's staging buffer in
+     an inconsistent state.
+  4. The execute unit must discard the assembled wide register value and
+     handle the error (typically via a machine check exception).
+  5. The sub-file read port is released per the normal lock protocol
+     (Section 4.5).
+
+  For multi-beat writes, ECC is computed and stored per beat as it arrives.
+  An ECC error on a write would indicate a failure in the write data path
+  or the SRAM itself — this is detected on a subsequent read, not during
+  the write. The write path does not perform ECC checking on incoming data
+  (the data is assumed correct from the writeback stage).
+
 gem5 does not model ECC in the register file — all data is assumed correct.
 A hardware implementation must choose a protection scheme appropriate to the
 target process node's SRAM soft-error rate.
@@ -1559,6 +1686,29 @@ for manufacturing test of the PhysRegFile SRAM arrays:
   normal read/write address and data signals. A `bist_mode` signal
   (asserted by the CPU test controller) multiplexes between functional and
   test access. All functional interface signals are ignored during BIST mode.
+
+**BIST interface signals:**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `bist_mode` | 1 | CPU Test Controller → PhysRegFile | BIST mode enable (active-high); multiplexes functional vs. test access |
+| `bist_addr` | `max(log2(NumPhysRegs[class]))` | MBIST Controller → PhysRegFile | SRAM row address for BIST access |
+| `bist_wdata` | `DataWidth` | MBIST Controller → PhysRegFile | Write data for BIST access |
+| `bist_rdata` | `DataWidth` | PhysRegFile → MBIST Controller | Read data for BIST access |
+| `bist_we` | 1 | MBIST Controller → PhysRegFile | Write enable for BIST access |
+| `bist_re` | 1 | MBIST Controller → PhysRegFile | Read enable for BIST access |
+| `bist_done` | 1 | PhysRegFile → CPU Test Controller | BIST sequence complete per sub-file |
+| `bist_fail` | 1 | PhysRegFile → CPU Test Controller | BIST failure detected (per sub-file, OR-reduced) |
+
+When `bist_mode` is asserted, all functional interface signals
+(`rf_read_req_valid`, `rf_write_req_valid`, etc.) are ignored and the
+PhysRegFile responds only to BIST signals. Each sub-file has its own BIST
+access port; the `bist_addr`, `bist_wdata`, `bist_rdata`, `bist_we`, and
+`bist_re` signals are multiplexed across sub-files by the MBIST controller
+(only one sub-file is tested at a time). For `MULTI_BEAT` mode, each
+byte-slice sub-SRAM is tested independently. The `bist_done` and `bist_fail`
+signals are per-sub-file; an external OR reduction produces a global
+pass/fail indication.
 
 - **Scan chains:** The PhysRegFile's bypass MUX comparators, output
   registers, and control logic should be included in the design's scan chain
@@ -2036,3 +2186,131 @@ it explicitly.
 **Change:** Added "Default recommendation" paragraph in Section 3.5,
 recommending IQ-level prevention (strategy 1) as primary, supplemented by
 writeback-level detection (strategy 2) as a safety net, with rationale.
+
+### Round 3 Review Issues (GLM / MM)
+
+#### PRF-R3-M1 (MINOR): No write latency parameter
+
+**Issue:** (GLM) Writes specified as single-cycle but registered input stage
+is a "separate design choice." Should be formalized as a parameter.
+
+**C++ Validation:** In gem5, `setReg()` is a direct array write
+([regfile.hh:263-293](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L263-L293))
+with no latency parameter. Read and write paths are independent. The
+registered write input stage is a hardware-only concern.
+
+**Validated:** Yes. Formalizing as a parameter improves clarity for
+hardware implementations that need registered write inputs.
+
+**Change:** Added `RF_WRITE_LATENCY` parameter (0 or 1) to Section 4.2,
+with detailed description of behavior for each value, Scoreboard timing
+implications, and bypass path interaction. Added `RF_WRITE_LATENCY` to the
+Design Parameters table (Section 7). Updated Section 4.7 point 3 to
+reference `RF_WRITE_LATENCY` instead of "separate design choice."
+
+#### PRF-R3-M2 (MINOR): ECC error handling during multi-beat transfers undefined
+
+**Issue:** (GLM) Uncorrectable error mid-transfer behavior undefined. The
+spec discusses ECC in Section 9.1 but does not address what happens when an
+uncorrectable ECC error is detected during a multi-beat read or write
+transfer.
+
+**C++ Validation:** gem5 does not model ECC — all data is assumed correct.
+Error handling during multi-beat transfers is a hardware-only concern.
+
+**Validated:** Yes. The spec should define behavior for this edge case to
+ensure deterministic hardware behavior.
+
+**Change:** Added "ECC error handling during multi-beat transfers" paragraph
+to Section 9.1, specifying: (1) errored beat data is returned (not
+suppressed), (2) `rf_ecc_uncorrectable` is asserted coincident with the
+errored beat, (3) the multi-beat transfer continues to completion to avoid
+leaving the execute unit's staging buffer in an inconsistent state, (4) the
+execute unit discards the assembled value and handles the error, (5) the
+sub-file read port is released per normal protocol. For writes, ECC is
+computed and stored per beat; errors are detected on subsequent reads, not
+during writes.
+
+#### PRF-R3-M3 (MINOR): No formal BIST mode interface in signal tables
+
+**Issue:** (GLM) The `bist_mode` signal is mentioned in Section 9.3 but not
+included in the interface signal tables. A formal BIST interface definition
+is needed for hardware implementation.
+
+**C++ Validation:** gem5 does not model BIST or DFT. BIST interface signals
+are a hardware-only concern.
+
+**Validated:** Yes. The BIST interface should be formally defined in the
+spec for DFT completeness.
+
+**Change:** Added "BIST interface signals" table to Section 9.3, defining:
+`bist_mode`, `bist_addr`, `bist_wdata`, `bist_rdata`, `bist_we`, `bist_re`,
+`bist_done`, `bist_fail`. Added description of BIST mode behavior (functional
+signals ignored, per-sub-file multiplexing, per-sub-file pass/fail
+indication).
+
+#### PRF-R3-M4 (MINOR): WIDE_REGISTER_MODE selection logic not explicit enough
+
+**Issue:** (MM) The `WIDE_REGISTER_MODE` selection logic (when to use which
+mode) could be more explicit. The spec provides prose guidance but lacks a
+structured decision table.
+
+**C++ Validation:** No wide register mode concept in gem5 — wide registers
+are accessed atomically via `memcpy` or pointer dereference. Mode selection
+is a hardware-only design choice.
+
+**Validated:** Yes. A decision table provides clearer guidance for hardware
+architects.
+
+**Change:** Added "WIDE_REGISTER_MODE decision table" to Section 2.3, with
+five condition/mode/rationale rows covering: small MaxDataWidth (WIDE_BUS),
+infrequent wide ops (MULTI_BEAT), frequent wide ops (DEDICATED_PORT),
+same-cycle wide+scalar contention (DEDICATED_PORT), and high WideBeats with
+back-to-back deps (WIDE_BUS or DEDICATED_PORT). Added note about the 10%
+dynamic mix threshold being a design guideline.
+
+#### PRF-R3-M5 (MINOR): CSR file interface to Commit not fully described
+
+**Issue:** (MM) The CSR file's interface to Commit is not fully described.
+Section 5.3 mentions the CSR file but does not define its interface signals.
+
+**C++ Validation:** Misc register data lives in the `ThreadContext`
+([regfile.hh:102-103](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L102-L103)
+shows no `RegFile` for misc). Writes go through `ThreadContext::setMiscReg()`
+at commit time ([commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025)).
+Reads go through `ThreadContext::readMiscReg()` at execute time. These map
+to hardware CSR file interface signals.
+
+**Validated:** Yes. The CSR file interface signals should be defined in the
+spec for hardware implementation completeness.
+
+**Change:** Added "CSR File Interface — Write (Commit → CSR File)" signal
+table to Section 5.3, defining: `cmt_csr_write_valid`, `cmt_csr_write_idx`,
+`cmt_csr_write_data`. Added "CSR File Interface — Read (Execute → CSR File)"
+signal table, defining: `csr_read_valid`, `csr_read_idx`, `csr_read_data`,
+`csr_read_data_valid`. Added description of write/read behavior, latency,
+and ISA-specific considerations (serializing vs. non-serializing misc
+registers, Scoreboard tracking).
+
+#### PRF-R3-M6 (MINOR): PhysRegFile reset interaction with main pipeline reset not detailed
+
+**Issue:** (MM) The interaction between PhysRegFile reset and the main
+pipeline reset is not detailed. Section 2.6 describes the PhysRegFile's own
+reset protocol but does not describe how it coordinates with the pipeline-wide
+reset sequence.
+
+**C++ Validation:** gem5's reset is handled by the simulation framework, not
+by the PhysRegFile class. Pipeline reset coordination is a hardware-only
+concern.
+
+**Validated:** Yes. Cross-block reset coordination is needed for correct
+hardware initialization sequencing.
+
+**Change:** Added "Interaction with main pipeline reset" paragraph to
+Section 2.6, describing: (1) global reset assertion drives `rst_n` low
+simultaneously for all pipeline stages, (2) post-reset initialization
+ordering (PhysRegFile ready immediately, FreeList before Rename, Scoreboard
+before IQ, arch state before Fetch, `init_done` gates Fetch), (3) squash
+during initialization is handled by FreeList/Scoreboard, PhysRegFile is
+unaffected. Noted that the PhysRegFile is a passive storage element with no
+knowledge of the pipeline reset state machine.

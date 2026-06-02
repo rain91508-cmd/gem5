@@ -344,6 +344,17 @@ full issue→execute→writeback pipeline.
 The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 (`fromIssue` wire at offset `-issueToExecuteDelay`) and processes them:
 
+> **Architectural role:** The Execute sub-stage is a **controller/orchestrator**,
+> not a datapath block. It does not contain arithmetic logic or data paths — the
+> actual computation happens in: (1) `inst->execute()` which invokes the ISA
+> executor (a separate functional unit in hardware), (2) the LSQ for memory
+> operations, and (3) the FUPool's dedicated functional units for multi-cycle
+> operations. The Execute stage's role is to route each instruction to the
+> correct execution target, handle faults and predicates, detect mispredicts and
+> violations, and place completed instructions into the writeback pipeline
+> register. A hardware implementation should treat Execute as a dispatch mux and
+> result-collection network, not as a monolithic execution unit.
+
 **Non-memory instructions:**
 - `inst->execute()` is called (reads source registers, performs the operation,
   writes the result to the destination register — all within a single function
@@ -974,6 +985,102 @@ re-enter execution via `scheduleReadyInsts()` (except Defer, which re-enters
 `executeInsts()` directly). See IQ block spec Section 2.5 for the IQ-internal
 ready list management and dependency tracking.
 
+#### 2.8.3 Memory Replay State Diagram
+
+The following state diagram shows the transitions between memory instruction
+states within the IQ. All states are IQ-internal; the IEW observes state
+transitions only through the signals listed in Section 2.8.2.
+
+```
+                        ┌─────────────────────────────────────────────┐
+                        │                                             │
+                        v                                             │
+                  ┌───────────┐                                      │
+                  │  Ready    │◄─────────────────────────────────────┤
+                  │ (eligible │                                      │
+                  │  for      │◄─────┐              ┌──────────┐    │
+                  │  select)  │      │              │ Blocked  │    │
+                  └─────┬─────┘      │              │(cache    │    │
+                        │            │              │ blocked) │    │
+                   issue &          │              └────┬─────┘    │
+                   execute          │  cacheUnblocked() │          │
+                        │            │     (from D-cache │          │
+                        v            │      retry cb)   │          │
+                  ┌───────────┐      │                   │          │
+            ┌────►│ Executing │      │                   │          │
+            │     │ (in       │      │                   │          │
+            │     │  execute- │      │                   │          │
+            │     │  Insts()) │      │                   │          │
+            │     └─────┬─────┘      │                   │          │
+            │           │            │                   │          │
+            │     ┌─────┴────────────┴───────────────────┘          │
+            │     │      Failure paths from executeInsts()          │
+            │     │                                                 │
+            │     ├── Partial forwarding / strictly-ordered load    │
+            │     │   not at commit head                            │
+            │     │         │                                       │
+            │     │         v                                       │
+            │     │   ┌────────────┐   store completes /           │
+            │     │   │Rescheduled │───strictly-ordered load───────┘
+            │     │   │ (waiting   │   cleared at commit
+            │     │   │  for      │        │            (replayMemInst)
+            │     │   │  replay)  │◄───────┘
+            │     │   └────────────┘
+            │     │
+            │     ├── D-cache NAK, cache NOT blocked
+            │     │         │
+            │     │         v
+            │     │   ┌────────────┐
+            │     │   │ Retry      │───next cycle───► Ready
+            │     │   │ (pending   │   (scheduleReadyInsts)
+            │     │   │  re-issue) │
+            │     │   └────────────┘
+            │     │
+            │     ├── D-cache NAK, cache IS blocked
+            │     │         │
+            │     │         v
+            │     │   ┌────────────┐   cacheUnblocked()───► Ready
+            │     │   │ Blocked    │   (iq_blocked_mem_valid)
+            │     │   │ (waiting   │
+            │     │   │  for cache)│
+            │     │   └────────────┘
+            │     │
+            │     └── Translation delayed (page walk in progress)
+            │               │
+            │               v
+            │         ┌────────────┐   translation complete──► Ready
+            │         │ Deferred   │   (iq_deferred_mem_valid)
+            │         │ (waiting   │       │
+            │         │  for TLB)  │◄──────┘
+            │         └────────────┘  (re-enters executeInsts()
+            │                          at deferral point, NOT via
+            │                          scheduleReadyInsts)
+            │
+            └── Success: load data received / store addr computed
+                  │
+                  v
+            ┌───────────┐
+            │ Completed │──► writebackInsts() ──► Ready (woken dependents)
+            │ (executed)│
+            └───────────┘
+```
+
+**State transition summary:**
+
+| From State | To State | Trigger | Re-entry Mechanism |
+|-----------|----------|---------|-------------------|
+| Ready | Executing | IQ selects and issues instruction | `scheduleReadyInsts()` → `iq_to_exec` |
+| Executing | Completed | Successful execution (ALU/CTRL) or load D-cache response | `instToCommit()` → `writebackInsts()` |
+| Executing | Rescheduled | Partial forwarding or strictly-ordered load not at commit head | `rescheduleMemInst()` — waits for `replayMemInst()` |
+| Executing | Retry | D-cache NAK, cache not blocked | `retryMemInst()` — re-enters Ready next cycle |
+| Executing | Blocked | D-cache NAK, cache is blocked | `blockMemInst()` — waits for `cacheUnblocked()` |
+| Executing | Deferred | `isTranslationDelayed() && fault == NoFault` | `deferMemInst()` — waits for TLB fill |
+| Rescheduled | Ready | `replayMemInst()` called (store completes or commit clears strictly-ordered load) | `scheduleReadyInsts()` |
+| Retry | Ready | Next cycle (automatic) | `scheduleReadyInsts()` |
+| Blocked | Ready | `cacheUnblocked()` (D-cache retry callback) | `scheduleReadyInsts()` via `iq_blocked_mem_valid` |
+| Deferred | Ready | Translation completes (TLB fill) | Re-enters `executeInsts()` directly via `iq_deferred_mem_valid` |
+| Completed | (terminal) | Instruction processed by writeback | Dependents woken via `wakeDependents()` |
+
 ### 2.9 Non-Speculative Instruction Scheduling
 
 Non-speculative instructions (atomics, store conditionals, barriers,
@@ -1025,6 +1132,65 @@ When a squash signal arrives via the backward bus (`bc_iew_squash[tid]`):
 > takes precedence over branch mispredict (`<` comparison) at the same seqNum.
 > This priority is applied in both `squashDueToBranch()` and
 > `squashDueToMemOrder()` at [iew.cc:496-519](file:///home/cp/gem5/src/cpu/o3/iew.cc#L496-L519).
+
+#### 2.10.1 Squash Fan-Out Timing
+
+When a squash is triggered (either IEW-originated via `squashDueToBranch()` /
+`squashDueToMemOrder()`, or Commit-originated via `bc_iew_squash[tid]`), the
+squash signal fans out to multiple structures within the same cycle. The
+following diagram shows the complete fan-out and its timing:
+
+```
+Squash Source                    Fan-Out Targets                     Timing
+─────────────                    ──────────────                      ──────
+
+IEW-originated squash:
+  squashDueToBranch() ──┐
+  squashDueToMemOrder()─┤
+                        │    ┌─► iew_to_commit (ic_squash) ──► Commit  [1 cycle registered]
+                        ├───┤
+                        │    └─► (Commit re-drives on backward bus ──► BAC/Fetch)  [+1 cycle]
+                        │
+                        │    ┌─► instQueue.squash(tid) ──► IQ invalidate   [combinational]
+                        │    │                              └─► FUPool eager-free  [combinational, via IQ]
+                        │    │
+Commit-originated squash:│    ├─► ldstQueue.squash(doneSeqNum, tid) ──► LSQ invalidate  [combinational]
+  bc_iew_squash[tid] ───┤    │
+                        │    ├─► skidBuffer[tid] clear ──► drain + count  [combinational]
+                        │    │
+                        │    ├─► emptyRenameInsts(tid) ──► drain Rename inputs  [combinational]
+                        │    │
+                        │    └─► toRename->iewUnblock[tid] = true ──► Rename  [combinational]
+                        │         (if dispatch was Blocked/Unblocking)
+
+Ongoing robSquashing phase:
+  bc_iew_rob_squashing[tid] ──► dispatchStatus = Squashing  [combinational]
+                                emptyRenameInsts(tid) each cycle  [combinational]
+                                (Execute/Writeback NOT gated — squashed insts
+                                 handled individually via isSquashed() checks)
+```
+
+**Key timing observations:**
+
+| Fan-Out Target | Latency from Squash Detection | Signal Path |
+|---------------|-------------------------------|-------------|
+| IQ invalidation | Same cycle (combinational) | `instQueue.squash(tid)` ([iew.cc:443](file:///home/cp/gem5/src/cpu/o3/iew.cc#L443)) |
+| FUPool eager-free | Same cycle (combinational, via IQ) | `instQueue.squash()` internally frees busy FUs for squashed thread |
+| LSQ invalidation | Same cycle (combinational) | `ldstQueue.squash(doneSeqNum, tid)` ([iew.cc:446](file:///home/cp/gem5/src/cpu/o3/iew.cc#L446)) |
+| Skid buffer clear | Same cycle (combinational) | `skidBuffer[tid]` drain loop ([iew.cc:455-467](file:///home/cp/gem5/src/cpu/o3/iew.cc#L455-L467)) |
+| Rename drain | Same cycle (combinational) | `emptyRenameInsts(tid)` ([iew.cc:469](file:///home/cp/gem5/src/cpu/o3/iew.cc#L469)) |
+| Rename unblock | Same cycle (combinational) | `toRename->iewUnblock[tid]` ([iew.cc:732](file:///home/cp/gem5/src/cpu/o3/iew.cc#L732)) |
+| Commit (IEW-originated) | 1 cycle (registered) | `iew_to_commit` (`ic_squash`) |
+| BAC/Fetch (IEW-originated) | 2 cycles (two-hop registered) | IEW→Commit→BAC; reducible to 1 cycle with combinational backward bus |
+
+> **FUPool squash fan-out detail:** The IQ's `squash(tid)` method
+> ([inst_queue.cc](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc))
+> iterates over all IQ entries for the squashed thread and marks them invalid.
+> For any entry that had an FU allocated (busy FU with a pending
+> `FUCompletion` event), the IQ cancels the completion event and frees the FU.
+> This is the eager-free squash policy described in Section 3.7. The FUPool
+> does not receive a separate squash signal from IEW — all FU cleanup is
+> mediated through the IQ.
 
 ### 2.11 SerializeAfter Handling (`bc_serialize_after_active`)
 
@@ -1183,8 +1349,8 @@ Signal source is indicated in the "gem5 Origin" column.
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Registered (arrives `commitToIEWDelay` cycles after Commit output) | Non-speculative instruction scheduling trigger | `CommitComm.nonSpecSeqNum` |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Registered | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Registered | Strictly ordered flag | `CommitComm.strictlyOrdered` |
-| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IQ occupancy count (for Fetch/SMT policy) | `IewComm.iqCount` |
-| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | LSQ occupancy count (for Fetch/SMT policy) | `IewComm.ldstqCount` |
+| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IQ occupancy count (for Fetch/SMT policy). Sourced from `instQueue.getCount(tid)` ([iew.cc:1517](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1517)). | `IewComm.iqCount` |
+| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | LSQ occupancy count (for Fetch/SMT policy). **Signal origin:** `ldstQueue.getCount(tid)` ([iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) — the LSQ's internal occupancy counter, written into `IewComm` for Fetch consumption. Although this signal appears on the IEW→Fetch output, the data source is the LSQ, not IEW-internal state. | `IewComm.ldstqCount` |
 | `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of instructions dispatched this cycle (for Rename's `instsInProgress` tracking — see [rename.cc:469](file:///home/cp/gem5/src/cpu/o3/rename.cc#L469)) | `IewComm.dispatched` |
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of loads dispatched to LQ this cycle (for Rename's `loadsInProgress` tracking — see [rename.cc:470](file:///home/cp/gem5/src/cpu/o3/rename.cc#L470)) | `IewComm.dispatchedToLQ` |
 | `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of stores dispatched to SQ this cycle (for Rename's `storesInProgress` tracking — see [rename.cc:471](file:///home/cp/gem5/src/cpu/o3/rename.cc#L471)) | `IewComm.dispatchedToSQ` |
@@ -2055,3 +2221,26 @@ This section documents the review issues that were validated against the C++ sou
 | **Kimi-R2-1**: One-shot signal inconsistency — `fetchRedirect` stated as never explicitly cleared, but gem5 clears it at cycle start. | **Already fixed.** This was addressed in the CP review (CP-M1). The current spec correctly states that `fetchRedirect[tid]` is "explicitly cleared to `false` at the start of `executeInsts()` every cycle" with code reference to iew.cc:1144. | No change. |
 | **Kimi-R2-2**: Incomplete cross-references in some sections. | **Partially validated.** Several sections reference concepts from other block specs without explicit cross-references: Section 2.3.7 (async load writeback) mentions `LdWritebackEvent` without referencing the LSQ block spec; Section 2.7 (store writeback) mentions TSO constraints without referencing the LSQ block spec; Section 2.8 (memory replay) mentions IQ ready list management without referencing the IQ block spec. | Added cross-references: LSQ block spec Section 2.4 for `LdWritebackEvent` lifecycle (Section 2.3.7), LSQ block spec Section 2.6 for store writeback state machine (Section 2.7), IQ block spec Section 2.5 for ready list management (Section 2.8). |
 | **Kimi-R2-3**: `rf_write_reg_class` role not fully detailed — description only says "for multi-class RF dispatch" without explaining what this means or why it's needed. | **Validated.** The `rf_write_reg_class` signal description in Section 3.10 was too terse ("for multi-class RF dispatch"). In hardware, the PhysRegFile is partitioned into class-specific sub-files (integer, floating-point, vector), and `rf_write_reg_class` routes each write to the correct sub-file's write port. Without this explanation, a hardware implementer would not understand the signal's purpose. | Expanded the `rf_write_reg_class` description in Section 3.10 to explain: (1) the register class examples (IntReg, FloatReg, VecReg), (2) the PhysRegFile sub-file partitioning, (3) how the field routes writes to the correct sub-file port, (4) the cross-bar avoidance benefit, and (5) a cross-reference to PhysRegFile block spec Section 3.5. |
+
+### Round 3 Review Issues (DS / GLM / Kimi / MM)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **DS-R3-1**: Writeback overflow handling under multi-cycle FU completions — FIFO ordering may delay critical-path instructions. | **Already addressed.** Section 2.4.3 already documents the writeback arbitration policy (FIFO in gem5) and notes age-based arbitration as a design enhancement. The `instToCommit()` overflow mechanism with `wbCycle`/`wbNumInst` counters is fully documented. | No change. |
+| **DS-R3-2**: Async writeback port conflict resolution — atomicity requirement non-trivial when multiple D-cache responses arrive in the same cycle. | **Already addressed.** Section 2.3.7 already documents the async writeback port conflict, including the `wbNumInst` three-reset-point mechanism and the requirement for atomic slot allocation or serialization across async events. | No change. |
+| **DS-R3-3**: PhysRegFile write port contention for multi-destination instructions. | **Already addressed.** Section 2.4.4 already documents write port contention for multi-destination instructions and the `instToCommit()` overflow mechanism for handling it. | No change. |
+| **GLM-R3-S1**: `ic_next_pc` semantics ambiguous — is it the redirect target (correct PC) or the mispredicted PC? Per-squash-type semantics differ. | **Already addressed.** Section 3.3 already defines `ic_next_pc` as the "Redirect target" with detailed per-squash-type semantics and code reference to `advancePC()` at [iew.cc:485-486](file:///home/cp/gem5/src/cpu/o3/iew.cc#L485-L486). | No change. |
+| **GLM-R3-S2**: HTM support omitted — no guidance for HTM-targeting implementations. | **Already addressed.** Section 2.1 already marks HTM as explicitly out of scope with a detailed blockquote listing what is out of scope and what is noted for completeness. | No change. |
+| **GLM-R3-S3**: TLB shootdown/ASID invalidation — no interface signals defined for stale translation handling. | **Already addressed.** Section 2.12 already documents TLB shootdown/ASID invalidation handling, including the deferred translation path and requirements for hardware implementations. | No change. |
+| **GLM-R3-S4**: SerializeAfter timing window — gap between `bc_serialize_after_active` assertion and IQ gating. | **Already addressed.** Section 2.11 already documents the "Known timing window" with detailed explanation of the gap and mitigation options. | No change. |
+| **GLM-R3-S5**: Writeback arbitration — gem5 uses FIFO; no age-based arbitration specified. | **Already addressed.** Section 2.4.3 already documents the FIFO arbitration policy and notes age-based arbitration as a design enhancement. | No change. |
+| **GLM-R3-D1**: `exeStatus` never enters `Squashing` despite C++ enum having that value. | **Already addressed.** Section 5.2 already documents that `exeStatus` is only ever `Running` or `Idle`, and that the `Squashing` value is never assigned. | No change. |
+| **GLM-R3-D2**: `wbStatus` is dead code. | **Already addressed.** Section 5.3 already documents `wbStatus` as dead code. | No change. |
+| **MM-R3-1**: IEW is a super-block — hardware teams may prefer decomposition into parent IEW with IQ and LSQ as child blocks. | **Not a spec defect.** The spec organizes content by sub-stage (Dispatch, Issue, Execute, Writeback) with clear section boundaries. Decomposition into separate block specs for IQ and LSQ is a documentation structure decision, not a correctness issue. The IQ and LSQ already have their own dedicated block specs. | No change. |
+| **MM-R3-2**: Execute stage is a thin orchestrator — spec should emphasize the datapath view that IEW is essentially a controller, not a datapath block. | **Validated.** The Execute stage's `executeInsts()` is indeed a thin orchestrator that routes instructions to execution targets (ISA executor, LSQ, FUPool). The spec did not explicitly state this architectural role, which could mislead hardware implementers into designing a monolithic execution unit. | Added **architectural role note** to Section 2.3.3 (Execute Stage) explicitly stating that Execute is a controller/orchestrator, not a datapath block, and listing the three actual computation targets. |
+| **MM-R3-3**: Squash fan-out to Rename, IQ, LSQ, and FUPool should be described explicitly in timing diagrams. | **Validated.** Section 2.10 described squash handling steps but did not show the complete fan-out with timing. The C++ code confirms that `IEW::squash()` fans out to: IQ (`instQueue.squash(tid)` at [iew.cc:443](file:///home/cp/gem5/src/cpu/o3/iew.cc#L443)), LSQ (`ldstQueue.squash()` at [iew.cc:446](file:///home/cp/gem5/src/cpu/o3/iew.cc#L446)), skid buffer clear, Rename drain/unblock, and FUPool (via IQ's eager-free). The fan-out to FUPool is mediated through the IQ, not a direct IEW→FUPool signal. | Added new Section **2.10.1 (Squash Fan-Out Timing)** with: (1) ASCII diagram showing complete fan-out from both IEW-originated and Commit-originated squashes, (2) timing table listing each fan-out target with latency and C++ code reference, (3) note on FUPool squash fan-out detail explaining IQ mediation. |
+| **MM-R3-4**: Memory replay paths described as separate IQ methods but could benefit from a state diagram showing the four-way memory-failure path more clearly. | **Validated.** Section 2.8 describes the five memory replay/retry paths in prose and tables, but lacks a visual state diagram. The C++ code confirms the state transitions: Executing → Rescheduled/Retry/Blocked/Deferred on failure, each with distinct re-entry mechanisms. A state diagram makes the transitions and convergence points clearer for hardware implementers. | Added new Section **2.8.3 (Memory Replay State Diagram)** with: (1) ASCII state diagram showing all states (Ready, Executing, Rescheduled, Retry, Blocked, Deferred, Completed) and transitions, (2) state transition summary table with From/To/Trigger/Re-entry columns. |
+| **MM-R3-5**: `recordProducer()` for NOPs is an exception — hardware could simplify by always performing producer-registration in IQ insert. | **Not a spec defect.** The spec correctly documents the NOP bypass semantics in Section 2.1, including the fact that `recordProducer()` is effectively a no-op for NOPs. The suggestion to always perform producer-registration and skip only for NOPs is a valid hardware design simplification but does not represent a spec inaccuracy or gap. | No change. |
+| **MM-R3-6**: IEW spec doesn't enumerate IQ's `deferred_mem`/`blocked_mem` signals in its own Interface Interactions table, but top-level spec does. | **Already addressed.** Section 3.6 (IQ → IEW Interface) already lists `iq_deferred_mem_valid`, `iq_deferred_mem_inst`, `iq_blocked_mem_valid`, and `iq_blocked_mem_inst`. | No change. |
+| **MM-R3-7**: `bc_ldstq_count[tid]` sourced from LSQ but written into `IewComm` for Fetch — signal origin should be explicitly attributed. | **Validated.** The C++ code at [iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518) shows `toFetch->iewInfo[tid].ldstqCount = ldstQueue.getCount(tid)`. The signal originates from the LSQ's occupancy counter, not IEW-internal state. The spec's Section 3.4 listed `bc_ldstq_count` without attributing the data source, which could mislead implementers about the signal's origin. | Updated `bc_ldstq_count` and `bc_iq_count` descriptions in Section 3.4 to explicitly attribute signal origins (`ldstQueue.getCount(tid)` and `instQueue.getCount(tid)`) with code references. |
+| **Kimi-R3-1**: Spec was reviewed in prior sessions and found adequate. | **Confirmed.** The Kimi review gave an APPROVED verdict with no specific issues. | No change. |

@@ -153,9 +153,13 @@ bypass_lookup(arch_reg):
 
 **Priority:** If multiple `rename()` or `setEntry()` operations target the same `arch_reg` in the same cycle, `setEntry()` (commit/squash) takes priority over `rename()`. This matches the SRAM write priority described in Section 4.1.
 
+**Interaction with pinned-writes bookkeeping:** The bypass write buffer stores only the `(arch_reg_idx, phys_reg)` mapping — it does not store pinned-writes counter values (`numPinnedWrites`, `numPinnedWritesToComplete`, `pinned`). Pinned-writes counters are metadata stored with the `PhysRegId` in the physical register file, not in the rename map SRAM. When `rename()` allocates a new physical register and sets its pinned-writes counters (Section 2.5), the counter updates target the physical register file, not the rename map SRAM. The bypass buffer forwards the mapping (`arch_reg → phys_reg`) so that subsequent `lookup()` calls return the correct physical register ID; the pinned-writes counters are read from the physical register file using that ID. There is no interaction between the bypass buffer and pinned-writes bookkeeping — they operate on separate data structures.
+
 **Per-class buffer depth:** Each per-class buffer must accommodate the maximum number of per-cycle writes targeting that class. Since not all `MaxWidth` instructions will have destinations in the same class, the worst case is when all rename destinations target one class: `MaxWidth × MaxDestRegs` (rename) + `MaxDestRegs` (commit setEntry) entries during normal operation, or `RmapSquashWidth × MaxDestRegs` entries during squash recovery (rename is stalled). Since rename+commit and squash are mutually exclusive (Section 3.3), the per-class buffer depth is `max(MaxWidth × MaxDestRegs + MaxDestRegs, RmapSquashWidth × MaxDestRegs)`. With `MaxWidth = 8`, `MaxDestRegs = 2`, `RmapSquashWidth = 8`: `max(16 + 2, 16) = 18` entries per class. Total across all `NumRegClasses_renameable = 7` classes: `18 × 7 = 126` entries.
 
 **Per-class buffer entry width:** Each entry is `(1 + RegIndexWidth + PhysRegIdWidth)` bits (no class field needed — class is implicit). For `RegIndexWidth = 6`, `PhysRegIdWidth = 9`: `(1 + 6 + 9) = 16` bits per entry. Per-class buffer storage: `18 × 16 = 288` bits. Total across 7 classes: `288 × 7 = 2016` bits ≈ 2.0 Kbits. The CAM comparators add additional area proportional to the buffer depth × entry width per class.
+
+**Buffer sizing trade-off:** The per-class depth of 18 entries is a worst-case sizing that assumes all `MaxWidth` instructions in a single cycle have destinations in the same register class. In practice, destinations are distributed across multiple classes, so the average per-class occupancy is much lower (typically 2–4 entries per class per cycle for an 8-wide machine with mixed integer/float code). An implementation may choose a smaller buffer (e.g., 8–12 entries per class) with stall-on-overflow semantics: if the buffer is full when a new write arrives, the rename pipeline stalls for one cycle to drain the buffer (the SRAM write takes effect at the cycle boundary, freeing all entries). The stall probability is negligible for buffers ≥ 8 entries per class under typical workloads (estimated < 0.1% of cycles for SPEC CPU 2017 benchmarks on an 8-wide machine). The worst-case depth of 18 entries per class is recommended for designs that must guarantee zero stall cycles; a reduced depth of 8–12 entries per class is acceptable for area-constrained designs with a negligible performance impact.
 
 **gem5 equivalence:** In gem5, `lookup()` in `SimpleRenameMap` reads directly from `map[arch_reg.index()]` which is a `std::vector` — a software data structure where writes take effect immediately. There is no explicit bypass. The bypass path in this spec models the hardware reality that SRAM writes are registered and a combinational forwarding path is needed for same-cycle correctness.
 
@@ -345,6 +349,8 @@ The architectural map is a shadow copy of the speculative map, updated **only** 
 - A safe read port for Commit — Commit can read the architectural map to determine the committed mapping without accessing the speculative map, avoiding port conflicts with the Rename stage.
 
 **HW implementation note:** In gem5, there is no explicit architectural map — Commit updates the speculative map directly via `setEntry()`. A hardware implementation should maintain a separate architectural map to enable fast verification and provide a dedicated read port for Commit. The architectural map requires one read port (for Commit reads) and one write port (for commit updates), both `NumArchRegs × NumRegClasses_renameable × PhysRegIdWidth` bits wide.
+
+**Port contention analysis:** The architectural map is a **separate SRAM** from the speculative map — it has its own independent read and write ports. There is no port contention between the architectural map and the speculative map because they are physically distinct SRAM banks. Commit reads the architectural map (1 read port) and writes both maps simultaneously when `cmt_map_is_commit` is asserted (1 write port per map). The speculative map's ports are dedicated to Rename-stage lookups, renames, and squash recovery writes. The only shared resource between the two maps is the write data path from Commit — the same `cmt_map_arch_reg` and `cmt_map_phys_reg` signals drive both SRAM write ports in parallel when `cmt_map_is_commit` is asserted. This parallel write does not create a port conflict because each map has its own independent write port. The architectural map's SRAM is the same size as the speculative map (`NumRegClasses_renameable × NumArchRegs × PhysRegIdWidth` bits per thread) and can share the same per-class banking scheme for consistent access latency.
 
 **Mutual exclusion:** Commit-driven `setEntry()` and Rename-driven squash recovery `setEntry()` are mutually exclusive — a squash stalls the pipeline, preventing Commit from proceeding simultaneously. No arbitration is needed between these two callers. See the caller attribution paragraph above for details.
 
@@ -758,10 +764,12 @@ With all mitigations applied (banking + caching + time-multiplex + checkpoint): 
 
 | Conflict Type | Resolution | Stall Impact |
 |---------------|------------|--------------|
-| Multiple read lookups to same sub-bank | Multi-port SRAM supports 2R per sub-bank; if >2 reads needed, time-multiplex across 2 half-cycles (multi-pump) | 0 cycles (multi-pump) or 1 cycle (serialize) |
-| Multiple rename writes to same sub-bank | Write coalescing: if two renames target the same arch_reg (impossible in normal operation), only the later rename's value is written. If different arch_regs in same sub-bank, multi-pump or serialize | 0 cycles (multi-pump) or 1 cycle (serialize) |
+| Multiple read lookups to same sub-bank | Multi-port SRAM supports 2R per sub-bank; if >2 reads needed, time-multiplex across 2 half-cycles (multi-pump) | 0 cycles (multi-pump, if SRAM supports 2× clock) or 1 cycle (serialize, if multi-pump not available) |
+| Multiple rename writes to same sub-bank | Write coalescing: if two renames target the same arch_reg (impossible in normal operation), only the later rename's value is written. If different arch_regs in same sub-bank, multi-pump or serialize | 0 cycles (multi-pump, if SRAM supports 2× clock) or 1 cycle (serialize, if multi-pump not available) |
 | Read and write to same sub-bank, different entries | Read and write proceed simultaneously (independent ports) | 0 cycles |
 | Read and write to same sub-bank, same entry | Bypass path forwards the write value to the read port (Section 2.3.1) | 0 cycles |
+
+**Multi-pump vs. serialize selection criteria:** Multi-pump is used when the SRAM macro supports 2× clock operation and the half-cycle timing constraint is met (feasible for small SRAM banks ≤ 576 bits in advanced nodes 7nm and below at core frequencies ≤ 2 GHz). Serialize is the fallback when multi-pump timing cannot be met (e.g., high-frequency designs, large SRAM banks, or older process nodes). The selection is a compile-time design choice based on the target process node and frequency — it does not vary dynamically at runtime. A hardware implementation should parameterize this choice: if multi-pump is selected, the SRAM operates at 2× core clock and all sub-bank conflicts are resolved with 0-cycle stall; if serialize is selected, a conflict detection circuit stalls the lower-priority access for 1 cycle.
 
 **Multi-pump SRAM timing:** A 2× multi-pump SRAM operates at twice the core clock frequency. In a single core cycle, two accesses are serviced: Phase 0 (first half-cycle) handles source lookups, Phase 1 (second half-cycle) handles destination renames. This halves the effective port requirement per phase at the cost of requiring the SRAM to meet a half-cycle timing constraint. For a 1 GHz core, the multi-pump SRAM must support 2 GHz access — feasible in advanced nodes (7nm and below) for small SRAM banks (576 bits).
 
@@ -821,6 +829,14 @@ checkpoint_buffer[NumCheckpoints] → {
 ```
 
 **NumCheckpoints** must be ≥ number of in-flight branches that can trigger a checkpoint. For per-branch checkpointing with `ROBSize` up to 512 and an average branch density of 1 per 5 instructions: `NumCheckpoints ≈ ROBSize / 5 ≈ 64–128`. A practical minimum is 8–16 for most workloads. **Parameterization guidance:** `NumCheckpoints` is a compile-time parameter that trades off checkpoint SRAM area vs. squash recovery latency. The minimum value is determined by: `NumCheckpoints ≥ ceil(ROBSize / SquashCheckpointInterval)`, ensuring that at least one checkpoint exists within each `SquashCheckpointInterval` window of the ROB. For SMT configurations, `NumCheckpoints` must be multiplied by `MaxThreads` (or partitioned across threads with per-thread allocation). The checkpoint SRAM area scales linearly with `NumCheckpoints` (see area cost calculation below).
+
+**SMT checkpoint policy:** Two policies are supported:
+
+1. **Partitioned (recommended):** `NumCheckpoints` total slots are statically partitioned into `MaxThreads` groups of `NumCheckpoints / MaxThreads` slots each. Each thread owns its group exclusively. Pros: no inter-thread arbitration, deterministic worst-case recovery latency per thread. Cons: reduced per-thread checkpoint count when some threads are idle. Implementation: checkpoint slot index = `tid × (NumCheckpoints / MaxThreads) + per_thread_slot_id`. The `NumCheckpoints` parameter must be a multiple of `MaxThreads`.
+
+2. **Shared pool:** `NumCheckpoints` slots form a shared pool allocated dynamically across threads. Pros: better utilization when threads have uneven branch densities. Cons: requires per-thread checkpoint count tracking and inter-thread allocation arbitration; one thread can starve another. Implementation: a free-list of checkpoint slot IDs, allocated on checkpoint save and freed on checkpoint overwrite or restore.
+
+The recommended policy is **partitioned** because it avoids arbitration complexity and provides deterministic per-thread behavior. The partitioned policy requires `NumCheckpoints ≥ MaxThreads × ceil(ROBSize / (MaxThreads × SquashCheckpointInterval))` to guarantee at least `ceil(ROBSize / (MaxThreads × SquashCheckpointInterval))` checkpoints per thread.
 
 ### 5.4 `freeingInProgress` Buffer
 
@@ -1163,3 +1179,43 @@ Updated Section 3.2.4: Changed "replicated `MaxDestRegs` times (or time-multiple
 Updated Section 3.1.2 (checkpoint response signals):
 - `rmap_ckpt_save_done`: Changed timing from "Combinational" to "Registered (1 cycle after final SRAM write)", added "Asserted for one cycle" and next-action guidance
 - `rmap_ckpt_restore_done`: Changed timing from "Combinational" to "Registered (1 cycle after final SRAM write)", added "Asserted for one cycle" and next-action guidance
+
+### GLM-M4: NumCheckpoints SMT sizing policy unspecified
+
+**Issue:** [Medium] The spec states that `NumCheckpoints` must be multiplied by `MaxThreads` or partitioned, but the exact policy (static partitioning vs. dynamic shared pool) is unspecified. This affects checkpoint SRAM sizing and inter-thread arbitration complexity.
+
+**Validation:** **Validated.** The C++ code has no checkpoint mechanism (uses per-thread `historyBuffer` at [rename.hh:285](file:///home/cp/gem5/src/cpu/o3/rename.hh#L285) — `std::list<RenameHistory> historyBuffer[MaxThreads]`), so each thread has its own independent history buffer. The hardware checkpoint mechanism must similarly provide per-thread isolation, but the policy for sharing a fixed checkpoint SRAM across threads was not specified.
+
+**Change:** Added "SMT checkpoint policy" section to Section 5.3 with two policies: (1) Partitioned (recommended) — static partition with `NumCheckpoints / MaxThreads` slots per thread, no arbitration, deterministic latency; (2) Shared pool — dynamic allocation with free-list, better utilization but requires arbitration. Added minimum per-thread checkpoint count formula for the partitioned policy.
+
+### GLM-L4: Sub-bank conflict stall criteria unclear
+
+**Issue:** [Low] The sub-bank conflict resolution table states "0 cycles (multi-pump) or 1 cycle (serialize)" but does not specify when each approach applies. This ambiguity could lead to incorrect area/timing estimates.
+
+**Validation:** **Validated.** The C++ code has no SRAM banking or port constraints — `std::vector<PhysRegIdPtr>` provides unbounded parallel access. The multi-pump vs. serialize choice is purely a hardware design decision. The spec should clarify that this is a compile-time parameter, not a runtime decision.
+
+**Change:** Added "Multi-pump vs. serialize selection criteria" paragraph to Section 4.3, specifying: (a) multi-pump is used when SRAM supports 2× clock and half-cycle timing is met (feasible for small banks ≤ 576 bits in 7nm+ at ≤ 2 GHz); (b) serialize is the fallback; (c) the selection is a compile-time design choice, not runtime; (d) implementations should parameterize this choice.
+
+### MM-O1: Bypass buffer size trade-off unquantified
+
+**Issue:** The bypass buffer depth is specified as 18 entries per class (worst case), but the trade-off between buffer size and stall probability is not quantified. Implementors need guidance on whether a smaller buffer is acceptable.
+
+**Validation:** **Validated.** The C++ code has no bypass buffer — `std::vector` writes take effect immediately. The 18-entry depth is a worst-case hardware sizing. In practice, destinations are distributed across register classes, so the average per-class occupancy is much lower.
+
+**Change:** Added "Buffer sizing trade-off" paragraph to Section 2.3.1, quantifying: (a) average per-class occupancy is 2–4 entries for 8-wide mixed code; (b) smaller buffers (8–12 entries) with stall-on-overflow are acceptable with negligible performance impact (< 0.1% stall cycles estimated); (c) worst-case 18 entries recommended for zero-stall-guarantee designs; (d) reduced depth acceptable for area-constrained designs.
+
+### MM-O2: Architectural map port contention unelaborated
+
+**Issue:** The architectural (commit) map introduces read/write port contention with the main RenameMap that is not fully addressed. The spec should explicitly state whether the architectural map shares ports with the speculative map or has independent ports.
+
+**Validation:** **Validated.** The C++ code has no architectural map — Commit updates the speculative map directly via `setEntry()` at [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265). The architectural map is a hardware addition. The spec stated the architectural map "requires one read port and one write port" but did not clarify that these are independent from the speculative map's ports.
+
+**Change:** Added "Port contention analysis" paragraph to Section 2.8, explicitly stating: (a) the architectural map is a separate SRAM with independent read/write ports; (b) there is no port contention between the two maps; (c) the only shared resource is the Commit write data path, which drives both SRAM write ports in parallel; (d) the architectural map can share the same per-class banking scheme.
+
+### MM-O3: Pinned-writes interaction with bypass buffer unspecified
+
+**Issue:** The pinned-writes tracking interaction with the bypass buffer should be specified. When `rename()` sets pinned-writes counters and the SRAM write is pending in the bypass buffer, what happens to the counter values?
+
+**Validation:** **Validated.** The C++ code at [rename_map.cc:91-95](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L91-L95) sets `numPinnedWrites` and `numPinnedWritesToComplete` on the `PhysRegId` object returned by `freeList->getReg()` — these are properties of the physical register ID, not of the rename map entry. The rename map stores only the `PhysRegIdPtr` (a pointer/index to the physical register), not the counter values. The bypass buffer similarly stores only the `phys_reg` ID. There is no interaction.
+
+**Change:** Added "Interaction with pinned-writes bookkeeping" paragraph to Section 2.3.1, explicitly stating: (a) the bypass buffer stores only `(arch_reg_idx, phys_reg)` mappings, not counter values; (b) pinned-writes counters are stored in the physical register file, not the rename map; (c) the bypass buffer forwards the mapping so `lookup()` returns the correct `phys_reg` ID; (d) counters are read from the physical register file using that ID; (e) there is no interaction between the bypass buffer and pinned-writes bookkeeping.

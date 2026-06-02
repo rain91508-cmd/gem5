@@ -207,11 +207,41 @@ evaluated in strict priority order:
 > `doneSeqNum` training updates committed predictor state, while the squash
 > reverts speculative state — they target different parts of the BPU.
 
+> **Non-control mispredict handling:** When Commit signals a squash with
+> `mispredictInst != nullptr` but `mispredictInst->isControl() == false`
+> ([bac.cc:306-327](file:///home/cp/gem5/src/cpu/o3/bac.cc#L306-L327)),
+> the BPU performs a **simple squash** (`bpu->squash(doneSeqNum, tid)`)
+> without direction or target correction. This scenario occurs when a
+> non-control instruction (e.g., a store that triggers a fault) causes a
+> pipeline flush. The BPU only needs to revert speculative histories younger
+> than `doneSeqNum` — no RAS correction or direction update is needed because
+> the squashing instruction is not a branch. The C++ code logs this as
+> `stats.noBranchMisspredict++`. In hardware, the `bc_mispredict_inst` signal
+> carries enough information to distinguish control vs. non-control mispredicts
+> (the `isControl()` check maps to a branch-type field in the mispredict
+> metadata), and the `bpu_squash_type` signal is set to `Simple` for
+> non-control mispredicts.
+
 > **Update vs. squash distinction:** Priority 2 is a **training update**
 > (`bpu->update()`), which commits resolved branch outcomes to predictor tables.
 > Priorities 1, 3, and 4 are **recovery squashes** (`bpu->squash()`), which
 > revert speculative state. These are fundamentally different operations on
 > the BPU and use separate interface signals (see Section 3.4.2 vs. 3.4.3).
+
+> **Drain vs. trap ordering:** When both a commit squash (which may be a trap)
+> and a drain signal arrive in the same cycle, the commit squash is processed
+> first (priority 1) because `checkAndUpdateBPUSignals()` is called before the
+> drain check (priority 5) in `checkSignalsAndUpdate()`. This is the correct
+> behavior: a trap squash redirects the PC and flushes the FTQ, while a drain
+> stall merely idles BAC. Processing the trap first ensures the FTQ is flushed
+> and the PC is redirected before BAC enters the drain-idle state. In the C++
+> code, `drainStall(tid)` is called from `CPU::commitDrained()`
+> ([cpu.cc:863](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L863)) after the ROB
+> is empty, while a trap squash is signaled via `fromCommit->commitInfo[tid].squash`
+> while the ROB still has entries. In practice, drain and trap are unlikely to
+> arrive simultaneously (drain occurs after the ROB empties; traps occur while
+> the ROB has entries), but the priority ordering handles the corner case
+> correctly.
 
 ### 2.3 Fetch Target Generation (`generateFetchTargets`)
 
@@ -443,6 +473,22 @@ the FTQ is unlocked.
 | **No history (BTB miss)** | `hist == nullptr` (branch was not detected by BAC because BTB had no entry) | Create a "dummy" history assuming not-taken. Call `bpu->branchPlaceholder()` to allocate a placeholder in the BPU. The returned history index (`bpu_placeholder_resp_hist`) is stored in the dummy history's `bpHistory` field. If the branch turns out to be taken or unconditional, Decode/Commit will squash. |
 | **Non-exit branch** | Branch PC does not match FT's exit address | No history pop; branch is within the FT but not the predicted exit branch. Create dummy history as above. |
 
+> **Placeholder history lifecycle:** The `bpu->branchPlaceholder()` call
+> allocates a conditional predictor history entry assuming not-taken. This
+> placeholder is **not** later overwritten by a real `bpu->predict()` call.
+> Instead, it remains in the BPU's main history queue (`predHist`) after
+> being inserted via `bpu->insertPredictorHistory()` at
+> [bac.cc:886](file:///home/cp/gem5/src/cpu/o3/bac.cc#L886). If the
+> branch turns out to be taken or unconditional, Decode or Commit will
+> detect the mispredict and issue a corrective squash (`bpu->squash()` with
+> `actuallyTaken` correction), which reverts the placeholder's speculative
+> state and corrects the predictor. If the branch is indeed not-taken (the
+> placeholder's assumption was correct), the placeholder is committed
+> normally via `bpu->update()` when the branch's `doneSeqNum` is broadcast
+> by Commit. The `takenOnlyHistory=true` mode ensures that not-taken
+> placeholders do not modify the global history register, so incorrect
+> placeholders do not corrupt the direction predictor's indexing state.
+
 **FTQ locking:** When a branch type mismatch or multi-branch microcoded
 instruction is detected, `ftq->lock(tid)` is called. This sets the FTQ's
 internal locked state. BAC detects `ftq->isLocked(tid)` on the next
@@ -545,6 +591,18 @@ squashBpuHistories(tid):
 
 This must be called **before** flushing the FTQ to ensure predictor history
 is reverted in the correct order (youngest first).
+
+> **Cross-reference to BPU spec:** BAC's `squashBpuHistories()` is the
+> **same operation** described in the BPredUnit spec as the backward
+> iteration over FTQ entries calling `bpu->squashHistory()` for each entry.
+> The BPU spec's `squashHistory()` method reverts a single prediction's
+> speculative state (conditional, indirect, and RAS checkpoint indices).
+> BAC's `squashBpuHistories()` orchestrates the iteration order (tail-to-head)
+> and calls the BPU's per-entry `squashHistory()` for each FTQ entry with a
+> valid `bpuHistory` anchor. The BPU spec is the authoritative source for
+> the internal behavior of `squashHistory()`; this spec defines the
+> iteration order, the ordering invariant with `ftq->squash()`, and the
+> hardware optimization strategies (bulk squash, background drain).
 
 > **Hardware optimization — bulk squash:** The iterative tail-to-head
 > rollback takes O(FTQSize) combinational logic depth in a naive hardware
@@ -905,6 +963,21 @@ direction predictor, RAS, and history register management.
   signals are training/recovery operations. They can be registered
   (multi-cycle) without affecting performance.
 
+**Signal timing classification summary:**
+
+| Signal Group | Interface Section | Timing Classification | Rationale |
+|-------------|-------------------|----------------------|-----------|
+| `bpu_predict_req_*` (request) | 3.4.1 | **Critical (combinational)** | On BAC's Phase 2 critical path; must complete within 1 cycle for next-PC computation |
+| `bpu_predict_resp_*` (response) | 3.4.1 | **Critical (combinational)** | Prediction result consumed in same cycle for FT finalization and `bacPC` update |
+| `bpu_predict_req_ready` | 3.4.1 | **Combinational status** | Back-pressure handshake; tied to `1` for single-cycle BPU |
+| `bpu_btb_lookup_*` (request + response) | 3.4.4 | **Critical (combinational)** | Phase 1 of BTB scan; must complete before Phase 2 prediction |
+| `bpu_btb_get_inst_*` (request + response) | 3.4.4 | **Critical (combinational)** | BTB data read after hit; provides branch type for Phase 2 |
+| `bpu_update_*` | 3.4.2 | **Registered (non-critical)** | Training operation; latency hidden by pipeline depth |
+| `bpu_squash_*` (simple + corrective) | 3.4.3 | **Registered (non-critical)** | Recovery operation; BAC enters `Squashing` state, absorbing latency |
+| `bpu_squash_history_*` | 3.4.5 | **Registered (non-critical)** | Per-entry history rollback; can be pipelined over multiple cycles |
+| `bpu_insert_history_*` | 3.4.5 | **Registered (non-critical)** | History queue insertion; off critical path |
+| `bpu_placeholder_*` (request + response) | 3.4.5 | **Registered (non-critical)** | Placeholder allocation for BTB-miss branches; FTQ locked when called |
+
 #### 3.4.1 Prediction Interface (BAC → BPU → BAC)
 
 **Request signals (BAC → BPU):**
@@ -1095,6 +1168,34 @@ storage).
 > branch outcome via `bc_branch_taken`. The FTQ metadata SRAM must support a
 > single-field write port for this update, or the field can be stored in a
 > separate small SRAM indexed by FTQ entry position.
+>
+> **Write-back protocol:**
+> 1. **When:** Commit broadcasts `bc_commit_squash` with `bc_branch_taken`
+>    when a branch mispredict is detected. The `actuallyTaken` value is
+>    `bc_branch_taken` for the mispredicted branch. For non-mispredict
+>    commits (normal retirement via `bc_done_seqnum`), `actuallyTaken` is
+>    implicitly `predTaken` (the prediction was correct), but the BPU's
+>    `update()` method does not require `actuallyTaken` for training — it
+>    reads the value from its internal `PredictorHistory` entry.
+> 2. **Which FTQ entry:** The FTQ entry to update is identified by matching
+>    `bc_done_seqnum` (from Commit) against the FTQ entry's `ftq_seqnum`
+>    field. In hardware, this requires either a CAM lookup on `ftq_seqnum`
+>    or a sequential scan of FTQ entries. For efficiency, the FTQ can
+>    maintain a `seqNum → entry_index` mapping structure (e.g., a small
+>    associative array or hash table) updated at FTQ insertion time.
+> 3. **Write port requirement:** Only the `actuallyTaken` field (1 bit) is
+>    written; all other metadata fields remain unchanged. The FTQ metadata
+>    SRAM must support a single-bit write-enable for this field. If the FTQ
+>    uses a monolithic SRAM for all metadata, a read-modify-write operation
+>    is required (read the entry, modify the `actuallyTaken` bit, write back).
+>    Alternatively, storing `actuallyTaken` in a separate 1-bit-wide SRAM
+>    (indexed by FTQ entry position) eliminates the read-modify-write and
+>    reduces the write port to a single bit per entry.
+> 4. **Timing:** The write-back occurs on the cycle when Commit's backward
+>    bus signal arrives at BAC (after `commitToFetchDelay` cycles). It is
+>    non-critical — the `actuallyTaken` value is consumed only during
+>    subsequent BPU `update()` or corrective squash operations, which are
+>    registered (non-critical-path) operations.
 
 #### 3.4.3 Squash Interface — Recovery (BAC → BPU)
 
@@ -1459,6 +1560,22 @@ The per-thread state machine governs BAC's fetch target generation behavior.
 > to `Running` on the next cycle. This ensures the new PC is used for the
 > first fetch target after redirect.
 
+> **Hardware note — `bacStatus[tid]` write arbitration:** In the C++ code,
+> `bacStatus[tid]` is written in multiple places within a single cycle:
+> `checkSignalsAndUpdate()` (priorities 1–13), `generateFetchTargets()`
+> (FTQ full detection), and `squash()` (sets `Squashing`). The sequential
+> if/else-if chain in C++ naturally resolves to a priority-based last-write-wins
+> semantics. In hardware, `bacStatus[tid]` must be implemented as a registered
+> state with a **priority encoder** on the write side: the highest-priority
+> status assignment wins. The priority order matches Section 2.2's table:
+> squash signals (priorities 1–4) > drain (priority 5) > stall (priority 6) >
+> FTQ status checks (priorities 7–12) > restart (priority 13). The
+> `generateFetchTargets()` FTQ-full write has lower priority than any squash
+> signal (since `checkSignalsAndUpdate()` runs before `generateFetchTargets()`
+> in `tick()`). A hardware implementation should use a multiplexer with
+> priority-encoded select to compute the next-cycle `bacStatus[tid]` value,
+> latched at the end-of-cycle clock edge.
+
 **Complete state transition diagram:**
 
 ```
@@ -1619,6 +1736,17 @@ next cycle.
 > This means the BPU lookup latency does not directly impact Fetch bandwidth
 > as long as the FTQ does not underflow. The FTQ depth must be sized to
 > absorb BPU pipeline latency: `FTQ_depth >= BPU_latency × maxFTPerCycle`.
+>
+> **Numerical example:** For a 2-cycle BPU pipeline latency (e.g., pipelined
+> BTB+RAS from mitigation strategy 2) with `maxFTPerCycle = 1`:
+> `FTQ_depth >= 2 × 1 = 2` entries minimum. However, this leaves no margin
+> for Fetch consumption stalls (e.g., I-cache miss). A practical minimum is
+> `FTQ_depth >= BPU_latency × maxFTPerCycle + Fetch_consumption_latency`.
+> For a typical configuration: BPU latency = 2 cycles, `maxFTPerCycle = 1`,
+> Fetch consumption latency = 4 cycles (I-cache miss penalty before FTQ
+> drain): `FTQ_depth >= 2 + 4 = 6` entries. Typical implementations use
+> 16–32 entries to provide ample margin for I-cache misses and branch density
+> variations.
 
 **Critical path timing budget (decoupled mode, `requiresBTBHit=true`):**
 
@@ -1656,6 +1784,18 @@ next cycle.
 >    chain. The cost is N additional RAS read ports (one per candidate PC),
 >    which is feasible for fixed-length ISAs (N=8) but may be prohibitive
 >    for variable-length ISAs (N=32–64).
+>    **Area cost estimate:** A 16-entry RAS with 64-bit entries requires
+>    ~1 KB single-ported SRAM. Adding N read ports via SRAM replication
+>    costs approximately `N × 1 KB` for N independent RAS copies (each
+>    copy is read concurrently for one candidate PC, with writes broadcast
+>    to all copies). For N=8 (fixed-length ISA): ~8 KB additional SRAM.
+>    For N=32 (variable-length ISA): ~32 KB — likely prohibitive.
+>    An alternative is a multi-port SRAM wrapper (e.g., 8R1W using
+>    8 single-ported banks with interleaving), which reduces the area
+>    overhead to ~2–3× the single-ported RAS (~2–3 KB for N=8) at the
+>    cost of potential bank conflicts. The area overhead should be weighed
+>    against the timing benefit of eliminating the serial RAS access from
+>    the critical path.
 >
 > 2. **Two-cycle pipelined BTB+RAS:** Split Phase 2 across two cycles:
 >    Cycle 1: BTB tag compare + data read (determine branch type);
@@ -2426,3 +2566,80 @@ subsections: (8.1) Storage Resources (~1.4 KB dominated by FTQ),
 (8.2) Combinational Logic Resources (~1,900–2,100 gates excluding BPU),
 (8.3) BPU Resources (~53 KB external to BAC), and (8.4) Design Scaling
 Guidance with parameter-specific recommendations.
+
+### A.24 DS: `bacStatus[tid]` read-modify-write hazard not documented
+
+**Issue:** `bacStatus[tid]` is written in multiple places within a single cycle (`checkSignalsAndUpdate()`, `generateFetchTargets()`, `squash()`). In hardware, these concurrent writes must be resolved by a priority encoder, but the spec did not document this requirement.
+
+**Validation:** **VALID.** The C++ code writes `bacStatus[tid]` in:
+- `checkSignalsAndUpdate()` at [bac.cc:391,396,405,413,419,427,435,443,454](file:///home/cp/gem5/src/cpu/o3/bac.cc#L391) (priorities 5–13)
+- `squash()` at [bac.cc:493](file:///home/cp/gem5/src/cpu/o3/bac.cc#L493) (sets `Squashing`)
+- `generateFetchTargets()` at [bac.cc:753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L753) (sets `FTQFull`)
+
+The sequential if/else-if chain in C++ naturally resolves to priority-based semantics. In hardware, a priority-encoded multiplexer is needed.
+
+**Change:** Added a "Hardware note — `bacStatus[tid]` write arbitration" callout to Section 4.1 documenting the priority encoder requirement and the write source priority order.
+
+### A.25 DS: Parallel RAS access area cost not quantified
+
+**Issue:** The parallel RAS access mitigation strategy for `requiresBTBHit=true` mode mentions "N additional RAS read ports" but does not quantify the area cost, making it difficult for hardware designers to evaluate the trade-off.
+
+**Validation:** **VALID.** The spec's Section 5.2 mitigation strategy 1 stated the cost qualitatively ("feasible for fixed-length ISAs (N=8) but may be prohibitive for variable-length ISAs (N=32–64)") but provided no area estimates.
+
+**Change:** Added an "Area cost estimate" paragraph to mitigation strategy 1 in Section 5.2 with quantitative estimates: ~8 KB for N=8 (fixed-length ISA) via SRAM replication, ~32 KB for N=32 (variable-length ISA), and a banked multi-port alternative at ~2–3× single-ported RAS (~2–3 KB for N=8).
+
+### A.26 GLM: `actuallyTaken` write-back mechanism underspecified
+
+**Issue:** The FTQ metadata SRAM must support single-field write for Commit's `actuallyTaken` updates, but the write-back protocol (when, which entry, how identified, timing) was not fully specified.
+
+**Validation:** **VALID.** The spec's Section 3.4.2.1 had a brief note about the write-back requirement but did not detail the protocol. The C++ code at [bac.cc:306-327](file:///home/cp5/gem5/src/cpu/o3/bac.cc#L306-L327) shows that `actuallyTaken` is only needed for corrective squash (mispredict), and the BPU's `update()` method reads it from its internal `PredictorHistory` entry rather than from an explicit signal.
+
+**Change:** Added a "Write-back protocol" subsection to the `actuallyTaken` note in Section 3.4.2.1 with four numbered points: (1) when the write occurs, (2) how the FTQ entry is identified (seqNum matching), (3) write port requirements (single-bit write-enable or separate SRAM), and (4) timing classification (non-critical, registered).
+
+### A.27 MM: `FTQ_depth >= BPU_latency * maxFTPerCycle` lacks numerical example
+
+**Issue:** The FTQ depth sizing formula is stated but not illustrated with a concrete numerical example, making it harder for designers to apply.
+
+**Validation:** **VALID.** The spec's Section 5.2 stated the formula but did not provide an example.
+
+**Change:** Added a "Numerical example" paragraph to Section 5.2 with a worked example: 2-cycle BPU latency, `maxFTPerCycle=1`, minimum 2 entries, practical minimum 6 entries (including Fetch consumption latency), typical 16–32 entries.
+
+### A.28 MM: `bac_to_bpu` signal timing classification table missing
+
+**Issue:** The spec lacks an explicit signal-by-signal timing classification table (registered vs. combinational) for the BPU interface, making it necessary to infer timing from scattered notes.
+
+**Validation:** **VALID.** The spec had a brief textual classification in Section 3.4 ("Critical path: prediction; Non-critical: update/squash") but no formal table mapping each signal group to its timing class.
+
+**Change:** Added a "Signal timing classification summary" table to Section 3.4 with 10 rows covering all signal groups (`bpu_predict_*`, `bpu_btb_*`, `bpu_update_*`, `bpu_squash_*`, `bpu_squash_history_*`, `bpu_insert_history_*`, `bpu_placeholder_*`), their interface sections, timing classifications, and rationales.
+
+### A.29 MM: `drain()` vs `trap()` ordering not specified
+
+**Issue:** When both a drain signal and a trap squash arrive in the same cycle, the spec does not specify which takes priority.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:374-461](file:///home/cp/gem5/src/cpu/o3/bac.cc#L374-L461) shows that `checkAndUpdateBPUSignals()` (which processes commit squash, including traps) is called before the drain check in `checkSignalsAndUpdate()`. Therefore, commit squash (trap) takes priority over drain. In practice, drain and trap are unlikely to arrive simultaneously (drain occurs after ROB empties; traps occur while ROB has entries), but the priority ordering handles the corner case.
+
+**Change:** Added a "Drain vs. trap ordering" callout to Section 2.2 documenting that commit squash (including trap) takes priority over drain, with C++ code references and rationale.
+
+### A.30 MM: `BranchPlaceholder` reuse path not clarified
+
+**Issue:** The spec should clarify whether the `bp_history` from `branchPlaceholder()` is later overwritten by a real `bpu->predict()` call, and what happens if the branch is later found to be not-taken.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:855-878](file:///home/cp/gem5/src/cpu/o3/bac.cc#L855-L878) shows that the placeholder history is inserted into the BPU's main history queue via `bpu->insertPredictorHistory()` and is **not** overwritten by a subsequent `bpu->predict()` call. If the branch is taken/unconditional, Decode/Commit will squash and correct via `bpu->squash()`. If not-taken, the placeholder is committed normally via `bpu->update()`. The `takenOnlyHistory=true` mode ensures not-taken placeholders do not corrupt the global history register.
+
+**Change:** Added a "Placeholder history lifecycle" callout to Section 2.5 documenting the full lifecycle: allocation, insertion into `predHist`, correction via squash if wrong, normal commit if correct, and the role of `takenOnlyHistory` mode.
+
+### A.31 MM: Non-control mispredict BPU handling not explicit
+
+**Issue:** The spec should clarify what happens to BPU state when a non-control instruction causes a mispredict (e.g., a store that triggers a fault).
+
+**Validation:** **VALID.** The C++ code at [bac.cc:306-327](file:///home/cp/gem5/src/cpu/o3/bac.cc#L306-L327) shows that when `mispredictInst->isControl() == false`, the BPU performs a simple squash (`bpu->squash(doneSeqNum, tid)`) without direction/target correction. The spec's priority 1 row mentioned "Otherwise: simple squash" but did not explicitly identify the non-control mispredict scenario.
+
+**Change:** Added a "Non-control mispredict handling" callout to Section 2.2 documenting the scenario, the BPU action (simple squash without RAS correction), the C++ code reference, and the hardware signal mapping (`bpu_squash_type=Simple`).
+
+### A.32 MM: `squashBpuHistories()` cross-reference to BPU spec not explicit
+
+**Issue:** The BAC spec says "BPU history valid" is cleared by `squashBpuHistories()` but does not explicitly state that this is the same function the BPU spec describes for iterating backward over FTQ entries.
+
+**Validation:** **VALID.** The spec's Section 2.7.1 documented the iteration order and the per-entry `bpu->squashHistory()` calls, but did not explicitly cross-reference the BPU spec's definition of `squashHistory()`. This could lead to confusion about whether BAC's `squashBpuHistories()` and the BPU spec's backward iteration are the same operation.
+
+**Change:** Added a "Cross-reference to BPU spec" callout to Section 2.7.1 explicitly stating that BAC's `squashBpuHistories()` is the same operation as the BPU spec's backward iteration, clarifying the division of authority (BPU spec defines per-entry `squashHistory()` behavior; BAC spec defines iteration order and ordering invariant).

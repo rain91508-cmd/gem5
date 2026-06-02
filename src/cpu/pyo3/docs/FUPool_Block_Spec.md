@@ -84,6 +84,8 @@ function getUnit(opClass, seqNum) → int:
 
 **Combinational latency:** Allocation is a single-cycle combinational operation. The circular queue pointer advance, busy-bit check, busy-bit set, and seqnum register write all complete within one clock cycle.
 
+> **Hardware consideration — allocation critical path:** The worst-case allocation latency is O(`numFUs_for_opClass`) iterations through the circular queue when all FUs are busy except the last one checked. For large pools (e.g., `numFU = 32` with 8 FUs for one op class), this may create a long combinational path. Two optimization strategies: (1) **Free-list bitmap:** Maintain a per-op-class `freeMask[opClass][numFU]` bitvector (1 = free, 0 = busy), ANDed with the capability mask. The first set bit gives the free FU index via a priority encoder, reducing allocation to O(log `numFU`) regardless of how many FUs are busy. The circular queue pointer is then advanced past the selected FU for fairness. (2) **Speculative advance:** Accept the O(`numFUs_for_opClass`) path but bound it by limiting the number of busy-skips per cycle (e.g., 4 iterations max; if no free FU found, return `NoFreeFU` and retry next cycle). This trades allocation fairness for shorter critical path.
+
 ### 2.3 FU Status Tracking
 
 Each FU has a single-bit busy flag:
@@ -143,6 +145,8 @@ completionSeqNum[FU_idx]  : SeqNum    // Sequence number of the instruction usin
 | Issue (cycle N) | IQ allocates FU, starts counter | `completionCounter[fu] ← opLatency - 1` (scheduled at `clockEdge(opLatency - 1)` in gem5) |
 | Cycles N+1..N+L-1 | Counter decrements each cycle | `completionCounter[fu]--` |
 | Completion (cycle N+L-1) | Counter reaches 0 | Assert `fu_complete_valid`, output `fu_complete_fu_idx`, `fu_complete_inst_seqnum` |
+
+> **Hardware consideration — counter decrement fanout:** All `numFU` completion counters are evaluated every cycle (decrement if active, zero-detect). For `numFU = 32`, this is 32 parallel decrement-and-compare operations. The fanout can be reduced by: (1) gating the decrement with `completionActive[fu_idx]` so only active counters consume switching power; (2) grouping counters by latency value and using a shared decrement counter per group (e.g., all 3-cycle ops share one countdown). The per-FU counter approach is recommended for simplicity; the fanout is manageable for typical `numFU ≤ 32`.
 
 > **"N + opLatency - 1" clarification:** Cycle `N + opLatency - 1` is simultaneously the cycle where the result is **available for forwarding** to dependent instructions and the cycle of the **first `fu_complete_valid` assertion**. These are not separate events — the completion counter reaching 0 is the single event that both makes the result available and drives the `fu_complete_valid` output. For non-pipelined FUs, the result is produced by the FU's internal execution pipeline at this cycle boundary; for pipelined FUs freed at issue, the result was already available earlier (the `fu_complete_valid` for pipelined FUs is a formality to notify the IQ of completion for wakeup purposes). In all cases, the IQ may use the result in cycle `N + opLatency - 1` or later.
 
@@ -218,6 +222,8 @@ When `IssueWidth > 1`, multiple FUs may be issuing and completing in the same cy
 - **Multiple simultaneous allocations:** Up to `IssueWidth` `getUnit()` calls per cycle, potentially for different op classes. Each call is independent and modifies the `unitBusy` vector, `completionSeqNum` register, and `FUIdxQueue` pointers.
 - **Multiple simultaneous completions:** Up to `numFU` counters may reach 0 in the same cycle. The completion output interface must be able to convey multiple completions per cycle (see Section 3.5 for the multi-completion output encoding).
 - **Free + re-allocate in same cycle:** A pipelined FU freed via `freeUnitNextCycle()` in cycle N is actually freed in `processFreeUnits()` at the **end** of cycle N. This means the FU is **not** available for re-allocation until cycle N+1.
+
+> **Hardware consideration — multi-issue allocation ports:** For `IssueWidth > 1`, the FUPool must support up to `IssueWidth` parallel `getUnit()` calls per cycle. This has three hardware implications: (1) **`unitBusy` write ports:** Each parallel allocation sets `unitBusy[fu_idx] ← true`, requiring `IssueWidth` write ports on the `unitBusy` register file. Since each allocation targets a different FU index (no double-allocation), there are no write conflicts. (2) **Circular queue pointer arbitration:** Two allocations for the same op class in the same cycle must not return the same FU. The second allocation must see the first's `unitBusy` update. This requires either: (a) serializing same-op-class allocations within the cycle (first allocation completes, then second starts with updated `unitBusy`), or (b) allocating from different positions in the circular queue (e.g., first from head, second from next-free after head). Option (a) adds sequential latency but is simpler; option (b) requires a multi-head circular queue. (3) **`completionSeqNum` / `completionPipelined` write ports:** Each parallel allocation writes to a different `fu_idx`, requiring `IssueWidth` write ports. No conflicts since FU indices are unique per allocation.
 
 ### 2.8 `FUCompletion::freeFU` Flag Semantics
 
@@ -374,7 +380,7 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 | `fu_free_fu_idx` | `FUIdxWidth` | IQ → FUPool | Combinational | Index of FU to free |
 | `fu_free_next_cycle` | 1 | IQ → FUPool | Combinational | Always `1` — frees at end of current cycle. All frees are deferred to end-of-cycle via `processFreeUnits()`. Non-pipelined FU frees are handled internally by the FUPool upon completion (indicated by `fu_complete_free_fu = 1`, see Section 2.8 and Section 3.5), not via this signal. |
 
-> **Design note on `fu_free_next_cycle`:** This signal is always `1`, making it a candidate for removal from the interface. The deferred-free behavior could instead be an implicit design invariant (all IQ-requested FU frees are deferred to end-of-cycle). It is retained here for consistency with the top-level spec (Section 3.3.7). A future revision may remove it.
+> **Design note on `fu_free_next_cycle`:** This signal is always `1`, making it a candidate for removal from the interface. The deferred-free behavior could instead be an implicit design invariant (all IQ-requested FU frees are deferred to end-of-cycle). It is retained here for consistency with the top-level spec (Section 3.3.7). A future revision may remove it. If removed, the FUPool assumes all `fu_free_req_valid` requests are deferred-free by default, and the `freeUnitNextCycle()` semantics become implicit — no functional change.
 
 **When the IQ issues `fu_free_req_valid`:**
 
@@ -388,8 +394,8 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `fu_squash_valid` | 1 | IQ → FUPool | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. On squash, the FUPool: (1) clears `completionActive[fu_idx]` and `completionCounter[fu_idx]` for all FUs with `completionSeqNum[fu_idx] > fu_squash_seqnum` and an active counter, eagerly freeing them; (2) clears `unitBusy[fu_idx]` for busy FUs with no active counter but `completionSeqNum[fu_idx] > fu_squash_seqnum` (pipelined/1-cycle FUs of squashed instructions); (3) filters `unitsToBeFreed` to remove eagerly-freed entries while preserving entries for non-squashed FUs. See Section 3.4 squash behavior pseudocode for details. |
-| `fu_squash_seqnum` | `SeqNumWidth` | IQ → FUPool | Combinational | Squash all instructions younger than this sequence number. The FUPool compares this against `completionSeqNum[fu_idx]` for each active FU to determine which FUs to free. |
+| `fu_squash_valid` | 1 | IQ → FUPool | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. On squash, the FUPool: (1) clears `completionActive[fu_idx]` and `completionCounter[fu_idx]` for all FUs with `completionSeqNum[fu_idx] > fu_squash_seqnum` and an active counter, eagerly freeing them; (2) clears `unitBusy[fu_idx]` for busy FUs with no active counter but `completionSeqNum[fu_idx] > fu_squash_seqnum` (pipelined/1-cycle FUs of squashed instructions); (3) filters `unitsToBeFreed` to remove eagerly-freed entries while preserving entries for non-squashed FUs. See Section 3.4 squash behavior pseudocode for details. Signal definition authoritative in parent spec Section 3.3.7. |
+| `fu_squash_seqnum` | `SeqNumWidth` | IQ → FUPool | Combinational | Squash all instructions younger than this sequence number. The FUPool compares this against `completionSeqNum[fu_idx]` for each active FU to determine which FUs to free. Signal definition authoritative in parent spec Section 3.3.7. |
 
 **Squash behavior (eager-free policy):**
 
@@ -425,6 +431,8 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 
 **Squash vs. completion priority:** When both a squash (`fu_squash_valid = 1`) and a completion event (counter reaches 0) occur in the same cycle for the same FU, **squash takes priority**. The completion counter is cleared, `completionActive` is set to `false`, `unitBusy` is cleared (eager free), and `fu_complete_valid` is **not** asserted for the squashed FU. This ensures that squashed instructions never produce spurious completion signals. In hardware, this is implemented by evaluating the squash condition before the completion zero-detect in the same combinational path, or equivalently by gating `fu_complete_valid` with `!squash_match[fu_idx]`.
 
+> **Hardware consideration — pipelined squash for large pools:** The eager-free squash iterates all `numFU` FUs combinationally in one cycle, comparing `completionSeqNum[fu_idx] > fu_squash_seqnum` for each active FU. For `numFU ≤ 16`, this is a reasonable combinational path. For larger pools (`numFU > 16`), two approaches: (1) **Multi-cycle squash:** Process `SquashWidth` FUs per cycle (e.g., `SquashWidth = 8`), completing the squash in `ceil(numFU / SquashWidth)` cycles. During this window, squashed FUs are gradually freed; the IQ must not re-issue to FUs that may be in the process of being squashed. (2) **CAM-based squash:** Store `completionSeqNum` in a content-addressable memory (CAM) indexed by `fu_squash_seqnum`, returning the set of matching FU indices in one cycle. This is area-expensive but O(1) latency. For most configurations (`numFU ≤ 16`), the single-cycle combinational squash is recommended.
+
 ### 3.5 FUPool → IQ: FU Completion Output
 
 | Signal | Width | Direction | Timing | Description |
@@ -441,6 +449,8 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 2. **Single-completion with backpressure:** Assert `fu_complete_valid` for one completion per cycle. If multiple completions are pending, serialize them across cycles. The IQ must tolerate multi-cycle completion latency.
 
 **Recommended approach:** Option 2 (single-completion with serialization) for simplicity. The `instsToExecute` list in gem5 is a FIFO that accepts completions at any rate and drains at `IssueWidth` per cycle.
+
+> **Trade-off — replicated vs. serialized completion:** Option 1 (replicated interface) eliminates serialization latency but requires `MaxCompletions` sets of output signals and `MaxCompletions` write ports on the IQ's completion processing logic. Option 2 (single-completion serialization) minimizes interface width but introduces worst-case drain latency. A practical compromise is a **fixed-width completion bus** with `Min(IssueWidth, numFU)` slots per cycle, which handles the common case (at most `IssueWidth` completions per cycle for same-latency groups) without the full `numFU`-wide bus. Completions beyond the bus width are buffered internally and serialized across subsequent cycles.
 
 **Worst-case drain time for single-completion serialization:** If all `numFU` completion counters reach 0 in the same cycle, the FUPool must serialize `numFU` completions across `numFU` cycles (one per cycle). For a pool with 32 FUs, this worst-case drain time is **32 cycles**. During this drain period, all 32 FUs remain in the `completionActive` state (their counters have reached 0 but the completion output has not yet been asserted for each). The FUs are freed as each completion is serialized out: non-pipelined FUs are freed when their serialized `fu_complete_valid` fires (with `fu_complete_free_fu = 1`), and pipelined FUs were already freed at issue. The IQ must have buffer space for `numFU` pending completions. This worst case is extremely rare in practice — it requires all FUs to have been issued with the same latency in the same cycle. A more practical bound is `IssueWidth × max(opLatency)` completions per cycle, since at most `IssueWidth` FUs are issued per cycle and they complete in groups by latency.
 
@@ -559,7 +569,7 @@ capabilityMatrix[numFU][Num_OpClasses]:
         pipelined : bool
 ```
 
-This is a **read-only** structure after construction. It is indexed by `(fu_idx, opClass)` to look up the latency and pipelined property of a specific FU for a specific op class.
+This is a **read-only** structure after construction. It is indexed by `(fu_idx, opClass)` to look up the latency and pipelined property of a specific FU for a specific op class. The lookup is **combinational** — the matrix is implemented as a ROM (read-only memory) that can be read in the same cycle as the allocation request. The `fu_alloc_fu_pipelined` output signal (Section 3.2) is derived combinationally from `capabilityMatrix[fu_idx][opClass].pipelined` at allocation time, and the per-FU completion counter is loaded from `capabilityMatrix[fu_idx][opClass].opLatency` (not the pool-level `maxOpLatencies`, see Section 7.6).
 
 ### 5.2 Per-Op-Class Circular Queues (`FUIdxQueue`)
 
@@ -675,6 +685,8 @@ completionPipelined[0..numFU-1] : bool
     This register enables per-FU pipelined tracking, replacing the C++ pool-level
     pipelined[opClass] flag for fu_complete_free_fu derivation (see Section 2.4)
 ```
+
+> **Area estimate:** The per-FU completion state registers consume `numFU × (LatencyWidth + 1 + SeqNumWidth + 1)` bits. For a typical configuration with `numFU = 8`, `LatencyWidth = 5`, and `SeqNumWidth = 48`, this is `8 × (5 + 1 + 48 + 1) = 440` bits. For a larger pool with `numFU = 32` and `SeqNumWidth = 64`, this is `32 × (5 + 1 + 64 + 1) = 2272` bits (~284 bytes). The `SeqNumWidth` dominates the area; if sequence number comparison can be truncated (e.g., using only the lower 16 bits for squash comparison within a reasonable pipeline depth window), the area can be significantly reduced.
 
 ### 5.6 Internal State Summary
 
@@ -1015,3 +1027,92 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Changes made:**
 - Section 3 intro: Updated the section preamble to clarify the relationship to the top-level spec — the parent spec is authoritative for signal definitions (name, width, direction, timing), while this section focuses on FUPool-internal implementation details not present in the top-level spec.
+
+### DS FUPOOL-HW1: Multi-issue allocation port requirements for IssueWidth > 1
+
+**Issue:** The spec mentions that the allocation interface is replicated for `IssueWidth > 1` but does not discuss the hardware implications: write port conflicts on `unitBusy`, circular queue pointer arbitration for same-op-class parallel allocations, and `completionSeqNum`/`completionPipelined` write port requirements.
+
+**Validation:** VALIDATED. C++ `getUnit()` is called sequentially in a loop at [inst_queue.cc:920](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L920) — no parallel allocation. In hardware, `IssueWidth` parallel allocations require: (1) `IssueWidth` write ports on `unitBusy` (no conflicts since each targets a different FU), (2) serialization or multi-head circular queue for same-op-class allocations, (3) `IssueWidth` write ports on `completionSeqNum`/`completionPipelined`. The spec's Section 2.7 mentioned "Multiple simultaneous allocations" but did not discuss these hardware implications.
+
+**Changes made:**
+- Section 2.7: Added "Hardware consideration — multi-issue allocation ports" note documenting the three hardware implications and two approaches for same-op-class arbitration.
+
+### DS FUPOOL-HW2: Completion counter decrement fanout
+
+**Issue:** All `numFU` completion counters are evaluated every cycle (decrement if active, zero-detect). For large pools, this creates significant combinational fanout.
+
+**Validation:** VALIDATED. C++ uses event scheduling (no counters), so this is a hardware-specific concern. The per-FU counter approach is correct but the fanout should be documented for area/timing analysis. The spec's Section 2.5 described the counter lifecycle but did not discuss fanout.
+
+**Changes made:**
+- Section 2.5: Added "Hardware consideration — counter decrement fanout" note documenting the fanout concern and two mitigation strategies (activity gating, shared counters by latency group).
+
+### DS FUPOOL-HW3: Single-completion serialization drain time
+
+**Issue:** Worst-case 32 cycles for 32 FUs with single-completion serialization. The spec documents this but does not discuss alternatives or trade-offs.
+
+**Validation:** VALIDATED. The spec's Section 3.5 already documents the worst-case drain time and recommends Option 2 (single-completion serialization). The review suggests discussing the trade-off more explicitly.
+
+**Changes made:**
+- Section 3.5: Added "Trade-off — replicated vs. serialized completion" note documenting the practical compromise of a fixed-width completion bus with `Min(IssueWidth, numFU)` slots.
+
+### DS FUPOOL-HW4: fu_free_next_cycle always 1 — candidate for signal removal
+
+**Issue:** The `fu_free_next_cycle` signal is always `1`, making it redundant. It should be removed or its removal should be more strongly recommended.
+
+**Validation:** VALIDATED. C++ `freeUnitNextCycle()` at [fu_pool.cc:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L193) always defers to end-of-cycle — there is no "free immediately" option. The signal is retained for consistency with the top-level spec but is functionally constant. The spec's Section 3.3 already notes this as a candidate for removal.
+
+**Changes made:**
+- Section 3.3: Expanded the design note on `fu_free_next_cycle` to clarify the impact of removal (no functional change, deferred-free becomes implicit).
+
+### MM FUPOOL-HW5: Circular queue allocation O(numFU) worst case
+
+**Issue:** The circular queue allocation is O(`numFUs_for_opClass`) in the worst case. For large pools, a free-list bitmap may be more efficient.
+
+**Validation:** VALIDATED. C++ iterates through the circular queue at [fu_pool.cc:172-183](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L172), with worst-case full scan when all FUs are busy except the last one. The spec's Section 2.2 described the algorithm but did not discuss the worst-case critical path or optimization alternatives.
+
+**Changes made:**
+- Section 2.2: Added "Hardware consideration — allocation critical path" note documenting the O(`numFUs_for_opClass`) worst case and two optimization strategies (free-list bitmap with priority encoder, speculative advance with bounded iterations).
+
+### MM FUPOOL-HW6: Per-FU completion counter area estimate
+
+**Issue:** The per-FU completion state registers consume significant area for large pools (e.g., 2208 bits for `numFU = 32`). The spec should document this for area analysis.
+
+**Validation:** VALIDATED. C++ does not have per-FU counters (uses event scheduling). The hardware addition's area cost should be documented. The spec's Section 5.5 described the register fields but did not provide area estimates.
+
+**Changes made:**
+- Section 5.5: Added "Area estimate" note with bit counts for typical (`numFU = 8`) and large (`numFU = 32`) configurations, noting that `SeqNumWidth` dominates and can be truncated for squash comparison.
+
+### MM FUPOOL-HW7: Eager-free squash requires walking all FUs in one cycle
+
+**Issue:** The eager-free squash iterates all `numFU` FUs combinationally. For large pools, this may not be feasible in one cycle. The spec should discuss pipelined squash.
+
+**Validation:** VALIDATED. C++ does not have eager-free squash (uses lazy free via FUCompletion events). The hardware eager-free approach iterates all FUs in Section 3.4's pseudocode. For `numFU > 16`, this may create a long combinational path.
+
+**Changes made:**
+- Section 3.4: Added "Hardware consideration — pipelined squash for large pools" note documenting two approaches for large pools (multi-cycle squash with `SquashWidth`, CAM-based squash) and recommending single-cycle for `numFU ≤ 16`.
+
+### MM FUPOOL-HW8: fu_alloc_fu_pipelined derivation timing unclear
+
+**Issue:** The spec should clarify whether the `fu_alloc_fu_pipelined` derivation from `capabilityMatrix[fu_idx][opClass].pipelined` is combinational (read-only) or registered.
+
+**Validation:** VALIDATED. The `capabilityMatrix` is a read-only structure after construction (ROM). The lookup is combinational — it can be read in the same cycle as the allocation request. The spec's Section 5.1 stated "read-only" but did not explicitly state that the lookup is combinational.
+
+**Changes made:**
+- Section 5.1: Expanded the capabilityMatrix description to explicitly state that the lookup is combinational (ROM), and that `fu_alloc_fu_pipelined` and the completion counter load value are both derived combinationally from the matrix at allocation time.
+
+### MM FUPOOL-HW9: fu_op_latency is pool-level maxOpLatencies, not per-FU
+
+**Issue:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, not the per-FU latency. Different FUs in the same pool may have different latencies for the same op-class. The spec should discuss whether this is a simplification.
+
+**Validation:** ALREADY ADDRESSED. The spec's Section 7.6 ("maxOpLatencies Conservative Approximation") already documents this in detail, including the distinction between `fu_op_latency` (pool-level, for IQ scheduling) and the completion counter load value (per-FU, from `capabilityMatrix`). Section 3.2 also has a "Design consideration — per-FU latency reporting" note discussing an optional `fu_actual_latency` signal. No additional changes needed.
+
+**Changes made:** None — already addressed in Section 7.6 and Section 3.2.
+
+### MM FUPOOL-C1: Squash interface cross-reference to top-level spec
+
+**Issue:** The FUPool spec's interface table lists `fu_squash_valid`/`fu_squash_seqnum` as IQ→FUPool signals, but the top-level spec's Section 3.3.7 is the authoritative reference for these signals. The FUPool spec should cross-reference more clearly.
+
+**Validation:** VALIDATED. The spec's Section 3 intro already states that the parent spec is authoritative for signal definitions, but the squash interface section did not include an explicit cross-reference to the parent spec.
+
+**Changes made:**
+- Section 3.4: Added "Signal definition authoritative in parent spec Section 3.3.7" to both `fu_squash_valid` and `fu_squash_seqnum` signal descriptions.

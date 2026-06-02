@@ -351,7 +351,7 @@ If multiple instructions become ready in the same cycle (e.g., multiple dependen
 
 Within each priority level, wakeups are ordered by sequence number (older instructions first). Up to `MDU_WakeupWidth` wakeups are pushed per cycle; excess wakeups are held in `pendingWakeups` and pushed in subsequent cycles.
 
-> **Hardware design choice note:** This priority order is a hardware design decision, not derived from the gem5 C++ implementation. In gem5 C++, all wakeup sources call the same `moveToReady()` → `iqPtr->addReadyMemInst()` path with no priority arbitration — events are processed sequentially based on when the pipeline calls each function. The priority ordering above is chosen for hardware because: (1) completion wakeups are on the critical path (a completing store unblocks dependent loads), (2) regs-ready wakeups are latency-sensitive but less critical than completion, (3) replay wakeups are lower priority since they represent re-execution of already-attempted instructions, and (4) non-spec-ready wakeups are rare and can tolerate extra latency. Alternative priority orderings are valid hardware design choices that trade off different latency scenarios.
+> **Hardware design choice note:** This priority order is a hardware design decision, not derived from the gem5 C++ implementation. In gem5 C++, all wakeup sources call the same `moveToReady()` → `iqPtr->addReadyMemInst()` path with no priority arbitration — events are processed sequentially based on when the pipeline calls each function. The priority ordering above is chosen for hardware because: (1) completion wakeups are on the critical path (a completing store unblocks dependent loads), (2) regs-ready wakeups are latency-sensitive but less critical than completion, (3) replay wakeups represent instructions that were previously selected for issue but blocked by a transient condition (cache miss, TLB miss) — when the blocking condition resolves, these instructions are likely on the critical path because they were already deemed ready by the IQ's select logic, and delaying them re-introduces the latency that the replay mechanism is designed to hide, (4) non-spec-ready wakeups are for instructions that were deliberately held back by serialization barriers — these are rare events (occurring only at serializing instruction boundaries) and can tolerate additional latency since they are not on the typical execution path. Alternative priority orderings are valid hardware design choices that trade off different latency scenarios.
 
 **Source:** [mem_dep_unit.cc:L603-L612](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L603-L612)
 
@@ -401,7 +401,7 @@ SSIDs are not assigned during `insert()` — the SSIT is only read during dispat
 
 ### 2.14 StoreSet Predictor State Transition Summary
 
-The StoreSet predictor's SSIT, LFST, and storeList are updated through five distinct paths. This section provides a unified view of all state transitions; detailed algorithm descriptions are in Sections 2.1, 2.5, 2.6, 2.9, and 2.12.
+The StoreSet predictor's SSIT, LFST, and storeList are updated through five distinct paths. This section provides a unified view of all state transitions; detailed algorithm descriptions are in Sections 2.1, 2.5, 2.6, 2.9, 2.12, and 2.15.
 
 #### SSIT State Transitions
 
@@ -414,13 +414,13 @@ The StoreSet predictor's SSIT, LFST, and storeList are updated through five dist
 | Periodic clear (`checkClear`) | All SSIT entries invalidated | Section 2.12 |
 | CPU takeover (`takeOverFrom`) | All SSIT entries invalidated | Appendix A.3 |
 
-**Read-only operations:** `checkInst(PC)` (Section 9.1) and `insertStore(PC, ...)` (Section 9.2) read the SSIT but do not modify it.
+**Read-only operations:** `checkInst(PC)` (Section 9.1) and `insertStore(PC, ...)` (Section 2.15) read the SSIT but do not modify it.
 
 #### LFST State Transitions
 
 | Event | LFST Change | Source |
 |-------|-------------|--------|
-| Store dispatch (`insertStore`) | `LFST[ssid] ← store_SN`, `validLFST[ssid] ← true` | Section 9.2 |
+| Store dispatch (`insertStore`) | `LFST[ssid] ← store_SN`, `validLFST[ssid] ← true` | Section 2.15 |
 | Store issue (`issued`) | If `LFST[ssid] == issued_SN`: `validLFST[ssid] ← false` | Section 2.6 |
 | Squash | For each squashed store: if `LFST[ssid]` matches squashed SN: `validLFST[ssid] ← false` | Section 2.9 |
 | Periodic clear (`checkClear`) | All `validLFST[i] ← false` | Section 2.12 |
@@ -432,13 +432,44 @@ The StoreSet predictor's SSIT, LFST, and storeList are updated through five dist
 
 | Event | storeList Change | Source |
 |-------|-----------------|--------|
-| Store dispatch (`insertStore`) | `storeList[store_SN] ← ssid` | Section 9.2 |
+| Store dispatch (`insertStore`) | `storeList[store_SN] ← ssid` | Section 2.15 |
 | Store issue (`issued`) | Remove entry with key `issued_SN` | Section 2.6 |
 | Squash | Remove entries with SN > squashed_num | Section 2.9 |
 | Periodic clear (`checkClear`) | `storeList.clear()` | Section 2.12 |
 | CPU takeover (`takeOverFrom`) | `storeList.clear()` (via `depPred.clear()`) | Appendix A.3 |
 
 **Note:** The storeList is an internal bookkeeping structure used by the StoreSet predictor to track which stores have been inserted but not yet issued or squashed. It is used during `issued()` and `squash()` to identify which LFST entries to invalidate. In hardware, it can be implemented as a CAM keyed by sequence number (Section 7.2).
+
+### 2.15 `insertStore()` — Store Registration in StoreSet Predictor
+
+Called internally by `insert()` (for stores/atomics) and `insertNonSpec()` (for stores/atomics) to register the dispatched store in the StoreSet predictor. This updates the LFST and storeList but does not create MemDepUnit dependency edges — dependency edges are created by the caller.
+
+```
+insertStore(store_PC, store_SN, tid):
+    entry ← SSIT.lookup(store_PC)
+    valid_entry ← entry.valid         // captured before checkClear
+    checkClear()                      // may wipe SSIT/LFST (Section 2.12)
+    if not valid_entry:
+        return                        // no SSID for this PC; nothing to update
+    ssid ← entry.ssid
+    LFST[ssid] ← store_SN
+    validLFST[ssid] ← true
+    storeList[store_SN] ← ssid
+```
+
+**Key behaviors:**
+
+1. **SSIT lookup before clear:** The SSIT entry validity is captured in `valid_entry` *before* `checkClear()` is called. If `checkClear()` fires and clears the SSIT, the captured `valid_entry` is still used to decide whether to update the LFST. This matches the C++ implementation at [store_set.cc:L203-L229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L203-L229) where `valid_entry` is read before `checkClear()`.
+
+2. **LFST overwrite:** The LFST entry for the store's SSID is unconditionally overwritten with the new store's sequence number. This means only the most recently dispatched store in each store set is tracked by the LFST. Earlier stores in the same SSID are implicitly superseded — their dependents were already created at their respective `insert()` times.
+
+3. **storeList insertion:** The store is added to `storeList` (keyed by sequence number, value = SSID). This is used by `issued()` (Section 2.6) to remove the store when it issues, and by `squash()` (Section 2.9) to invalidate LFST entries for squashed stores.
+
+4. **No dependency edge creation:** Unlike `insert()`, `insertStore()` does not create MemDepUnit dependency edges. It only updates the StoreSet predictor's internal tables. The dependency edges (adding the new instruction to producers' `dependInsts` and incrementing `memDeps`) are handled by the caller (`insert()` or `insertNonSpec()`).
+
+5. **`checkClear()` side effect:** Every `insertStore()` call increments the `memOpsPred` counter via `checkClear()`. If the counter exceeds `clearPeriod`, the entire predictor state is wiped (Section 2.12). This is the only path that increments the counter in the current implementation (the `insertLoad()` path also calls `checkClear()` but is not invoked by the MemDepUnit).
+
+**Source:** [store_set.cc:L200-L229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229)
 
 ---
 
@@ -480,11 +511,13 @@ The StoreSet predictor's SSIT, LFST, and storeList are updated through five dist
 |--------|-------|-------------|-------------|
 | `mdu_wakeup_valid` | MDU_WakeupWidth | One valid bit per wakeup port (registered output — see timing note below) | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see Section 4.7.7) | |
-| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted for one cycle when all entries younger than the squash point have been removed and the StoreSet predictor has been notified. The IQ must wait for this signal before resuming issue for the squashed thread. | — |
+| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted for one cycle when all entries younger than the squash point have been removed and the StoreSet predictor has been notified. The IQ must wait for this signal before resuming issue for the squashed thread. **Rationale:** During a multi-cycle squash walk, entries that have not yet been walked have not been marked `squashed`, so `wakeDependents()` could push stale wakeups for entries that will be squashed but have not been reached by the walk. While the IQ independently marks entries as squashed (via the Commit squash signal), preventing incorrect issue selection, the MDU's internal state (`memDepHash`, `instList`, barrier SNs) is inconsistent during the walk. New inserts for the squashed thread received during the walk could create dependencies on entries that are about to be removed, leading to incorrect dependency tracking (e.g., a new load made dependent on a store that will be squashed, causing the load to wait forever). The `mdu_squash_done` signal ensures the MDU's internal state is fully consistent before the IQ sends new inserts for the squashed thread. **Top-level spec note:** This signal is a block-spec addition not yet present in the top-level spec Section 3.3.15; it should be added in a future update. | — |
 
 The IQ maintains a per-entry `mem_deps_ready` scoreboard bit. When `mdu_wakeup_valid[i]` is asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` to determine if a memory instruction can be selected for issue.
 
 **Signal timing:** `mdu_wakeup_valid` and `mdu_wakeup_seqnum` are **registered outputs** — they are asserted in the cycle after the triggering event (completion, regs-ready, replay, or non-spec-ready). The `pendingWakeups` FIFO is drained by a registered process: wakeups enqueued in cycle N appear on the output ports in cycle N+1. This is not a combinational path from input to output; the 1-cycle pipeline register between event detection and wakeup assertion is what avoids a combinational critical path through the MemDepUnit into the IQ's select logic.
+
+**Registered output latency analysis:** The 1-cycle pipeline register adds one cycle of latency to all wakeup paths compared to a combinational design. This is acceptable because: (a) the alternative — a combinational path from MDU event detection through `wakeDependents()` iteration, `memDeps` decrement, readiness check, and into the IQ's select arbiter — would create a long critical path that limits clock frequency; (b) the 1-cycle latency is already accounted for in the timing analysis (Sections 5.1–5.3), where the critical wakeup path (store completion → dependent load eligible for issue) takes 2 cycles total, which is competitive with out-of-order processor designs; (c) for non-critical wakeups (`regsReady`, `nonSpecInstReady`), the additional cycle is inconsequential — these events are not on the critical execution path and the instructions they wake would not have been selected earlier even with a combinational wakeup (the IQ's select phase runs once per cycle regardless). The only scenario where the registered output adds measurable overhead is when a store completes and its dependent load has registers already ready — the load could theoretically issue 1 cycle earlier with a combinational path, but the timing benefit (1 cycle) does not justify the clock frequency penalty from the longer critical path.
 
 ### 3.3 Violation Signal Routing
 
@@ -578,7 +611,7 @@ Hash map from sequence number to `MemDepEntry`. Used for O(1) lookup when `regsR
 |-------|------|-------------|
 | `memDepHash` | unordered_map\<SeqNum, MemDepEntryPtr\> | Key: sequence number (hashed via `SNHash`), Value: entry pointer |
 
-**Hardware implementation:** Content-addressable memory (CAM) keyed by sequence number, or SRAM with hash-bucket organization. The `SNHash` function (`(((sn >> 14) ^ ((sn >> 2) & 0xffff)) & 0x7FFFFFFF)`) can be simplified to a direct modulo for SRAM indexing. The CAM approach provides single-cycle lookup but scales with entry count; the SRAM approach requires collision handling but is more area-efficient for large pools.
+**Hardware implementation:** Content-addressable memory (CAM) keyed by sequence number, or SRAM with hash-bucket organization. The `SNHash` function (`(((sn >> 14) ^ ((sn >> 2) & 0xffff)) & 0x7FFFFFFF)`) can be simplified to a direct modulo for SRAM indexing. **Trade-off analysis:** The XOR-shift hash provides better distribution (fewer collisions) by mixing bits from multiple positions in the sequence number, at the cost of 2 shifts, 1 XOR, and 1 AND gate in the critical path. A direct modulo (bit extraction for power-of-2 SRAM sizes, e.g., `sn & (SRAMSize - 1)`) requires zero combinational logic — it is simply a bit slice of the sequence number. For hardware, the lower bits of a monotonically-increasing sequence number already provide uniform distribution across power-of-2 SRAM banks, making the XOR-shift hash unnecessary for typical pool sizes (64–256 entries). The XOR-shift hash is beneficial only when the SRAM size is not a power of 2 or when sequence numbers have poor lower-bit distribution (e.g., after many squashes creating gaps). **Recommendation:** Use direct bit extraction (`sn[log2(SRAMSize)-1:0]`) for power-of-2 SRAM sizes; use the XOR-shift hash only if collision profiling shows >5% collision rate with direct extraction. The CAM approach provides single-cycle lookup but scales with entry count; the SRAM approach requires collision handling but is more area-efficient for large pools.
 
 **Source:** [mem_dep_unit.hh:L226-L231](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L226-L231)
 
@@ -814,7 +847,7 @@ The IQ does not receive an explicit "dependency predicted" signal — the absenc
 |---|---|
 | `mdu_complete_notify` (thread T) | Process normally. If the completing instruction's SN > squash point, it will be removed by the squash walk when reached. If SN ≤ squash point, it is a non-squashed instruction and `wakeDependents()` operates normally — but any dependent with SN > squash point will have `squashed == true` and will be skipped. |
 | `mdu_regs_ready_notify` (thread T) | Process normally. If the instruction's SN > squash point, it will be marked `squashed` by the squash walk; the `regsReady` flag is set but the wakeup guard `!squashed` prevents a stale wakeup. If SN ≤ squash point, the instruction is unaffected. |
-| `mdu_insert_*` (thread T) | Block or buffer. New inserts for thread T during an ongoing squash are problematic because the squash point may be older than the newly inserted instruction. The recommended hardware approach is to buffer inserts for thread T until `mdu_squash_done` is asserted, then process them. Alternatively, inserts can be processed immediately if the squash walk is guaranteed to remove them (since their SN will be > squash point). |
+| `mdu_insert_*` (thread T) | **Buffer until `mdu_squash_done`.** New inserts for thread T during an ongoing squash are buffered in a per-thread insert FIFO. When `mdu_squash_done` is asserted, the buffered inserts are processed in FIFO order. This is the recommended approach because: (1) the squash walk removes entries from `memDepHash`, so a new insert that creates a dependency on a not-yet-walked entry would produce an incorrect dependency edge (the dependent would wait forever on a producer that will be squashed), and (2) buffering is simpler than the alternative of processing inserts immediately and then relying on the squash walk to clean up any incorrectly-created dependencies, which requires additional logic to detect and remove stale dependency edges. The insert FIFO depth should be at least `MaxWidth` (the dispatch width) to handle the worst case of a full dispatch batch arriving during a single squash cycle. |
 | `mdu_violation_valid` (thread T) | Process normally. Violation training updates the SSIT, which is independent of the squash walk. The SSIT update is safe even during squash because the StoreSet predictor's `squash()` call (issued after the walk completes) only affects the LFST and storeList, not the SSIT. |
 
 **Squash state machine:** The multi-cycle squash operates as a simple two-state machine per thread:
@@ -1209,3 +1242,39 @@ This section documents each review issue, whether it was validated against the C
 | Violation detection and recovery timing could be more explicit | **Yes** — Section 5.4 documented single-cycle violation training timing, and Section 3.3 documented signal routing, but no end-to-end timing diagram existed for the full LSQ → IEW → IQ → MemDepUnit violation flow with both the squash path and the training path shown together. | Added Section 5.9 "Violation Detection and Recovery — End-to-End Timing" with cycle-by-cycle diagrams for both the squash path (Path 1) and the StoreSet training path (Path 2), plus four key timing observations. |
 | Store-set predictor update mechanism not fully documented | **Yes** — Same as GLM S3. Information was scattered across multiple sections without a unified state transition view. | Added Section 2.14 (see GLM S3 above). |
 | Missing discussion of MemDepUnit's interaction with the IQ issue logic | **Yes** — The spec documented individual signals (`mdu_wakeup_valid`, `mdu_issue_notify`, `mdu_complete_notify`) but did not describe how they collectively interact with the IQ's select and writeback phases. The `mem_deps_ready` scoreboard lifecycle (initialization, setting, interaction with squash) was not explicitly documented. | Added Section 3.4 "MemDepUnit Interaction with IQ Issue Logic" documenting: (1) `mem_deps_ready` scoreboard bit lifecycle, (2) issue notification mechanism, (3) completion notification mechanism, (4) issue logic flow pseudocode, (5) wakeup timing during select, (6) squash interaction. |
+
+### B.6 Round 4 Review Issues
+
+#### MM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `mdu_squash_done` necessity is not clearly justified — the spec does not explain why the IQ needs to wait for MDU squash completion | Medium | **Yes** — In the C++ code, squash is synchronous (single function call), so no handshake is needed. In hardware with multi-cycle squash, entries not yet walked have not been marked `squashed`, so `wakeDependents()` could push stale wakeups. More critically, new inserts for the squashed thread during the walk could create dependencies on entries about to be removed, causing dependents to wait forever on a squashed producer. | Updated Section 3.2 `mdu_squash_done` description with a **Rationale** paragraph explaining: (1) stale wakeups during multi-cycle walk, (2) MDU internal state inconsistency during walk, (3) incorrect dependency edges from new inserts. Added **Top-level spec note** flagging that this signal is not yet in the top-level spec Section 3.3.15. |
+| Wakeup priority rationale for `replay > non-spec` is weak — could equally argue replay should be lower priority | Low | **Yes** — The C++ code has no priority arbitration; all sources call the same `moveToReady()` path. The spec's previous rationale ("replay wakeups are lower priority since they represent re-execution") was self-contradictory with the actual priority ordering (replay > non-spec). | Updated Section 2.11 hardware design choice note with stronger rationale: replay wakeups represent instructions previously selected for issue but blocked by a transient condition — they are on the critical path because the IQ already deemed them ready; non-spec-ready wakeups are for deliberately-held serialization barriers that are rare and can tolerate latency. |
+| The `insertStore` path is referenced in Section 2.14 but not fully described as a dedicated subsection | Medium | **Yes** — The `insertStore()` internal logic (SSIT lookup → checkClear → LFST update → storeList insert) was only in Section 9.2 (Algorithm Summary) with no dedicated subsection in Section 2 (Detailed Functionality). The C++ code at [store_set.cc:L200-L229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229) shows the complete flow including the `valid_entry` capture before `checkClear()`. | Added Section 2.15 "`insertStore()` — Store Registration in StoreSet Predictor" with: pseudocode, five key behaviors (SSIT lookup before clear, LFST overwrite, storeList insertion, no dependency edge creation, checkClear side effect), and C++ source references. |
+| `SNHash` function recommendation to "simplify to a direct modulo" needs an explicit trade-off analysis | Low | **Yes** — The C++ `SNHash` at [mem_dep_unit.hh:L60-L69](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L60) uses XOR-shift hash (`(sn >> 14) ^ ((sn >> 2) & 0xffff)`). For power-of-2 SRAM sizes, a direct bit extraction (`sn[log2(SRAMSize)-1:0]`) is equivalent to modulo and requires zero logic. The XOR-shift adds 2 shifts + 1 XOR + 1 AND for better distribution, which is unnecessary for monotonically-increasing sequence numbers with power-of-2 SRAM. | Updated Section 4.2 with explicit **Trade-off analysis** paragraph and **Recommendation**: use direct bit extraction for power-of-2 SRAM sizes; use XOR-shift hash only if collision profiling shows >5% collision rate. |
+| Registered wakeup output 1-cycle latency penalty for non-critical wakeups is not analyzed | Low | **Yes** — The C++ code uses a combinational callback (`iqPtr->addReadyMemInst()`), so there is no latency penalty. The hardware spec's registered output adds 1 cycle to all wakeup paths. The critical path analysis shows the alternative (combinational path through wakeDependents → memDeps decrement → readiness check → IQ select arbiter) would limit clock frequency. | Added **Registered output latency analysis** paragraph to Section 3.2 with three-point justification: (a) combinational alternative creates long critical path, (b) 2-cycle total latency is competitive, (c) non-critical wakeups are inconsequential since IQ select runs once per cycle. |
+| Multi-cycle squash in-flight insert handling should have a definitive choice, not "block or buffer" | Medium | **Yes** — The C++ code processes squash synchronously, so there is no in-flight request issue. The spec previously offered two options (buffer or process immediately) without a definitive recommendation. Buffering is the correct approach because processing inserts immediately during a squash walk can create incorrect dependency edges (dependent waits forever on a producer that will be squashed). | Updated Section 5.6 in-flight request table: `mdu_insert_*` entry now definitively recommends **Buffer until `mdu_squash_done`** with a per-thread insert FIFO, with two-point rationale and FIFO depth recommendation (at least `MaxWidth`). |
+
+#### GLM Review Issues (Round 4)
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Atomic instruction barrier priority — atomics check `hasLoadBarrier()` first (else-if), so if both load and store barriers are outstanding, atomic depends only on load barrier SNs | Medium | **Already addressed** — The spec already documents this in Section 2.1 ("Atomic instructions" paragraph): "This means load barriers take priority over store barriers for atomics: if both a load barrier and a store barrier are outstanding, the atomic depends on the load barrier SNs only (the `else if` structure in the C++ source at [mem_dep_unit.cc:L212-L228](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L212-L228) prevents falling through to the store barrier check)." The C++ code confirms this at lines 212-228. | No change needed. |
+| `insertLoad()` never called — StoreSet has the method but MemDepUnit never invokes it; potential missed optimization | Low | **Already addressed** — The spec already documents this in Section 2.1 ("Side effect of `insertStore()`" paragraph) and Section 2.12. The C++ code confirms `insertLoad()` is never called from `mem_dep_unit.cc` (grep returns no matches). The `insertLoad()` method in `store_set.cc:L193-L198` only calls `checkClear()` and returns — it is otherwise a no-op. | No change needed. |
+| SSID merge is partial — only PC with higher SSID updated; orphaned LFST entries persist until periodic clear | Medium | **Already addressed** — The spec already documents this in Section 9.3 ("SSID merge semantics" paragraph): "the merge is **partial**: only the SSIT entry for the PC with the higher SSID is updated. Other PCs that previously mapped to the higher SSID are NOT updated — they retain the old (now stale) SSID." The C++ code at [store_set.cc:L157-L177](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L157-L177) confirms only the higher-SSID entry is updated. | No change needed. |
+| StallTimeout mechanism is speculative — HW-only addition with no C++ counterpart; effectiveness unvalidated | Low | **Already addressed** — The spec already documents this as a hardware-only addition in Section 4.1 (overflow recovery mechanisms) and Section 6 (`StallTimeout` parameter with note "Set to 0 to disable"). The C++ code has no timeout mechanism (unbounded `std::vector` makes it unnecessary). | No change needed. |
+| Barrier simplification unvalidated — conservative approach recommended but no benchmarking data | Low | **Already addressed** — The spec already documents this as a recommendation in Section 4.4 with the caveat: "The full multi-SN tracking can be added as an optimization if benchmarking shows the conservative approach causes excessive stall cycles." No C++ counterpart exists for the OR-reduction simplification. | No change needed. |
+
+#### DS Review Issues (Round 4)
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `MemDepEntry` with `shared_ptr` — deviated from C++ reference counting to explicit lifetime management | Info | **Already addressed** — Documented in Section 7.4 (MemDepEntry Lifetime Management) and Appendix B.4. The C++ code uses `std::shared_ptr<MemDepEntry>` at [mem_dep_unit.hh:L176](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L176); the spec uses a fixed-size entry pool with SRAM free-list. | No change needed. |
+| `storeList` for squash — deviated with direct LFST scan option | Info | **Already addressed** — Documented in Section 7.2 (StoreList hardware implementation note) and Section 2.14 (storeList state transitions). The C++ code uses `std::map<InstSeqNum, int, ltseqnum>` at [store_set.hh:L163](file:///home/cp/gem5/src/cpu/o3/store_set.hh#L163); the spec offers CAM or LFST-direct-scan alternatives. | No change needed. |
+
+#### Kimi Review Issues (Round 4)
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| Spec was reviewed in prior sessions and found adequate | **Confirmed** — The Kimi review (Section 14.2) gives APPROVED status with no new issues. The strengths noted (StoreSet predictor, load replay, IQ/LSQ interaction) are all covered in the current spec. | No change needed. |

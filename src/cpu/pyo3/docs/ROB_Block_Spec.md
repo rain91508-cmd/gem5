@@ -82,7 +82,7 @@ for i in 0 .. InsertWidth-1:
 
 > **`rob_insert_set_executed` assertion responsibility:** The IEW determines at dispatch time which instructions bypass the IQ and asserts `rob_insert_set_executed` accordingly. The ROB does not validate that only NOPs have this flag set — it trusts the IEW/Rename assertion. If `rob_insert_set_executed = 1` is incorrectly asserted for a non-NOP instruction, that instruction will never receive a WB→ROB update and will remain at the ROB head with `executed = 1` but potentially incorrect result data. This is a design-time correctness constraint, not a runtime check.
 
-> **gem5 deviation:** In gem5, `rob->insertInst(inst)` is called by **Commit** inside `Commit::getInsts()` ([commit.cc:1314](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1314)), not by Rename. This spec consolidates both the free-entry query and insertion into a single Rename→ROB interface, eliminating one cycle of pipeline latency and the indirection through Commit.
+> **gem5 deviation:** In gem5, `rob->insertInst(inst)` is called by **Commit** inside `Commit::getInsts()` ([commit.cc:1314](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1314)), not by Rename. This spec consolidates both the free-entry query and insertion into a single Rename→ROB interface, eliminating one cycle of pipeline latency and the indirection through Commit. **Commit is never a producer of insert signals** — the `rob_insert_req_valid`, `rob_insert_set_can_commit`, and `rob_insert_set_executed` signals are driven exclusively by Rename (with IEW determining the instruction type at dispatch time). This is a deliberate architectural boundary: Commit consumes ROB state (head read, retire) and issues control operations (squash, clear canCommit), but never writes ROB entries.
 
 ### 2.3 Head/Tail Management
 
@@ -185,7 +185,7 @@ The ROB performs an **associative lookup by sequence number** to find the target
 | CAM lookup | 0 cycles (parallel match) | High (`ROBSize × SeqNumWidth` tag CAM) | No constraints on seqNum assignment; always works |
 | SRAM index array | 0–1 cycles (0 if register-file index, 1 if SRAM read) | Medium (`SeqNumRange × log2(ROBSize)` SRAM) | Requires seqNum-to-index map maintenance on insert/squash; index must be updated on every insert and cleared on squash |
 
-The recommended approach for hardware is (1) when the sequence number space and ROB size have a known relationship, or (3) otherwise. Approach (1) is preferred for single-thread or Partitioned SMT configurations where seqNums are contiguous within each thread's ROB region. For Dynamic SMT where entries from different threads interleave, approach (3) with per-thread index arrays is recommended. Approach (2) is not recommended due to area cost but may be justified for small ROBs (≤64 entries) where the CAM area overhead is acceptable.
+The recommended approach for hardware is (1) when the sequence number space and ROB size have a known relationship, or (3) otherwise. Approach (1) is preferred for single-thread or Partitioned SMT configurations where seqNums are contiguous within each thread's ROB region. For Dynamic SMT where entries from different threads interleave, approach (3) with per-thread index arrays is recommended. Approach (2) is not recommended for large ROBs due to area cost but **may be the best choice for small ROBs (≤64 entries)** where: (a) the `ROBSize × SeqNumWidth` tag CAM area is acceptable (e.g., 64 × 48 bits ≈ 384 bytes), (b) the O(1) parallel lookup provides the best timing with no dependency on seqNum contiguity, and (c) the CAM eliminates the need for index maintenance on insert/squash. For ROBs in the 65–128 entry range, approach (3) with a per-thread SRAM index array is preferred as a compromise between area and lookup latency.
 
 ### 2.6 Commit Read and Retire
 
@@ -438,6 +438,8 @@ for d in 0 .. entry.num_dests-1:
 **Commit-time register reclamation (non-squash path):** For instructions that commit normally (not squashed), the ROB entry's `prev_phys_reg[d]` identifies the old physical register that can be freed via `cmt_fl_free_req(prevPhysReg)`. This is separate from the squash recovery path — at commit, `phys_dest_reg[d]` becomes the committed architectural mapping, and `prev_phys_reg[d]` is the register being replaced. The commit path does not use the ROB walk interface; it reads `prev_phys_reg[d]` directly from the head instruction via `rob_head_inst`.
 
 > **Critical latency concern:** Without rename map checkpointing, a full ROB walk takes `ceil(num_squashed / SquashWidth)` cycles. For a 256-entry ROB with `SquashWidth=8`, this is 32 cycles. Per the top-level spec (Section 5.1), **rename map checkpointing is mandatory for `ROBSize > 64`** (Option 3 hybrid approach: per-branch checkpoint + ROB walk for entries between checkpoint and squash point). With per-branch checkpointing, only the entries between the checkpoint and the squash point need walking, bounded by `SquashCheckpointInterval` entries. The `SquashCheckpointInterval` parameter in Section 6 defines this bound.
+>
+> **ROB's role in checkpointing:** The ROB **enforces** the `SquashCheckpointInterval` bound by providing the walk interface that reads entries between the checkpoint and the squash point. The ROB does **not** implement checkpointing logic — checkpoint creation, storage, and restoration are the responsibility of the Rename block. The ROB's `SquashCheckpointInterval` parameter constrains the maximum walk distance; the actual checkpoint placement is determined by Rename at branch prediction time. This separation of concerns means the ROB spec does not describe how checkpoints are created or stored — only how the ROB supports the walk-based recovery that complements checkpointing.
 
 ### 2.9 SMT Partitioning
 
@@ -529,6 +531,8 @@ For **Partitioned** policy, per-thread banks aligned to partition boundaries are
 
 For **Dynamic** and **Threshold** policies, unified banks with priority arbitration (Section 2.11) are recommended since threads share the full SRAM address range and partition-aligned banking is not possible.
 
+**Bank conflict probability under Dynamic policy:** With `B` banks and `T` active threads, the probability of a bank conflict when two threads access the same bank simultaneously is `1/B`. For `B = 4` and `T = 2`, the expected conflict rate is 25% per concurrent access pair. The impact is mitigated by the priority arbitration (Section 2.11): the lower-priority access is deferred by one cycle. In the worst case (all `T` threads inserting simultaneously), up to `T - 1` inserts may be deferred per cycle. The round-robin priority rotation (Section 2.9.1) ensures fairness over multi-cycle windows. For `T = 2` and `B ≥ 4`, the expected throughput loss from bank conflicts is ≤6% (1 conflict every 4 cycles on average, with 1-cycle deferral). Increasing `B` to 8 reduces the conflict rate to 12.5% for `T = 2`.
+
 ### 2.10 Empty Detection
 
 The ROB exposes two distinct empty signals for different purposes:
@@ -570,29 +574,19 @@ A minimum 2R/3W configuration supports all agents without time-multiplexing. Wit
 
 #### 2.11.0 Worst-Case Simultaneous Write Port Contention
 
-The three write ports are required because the following worst-case scenario can occur simultaneously in a single cycle:
+The three write ports specified in Section 2.11 are required because the following worst-case scenario can occur simultaneously in a single cycle:
 
 | Write port | Agent | Scenario | Entries/cycle |
 |------------|-------|----------|---------------|
 | Write port 1 (tail) | Rename insert | Normal pipeline operation: Rename inserts up to `InsertWidth` instructions at `tail_ptr` | Up to `InsertWidth` |
-| Write port 2 (associative) | WB update | Writeback completes up to `MaxWidth` instructions; each requires associative lookup by `seqnum` to update arbitrary entries | Up to `MaxWidth` |
+| Write port 2 (associative) | WB update + Commit clear canCommit | Writeback completes up to `MaxWidth` instructions; Commit may clear 1 canCommit. Time-multiplexed within the same half-cycle (Section 2.11.2) | Up to `MaxWidth + 1` |
 | Write port 3 (sequential) | Squash invalidation | Active squash walk invalidates up to `SquashWidth` entries from tail toward head | Up to `SquashWidth` |
 
 **Worst-case total write bandwidth:** `InsertWidth + MaxWidth + SquashWidth` entries per cycle. For typical parameters (InsertWidth=6, MaxWidth=8, SquashWidth=8), this is 22 writes/cycle across 3 ports.
 
-**Why 3 ports are the minimum:**
-1. **Rename insert** writes at `tail_ptr` (sequential, deterministic address) — this is a dedicated tail port.
-2. **WB update** writes to arbitrary entries by `seqnum` (associative/random access) — this requires an independent write port because the target addresses are data-dependent and cannot be predicted.
-3. **Squash invalidation** writes sequentially from tail toward head — this overlaps with neither the tail port (different addresses during active squash) nor the WB port (different entries in the common case).
+**Why 3 ports are the minimum:** The three write streams target non-overlapping address patterns in the common case — insert at tail (sequential), WB at arbitrary positions (associative), and squash from tail toward head (sequential decrement). During active squash, the squash walk and insert target different regions (squash walks backward from tail, insert writes at tail). The WB update targets arbitrary entries that cannot be predicted, requiring an independent port. The Commit clear canCommit shares the WB port because it targets at most 1 entry/cycle and can be time-multiplexed within the same half-cycle.
 
-**Commit clear canCommit** (priority 4) shares write port 2 with WB update because it also targets an arbitrary entry by `seqnum`. Since Commit only clears `can_commit` on the head instruction (at most 1/cycle), and WB updates target completed instructions (which are not at the head in the common case), time-multiplexing within the same half-cycle is feasible.
-
-**Banking strategy for multi-port SRAM:** A multi-banked SRAM (Section 2.11.3) with `B ≥ 3` banks allows the three write streams to target different banks in the common case. With `B = 4` and sequential interleaving (`bank = slot_index mod 4`):
-- Rename insert targets bank `tail_ptr mod 4` — one bank per cycle.
-- WB update targets up to `MaxWidth` different banks (spread across banks by seqnum-to-index mapping).
-- Squash invalidation targets `SquashWidth` consecutive banks (stride-1 access from `squash_it`).
-
-Bank conflicts occur when two write streams target the same bank. The priority table in Section 2.11 resolves these: squash (priority 1) wins over WB update (priority 3), which wins over Rename insert (priority 6). A losing writer must retry in the next cycle or buffer the write in a per-bank write queue.
+**Banking strategy for multi-port SRAM:** A multi-banked SRAM (Section 2.11.3) with `B ≥ 3` banks allows the three write streams to target different banks in the common case. Bank conflicts occur when two write streams target the same bank; the priority table in Section 2.11 resolves these. A losing writer must retry in the next cycle or buffer the write in a per-bank write queue.
 
 **Alternative: Multi-port register file.** For small ROBs (≤64 entries), a true multi-port register file (2R/3W) avoids banking entirely. Area scales as `O(ports² × entries)`, so this is only feasible for small ROBs. For larger ROBs, banked SRAM with conflict resolution is preferred.
 
@@ -627,6 +621,41 @@ Second half-cycle (read phase):
 **Conflict resolution:** If Commit read and WB update target the same entry in the same cycle, the WB update takes priority (it writes the latest state) and Commit reads the updated value in the second half-cycle. This is consistent with the combinational (same-cycle) WB→ROB timing specified in the top-level spec (Section 3.4.17).
 
 If multiple writes target the same ROB entry in the same cycle (e.g., WB update + squash invalidation), the squash invalidation takes priority — a squashed instruction's WB update is discarded. This is enforced by the priority ordering (squash > WB).
+
+**Half-cycle waveform (2R/2W configuration):**
+
+```
+          ┌──────────────────────┐──────────────────────┐──────────────────────┐
+clk       │                      │                      │                      │
+          └──────────────────────┘──────────────────────┘──────────────────────┘
+
+          ║ WRITE PHASE          ║ READ PHASE           ║ WRITE PHASE          ║
+          ║ (rising → mid)       ║ (mid → rising)       ║ (rising → mid)       ║
+          ║                      ║                      ║                      ║
+Cycle N:  ║ Squash invalidation  ║ Recovery walk read   ║                      ║
+          ║ WB update writes     ║ Commit head read     ║                      ║
+          ║ Commit clear canCmt  ║                      ║                      ║
+          ║ Rename insert writes ║                      ║                      ║
+          ║                      ║                      ║                      ║
+Cycle N+1:║ ...                  ║ ...                  ║                      ║
+          ╟──────────────────────╫──────────────────────╫──────────────────────╢
+
+          ↑                      ↑                      ↑
+        rising                 mid                    rising
+         edge                  edge                    edge
+
+Write phase order (within first half-cycle):
+  1. Squash invalidation (priority 1) → write port 3
+  2. WB update (priority 3)            → write port 2
+  3. Commit clear canCommit (priority 4)→ write port 2 (after WB)
+  4. Rename insert (priority 6)        → write port 1
+
+Read phase order (within second half-cycle):
+  1. Recovery walk read                → read port 2
+  2. Commit head read                  → read port 1
+```
+
+The write phase occurs first so that the read phase in the same cycle observes the updated state. This is critical for the WB→Commit RAW hazard: WB writes `can_commit = 1` in the write phase, and Commit reads the updated `can_commit` in the read phase of the same cycle, enabling same-cycle commit of completing instructions.
 
 #### 2.11.3 Multi-Banked Configuration
 
@@ -723,6 +752,8 @@ and should be added in a future update:
 
 ### 3.4 ROB → Rename (Squash Recovery Walk Response — `SquashWidth` entries per cycle)
 
+> **Cross-reference:** The `rob_squash_walk_*` signals defined in this section are consumed by the Rename block's squash recovery logic. The Rename block spec ([Rename_Block_Spec.md](Rename_Block_Spec.md)) documents how these signals are used for `rmap_set_req` (rename map restoration) and `freeingInProgress` population (physical register reclamation). The top-level spec Section 3.3.14 lists these signals in the Rename↔ROB interface table. This block spec owns the signal definitions and timing; the Rename block spec owns the consumption semantics.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `rob_squash_walk_valid[SquashWidth]` | SquashWidth | Walk entry is valid (array: one per walk slot) |
@@ -767,7 +798,7 @@ and should be added in a future update:
 | `rob_free_entries` | log2(ROBSize+1) | Free ROB entries (per thread) |
 | `rob_youngest_seqnum` | SeqNumWidth | Sequence number of the youngest (most recently inserted) instruction per thread. Updated on each insert (Section 2.2). Used by Commit for squash validation: a squash from IEW is only accepted if `squashedSeqNum <= rob_youngest_seqnum` ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). |
 | `rob_entries_changed` | MaxThreads | Per-thread pulsed signal asserted for one cycle when `count[tid]` changes (insert, retire, squash completion). Used by Commit to gate `checkEmptyROB` and broadcast free-entry counts to IEW (Section 2.10). Replaces gem5's Commit-internal `changedROBNumEntries[tid]`. |
-| `rob_clear_can_commit_ack` | 1 | Acknowledgment that canCommit was cleared on the requested entry |
+| `rob_clear_can_commit_ack` | 1 | Acknowledgment that canCommit was cleared on the requested entry. **Implementation note:** Since `rob_clear_can_commit` always targets the current head entry (Section 2.6.3), Commit already knows the operation's target via `head_ptr[tid]`. The ack signal is therefore **optional** — a hardware implementation may omit it if Commit tracks the clear-canCommit operation internally (e.g., by re-reading `rob_head_ready` in the next cycle to confirm `can_commit = 0`). The ack is included in this spec for interface uniformity with other write operations, but its removal saves 1 signal in the ROB→Commit bus. |
 
 > **`rob_can_commit` interaction with Commit's thread selection policy:** The `rob_can_commit` signal is an OR-reduction of per-thread `rob_head_ready[tid]` signals. It serves as a **quick check** for Commit: if `rob_can_commit = 0`, no thread has a committable head and Commit can skip its thread selection logic entirely (power optimization). When `rob_can_commit = 1`, Commit must perform thread arbitration to select which thread to commit from. The thread selection policy (round-robin, oldest-first, etc.) is a Commit-internal decision — the ROB does not influence thread priority. The ROB exposes per-thread `rob_head_valid[tid]` and `rob_head_ready[tid]` signals (Section 3.6) that Commit uses for arbitration. In gem5, `ROB::canCommit()` ([rob.cc:275-285](file:///home/cp/gem5/src/cpu/o3/rob.cc#L275-L285)) iterates over all active threads checking `isHeadReady(tid)`, which is equivalent to computing this OR-reduction.
 
@@ -821,6 +852,8 @@ The following table defines the definitive ROB entry layout as stored in the SRA
 > **Write-time partitioning:** Fields written by Rename insert are stable from cycle N onward. Fields written by WB→ROB (`status`, `executed`, `can_commit`, `fault`, `dest_misc_reg_val`) are updated later when execution completes. The `can_commit` field has three possible writers: Rename insert (initial value), WB→ROB (re-assert on completion), and Commit clear (for non-speculative scheduling, Section 2.6.3). The `status` field has three possible writers: Rename insert (InROB), WB→ROB (CanCommit), and Squash (Squashed). Write priority on conflict: Squash > WB→ROB > Commit clear > Rename insert (matches Section 2.11 priority ordering).
 
 > **Critical fields for commit-time register reclamation:** `prev_phys_reg[]` and `phys_dest_reg[]` are essential for both commit and squash paths. At commit, `phys_dest_reg[]` identifies which physical registers are now committed (architectural state), and `prev_phys_reg[]` identifies the old physical registers that can be freed (added to the free list via `cmt_fl_free_req`). At squash, `prev_phys_reg[]` provides the restore target for `rmap_set_req(archReg, prevPhysReg)`, and `phys_dest_reg[]` identifies the speculative physical registers to add to `freeingInProgress`. These fields are written once at Rename insert and never modified — they must be preserved through squash invalidation (the squash walk writes `status = Squashed` but does not overwrite `prev_phys_reg[]` or `phys_dest_reg[]`). This is why the recovery walk (Section 2.8) can read these fields from squashed entries.
+
+> **Fields not stored in the ROB entry:** The `dependInsts` vector used by gem5's `MemDepUnit` ([mem_dep_unit.hh:201](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L201)) is **not** stored in the ROB entry — it is internal to the MemDepUnit. Similarly, IQ-related fields (issued status, source readiness), LSQ pointers, and scoreboard state are managed by their respective blocks and do not appear in the ROB entry. The ROB entry stores only the fields needed for commit-time state update and squash-time recovery.
 
 ### 4.1 `rob_head_inst` — Read View (ROB → Commit)
 
@@ -1251,3 +1284,103 @@ in the same cycle with no additional pipeline stages needed.
 **Validated:** Yes. The signals exist but the back-pressure protocol was not documented.
 
 **Change:** Added Section 2.13 "ROB Fullness Back-Pressure on Rename" documenting: (1) the four-step back-pressure protocol (query → response → stall decision → insert guard), (2) the back-pressure propagation path (ROB full → Rename stalls → Decode stalls), (3) timing of free-entry visibility (one-cycle lag due to half-cycle access), and (4) interaction with SMT policies. Also added timing annotation to `rob_insert_ack` in Section 3.2.
+
+#### MM-O1 (OBSERVATION): Section 2.11.0 partially duplicates Section 2.11 port requirement analysis
+
+**Issue:** Section 2.11.0 ("Worst-Case Simultaneous Write Port Contention") repeats the port requirement analysis already given in Section 2.11's table. The two analyses are consistent but redundant.
+
+**C++ Validation:** N/A — documentation structure issue.
+
+**Validated:** Yes. The redundancy is confirmed.
+
+**Change:** Consolidated Section 2.11.0 by: (1) removing the numbered list justifying each port (redundant with Section 2.11's port specification table), (2) merging the Commit clear canCommit port-sharing explanation into the "Why 3 ports are the minimum" paragraph, (3) removing the detailed B=4 banking example (already covered in Section 2.11.3), and (4) updating the write port 2 description to include Commit clear canCommit with time-multiplexing reference.
+
+#### MM-O2 (OBSERVATION): ROB's role in per-branch checkpointing is implicit
+
+**Issue:** The spec references `SquashCheckpointInterval` and per-branch checkpointing but does not explicitly state that the ROB only enforces the bound — it does not implement checkpointing.
+
+**C++ Validation:** In gem5, checkpointing is not implemented (the history buffer serves a different purpose). The top-level spec Section 5.1 mandates per-branch checkpointing for `ROBSize > 64`, but the checkpointing logic is a Rename concern.
+
+**Validated:** Yes. The ROB provides the walk interface; checkpointing is implemented by Rename.
+
+**Change:** Added "ROB's role in checkpointing" note to Section 2.8.3 explicitly stating that the ROB enforces the `SquashCheckpointInterval` bound but does not implement checkpointing logic, and that checkpoint creation/storage/restoration is the Rename block's responsibility.
+
+#### MM-O3 (OBSERVATION): `rob_clear_can_commit_ack` is questionable
+
+**Issue:** Since `rob_clear_can_commit` always targets the head entry, Commit already has the head pointer and doesn't need an acknowledge. The additional ack signal adds wiring.
+
+**C++ Validation:** In gem5, `clearCanCommit()` ([dyn_inst.hh:776](file:///home/cp/gem5/src/cpu/o3/dyn_inst.hh#L776)) is a direct method call with no return value — there is no acknowledgment. The hardware spec added the ack for interface uniformity.
+
+**Validated:** Yes. The ack is not needed for functional correctness but provides interface uniformity.
+
+**Change:** Added an implementation note to the `rob_clear_can_commit_ack` signal in Section 3.6 marking it as **optional**, explaining that Commit can track the operation internally by re-reading `rob_head_ready`, and noting that its removal saves 1 signal in the ROB→Commit bus.
+
+#### MM-O4 (OBSERVATION): CAM-based lookup dismissed too quickly for small ROBs
+
+**Issue:** Approach (2) in Section 2.5 is dismissed as "not recommended" but for small ROBs (≤64) the area overhead is acceptable and the O(1) parallel lookup has the best timing.
+
+**C++ Validation:** In gem5, `ROB::findInst()` ([rob.cc:514-523](file:///home/cp/gem5/src/cpu/o3/rob.cc#L514-L523)) does a linear scan — there is no associative lookup. The hardware spec's three approaches are all hardware elaborations.
+
+**Validated:** Yes. For small ROBs, CAM is a viable approach.
+
+**Change:** Expanded the recommendation in Section 2.5 to state that approach (2) **may be the best choice for small ROBs (≤64 entries)** with specific justification: acceptable area, best timing, and no index maintenance. Added a recommendation for the 65–128 entry range (approach 3).
+
+#### MM-O5 (OBSERVATION): Half-cycle time-multiplexing should be illustrated with a waveform
+
+**Issue:** The half-cycle access schedule in Section 2.11.2 is described in prose and pseudocode only. A waveform diagram would clarify the write-phase-first / read-phase-second ordering.
+
+**C++ Validation:** N/A — hardware timing documentation.
+
+**Validated:** Yes. A waveform would improve clarity.
+
+**Change:** Added an ASCII waveform diagram to Section 2.11.2 showing: clock edges, write/read phase boundaries, agent-to-port mapping within each phase, and the write-phase-first ordering rationale for WB→Commit RAW hazard resolution.
+
+#### MM-X1 (CROSS-BLOCK): `rob_squash_walk_*` cross-reference to Rename spec is implied but not explicit
+
+**Issue:** The `rob_squash_walk_*` interface (Section 3.4) is fully owned by the ROB spec but the cross-reference to the Rename block spec is implied, not explicit.
+
+**C++ Validation:** In gem5, `Rename::doSquash()` walks the history buffer — there is no ROB walk interface. The hardware spec's walk interface is a new HW-only interface.
+
+**Validated:** Yes. An explicit cross-reference would prevent implementer confusion.
+
+**Change:** Added a cross-reference note to Section 3.4 pointing to the Rename block spec for consumption semantics, and to the top-level spec Section 3.3.14 for the interface signal listing.
+
+#### MM-X2 (CROSS-BLOCK): "Commit is never a producer" note for insert signals
+
+**Issue:** The ROB spec describes the insert interface (Section 2.2, 3.1) but does not explicitly state that Commit is never a producer of insert signals. This could confuse implementers who know gem5's Commit-driven insertion model.
+
+**C++ Validation:** In gem5, `ROB::insertInst()` is called by Commit ([commit.cc:1314](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1314)). The hardware spec deviates by having Rename insert directly. The Commit spec (Section 7.5) makes this explicit, but the ROB spec does not.
+
+**Validated:** Yes. An explicit note in the ROB spec would prevent confusion.
+
+**Change:** Added "Commit is never a producer of insert signals" note to Section 2.2's gem5 deviation paragraph, listing the specific signals that are exclusively driven by Rename and explaining the architectural boundary.
+
+#### DS-A1 (AREA FOR IMPROVEMENT): Bank conflict quantification for Dynamic SMT
+
+**Issue:** The spec mentions bank conflicts under Dynamic SMT policy but does not quantify the expected conflict rate or throughput impact.
+
+**C++ Validation:** N/A — hardware performance analysis. The C++ code has no concept of SRAM banking.
+
+**Validated:** Yes. Quantification would help implementers size the banking.
+
+**Change:** Added "Bank conflict probability under Dynamic policy" paragraph to Section 2.9.2 with: conflict probability formula (1/B for 2 threads), expected throughput loss for B=4 and B=8, and worst-case deferral analysis.
+
+#### DS-A2 (AREA FOR IMPROVEMENT): `dependInsts` cross-reference
+
+**Issue:** The `MaxMemDependents = 8` parameter is mentioned in the MemDepUnit spec but the ROB's per-entry `dependInsts` storage requirement is not here — the ROB doesn't store `dependInsts`, but a reader might expect it.
+
+**C++ Validation:** The `dependInsts` vector is in `MemDepEntry` ([mem_dep_unit.hh:201](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L201)), not in the ROB entry. The ROB entry format (Section 4.0) does not include `dependInsts`.
+
+**Validated:** Yes. A cross-reference would prevent reader confusion.
+
+**Change:** Added "Fields not stored in the ROB entry" note to Section 4.0 explicitly listing `dependInsts` (MemDepUnit), IQ fields, LSQ pointers, and scoreboard state as fields managed by their respective blocks.
+
+#### DS-A3 (AREA FOR IMPROVEMENT): `rob_entries_changed` pulse metastability across clock domains
+
+**Issue:** The `rob_entries_changed` signal is pulsed for 1 cycle when `count[tid]` changes, raising a metastability concern across clock domains.
+
+**C++ Validation:** In gem5, `changedROBNumEntries[tid]` is a boolean flag set within the same tick — there is no cross-clock-domain concern. The ROB and Commit operate in the same clock domain (same CPU tick).
+
+**Validated:** No. This is **not a valid concern**. The ROB and Commit are synchronous (same clock domain, same pipeline). The `rob_entries_changed` pulse is a combinational signal within the same clock domain — no metastability risk exists. Cross-clock-domain synchronization would only be needed if the ROB and Commit were in different frequency domains, which is not the case in this architecture.
+
+**Change:** None needed.
