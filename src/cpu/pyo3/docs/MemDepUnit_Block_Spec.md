@@ -512,6 +512,7 @@ insertStore(store_PC, store_SN, tid):
 | `mdu_wakeup_valid` | MDU_WakeupWidth | One valid bit per wakeup port (registered output — see timing note below) | `iqPtr->addReadyMemInst()` at [mem_dep_unit.cc:L611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611) |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see Section 4.7.7) | |
 | `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted for one cycle when all entries younger than the squash point have been removed and the StoreSet predictor has been notified. The IQ must wait for this signal before resuming issue for the squashed thread. **Rationale:** During a multi-cycle squash walk, entries that have not yet been walked have not been marked `squashed`, so `wakeDependents()` could push stale wakeups for entries that will be squashed but have not been reached by the walk. While the IQ independently marks entries as squashed (via the Commit squash signal), preventing incorrect issue selection, the MDU's internal state (`memDepHash`, `instList`, barrier SNs) is inconsistent during the walk. New inserts for the squashed thread received during the walk could create dependencies on entries that are about to be removed, leading to incorrect dependency tracking (e.g., a new load made dependent on a store that will be squashed, causing the load to wait forever). The `mdu_squash_done` signal ensures the MDU's internal state is fully consistent before the IQ sends new inserts for the squashed thread. **Top-level spec note:** This signal is a block-spec addition not yet present in the top-level spec Section 3.3.15; it should be added in a future update. | — |
+| `mdu_drain_done` | 1 | Drain complete acknowledgment. Asserted for one cycle when all MemDepUnit tracking structures are empty (`instsToReplay`, `memDepHash`, and all `instList` per thread). Used by the CPU controller for drain/sleep transitions. In gem5 C++, this check is performed by polling `isDrained()` (Appendix A.1); the hardware signal replaces polling with an event-driven notification. | — |
 
 The IQ maintains a per-entry `mem_deps_ready` scoreboard bit. When `mdu_wakeup_valid[i]` is asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` to determine if a memory instruction can be selected for issue.
 
@@ -545,7 +546,7 @@ The MemDepUnit and the IQ's issue logic interact through three mechanisms:
 
 **1. Scoreboard bit (`mem_deps_ready`):** Each IQ entry has a `mem_deps_ready` scoreboard bit that is managed exclusively by the MemDepUnit's wakeup signals. The IQ's select logic checks both `regs_ready` and `mem_deps_ready` — a memory instruction is eligible for issue only when both are true. The `mem_deps_ready` bit is initialized to 0 when the instruction is inserted into the IQ and is set to 1 only when `mdu_wakeup_valid` is asserted for that instruction's sequence number. The IQ never clears `mem_deps_ready` — it is set once by the MemDepUnit and remains set until the instruction is issued or squashed.
 
-**2. Issue notification (`mdu_issue_notify`):** When the IQ selects a memory instruction for issue, it notifies the MemDepUnit via `mdu_issue_notify` / `mdu_issue_inst`. The MemDepUnit uses this notification to update the StoreSet predictor's `issued()` method (Section 2.6), which removes the store from the `storeList` and potentially invalidates the LFST entry. This notification is not on the critical issue path — the instruction issues regardless of whether the MemDepUnit has processed the notification.
+**2. Issue notification (`mdu_issue_notify`):** When the IQ selects a memory instruction for issue, it notifies the MemDepUnit via `mdu_issue_notify` / `mdu_issue_inst`. The MemDepUnit uses this notification to update the StoreSet predictor's `issued()` method (Section 2.6), which removes the store from the `storeList` and potentially invalidates the LFST entry. This notification is not on the critical issue path — the instruction issues regardless of whether the MemDepUnit has processed the notification. **Safety property:** If `mdu_issue_notify` is lost or delayed, the only consequence is a stale LFST entry that may cause a false positive (unnecessary stall) on a future dispatch — never a correctness violation. The LSQ is the ultimate arbiter of memory ordering correctness; the StoreSet predictor is a performance optimization. A missed issue notification means a store's LFST entry remains valid after the store has issued, so a subsequently-dispatched load may be predicted dependent on an already-issued store. This causes the load to wait until the store completes (which may have already happened), resulting in at most one extra cycle of unnecessary stall.
 
 **3. Completion notification (`mdu_complete_notify`):** When a memory instruction completes execution (signaled by the LSQ/IEW writeback path), the IQ relays this to the MemDepUnit via `mdu_complete_notify` / `mdu_complete_inst`. The MemDepUnit uses this to wake dependent instructions (Section 2.7). The completion notification triggers the proactive wakeup push in the next cycle (Section 5.1).
 
@@ -821,6 +822,8 @@ Cycle N:   mdu_insert_load_req asserted for load L
 
 The IQ does not receive an explicit "dependency predicted" signal — the absence of a wakeup is the implicit indicator that the instruction has unresolved memory dependencies.
 
+**Insert throughput:** The MemDepUnit accepts up to `MaxWidth` inserts per cycle (matching the dispatch width). Each insert requires one SSIT SRAM read port (for `checkInst` or `insertStore` lookup). To support `MaxWidth` concurrent inserts, the SSIT must either be multi-ported (1 read port per insert lane) or accessed via time-multiplexing within the cycle. For typical designs with `MaxWidth = 4–8`, a banked SRAM with `MaxWidth` banks (each bank handles one PC hash partition) avoids port contention. The LFST is only written by `insertStore()` (stores/atomics), so its write port requirement is lower (typically `MaxWidth / 2` assuming ~50% stores).
+
 ### 5.4 Violation Training — Single Cycle
 
 `violation()` performs two SSIT lookups (load PC and store PC), potentially two SSIT writes (to assign/merge SSIDs), all in a single cycle. This does not block the pipeline — it runs in parallel with the squash path.
@@ -871,6 +874,8 @@ SQUASH_IDLE ──mdu_squash_valid──> SQUASH_WALKING
 
 - **SQUASH_IDLE:** No squash in progress. All requests processed normally.
 - **SQUASH_WALKING:** Walking `instList[tid]` from tail, removing entries with SN > squash point at `MDU_SquashWidth` entries per cycle. In-flight requests for other threads are processed normally. In-flight requests for the squashed thread follow the table above. When all entries have been walked, `depPred.squash()` is called and `mdu_squash_done` is asserted, transitioning back to SQUASH_IDLE.
+
+**Cross-thread independence:** Each hardware thread has its own MemDepUnit instance with independent `memDepHash`, `instList`, barrier SNs, and squash state machine. A squash for thread T0 does not affect the state machine or processing of any other thread T1. The `mdu_squash_done` signal is per-MemDepUnit (i.e., per-thread). In-flight requests for non-squashed threads are always processed normally, regardless of any ongoing squash on another thread.
 
 **Squash internal operations per squashed entry:**
 1. Erase SN from `loadBarrierSNs` and `storeBarrierSNs` (O(1) per set)
@@ -947,6 +952,18 @@ Cycle N+2: MemDepUnit calls depPred.violation(store_PC, load_PC)
 2. The trained dependency takes effect on the **next** dispatch of the violating load's PC. Instructions already in the IQ are not retroactively updated — the StoreSet predictor only affects newly dispatched instructions.
 3. The squash path (Path 1) and the training path (Path 2) are independent. The squash may complete before or after the training, depending on pipeline depth. The training does not block the squash.
 4. After the squash, when the violating load is re-dispatched, the StoreSet predictor will return the trained SSID, and the load will be made dependent on the most recently dispatched store in that store set (via the LFST lookup in `checkInst`). This prevents the same violation from recurring.
+
+### 5.10 Wakeup-to-Issue Latency Summary
+
+| Wakeup Source | Event Cycle | Wakeup Asserted | IQ Select Eligible | Total Latency |
+|---------------|-------------|-----------------|-------------------|---------------|
+| Store/barrier completion | N | N+1 | N+2 | 2 cycles |
+| Regs-ready (memDeps=0) | N | N+1 | N+2 | 2 cycles |
+| Insert (no dep, ready) | N | N+1 | N+2 | 2 cycles |
+| Replay | N | N+1 | N+2 | 2 cycles |
+| Non-spec ready | N | N+1 | N+2 | 2 cycles |
+
+All wakeup paths have the same 2-cycle end-to-end latency due to the registered output (Section 3.2). The event is detected in cycle N, the wakeup is asserted on `mdu_wakeup_valid` in cycle N+1, and the instruction becomes eligible for IQ select in cycle N+2.
 
 ---
 
@@ -1034,6 +1051,8 @@ total_sram  = valid_bits + sn_bits = 1,024 + 65,536 = 66,560 bits ≈ 8.5 KB
 ```
 Note: `SeqNumWidth` is typically 64 bits in gem5 (matching `InstSeqNum = uint64_t`), but can be reduced in hardware. With `SeqNumWidth = 32`: `total_sram = 1024 × (1 + 32) = 33,792 bits ≈ 4.1 KB`.
 
+**SeqNumWidth sizing recommendation for hardware:** The sequence number width can be significantly reduced from gem5's 64 bits. A sufficient width is `SeqNumWidth = ceil(log2(IQSize + MaxROBSize + MaxSquashDistance))`, where `MaxSquashDistance` accounts for the maximum number of in-flight instructions between dispatch and commit (typically 2× the ROB size to handle mis-speculation windows). Typical values: 32 bits for single-thread designs (supports ~4 billion unique sequence numbers, far exceeding any realistic speculation window); 34–36 bits for SMT designs with deep speculation windows. Reducing from 64 to 32 bits halves the LFST SRAM area (from ~8.5 KB to ~4.1 KB at LFSTSize=1024).
+
 **Total predictor SRAM (default config, 64-bit SeqNumWidth, 64-bit AddrWidth):**
 ```
 SSIT + LFST = 64,512 + 66,560 = 131,072 bits ≈ 16 KB
@@ -1060,7 +1079,13 @@ SSIT + LFST = 64,512 + 66,560 = 131,072 bits ≈ 16 KB
 
 **Hardware spec:** The insert field subset (Section 4.7.1) carries only the fields needed by the MemDepUnit. Compared to the top-level spec Section 3.4.13, this revision adds `mduii_is_atomic`, `mduii_is_read_barrier`, `mduii_is_write_barrier`, `mduii_is_htm_cmd`, and `mduii_ready_to_issue`, and removes `mduii_eff_addr` (not used by the MemDepUnit — effective address handling is the LSQ's responsibility).
 
-### 7.6 Bounded dependInsts and memDeps Count Deviation
+### 7.6 MemDepEntry `completed` Field Omission
+
+**gem5:** `MemDepEntry` has a `bool completed = false` field at [mem_dep_unit.hh:L208](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L208). This field is never set to `true` and never read anywhere in the codebase — it is dead code.
+
+**Hardware spec:** The `completed` field is omitted (Section 4.1). This saves 1 bit per MemDepEntry. The field serves no functional purpose and its removal has no behavioral impact.
+
+### 7.7 Bounded dependInsts and memDeps Count Deviation
 
 **gem5:** In `insert()`, the `dependInsts` field is a `std::vector<MemDepEntryPtr>` that grows unboundedly. Every found producer entry in `store_entries` gets the new instruction appended to its `dependInsts` vector, and `memDeps` is set to `store_entries.size()` — the total count of found producers (C++ source at [mem_dep_unit.cc:L272-L275](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L272-L275)):
 
@@ -1071,6 +1096,12 @@ inst_entry->memDeps = store_entries.size();
 ```
 
 **Hardware spec:** The `dependInsts` array per MemDepEntry is bounded by `MaxMemDependents` (default = 8). When a producer's `dependInsts` array is full, the dependent is **not** added to that producer's list and the dependent's `memDeps` counter is **not** incremented for that producer. This means `entry.memDeps` counts only the producers that actually tracked the dependent (those whose `dependInsts` had room), not all found producers. This deviation is necessary because hardware cannot support unbounded vectors. The safety implication is documented in Section 4.1 (MaxMemDependents overflow behavior): a dropped dependency may cause a speculative issue, which is caught by the LSQ's violation detection.
+
+### 7.8 `insertLoad()` Omission
+
+**gem5:** The `StoreSet` class provides an `insertLoad()` method at [store_set.cc:L193-L198](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L193-L198) that increments the `memOpsPred` counter via `checkClear()` and returns — it is otherwise a no-op. The MemDepUnit never calls `insertLoad()` (grep confirms zero calls in `mem_dep_unit.cc`).
+
+**Hardware spec:** `insertLoad()` is not implemented. Loads only invoke `checkInst()` for dependency lookup and do not increment the `memOpsPred` counter. The counter is incremented exclusively by `insertStore()` calls (Section 2.12). If a future implementation wants to count load operations toward the clear period, `insertLoad()` would need to be added, but this would double the counter increment rate and may require adjusting `store_set_clear_period`.
 
 ---
 
@@ -1278,3 +1309,33 @@ This section documents each review issue, whether it was validated against the C
 | Issue | Validated | Change |
 |-------|-----------|--------|
 | Spec was reviewed in prior sessions and found adequate | **Confirmed** — The Kimi review (Section 14.2) gives APPROVED status with no new issues. The strengths noted (StoreSet predictor, load replay, IQ/LSQ interaction) are all covered in the current spec. | No change needed. |
+
+### B.7 Round 5 Review Issues
+
+#### GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| R4: Missing explicit `SeqNumWidth` recommendation for hardware — spec says "can be reduced" but gives no formula | Medium | **Yes** — C++ uses 64-bit `InstSeqNum`; hardware can use `ceil(log2(IQSize + MaxROBSize + MaxSquashDistance))` bits. Affects LFST SRAM sizing significantly (4.1 KB vs. 8.5 KB at LFSTSize=1024). | Added **SeqNumWidth sizing recommendation** paragraph to Section 7.2 with formula, typical values (32 bits single-thread, 34–36 bits SMT), and area impact. |
+| R5: `mdu_squash_done` behavior for back-to-back squashes on different threads not specified — spec describes per-thread state machine but doesn't explicitly state cross-thread independence | Medium | **Yes** — C++ has per-thread MemDepUnit instances (`memDepUnit[tid]`); squashes are naturally independent across threads. The spec's per-thread state machine implies this but never states it explicitly. | Added **Cross-thread independence** paragraph to Section 5.6 stating that each thread has its own MemDepUnit instance with independent state, and squashes for different threads do not affect each other. |
+| R6: Missing `mdu_insert_*` throughput specification — spec says single-cycle insert but doesn't specify how many inserts per cycle | Medium | **Yes** — C++ processes inserts sequentially (one function call per instruction). Hardware can accept multiple inserts per cycle up to `MaxWidth`. This affects SSIT SRAM port requirements. | Added **Insert throughput** paragraph to Section 5.3 specifying up to `MaxWidth` inserts per cycle, SSIT multi-port/banked SRAM requirements, and LFST write port analysis. |
+| R9: Wakeup-to-issue latency info distributed across Sections 5.1–5.3 — no single summary | Low | **Yes** — All paths have the same 2-cycle latency but this is not stated in a single location. | Added Section 5.10 **Wakeup-to-Issue Latency Summary** with a table covering all five wakeup sources and a brief explanation. |
+| R10: `mdu_issue_notify` safety property not explicitly stated — unclear if loss causes correctness issue or only performance degradation | Medium | **Yes** — C++ `issue()` only calls `depPred.issued()` which removes from storeList and may invalidate LFST. If missed, only a stale LFST entry remains → false positive, never a correctness violation. | Added **Safety property** paragraph to Section 3.4 item 2 documenting that a lost/delayed `mdu_issue_notify` causes only a false positive (unnecessary stall), never a correctness violation. |
+| R8: `MemDepEntry.completed` field removal not documented in Section 7 (gem5 Deviations) — only mentioned in Section 4.1 table | Low | **Yes** — C++ has `bool completed = false` at [mem_dep_unit.hh:L208](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L208) that is never set to true or read. The spec mentions it in Section 4.1 but not in Section 7. | Added Section 7.6 **MemDepEntry `completed` Field Omission** documenting the dead code and its removal. Renumbered subsequent sections (7.6→7.7, added 7.8). |
+| R12: Missing `mdu_drain_done` signal for drain/sleep transitions — C++ has `isDrained()` but no hardware signal equivalent | Medium | **Yes** — C++ `isDrained()` at [mem_dep_unit.cc:L121-L131](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L121-L131) checks if structures are empty. No hardware signal exists for event-driven notification. | Added `mdu_drain_done` signal to Section 3.2 (MemDepUnit → IQ output signals) with description and C++ source reference. |
+| R11: `insertLoad()` omission not prominently documented — mentioned in Sections 2.1 and 2.12 but buried in `checkClear()` side-effect paragraphs | Low | **Yes** — C++ `insertLoad()` at [store_set.cc:L193-L198](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L193-L198) only calls `checkClear()` and returns. MemDepUnit never calls it. | Added Section 7.8 **`insertLoad()` Omission** as a dedicated deviation entry documenting the intentional omission and its implications. |
+| R3: `checkClear()` documentation redundancy across Sections 2.1, 2.12, 2.15 | Low | **Partially** — The three sections describe `checkClear()` with different focuses (side effect in 2.1, primary reference in 2.12, key behavior in 2.15). The cross-references are adequate and the different contexts justify the separate mentions. | No change needed — the redundancy serves different reader entry points and the cross-references are sufficient. |
+
+#### DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| No blocking issues found — spec is comprehensive and accurate | — | **Confirmed** — Cross-referenced all functionality, interfaces, timing, and deviations against C++ source. All descriptions match. | No change needed. |
+
+#### MM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Recommendations are about top-level spec (add parameters, cross-references, timing notes) — not block spec changes | — | **Confirmed** — The MM review's 10 recommendations target the top-level spec, IQ block spec, and LSQ block spec. The MemDepUnit block spec already contains all the information the MM review recommends promoting. | No change needed. |
+| MM review Section 12.2.4 suggests violation signals should carry seqnum instead of PC | — | **No** — C++ `violation()` at [mem_dep_unit.cc:L573-L582](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L573-L582) only passes PCs to `depPred.violation()`, not sequence numbers. The block spec's `mduvi_pc` field is correct. | No change needed — the MM reviewer's suggestion is incorrect per C++ source. |
+| MM review Section 12.2.5 describes `mdu_complete_valid` as MDU→IQ output | — | **No** — C++ `completeInst()` is called BY the IQ (via `wakeDependents()` at [inst_queue.cc:L1098](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1098)), not produced BY the MDU. The block spec correctly defines `mdu_complete_notify` as IQ→MDU input. | No change needed — the MM reviewer has the signal direction wrong. |

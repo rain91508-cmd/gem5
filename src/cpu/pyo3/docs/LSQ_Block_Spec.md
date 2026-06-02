@@ -77,6 +77,7 @@ the cache coherence protocol.
          │ lsq_forwarding_valid/data               │ │ (port arbitration)
          │ lsq_writeback_req_to_dcache             │ │
          │ lsq_writeback_addr/data/size            │ │
+         │ iew_has_stores_to_wb                    │ │
          └─────────────────────────────────────────┘ │
          ┌───────────────────────────────────────────┘
          │  mdu_violation_valid → IEW → IQ → MemDepUnit
@@ -242,6 +243,7 @@ non-zero size:
 |---------|-----------|--------|
 | **Full forwarding** | `store_has_lower_limit && store_has_upper_limit`, store is not atomic (`!isAtomic()`), load is not LLSC (`!isLLSC()`), and store is not masked (`!isMasked()`) | Copy store data to load's `memData`, schedule `WritebackEvent` at `curTick()` (0-cycle, combinational forwarding). Return `NoFault`. Masked stores with full address coverage are downgraded to partial forwarding ([lsq_unit.cc:1450-1452](../../../../src/cpu/o3/lsq_unit.cc#L1450-L1452)). |
 | **Partial forwarding** | Any overlap exists but not full coverage, OR the matching store is atomic, OR the load is LLSC with any overlap, OR the matching store has a masked operation (`isMasked()`) with full coverage | Stall the LSQ (`stalled = true`), record `stallingStoreIsn` / `stallingLoadIdx`, call `rescheduleMemInst()`, discard request. Load will replay when the store completes. |
+| **No forwarding** | No overlap | Fall through to D-cache access. |
 
 **Partial forwarding stall semantics (correctness-critical):**
 
@@ -263,7 +265,20 @@ replace the global stall with per-load stall tracking, allowing non-dependent
 younger loads to continue executing. This improves throughput but requires
 per-load stall state and a more complex wakeup mechanism (multiple outstanding
 stall conditions). The gem5 C++ model uses the simpler global stall approach.
-| **No forwarding** | No overlap | Fall through to D-cache access. |
+
+**Per-load stall alternative design:** Replacing the global `stalled` flag
+with per-LQ-entry stall tracking requires the following changes:
+
+| Element | Global stall (gem5) | Per-load stall (HW alternative) |
+|---------|---------------------|--------------------------------|
+| Stall flag | Single `stalled` boolean per LSQUnit ([lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499)) | Per-LQ-entry `stalled[i]` flag (1 bit per LQ entry) |
+| Stalling store | Single `stallingStoreIsn` per LSQUnit ([lsq_unit.hh:503](../../../../src/cpu/o3/lsq_unit.hh#L503)) | Per-LQ-entry `stalling_store_seqnum[i]` (SeqNumWidth per LQ entry) |
+| Stalling load | Single `stallingLoadIdx` per LSQUnit ([lsq_unit.hh:505](../../../../src/cpu/o3/lsq_unit.hh#L505)) | Implicit — the LQ index `i` of the `stalled[i]` flag |
+| Load execution gate | `if (stalled) skip all loads` | `if (stalled[i]) skip load[i] only` |
+| Wakeup in `storePostSend()`/`completeStore()` | Check single `stallingStoreIsn == store_seqNum` | Scan all LQ entries: for each `stalled[i]`, check `stalling_store_seqnum[i] == store_seqNum`; clear `stalled[i]` and call `replayMemInst()` for each match |
+| Squash interaction | Clear single `stalled` flag if stalling load is squashed | Clear `stalled[i]` for each squashed LQ entry individually |
+
+The per-load stall design increases area (LQSize × (1 + SeqNumWidth) bits of additional state) and adds scan logic to the store completion path, but allows non-dependent younger loads to proceed during a partial forwarding stall, improving load throughput when multiple loads are in-flight with different store dependencies.
 
 4. **Forwarding latency:**
    [lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546).
@@ -310,6 +325,21 @@ stall conditions). The gem5 C++ model uses the simpler global stall approach.
    approach: the load waits for the partially-overlapping store to complete
    and then re-issues, at which point the D-cache (which now reflects the
    completed store) or a full-forwarding match provides the complete data.
+
+9. **Forwarding Decision Matrix:** The following table consolidates the
+   forwarding behavior for all store types across all overlap conditions:
+
+   | Store Type | Full Coverage | Partial Coverage | No Coverage |
+   |-----------|---------------|-----------------|-------------|
+   | Normal store (non-masked) | Full forward ([lsq_unit.cc:1474-1490](../../../../src/cpu/o3/lsq_unit.cc#L1474-L1490)) | Stall + replay | D-cache access |
+   | Masked store (`isMasked()`) | Stall + replay (downgraded from full, [lsq_unit.cc:1450-1452](../../../../src/cpu/o3/lsq_unit.cc#L1450-L1452)) | Stall + replay | D-cache access |
+   | Atomic store (`isAtomic()`) | Stall + replay (no valid data, [lsq_unit.cc:1445](../../../../src/cpu/o3/lsq_unit.cc#L1445)) | Stall + replay ([lsq_unit.cc:1467-1469](../../../../src/cpu/o3/lsq_unit.cc#L1467-L1469)) | D-cache access |
+   | LLSC load (`isLLSC()`) | Stall + replay (any overlap, [lsq_unit.cc:1447](../../../../src/cpu/o3/lsq_unit.cc#L1447)) | Stall + replay | D-cache access |
+   | `STORE_NO_DATA` / `isAllZeros` | Zero-fill forward ([lsq_unit.cc:1484-1486](../../../../src/cpu/o3/lsq_unit.cc#L1484-L1486)) | Stall + replay | D-cache access |
+   | `CACHE_BLOCK_ZERO` | **Prohibit forwarding** (Section 8.12) — no data in `_data[]` | **Prohibit forwarding** — stall + replay | D-cache access |
+   | Cache maintenance | Skip (excluded from scan, [lsq_unit.cc:1423-1424](../../../../src/cpu/o3/lsq_unit.cc#L1423-L1424)) | Skip | D-cache access |
+   | Strictly-ordered store | Skip (excluded from scan, [lsq_unit.cc:1422](../../../../src/cpu/o3/lsq_unit.cc#L1422)) | Skip | D-cache access |
+   | Zero-size store | Skip (excluded from scan, [lsq_unit.cc:1422](../../../../src/cpu/o3/lsq_unit.cc#L1422)) | Skip | D-cache access |
 
 ### 2.3 `readMemAccPredicate` Fast Path
 
@@ -1272,7 +1302,7 @@ Source: Section 3.3.8 of the parent spec.
 > **⚠ Consistency Gap — LSQ → IEW signals missing from top-level spec:**
 >
 > The top-level spec's Section 3.3.8 (LSQ → IEW response/status table) omits
-> seven signals that are defined in this block spec's Section 3.2. These
+> eight signals that are defined in this block spec's Section 3.2. These
 > signals are all validated against the C++ source code (each maps to an
 > `iewStage->` call in `lsq_unit.cc` or `lsq.cc`) and are required for
 > correct hardware implementation:
@@ -1286,6 +1316,7 @@ Source: Section 3.3.8 of the parent spec.
 > | `lsq_load_retry_ready` | `iewStage->cacheUnblocked()` at [lsq.cc:226](../../../../src/cpu/o3/lsq.cc#L226) | D-cache unblocked; move blocked→retry |
 > | `lsq_update_next_cycle` | `iewStage->updateLSQNextCycle = true` at [lsq_unit.cc:1183](../../../../src/cpu/o3/lsq_unit.cc#L1183) | SQ head popped; IEW must update LSQ state |
 > | `mdu_violation_valid` | Violation path via IEW→IQ→MemDepUnit | StoreSet predictor training trigger |
+> | `iew_has_stores_to_wb` | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](../../../../src/cpu/o3/commit.cc#L887) | LSQ has stores pending writeback; consumed by Commit for `emptyROB` and non-speculative scheduling gates |
 >
 > The top-level spec should be updated to include these signals for
 > consistency. In case of discrepancy, the tables in this section take
@@ -1302,7 +1333,7 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_free_lq_entries` | log2(LQSize+1) | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected — triggers full pipeline squash |
-| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. **Hardware alternative:** A hardware implementation may prefer a **sticky-bit** design where `lsq_store_violation` remains asserted until explicitly cleared by an acknowledgment signal (`lsq_store_violation_ack`) from IEW. This relaxes the timing constraint on the consumer but requires an additional handshake signal and a clear mechanism. The one-shot design matches gem5's `getMemDepViolator()` semantics ([lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423)) which atomically reads and clears `memDepViolator`. |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle; losing this signal means losing the violation training opportunity for the StoreSet predictor. **Hardware alternative:** A hardware implementation may prefer a **sticky-bit** design where `lsq_store_violation` remains asserted until explicitly cleared by an acknowledgment signal (`lsq_store_violation_ack`) from IEW. This relaxes the timing constraint on the consumer but requires an additional handshake signal and a clear mechanism. The one-shot design matches gem5's `getMemDepViolator()` semantics ([lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423)) which atomically reads and clears `memDepViolator`. **Recommendation:** Use the sticky-bit design with `lsq_store_violation_ack` handshake. The one-shot design requires the consumer to capture the seqNum in the exact cycle the violation is detected, creating a tight timing constraint that is difficult to meet in hardware. The sticky-bit design relaxes this at the cost of one additional signal and a simple clear-flop per thread. |
 | `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data from **exactly one** SQ entry (the youngest store with full address coverage). Valid when `lsq_forwarding_valid = 1`. The LSQ does not merge data from multiple overlapping stores — if the youngest overlapping store has only partial coverage, the load is stalled (see Section 2.2 point 8). When forwarding occurs, `lsq_forwarding_data` carries the load result and `lsq_execute_result` is **not** valid — the consumer must use `lsq_forwarding_data` instead. When no forwarding occurs (`lsq_forwarding_valid = 0`), `lsq_execute_result` carries the D-cache response data. The two signals are mutually exclusive: a load receives data from either the SQ forwarding path or the D-cache path, never both. |
 | `lsq_forwarding_valid` | 1 | Forwarding data is valid — indicates data from a **single** matching SQ entry is available. When asserted concurrently with `lsq_execute_resp_valid`, indicates the load's data came from the SQ rather than the D-cache. The consumer must check this signal to select between `lsq_forwarding_data` and `lsq_execute_result`. |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port is in progress. Asserted when `writebackStores()` sends a store packet to D-cache. Remains asserted until the D-cache response completes the store. |
@@ -1322,6 +1353,8 @@ Source: Section 3.3.8 of the parent spec.
 - If `lsq_forwarding_valid = 1`: data came from SQ forwarding (combinational path).
 - If `lsq_forwarding_valid = 0` and `lsq_execute_resp_is_load = 1`: data came from D-cache (asynchronous path) or predicated-false fast path (combinational). The consumer can distinguish these by whether the response arrives in the same cycle as the request (predicated-false) or later (D-cache).
 - If `lsq_execute_resp_is_load = 0`: store/AMO address computation complete (combinational). For AMOs, a second response will follow asynchronously with the old memory value.
+
+**AMO dual-response note:** AMOs produce **two** `lsq_execute_resp_valid` assertions for the same instruction: (1) combinational with `resp_is_load=0` (address computation complete, same cycle as request), and (2) asynchronous with `resp_is_load=1` and `forwarding_valid=0` (old memory value returned from D-cache via `recvTimingResp()` → `completeDataAccess()` → `writeback()`). The consumer must handle both assertions — the first indicates the AMO has been issued to the D-cache, and the second delivers the result that must be written to the destination register. Under TSO, the second assertion arrives after `DCACHE_HIT_CYCLES` because the AMO is serialized with other stores via `storeInFlight`.
 | `lsq_writeback_addr` | AddrWidth | Physical address of the store being written back to D-cache |
 | `lsq_writeback_data` | DataWidth | Data payload of the store being written back to D-cache |
 | `lsq_writeback_size` | SizeWidth | Access size (in bytes) of the store being written back to D-cache |
@@ -1332,6 +1365,7 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_load_block_seqnum` | SeqNumWidth | Sequence number of the blocked load. Valid when `lsq_load_block_valid = 1`. |
 | `lsq_load_retry_ready` | 1 | D-cache has unblocked; all blocked loads should be moved to the retry list. Corresponds to `cacheUnblocked()` which splices the blocked list into the retry list. Asserted for one cycle when the D-cache transitions from blocked to unblocked. |
 | `lsq_update_next_cycle` | 1 | LSQ internal state changed this cycle (SQ head popped in `completeStore()` at [lsq_unit.cc:1183](../../../../src/cpu/o3/lsq_unit.cc#L1183)); IEW must update LSQ-related state on the next cycle. Corresponds to `updateLSQNextCycle` flag in IEW at [iew.hh:369](../../../../src/cpu/o3/iew.hh#L369). |
+| `iew_has_stores_to_wb` | MaxThreads | Per-thread flag indicating the LSQ has stores pending writeback to D-cache (`storesToWB > 0`). Routed from LSQ through IEW to Commit for the `emptyROB` four-way conjunction (`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`, [commit.cc:887](../../../../src/cpu/o3/commit.cc#L887)). Also used to gate non-speculative instruction scheduling (`inst_num == 0 && !hasStoresToWB`, [commit.cc:1133](../../../../src/cpu/o3/commit.cc#L1133)) and fault handling ([commit.cc:1189](../../../../src/cpu/o3/commit.cc#L1189)). In gem5, this is a cross-stage direct pointer call `iewStage->hasStoresToWB(tid)` ([iew.hh:225](../../../../src/cpu/o3/iew.hh#L225)) → `LSQ::hasStoresToWB()` → `LSQUnit::hasStoresToWB()` ([lsq_unit.hh:359](../../../../src/cpu/o3/lsq_unit.hh#L359)) → `storesToWB` counter. **HW note:** This must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The top-level spec documents this as `bc_iew_has_stores_to_wb` in Section 3.2.1. |
 
 ### 3.3 LSQ ↔ D-Cache Interface
 
@@ -1526,6 +1560,7 @@ is still pending.
 | `snoop_inv_valid` → `lsq_store_violation` | D-Cache → LSQ → IEW | Combinational | 0 cycles (same cycle) |
 | `lsq_store_violation` → squash in LSQ | LSQ → IEW → Commit → LSQ | Sequential | 2 cycles (see Section 2.6) |
 | `lsq_free_lq_entries` / `lsq_free_sq_entries` | LSQ → IEW (backward bus) | Combinational | 0 cycles (real-time occupancy) |
+| `iew_has_stores_to_wb` | LSQ → IEW → Commit | Combinational | 0 cycles (real-time status: `storesToWB > 0`) |
 
 ### 4.2 Load Latency
 
@@ -1979,3 +2014,13 @@ were made.
 | `lsq_store_violation` one-shot semantics | MM §11.5 | MEDIUM | **Yes** — The C++ `getMemDepViolator()` at [lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423) atomically reads and clears `memDepViolator`. The spec documented this as "one-shot" but did not discuss hardware alternatives. | Added "Hardware alternative" paragraph to `lsq_store_violator_seqnum` signal description in Section 3.2, describing the sticky-bit design with explicit acknowledgment signal (`lsq_store_violation_ack`) as an alternative to the one-shot design. |
 | Per-thread LQ/SQ partitioning for SMT — cross-thread ordering | MM §11.5 | MEDIUM | **Yes** — The C++ code has per-thread LSQUnits with independent state. Cross-thread ordering is handled by the D-cache coherence protocol: snoop invalidations are broadcast to all threads ([lsq.cc:472-474](../../../../src/cpu/o3/lsq.cc#L472-L474)), and `storeInFlight` is per-thread. The spec's Section 1.1 described SMT queue policies but not cross-thread ordering constraints. | Added "Cross-thread ordering" paragraph to Section 1.1 explaining: (1) no cross-thread ordering within the LSQ, (2) coherence protocol maintains inter-thread ordering, (3) snoop broadcast to all threads, (4) `storeInFlight` is per-thread only. |
 | Kimi review — no specific issues | Kimi §13.1 | — | **N/A** — Kimi review approved the spec with no specific issues. | No change needed. |
+
+### 9.6 Third-Round Review Issues (DS, GLM, MM)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Missing `iew_has_stores_to_wb` signal in block spec | MM §11.2.9, §11.4 | SIGNIFICANT | **Yes** — The C++ code confirms `hasStoresToWB()` is used by Commit for the `emptyROB` four-way conjunction ([commit.cc:887](../../../../src/cpu/o3/commit.cc#L887)), non-speculative instruction scheduling ([commit.cc:1133](../../../../src/cpu/o3/commit.cc#L1133)), and fault handling ([commit.cc:1189](../../../../src/cpu/o3/commit.cc#L1189)). The call chain is `IEW::hasStoresToWB()` → `LSQ::hasStoresToWB()` → `LSQUnit::hasStoresToWB()` → `storesToWB` counter ([lsq_unit.hh:359](../../../../src/cpu/o3/lsq_unit.hh#L359)). The top-level spec documents this as `bc_iew_has_stores_to_wb` but the block spec omitted it entirely from its interface tables and block diagram. | Added `iew_has_stores_to_wb` signal to Section 3.2 (LSQ → IEW response/status table), the block diagram in Section 1.2, the consistency gap note in Section 3.2 (now 8 missing signals), and the timing table in Section 4.1. |
+| Forwarding Decision Matrix — forwarding behavior spread across multiple sections | DS §7.2 R5, GLM §7.2 R5 | SIGNIFICANT | **Yes** — The C++ code at [lsq_unit.cc:1422-1471](../../../../src/cpu/o3/lsq_unit.cc#L1422-L1471) implements distinct forwarding behavior for normal stores, masked stores, atomics, LLSC, STORE_NO_DATA/isAllZeros, cache maintenance, strictly-ordered, and zero-size stores. The spec documented these across Section 2.2 point 1 (exclusions), Section 2.1.2 (STORE_NO_DATA vs CACHE_BLOCK_ZERO), and Section 8.12 (CACHE_BLOCK_ZERO prohibition), making it difficult to see the complete forwarding behavior at a glance. | Added "Forwarding Decision Matrix" table (point 9) to Section 2.2 consolidating all store types × all overlap conditions with C++ source references. |
+| AMO dual-response timing not explicit enough | DS §7.3 R11, GLM §7.3 R11 | MEDIUM | **Yes** — The C++ code confirms AMOs follow the store execution path (combinational response with `resp_is_load=0`) and then produce a load-like result asynchronously via `recvTimingResp()` → `completeDataAccess()` → `writeback()`. The timing classification table in Section 3.2 mentions this but the dual-response nature is subtle and easy to miss. | Added explicit "AMO dual-response note" after the consumer demultiplexing rule in Section 3.2, stating that AMOs produce two `lsq_execute_resp_valid` assertions and describing the timing and semantics of each. |
+| Sticky-bit recommendation for `lsq_store_violation` | DS §7.2 R7, GLM §7.2 R7 | MEDIUM | **Yes** — The C++ `getMemDepViolator()` at [lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423) atomically reads and clears `memDepViolator`, creating a one-shot signal. The spec documented the sticky-bit alternative but did not make a recommendation. The one-shot design requires the consumer to capture the seqNum in the exact cycle, which is a tight timing constraint in hardware. | Added recommendation to `lsq_store_violator_seqnum` signal description in Section 3.2: use the sticky-bit design with `lsq_store_violation_ack` handshake, with rationale. |
+| Per-load stall alternative lacks concrete design details | DS §7.2 R6, GLM §7.2 R6 | MEDIUM | **Yes** — The C++ code uses a single global `stalled` flag ([lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499)), `stallingStoreIsn` ([lsq_unit.hh:503](../../../../src/cpu/o3/lsq_unit.hh#L503)), and `stallingLoadIdx` ([lsq_unit.hh:505](../../../../src/cpu/o3/lsq_unit.hh#L505)). The spec mentioned per-load stall as a hardware alternative but provided no concrete design. | Added "Per-load stall alternative design" table to Section 2.2 comparing global stall vs. per-load stall elements (stall flag, stalling store, stalling load, execution gate, wakeup logic, squash interaction) with area/throughput trade-off analysis. |

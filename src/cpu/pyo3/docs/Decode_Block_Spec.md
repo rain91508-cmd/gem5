@@ -51,7 +51,7 @@ through unchanged; Rename detects them and handles all serialization logic
 | `decodeWidth` | int | Instructions forwarded per cycle by Decode. Must satisfy `decodeWidth <= MaxWidth`. Independent from Rename `renameWidth` and IEW `issueWidth`; determined by pipeline balancing. Typical: same as `MaxWidth`. |
 | `DecodeToRenameDelay` | Cycles | Pipeline latency from Decode to Rename on the `decodeQueue` (forward path). Instructions written by Decode arrive at Rename after this delay. Typical: `1`. |
 | `DecodeQueueDepth` | int | Depth of the Decode-to-Rename pipeline register (FIFO). Computed as `DecodeToRenameDelay + 1`. This is the number of pipeline register stages in the `decodeQueue` TimeBuffer — Decode writes to slot 0 and Rename reads from slot `-DecodeToRenameDelay`, so the buffer must hold `DecodeToRenameDelay + 1` entries. Under the combinational backpressure model (Section 8.2), this depth is sufficient. If a registered (1-cycle delayed) backward bus is used instead, the effective depth must be at least `DecodeToRenameDelay + 2` to absorb one additional cycle of Decode output (see Section 4.3). |
-| `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. In hardware, backward bus signals should be combinational (see Section 8.2). |
+| `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. **In hardware with combinational backward bus (per Section 8.2), this parameter is not applicable** — backward bus signals reach Fetch combinationally in the same cycle. Retained in this table for gem5 cross-reference only. |
 
 > **Bandwidth mismatch: `decodeWidth` vs. `renameWidth`.** These are
 > independent parameters in gem5 (both default to 8 in
@@ -231,7 +231,7 @@ consumption by Fetch and BAC:
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Combinational (same-cycle) | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). **Width note:** `PCStateWidth = AddrWidth` for hardware implementations (gem5's polymorphic `PCStateBase` collapses to a fixed-width address). |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeBlock` | Combinational (same-cycle) | Backpressure: tells Fetch to stop sending instructions for `tid`. |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeUnblock` | Combinational (same-cycle) | Resume: tells Fetch to resume sending instructions for `tid`. |
-| `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Registered (next-cycle) | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). For debug and performance monitoring only; does not affect pipeline control. |
+| `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Registered (next-cycle) | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). For debug and performance monitoring only; does not affect pipeline control. **Timing note:** "Registered (next-cycle)" means the signal is registered on output — the value driven in cycle N reflects the stall reason determined during cycle N, and is visible to consumers starting in cycle N+1. This is not on the critical path. |
 
 > **Dead code note:** gem5's `DecodeComm.mispredictInst` is written at
 > [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never
@@ -281,6 +281,16 @@ enters `Squashing` state for that thread:
    `bc_decode_block_to_fetch[tid]` is already set on the same cycle, clear
    it instead of asserting unblock (to avoid simultaneous block+unblock)
    ([decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386)).
+
+   > **HW recommendation:** A hardware implementation should always assert
+   > `bc_decode_unblock_to_fetch[tid]` on squash-while-blocked (the
+   > FullSystem behavior). The SE-mode path (clearing a pending block
+   > instead of asserting unblock) is a gem5 artifact for syscall
+   > emulation where both block and squash can occur in the same cycle
+   > due to a syscall. In hardware, the mutual-exclusion logic in
+   > `block(tid)` already handles the block+unblock race
+   > ([decode.cc:279-284](file:///home/cp/gem5/src/cpu/o3/decode.cc#L279-L284)),
+   > so always asserting unblock is safe and simpler.
 2. Set `decodeStatus[tid] = Squashing`.
 3. Mark all instructions in the current fetch bundle belonging to `tid` as
    squashed (`setSquashed()`).
@@ -311,15 +321,18 @@ This is the `squash(tid)` overload at [decode.cc:368-413](file:///home/cp/gem5/s
 > check is reached. The stall flag `stalls[tid].rename` remains set but
 > has no effect while `Squashing`. On the following cycle, if the squash
 > is no longer active (`bc_decode_squash[tid]` deasserted), the thread
-> transitions to `Running` (not `Blocked`), because the `Squashing → Running`
-> transition in `checkSignalsAndUpdate()` is checked before the stall
-> check. The rename stall will then be re-detected on the subsequent
-> cycle via `readStallSignals()` and `checkStall()`, causing the thread
-> to transition `Running → Blocked`. This means there is a one-cycle
-> window where the thread is `Running` despite the rename stall still
-> being active — `decodeInsts(tid)` may forward instructions to Rename
-> during this window, which is safe because Rename's own stall logic
-> will absorb them.
+> does **not** pass through a `Running` window — `readStallSignals()`
+> re-reads the stall state first, and if `stalls[tid].rename` is still
+> true (because `bc_rename_unblock[tid]` has not been asserted),
+> `checkStall(tid)` returns true and `block(tid)` is called, transitioning
+> directly `Squashing → Blocked` within `checkSignalsAndUpdate()`. The
+> `Squashing → Running` transition at [decode.cc:545-553](file:///home/cp/gem5/src/cpu/o3/decode.cc#L545-L553)
+> is only reached if `checkStall(tid)` returns false (i.e., the rename
+> stall has been cleared by `bc_rename_unblock[tid]`). Therefore,
+> `decodeInsts(tid)` never executes while the thread has an active rename
+> stall — the `checkSignalsAndUpdate()` function ensures the thread is
+> either `Blocked` or the stall is genuinely cleared before `decodeInsts()`
+> is called.
 
 ### 5.4 Early Mispredict Detection (`decodeInsts`)
 
@@ -398,6 +411,13 @@ The core decode logic per cycle, for each thread:
       > cycles are squashed by the backward bus `bc_decode_done_seqnum_to_fetch`
       > signal — Rename and downstream stages discard instructions with
       > `seqNum > inst.seqNum` for `tid`.
+      >
+      > **Note on validation:** The control-miss path is dead code in gem5
+      > (`panic()` at [decode.cc:708](file:///home/cp/gem5/src/cpu/o3/decode.cc#L708)
+      > terminates the simulator before the squash executes). The penalty
+      > described above is a **hardware requirement** based on the same squash
+      > mechanism used for direct branch mispredicts, not behavior validated
+      > against gem5 simulation.
 
    e. **Direct branch resolution** — if `inst.isDirectCtrl()` AND
       (`inst.isUncondCtrl()` OR `inst.readPredTaken()`):
@@ -803,6 +823,15 @@ return false                               // no change
 
 ([decode.cc:505-559](file:///home/cp/gem5/src/cpu/o3/decode.cc#L505-L559))
 
+> **Return value semantics:** `checkSignalsAndUpdate()` returns `true` when
+> the thread's status changes in a way that may affect the global stage
+> status (i.e., transitions to `Blocked`, `Unblocking`, or `Squashing`).
+> The `Squashing → Running` transition returns `false` because the global
+> status only tracks `Unblocking` threads (via `updateStatus()` at
+> [decode.cc:450-481](file:///home/cp/gem5/src/cpu/o3/decode.cc#L450-L481));
+> resuming from a squash does not change whether any thread is `Unblocking`,
+> so `updateStatus()` does not need to be triggered.
+
 ---
 
 ## 7. Per-Cycle Execution Order
@@ -822,6 +851,14 @@ tick():
     6. if wroteToTimeBuffer:
         cpu->activityThisCycle()            // signal activity for power mgmt
 ```
+
+> **`status_change` accumulation:** The `status_change` variable is a
+> per-cycle accumulator, not a per-thread flag. It is initialized to
+> `false` at the start of each cycle and accumulated across all threads
+> using `||` (`status_change = checkSignalsAndUpdate(tid) || status_change`
+> at [decode.cc:575](file:///home/cp/gem5/src/cpu/o3/decode.cc#L575)).
+> If any thread's `checkSignalsAndUpdate()` returns `true`, the global
+> `updateStatus()` is called at the end of the cycle.
 
 ([decode.cc:561-589](file:///home/cp/gem5/src/cpu/o3/decode.cc#L561-L589))
 
@@ -930,10 +967,19 @@ to the Decode pipeline stage:
   selection policy. Thread processing order is determined solely by the
   iteration order of `activeThreads`, which is maintained by the CPU. In
   gem5, this list is updated by `cpu->updateThreadPriority()` which
-  typically rotates thread order for fairness. A hardware implementation
+  typically rotates thread order for fairness. The C++ code processes
+  threads sequentially in `activeThreads` order, and each thread consumes
+  up to `decodeWidth - toRenameIndex` slots via the global `toRenameIndex`
+  counter. This is effectively a priority scheme: the first thread in the
+  list gets as many slots as it needs (up to `decodeWidth`), and later
+  threads receive the remaining bandwidth. A hardware implementation
   should use a round-robin arbitration scheme across active threads to
   ensure fair sharing of the global `decodeWidth` bandwidth, consistent
-  with the Fetch stage's round-robin drain policy.
+  with the Fetch stage's round-robin drain policy. The arbiter should
+  grant each active thread up to `decodeWidth / NumActiveThreads` slots
+  per cycle (or use a rotating priority scheme where the first-granted
+  thread rotates each cycle), rather than the sequential first-come-first-
+  served behavior of the C++ implementation.
 
 ---
 
@@ -955,7 +1001,7 @@ to the Decode pipeline stage:
 | `iewToDecodeDelay` wire | **Remove from interface** | `fromIEW` wire is set up in `setTimeBuffer()` at [decode.cc:196](file:///home/cp/gem5/src/cpu/o3/decode.cc#L196) but never read in the current logic. **Recommendation:** omit from hardware interface definition entirely. If a future use case arises, the signal can be added back. |
 | FetchStruct fault fields | **Passthrough** | gem5 embeds faults in instruction objects. A hardware implementation may use sideband signals or embed in instruction data (see top-level spec Section 3.1.3 note). |
 | Per-instruction valid signals | **HW deviation** | gem5 uses only `size` scalar. This spec adds `fd_valid[]` / `dr_valid[]` per-instruction valid bits for hardware interfaces. |
-| `dr_size` / `fd_size` scalar | **Optional — recommend omit in hardware** | Redundant with `dr_valid[]` / `fd_valid[]`. Included in the interface tables (Sections 4.1, 4.2) to match the top-level spec (Sections 3.1.3, 3.1.4). A hardware implementation should derive the count from the set-bit count of the valid signals and omit `dr_size`/`fd_size` from the actual wire interface. Resolution of this redundancy is pending at the top-level spec — once the top-level spec removes `fd_size`/`dr_size` from the interface definitions, this block spec will follow suit. |
+| `dr_size` / `fd_size` scalar | **Optional — recommend omit in hardware** | Redundant with `dr_valid[]` / `fd_valid[]`. The top-level spec (Sections 3.1.3, 3.1.4) marks both signals as **Optional** with a note that hardware implementations should derive the count from `popcount(*_valid[])`. Included in the interface tables (Sections 4.1, 4.2) to match the top-level spec (Sections 3.1.3, 3.1.4). A hardware implementation should derive the count from the set-bit count of the valid signals and omit `dr_size`/`fd_size` from the actual wire interface. |
 | `fd_fetch_fault` / `fd_fault_seqnum` | **Included for interface consistency** | In gem5, faults are carried inside instruction objects. These sideband signals are included in the interface table (Section 4.1) to match the top-level spec (Section 3.1.3). A hardware implementation may use sideband signals or embed faults in instruction data.
 
 ---
@@ -982,7 +1028,9 @@ to the Decode pipeline stage:
       predicted-taken conditional) using target comparison.
 - [ ] Control miss handling: on `readPredTaken() && !isControl()`, redirect
       frontend to fallthrough PC (`inst.pc + inst.size`). Recovery penalty:
-      1 cycle Squashing + FetchToDecodeDelay cycles fetch bubble.
+      1 cycle Squashing + FetchToDecodeDelay cycles fetch bubble. **Note:**
+      this path is dead code in gem5 (`panic()` at [decode.cc:708](file:///home/cp/gem5/src/cpu/o3/decode.cc#L708));
+      the penalty is a hardware requirement, not validated against gem5.
 - [ ] Squash-from-Commit handling via `bc_decode_squash[tid]`.
 - [ ] Block/unblock signaling to Fetch via backward bus.
 - [ ] Stall detection from Rename via `bc_rename_block[tid]` /
@@ -998,13 +1046,22 @@ to the Decode pipeline stage:
 - [ ] Thread teardown (`clearStates` equivalent): flush `decodeQueue` and
       backward bus pipeline registers for torn-down thread, reset per-thread
       state, drain internal queues.
-- [ ] Round-robin thread arbitration for fair `decodeWidth` sharing.
-- [ ] `dr_stall_cause[MaxThreads]` output for debug/perf monitoring.
+- [ ] Round-robin thread arbitration for fair `decodeWidth` sharing (C++ uses
+      sequential `activeThreads` order — first thread gets priority; hardware
+      should use rotating priority or equal-share arbitration).
+- [ ] `dr_stall_cause[MaxThreads]` output for debug/perf monitoring
+      (registered on output — value in cycle N reflects cycle N's stall reason,
+      visible to consumers in cycle N+1).
 - [ ] Omit all dead code listed in Section 10.
 - [ ] Remove `iewToDecodeDelay` wire from interface definition (dead code).
 - [ ] Omit `dr_size`/`fd_size` from wire interface; derive count from valid-bit population count.
 - [ ] Use `dr_valid[]` / `fd_valid[]` exclusively; derive counts from valid bits.
 - [ ] Commit-initiated squash takes priority over decode-initiated mispredict in the same cycle.
+- [ ] After Squashing ends, if rename stall persists, thread transitions directly
+      `Squashing → Blocked` (no `Running` window — `checkStall()` is evaluated
+      before the `Squashing → Running` check in `checkSignalsAndUpdate()`).
+- [ ] On squash-while-blocked, always assert `bc_decode_unblock_to_fetch[tid]`
+      (the FullSystem behavior); the SE-mode path is a gem5 artifact.
 - [ ] BPU is updated at Decode time via BAC's `squashFromDecode()` — no separate BPU update path needed.
 - [ ] For wide decode (`decodeWidth >= 6`), evaluate branch target adder critical path; consider gating adders with `isDirectCtrl` or pipelining target computation.
 - [ ] `Running` and `Idle` states may be merged into a single state if per-state cycle counting is not required.
@@ -1040,9 +1097,18 @@ to the Decode pipeline stage:
 | Kimi-5 | Kimi | Missing discussion of Decode-to-Rename bandwidth mismatch. | **Yes** — Same as GLM-L1. | Same change as GLM-L1 — added bandwidth mismatch table in Section 2. |
 | MM-1 | MM | Branch target adder width and comparison logic should be specified for variable-width ISAs; `inst.size` derivation should be more concrete. | **Yes** — The spec had a general note about `inst.size` availability (Section 5.4 step 2d) and a critical path note about the adder array, but did not provide ISA-specific adder input widths or explain how variable-width ISAs handle the immediate extraction. C++ code confirms `inst.branchTarget()` dispatches to ISA-specific `StaticInst::branchTarget()` implementations with varying immediate widths. | Added ISA-specific branch target adder input width table in Section 5.4 step 2e, covering RISC-V (RV64/RV32), ARM (A64/A32), and x86-64 with immediate widths and adder effective widths. Added note on sign-extension logic for fixed-width vs. variable-width ISAs. |
 | MM-2 | MM | `decodeQueue` hardware mapping should specify the exact number of pipeline stages (`DecodeToRenameDelay + 1`). | **Yes** — The spec mentioned the depth in Section 4.3 but not as a named parameter in Section 2. C++ code at [decode.cc:202-207](file:///home/cp/gem5/src/cpu/o3/decode.cc#L202-L207) confirms `toRename = decodeQueue->getWire(0)` and Rename reads from `-DecodeToRenameDelay`, requiring `DecodeToRenameDelay + 1` slots. | Added `DecodeQueueDepth` as a derived parameter in Section 2 with explicit computation and backpressure model notes. Updated Section 4.3 and Section 12 checklist to reference `DecodeQueueDepth` instead of inline `DecodeToRenameDelay + 1`. |
-| MM-3 | MM | Squash priority table should include the case where both commit-squash and rename-block are asserted in the same cycle. | **Yes** — The spec documented commit-squash priority over decode-mispredict (Section 5.3) but not the commit-squash vs. rename-block interaction. C++ code at [decode.cc:517-531](file:///home/cp/gem5/src/cpu/o3/decode.cc#L517-L531) confirms `readStallSignals()` sets `stalls[tid].rename = true` before the squash check, and the squash check returns immediately, leaving the stall flag set but ineffective during Squashing. The one-cycle `Running` window after Squashing ends is safe because Rename absorbs the extra instructions. | Added "Commit-squash vs. rename-block same-cycle interaction" note in Section 5.3, documenting the full behavior: stall flag set but deferred, one-cycle Running window after squash ends, and why this is safe. |
+| MM-3 | MM | Squash priority table should include the case where both commit-squash and rename-block are asserted in the same cycle. | **Yes** — The spec documented commit-squash priority over decode-mispredict (Section 5.3) but not the commit-squash vs. rename-block interaction. C++ code at [decode.cc:517-531](file:///home/cp/gem5/src/cpu/o3/decode.cc#L517-L531) confirms `readStallSignals()` sets `stalls[tid].rename = true` before the squash check, and the squash check returns immediately, leaving the stall flag set but ineffective during Squashing. | Added "Commit-squash vs. rename-block same-cycle interaction" note in Section 5.3. **Correction (Round 2):** The original note incorrectly claimed a "one-cycle Running window" where `decodeInsts()` could forward instructions while a rename stall was active. Re-analysis of [decode.cc:530](file:///home/cp/gem5/src/cpu/o3/decode.cc#L530) shows that `checkStall(tid)` is evaluated BEFORE the `Squashing→Running` check (line 545), so if the stall persists, `block(tid)` transitions directly `Squashing→Blocked` — `decodeInsts()` never runs with an active stall. Corrected the note to accurately describe the `Squashing→Blocked` direct transition. |
 | MM-4 | MM | `SkidBufferMax` formula `(fetchToDecodeDelay + 1) * decodeWidth` should include a derivation. | **Yes** — The formula was stated without explanation. C++ code at [decode.cc:100](file:///home/cp/gem5/src/cpu/o3/decode.cc#L100) computes `skidBufferMax = (fetchToDecodeDelay + 1) * params.decodeWidth` and [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436) asserts the limit. The derivation follows from the TimeBuffer having `fetchToDecodeDelay + 1` slots, each carrying up to `decodeWidth` instructions. | Added derivation to the `SkidBufferMax` parameter description in Section 2, explaining the TimeBuffer slot count and worst-case instruction accumulation. |
 | MM-5 | MM | `dr_insts` field set cross-reference with top-level spec Section 3.4.1 should be made more explicit. | **Yes** — The spec had a brief cross-reference ("mirrors `fd_insts` (see top-level spec Section 3.4.1)") without specifying what changes Decode makes to the field set. | Enhanced the `dr_insts` description in Section 4.2 with explicit statement that every `fd_insts` field is forwarded unchanged except `decodeTick` (omitted) and `setCanIssue()` (implicit), and that no new DynInst fields are added by Decode. |
 | MM-6 | MM | Cycle-accurate timing tables reference "phase 4" without defining the phases — phase ordering should be defined upfront. | **Yes** — The phase ordering was defined in Section 8.1 but referenced in Section 5.4 timing tables without a forward reference, making the tables hard to interpret when read sequentially. | Added a phase reference note at the beginning of Section 5.4 with a brief summary of all 6 phases and a cross-reference to Section 8.1 for full details. |
 | DS-1 | DS | `Running`/`Idle` state merging — functionally identical states should be merged for hardware simplicity. | **Yes** — C++ code at [decode.cc:609-614](file:///home/cp/gem5/src/cpu/o3/decode.cc#L609-L614) confirms both states call `decodeInsts(tid)` with identical code paths; the only difference is stats tracking. | Already documented in Section 6 state table and Section 12 checklist. No additional change needed — the spec already recommends merging for hardware implementations that don't need per-state cycle counting. |
 | DS-2 | DS | `dr_stall_cause` optional signal clarification — should specify whether mandatory or optional. | **Yes** — The signal is already documented as "Debug / Perf" with "does not affect pipeline control" in Section 4.6. | Already adequately addressed. No change needed — the spec clearly marks it as debug-only and optional. |
+| R2-1 | Kimi, Temp | Section 5.3 "one-cycle Running window" claim is incorrect. The spec stated `decodeInsts()` may forward instructions during a one-cycle `Running` window after Squashing ends while a rename stall is active. | **Yes** — C++ code at [decode.cc:530](file:///home/cp/gem5/src/cpu/o3/decode.cc#L530) shows `checkStall(tid)` is evaluated BEFORE the `Squashing→Running` check at [decode.cc:545](file:///home/cp/gem5/src/cpu/o3/decode.cc#L545). If the stall persists, `block(tid)` transitions directly `Squashing→Blocked` within `checkSignalsAndUpdate()`, and `decodeInsts()` never runs. The `Squashing→Running` transition is only reached if the stall has been cleared. | Corrected Section 5.3 "Commit-squash vs. rename-block same-cycle interaction" note to accurately describe the `Squashing→Blocked` direct transition. Removed the incorrect "one-cycle Running window" claim. |
+| R2-2 | Kimi, Temp, GLM | Section 10 `fd_size`/`dr_size` entry says "resolution is pending at the top-level spec" but the top-level spec already marks these as **Optional**. | **Yes** — The top-level spec (Sections 3.1.3, 3.1.4) marks `fd_size` and `dr_size` as **Optional** with explicit notes that hardware implementations should derive the count from `popcount(*_valid[])`. The block spec's "pending" language was outdated. | Updated Section 10 `dr_size`/`fd_size` entry to reflect the top-level spec's decision: both signals are **Optional** and hardware implementations should derive counts from valid-bit popcount. Removed "resolution is pending" language. |
+| R2-3 | Kimi, Temp, GLM | Section 9 SMT arbitration: spec recommends round-robin but does not describe the actual C++ behavior (sequential `activeThreads` order with global `toRenameIndex`). | **Yes** — C++ code at [decode.cc:573-578](file:///home/cp/gem5/src/cpu/o3/decode.cc#L573-L578) processes threads sequentially in `activeThreads` order, and each thread consumes up to `decodeWidth - toRenameIndex` slots. This is effectively a priority scheme (first thread gets priority). | Updated Section 9 to describe the C++ sequential processing behavior and clarify that the round-robin recommendation is a hardware improvement over the C++ first-come-first-served approach. Added arbiter design guidance. |
+| R2-4 | Kimi, Temp | Section 4.6 `dr_stall_cause` timing "Registered (next-cycle)" is ambiguous. | **Yes** — The timing description did not clarify whether "next-cycle" means the signal is registered on output or reflects the previous cycle's stall reason. | Added a timing note to Section 4.6 clarifying that "Registered (next-cycle)" means the signal is registered on output: the value driven in cycle N reflects the stall reason determined during cycle N and is visible to consumers starting in cycle N+1. |
+| R2-5 | Kimi, Temp | Section 5.4 step 2d control-miss penalty is based on unreachable C++ code (`panic()` at [decode.cc:708](file:///home/cp/gem5/src/cpu/o3/decode.cc#L708)). Should be labeled as hardware-only. | **Yes** — The C++ `panic()` terminates the simulator before the squash executes, so the penalty cannot be validated against gem5. The hardware behavior is correctly specified but should be explicitly noted as unvalidated. | Added "Note on validation" to Section 5.4 step 2d control-miss timing table, stating that the penalty is a hardware requirement based on the same squash mechanism used for direct branch mispredicts, not behavior validated against gem5 simulation. |
+| R2-6 | DS | `checkSignalsAndUpdate()` return value: `Squashing→Running` returns `false`, which is non-obvious. | **Yes** — C++ code at [decode.cc:553](file:///home/cp/gem5/src/cpu/o3/decode.cc#L553) returns `false` for the `Squashing→Running` transition. This is intentional because `updateStatus()` only tracks `Unblocking` threads, but the rationale was not documented. | Added "Return value semantics" note to Section 6.2 explaining that `Squashing→Running` returns `false` because the global status only tracks `Unblocking` threads, so `updateStatus()` does not need to be triggered. |
+| R2-7 | DS | `status_change` is a per-cycle accumulator, not a per-thread flag. | **Yes** — C++ code at [decode.cc:575](file:///home/cp/gem5/src/cpu/o3/decode.cc#L575) uses `status_change = checkSignalsAndUpdate(tid) \|\| status_change`, accumulating across all threads. | Added "`status_change` accumulation" note to Section 7 explaining the per-cycle `||` accumulation semantics. |
+| R2-8 | GLM | Unified HW behavior for squash-while-blocked: C++ has FullSystem vs SE mode distinction; hardware should have one behavior. | **Yes** — C++ code at [decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386) branches on `FullSystem`. The SE-mode path (clearing pending block instead of asserting unblock) is a gem5 artifact for syscall emulation. | Added "HW recommendation" note to Section 5.3 step 1 recommending that hardware always assert `bc_decode_unblock_to_fetch[tid]` on squash-while-blocked (the FullSystem behavior), noting that the SE-mode path is a gem5 artifact. |
+| R2-9 | GLM | `DecodeToFetchDelay` parameter is confusing if the backward bus is combinational in hardware. | **Yes** — The parameter exists in the table but is not applicable for hardware with combinational backward bus. This could confuse implementers. | Updated `DecodeToFetchDelay` description in Section 2 to explicitly state that it is not applicable for hardware with combinational backward bus, and is retained for gem5 cross-reference only. |

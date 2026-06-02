@@ -39,7 +39,7 @@ operate within a single block:
    Scoreboard set      Async WB (LdWritebackEvent)
    IQ wakeDependents   → instToCommit → checkMispredict
    PhysRegFile write
-   ROB update (wb_rob_update)
+   ROB update (wb_rob_update)  ← ROB entries allocated by Rename (deviation #3)
    Squash detection
 ```
 
@@ -179,6 +179,17 @@ either structure is full, `block(tid)` is called and the instruction remains in
 the dispatch queue for retry on the next cycle. Partial insertion (IQ succeeds,
 LSQ full) never occurs. A hardware implementation must replicate this
 check-before-insert ordering to maintain atomicity.
+
+> **Atomic dispatch handshake for `iq_insert_ack` / `lsq_insert_ack`:** The
+> pre-check (`!isFull()` for IQ, `!lqFull()`/`!sqFull()` for LSQ) guarantees
+> that both insertions will succeed before either is attempted. Therefore,
+> `iq_insert_ack[i] = 0` or `lsq_insert_ack = 0` should never occur for a
+> valid instruction that passed the pre-check. If a hardware implementation
+> uses a different insertion model (e.g., speculative insert with rollback),
+> then if either `iq_insert_ack` or `lsq_insert_ack` is NACKed, both
+> insertions must be rolled back and the instruction must remain in the
+> dispatch queue for retry; `block(tid)` is asserted to prevent further
+> dispatch until the structural hazard clears.
 
 **Block/unblock signal guards:**
 
@@ -632,6 +643,17 @@ end-of-`executeInsts()` reset ensures that asynchronous load writeback events
 (Section 2.3.7) can correctly place instructions into the writeback pipeline
 register outside of Phase 4.
 
+> **`wbCycle` overflow bound:** The `wbCycle` counter indexes into the
+> `TimeBuffer<IEWStruct>` to find a free writeback slot. Its maximum value is
+> bounded by the TimeBuffer depth parameter. In gem5, the TimeBuffer depth is
+> set to `iewToCommitDelay + 1` (default: 2), which limits `wbCycle` to
+> values 0–1. If all slots across all TimeBuffer entries are occupied
+> (extremely unlikely given `wbWidth` × buffer_depth ≥ typical completion
+> rates), `instToCommit()` would loop indefinitely — this is a gem5
+> simplification. A hardware implementation should define a bounded pending
+> writeback queue (e.g., `PendingWBQueueDepth` entries) and stall execute if
+> the queue is full, preventing unbounded `wbCycle` growth.
+
 Instructions are marked ready for commit when they are placed into the
 writeback pipeline register by `instToCommit()`. The `writebackInsts()` function processes them
 by waking dependents and updating the scoreboard; the ROB update via
@@ -876,6 +898,24 @@ in-flight to D-cache at a time. A `storeInFlight` boolean (per LSQ unit) gates
 the writeback loop. See LSQ block spec Section 2.6 for the complete store
 writeback state machine and TSO enforcement.
 
+**Store writeback timing diagram:**
+
+```
+Cycle N:     commitStores(doneSeqNum, tid)
+             → SQ entries marked committed (canWB = true was set at execute)
+             → updateLSQNextCycle = true
+
+Cycle N+1:   writebackStores() [Phase 5, uses leftover bandwidth]
+             → For each committed store with canWB=true and !storeInFlight:
+                ├── lsq_writeback_req asserted
+                ├── Store packet sent to D-cache port
+                └── storeInFlight = true (TSO: only one store in flight)
+
+Cycle N+1+D: D-cache response (recvTimingResp)
+             → storeInFlight = false
+             → Next committed store eligible for writeback in next cycle
+```
+
 **Store writeback signals (Section 3.3.8):**
 
 | Signal | Description |
@@ -885,6 +925,15 @@ writeback state machine and TSO enforcement.
 | `lsq_writeback_addr` | Store address |
 | `lsq_writeback_data` | Store data |
 | `lsq_writeback_size` | Store size |
+
+> **Store writeback bandwidth:** In gem5, `writebackStores()` iterates until
+> all committed stores are written back or D-cache blocks — the bandwidth is
+> effectively unbounded. A hardware implementation needs a fixed per-cycle
+> store writeback bandwidth limit (`StoreWritebackWidth`), which should be
+> added to the design parameters (Section 6). When the store writeback queue
+> exceeds `StoreWritebackWidth` entries, excess stores wait for the next cycle.
+> Under TSO, the practical bandwidth is 1 store per cycle (due to the
+> `storeInFlight` constraint), so `StoreWritebackWidth = 1` is the minimum.
 
 ### 2.8 Memory Replay/Retry Paths
 
@@ -1098,6 +1147,15 @@ commit explicitly triggers them:
 The second condition ensures memory ordering correctness — non-speculative
 instructions must not execute until all prior stores have completed writeback.
 
+> **Scheduling timing:** `scheduleNonSpec()` is called in Phase 5 of
+> `IEW::tick()` ([iew.cc:1510-1511](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1510-L1511)),
+> after `commitStores()`/`commitLoads()`. The instruction becomes eligible for
+> `scheduleReadyInsts()` in the **next** cycle — it is not issued in the same
+> cycle that `bc_non_spec_seqnum` arrives. This is because `scheduleReadyInsts()`
+> runs in Phase 4 (before the Phase 5 commit-driven updates), so the
+> newly-scheduled non-speculative instruction will be picked up by the IQ's
+> ready list in the following cycle's `scheduleReadyInsts()` call.
+
 ### 2.10 Squash Handling Within IEW
 
 When a squash signal arrives via the backward bus (`bc_iew_squash[tid]`):
@@ -1208,6 +1266,14 @@ the IQ, routed through the backward bus that passes through the IEW block.
 | **Deassertion** | In the same cycle that the `SerializeAfter` instruction commits |
 | **Routing** | Via backward bus through IEW (Commit → IEW → IQ) |
 
+> **IEW is a transparent pass-through for `bc_serialize_after_active`:** IEW
+> does not consume this signal — it has no IEW-internal state affected by it.
+> The signal is routed from Commit to IQ via the backward bus wiring that
+> passes through the IEW block. No IEW-internal registration, buffering, or
+> arbitration is required. A hardware implementation should wire this signal
+> directly from the backward bus input to the IQ's `bc_serialize_after_active`
+> input.
+
 **IQ gating mechanism:**
 
 When `bc_serialize_after_active[tid]` is asserted, the IQ holds all younger
@@ -1258,6 +1324,11 @@ sees a non-privileged-mode PC. IEW does not directly gate dispatch or execute
 on `interruptPending` — the pipeline continues processing in-flight instructions.
 The interrupt takes effect when Fetch stops supplying new instructions and the
 pipeline drains to Commit, where the interrupt is serviced.
+
+> **`interruptPending` pass-through:** `interruptPending` is produced by Commit
+> and consumed by Fetch; IEW is not a consumer and does not need to forward it.
+> The signal travels on the backward control bus independently of IEW logic.
+> IEW neither gates on it nor modifies it.
 
 **TLB shootdown / ASID invalidation:** The gem5 O3 model does not have an
 explicit TLB shootdown mechanism in the IEW stage. TLB invalidation events
@@ -1325,6 +1396,26 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 |--------|-------|--------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Registered (arrives `iewToCommitDelay` after IEW output) | Squash request flag |
 | `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Registered | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
+
+> **`ic_mispredict_inst` encoding:** `BranchInfoWidth` is a narrower bundle
+> than full `DynInstWidth`, carrying only the fields needed for squash
+> discrimination and redirect: `seqnum`, `tid`, `pc`, `branchType`,
+> `predictedTarget`, and `branchTaken`. See top-level spec Section 3.4.5 for
+> the complete per-field breakdown. In hardware, the null-pointer convention
+> (`ic_mispredict_inst == null` for memory violation) must be encoded as a
+> specific bit pattern. Two options: (1) use an all-zeros encoding for null
+> (since a valid instruction always has a non-zero seqnum), or (2) replace
+> the null-pointer convention with an explicit `ic_squash_is_mispredict[MaxThreads]`
+> 1-bit flag (1 = branch mispredict, 0 = memory violation). Option (2) is
+> recommended for hardware clarity — it eliminates the need for null detection
+> logic and makes the squash type explicit on the interface.
+
+> **`ic_next_pc` per-squash-type semantics:**
+>
+> | Squash Type | `ic_next_pc` Value | Derivation |
+> |-------------|-------------------|------------|
+> | Branch mispredict | `advancePC(inst->pcState())` — redirect target (correct PC) | `set(toCommit->pc[tid], inst->pcState())` + `advancePC()` at [iew.cc:485-486](file:///home/cp/gem5/src/cpu/o3/iew.cc#L485-L486) |
+> | Memory violation | `inst->pcState()` of violator (no advancePC) | `set(toCommit->pc[tid], inst->pcState())` at [iew.cc:512](file:///home/cp/gem5/src/cpu/o3/iew.cc#L512) |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Registered | **Redirect target** — the correct PC to fetch from after the branch. For branch mispredicts: set to `inst->pcState()` (the mispredicted branch's resolved PC state) with `advancePC()` applied, yielding the fall-through or taken target. For memory violations: set to `inst->pcState()` of the violator (no advancePC). This is **not** the mispredicted PC — it is the PC that Fetch should redirect to. See Section 2.5 for the generation logic. |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Registered | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Registered | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
@@ -1614,6 +1705,8 @@ Up to `MaxWidth` completions per cycle (Section 3.3.22).
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Writeback cycle | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Writeback cycle | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Writeback cycle | Effective address for load/store |
+| `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Writeback cycle | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()` ([commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025)). Most instructions have 0 or 1 misc dest regs; see ROB block spec Section 8 for the sparse SRAM storage recommendation. |
+| `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth | Writeback cycle | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. |
 | `wb_rob_update_size` | log2(MaxWidth+1) | Writeback cycle | Number of valid updates this cycle |
 
 ---
@@ -2030,6 +2123,7 @@ stores cannot be written back while another store is in flight.
 | `dispatchWidth` | runtime | — | Maximum instructions dispatched per cycle |
 | `issueWidth` | runtime | — | Maximum instructions issued per cycle |
 | `wbWidth` | runtime | — | Maximum instructions written back per cycle |
+| `StoreWritebackWidth` | design | 1 (minimum under TSO) | Maximum stores written back to D-cache per cycle. In gem5, `writebackStores()` is unbounded; hardware requires a fixed limit. Under TSO, `storeInFlight` constrains this to 1. |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
 | `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
 | `commitToIEWDelay` | runtime | — | Pipeline register delay Commit→IEW (backward bus) |
@@ -2244,3 +2338,29 @@ This section documents the review issues that were validated against the C++ sou
 | **MM-R3-6**: IEW spec doesn't enumerate IQ's `deferred_mem`/`blocked_mem` signals in its own Interface Interactions table, but top-level spec does. | **Already addressed.** Section 3.6 (IQ → IEW Interface) already lists `iq_deferred_mem_valid`, `iq_deferred_mem_inst`, `iq_blocked_mem_valid`, and `iq_blocked_mem_inst`. | No change. |
 | **MM-R3-7**: `bc_ldstq_count[tid]` sourced from LSQ but written into `IewComm` for Fetch — signal origin should be explicitly attributed. | **Validated.** The C++ code at [iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518) shows `toFetch->iewInfo[tid].ldstqCount = ldstQueue.getCount(tid)`. The signal originates from the LSQ's occupancy counter, not IEW-internal state. The spec's Section 3.4 listed `bc_ldstq_count` without attributing the data source, which could mislead implementers about the signal's origin. | Updated `bc_ldstq_count` and `bc_iq_count` descriptions in Section 3.4 to explicitly attribute signal origins (`ldstQueue.getCount(tid)` and `instQueue.getCount(tid)`) with code references. |
 | **Kimi-R3-1**: Spec was reviewed in prior sessions and found adequate. | **Confirmed.** The Kimi review gave an APPROVED verdict with no specific issues. | No change. |
+
+### Round 4 Review Issues (DS / GLM / Kimi / MM)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **Kimi-C1**: `wb_rob_update_misc_reg_val` missing from WB→ROB interface table (Section 3.11). Top-level spec Section 3.3.22 and ROB block spec include this field for commit-time `updateMiscRegs()`. | **Validated.** The C++ code at `dyn_inst.hh:212,218` shows `_destMiscRegVal` and `_destMiscRegIdx` vectors populated by `setMiscReg()`, and `commit.cc:1025` calls `updateMiscRegs()`. The top-level spec Section 3.3.22 includes `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]`. The IEW block spec Section 3.11 was missing both `wb_rob_update_misc_reg_val` and `wb_rob_update_misc_reg_idx`. | Added `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` and `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` to the WB→ROB interface table (Section 3.11) with descriptions, code references, and cross-reference to ROB block spec Section 8 sparse SRAM recommendation. |
+| **Kimi-C2**: Atomic IQ+LSQ dispatch handshake not fully specified — what happens if IQ acks but LSQ nacks? | **Validated.** The C++ code at iew.cc:942-974 checks IQ full and LSQ full BEFORE any insertion, guaranteeing both succeed. The spec documented the atomicity requirement but did not specify `iq_insert_ack`/`lsq_insert_ack` interaction semantics. | Added **atomic dispatch handshake** blockquote to Section 2.1, explaining that the pre-check guarantees both acks succeed, and specifying rollback behavior for speculative-insert hardware implementations. |
+| **Kimi-M1**: `bc_serialize_after_active` pass-through ambiguity — IEW listed as signal location but consumer is IQ. | **Validated.** The C++ code has no equivalent signal (it's a new hardware deviation). The spec listed the signal in Section 3.4 but did not explicitly state IEW's role. | Added **transparent pass-through** blockquote to Section 2.11, explicitly stating IEW does not consume the signal and no IEW-internal state is affected. |
+| **Kimi-M2**: `bc_non_spec_seqnum` scheduling timing unclear — when can IQ schedule the non-speculative instruction? | **Validated.** The C++ code at iew.cc:1510-1511 shows `scheduleNonSpec()` is called in Phase 5, after `scheduleReadyInsts()` in Phase 4. The instruction is eligible for issue in the next cycle. | Added **scheduling timing** blockquote to Section 2.9, clarifying that the instruction becomes eligible for `scheduleReadyInsts()` in the next cycle with Phase ordering rationale. |
+| **Kimi-M3**: Store writeback timing diagram missing. Section 2.7 describes one-cycle delay but lacks cycle diagram. | **Validated.** The C++ code at iew.cc:1480,1494 shows `writebackStores()` before `commitStores()`, with `updateLSQNextCycle` bridging the cycle boundary. A cycle diagram makes the pipeline delay explicit. | Added **store writeback timing diagram** to Section 2.7 showing the commit→writeback→D-cache response pipeline across three cycles. |
+| **Kimi-M4**: Interrupt pass-through not explicit — does IEW forward `interruptPending`? | **Validated.** The C++ code shows `interruptPending` is written by Commit to the backward bus and consumed by Fetch; IEW is not a consumer. The spec Section 2.12 said IEW doesn't gate on it but didn't state the pass-through behavior. | Added **`interruptPending` pass-through** blockquote to Section 2.12, explicitly stating IEW is neither a consumer nor a forwarder of the signal. |
+| **Kimi-L1**: `ic_next_pc` per-squash-type semantics should be tabulated. | **Validated.** The C++ code at iew.cc:485-486 (branch) and iew.cc:512 (memory violation) shows different `ic_next_pc` derivations. The spec Section 3.3 describes this in prose but a table is clearer for hardware implementers. | Added **`ic_next_pc` per-squash-type semantics** table to Section 3.3 showing branch mispredict vs. memory violation derivations with code references. |
+| **Kimi-L2**: Overview diagram doesn't show ROB entry allocation point. | **Validated.** The diagram shows "ROB update (wb_rob_update)" under Writeback but doesn't indicate where ROB entries originate. Since deviation #3 moves ROB insertion to Rename, this is a common confusion point. | Added annotation "← ROB entries allocated by Rename (deviation #3)" to the overview diagram in Section 1. |
+| **GLM-R1**: `BranchInfoWidth` encoding for `ic_mispredict_inst` not defined. | **Validated.** The spec uses `BranchInfoWidth` as a type but does not define its field composition. The top-level spec Section 3.4.5 provides the breakdown. | Added **`ic_mispredict_inst` encoding** blockquote to Section 3.3, defining `BranchInfoWidth` fields and cross-referencing top-level spec Section 3.4.5. |
+| **GLM-R7**: `ic_mispredict_inst` null encoding not specified for hardware. | **Validated.** The null-pointer convention is a software concept that needs a hardware encoding. Two options are viable: all-zeros (seqnum=0 is invalid) or an explicit flag. | Added null encoding options to the **`ic_mispredict_inst` encoding** blockquote in Section 3.3, recommending an explicit `ic_squash_is_mispredict` flag for hardware clarity. |
+| **DS-R1**: `StoreWritebackWidth` parameter missing — gem5's `writebackStores()` is unbounded. | **Validated.** The C++ code at iew.cc:1480 shows `writebackStores()` iterates without a per-cycle limit. Hardware needs a fixed bandwidth. Under TSO, the `storeInFlight` constraint effectively limits to 1 store per cycle. | Added **store writeback bandwidth** blockquote to Section 2.7 and `StoreWritebackWidth` parameter to Section 6 (Design Parameters). |
+| **GLM-R9**: `wbCycle`/`wbNumInst` overflow bounds not specified. | **Validated.** The C++ code at iew.cc:605-611 shows `instToCommit()` loops until a free slot is found, with no bound check. The TimeBuffer depth provides an implicit bound. Hardware needs an explicit bound and stall mechanism. | Added **`wbCycle` overflow bound** blockquote to Section 2.4.3, documenting the gem5 TimeBuffer depth bound and recommending a bounded pending writeback queue with execute stall for hardware. |
+| **DS-R3**: `wbStatus` dead code — should be removed from hardware interface. | **Already addressed.** Section 5.3 already documents `wbStatus` as dead code with the note "A hardware implementation does not need to implement `wbStatus`." | No change. |
+| **DS-R4**: `exeStatus != Squashing` gate is a no-op in gem5. | **Already addressed.** Section 4.1 (Phase 4 comment) and Section 5.2 already document that `exeStatus` is only ever `Running` or `Idle`, making the `Squashing` guard a no-op. | No change. |
+| **GLM-R5/R6**: `iq_insert_ack`/`lsq_insert_ack` NACK semantics undefined. | **Validated.** Same as Kimi-C2 — the spec added these signals but did not define NACK behavior. | Addressed by the same **atomic dispatch handshake** blockquote added for Kimi-C2. |
+| **GLM-R3**: Async writeback port conflict resolution — arbitration policy for simultaneous D-cache responses. | **Already addressed.** Section 2.3.7 already documents the async writeback port conflict and the `wbNumInst` reset mechanism. The spec notes that arbitration is FIFO (D-cache response arrival order) and that age-based arbitration is a design enhancement. | No change. |
+| **GLM-R4**: Squash signal flow described in three places — should consolidate. | **Not a functional gap.** The three descriptions serve different contexts: Section 2.10.1 (squash fan-out timing), Section 4.4 (squash latency), and top-level spec Section 3.1.7 (interface definition). Consolidation would reduce context-specific clarity. | No change. |
+| **GLM-R8**: `bc_iew_has_stores_to_wb` naming convention inconsistency. | **Not a functional gap.** The `bc_` prefix is retained for naming consistency with other backward bus signals. The spec already notes this is a dedicated wire, not bus-routed. | No change. |
+| **GLM-R11**: Consider adding dedicated `ic_squash_type` signal. | **Partially addressed.** The `ic_mispredict_inst` encoding blockquote added for GLM-R7 recommends an explicit `ic_squash_is_mispredict` flag as the preferred hardware encoding, which serves the same purpose as a dedicated squash type signal. | No additional change. |
+| **Kimi-M5**: Redundant `wbNumInst` reset descriptions in four sections. | **Not a functional gap.** Each section provides the reset information in its specific context (async writeback, multi-cycle writeback, branch mispredict, timing constraints). Consolidation would force readers to cross-reference, reducing readability. | No change. |
+| **Kimi-L3**: `wbOutstanding` counter explanation overlaps with IQ block spec. | **Not a functional gap.** The IEW spec already defers to the IQ block spec for internal IQ mechanics. The `wbOutstanding` explanation in Section 2.3.2 provides IEW-specific context (how FU completions flow through the IEW pipeline) that is not duplicated in the IQ spec. | No change. |

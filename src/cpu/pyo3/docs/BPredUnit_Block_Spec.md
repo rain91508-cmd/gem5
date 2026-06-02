@@ -192,21 +192,9 @@ predict(inst, seqNum, pc, tid):
     pc ← hist.target
 
     // --- Speculative History Update ---
-    // When speculativeHistUpdate=true, the conditional predictor's global/local
-    // history registers are updated speculatively immediately. When false,
-    // history is only updated at commit. The timing of this update affects
-    // prediction accuracy vs. squash complexity.
-    // NOTE: speculativeHistUpdate gates ONLY the conditional predictor's
-    // updateHistories(). The RAS and indirect predictor are ALWAYS updated
-    // speculatively regardless of this parameter. Rationale: (1) The RAS
-    // must be updated speculatively because its state (stack pointer, TOS)
-    // is needed immediately for subsequent return predictions — delaying
-    // RAS updates until commit would cause all in-flight returns to read
-    // stale RAS state. (2) The indirect predictor's update() is called
-    // speculatively to maintain path/correlation history for subsequent
-    // indirect branch predictions. Both RAS and iPred have their own
-    // checkpoint/restore mechanisms (rasHistory, indirectHistory) that
-    // handle squash recovery independently of speculativeHistUpdate.
+    // speculativeHistUpdate gates ONLY the conditional predictor's
+    // updateHistories(); RAS and indirect predictor are ALWAYS updated
+    // speculatively. See Section 2.12 for full rationale.
     cPred->updateHistories(tid, hist.pc, hist.uncond, hist.predTaken,
                            hist.target.instAddr(), hist.inst, hist.bpHistory)
     if iPred:
@@ -332,7 +320,7 @@ void squashHistory(ThreadID tid, PredictorHistory* &bpu_history);
 Squashes a single predictor history entry. Reverts all sub-predictor speculative state associated with that entry:
 
 1. If `rasHistory` is non-null → `ras->squash(tid, rasHistory)`.
-2. If `iPred` is non-null → `iPred->squash(tid, seqNum, indirectHistory)`. Note: the C++ code checks `if (iPred)` rather than `if (indirectHistory)` — it calls `iPred->squash()` even when `indirectHistory` is null, relying on the indirect predictor to handle null pointers gracefully.
+2. If `iPred` is non-null → `iPred->squash(tid, seqNum, indirectHistory)`. Note: the C++ code checks `if (iPred)` rather than `if (indirectHistory)` — it calls `iPred->squash()` even when `indirectHistory` is null, relying on the indirect predictor to handle null pointers gracefully. **HW recommendation:** In hardware, `indirectHistory` becomes an index (`indHistIdx`) into the indirect predictor checkpoint SRAM. When no indirect predictor checkpoint was created at prediction time (e.g., the branch was not indirect), `indHistIdx` holds an invalid sentinel value. The BPU should gate the `iPred->squash()` call on `indHistIdx` validity rather than passing an invalid index to the indirect predictor — this avoids unnecessary SRAM reads and simplifies the indirect predictor's interface. The validity check is equivalent to checking `indirectHistory != null` in the C++ code, which the C++ implementation omits as a simplification that relies on the indirect predictor's null-pointer tolerance.
 3. Always → `cPred->squash(tid, bpHistory)` (deletes the bpHistory pointer).
 4. Deletes the `PredictorHistory` object and sets the pointer to `nullptr`.
 
@@ -470,7 +458,7 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_squash_seqnum` | SeqNumWidth | No | Squash | Sequence number of squashing instruction | `squash()` parameter |
 | `bpu_squash_target` | AddrWidth | No | Squash | Correct target PC after squash (valid only when `bpu_squash_type=1`) | `squash()` parameter `corr_target` |
 | `bpu_squash_taken` | 1 | No | Squash | Actual branch direction at squash (valid only when `bpu_squash_type=1`). Required for RAS correction: determines whether to push (call taken) or pop (return taken) the RAS. | `squash()` parameter `actually_taken` |
-| `bpu_squash_from_commit` | 1 | No | Squash | Whether the squash originates from commit (vs. decode). Used for statistics only. | `squash()` parameter `from_commit` |
+| `bpu_squash_from_commit` | 1 | No | Squash | Whether the squash originates from commit (vs. decode). Used for statistics only. **HW recommendation:** This signal may be omitted — it has no functional effect on the correction logic. Per-source squash statistics can be tracked externally by BAC based on which stage initiated the squash. | `squash()` parameter `from_commit` |
 
 #### 3.1.2 BPredUnit → BAC (Response)
 
@@ -725,12 +713,11 @@ Each sub-predictor checkpoint restore is a single-cycle operation (register-file
 
 ### 4.5 Speculative History Update Timing
 
-The `speculativeHistUpdate` parameter controls when the conditional predictor's history registers (global history, local history) are updated. It does **not** affect the RAS or indirect predictor, which are always updated speculatively:
+The `speculativeHistUpdate` parameter controls when the conditional predictor's history registers are updated. For rationale on why this parameter gates only the conditional predictor (not RAS or indirect predictor), see Section 2.12.
 
-- **`speculativeHistUpdate = true` (default):** Conditional predictor history registers are updated speculatively in `predict()` via `cPred->updateHistories()`. This means subsequent predictions see the updated history immediately, improving accuracy. On squash, `cPred->squash()` must restore the history to the checkpoint. The speculative update occurs in the same cycle as the prediction (on the critical path for history-dependent predictors), but since it writes to a register rather than an SRAM, it typically does not add latency.
-- **`speculativeHistUpdate = false`:** Conditional predictor history registers are only updated at commit time in `commitBranch()` via `cPred->update()`. This eliminates the need for speculative history rollback on squash, but reduces prediction accuracy for in-flight branches because the history does not reflect recent predictions.
-- **RAS (always speculative):** The RAS is always updated speculatively in `predict()` (push on call, pop on return) regardless of `speculativeHistUpdate`. This is necessary because the RAS stack pointer must reflect the most recent call/return sequence for accurate return address prediction. The RAS checkpoint (`rasHistory`) enables squash recovery.
-- **Indirect predictor (always speculative):** The indirect predictor's `update()` is always called speculatively in `predict()` regardless of `speculativeHistUpdate`. This maintains path/correlation history for subsequent indirect branch predictions. The indirect predictor checkpoint (`indirectHistory`) enables squash recovery.
+- **`speculativeHistUpdate = true` (default):** Conditional predictor history registers are updated speculatively in `predict()` via `cPred->updateHistories()`. The speculative update occurs in the same cycle as the prediction (on the critical path for history-dependent predictors), but since it writes to a register rather than an SRAM, it typically does not add latency. On squash, `cPred->squash()` must restore the history to the checkpoint.
+- **`speculativeHistUpdate = false`:** Conditional predictor history registers are only updated at commit time in `commitBranch()` via `cPred->update()`. No speculative history rollback is needed on squash, but prediction accuracy for in-flight branches is reduced.
+- **RAS and indirect predictor:** Always updated speculatively regardless of `speculativeHistUpdate` (see Section 2.12 for rationale). Their checkpoints (`rasHistory`, `indirectHistory`) enable squash recovery.
 
 ---
 
@@ -884,7 +871,7 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `instShiftAmt` | `params.instShiftAmt` | `unsigned` | Number of bits to shift instruction addresses for predictor indexing. For fixed-width ISAs (Arm, RISC-V), set to `log2(instruction_width_in_bytes)` (e.g., 2 for 4-byte instructions) since the low bits are always zero. For variable-length ISAs (x86), set to 0. This parameter is propagated to all sub-predictors. |
 | `speculativeHistUpdate` | `params.speculativeHistUpdate` | `bool` | If `true` (default), conditional predictor history registers are updated speculatively at prediction time. If `false`, history is only updated at commit. Affects prediction accuracy vs. squash complexity trade-off. Propagated to `ConditionalPredictor` and `TAGE` sub-predictors. |
 | `takenOnlyHistory` | `params.takenOnlyHistory` | `bool` | If `true`, the global history register is built only from taken branches (2-bit counters) instead of direction history from all branches. Widely implemented in modern server CPUs. Propagated to `TAGE` sub-predictors. |
-| `MaxBPUHistoryDepth` | (implicit) | `unsigned` | Maximum number of in-flight predictor history entries per thread. Determines `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)`. Bounds the history checkpoint SRAM depth. In gem5 the deque is unbounded; a hardware implementation must define this. **Minimum value:** `FTQSize + commitWidth × commitLatency` (see Section 5.2.1). **Width equivalence:** `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`, where `HistWidth` is the generic top-level spec term and `HistPtrWidth`/`BPUHistIdxWidth` are the concrete widths under the anchor/index encoding (see Section 3.1.2 note). |
+| `MaxBPUHistoryDepth` | (implicit) | `unsigned` | Maximum number of in-flight predictor history entries per thread. Determines `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)`. Bounds the history checkpoint SRAM depth. In gem5 the deque is unbounded; a hardware implementation must define this. **Minimum value:** `FTQSize + commitWidth × commitLatency` (see Section 5.2.1). **Example:** For `FTQSize=32`, `commitWidth=8`, `commitLatency=5`: `MaxBPUHistoryDepth ≥ 32 + 8×5 = 72`; rounding up to a power-of-2 convenience boundary gives 128, yielding `HistPtrWidth = log2(129) = 8 bits`. **Width equivalence:** `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`, where `HistWidth` is the generic top-level spec term and `HistPtrWidth`/`BPUHistIdxWidth` are the concrete widths under the anchor/index encoding (see Section 3.1.2 note). |
 | `btb` | `params.btb` | `BranchTargetBuffer*` | BTB sub-predictor instance. The BTB is a set-associative SRAM structure ([simple_btb.hh:79](file:///home/cp/gem5/src/cpu/pred/simple_btb.hh#L79)) implemented via `AssociativeCache<BTBEntry>`. Its organization is parameterized as follows: **`numEntries`** (total entries, default 4096), **`associativity`** (ways per set, default 1 = direct-mapped; configurable to N-way set-associative), **`tagBits`** (tag width in bits, default 16), **`instShiftAmt`** (PC shift for index computation, inherited from parent), **`btbReplPolicy`** (replacement policy, default LRU), **`btbIndexingPolicy`** (indexing scheme, default `BTBSetAssociative`). A hardware implementation may choose between direct-mapped (lower area, faster lookup) and set-associative (lower conflict misses) organizations based on area/timing trade-offs. The BTB entry stores: tag, target PC, BranchType, and static instruction metadata. In C++, the metadata is a `StaticInstPtr` ([btb_entry.hh:233](file:///home/cp/gem5/src/cpu/pred/btb_entry.hh#L233)); in hardware, it is decomposed into explicit fields: **`is_call`** (1 bit, from `inst->isCall()`), **`is_return`** (1 bit, from `inst->isReturn()`), **`is_uncond`** (1 bit, from `!inst->isCondCtrl()`), **`is_indirect`** (1 bit, from `inst->isIndirectCtrl()`), and **`inst_size`** (`log2(MaxInstSize+1)` bits, from `inst->size()`). These flags are returned via the BTB lookup signal bundle (Section 3.2) and are needed for RAS operations (`is_call`, `is_return`), direction prediction (`is_uncond`), indirect predictor activation (`is_indirect`), and corrective squash return address computation (`inst_size`). |
 | `ras` | `params.ras` | `ReturnAddrStack*` | RAS sub-predictor instance. Stack depth (typically 16–32 entries) is configured separately. |
 | `conditionalBranchPred` | `params.conditionalBranchPred` | `ConditionalPredictor*` | Conditional predictor instance (e.g., TAGE, gshare, bimodal). |
@@ -1186,3 +1173,35 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. The C++ code at [bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343) declares `bool resteered` initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. The top-level spec ([HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md) Section 3.1.1, line 501) still lists it. The BAC_Block_Spec.md Section 3.4.2 also references `bpu_update_resteered`.
 
 **Change:** Strengthened the `resteered` field note in Section 2.2 from "should be updated" to "requires" the top-level spec update. Added C++ source line references. Added cross-reference to BAC_Block_Spec.md's `bpu_update_resteered` signal that should also be removed. Added explicit statement that the field must not appear in any hardware implementation.
+
+### GLM-R9: Consolidate speculativeHistUpdate rationale
+
+**Issue:** The `speculativeHistUpdate` rationale (gates only conditional predictor; RAS and indirect predictor always speculative) is repeated in three locations: Section 2.3 (pseudocode comment), Section 2.12 (speculative history management), and Section 4.5 (timing). This creates redundancy and risks divergence.
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:320-329](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L320-L329) confirms that `cPred->updateHistories()` is called unconditionally (with `speculativeHistUpdate` checked internally), while `iPred->update()` (line 326-328) and RAS push/pop (lines 211-238) are also unconditional. The rationale is correctly stated in all three locations but is redundant.
+
+**Change:** Shortened the speculative history update comment in Section 2.3 pseudocode to a brief note referencing Section 2.12 for full rationale. Shortened Section 4.5 to focus on timing implications only, referencing Section 2.12 for rationale. Section 2.12 remains the authoritative source.
+
+### GLM-R14: Add concrete MaxBPUHistoryDepth example calculation
+
+**Issue:** The `MaxBPUHistoryDepth` parameter in Section 6 defines a minimum value formula (`FTQSize + commitWidth × commitLatency`) but does not provide a concrete example to help implementers size the checkpoint SRAM.
+
+**Validation:** ✅ Validated. The C++ code uses an unbounded `std::deque` ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)), so there is no `MaxBPUHistoryDepth` in gem5. The formula is a hardware design constraint. A concrete example would help implementers.
+
+**Change:** Added an example calculation to the `MaxBPUHistoryDepth` parameter in Section 6: "For `FTQSize=32`, `commitWidth=8`, `commitLatency=5`: `MaxBPUHistoryDepth ≥ 32 + 8×5 = 72`; rounding up to a power-of-2 convenience boundary gives 128, yielding `HistPtrWidth = log2(129) = 8 bits`."
+
+### GLM-R15: Mark bpu_squash_from_commit as optional in signal table
+
+**Issue:** The `bpu_squash_from_commit` signal in Section 3.1.1 should be explicitly marked as optional for hardware implementations, consistent with the HW recommendation already present in Section 2.5.2.
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:506-508](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L506-L508) uses `from_commit` only for the `earlyResteers` statistic. Section 2.5.2 already recommends omitting this signal, but the signal table in Section 3.1.1 did not reflect this recommendation.
+
+**Change:** Added HW recommendation note to the `bpu_squash_from_commit` signal description in Section 3.1.1, stating that the signal may be omitted since it has no functional effect, and that per-source statistics can be tracked externally by BAC.
+
+### TEMP-3: Indirect predictor squash behavior ambiguity for HW
+
+**Issue:** The spec notes that `iPred->squash()` is called even when `indirectHistory` is null, "relying on the indirect predictor to handle null pointers gracefully." In hardware, this translates to passing an invalid checkpoint index. The spec should explicitly state whether the indirect predictor must check index validity internally or whether the BPredUnit should gate the call.
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:447-450](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L447-L450) checks `if (iPred)` but not `if (indirectHistory)`, calling `iPred->squash()` with a null pointer. In hardware, `indirectHistory` becomes an index (`indHistIdx`) into a checkpoint SRAM. Passing an invalid index to the indirect predictor would cause an unnecessary SRAM read and requires the indirect predictor to handle invalid indices. The BPU should gate the call instead.
+
+**Change:** Added HW recommendation to Section 2.6 step 2: the BPU should gate `iPred->squash()` on `indHistIdx` validity rather than passing an invalid index, avoiding unnecessary SRAM reads and simplifying the indirect predictor's interface.

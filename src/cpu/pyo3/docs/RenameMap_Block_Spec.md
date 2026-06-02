@@ -348,6 +348,10 @@ The architectural map is a shadow copy of the speculative map, updated **only** 
 - A verification anchor — after squash recovery, the speculative map's committed-prefix entries should match the architectural map.
 - A safe read port for Commit — Commit can read the architectural map to determine the committed mapping without accessing the speculative map, avoiding port conflicts with the Rename stage.
 
+**Verification procedure:** After squash recovery completes (checkpoint restore + ROB gap walk), the speculative map's committed-prefix entries should match the architectural map. Verification is performed by comparing the two maps entry-by-entry for all committed architectural registers (those whose latest commit `setEntry()` has a sequence number ≤ the squash point). A mismatch indicates a recovery bug. In hardware, this comparison can be implemented as a background diagnostic scan (one class per cycle, comparing speculative vs. architectural map SRAMs) that raises a fault flag on mismatch. This is not on the critical path — it runs in parallel with normal execution after recovery completes.
+
+**No bypass buffer needed for architectural map:** The architectural map is only written by Commit (when `cmt_map_is_commit` is asserted) and read by Commit for verification. Since Commit writes the architectural map and reads it for verification in different cycles (the write is registered and visible next cycle), there is no same-cycle read-after-write hazard. The architectural map does not require a bypass buffer.
+
 **HW implementation note:** In gem5, there is no explicit architectural map — Commit updates the speculative map directly via `setEntry()`. A hardware implementation should maintain a separate architectural map to enable fast verification and provide a dedicated read port for Commit. The architectural map requires one read port (for Commit reads) and one write port (for commit updates), both `NumArchRegs × NumRegClasses_renameable × PhysRegIdWidth` bits wide.
 
 **Port contention analysis:** The architectural map is a **separate SRAM** from the speculative map — it has its own independent read and write ports. There is no port contention between the architectural map and the speculative map because they are physically distinct SRAM banks. Commit reads the architectural map (1 read port) and writes both maps simultaneously when `cmt_map_is_commit` is asserted (1 write port per map). The speculative map's ports are dedicated to Rename-stage lookups, renames, and squash recovery writes. The only shared resource between the two maps is the write data path from Commit — the same `cmt_map_arch_reg` and `cmt_map_phys_reg` signals drive both SRAM write ports in parallel when `cmt_map_is_commit` is asserted. This parallel write does not create a port conflict because each map has its own independent write port. The architectural map's SRAM is the same size as the speculative map (`NumRegClasses_renameable × NumArchRegs × PhysRegIdWidth` bits per thread) and can share the same per-class banking scheme for consistent access latency.
@@ -371,7 +375,9 @@ A checkpoint is a snapshot of the entire speculative rename map and the FreeList
 
 The interval counter resets to zero after each checkpoint save.
 
-**Save operation:** Copy the current speculative map and FreeList state (head, tail, count) into the next free checkpoint slot (circular buffer of checkpoint slots). Rename asserts `rmap_ckpt_save_valid` + `rmap_ckpt_id` to the RenameMap and `fl_ckpt_save_valid` + `fl_ckpt_save_id` to the FreeList simultaneously, ensuring atomic capture of both structures.
+**Save operation:** Copy the current speculative map and FreeList state (head, tail, count) into the next free checkpoint slot (circular buffer of checkpoint slots). Rename asserts `rmap_ckpt_save_valid` + `rmap_ckpt_id` + `rmap_ckpt_tid` to the RenameMap and `fl_ckpt_save_valid` + `fl_ckpt_save_id` to the FreeList simultaneously, ensuring atomic capture of both structures.
+
+**Atomicity guarantee:** The simultaneous assertion of `rmap_ckpt_save_valid` and `fl_ckpt_save_valid` ensures that the RenameMap and FreeList snapshots are captured in the same cycle. However, if a `rename()` operation in the same cycle pops a register from the FreeList and writes the speculative map, the FreeList state captured in the checkpoint will reflect the post-pop state while the speculative map SRAM still holds the pre-rename value (the SRAM write is registered). The snapshot buffer approach (option 1 below) resolves this: the snapshot captures the speculative map with bypass merge (including the same-cycle rename) and the FreeList state after the pop, ensuring consistency. Without a snapshot buffer, the checkpoint save must be triggered at a point where no rename is in progress (e.g., at the start of a cycle before rename issues), or the implementation must accept that the FreeList state in the checkpoint is one pop ahead of the captured speculative map (the gap walk will correct this).
 
 ```
 checkpoint_save(speculative_map, freeList):
@@ -401,7 +407,7 @@ checkpoint_save(speculative_map, freeList):
 
 The recommended approach is (1) — snapshot buffer — because it avoids stalling rename and ensures a consistent checkpoint without increasing recovery latency.
 
-**Interaction with ongoing renames:** The checkpoint captures the speculative map state as it exists at the trigger cycle. New `rename()` operations issued after the trigger continue to modify the speculative map but do not affect the in-flight checkpoint copy — the checkpoint SRAM is a separate physical structure from the speculative map SRAM. Rename is NOT stalled during the save operation. However, a second checkpoint save request arriving while a save is already in progress must be queued or rejected (the checkpoint SRAM has a single write port). The `rmap_ckpt_save_done` signal indicates when the checkpoint SRAM write port is available for the next save. **Same-cycle rename inclusion:** Renames that complete in the same cycle as the checkpoint save trigger are included in the checkpoint, because SRAM writes are end-of-cycle registered — the checkpoint reads the speculative map after the registered writes take effect (or the bypass buffer is merged, per the bypass interaction note above). This means the checkpoint captures the post-rename state of the trigger cycle, not the pre-rename state.
+**Interaction with ongoing renames:** The checkpoint captures the speculative map state as it exists at the trigger cycle. New `rename()` operations issued after the trigger continue to modify the speculative map but do not affect the in-flight checkpoint copy — the checkpoint SRAM is a separate physical structure from the speculative map SRAM. Rename is NOT stalled during the save operation. However, a second checkpoint save request arriving while a save is already in progress must be queued or rejected (the checkpoint SRAM has a single write port). The recommended flow-control mechanism is back-pressure via `rmap_ckpt_save_done`: Rename must not assert `rmap_ckpt_save_valid` while a save is in progress (gated by the negation of `rmap_ckpt_save_done` since the last save). If a checkpoint trigger occurs during an in-progress save, the trigger is held for one cycle until the current save completes. Since checkpoint saves are relatively frequent (every branch or every `SquashCheckpointInterval` instructions), a 1-entry skid buffer at the Rename stage can capture the pending trigger and issue it in the next available cycle. This ensures no checkpoint triggers are lost. The `rmap_ckpt_save_done` signal indicates when the checkpoint SRAM write port is available for the next save. **Same-cycle rename inclusion:** Renames that complete in the same cycle as the checkpoint save trigger are included in the checkpoint, because SRAM writes are end-of-cycle registered — the checkpoint reads the speculative map after the registered writes take effect (or the bypass buffer is merged, per the bypass interaction note above). This means the checkpoint captures the post-rename state of the trigger cycle, not the pre-rename state.
 
 **Checkpoint area cost:** `NumCheckpoints × (NumRegClasses_renameable × NumArchRegs × PhysRegIdWidth + NumRegClasses_renameable × (PhysRegIdWidth + PhysRegIdWidth + log2(NumPhysRegs+1)))` bits. The three FreeList fields per class are: head (`PhysRegIdWidth` bits), tail (`PhysRegIdWidth` bits), and count (`log2(NumPhysRegs+1)` bits). With `NumCheckpoints = 8`, `NumRegClasses_renameable = 7`, `NumArchRegs = 64`, `PhysRegIdWidth = 9`, `NumPhysRegs = 512`: 8 × (7 × 64 × 9 + 7 × (9 + 9 + 9)) = 8 × (4032 + 189) = 33,768 bits ≈ 4.1 KB. The additional tail and count fields add only ~126 bits per checkpoint slot (~1 KB total across 8 slots) — a small overhead for correctness.
 
@@ -410,28 +416,33 @@ The recommended approach is (1) — snapshot buffer — because it avoids stalli
 On a squash at sequence number `SQ`:
 
 1. **Find the nearest checkpoint** with `checkpoint.seqNum ≤ SQ`. This is a CAM lookup on the checkpoint sequence numbers.
-2. **Restore the speculative map** from that checkpoint (combinational or multi-cycle depending on implementation). Rename asserts `rmap_ckpt_restore_valid` + `rmap_ckpt_restore_id` to the RenameMap.
-3. **Restore the FreeList state (head, tail, count)** from the checkpoint, returning all registers allocated after the checkpoint to the FreeList and removing any registers freed after the checkpoint. Rename asserts `fl_ckpt_restore_valid` + `fl_ckpt_restore_id` to the FreeList simultaneously with the RenameMap restore. The FreeList asserts `fl_ckpt_restore_done` one cycle after the restore request.
-4. **Walk the ROB** from the checkpoint's sequence number to `SQ`, issuing `setEntry()` for each entry's `prevPhysReg`. This walk covers only the gap between the checkpoint and the squash point — typically 0–32 instructions instead of the full ROB.
-5. **Populate `freeingInProgress`** during the walk for all entries from `SQ` to the ROB tail (these are the squashed instructions whose `newPhysReg` must eventually be freed).
+2. **Invalidate the bypass write buffer** — all per-class bypass buffer entries are cleared at the start of checkpoint restore. The restored speculative map completely replaces the pre-restore state, so any pending bypass entries from the pre-restore state are stale and must not be forwarded to subsequent `lookup()` calls.
+3. **Restore the speculative map** from that checkpoint (combinational or multi-cycle depending on implementation). Rename asserts `rmap_ckpt_restore_valid` + `rmap_ckpt_restore_id` + `rmap_ckpt_restore_tid` to the RenameMap.
+4. **Restore the FreeList state (head, tail, count)** from the checkpoint, returning all registers allocated after the checkpoint to the FreeList and removing any registers freed after the checkpoint. Rename asserts `fl_ckpt_restore_valid` + `fl_ckpt_restore_id` to the FreeList simultaneously with the RenameMap restore. The FreeList asserts `fl_ckpt_restore_done` one cycle after the restore request.
+5. **Walk the ROB** from the checkpoint's sequence number to `SQ`, issuing `setEntry()` for each entry's `prevPhysReg`. This walk covers only the gap between the checkpoint and the squash point — typically 0–32 instructions instead of the full ROB.
+6. **Populate `freeingInProgress`** during the walk for all entries from `SQ` to the ROB tail (these are the squashed instructions whose `newPhysReg` must eventually be freed).
 
 ```
 checkpoint_restore(squash_seqnum):
     // Step 1: Find nearest checkpoint
     best ← find_checkpoint_nearest_to(squash_seqnum)
 
-    // Step 2: Restore speculative map from checkpoint
+    // Step 2: Invalidate bypass write buffer (stale pre-restore entries)
+    for c in 0..NumRegClasses_renameable-1:
+        bypass_buffer[c].clear_all_entries()
+
+    // Step 3: Restore speculative map from checkpoint
     for c in 0..NumRegClasses_renameable-1:
         for a in 0..NumArchRegs-1:
             speculative_map[c].map[a] ← best.map[c][a]
 
-    // Step 3: Restore FreeList state (head, tail, count)
+    // Step 4: Restore FreeList state (head, tail, count)
     for c in 0..NumRegClasses_renameable-1:
         freeList[c].head ← best.freeListHead[c]
         freeList[c].tail ← best.freeListTail[c]
         freeList[c].count ← best.freeListCount[c]
 
-    // Step 4: Walk ROB from best.seqNum+1 to squash_seqnum
+    // Step 5: Walk ROB from best.seqNum+1 to squash_seqnum
     //         (undo mappings between checkpoint and squash point)
     for each ROB entry e where best.seqNum < e.seqNum ≤ squash_seqnum:
         for d in 0..e.num_dests-1:
@@ -447,7 +458,7 @@ checkpoint_restore(squash_seqnum):
             // Source: gem5 doSquash() at rename.cc:L976.
             scoreboard.setReg(e.new_phys_reg[d])
 
-    // Step 5: Populate freeingInProgress from squash_seqnum to ROB tail
+    // Step 6: Populate freeingInProgress from squash_seqnum to ROB tail
     for each ROB entry e where e.seqNum > squash_seqnum:
         for d in 0..e.num_dests-1:
             if e.new_phys_reg[d] != e.prev_phys_reg[d]:
@@ -517,7 +528,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Cross-reference note — Rename block spec:** The Rename block spec (Sections 3.3.1–3.3.2) mirrors these signal definitions from the Rename block's perspective and adds `rmap_can_rename_result` and `rmap_free_entries[]`. The RenameMap signal interface is the canonical definition; the Rename block spec provides the consumer-side mapping. Both must be kept in sync.
 >
-> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec now includes checkpoint save/restore signals in Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), with signal names `rmap_checkpoint_save_valid`, `rmap_checkpoint_id`, `rmap_checkpoint_tid`, `rmap_checkpoint_save_ack`, `rmap_checkpoint_restore_valid`, `rmap_checkpoint_restore_id`, `rmap_checkpoint_restore_ack`. These are equivalent to this block spec's `rmap_ckpt_save_valid`, `rmap_ckpt_id`, etc. (Section 3.1.1/3.1.2), with minor naming differences. The top-level spec's Section 3.3.1 interface tables still do not include checkpoint signals — they should be cross-referenced there for discoverability.
+> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec now includes checkpoint save/restore signals in Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), with signal names `rmap_checkpoint_save_valid`, `rmap_checkpoint_id`, `rmap_checkpoint_tid`, `rmap_checkpoint_save_ack`, `rmap_checkpoint_restore_valid`, `rmap_checkpoint_restore_id`, `rmap_checkpoint_restore_tid`, `rmap_checkpoint_restore_ack`. These are equivalent to this block spec's `rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_tid`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_restore_tid`, `rmap_ckpt_restore_done` (Section 3.1.1/3.1.2), with minor naming differences (`checkpoint` vs. `ckpt`, `ack` vs. `done`). The block spec now includes `rmap_ckpt_tid` and `rmap_ckpt_restore_tid` signals matching the top-level spec's `tid` signals. The top-level spec's Section 3.3.1 interface tables still do not include checkpoint signals — they should be cross-referenced there for discoverability.
 >
 > **NumRegClasses vs. NumRegClasses_renameable discrepancy in top-level spec:** The top-level spec uses `NumRegClasses` (= 8, including MiscRegClass) in several checkpoint-related statements where `NumRegClasses_renameable` (= 7) is correct: (1) Section 3.3.14 note: "The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register mappings per checkpoint" — should be `NumRegClasses_renameable` since MiscRegClass is not stored in checkpoints; (2) Section 3.3.22b: "Each checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction; (3) Section 5.1: "one checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction. Similarly, the FreeList interface signal `fl_alloc_empty[NumRegClasses]` (Section 3.3.2) should be `fl_alloc_empty[NumRegClasses_renameable]` since MiscRegClass has no free list. This block spec consistently uses `NumRegClasses_renameable` throughout.
 
@@ -536,8 +547,10 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 | `rmap_set_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Physical register to map to |
 | `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint save. Asserted for one cycle. The save operation begins in the same cycle and completes after `NumRegClasses_renameable` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (bandwidth-limited). |
 | `rmap_ckpt_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. |
+| `rmap_ckpt_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID identifying which thread's rename map to checkpoint. Must be stable while `rmap_ckpt_save_valid` is asserted. Required for SMT configurations where multiple threads share the checkpoint SRAM. |
 | `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint restore. Asserted for one cycle. Rename is stalled until `rmap_ckpt_restore_done` is asserted. The restore operation completes after `NumRegClasses_renameable + 1` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (bandwidth-limited). |
 | `rmap_ckpt_restore_id` | `log2(NumCheckpoints)` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from. Must be stable while `rmap_ckpt_restore_valid` is asserted. |
+| `rmap_ckpt_restore_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID identifying which thread's rename map to restore. Must be stable while `rmap_ckpt_restore_valid` is asserted. Required for SMT configurations. |
 
 #### 3.1.2 RenameMap → Rename (Response)
 
@@ -950,6 +963,10 @@ for d in 0..committed_inst.numDestRegs-1:
 // Trigger: squash at sequence number SQ
 checkpoint ← find_nearest_checkpoint(SQ)
 
+// Phase 0: Invalidate bypass write buffer (stale pre-restore entries)
+for c in 0..NumRegClasses_renameable-1:
+    bypass_buffer[c].clear_all_entries()
+
 // Phase 1: Restore speculative map and FreeList from checkpoint (1-2 cycles)
 restore_speculative_map_from(checkpoint)
 restore_freeList_state_from(checkpoint)
@@ -1219,3 +1236,51 @@ Updated Section 3.1.2 (checkpoint response signals):
 **Validation:** **Validated.** The C++ code at [rename_map.cc:91-95](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L91-L95) sets `numPinnedWrites` and `numPinnedWritesToComplete` on the `PhysRegId` object returned by `freeList->getReg()` — these are properties of the physical register ID, not of the rename map entry. The rename map stores only the `PhysRegIdPtr` (a pointer/index to the physical register), not the counter values. The bypass buffer similarly stores only the `phys_reg` ID. There is no interaction.
 
 **Change:** Added "Interaction with pinned-writes bookkeeping" paragraph to Section 2.3.1, explicitly stating: (a) the bypass buffer stores only `(arch_reg_idx, phys_reg)` mappings, not counter values; (b) pinned-writes counters are stored in the physical register file, not the rename map; (c) the bypass buffer forwards the mapping so `lookup()` returns the correct `phys_reg` ID; (d) counters are read from the physical register file using that ID; (e) there is no interaction between the bypass buffer and pinned-writes bookkeeping.
+
+### DS-R3: Architectural map verification procedure missing
+
+**Issue:** The spec states the architectural map "serves as a verification anchor" but does not provide any verification procedure or pseudocode. An implementor cannot determine how to use the architectural map for correctness checking.
+
+**Validation:** **Validated.** The C++ code has no architectural map — Commit updates the speculative map directly via `setEntry()` at [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-1265). The architectural map is a hardware addition with no C++ reference for verification. However, the spec's claim that it "serves as a verification anchor" is meaningless without describing how verification is performed. A concrete procedure is needed.
+
+**Change:** Added "Verification procedure" paragraph to Section 2.8, describing: (a) entry-by-entry comparison of speculative vs. architectural maps for committed registers after squash recovery; (b) hardware implementation as a background diagnostic scan (one class per cycle); (c) mismatch raises a fault flag; (d) not on the critical path — runs in parallel with normal execution.
+
+### GLM-R1: Missing `tid` signals in checkpoint interface
+
+**Issue:** The top-level spec (Section 3.3.22b) includes `rmap_checkpoint_tid` and response `id` fields for checkpoint save/restore operations, but the block spec's checkpoint interface signals (Section 3.1.1/3.1.2) omit them. For SMT configurations, the thread ID is needed to select which thread's rename map to checkpoint/restore.
+
+**Validation:** **Validated.** The C++ code at [rename_map.hh:185](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L185) uses `std::array<UnifiedRenameMap, MaxThreads> PerThreadUnifiedRenameMap` — each thread has its own rename map instance. In hardware, a `tid` signal is needed to select which thread's rename map and checkpoint slot to operate on. The block spec's checkpoint signals implicitly assumed per-thread instances but did not include `tid`.
+
+**Change:** Added `rmap_ckpt_tid` and `rmap_ckpt_restore_tid` signals to Section 3.1.1 checkpoint request signals, with `ThreadIdWidth` width and description noting SMT requirement. Updated Section 2.9 save/restore descriptions to include `rmap_ckpt_tid` in the signal references.
+
+### GLM-R5: Architectural map bypass buffer requirement unspecified
+
+**Issue:** The spec does not clarify whether the architectural map requires a bypass buffer for same-cycle reads after Commit writes. If Commit reads the architectural map in the same cycle it writes, a similar bypass mechanism may be needed.
+
+**Validation:** **Not validated as a need for bypass, but validated as a clarification gap.** The architectural map is only written by Commit (when `cmt_map_is_commit` is asserted) and read by Commit for verification. Since Commit writes the architectural map and reads it for verification in different cycles (the write is registered and visible next cycle), there is no same-cycle read-after-write hazard. No bypass buffer is needed. However, the spec should explicitly state this to avoid implementor confusion.
+
+**Change:** Added "No bypass buffer needed for architectural map" paragraph to Section 2.8, explicitly stating: (a) the architectural map is only written by Commit and read by Commit for verification; (b) writes and reads occur in different cycles; (c) no same-cycle read-after-write hazard exists; (d) no bypass buffer is required.
+
+### GLM-R6: Checkpoint save atomicity with FreeList not fully specified
+
+**Issue:** The spec states that `rmap_ckpt_save_valid` and `fl_ckpt_save_valid` are asserted simultaneously for atomic capture, but does not address the case where a `rename()` operation in the same cycle pops a register from the FreeList and writes the speculative map. The FreeList state captured in the checkpoint would reflect the post-pop state while the speculative map SRAM holds the pre-rename value (registered write), creating an inconsistency.
+
+**Validation:** **Validated.** The C++ code at [rename_map.cc:91-92](file:///home/cp/gem5/src/cpu/o3/rename_map.cc#L91-L92) shows that `freeList->getReg()` (FreeList pop) and `map[arch_reg.index()] = renamed_reg` (speculative map write) happen in the same function call. In software, both take effect immediately. In hardware, the FreeList pop is combinational (head pointer advances immediately) while the speculative map write is registered (visible next cycle). This creates a one-cycle window where the FreeList state and speculative map state are inconsistent. The snapshot buffer approach (Section 2.9, option 1) resolves this by capturing the speculative map with bypass merge (including same-cycle renames) and the FreeList state after the pop, ensuring both reflect the same logical point in time.
+
+**Change:** Added "Atomicity guarantee" paragraph to Section 2.9 (Checkpoint Save), explaining: (a) simultaneous assertion captures both structures in the same cycle; (b) same-cycle renames create a FreeList-pop/speculative-map-write timing skew; (c) the snapshot buffer approach resolves this by merging bypass data with the FreeList post-pop state; (d) without a snapshot buffer, the save must be triggered before rename issues or the gap walk corrects the one-pop discrepancy.
+
+### GLM-R11: Bypass buffer interaction with checkpoint restore unspecified
+
+**Issue:** The spec documents the bypass buffer interaction with checkpoint save (Section 2.3.1 and 2.9), but does not address whether the bypass buffer must be flushed during checkpoint restore. Since restore overwrites the entire speculative map SRAM, any pending bypass entries from the pre-restore state are stale.
+
+**Validation:** **Validated.** The C++ code has no bypass buffer or checkpoint restore mechanism — `doSquash()` at [rename.cc](file:///home/cp/gem5/src/cpu/o3/rename.cc) walks the history buffer and calls `setEntry()` for each entry. In hardware, the checkpoint restore overwrites the entire speculative map SRAM. Any bypass buffer entries from the pre-restore state correspond to SRAM writes that will be overwritten by the restore — they are stale and must not be forwarded to subsequent `lookup()` calls.
+
+**Change:** Added step 2 ("Invalidate the bypass write buffer") to the checkpoint restore procedure in Section 2.9, and added `bypass_buffer[c].clear_all_entries()` to the `checkpoint_restore` pseudocode. Updated step numbering in both the procedure list and pseudocode comments.
+
+### GLM-R12: Multi-cycle checkpoint save second-request handling unclear
+
+**Issue:** The spec states that "a second checkpoint save request arriving while a save is already in progress must be queued or rejected" but does not specify the queuing mechanism (depth, allocation policy) or the recommended flow-control approach.
+
+**Validation:** **Validated.** The C++ code has no checkpoint mechanism — it uses a per-thread `historyBuffer` at [rename.hh:285](file:///home/cp/gem5/src/cpu/o3/rename.hh#L285) with no concurrent save/restore concerns. In hardware, the checkpoint SRAM has a single write port, so concurrent saves must be serialized. The spec's "queued or rejected" language is too vague for implementation.
+
+**Change:** Updated the "Interaction with ongoing renames" paragraph in Section 2.9 to specify: (a) back-pressure via `rmap_ckpt_save_done` is the primary flow-control mechanism; (b) Rename must not assert `rmap_ckpt_save_valid` while a save is in progress; (c) a 1-entry skid buffer at the Rename stage captures pending triggers during in-progress saves; (d) the skid buffer ensures no checkpoint triggers are lost.

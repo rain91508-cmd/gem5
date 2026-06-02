@@ -47,6 +47,7 @@
    - 3.6 [Backward Bus Signals Consumed by Fetch](#36-backward-bus-signals-consumed-by-fetch)
    - 3.6a [Fetch → BAC: `fetch_to_bac` Backward Bus Signals](#36a-fetch--bac-fetch_to_bac-backward-bus-signals)
    - 3.7 [BPU Placeholder Signals](#37-bpu-placeholder-signals)
+   - 3.8 [Internal Interface: Fetch → BAC (`bac->updatePC()`)](#38-internal-interface-fetch--bac-bacupdatepc)
 4. [Timing](#4-timing)
    - 4.1 [I-Cache Hit/Miss Latency](#41-i-cache-hitmiss-latency)
    - 4.2 [ITLB Latency](#42-itlb-latency)
@@ -222,7 +223,10 @@ outstanding, no other thread can issue a new cache request.
 
 > **HW Design Note — Mandatory SMT Deviation:** The global `cacheBlocked` flag
 > must be replaced with per-thread miss tracking for any SMT hardware
-> implementation. The recommended approach is a per-thread
+> implementation. **Normative requirement:** Hardware implementations
+> supporting SMT (`numThreads > 1`) MUST use per-thread miss tracking
+> (e.g., `cacheBlocked[tid]` flag or counter-based credit system) instead of
+> the global `cacheBlocked` flag. The recommended approach is a per-thread
 > `cacheBlocked[tid]` flag (or equivalently, checking
 > `fetchStatus[tid] == IcacheWaitResponse || IcacheWaitRetry`), which allows
 > each thread to have one outstanding I-cache miss independently. The
@@ -517,6 +521,21 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
   `fetchQueueSize` parameter. A hardware implementation should size the
   buffer to at least `2 × MaxWidth` entries to absorb decode stalls without
   stalling fetch. Typical values: 8–16 entries per thread.
+
+- **Drain priority policy**: The fetchQueue drain selects threads in
+  round-robin order with a random starting thread each cycle. This is a
+  fairness mechanism, not a correctness requirement. A hardware
+  implementation may choose any of the following drain priority policies:
+
+  | Policy | Description | Hardware Cost | Fairness |
+  |--------|-------------|---------------|----------|
+  | Random-start round-robin | gem5 default: `rng->random<uint8_t>()` selects starting thread | Medium (PRNG or LFSR) | High |
+  | Rotating priority | Counter increments each cycle, selects starting thread | Low (counter + mux) | High |
+  | Oldest-first | Drain thread whose oldest instruction has lowest sequence number | Medium (comparison tree) | Highest in-order progress |
+  | Fixed round-robin | Always start from thread 0 | Lowest (counter) | May bias under sustained load |
+
+  Any scheme that prevents indefinite starvation of a thread is acceptable.
+  The drain priority policy should be specified as a design parameter.
 
 - **Squash behavior**: When a squash occurs (`doSquash()`), the entire
   `fetchQueue[tid]` is cleared immediately.
@@ -1490,6 +1509,18 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > consistent with the `dr_insts` field widths defined in the Decode block
 > spec to avoid interface mismatches at the Fetch→Decode boundary.
 
+> **Cross-reference with top-level spec:** The top-level spec's `fd_insts`
+> table (Section 3.4.1) lists only a subset of the fields defined here
+> (10 of 19 fields). The additional fields in this block spec
+> (`fd_inst_fault`, `fd_inst_not_an_inst`, `fd_inst_cur_macroop`,
+> `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`,
+> `fd_inst_micro_pc`, `fd_inst_pred_targ`, `fd_inst_fetch_tick`) are all
+> set by Fetch in the C++ code (`buildInst` at
+> [fetch.cc:1005-1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005-L1055))
+> and are necessary for correct pipeline operation. The top-level spec's
+> table should be updated to include these fields. This block spec is the
+> authoritative source for the complete `fd_insts` field set.
+
 ### 3.4 Fetch ↔ ITLB
 
 #### Fetch → ITLB (request)
@@ -1508,6 +1539,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `itlb_resp_valid` | 1 | Translation complete |
 | `itlb_resp_paddr` | AddrWidth | Translated physical address |
 | `itlb_resp_fault` | FaultWidth | Translation fault (if any) |
+| `itlb_resp_ready` | 1 | Fetch is ready to accept the translation response. In gem5, Fetch always accepts ITLB responses (stale ones are discarded by the three-way check in `finishTranslation()`). A hardware implementation may deassert `itlb_resp_ready` for clock gating or when the Fetch stage is in a state that cannot process the response (e.g., during a squash). If deasserted, the ITLB must hold the response until `itlb_resp_ready` is reasserted. |
 
 > In gem5, translation is asynchronous via `BaseMMU::Translation` callback.
 > The `FetchTranslation` callback calls `finishTranslation(fault, req)` and
@@ -1631,6 +1663,28 @@ the TimeBuffer with a 1-cycle pipeline register delay (`fetchToBacDelay = 1`).
 > The `FetchComm` struct in [comm.hh:115-121](file:///home/cp/gem5/src/cpu/o3/comm.hh#L115-L121) also
 > declares a `block` field, but this is dead code (Section 7.1).
 
+**Signal mapping to top-level spec `bac_resteer` interface:**
+
+The top-level spec (Section 3.3.22a) defines a dedicated point-to-point
+`bac_resteer` signal bundle as the hardware replacement for the backward
+TimeBuffer signals. The mapping between the two naming conventions is:
+
+| Block Spec Signal (backward bus) | Top-Level Spec Signal (dedicated bundle) | Description |
+|----------------------------------|------------------------------------------|-------------|
+| `bc_fetch_squash[tid]` | `bac_resteer_req_valid` | Resteer request valid |
+| `bc_fetch_next_pc[tid]` | `bac_resteer_req_pc` | New PC to redirect to |
+| (implicit from `bacResteer()` tid) | `bac_resteer_req_tid` | Thread being resteered |
+| (implicit: `ftq->invalidate(tid)` always called) | `bac_resteer_req_invalidate_ftq` | Also invalidate the FTQ |
+| (not present in backward bus model) | `bac_resteer_ack` | BAC acknowledgment |
+
+The top-level spec's dedicated bundle adds an explicit `bac_resteer_req_tid`
+signal (instead of indexing by `[MaxThreads]`), an explicit
+`bac_resteer_req_invalidate_ftq` control (instead of always invalidating),
+and a `bac_resteer_ack` response (not present in the backward bus model).
+A hardware implementation should use the dedicated bundle per the top-level
+spec recommendation, as it provides a cleaner handshake protocol with explicit
+acknowledgment and avoids contention on the shared backward control bus.
+
 **Fetch's processing priority in `checkSignalsAndUpdate()`:**
 
 1. **Decode block/unblock** — updates `stalls[tid].decode` (always processed,
@@ -1674,6 +1728,29 @@ management when a branch instruction was **not detected by the BTB**
 > via `staticInst->advancePC()` without interacting with the BPU.
 > A hardware implementation should model the placeholder as a signal from
 > BAC to the BPU only on BTB-miss branches.
+
+### 3.8 Internal Interface: Fetch → BAC (`bac->updatePC()`)
+
+This is a **same-cycle combinational call** within the Fetch stage boundary —
+not a registered inter-stage signal bundle. It is called per instruction
+during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291).
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `updatepc_inst` | OpcodeWidth | Fetch → BAC | Combinational (same-cycle) | Current instruction's static opcode and PC state |
+| `updatepc_pred_taken` | 1 | BAC → Fetch | Combinational (same-cycle) | Branch prediction result: instruction is predicted taken |
+| `updatepc_next_pc` | PCStateWidth | BAC → Fetch | Combinational (same-cycle) | Predicted next PC (valid when `updatepc_pred_taken` is asserted) |
+
+> **HW Design Note:** In gem5, `bac->updatePC()` is a C++ method call that
+> encapsulates BPU lookup and PC advancement. In hardware, this maps to a
+> combinational datapath within the Fetch stage: the instruction's opcode and
+> PC are presented to BAC's prediction logic, which returns a taken/not-taken
+> prediction and the predicted target PC in the same cycle. This is the F5
+> stage in the pipeline decomposition (Section 2.21). The combinational path
+> includes BPU tag match and way selection — for high-frequency designs, this
+> may need to be pipelined into a separate cycle, which would add 1 cycle of
+> latency to the `predictedBranch` detection and increase the branch
+> misprediction penalty by 1 cycle.
 
 ---
 
@@ -1960,7 +2037,7 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
-| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **HW recommendation:** For a cleaner single-phase FSM, `IcacheAccessComplete` should be treated as a transient state that automatically resolves to `Running` at the next cycle boundary. This eliminates the two-phase update (signal-processing phase + fetch-execution phase) within a single cycle. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but simplifies the FSM to a single-phase update per cycle. |
+| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **Normative requirement:** Hardware implementations MUST use a single-phase FSM update. `IcacheAccessComplete` is a transient state that automatically resolves to `Running` at the next cycle boundary. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but eliminates the two-phase update hazard and ensures a single-phase FSM update per cycle. |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
@@ -2006,6 +2083,7 @@ global status. Transitions from `Inactive` to `Active` trigger
 | `renameToFetchDelay` | Cycles | 1 | Delay for rename-to-fetch backward signal delivery. |
 | `iewToFetchDelay` | Cycles | 1 | Delay for IEW-to-fetch backward signal delivery. |
 | `commitToFetchDelay` | Cycles | 1 | Delay for commit-to-fetch backward signal delivery. |
+| `fetchToBacDelay` | Cycles | 1 | Delay for fetch-to-BAC backward signal delivery. BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120). Defined in [BaseO3CPU.py:81](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L81). |
 | `maxFTPerCycle` | unsigned | 1 | Maximum fetch targets consumed from FTQ per cycle (decoupled mode). |
 | `maxTakenPredPerCycle` | unsigned | 1 | Maximum taken predictions consumed per cycle (decoupled mode). |
 | `instSize` | int | ISA-dependent | Size of one instruction chunk in bytes (derived from `decoder->moreBytesSize()`). Fixed for fixed-width ISAs; represents the byte-granularity of decoder feeding, not necessarily the full instruction length for variable-width ISAs. |
@@ -2565,3 +2643,143 @@ transitions affect when these values are recalculated.
 **Change:** Added cross-reference notes in Section 2.17 (for `fetchOffset`)
 and Section 2.18 (for `blkOffset`) documenting the dependency on FTQ fetch
 target range fields and the FTQ block spec section that defines them.
+
+### SIGNIFICANT FETCH-S4: `bac_resteer` signal naming mismatch with top-level spec
+
+**Source:** Kimi review
+
+**Issue:** The block spec Section 3.6a uses `bc_fetch_squash`/`bc_fetch_next_pc`
+naming (backward bus convention), while the top-level spec Section 3.3.22a
+uses `bac_resteer_req_valid`/`bac_resteer_req_pc` (dedicated bundle convention).
+No mapping between the two naming schemes is provided, creating confusion for
+implementers.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `bacResteer()` writes `toBAC->fetchInfo[tid].squash` and `toBAC->fetchInfo[tid].nextPC` at [fetch.cc:766-767](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L766-L767)
+- BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120)
+- The top-level spec's dedicated bundle adds `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, and `bac_resteer_ack` signals not present in the backward bus model
+
+**Change:** Added a signal mapping table in Section 3.6a showing the
+correspondence between block spec backward bus signals and top-level spec
+dedicated bundle signals, with notes on the additional signals in the
+dedicated bundle model.
+
+### SIGNIFICANT FETCH-S5: `updatePC()` internal interface not in interface section
+
+**Source:** DS review (Recommendation 7), GLM review (Section 2.5)
+
+**Issue:** The `bac->updatePC()` combinational interface is documented in the
+pipeline decomposition (Section 2.21, F5 stage) and in Section 2.9, but not
+listed as a formal signal interface in Section 3 (Interfaces).
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `bac->updatePC()` is called per instruction at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291)
+- It is a same-cycle combinational call within the Fetch stage boundary
+- The call encapsulates BPU lookup and PC advancement, returning a taken/not-taken prediction
+
+**Change:** Added Section 3.8 "Internal Interface: Fetch → BAC (`bac->updatePC()`)"
+with a signal table documenting the combinational interface signals
+(`updatepc_inst`, `updatepc_pred_taken`, `updatepc_next_pc`), timing
+classification, and a HW Design Note on the combinational path and
+pipelining considerations. Updated Table of Contents.
+
+### MEDIUM FETCH-M15: `fetchToBacDelay` missing from Design Parameters table
+
+**Source:** Kimi review
+
+**Issue:** The `fetchToBacDelay` parameter is not listed in Section 6 (Design
+Parameters), even though it is referenced throughout the spec (Sections 2.9,
+3.6a, 4.5) and defined in the C++ code.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `fetchToBacDelay` is defined in [BaseO3CPU.py:81](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L81) with default value 1 cycle
+- BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120)
+- The parameter is declared in [bac.hh:383](file:///home/cp/gem5/src/cpu/o3/bac.hh#L383)
+
+**Change:** Added `fetchToBacDelay` to the Design Parameters table in Section 6
+with default value, description, and source references.
+
+### MEDIUM FETCH-M16: Top-level spec `fd_insts` field table incomplete
+
+**Source:** Kimi review (S1), DS review (Section 6.2 item 2)
+
+**Issue:** The top-level spec's `fd_insts` table (Section 3.4.1) lists only
+10 of the 19 fields defined in this block spec's Section 3.3. The missing
+fields are all set by Fetch and needed for correct pipeline operation.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `buildInst()` at [fetch.cc:1005-1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005-L1055) sets all 19 fields
+- The missing fields include `fault`, `not_an_inst`, `cur_macroop`, `is_delayed_commit`, `is_last_microop`, `micro_pc`, `pred_targ`, `fetch_tick`
+- These fields are consumed by downstream stages (Decode, Rename, IEW, Commit)
+
+**Change:** Added a cross-reference note in Section 3.3 documenting the
+discrepancy with the top-level spec, listing the missing fields, and stating
+that this block spec is the authoritative source for the complete field set.
+
+### MINOR FETCH-M17: Missing `itlb_resp_ready` signal in ITLB interface
+
+**Source:** GLM review (R12)
+
+**Issue:** The ITLB response interface (Section 3.4) lacks a `ready` signal
+from Fetch. While the C++ code always accepts ITLB responses (stale ones are
+discarded), a hardware implementation may benefit from a ready signal for
+clock gating or power management.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `finishTranslation()` always processes the ITLB callback (stale results are discarded by the three-way check)
+- There is no back-pressure mechanism from Fetch to the ITLB in gem5
+- A hardware `ready` signal would allow Fetch to hold off ITLB responses during squash processing
+
+**Change:** Added `itlb_resp_ready` signal to the ITLB → Fetch response table
+in Section 3.4 with description noting gem5 always accepts but hardware may
+deassert for clock gating.
+
+### MINOR FETCH-M18: Explicit fetchQueue drain priority specification missing
+
+**Source:** GLM review (R13)
+
+**Issue:** Section 2.7 describes the round-robin drain with random starting
+thread but does not explicitly state the drain priority policy as a design
+parameter or provide alternatives.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `rng->random<uint8_t>(0, activeThreads->size() - 1)` at [fetch.cc:884-885](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L884-L885)
+- This is a fairness mechanism, not a correctness requirement
+- Multiple hardware alternatives exist with different cost/fairness tradeoffs
+
+**Change:** Added "Drain priority policy" subsection in Section 2.7 with a
+table of four alternative policies (random-start round-robin, rotating
+priority, oldest-first, fixed round-robin), their hardware costs, and
+fairness characteristics. Noted that the policy should be a design parameter.
+
+### Normative FETCH-N1: `IcacheAccessComplete` single-phase FSM update
+
+**Source:** GLM review (R2), DS review (Section 6.2 item 3)
+
+**Issue:** The spec previously recommended single-phase FSM update as a "HW
+recommendation," allowing implementers to choose the two-phase approach which
+creates a timing hazard. This should be a normative requirement.
+
+**Validation:** **VALIDATED.** The two-phase update hazard is confirmed in the
+C++ code (Section 5.2, FETCH-S1). The single-phase approach adds 1 cycle of
+latency but eliminates the hazard.
+
+**Change:** Updated Section 5.2 (IcacheAccessComplete transition row) from
+"HW recommendation" to "Normative requirement: Hardware implementations MUST
+use a single-phase FSM update."
+
+### Normative FETCH-N2: Per-thread `cacheBlocked` as SMT requirement
+
+**Source:** GLM review (R7), DS review (Section 5)
+
+**Issue:** The spec previously presented per-thread `cacheBlocked[tid]` as a
+"recommended approach." For SMT configurations, this should be a normative
+requirement.
+
+**Validation:** **VALIDATED.** The global `cacheBlocked` flag serializes all
+SMT threads and negates latency-hiding benefits. gem5 marks
+`decoupledFrontEnd && numThreads > 1` as fatal.
+
+**Change:** Updated Section 2.2 (HW Design Note) from "recommended approach"
+to "Normative requirement: Hardware implementations supporting SMT
+(`numThreads > 1`) MUST use per-thread miss tracking."

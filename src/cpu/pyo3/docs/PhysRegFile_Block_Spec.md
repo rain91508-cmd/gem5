@@ -13,7 +13,13 @@ In an SMT configuration, the PhysRegFile is **shared across all hardware
 threads**. Each thread has its own rename map and free-list partition, but the
 underlying SRAM arrays and physical register IDs are unified. The total
 physical register count must accommodate all threads' architected registers
-plus a shared free pool.
+plus a shared free pool. The SRAM arrays are **thread-agnostic** — they are
+indexed solely by `(reg_class, phys_reg_index)` with no thread-ID tagging.
+Thread isolation is provided entirely by the per-thread rename maps, which
+ensure that each thread's architected registers map to disjoint physical
+register IDs. In gem5, this is reflected by the single shared `regFile`
+instance ([cpu.hh:436](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L436)) accessed
+by all threads via their respective rename maps.
 
 In gem5, the PhysRegFile is implemented in
 [regfile.hh](file:///home/cp/gem5/src/cpu/o3/regfile.hh) and
@@ -375,6 +381,13 @@ structurally.
 reads in the current cycle. When deasserted, the IQ must not issue instructions
 whose source operands cannot be serviced.
 
+`rf_read_ready` is a **combinational** signal derived from the current cycle's
+read request pattern and the per-class read port availability. It is asserted
+when all valid read requests can be serviced by their respective sub-file read
+ports in the current cycle. The IQ may use `rf_read_ready` as a combinational
+input for same-cycle issue decisions — no additional latency is incurred
+between presenting read requests and receiving the ready indication.
+
 **Execute stage behavior when backpressured (`rf_read_ready` deasserted):**
 
 When `rf_read_ready` is deasserted in cycle N:
@@ -436,12 +449,25 @@ This is a **fatal invariant violation** — the IQ must prevent it structurally.
 
 See top-level spec Section 3.4.17.
 
+**Wide register reads:** Wide register reads (Vec, VecPred, Mat classes when
+`WIDE_REGISTER_MODE = MULTI_BEAT`) use the same `rf_read_req_valid` /
+`rf_read_phys_reg` / `rf_read_reg_class` request interface as scalar reads.
+The register class field in `rf_read_reg_class` (and embedded in
+`rf_read_phys_reg`) distinguishes wide from scalar reads. The PhysRegFile
+dispatches the read to the appropriate sub-file and, for wide classes in
+`MULTI_BEAT` mode, responds with the multi-beat read protocol (Section 3.7)
+instead of the scalar `rf_read_data` response. For `WIDE_BUS` and
+`DEDICATED_PORT` modes, wide reads use the same `rf_read_data` response path
+with `MaxDataWidth`-wide data.
+
 ### 3.2 PhysRegFile → Execute (Read Data Response)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
 | `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (used when `RF_READ_LATENCY ≥ 1`) |
+| `rf_ecc_corrected` | 1 | PhysRegFile → Execute | Pulse: single-bit ECC error was corrected on the current read data (see Section 9.1) |
+| `rf_ecc_uncorrectable` | 1 | PhysRegFile → Execute | Pulse: uncorrectable (double-bit) ECC error detected on the current read data (see Section 9.1) |
 
 For wide registers (Vec, VecPred, Mat), `DataWidth` may be extended to
 `MaxDataWidth`, or a multi-beat protocol is used (see Section 2.3 and
@@ -449,8 +475,13 @@ Section 3.5).
 
 When `RF_READ_LATENCY = 0`, `rf_read_data_valid` is always asserted
 combinationaly with `rf_read_req_valid` and is not needed as a separate
-signal. When `RF_READ_LATENCY ≥ 1`, `rf_read_data_valid` is asserted in
-cycle `N + RF_READ_LATENCY` to indicate that the read data from the cycle-N
+signal. In this configuration, `rf_read_data_valid` may be **physically
+omitted** from the interface (tied to 1 internally) to reduce wire count,
+or retained as a constant-1 output for interface uniformity across
+`RF_READ_LATENCY` configurations. The recommended approach is to omit the
+signal when `RF_READ_LATENCY = 0` and rely on the combinational
+relationship between request and data. When `RF_READ_LATENCY ≥ 1`,
+`rf_read_data_valid` is asserted in cycle `N + RF_READ_LATENCY` to indicate that the read data from the cycle-N
 request is available on `rf_read_data`. The execute stage must not consume
 `rf_read_data` unless `rf_read_data_valid` is asserted.
 
@@ -1510,7 +1541,7 @@ back-to-back wide register dependencies.
 | `WritebackWidth` | Max simultaneous writes | 2–4 | Top-level spec |
 | `RF_READ_LATENCY` | Read latency in cycles | 0, 1, or 2 | Design choice (Section 4.1) |
 | `RF_WRITE_LATENCY` | Write latency in cycles (0=same-cycle commit, 1=registered input) | 0 or 1 | Design choice (Section 4.2) |
-| `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3) |
+| `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3); default: `WIDE_BUS` for `MaxDataWidth ≤ 256b`, `MULTI_BEAT` otherwise |
 | `WideBeats` | Beats per wide register (if multi-beat) | `ceil(MaxDataWidth / DataWidth)` | Derived |
 
 ---
@@ -2314,3 +2345,125 @@ before IQ, arch state before Fetch, `init_done` gates Fetch), (3) squash
 during initialization is handled by FreeList/Scoreboard, PhysRegFile is
 unaffected. Noted that the PhysRegFile is a passive storage element with no
 knowledge of the pipeline reset state machine.
+
+### Round 4 Review Issues (GLM / DS / MM)
+
+#### PRF-R4-M1 (MINOR): rf_read_ready assertion semantics not specified
+
+**Issue:** (GLM-R7) Section 3.1 defines `rf_read_ready` as indicating
+"whether the register file can accept all requested reads in the current
+cycle," but does not specify the timing relationship — is it combinational
+from the current cycle's request pattern, or pre-computed from the previous
+cycle's state? This affects whether the IQ can use `rf_read_ready` as a
+combinational signal for same-cycle issue decisions.
+
+**C++ Validation:** No backpressure concept exists in gem5 — reads are
+synchronous function calls with no port arbitration. The `rf_read_ready`
+signal is a hardware-only concept.
+
+**Validated:** Yes. The timing semantics of `rf_read_ready` directly affect
+IQ design — a combinational signal allows same-cycle issue decisions, while
+a registered signal would add a 1-cycle delay.
+
+**Change:** Added explicit paragraph in Section 3.1 specifying that
+`rf_read_ready` is a **combinational** signal derived from the current
+cycle's read request pattern and per-class read port availability, and that
+the IQ may use it as a combinational input for same-cycle issue decisions.
+
+#### PRF-R4-M2 (MINOR): rf_read_data_valid behavior for RF_READ_LATENCY = 0 ambiguous
+
+**Issue:** (GLM-R6) Section 3.2 states that `rf_read_data_valid` "is always
+asserted combinationally with `rf_read_req_valid`" for `RF_READ_LATENCY = 0`,
+but does not specify whether the signal should be physically present (tied
+high) or omitted entirely from the interface.
+
+**C++ Validation:** No valid signal concept in gem5 — `getReg()` returns a
+value directly. The valid signal is a hardware-only concern.
+
+**Validated:** Yes. The ambiguity affects interface design — implementers
+need to know whether to include the signal in the port list.
+
+**Change:** Added clarification in Section 3.2 that `rf_read_data_valid` may
+be **physically omitted** from the interface when `RF_READ_LATENCY = 0`
+(tied to 1 internally), or retained as a constant-1 output for interface
+uniformity. Recommended approach: omit the signal when
+`RF_READ_LATENCY = 0` to reduce wire count.
+
+#### PRF-R4-M3 (MINOR): ECC error signals not in interface signal tables
+
+**Issue:** (GLM-R12) Section 9.1 mentions `rf_ecc_corrected` and
+`rf_ecc_uncorrectable` signals but does not include them in any interface
+signal table. Their widths and timing are undefined.
+
+**C++ Validation:** gem5 does not model ECC — all data is assumed correct.
+ECC signals are a hardware-only concern.
+
+**Validated:** Yes. The signals are referenced in the spec but not formally
+defined in the interface tables, making it unclear how they connect to other
+blocks.
+
+**Change:** Added `rf_ecc_corrected` (1 bit, pulse) and
+`rf_ecc_uncorrectable` (1 bit, pulse) to the Section 3.2 read data response
+signal table, with cross-references to Section 9.1 for error handling
+semantics.
+
+#### PRF-R4-M4 (MINOR): Wide register read request interface not documented in Section 3.1
+
+**Issue:** (GLM-R8) Wide register reads are initiated via the same
+`rf_read_req_valid` / `rf_read_phys_reg` / `rf_read_reg_class` signals as
+scalar reads, with the register class distinguishing wide from scalar. This
+is mentioned in Section 3.7 but not in Section 3.1 (the primary read request
+interface section).
+
+**C++ Validation:** In gem5, `getReg(PhysRegIdPtr, void*)` uses the same
+function signature for both scalar and wide reads — the register class in
+the `PhysRegId` determines the access path
+([regfile.hh:206-242](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L206-L242)).
+
+**Validated:** Yes. A cross-reference in Section 3.1 would prevent confusion
+about how wide reads are initiated.
+
+**Change:** Added "Wide register reads" paragraph in Section 3.1, explaining
+that wide reads use the same request interface as scalar reads, with the
+register class field distinguishing the access type, and describing the
+response path differences for `MULTI_BEAT` vs. `WIDE_BUS`/`DEDICATED_PORT`
+modes.
+
+#### PRF-R4-M5 (MINOR): WIDE_REGISTER_MODE default value not specified
+
+**Issue:** (GLM-R9) The `WIDE_REGISTER_MODE` decision table (Section 2.3)
+provides guidance but does not specify a default value in the Design
+Parameters table (Section 7).
+
+**C++ Validation:** No mode concept in gem5 — wide registers are accessed
+atomically via `memcpy` or pointer dereference. Mode selection is a
+hardware-only design choice.
+
+**Validated:** Yes. A default value helps implementers who don't need to
+evaluate the full decision table.
+
+**Change:** Updated the `WIDE_REGISTER_MODE` entry in the Design Parameters
+table (Section 7) to include a default: `WIDE_BUS` for
+`MaxDataWidth ≤ 256b`, `MULTI_BEAT` otherwise.
+
+#### PRF-R4-M6 (MINOR): SMT interaction with per-class SRAM not explicitly stated
+
+**Issue:** (GLM-R10) Section 1 states that the PhysRegFile is "shared
+across all hardware threads" with "each thread has its own rename map and
+free-list partition," but does not discuss whether per-class SRAM arrays
+need any thread-ID tagging or partitioning.
+
+**C++ Validation:** In gem5, `regFile` is a single shared instance
+([cpu.hh:436](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L436)) with no
+thread-ID awareness. Thread isolation is provided entirely by the per-thread
+rename maps, which ensure that each thread's architected registers map to
+disjoint physical register IDs.
+
+**Validated:** Yes. Without explicit statement, a hardware implementer might
+unnecessarily add thread-ID tagging to the SRAM arrays.
+
+**Change:** Added explicit note in Section 1 (Block Overview) that the SRAM
+arrays are **thread-agnostic** — indexed solely by
+`(reg_class, phys_reg_index)` with no thread-ID tagging. Thread isolation
+is provided by the per-thread rename maps. Added C++ reference to the single
+shared `regFile` instance.
