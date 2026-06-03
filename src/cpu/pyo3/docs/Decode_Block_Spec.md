@@ -51,7 +51,7 @@ through unchanged; Rename detects them and handles all serialization logic
 | `decodeWidth` | int | Instructions forwarded per cycle by Decode. Must satisfy `decodeWidth <= MaxWidth`. Independent from Rename `renameWidth` and IEW `issueWidth`; determined by pipeline balancing. Typical: same as `MaxWidth`. |
 | `DecodeToRenameDelay` | Cycles | Pipeline latency from Decode to Rename on the `decodeQueue` (forward path). Instructions written by Decode arrive at Rename after this delay. Typical: `1`. |
 | `DecodeQueueDepth` | int | Depth of the Decode-to-Rename pipeline register (FIFO). Computed as `DecodeToRenameDelay + 1`. This is the number of pipeline register stages in the `decodeQueue` TimeBuffer — Decode writes to slot 0 and Rename reads from slot `-DecodeToRenameDelay`, so the buffer must hold `DecodeToRenameDelay + 1` entries. Under the combinational backpressure model (Section 8.2), this depth is sufficient. If a registered (1-cycle delayed) backward bus is used instead, the effective depth must be at least `DecodeToRenameDelay + 2` to absorb one additional cycle of Decode output (see Section 4.3). |
-| `DecodeToFetchDelay` | Cycles | Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. **In hardware with combinational backward bus (per Section 8.2), this parameter is not applicable** — backward bus signals reach Fetch combinationally in the same cycle. Retained in this table for gem5 cross-reference only. |
+| `DecodeToFetchDelay` | Cycles | **Omit in hardware.** Pipeline latency from Decode to Fetch on the backward bus (gem5 TimeBuffer offset for the `toFetch` wire). Controls how quickly Decode's block/unblock and squash signals reach Fetch. In gem5, `toFetch = timeBuffer->getWire(0)` so this is effectively 0 for gem5's registered TimeBuffer. **In hardware with combinational backward bus (per Section 8.2), this parameter is not applicable** — backward bus signals reach Fetch combinationally in the same cycle. Retained in this table for gem5 cross-reference only. |
 
 > **Bandwidth mismatch: `decodeWidth` vs. `renameWidth`.** These are
 > independent parameters in gem5 (both default to 8 in
@@ -101,7 +101,7 @@ or `Idle` (`isDrained()` at [decode.cc:233-242](file:///home/cp/gem5/src/cpu/o3/
 | `fd_valid[MaxWidth]` | MaxWidth bits | Input | Registered (FetchToDecodeDelay) | Per-instruction valid flags |
 | `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Input | Registered (FetchToDecodeDelay) | Dynamic instruction data (seqNum, PC, staticInst, predicted target, size, etc.) |
 | `fd_size` | log2(MaxWidth+1) bits | Input | Registered (FetchToDecodeDelay) | Number of valid instructions this cycle. **Derivable** from the set-bit count of `fd_valid[]` — included for consistency with the top-level spec (Section 3.1.3); a hardware implementation may omit and derive from `fd_valid[]`. |
-| `fd_fetch_fault` | FaultWidth | Input | Registered (FetchToDecodeDelay) | Fault encountered during fetch. In gem5, faults are carried inside instruction objects; in hardware, this sideband signal carries the same information (see top-level spec Section 3.1.3 note on fault communication). |
+| `fd_fetch_fault` | FaultWidth | Input | Registered (FetchToDecodeDelay) | Fault encountered during fetch. In gem5, faults are carried inside instruction objects; in hardware, this sideband signal carries the same information (see top-level spec Section 3.1.3 note on fault communication). **Note:** The equivalent gem5 `FetchStruct.fetchFault`/`fetchFaultSN` fields are dead code (never written or read in gem5). These sideband signals are a hardware-friendly addition for fault communication, not a direct mapping of the dead gem5 fields. |
 | `fd_fault_seqnum` | SeqNumWidth | Input | Registered (FetchToDecodeDelay) | Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. |
 
 > **HW Deviation Note:** gem5's `FetchStruct` uses only a scalar `size` field;
@@ -164,6 +164,13 @@ and when Rename reads.
   `removeCommThreadInsts` cleanup is only needed for thread teardown; normal
   operation writes only to slot 0.
 
+- **SMT organization:** For hardware, a single shared FIFO of depth
+  `DecodeQueueDepth` with per-entry thread-ID tags is sufficient; per-thread
+  FIFOs are also valid. On squash, all entries with `tid == squashed_thread`
+  and `seqNum > squash_seq_num` are invalidated. The C++ implementation uses
+  a single shared `TimeBuffer<DecodeStruct>` with per-thread cleanup in
+  `clearStates()`.
+
 **Decode-to-Rename skid buffer:** No separate skid buffer is required on the
 Decode-to-Rename path under the combinational backpressure model (Section 8.2).
 When Rename asserts `bc_rename_block[tid]`, Decode sees the stall in the same
@@ -214,7 +221,9 @@ Decode does **not** consume `robSquashing` (only Rename and IEW read it).
 
 > **Mutual exclusion:** `bc_rename_block` and `bc_rename_unblock` must not be
 > simultaneously asserted for the same thread. A single encoded "rename state"
-> signal is preferred for hardware.
+> signal is preferred for hardware. Recommended 2-bit encoding: `00` = no
+> change, `01` = block (set `stalls[tid].rename = true`), `10` = unblock
+> (clear `stalls[tid].rename = false`), `11` = reserved/illegal.
 
 ### 4.6 Backward Bus — Produced Signals (to Fetch / BAC)
 
@@ -224,14 +233,14 @@ consumption by Fetch and BAC:
 | Signal | Width | Direction | Consumer | gem5 Origin | Timing | Description |
 |--------|-------|-----------|----------|-------------|--------|-------------|
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch, BAC | `DecodeComm.squash` | Combinational (same-cycle) | Decode-detected squash — redirects frontend. |
-| `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Output | BAC, Fetch | `DecodeComm.squashInst` | Combinational (same-cycle) | Instruction that caused the squash. Used by BAC for `squashFromDecode()` and by Fetch for PC redirect. |
+| `bc_decode_squash_inst_to_fetch[MaxThreads]` | SquashInfoWidth | Output | BAC, Fetch | `DecodeComm.squashInst` | Combinational (same-cycle) | Instruction that caused the squash. Used by BAC for `squashFromDecode()` and by Fetch for PC redirect. **Width note:** `SquashInfoWidth` carries only the fields needed by BAC and Fetch for redirect: `seqNum` (SeqNumWidth), `pc` (AddrWidth), `tid` (ThreadIdWidth). This is narrower than the full `DynInstWidth` and consistent with the top-level spec's Section 3.2.1 `SquashInfoWidth` convention. |
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchMispredict` | Combinational (same-cycle) | Decode-detected branch mispredict flag. BAC uses for branch predictor recovery at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347). |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchTaken` | Combinational (same-cycle) | Branch actually taken flag. BAC uses for branch predictor update at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351). |
 | `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Output | BAC | `DecodeComm.doneSeqNum` | Combinational (same-cycle) | SeqNum of the decode-squashed instruction. BAC uses to squash BP state at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349). |
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Combinational (same-cycle) | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). **Width note:** `PCStateWidth = AddrWidth` for hardware implementations (gem5's polymorphic `PCStateBase` collapses to a fixed-width address). |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeBlock` | Combinational (same-cycle) | Backpressure: tells Fetch to stop sending instructions for `tid`. |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeUnblock` | Combinational (same-cycle) | Resume: tells Fetch to resume sending instructions for `tid`. |
-| `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Registered (next-cycle) | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). For debug and performance monitoring only; does not affect pipeline control. **Timing note:** "Registered (next-cycle)" means the signal is registered on output — the value driven in cycle N reflects the stall reason determined during cycle N, and is visible to consumers starting in cycle N+1. This is not on the critical path. |
+| `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Registered (next-cycle) | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). Values `5`–`7` are reserved for future use. **Optional** — for debug and performance monitoring only; does not affect pipeline control. Connects to an external performance monitoring unit (PMU) or debug scan chain. May be omitted in production hardware. **Timing note:** "Registered (next-cycle)" means the signal is captured from the stall reason determined in phase 3 (`checkSignalsAndUpdate`) into a flop at the end of the cycle — the value driven in cycle N reflects the stall reason determined during cycle N, and is visible to consumers starting in cycle N+1. This is not on the critical path. |
 
 > **Dead code note:** gem5's `DecodeComm.mispredictInst` is written at
 > [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never
@@ -290,7 +299,8 @@ enters `Squashing` state for that thread:
    > due to a syscall. In hardware, the mutual-exclusion logic in
    > `block(tid)` already handles the block+unblock race
    > ([decode.cc:279-284](file:///home/cp/gem5/src/cpu/o3/decode.cc#L279-L284)),
-   > so always asserting unblock is safe and simpler.
+   > so always asserting unblock is safe and simpler. See also Section 5.6
+   > for the full block/unblock mutual exclusion protocol.
 2. Set `decodeStatus[tid] = Squashing`.
 3. Mark all instructions in the current fetch bundle belonging to `tid` as
    squashed (`setSquashed()`).
@@ -433,6 +443,14 @@ The core decode logic per cycle, for each thread:
         `control_miss = false`, update predicted target, break.
       ([decode.cc:722-744](file:///home/cp/gem5/src/cpu/o3/decode.cc#L722-L744))
 
+      > **HW note on `setPredTarg()`:** After detecting a direct branch
+      > mispredict, the C++ code updates the instruction's predicted target
+      > via `inst->setPredTarg(*target)` at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741).
+      > In hardware, this update is implicit — the correct target is carried
+      > on `bc_decode_next_pc[tid]` and does not need to be written back to
+      > the instruction object. The C++ `setPredTarg()` call is a
+      > software-only bookkeeping operation with no hardware equivalent.
+
       > **Cycle-accurate timing for direct branch mispredict recovery:**
       >
       > | Cycle | Decode Action | Side Effect |
@@ -479,13 +497,28 @@ The core decode logic per cycle, for each thread:
 > `PC + sign_extended_immediate` and the comparator checks the result against
 > the predicted target. This forms a combinational path from the instruction
 > register through the sign-extension logic, adder, comparator, and into the
-> squash signal generation. For implementations targeting high clock
-> frequencies, consider: (1) only checking branches that are actually
-> direct-control instructions (gating the adder with `isDirectCtrl`), which
-> typically reduces the active adder count to 1–2 per cycle; (2) pipelining
-> the target computation into a second stage if the adder+comparator path
-> exceeds timing budget, at the cost of one additional cycle of mispredict
-> detection latency.
+> squash signal generation. For a 64-bit adder with 12-bit sign-extended
+> immediate (e.g., RISC-V B-type) and a 64-bit comparator, each branch
+> target slot is approximately 200–400 gates. At `decodeWidth = 8`, the
+> adder+comparator array is 1,600–3,200 gates of combinational logic on the
+> critical path. Gating with `isDirectCtrl` reduces the active adder count
+> to 1–2 per cycle, effectively reducing the critical path to a single
+> adder+comparator. For implementations targeting high clock frequencies,
+> consider: (1) only checking branches that are actually direct-control
+> instructions (gating the adder with `isDirectCtrl`), which typically reduces
+> the active adder count to 1–2 per cycle; (2) pipelining the target
+> computation into a second stage if the adder+comparator path exceeds timing
+> budget, at the cost of one additional cycle of mispredict detection latency.
+>
+> **Pipelined adder impact on squash:** If the branch target adder is
+> pipelined (1-cycle detection latency), one additional cycle of wrong-path
+> instructions may have been written to the `decodeQueue` before the
+> mispredict is detected. The `bc_decode_done_seqnum_to_fetch[tid]` signal
+> must still correctly identify the mispredicted instruction boundary — all
+> instructions with `seqNum > squash_seq_num` for `tid` in the `decodeQueue`
+> and downstream stages are squashed. The total mispredict penalty increases
+> by one cycle (2 cycles of Squashing instead of 1), plus the additional
+> wrong-path instructions in the pipeline that must be discarded.
 >
 > **Branch target adder input widths by ISA:** The adder width equals
 > `AddrWidth` (the virtual address width). The sign-extended immediate width
@@ -552,6 +585,11 @@ at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) exec
    provides the boundary: instructions with `seqNum <= squash_seq_num` survive;
    those with `seqNum > squash_seq_num` are squashed.
 
+   In hardware, `cpu->removeInstsUntil()` is replaced by broadcasting
+   `bc_decode_squash_to_fetch[tid]` and `bc_decode_done_seqnum_to_fetch[tid]`
+   to all downstream stages; each stage independently discards instructions
+   with `seqNum > squash_seq_num` for `tid`.
+
 > **Squash timing relative to skid buffer:** A decode-initiated squash drains
 > both `insts[tid]` and `skidBuffer[tid]` unconditionally in the same cycle
 > the mispredict is detected. Any instructions that were in the skid buffer
@@ -572,7 +610,7 @@ downstream stages.
 | Event | Action |
 |-------|--------|
 | `block(tid)` called | All remaining instructions in `insts[tid]` are moved to `skidBuffer[tid]` via `skidInsert(tid)`. Assert `bc_decode_block_to_fetch[tid]` (unless already Blocked). |
-| `Unblocking` state entered | Instructions are drained from `skidBuffer[tid]` instead of `insts[tid]`. New arrivals from Fetch land in `insts[tid]` via `sortInsts()` and are immediately moved to `skidBuffer[tid]` via `skidInsert(tid)` ([decode.cc:625-628](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625-L628)). |
+| `Unblocking` state entered | Instructions are drained from `skidBuffer[tid]` instead of `insts[tid]`. New arrivals from Fetch land in `insts[tid]` via `sortInsts()` and are immediately moved to `skidBuffer[tid]` via `skidInsert(tid)` ([decode.cc:625-628](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625-L628)). Note: `skidInsert(tid)` is only called when `fetchInstsValid()` returns true (i.e., when there are valid instructions from Fetch this cycle, checked at [decode.cc:625](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625)). |
 | Skid buffer fully drained | Assert `bc_decode_unblock_to_fetch[tid]`. Transition `Unblocking → Running`. |
 | `Squashing` | Both `insts[tid]` and `skidBuffer[tid]` are unconditionally drained. |
 
@@ -589,6 +627,13 @@ every cycle, new arrivals are absorbed into the skid buffer
 The assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436)
 verifies this limit is not exceeded. A hardware implementation must size the
 skid buffer to at least this capacity.
+
+**Implementation guidance:** For typical `SkidBufferMax` values (8–16 entries),
+a register-based circular buffer is recommended. Each entry is `DynInstWidth`
+bits, with a head pointer, tail pointer, and occupancy counter
+(`log2(SkidBufferMax + 1)` bits). A single write port (from `skidInsert`) and
+single read port (to Rename during Unblocking) are sufficient because
+`skidInsert` and skid buffer read occur in different pipeline phases.
 
 **Block/unblock mutual exclusion for the same thread:** When `block(tid)`
 transitions from non-Blocked to Blocked, if a pending `decodeUnblock[tid]`
@@ -727,8 +772,27 @@ infrequently during thread teardown and may take multiple cycles to
 complete the pipeline register flush. A hardware implementation may
 perform the flush over multiple cycles by iterating through pipeline
 register stages sequentially, or in a single cycle by clearing all
-stages in parallel. The per-thread state reset (steps 1 and 4) completes
-in one cycle.
+stages in parallel. For `DecodeToRenameDelay ≤ 3` (≤4 slots ×
+`decodeWidth` entries), a single-cycle parallel flush is practical.
+For deeper pipelines, the flush should be pipelined over
+`DecodeToRenameDelay + 1` cycles, with one slot cleared per cycle.
+The per-thread state reset (steps 1 and 4) completes in one cycle.
+
+**Thread migration (`takeOverFrom` equivalent):** The C++ code calls
+`resetStage()` via `takeOverFrom()` at [decode.hh:133](file:///home/cp/gem5/src/cpu/o3/decode.hh#L133)
+during thread migration. In hardware, the migration sequence is:
+(1) call `clearStates(migrating_tid)` for the migrating thread,
+(2) reset `decodeStatus[migrating_tid] = Idle`, (3) accept the incoming
+thread's state via the same `clearStates` mechanism. This uses the same
+multi-cycle flush protocol as teardown.
+
+**Drain completion (`drainSanityCheck`/`isDrained` equivalent):** The
+C++ code at [decode.cc:225-231](file:///home/cp/gem5/src/cpu/o3/decode.cc#L225-L231)
+asserts both `insts[tid]` and `skidBuffer[tid]` are empty during drain.
+In hardware, a `bc_decode_drained[MaxThreads]` output signal should
+assert when both `insts[tid]` and `skidBuffer[tid]` are empty and
+`decodeStatus[tid]` is `Running` or `Idle`. This signal is consumed
+by the CPU's drain logic.
 
 ---
 
@@ -766,7 +830,7 @@ Each thread maintains an independent state machine with the following states:
 | State | Encoding | Description | Per-Cycle Behavior |
 |-------|----------|-------------|--------------------|
 | **Running** | 0 | Normal operation. Consuming from `insts[tid]`. | Forward up to `decodeWidth` instructions to Rename. If downstream stall, enter `Blocked`. If squash from Commit, enter `Squashing`. If no instructions available, stay `Running` (idle count incremented). |
-| **Idle** | 1 | No instructions to process. | **Functionally identical to `Running`** — both states call `decodeInsts(tid)` and follow the same code path ([decode.cc:609-614](file:///home/cp/gem5/src/cpu/o3/decode.cc#L609-L614)). The distinction exists only for statistics tracking: `Idle` increments the idle-cycle stat when `decodeInsts()` finds no instructions, while `Running` increments the running-cycle stat when instructions are processed. A hardware implementation may merge these into a single state if per-state cycle counting is not required. Transitions to `Running` upon receiving instructions. If squash from Commit, enters `Squashing`. |
+| **Idle** | 1 | No instructions to process. | **Functionally identical to `Running`** — both states call `decodeInsts(tid)` and follow the same code path ([decode.cc:609-614](file:///home/cp/gem5/src/cpu/o3/decode.cc#L609-L614)). The distinction exists only for statistics tracking. However, the C++ code increments `stats.status[Idle]` whenever `insts_available == 0` at [decode.cc:647](file:///home/cp/gem5/src/cpu/o3/decode.cc#L647), regardless of whether `decodeStatus[tid]` is `Running` or `Idle`. This means a `Running` thread with no available instructions also increments the `Idle` stat counter, not the `Running` counter. This is a C++ stats quirk with no functional impact; a hardware implementation may track per-state cycle counts differently. Transitions to `Running` upon receiving instructions. If squash from Commit, enters `Squashing`. |
 | **StartSquash** | 2 | *Not used.* Reserved by gem5 stats (`"Not Used"` at [decode.cc:77](file:///home/cp/gem5/src/cpu/o3/decode.cc#L77)). | Omit in hardware. |
 | **Squashing** | 3 | Thread is squashing. All queues drained. | No instruction processing. If `bc_decode_squash[tid]` is deasserted, transition to `Running`. |
 | **Blocked** | 4 | Rename backpressure active. Instructions accumulating in skid buffer. | No instruction forwarding. New Fetch arrivals moved to skid buffer via `skidInsert(tid)` each cycle (see Section 5.6). If stall clears, transition to `Unblocking`. If squash from Commit, transition to `Squashing` and assert unblock. |
@@ -816,7 +880,9 @@ if decodeStatus[tid] == Blocked:
 
 if decodeStatus[tid] == Squashing:
     decodeStatus[tid] = Running
-    return false                           // no squash signal → resume
+    return false                           // no squash signal → resume;
+                                           // returns false because updateStatus()
+                                           // only tracks Unblocking threads
 
 return false                               // no change
 ```
@@ -870,6 +936,16 @@ cycle. It is set to `false` at the start of each cycle and set to `true` when:
 
 If `wroteToTimeBuffer` is true at the end of the cycle, the CPU is notified
 via `activityThisCycle()` for power management scheduling.
+
+> **`wroteToTimeBuffer` in the squash path:** The decode-initiated
+> `squash(inst, control_miss, tid)` function at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366)
+> writes to `toFetch->decodeInfo[tid]` (backward bus) but does **not** set
+> `wroteToTimeBuffer = true`. This means a cycle where Decode only squashes
+> (and does not also block/unblock or forward instructions) will not signal
+> CPU activity. A hardware implementation **should** set `wroteToTimeBuffer`
+> on squash to ensure the CPU does not deschedule the Decode stage during
+> squash recovery. The C++ behavior may be unintentional — the squash writes
+> to the backward bus, which constitutes pipeline activity.
 
 Within `decode(status_change, tid)`:
 
@@ -981,15 +1057,24 @@ to the Decode pipeline stage:
   thread rotates each cycle), rather than the sequential first-come-first-
   served behavior of the C++ implementation.
 
+- **Unblocking thread priority:** When multiple threads are in `Unblocking`
+  state, they should receive priority in the round-robin arbitration (or a
+  separate drain-priority scheme) to minimize the time Fetch is blocked.
+  Draining the skid buffer promptly releases the `bc_decode_block_to_fetch`
+  signal, allowing Fetch to resume instruction delivery for that thread.
+  A practical approach is to grant Unblocking threads first in the
+  arbitration order, then distribute remaining bandwidth to Running/Idle
+  threads via round-robin.
+
 ---
 
 ## 10. gem5 Deviations and Omissions
 
 | Item | Status | Rationale |
 |------|--------|-----------|
-| `bdelayDoneSeqNum[MaxThreads]` | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS delay-slot infrastructure ([decode.hh:291](file:///home/cp/gem5/src/cpu/o3/decode.hh#L291)). |
-| `squashInst[MaxThreads]` (member variable) | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS infrastructure ([decode.hh:294](file:///home/cp/gem5/src/cpu/o3/decode.hh#L294)). Not to be confused with `DecodeComm.squashInst` which IS used. |
-| `squashAfterDelaySlot[MaxThreads]` | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS infrastructure ([decode.hh:300](file:///home/cp/gem5/src/cpu/o3/decode.hh#L300)). |
+| `bdelayDoneSeqNum[MaxThreads]` | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS delay-slot infrastructure ([decode.hh:291](file:///home/cp/gem5/src/cpu/o3/decode.hh#L291)). See also top-level spec Section 2.4 delay-slot dead-code note. |
+| `squashInst[MaxThreads]` (member variable) | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS infrastructure ([decode.hh:294](file:///home/cp/gem5/src/cpu/o3/decode.hh#L294)). Not to be confused with `DecodeComm.squashInst` which IS used. See also top-level spec Section 2.4 delay-slot dead-code note. |
+| `squashAfterDelaySlot[MaxThreads]` | **Omitted** | Dead code. Initialized in constructor but never read or written in `decode.cc`. Legacy MIPS infrastructure ([decode.hh:300](file:///home/cp/gem5/src/cpu/o3/decode.hh#L300)). See also top-level spec Section 2.4 delay-slot dead-code note. |
 | `DecodeComm.mispredictInst` | **Omitted** | Written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer. Dead signal. |
 | `DecodeComm.controlMispredict` | **Omitted** | Written but only relevant through the `mispredictInst` path which is dead code. The squash instruction itself carries all necessary information. |
 | Control-miss squash path ([decode.cc:710-716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L710-L716)) | **Omitted** | Dead code. After `panic("Instruction predicted as a branch!")` at [decode.cc:708](file:///home/cp/gem5/src/cpu/o3/decode.cc#L708), lines 710–716 (`++stats.controlMispred`, `squash(inst, true, tid)`, `break`) are unreachable. The `panic()` terminates the simulator, so the squash and stat-increment never execute. In hardware, this case IS handled (see Section 5.4 step 2d), but the C++ implementation treats it as fatal. |
@@ -1070,6 +1155,18 @@ to the Decode pipeline stage:
 - [ ] Micro-op expansion is a Fetch-stage responsibility — Decode treats micro-ops identically to regular instructions. No special Decode logic needed.
 - [ ] Define ISA-specific `MaxUopsPerMacroOp` parameter for hardware resource sizing (skid buffer, rename bandwidth, ROB). This is not a Decode parameter but affects Decode's skid buffer sizing when `MaxUopsPerMacroOp > decodeWidth`.
 - [ ] `decodeWidth` and `renameWidth` are independent; back-pressure via `bc_rename_block` handles the mismatch. Recommend `decodeWidth == renameWidth` for balanced pipeline.
+- [ ] `wroteToTimeBuffer` should be set on decode-initiated squash (C++ does not set it; HW should).
+- [ ] `bc_rename_block`/`bc_rename_unblock` should use a single 2-bit encoded signal (`00`=no change, `01`=block, `10`=unblock, `11`=reserved).
+- [ ] Skid buffer: register-based circular buffer with `SkidBufferMax` entries, head/tail pointers, and occupancy counter.
+- [ ] `decodeQueue`: single shared FIFO with per-entry thread-ID tags; per-thread FIFOs also valid.
+- [ ] `bc_decode_squash_inst_to_fetch` uses `SquashInfoWidth` (seqNum + pc + tid), not full `DynInstWidth`.
+- [ ] Unblocking threads receive priority in round-robin arbitration to minimize Fetch block time.
+- [ ] `dr_stall_cause` values 5–7 are reserved for future use; signal is optional and connects to external PMU.
+- [ ] Branch target adder pipelining: if used, `doneSeqNum` must still correctly identify mispredict boundary; penalty increases by 1 cycle.
+- [ ] Thread teardown: for `DecodeToRenameDelay ≤ 3`, single-cycle parallel flush; for deeper pipelines, pipelined over `DecodeToRenameDelay + 1` cycles.
+- [ ] Thread migration: use same `clearStates` flush protocol as teardown.
+- [ ] Drain completion: `bc_decode_drained[MaxThreads]` output signal for CPU drain logic.
+- [ ] `fetchInstsValid()` guard: `skidInsert(tid)` in Unblocking path only called when valid Fetch inputs exist.
 
 ---
 
@@ -1112,3 +1209,24 @@ to the Decode pipeline stage:
 | R2-7 | DS | `status_change` is a per-cycle accumulator, not a per-thread flag. | **Yes** — C++ code at [decode.cc:575](file:///home/cp/gem5/src/cpu/o3/decode.cc#L575) uses `status_change = checkSignalsAndUpdate(tid) \|\| status_change`, accumulating across all threads. | Added "`status_change` accumulation" note to Section 7 explaining the per-cycle `||` accumulation semantics. |
 | R2-8 | GLM | Unified HW behavior for squash-while-blocked: C++ has FullSystem vs SE mode distinction; hardware should have one behavior. | **Yes** — C++ code at [decode.cc:373-386](file:///home/cp/gem5/src/cpu/o3/decode.cc#L373-L386) branches on `FullSystem`. The SE-mode path (clearing pending block instead of asserting unblock) is a gem5 artifact for syscall emulation. | Added "HW recommendation" note to Section 5.3 step 1 recommending that hardware always assert `bc_decode_unblock_to_fetch[tid]` on squash-while-blocked (the FullSystem behavior), noting that the SE-mode path is a gem5 artifact. |
 | R2-9 | GLM | `DecodeToFetchDelay` parameter is confusing if the backward bus is combinational in hardware. | **Yes** — The parameter exists in the table but is not applicable for hardware with combinational backward bus. This could confuse implementers. | Updated `DecodeToFetchDelay` description in Section 2 to explicitly state that it is not applicable for hardware with combinational backward bus, and is retained for gem5 cross-reference only. |
+| R3-1 | GLM, MM | `Idle` stat increment discrepancy: C++ increments `stats.status[Idle]` whenever `insts_available == 0`, regardless of `decodeStatus[tid]`. | **Yes** — C++ code at [decode.cc:647](file:///home/cp/gem5/src/cpu/o3/decode.cc#L647) increments `Idle` stat when `insts_available == 0`, even if `decodeStatus[tid]` is `Running`. The spec incorrectly stated that Running increments the running-cycle stat when instructions are processed. | Updated Section 6 state table for `Idle` to accurately describe the C++ stat increment behavior and note it as a C++ stats quirk. |
+| R3-2 | GLM | `wroteToTimeBuffer` not set in decode-initiated squash path. | **Yes** — C++ code at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) writes to `toFetch->decodeInfo[tid]` but does not set `wroteToTimeBuffer`. A squash-only cycle will not signal CPU activity. | Added note to Section 7 documenting this C++ behavior and recommending that hardware implementations should set `wroteToTimeBuffer` on squash. Added checklist item in Section 12. |
+| R3-3 | GLM, MM | `DecodeToFetchDelay` should be more prominently marked as "Omit in hardware." | **Yes** — The "retained for gem5 cross-reference only" language was ambiguous. | Updated `DecodeToFetchDelay` description in Section 2 to begin with "**Omit in hardware.**" |
+| R3-4 | GLM, MM | `bc_rename_block`/`bc_rename_unblock` encoding not specified. | **Yes** — The spec recommended a single encoded signal but did not define the encoding. | Added recommended 2-bit encoding (`00`=no change, `01`=block, `10`=unblock, `11`=reserved) to Section 4.5 mutual exclusion note. Added checklist item in Section 12. |
+| R3-5 | GLM, MM | Skid buffer HW implementation unspecified. | **Yes** — The spec described the skid buffer at a high level but did not specify the HW implementation. | Added implementation guidance to Section 5.6: register-based circular buffer with head/tail pointers and occupancy counter. Added checklist item in Section 12. |
+| R3-6 | GLM, Kimi | `decodeQueue` SMT organization not specified. | **Yes** — The spec did not specify whether per-thread FIFOs or a shared FIFO with thread-ID tags should be used. | Added SMT organization note to Section 4.3: single shared FIFO with per-entry thread-ID tags is sufficient; per-thread FIFOs also valid. Added checklist item in Section 12. |
+| R3-7 | GLM | Branch target adder pipelining impact on squash not documented. | **Yes** — The spec mentioned pipelining as an option but did not specify how it affects the squash mechanism. | Added "Pipelined adder impact on squash" note to Section 5.4 step 2e: one additional cycle of wrong-path instructions in `decodeQueue`, `doneSeqNum` must still correctly identify boundary, penalty increases by 1 cycle. Added checklist item in Section 12. |
+| R3-8 | GLM, DS, MM | `dr_stall_cause` not marked as optional; unused encoding values undefined; consumer not specified; timing capture phase ambiguous. | **Yes** — Multiple review issues on this signal: (1) not marked optional in interface table; (2) values 5–7 undefined; (3) no consumer defined; (4) timing capture phase not specified. | Updated Section 4.6: marked as **Optional**, added values 5–7 as "reserved for future use," specified consumer as external PMU/debug scan chain, clarified timing capture from phase 3. Added checklist item in Section 12. |
+| R3-9 | GLM | `fetchInstsValid()` guard condition not explicit in Unblocking path. | **Yes** — C++ code at [decode.cc:625](file:///home/cp/gem5/src/cpu/o3/decode.cc#L625) calls `skidInsert(tid)` only when `fetchInstsValid()` returns true. The spec described the behavior but not the guard. | Added explicit note about `fetchInstsValid()` guard to Section 5.6 skid buffer protocol table. Added checklist item in Section 12. |
+| R3-10 | GLM | `inst->setPredTarg()` after mispredict not documented as HW-implicit. | **Yes** — C++ code at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741) updates the instruction's predicted target. In hardware, this is implicit via `bc_decode_next_pc`. | Added HW note to Section 5.4 step 2e explaining that `setPredTarg()` is software-only bookkeeping with no hardware equivalent. |
+| R3-11 | GLM | `fd_fetch_fault`/`fd_fault_seqnum` should clarify they are HW additions, not dead gem5 field mappings. | **Yes** — The top-level spec notes the equivalent gem5 fields are dead code, but the block spec includes them as sideband signals without this clarification. | Added clarification note to Section 4.1 `fd_fetch_fault` description: these are hardware-friendly additions, not direct mappings of dead gem5 `FetchStruct` fields. |
+| R3-12 | Kimi | `removeInstsUntil` hardware mapping could be more direct. | **Yes** — The spec described the hardware broadcast mechanism but could state it more directly. | Added explicit hardware mapping sentence to Section 5.5 step 6: `removeInstsUntil` is replaced by broadcasting squash signals to all downstream stages. |
+| R3-13 | Kimi | `checkSignalsAndUpdate()` return value inline comment in pseudocode. | **Yes** — The `Squashing→Running` return `false` is non-obvious. | Added inline comment to Section 6.2 pseudocode explaining why `Squashing→Running` returns `false`. |
+| R3-14 | Kimi | Cross-reference block/unblock mutual exclusion in Section 5.3. | **Yes** — Section 5.3 describes squash-while-blocked but does not reference the mutual exclusion logic in Section 5.6. | Added cross-reference to Section 5.6 in the Section 5.3 HW recommendation note. |
+| R3-15 | MM | Branch target adder area estimate not provided. | **Yes** — The spec identified 8 parallel adders as a critical path concern but did not estimate area cost. | Added area estimate to Section 5.4 step 2e critical path note: ~200–400 gates per slot, 1,600–3,200 gates total at `decodeWidth = 8`. |
+| R3-16 | MM | `SquashInfoWidth` vs `DynInstWidth` naming inconsistency for `bc_decode_squash_inst_to_fetch`. | **Yes** — The top-level spec uses `SquashInfoWidth` for squash-instruction signals; the block spec used `DynInstWidth`. The squash field set is narrower (seqNum + pc + tid). | Updated Section 4.6 to use `SquashInfoWidth` with a width note explaining the narrower field set. Added checklist item in Section 12. |
+| R3-17 | GLM, MM | Thread arbitration during Unblocking not specified. | **Yes** — When multiple threads are Unblocking, the spec did not specify how `decodeWidth` bandwidth is shared. | Added "Unblocking thread priority" note to Section 9: Unblocking threads should receive priority to minimize Fetch block time. Added checklist item in Section 12. |
+| R3-18 | MM | Thread teardown multi-cycle flushing protocol unspecified. | **Yes** — The spec mentioned the flush can be done in one or multiple cycles but did not specify the protocol for deeper pipelines. | Added flushing protocol guidance to Section 5.10: single-cycle parallel flush for `DecodeToRenameDelay ≤ 3`, pipelined over `DecodeToRenameDelay + 1` cycles for deeper pipelines. Added checklist item in Section 12. |
+| R3-19 | MM | `drainSanityCheck()` HW equivalent unspecified. | **Yes** — C++ code at [decode.cc:225-231](file:///home/cp/gem5/src/cpu/o3/decode.cc#L225-L231) asserts both queues are empty during drain. | Added drain completion note to Section 5.10: `bc_decode_drained[MaxThreads]` output signal for CPU drain logic. Added checklist item in Section 12. |
+| R3-20 | MM | `takeOverFrom()` HW equivalent unspecified. | **Yes** — C++ code at [decode.hh:133](file:///home/cp/gem5/src/cpu/o3/decode.hh#L133) calls `resetStage()` during thread migration. | Added thread migration note to Section 5.10: uses same `clearStates` flush protocol as teardown. Added checklist item in Section 12. |
+| R3-21 | DS | Missing cross-reference to top-level spec's delay-slot dead-code note. | **Yes** — The top-level spec Section 2.4 has a note about delay-slot infrastructure being dead code; the block spec's Section 10 entries did not reference it. | Added "See also top-level spec Section 2.4 delay-slot dead-code note" to all three delay-slot entries in Section 10. |

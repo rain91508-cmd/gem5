@@ -62,13 +62,14 @@ insert(inst):
     else:
         if inst.readyToIssue():
             entry.regsReady ← true
-        inst.clearCanIssue()
         tracked_count ← 0
         for each store_entry in store_entries:
             if store_entry.dependInsts.count < MaxMemDependents:
                 store_entry.dependInsts.append(entry)
                 tracked_count += 1
         entry.memDeps ← tracked_count
+        if tracked_count > 0:              // HW deviation: guard clearCanIssue on tracked_count
+            inst.clearCanIssue()           // (C++ unconditionally clears; see Section 7.7)
 
     insertBarrierSN(inst)
 
@@ -79,6 +80,8 @@ insert(inst):
 **Side effect of `insertStore()`:** The `depPred.insertStore()` call internally invokes `checkClear()` (Section 2.12), which may reset the entire SSIT and LFST if the memory operation counter exceeds `store_set_clear_period`. This side effect occurs on every store/atomic insertion. Additionally, the StoreSet predictor provides an `insertLoad()` method that also calls `checkClear()` but is otherwise a no-op (the MemDepUnit does not currently call `insertLoad()` — loads only invoke `checkInst()` for dependency lookup). If a future implementation calls `insertLoad()`, the `checkClear()` side effect would apply to load insertions as well.
 
 **Atomic instructions:** Atomics act as both load and store. During `insert()`, an atomic first checks `hasLoadBarrier()` (same as a load) — if a load barrier is outstanding, the atomic is made dependent on all load barrier SNs. Only if no load barrier is present does the atomic check `hasStoreBarrier()` (same as a store). This means load barriers take priority over store barriers for atomics: if both a load barrier and a store barrier are outstanding, the atomic depends on the load barrier SNs only (the `else if` structure in the C++ source at [mem_dep_unit.cc:L212-L228](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L212-L228) prevents falling through to the store barrier check). If no barriers are present, the atomic falls through to the StoreSet predictor (`checkInst`). The atomic is also registered in the StoreSet predictor via `insertStore()` (same as a store). During `completeInst()`, an atomic wakes dependents (same as a store).
+
+**Unknown instruction type:** In gem5 C++ at [mem_dep_unit.cc:L298](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L298), `insert()` panics if the instruction is neither load, store, nor atomic (`panic("Unknown type! (most likely a barrier).")`). In hardware, the IQ should never dispatch a non-memory instruction to the MemDepUnit — the `mdu_insert_load_req` and `mdu_insert_store_req` signals are mutually exclusive and cover all memory instruction types (loads, stores, and atomics). Non-memory instructions and pure barriers use `mdu_insert_barrier_req` or `mdu_insert_non_spec_req` instead. If an unknown type is erroneously received, the hardware implementation should treat it as a no-op (skip StoreSet insertion and dependency checking) and optionally raise an error signal for diagnostics.
 
 **Source:** [mem_dep_unit.cc:L192-L300](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L192-L300)
 
@@ -243,17 +246,27 @@ wakeDependents(inst):
     for each woken in entry.dependInsts:
         if woken.inst == null:
             continue
+        assert(woken.memDeps > 0)          // invariant: dependents have memDeps > 0
         woken.memDeps -= 1
         if woken.memDeps == 0 and woken.regsReady and not woken.squashed:
             pushWakeup(woken.inst.seqNum)
     entry.dependInsts.clear()
 ```
 
+**memDeps underflow invariant:** The `assert(woken.memDeps > 0)` guard is critical for hardware correctness. In C++, this is a debug assertion at [mem_dep_unit.cc:L483](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L483). Any entry in a producer's `dependInsts` vector must have `memDeps > 0` — this is guaranteed by the `insert()` logic, which only adds an entry to `dependInsts` when the dependent's `memDeps` is incremented. For hardware, `memDeps` should be implemented as a saturating counter that never decrements below 0, or an explicit underflow check should be included. An underflow would cause the dependent instruction to never wake (since `memDeps` would wrap to a large value and never reach 0).
+
 The null guard (`woken.inst == null`) handles stale entries in `dependInsts` that remain after a producer's `completed()` method has set the hash entry pointer to null (mem_dep_unit.cc:L421). These stale entries arise because squashed entries are not removed from their producers' `dependInsts` vectors during squash; instead, `completed()` nullifies the hash entry pointer. The null guard ensures these entries are safely skipped during wakeup iteration.
 
-`completed()` removes the entry from `memDepHash` and `instList`.
+`completed()` removes the entry from `memDepHash` and `instList`. The hash entry pointer is set to null before erasing from the hash map — this nullification is the reason the null guard in `wakeDependents()` exists (stale `dependInsts` pointers to completed producers see a null entry and skip it).
 
-**Source:** [mem_dep_unit.cc:L430-L458](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L430-L458), [mem_dep_unit.cc:L461-L494](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L461-L494), [mem_dep_unit.cc:L407-L427](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L407-L427)
+```
+completed(inst):
+    instList[inst.tid].erase(entry.listIt)
+    memDepHash[inst.seqNum] ← null       // nullify before erase (enables null guard in wakeDependents)
+    memDepHash.erase(inst.seqNum)
+```
+
+**Source:** [mem_dep_unit.cc:L407-L427](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L407-L427), [mem_dep_unit.cc:L461-L494](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L461-L494), [mem_dep_unit.cc:L430-L458](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L430-L458)
 
 ### 2.8 `nonSpecInstReady()` — Non-Speculative Instruction Ready
 
@@ -303,6 +316,8 @@ squash(squashed_num, tid):
 5. **Replay list cleanup:** Any instructions in `instsToReplay` belonging to the squashed thread and younger than the squash point are removed.
 
 6. **In-flight entry invariant:** Producers are always older than their dependents (a dependency can only be formed on a store that was dispatched before the dependent load). Since squash removes all instructions younger than the squash point, a squashed instruction's producer is never squashed while the dependent remains. Conversely, a non-squashed producer's squashed dependents are safely skipped by the `!woken.squashed` guard in `wakeDependents()`. No orphaned dependents (non-squashed instructions waiting forever on a squashed producer) can result from a squash.
+
+7. **SMT thread isolation:** Each hardware thread has its own MemDepUnit instance with its own StoreSet predictor, `memDepHash`, `instList`, and barrier SNs. This design avoids a known C++ limitation where `StoreSet::squash()` at [store_set.cc:L309](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L309) has a TODO comment (`@todo:Fix to only delete from correct thread`) — the C++ implementation does not filter `storeList` entries by thread ID during squash, which could cause incorrect LFST invalidation in SMT configurations. The HW spec's per-thread StoreSet isolation eliminates this bug by design.
 
 **Source:** [mem_dep_unit.cc:L523-L570](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L523-L570), [store_set.cc:L301-L328](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L301-L328)
 
@@ -594,6 +609,8 @@ An instruction is ready to issue when: `regsReady == true` AND `memDeps == 0` AN
 
 **`MaxMemDependents` overflow behavior:** When a producer's `dependInsts` array is full and a new dependent instruction is inserted, the dependent's `memDeps` counter is **not** incremented for that producer. This means the dependent instruction does not wait for the producer to complete — it may issue speculatively before the producer finishes. If the speculative issue causes a memory ordering violation, the LSQ will detect it and trigger the normal violation/squash pipeline. This is safe because the LSQ is the ultimate arbiter of memory ordering correctness; the MemDepUnit's StoreSet predictor is an optimization that reduces violations, not a correctness mechanism. In gem5 C++, `dependInsts` is a `std::vector` that grows unboundedly, so overflow never occurs. The hardware `MaxMemDependents` bound trades area for violation rate — a value of 8 covers the vast majority of cases (most producers have few dependents), with rare overflows handled by the LSQ's violation detection.
 
+**`MaxMemDependents` selection rationale:** The value of 8 is chosen based on the observation that most store-to-load dependency fan-in is low in typical workloads — a single store usually has few dependent loads in flight simultaneously. The StoreSet paper (Chrysos & Emer, 1998) does not provide a specific fan-in distribution, but the predictor's design assumes low fan-in (the LFST tracks only the most recent store per SSID, implicitly limiting the dependency chain depth). Increasing `MaxMemDependents` increases the `dependInsts` array area linearly (each entry is `log2(MDU_EntryPoolSize)` bits × `MaxMemDependents` per producer). If profiling shows frequent overflows (non-zero `dependentsOverflow` statistic in Section 8), the value should be increased. For area-constrained designs, `MaxMemDependents = 4` is a reasonable lower bound with higher overflow probability.
+
 **Recommended overflow recovery mechanism:** While relying on LSQ violation detection is correct, a dropped dependency can cause a live-lock scenario if the dependent repeatedly issues speculatively and causes violations. To prevent this, the hardware implementation should include one of the following recovery mechanisms:
 
 1. **Timeout-based self-wake (recommended):** Each MemDepEntry includes a `stallCounter` field (width = `log2(StallTimeout+1)` bits). The counter is incremented every cycle that the entry has `memDeps > 0` and `regsReady == true`. When the counter reaches `StallTimeout` (default = 64 cycles), the entry is force-woken: `memDeps ← 0` and a wakeup is pushed. This handles the case where a dependent's `memDeps` was never incremented due to overflow, but the dependent was also not woken by the producer (because it was not in the `dependInsts` list). The timeout ensures forward progress.
@@ -612,7 +629,7 @@ Hash map from sequence number to `MemDepEntry`. Used for O(1) lookup when `regsR
 |-------|------|-------------|
 | `memDepHash` | unordered_map\<SeqNum, MemDepEntryPtr\> | Key: sequence number (hashed via `SNHash`), Value: entry pointer |
 
-**Hardware implementation:** Content-addressable memory (CAM) keyed by sequence number, or SRAM with hash-bucket organization. The `SNHash` function (`(((sn >> 14) ^ ((sn >> 2) & 0xffff)) & 0x7FFFFFFF)`) can be simplified to a direct modulo for SRAM indexing. **Trade-off analysis:** The XOR-shift hash provides better distribution (fewer collisions) by mixing bits from multiple positions in the sequence number, at the cost of 2 shifts, 1 XOR, and 1 AND gate in the critical path. A direct modulo (bit extraction for power-of-2 SRAM sizes, e.g., `sn & (SRAMSize - 1)`) requires zero combinational logic — it is simply a bit slice of the sequence number. For hardware, the lower bits of a monotonically-increasing sequence number already provide uniform distribution across power-of-2 SRAM banks, making the XOR-shift hash unnecessary for typical pool sizes (64–256 entries). The XOR-shift hash is beneficial only when the SRAM size is not a power of 2 or when sequence numbers have poor lower-bit distribution (e.g., after many squashes creating gaps). **Recommendation:** Use direct bit extraction (`sn[log2(SRAMSize)-1:0]`) for power-of-2 SRAM sizes; use the XOR-shift hash only if collision profiling shows >5% collision rate with direct extraction. The CAM approach provides single-cycle lookup but scales with entry count; the SRAM approach requires collision handling but is more area-efficient for large pools.
+**Hardware implementation:** Content-addressable memory (CAM) keyed by sequence number, or SRAM with hash-bucket organization. The `SNHash` function (`(((sn >> 14) ^ ((sn >> 2) & 0xffff)) & 0x7FFFFFFF)`) can be simplified to a direct modulo for SRAM indexing. **Note:** In gem5 C++ at [mem_dep_unit.hh:L65](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L65), the 64-bit sequence number is truncated to 32 bits (`unsigned a = (unsigned)seq_num`) before hashing. For hardware with `SeqNumWidth ≤ 32` bits (recommended in Section 7.2), this truncation is implicit in the bit width and has no effect. For `SeqNumWidth > 32` bits, the upper bits are discarded by the C++ hash — the hardware implementation should match this behavior if bit-exact compatibility is required, or use the full width for better distribution. **Trade-off analysis:** The XOR-shift hash provides better distribution (fewer collisions) by mixing bits from multiple positions in the sequence number, at the cost of 2 shifts, 1 XOR, and 1 AND gate in the critical path. A direct modulo (bit extraction for power-of-2 SRAM sizes, e.g., `sn & (SRAMSize - 1)`) requires zero combinational logic — it is simply a bit slice of the sequence number. For hardware, the lower bits of a monotonically-increasing sequence number already provide uniform distribution across power-of-2 SRAM banks, making the XOR-shift hash unnecessary for typical pool sizes (64–256 entries). The XOR-shift hash is beneficial only when the SRAM size is not a power of 2 or when sequence numbers have poor lower-bit distribution (e.g., after many squashes creating gaps). **Recommendation:** Use direct bit extraction (`sn[log2(SRAMSize)-1:0]`) for power-of-2 SRAM sizes; use the XOR-shift hash only if collision profiling shows >5% collision rate with direct extraction. The CAM approach provides single-cycle lookup but scales with entry count; the SRAM approach requires collision handling but is more area-efficient for large pools.
 
 **Source:** [mem_dep_unit.hh:L226-L231](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L226-L231)
 
@@ -661,7 +678,7 @@ Buffer of wakeups waiting to be pushed to the IQ. Used when the number of ready 
 |-------|------|-------------|
 | `pendingWakeups` | FIFO\<SeqNum\> | Sequence numbers of instructions pending wakeup |
 
-**Hardware implementation:** FIFO of sequence numbers, depth sufficient to hold worst-case pending wakeups (bounded by `IQSize`). Drained at `MDU_WakeupWidth` entries per cycle.
+**Hardware implementation:** FIFO of sequence numbers, depth sufficient to hold worst-case pending wakeups (bounded by `IQSize`). Drained at `MDU_WakeupWidth` entries per cycle. The worst-case depth requirement occurs when a single store completion wakes many dependents simultaneously — bounded by `MaxMemDependents` per producer plus any concurrent regs-ready/replay wakeups. A depth of `2 × MDU_WakeupWidth` is sufficient for typical operation; a depth of `IQSize` covers the absolute worst case (all entries wake in the same cycle).
 
 ### 4.7 DynInst Field Subsets
 
@@ -976,11 +993,11 @@ All wakeup paths have the same 2-cycle end-to-end latency due to the registered 
 | `SSITReplPolicy` | policy | LRU | SSIT replacement policy | [BaseO3CPU.py:L160](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L160) |
 | `LFSTSize` | unsigned | 1024 | Last Fetched Store Table entries (must be power of 2) | [BaseO3CPU.py:L157](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L157) |
 | `store_set_clear_period` | unsigned | 250000 | Number of memory ops before predictor clear | [BaseO3CPU.py:L152](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L152) |
-| `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Table 5.3 |
-| `MDU_WakeupWidth` | unsigned | 4 | Number of wakeup ports from MDU to IQ per cycle. A wider port reduces wakeup serialization when a single store completion wakes multiple dependents. `MDU_WakeupWidth = 1` creates a bottleneck (e.g., 3 dependents + 1 regs-ready takes 4 cycles to drain). Recommended: 2–4 for production designs. | — |
+| `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Section 5.7 |
+| `MDU_WakeupWidth` | unsigned | 4 | Number of wakeup ports from MDU to IQ per cycle. A wider port reduces wakeup serialization when a single store completion wakes multiple dependents. `MDU_WakeupWidth = 1` creates a bottleneck (e.g., 3 dependents + 1 regs-ready takes 4 cycles to drain). Recommended: `MDU_WakeupWidth ≥ MaxWidth` to avoid wakeup serialization becoming a bottleneck relative to dispatch width. For `MaxWidth = 4–8`, a value of 4 is a practical minimum; 8 eliminates most serialization. For SMT designs, `MDU_WakeupWidth` is shared across all threads (wakeups are not pre-allocated per thread). | — |
 | `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
 | `MaxMemDependents` | unsigned | 8 | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, the excess dependent's `memDeps` is not incremented for that producer — the instruction issues speculatively and any violation is caught by the LSQ (see Section 4.1 overflow behavior). A value of 8 covers the vast majority of cases; `IQSize` is area-expensive (each entry needs `IQSize × log2(MDU_EntryPoolSize)` bits for the dependents array). | — |
-| `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A default of `IQSize` is optimistic for large IQs; 8 entries/cycle is a practical hardware target. | — |
+| `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A value of `IQSize` would enable single-cycle squash but is area-expensive for large IQs; 8 entries/cycle is a practical hardware target. | — |
 | `StallTimeout` | unsigned | 64 | Maximum cycles a MemDepEntry can remain stalled (`memDeps > 0` and `regsReady == true`) before being force-woken. Provides forward progress guarantee when `MaxMemDependents` overflow causes a dropped dependency. Set to 0 to disable timeout-based recovery (rely solely on LSQ violation detection). | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
@@ -1020,7 +1037,7 @@ All wakeup paths have the same 2-cycle end-to-end latency due to the registered 
   tag ← PC >> (log2(num_sets) + 2)
   ```
   The lower 2 bits of PC are omitted (4-byte aligned instructions). The tag width is `AddrWidth - log2(num_sets) - 2` bits. A lookup matches if the entry's tag equals the PC's tag and the valid bit is set.
-- Replacement policy: LRU by default (configurable via `SSITReplPolicy`).
+- Replacement policy: LRU by default (configurable via `SSITReplPolicy`). For `SSITAssoc > 1`, pseudo-LRU (tree-based) is recommended over true LRU for hardware simplicity — true LRU requires O(assoc × log2(assoc)) state bits per set and complex update logic, while pseudo-LRU uses assoc-1 bits per set with single-bit updates. For the default `SSITAssoc = 1` (direct-mapped), no replacement policy is needed.
 - Read/write: Single-cycle SRAM read; write on SSID allocation (violation training) and SSID merge.
 - Total SRAM size: `SSITSize × (tag_width + 1 + log2(LFSTSize))` bits, where `tag_width` depends on the indexing function.
 
@@ -1034,6 +1051,8 @@ entry_bits     = tag_bits + 1 (valid) + ssid_bits = 52 + 1 + 10 = 63
 total_sram     = SSITSize × entry_bits = 1024 × 63 = 64,512 bits ≈ 8 KB
 ```
 For a 32-bit address space: `tag_bits = 32 - 10 - 2 = 20`, `entry_bits = 20 + 1 + 10 = 31`, `total_sram = 1024 × 31 = 31,744 bits ≈ 4 KB`.
+
+**SSIT tag width concern for 64-bit address spaces:** With default SSITSize=1024 (direct-mapped) and 64-bit AddrWidth, the tag is 52 bits per entry — very wide for an SRAM tag store. Options to reduce tag width include: (a) storing a shorter hash of the PC as the tag (trading aliasing for area — e.g., 16-bit PC hash reduces tag to 16 bits but introduces additional aliasing on top of the set-index aliasing), (b) increasing SSITSize or SSITAssoc to reduce tag bits (e.g., SSITSize=4096 reduces tag to 50 bits, SSITAssoc=4 reduces tag to 50 bits), or (c) noting that most ISAs use fewer than 48 virtual address bits in practice (e.g., x86-64 canonical addresses use 48 or 57 bits, AArch64 uses 48 or 52 bits), which reduces the effective tag width. For a 48-bit virtual address: `tag_bits = 48 - 10 - 2 = 36`, `entry_bits = 36 + 1 + 10 = 47`, `total_sram = 1024 × 47 = 48,128 bits ≈ 6 KB`.
 
 **LFST (Last Fetched Store Table):**
 - Organization: Direct-indexed SRAM array, `LFSTSize` entries (default: 1024).
@@ -1060,6 +1079,7 @@ SSIT + LFST = 64,512 + 66,560 = 131,072 bits ≈ 16 KB
 
 **StoreList:**
 - In hardware, the storeList can be implemented as a content-addressable structure keyed by sequence number, or eliminated entirely if the squash logic is redesigned to invalidate LFST entries by scanning the LFST directly (trading area for logic complexity).
+- **Recommended implementation:** CAM keyed by sequence number. The CAM approach is simpler to implement and verify than LFST scanning, and the area cost is modest (bounded by `IQSize` entries × `SeqNumWidth` bits). The LFST scan alternative requires scanning all `LFSTSize` entries on each squash (O(LFSTSize) vs. O(squashed_stores) for CAM), which is expensive for large LFSTs. The CAM is accessed by `issued()` (single-key lookup and delete) and `squash()` (range delete for SNs > squashed_num).
 
 ### 7.3 Periodic Clear
 
@@ -1195,6 +1215,8 @@ isDrained():
        and memDepHash.empty()
        and all instList[tid].empty() for tid in [0, MaxThreads)
 ```
+
+**Note:** The gem5 C++ implementation at [mem_dep_unit.cc:L124-L126](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L124-L126) checks `instsToReplay.empty()` twice — this is a minor C++ bug (harmless duplicate check) that is corrected in the spec.
 
 ### A.2 `drainSanityCheck()`
 
@@ -1339,3 +1361,46 @@ This section documents each review issue, whether it was validated against the C
 | Recommendations are about top-level spec (add parameters, cross-references, timing notes) — not block spec changes | — | **Confirmed** — The MM review's 10 recommendations target the top-level spec, IQ block spec, and LSQ block spec. The MemDepUnit block spec already contains all the information the MM review recommends promoting. | No change needed. |
 | MM review Section 12.2.4 suggests violation signals should carry seqnum instead of PC | — | **No** — C++ `violation()` at [mem_dep_unit.cc:L573-L582](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L573-L582) only passes PCs to `depPred.violation()`, not sequence numbers. The block spec's `mduvi_pc` field is correct. | No change needed — the MM reviewer's suggestion is incorrect per C++ source. |
 | MM review Section 12.2.5 describes `mdu_complete_valid` as MDU→IQ output | — | **No** — C++ `completeInst()` is called BY the IQ (via `wakeDependents()` at [inst_queue.cc:L1098](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1098)), not produced BY the MDU. The block spec correctly defines `mdu_complete_notify` as IQ→MDU input. | No change needed — the MM reviewer has the signal direction wrong. |
+
+### B.8 Round 6 Review Issues
+
+#### Kimi Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| K-MDU-1: Section 2.1 `insert()` pseudocode calls `clearCanIssue()` unconditionally in the else-branch, even when `tracked_count == 0` (all producers' `dependInsts` arrays full). Since `memDeps` is set to `tracked_count = 0`, the instruction has no tracked dependencies and should be allowed to issue speculatively. | **High** | **Yes** — In C++ at [mem_dep_unit.cc:L269](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L269), `clearCanIssue()` is called unconditionally, but C++ uses unbounded vectors so `memDeps = store_entries.size() > 0` always in the else-branch. The HW deviation (bounded `dependInsts`) creates a new case where `tracked_count == 0` but `store_entries` is non-empty. | Fixed Section 2.1 pseudocode: moved `inst.clearCanIssue()` inside `if tracked_count > 0:` guard with inline comment noting the HW deviation and cross-reference to Section 7.7. |
+| K-MDU-4: `wakeDependents()` `memDeps > 0` assertion precondition not documented. C++ has `assert(woken_inst->memDeps > 0)` at L483. Hardware underflow would cause the dependent to never wake. | **Medium** | **Yes** — C++ assertion at [mem_dep_unit.cc:L483](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L483) validates this invariant. For hardware, underflow would wrap `memDeps` to a large value, preventing wakeup. | Added `assert(woken.memDeps > 0)` to Section 2.7 `wakeDependents()` pseudocode and added **memDeps underflow invariant** paragraph recommending saturating counter or explicit underflow check for hardware. |
+| K-MDU-5: `completed()` hash entry nullification (`(*hash_it).second = NULL` at L421) not shown in pseudocode. The null guard in `wakeDependents()` depends on this step. | **Medium** | **Yes** — C++ at [mem_dep_unit.cc:L421](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L421) sets the hash entry to NULL before erasing. This nullification is the reason the null guard in `wakeDependents()` exists. | Added explicit `completed()` pseudocode to Section 2.7 showing `memDepHash[inst.seqNum] ← null` before erase, with explanatory text linking to the null guard in `wakeDependents()`. |
+| K-MDU-7: Section 6 references "Top-level spec Table 5.3" for `MaxThreads`, but the top-level spec uses Section 5.7 (Design Parameter Summary). | **Low** | **Yes** — The top-level spec does not have a "Table 5.3"; it uses Section 5.7 for design parameters. | Fixed Section 6 `MaxThreads` parameter reference from "Top-level spec Table 5.3" to "Top-level spec Section 5.7". |
+| K-MDU-8: `SNHash` 32-bit truncation (`unsigned a = (unsigned)seq_num` at L65) not mentioned in Section 4.2. | **Low** | **Yes** — C++ at [mem_dep_unit.hh:L65](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L65) truncates 64-bit seq_num to 32 bits before hashing. For hardware with `SeqNumWidth ≤ 32`, this is implicit. For wider widths, the upper bits are discarded. | Added **Note** to Section 4.2 documenting the C++ 32-bit truncation, its irrelevance for `SeqNumWidth ≤ 32` (recommended), and the option to use full width for better distribution. |
+| K-MDU-9: `StoreSet::squash()` thread-filtering TODO not documented. C++ at store_set.cc:L309 doesn't filter by thread ID. | **Low** | **Yes** — C++ at [store_set.cc:L309](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L309) has `@todo:Fix to only delete from correct thread`. The HW spec's per-thread StoreSet isolation eliminates this bug. | Added item 7 **SMT thread isolation** to Section 2.9 squash recovery details, documenting the C++ limitation and how the HW spec avoids it by design. |
+| K-MDU-10: `insert()` panic for unknown instruction type not documented. | **Low** | **Yes** — C++ at [mem_dep_unit.cc:L298](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L298) panics for non-load/store/atomic instructions. In hardware, the IQ should never dispatch such instructions to the MemDepUnit. | Added **Unknown instruction type** paragraph to Section 2.1 documenting the C++ panic, the hardware expectation (IQ never sends non-memory instructions), and recommended error handling (no-op + optional error signal). |
+| K-MDU-11: Section 2.1 pseudocode uses HW deviation (`tracked_count` vs `store_entries.size()`) silently. | **Info** | **Yes** — The pseudocode uses `tracked_count` (bounded by `MaxMemDependents`) while C++ uses `store_entries.size()` (unbounded). Section 7.7 documents the deviation but the pseudocode didn't note it inline. | Added inline comment to Section 2.1 pseudocode at the `clearCanIssue()` guard: `// HW deviation: guard clearCanIssue on tracked_count (C++ unconditionally clears; see Section 7.7)`. |
+| K-MDU-12: SSIT tag width for 64-bit address spaces is 52 bits per entry. No tag compression discussion. | **Info** | **Yes** — 52-bit tags are very wide for SRAM. Practical ISAs use fewer virtual address bits. | Added **SSIT tag width concern for 64-bit address spaces** paragraph to Section 7.2 with three mitigation options (shorter PC hash tag, increased SSITSize/assoc, reduced effective AddrWidth) and a 48-bit VA example calculation. |
+
+#### GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `MaxMemDependents = 8` is a magic number without sensitivity analysis | **High** | **Partially** — The StoreSet paper does not provide fan-in distribution data. The value of 8 is an engineering judgment based on the observation that most stores have few in-flight dependents. No simulation data is available to validate this. | Added **`MaxMemDependents` selection rationale** paragraph to Section 4.1 documenting the reasoning (low fan-in observation, LFST design assumption, area trade-off), profiling guidance (use `dependentsOverflow` statistic), and a lower bound recommendation (`MaxMemDependents = 4` for area-constrained designs). |
+| `mdu_squash_done` and `mdu_drain_done` missing from top-level spec | **Medium** | **Yes** — These signals are defined in block spec Section 3.2 but absent from top-level spec Section 3.3.15. The block spec already acknowledges this. | No block spec change needed — the block spec already flags this. The top-level spec should be updated separately. |
+| `isAlwaysReady()` short-circuit check not documented | **Low** | **No** — The MemDepUnit C++ code does not call `isAlwaysReady()`. This check exists in the Scoreboard/PhysRegFile blocks, not the MemDepUnit. The GLM review appears to have confused blocks. | No change needed — the issue does not apply to the MemDepUnit. |
+| `moveToReady()` helper not explicitly named | **Low** | **Already addressed** — The spec's `pushWakeup()` is the hardware equivalent of C++ `moveToReady()`. The mapping is documented in Section 2.11. | No change needed. |
+| `mdu_issue_notify` — MemDepUnit action not specified | **Info** | **Already addressed** — Section 2.6 documents the action: "Notifies the StoreSet predictor so it can update its `storeList` tracking and potentially invalidate the LFST entry." | No change needed. |
+| `pendingWakeups` FIFO buffer depth not specified | **Info** | **Yes** — The spec said "bounded by IQSize" but did not provide a practical depth recommendation. | Updated Section 4.6 with depth analysis: `2 × MDU_WakeupWidth` for typical operation, `IQSize` for worst case. |
+| `MDU_WakeupWidth` parameter not related to `MaxWidth` | **Info** | **Yes** — The spec recommended "2–4" without relating to dispatch width. | Updated Section 6 `MDU_WakeupWidth` description with recommendation `MDU_WakeupWidth ≥ MaxWidth`, practical values for `MaxWidth = 4–8`, and SMT sharing note. |
+| `isDrained()` duplicate check in C++ not documented | **Info** | **Yes** — C++ at [mem_dep_unit.cc:L124-L126](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L124-L126) checks `instsToReplay.empty()` twice. | Added note to Appendix A.1 documenting the C++ duplicate check as a minor bug corrected in the spec. |
+
+#### DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| MDU-L1: `safe_to_issue` signal in `insert()` wakeup priority | **Low** | **Unclear** — The spec does not have a `safe_to_issue` signal. The insert-generated wakeup is already covered by the priority scheme in Section 2.11 (insert wakeups are in the same category as regs-ready wakeups). | No change needed — the issue is unclear and the spec already handles insert wakeup priority. |
+| MDU-L2: SSIT replacement policy for `SSITAssoc > 1` | **Low** | **Yes** — The spec mentioned LRU but did not provide implementation guidance for set-associative SSIT. | Updated Section 7.2 SSIT replacement policy description with pseudo-LRU recommendation for `SSITAssoc > 1` and note that `SSITAssoc = 1` requires no replacement policy. |
+| MDU-L3: `MDU_SquashWidth` default text references `IQSize` | **Low** | **Yes** — The text said "A default of `IQSize` is optimistic" which was confusing since the actual default is 8, not IQSize. | Fixed Section 6 `MDU_SquashWidth` description: changed "A default of `IQSize` is optimistic" to "A value of `IQSize` would enable single-cycle squash but is area-expensive for large IQs". |
+
+#### MM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| storeList implementation choice unresolved — CAM or LFST scan | **Low** | **Yes** — Section 7.2 mentioned both options without a recommendation. | Added **Recommended implementation** to Section 7.2 storeList description recommending CAM over LFST scan, with area analysis and O() complexity comparison. |

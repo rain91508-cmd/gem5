@@ -167,7 +167,7 @@ The default `serializing()` returns `!id.isRenameable()`, so all misc registers 
 
 **Hardware implication:** For `isAlwaysReady() == true` registers, the Scoreboard storage entry exists but is never read or written. A hardware implementation may either (a) include the entry and gate access with the `isAlwaysReady` check (gem5's approach), or (b) exclude these registers from the storage entirely and resolve readiness in the combinational `isAlwaysReady` bypass path. Option (b) saves storage bits but requires the flat-index mapping to account for the gap.
 
-**SRAM savings estimate (option b):** For x86/RISC-V, all misc registers are always-ready — option (b) eliminates the entire MiscReg Scoreboard range (64–256 bits typical). For ARM, only the non-serializing subset of misc registers needs storage; the serializing majority can be omitted. The savings are modest in absolute terms (tens to hundreds of bits out of ~1 Kb total) but may simplify banking and reduce read-port fanout. The primary cost of option (b) is a remapping table from flat index to compressed Scoreboard index, which adds decode logic on both the read and write paths. For configurations where `NumPhysRegs` ≤ 1024, option (a) is simpler and the area savings of option (b) are unlikely to justify the added index translation complexity.
+**SRAM savings estimate (option b) — Not Recommended for typical configurations:** For x86/RISC-V, all misc registers are always-ready — option (b) eliminates the entire MiscReg Scoreboard range (64–256 bits typical). For ARM, only the non-serializing subset of misc registers needs storage; the serializing majority can be omitted. However, the savings are modest in absolute terms (tens to hundreds of bits out of ~1 Kb total) and are outweighed by the cost of a remapping table from flat index to compressed Scoreboard index, which adds decode logic on both the read and write paths (see remapping table analysis below). For configurations where `NumPhysRegs` ≤ 1024, option (a) is simpler and the area savings of option (b) are unlikely to justify the added index translation complexity.
 
 **Remapping table structure (option b):** If option (b) is chosen, the remapping table is a read-only lookup structure that maps each flat physical register index to a compressed Scoreboard index (or a special "always-ready" sentinel). The table has `NumPhysRegs` entries, each `ceil(log2(NumActiveRegs + 1))` bits wide (where `NumActiveRegs` is the number of non-always-ready registers, and the +1 accounts for the sentinel value). For a 4-wide ARM configuration: `NumPhysRegs = 672`, `NumActiveRegs ≈ 608`, so each entry is `ceil(log2(609)) = 10` bits, and the table is `672 × 10 = 6720 bits` — approximately 8× larger than the Scoreboard bits saved (64 bits for MiscReg). This confirms that option (b) is not area-efficient for typical configurations; it is only justified when the always-ready register count is large relative to the total, or when the per-bank port reduction is critical. The table is static (fused at synthesis time based on the target ISA) and can be implemented as a ROM.
 
@@ -238,7 +238,7 @@ These operations target different bits semantically (`unsetReg` = set busy, `set
 | Squash `setReg` vs. Rename `unsetReg` | Squash `setReg` (writes `true`) | Rename `unsetReg` (suppressed, not applied) | Squash rolls back the allocation; the register must be ready |
 | Rename `unsetReg` vs. Writeback `setReg` | Rename `unsetReg` (writes `false`) | Writeback `setReg` (overridden) | New producer's result not yet available; register must be busy |
 
-All three conflicts are resolved by the priority mux in Section 2.5.3 (squash > unset > writeback). The "suppressed" semantics for squash-vs-unset means the `unsetReg` write is never applied to storage — it is eliminated at the priority mux input, avoiding a redundant write toggle.
+All three conflicts are resolved by the priority mux in Section 2.5.3 (squash > unset > writeback). The "suppressed" semantics for squash-vs-unset means the `unsetReg` write is never applied to storage — it is eliminated at the priority mux input, avoiding a redundant write toggle. **Note:** For the squash `setReg` vs. writeback `setReg` conflict, both operations write the same value (`true`), so the outcome is identical regardless of which wins — suppression here is an optimization (avoiding a redundant write toggle from a squashed instruction) rather than a correctness requirement. This contrasts with the other two conflicts where the priority winner determines the correct architectural state.
 
 #### 2.5.3 Arbitration Pseudocode
 
@@ -293,6 +293,10 @@ For configurations with `NumPhysRegs` ≥ 256, banking the Scoreboard by registe
 
 **Grouping rationale:** The five-bank scheme groups register classes by access frequency and size similarity. VecReg and VecElemReg share a bank because they are typically accessed together (vector operations reference both vector registers and vector elements) and their combined size (320–640 bits) is comparable to a single large bank. VecPredReg, MatReg, and CCReg are grouped because they are small (64–160 bits combined) and infrequently accessed — grouping them avoids the overhead of three separate tiny banks. IntReg and FloatReg each receive dedicated banks due to their high access frequency on the Rename critical path. MiscReg is isolated in its own bank because its entries are entirely bypassed for ISAs where all misc registers are serializing (x86, RISC-V), allowing the bank to be power-gated or omitted entirely.
 
+**Dependency on flat-index contiguity:** The banking scheme assumes per-class contiguous flat indices as defined in Section 2.1 — each register class occupies a contiguous range in the flat index space (`PhysRegId::flatIndex()` = `class()*classSize() + idx()`). Bank decode is a simple class-extraction from the flat index. Any hardware deviation in index allocation (e.g., interleaved class assignment) must update the bank decode logic accordingly.
+
+**ISA variation impact:** The five-bank grouping is based on typical ARM/RISC-V configurations. For ISAs with significantly different register class distributions (e.g., x86 with fewer vector register classes, or a future ISA with additional matrix register classes), the grouping may need adjustment. The key principle is: high-frequency classes (IntReg, FloatReg) get dedicated banks; small/infrequent classes are grouped; MiscReg is isolated for bypassability.
+
 ### 2.6.2 Read Port Requirements and Multi-Cycle Query Options
 
 The Rename query requires `MaxRenameWidth × MaxSrcRegs` simultaneous read ports on the Scoreboard. For typical configurations:
@@ -307,11 +311,23 @@ Combined with the 3 write sources (Section 2.5), the total port count exceeds ty
 
 **Option A: Banking by register class (Section 2.6.1).** Each bank receives only the queries targeting its register class. Since a typical instruction's source registers are predominantly from one or two classes (e.g., IntReg + CCReg for ARM conditional ops), the per-bank read port count is substantially lower than the total. A 5-bank scheme reduces per-bank read ports to approximately `MaxRenameWidth × MaxSrcRegs / 5` on average, though the worst-case per-bank port count depends on the ISA's register class distribution.
 
-**Option B: Multi-cycle query.** If the Rename stage can tolerate additional latency, the Scoreboard can be queried over 2+ cycles with fewer read ports per cycle. For example, a 6-wide × 3-src configuration (18 queries) can be serviced by 9 read ports over 2 cycles. This requires Rename to buffer the query results and is only viable if Rename is not on the critical path or if the query can be pipelined. **Latency impact analysis:** Adding 1 cycle of Scoreboard query latency shifts the Rename stage's effective latency from 1 cycle to 2 cycles, which directly increases the branch mispredict penalty by 1 cycle and reduces rename throughput for serializing dependencies. For a typical 4–8 wide O3 pipeline with a 5–7 cycle branch mispredict penalty, this represents a 14–20% penalty increase. The area savings from halved read ports do not justify this performance cost for most configurations. This option is not recommended for the Rename path due to its latency sensitivity.
+**Option B: Multi-cycle query.** If the Rename stage can tolerate additional latency, the Scoreboard can be queried over 2+ cycles with fewer read ports per cycle. For example, a 6-wide × 3-src configuration (18 queries) can be serviced by 9 read ports over 2 cycles. This requires Rename to buffer the query results and is only viable if Rename is not on the critical path or if the query can be pipelined. **Latency impact analysis:** Adding 1 cycle of Scoreboard query latency shifts the Rename stage's effective latency from 1 cycle to 2 cycles, which directly increases the branch mispredict penalty by 1 cycle and reduces rename throughput for serializing dependencies. For a typical 4–8 wide O3 pipeline with a 5–7 cycle branch mispredict penalty, this represents a 14–20% penalty increase. The area savings from halved read ports do not justify this performance cost for most configurations. This option is not recommended for the Rename path due to its latency sensitivity. For narrow configurations (2-wide) with lower branch mispredict penalties, the relative cost is smaller but still negative; for very wide configurations (≥12-wide) where per-bank port counts remain high even with banking, this option may warrant reconsideration as a last resort, but Rename-initiated propagation (Option C) is preferred.
 
 **Option C: Rename-initiated propagation (Section 2.6, option 3).** Eliminates the IQ read port entirely by forwarding readiness bits from Rename to IQ via the instruction bundle. This reduces total read ports to `MaxRenameWidth × MaxSrcRegs` (Rename only).
 
 **Recommendation:** For configurations with `MaxRenameWidth ≤ 8`, banking (Option A) with separate read ports (Section 2.6, option 2) is sufficient — the per-bank port count remains within register file capabilities. Option C can be applied as an additional optimization to eliminate the IQ read port. Multi-cycle querying (Option B) is not recommended for the Rename path due to its latency sensitivity.
+
+**Per-bank worst-case read port counts:** The following table shows worst-case per-bank read port counts for representative ISA configurations. "Worst case" assumes all source registers of all renamed/dispatched instructions target the same bank in a single cycle. For ISAs where most source registers are IntReg (e.g., RISC-V integer-only code), the IntReg bank sees the highest load.
+
+| Bank | Register Class | 4-wide ARM (Rename+IQ) | 8-wide RISC-V (Rename+IQ) | Worst-Case Scenario |
+|------|---------------|----------------------|--------------------------|---------------------|
+| 0 | IntReg | 8+8=16 | 16+16=32 | Integer-heavy code |
+| 1 | FloatReg | 4+4=8 | 8+8=16 | FP-intensive loops |
+| 2 | VecReg+VecElemReg | 6+6=12 | 12+12=24 | Vector kernels |
+| 3 | VecPred+Mat+CCReg | 4+4=8 | 8+8=16 | ARM conditional ops |
+| 4 | MiscReg | 2+2=4 | 4+4=8 | System reg access |
+
+The IntReg bank is the bottleneck — for 8-wide RISC-V, it requires 32 read ports in the worst case, which exceeds practical register file capabilities. For such configurations, Option C (Rename-initiated propagation, eliminating the IQ read port) reduces the IntReg bank to 16 Rename-only read ports, which is feasible with a multi-ported register file.
 
 ### 2.7 Reset and Initialization
 
@@ -337,7 +353,7 @@ if sb_reset_valid:
 
 **Timing:** Reset takes one cycle. All Scoreboard queries and writes are ignored during the reset cycle. Normal operation resumes the cycle after `sb_reset_valid` is deasserted.
 
-**Drain requirement:** Before asserting `sb_reset_valid`, the pipeline must be fully drained — all in-flight instructions must have completed writeback or been squashed. This ensures that no pending `setReg` or `unsetReg` writes are lost during the reset. In gem5, the Scoreboard is only initialized at construction (before any instructions issue), so there is no runtime reset path; the hardware reset protocol must enforce the drain requirement explicitly.
+**Drain requirement:** Before asserting `sb_reset_valid`, the pipeline must be fully drained — all in-flight instructions must have completed writeback or been squashed. This ensures that no pending `setReg` or `unsetReg` writes are lost during the reset. In gem5, the Scoreboard is only initialized at construction (before any instructions issue), so there is no runtime reset path; the hardware reset protocol must enforce the drain requirement explicitly. The drain handshake protocol is defined in the CPU control block spec — the commit stage signals `pipeline_drained` when all in-flight instructions have retired or been squashed, and only then may `sb_reset_valid` be asserted. The Scoreboard does not generate its own drain acknowledgment; it relies on the CPU-wide drain coordination.
 
 **Source:** gem5 initializes the Scoreboard to all-`true` at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). The hardware reset protocol replicates this behavior.
 
@@ -380,6 +396,10 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 ## 3. Interface Signal Bundles
 
+> **Signal width convention:** All signal widths in this section are vectorized per pipeline width (e.g., `MaxRenameWidth × MaxSrcRegs`). The top-level architecture spec shows per-slot scalar widths (e.g., Width=1 for valid signals, `PhysRegIdWidth` for index signals) to describe per-signal semantics; the vectorized widths here represent the full bundle. Each vector element corresponds to one instruction×operand slot.
+
+> **Cross-block observations:** See [cross_block_observations.md](reviews/review_ds/cross_block_observations.md) for inter-block issues. Scoreboard-relevant items: X-12 (signal width convention — block specs use vectorized, top-level should adopt or note), X-13 (top-level spec missing signals including `sb_reset_valid`), X-14 (ROB-Scoreboard interaction during squash recovery — see Rename block spec Section 3.5.4), X-15 (IQ wakeup vs. Scoreboard update ordering — see Section 3.6 of this spec).
+
 ### 3.1 Rename → Scoreboard (unset — mark busy at allocation)
 
 > **Top-level spec reference:** Section 3.3.3, "Rename → Scoreboard (set busy)" in [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md). Also referenced from the Rename block spec (Section 3.5.1).
@@ -421,7 +441,7 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 
 **Source:** [scoreboard.hh:L112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) (`setReg`). Called during `Rename::doSquash()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) to restore readiness for all squashed registers. See Section 2.2.4 for the per-class effect of squash recovery `setReg` and the register readiness lifecycle.
 
-**Hardware optimization — omit squash recovery setReg for renameable registers:** In gem5, `scoreboard->setReg(hb_it->newPhysReg)` is called unconditionally for all squashed registers ([rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)). For renameable registers, this write is redundant (the register is unreachable until recycled) and wastes write-port bandwidth. A hardware implementation should filter `sq_sb_set_req_valid` to assert only for registers where `!isAlwaysReady() && !isRenameable()` (i.e., non-serializing fixed-mapping registers). This eliminates the majority of squash recovery writes — for ISAs with few or no non-serializing misc registers (x86, RISC-V), it eliminates them entirely. **The filter must be applied at the producer (Rename side)** — Rename should only assert `sq_sb_set_req_valid` for registers that pass the filter check, rather than asserting all signals and having the Scoreboard ignore the filtered ones. This avoids unnecessary signal toggling on the Rename→Scoreboard interface and reduces the write-port arbiter's input fan-in. The filter can be implemented as a simple combinational check on the register class before asserting the write port.
+**Hardware optimization — omit squash recovery setReg for renameable registers:** In gem5, `scoreboard->setReg(hb_it->newPhysReg)` is called unconditionally for all squashed registers ([rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)). For renameable registers, this write is redundant (the register is unreachable until recycled) and wastes write-port bandwidth. A hardware implementation should filter `sq_sb_set_req_valid` to assert only for **non-serializing fixed-mapping registers** (i.e., registers where `!isAlwaysReady() && !isRenameable()` — the only class that requires squash recovery `setReg` to restore readiness). This eliminates the majority of squash recovery writes — for ISAs with few or no non-serializing misc registers (x86, RISC-V), it eliminates them entirely. **The filter must be applied at the producer (Rename side)** — Rename should only assert `sq_sb_set_req_valid` for registers that pass the filter check, rather than asserting all signals and having the Scoreboard ignore the filtered ones. This avoids unnecessary signal toggling on the Rename→Scoreboard interface and reduces the write-port arbiter's input fan-in. The filter can be implemented as a simple combinational check on the register class before asserting the write port.
 
 **Filtering savings estimate:** For a 4-wide ARM configuration with `SquashWidth × MaxDestRegs = 8` slots per squash, the filter reduces squash recovery writes from 8 slots to approximately 0–2 slots (only non-serializing misc registers remain; the vast majority of squashed registers are renameable). For x86/RISC-V configurations where all misc registers are serializing, the filter eliminates squash recovery writes entirely. This significantly reduces write-port arbiter input fan-in and signal toggling on the Rename→Scoreboard interface during squash recovery.
 
@@ -476,6 +496,18 @@ The IQ maintains an internal `regScoreboard` ([inst_queue.hh:533](file:///home/c
    - **Second:** `isAlwaysReady()` check at [inst_queue.cc:1473](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1473) — if the source register is always-ready, the dependency check is skipped (the register is always available). This mirrors the main Scoreboard's `getReg()` short-circuit.
    - **Third:** `regScoreboard[src_flat]` — the IQ shadow, read at [inst_queue.cc:1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1475). If the source was not ready at rename time but became ready in flight (writeback occurred between rename and dispatch), the IQ shadow's `true` value catches this and marks the source ready. If the IQ shadow is still `false` (not yet written back), the instruction is added to the dependency graph.
 
+   **Decision tree pseudocode:**
+   ```
+   if _readySrcIdx[src_idx]:           // Step 1: ready at rename time
+       mark source ready; done
+   elif isAlwaysReady(src_reg):        // Step 2: always-ready bypass
+       mark source ready; done
+   elif regScoreboard[src_flat]:       // Step 3: became ready in flight
+       mark source ready; done
+   else:                               // Not ready — add to dependency graph
+       add instruction to producer's dependent list
+   ```
+
    The all-`false` reset state of the IQ shadow is safe because: any source that was ready at rename time is already captured by `_readySrcIdx` (first check), so the IQ shadow's `false` value for that register is never consulted. Any source that was not ready at rename time will have its IQ shadow entry set to `true` by `wakeDependents()` when the producer completes — the `false` reset state is the correct initial value for these registers.
 
 3. **Writeback (`wakeDependents`):** Checks `isAlwaysReady()` first at [inst_queue.cc:1120](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1120) — if true, the register is skipped (mirroring the main Scoreboard's `setReg` short-circuit). Otherwise, sets `regScoreboard[dest_flat] ← true` ([inst_queue.cc:1168](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1168)). This transitions the IQ shadow from `false` to `true`, matching the main Scoreboard's `setReg` in the same cycle.
@@ -497,7 +529,7 @@ The IQ shadow is a **write-through** copy: it is cleared on dispatch and set on 
 
 **Source:** [iew.cc:1380](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1380) (`writebackInsts`). The `wb_sb_set_req_valid` signal is suppressed when `pinned_writes_remaining > 0` or when writeback preconditions are not met. The pinned-writes gating and precondition checks are performed entirely within the IEW writeback logic before asserting `wb_sb_set_req_valid`; the Scoreboard does not need to read the pinned-writes counter.
 
-**Note on `wb_sb_set_pinned_writes_remaining`:** The pinned-writes remaining counter is internal to the IEW writeback logic. It is **not** part of the Scoreboard interface — the Scoreboard only receives the gated `wb_sb_set_req_valid` signal. The counter width and decrement logic are defined in the IEW block spec (see IEW Block Spec, Section 2.4 — Pinned-Writes Gating).
+**Note on pinned-writes counter:** The pinned-writes remaining counter (`numPinnedWritesToComplete` in the C++ code — [rename_map.hh:211-215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215)) is internal to the IEW writeback logic. It is **not** part of the Scoreboard interface — the Scoreboard only receives the gated `wb_sb_set_req_valid` signal. The counter width and decrement logic are defined in the IEW block spec (see IEW Block Spec, Section 2.4 — Pinned-Writes Gating).
 
 ### 3.8 CPU Control → Scoreboard (reset)
 
@@ -536,6 +568,8 @@ All `setReg` / `unsetReg` operations take effect at the end of the cycle. The st
 
 **Write port latency:** One cycle from write assertion to cross-stage read visibility. Same-stage forwarding (e.g., squash recovery write visible to subsequent Rename read within the same cycle) requires a separate bypass path — see Section 4.4.
 
+**Signal assertion vs. storage update:** The top-level architecture spec's timing table (Section 5) classifies some write signals (e.g., WB→Scoreboard) as "Combinational (same-cycle)," referring to when the signal is **asserted** by the producer stage (IEW asserts `wb_sb_set_req_valid` combinationally within its writeback logic). This block spec classifies the same writes as "Registered (end-of-cycle)," referring to when the write **takes effect in the Scoreboard's storage**. Both classifications are correct — they describe different points in the signal path. The signal is asserted combinationally by the producer and latched into the Scoreboard's storage at the end of the cycle.
+
 ### 4.3 Write-Port Arbitration Timing
 
 The three write sources operate in the following relative timing:
@@ -565,6 +599,16 @@ sb_rename_query_ready[i] = isAlwaysReady(sb_rename_query_phys_reg[i]) || regScor
 ```
 
 The bypass is only needed on the Rename read path — the IQ read path does not require same-cycle bypass because squash recovery and IQ dispatch do not occur in the same pipeline stage within the same cycle.
+
+**Bypass CAM cost:** The `sq_bypass_hit` logic requires comparing each squash recovery write address against each Rename query address — `SquashWidth × MaxDestRegs × MaxRenameWidth × MaxSrcRegs` comparators, each `PhysRegIdWidth` bits wide. Representative costs:
+
+| Configuration | Squash Slots | Rename Query Slots | Comparators | Comparator Width | Total Comparator Bits |
+|---------------|-------------|-------------------|-------------|-----------------|----------------------|
+| 4-wide ARM | 8 | 12 | 96 | 10 bits | 960 |
+| 6-wide ARM | 12 | 18 | 216 | 10 bits | 2160 |
+| 8-wide RISC-V | 16 | 24 | 384 | 10 bits | 3840 |
+
+This is a non-trivial amount of combinational logic on the critical Rename→Scoreboard path. However, in practice, squash recovery and normal rename rarely target the same register in the same cycle — the bypass hit rate is very low. A timing-optimized implementation may use a smaller associative structure (e.g., a `SquashWidth × MaxDestRegs`-entry CAM that broadcasts hits to all query slots) rather than a full cross-product comparator array.
 
 ### 4.5 Complete Write→Read Timing Example
 
@@ -644,12 +688,12 @@ In the squash case, the Scoreboard entry for p12 is restored to `ready` in the s
 | `SquashWidth` | integer | Number of instructions that can be squashed per cycle | 1–8 |
 | `MaxSrcRegs` | integer | Maximum number of source registers per instruction | 3–4 (ISA-dependent) |
 | `MaxDestRegs` | integer | Maximum number of destination registers per instruction | 2–4 (ISA-dependent; includes pinned destinations) |
-| `MaxPinnedWrites` | integer | Maximum number of pinned writes per instruction (determines pinned-writes counter width within IEW) | ISA-dependent; typically 2–4 for ARM multi-register ops |
+| `MaxPinnedWrites` | integer | Maximum number of pinned writes per instruction (determines pinned-writes counter width within IEW). Corresponds to `numPinnedWritesToComplete` in [rename_map.hh:211-215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215). | ISA-dependent; typically 2–4 for ARM multi-register ops |
 | `NumRenameReadPorts` | integer | Number of simultaneous Scoreboard read ports for Rename queries | 1 (minimum) to `MaxRenameWidth` |
 | `NumIQReadPorts` | integer | Number of simultaneous Scoreboard read ports for IQ queries | 1 (minimum) to `MaxDispatchWidth` |
 | `NumWritePorts` | integer | Number of write ports after arbitration (typically 1 with priority mux, or 2–3 if banked) | 1–3 |
 
-**Storage size:** `NumPhysRegs` bits ≈ 32–64 bytes for typical configurations. Negligible area cost — the Scoreboard is one of the smallest structures in the O3 pipeline.
+**Storage size:** `NumPhysRegs` bits ≈ 32–64 bytes for typical configurations. Negligible area cost — the Scoreboard is one of the smallest structures in the O3 pipeline. For per-class sizing details including `isAlwaysReady()` status and active bit counts, see the concrete numerical example below and the per-class behavior table in Section 2.3.
 
 **Concrete numerical example (4-wide ARM configuration):**
 
@@ -700,9 +744,10 @@ For ISAs where all misc registers are serializing (x86, RISC-V), the MiscReg Sco
 
 | gem5 Call | gem5 Source | This Spec's Signal | Producer | Consumer |
 |-----------|-----------|-------------------|----------|----------|
-| `scoreboard->setReg(phys_reg)` | [scoreboard.hh:112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` (writeback) or `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` (squash) | IEW Writeback / Rename | Scoreboard |
-| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid[MaxRenameWidth × MaxDestRegs]` | Rename | Scoreboard |
-| `scoreboard->getReg(phys_reg)` | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` (Rename) or `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` (IQ) | Scoreboard | Rename / IQ |
+| `scoreboard->setReg(phys_reg)` | [scoreboard.hh:112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112) | `wb_sb_set_req_valid[wbWidth × MaxDestRegs]` + `wb_sb_set_phys_reg` (writeback) or `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` + `sq_sb_set_phys_reg` (squash) | IEW Writeback / Rename | Scoreboard |
+| `scoreboard->unsetReg(phys_reg)` | [scoreboard.hh:132](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L132) | `sb_unset_req_valid[MaxRenameWidth × MaxDestRegs]` + `sb_unset_phys_reg` | Rename | Scoreboard |
+| `scoreboard->getReg(phys_reg)` (Rename) | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | Request: `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` + `sb_rename_query_phys_reg`; Response: `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Scoreboard (response) | Rename (response) |
+| `scoreboard->getReg(phys_reg)` (IQ) | [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95) | Request: `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` + `sb_query_phys_reg`; Response: `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` | Scoreboard (response) | IQ (response) |
 
 ---
 
@@ -835,3 +880,30 @@ This section documents the resolution of review issues raised during the DS, GLM
 | Squash recovery filtering savings not quantified | GLM | Low | **Yes** | Added filtering savings estimate in Section 3.4: for 4-wide ARM, filter reduces squash recovery writes from 8 slots to ~0–2; for x86/RISC-V, eliminates them entirely. |
 | MM review claims writeback > unsetReg priority (Section 17.3.3) | MM | — | **No** | The MM review's write-port priority order is incorrect. The block spec correctly specifies unsetReg > writeback (priority 2 > 3). If writeback had higher priority, a register being both written back and re-allocated in the same cycle would incorrectly remain "ready" despite the new producer not having produced its result. The C++ code's implicit ordering (rename before writeback within a tick) and the block spec's rationale (Section 2.5.2) confirm unsetReg must win. No change needed. |
 | MM review claims squash recovery latency is 2 cycles (Section 17.3.4) | MM | — | **No** | The MM review's squash recovery latency is incorrect. The C++ code shows same-cycle execution: `Rename::doSquash()` calls `scoreboard->setReg()` at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976) before `Rename::renameSrcRegs()` calls `scoreboard->getReg()` at [rename.cc:1099](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099) within the same tick. The block spec correctly documents this as same-cycle with a bypass path (Section 4.4). No change needed. |
+
+### 8.8 Fifth-Round Review Issues (DS, GLM, Kimi, MM)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Option (b) SRAM savings estimate could mislead — no "Not Recommended" label | DS SB-4, K-SB-3, MM SB-4 | Low | **Yes** | Added "Not Recommended for typical configurations" label to the option (b) heading in Section 2.3. Restructured the paragraph to lead with the conclusion (savings are outweighed by remapping table cost) rather than listing savings first. The C++ code uses option (a) (include all entries with `isAlwaysReady` gating). |
+| Banking scheme assumes flat-index contiguity without explicit dependency note | DS SB-5, K-SB-4, MM SB-5 | Low | **Yes** | Added "Dependency on flat-index contiguity" paragraph in Section 2.6.1 noting that banking relies on per-class contiguous flat indices from `PhysRegId::flatIndex()`, and that any hardware deviation in index allocation must update bank decode logic. |
+| `addToDependents` three-level readiness check complex — needs decision tree | DS SB-6, K-SB-5, MM SB-6 | Low | **Yes** | Added decision tree pseudocode in Section 3.6.1 showing the three-step readiness check: `_readySrcIdx` → `isAlwaysReady()` → `regScoreboard[src_flat]` → dependency. Matches C++ code at [inst_queue.cc:1473-1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1473). |
+| Squash recovery filter description is double-negative heavy | DS SB-7, K-SB-6, MM SB-7 | Info | **Yes** | Restructured Section 3.4 filter description to lead with "non-serializing fixed-mapping registers" as the primary description, with the logical expression `!isAlwaysReady() && !isRenameable()` in parentheses as an implementation note. |
+| `wb_sb_set_pinned_writes_remaining` signal name ambiguous — implies Scoreboard interface signal | GLM Issue 1 | Medium | **Yes** | Renamed the Section 3.7 note from `wb_sb_set_pinned_writes_remaining` to "pinned-writes counter" with the C++ field name `numPinnedWritesToComplete` and source reference. The old signal name used the `wb_sb_set_` prefix which incorrectly implied it was a Scoreboard interface signal. |
+| Per-bank worst-case read port counts not quantified | GLM Issue 2 | Medium | **Yes** | Added per-bank worst-case read port count table in Section 2.6.2 for 4-wide ARM and 8-wide RISC-V configurations. Identified IntReg bank as the bottleneck (32 ports for 8-wide RISC-V), and recommended Option C for such configurations. |
+| Same-cycle bypass CAM cost not quantified | GLM Issue 1 (5th round) | Medium | **Yes** | Added bypass CAM cost table in Section 4.4 showing comparator counts for 4-wide ARM (96), 6-wide ARM (216), and 8-wide RISC-V (384). Noted that a broadcast CAM structure can reduce the cross-product comparator array. |
+| Squash vs. writeback suppression is optimization, not correctness | GLM Issue 3 | Low | **Yes** | Added clarification note in Section 2.5.2 that for the squash `setReg` vs. writeback `setReg` conflict, both write the same value (`true`), so suppression is an optimization rather than a correctness requirement. This contrasts with the other two conflicts where priority determines the correct architectural state. |
+| Reset drain handshake protocol not specified | GLM Issue 4 | Low | **Yes** | Added drain handshake protocol description in Section 2.7.2: the commit stage signals `pipeline_drained`, and only then may `sb_reset_valid` be asserted. The Scoreboard does not generate its own drain acknowledgment; it relies on CPU-wide drain coordination. |
+| Top-level spec timing table ambiguity for WB→Scoreboard | GLM Issue 5 | Low | **Yes** | Added "Signal assertion vs. storage update" clarification in Section 4.2 explaining that the top-level spec's "Combinational (same-cycle)" refers to signal assertion by the producer, while the block spec's "Registered (end-of-cycle)" refers to storage update in the Scoreboard. Both are correct — they describe different points in the signal path. |
+| Top-level spec signal widths underspecified (scalar vs. vectorized) | DS SB-1, K-SB-2, MM SB-1, X-12 | Low | **Yes** | Added signal width convention note at the top of Section 3 explaining the relationship between top-level scalar widths (per-slot semantics) and block-level vectorized widths (full bundle). Cross-referenced cross-block observation X-12. |
+| `sb_reset_valid` missing from top-level spec | DS SB-3, K-SB-1, MM SB-3, X-13 | Medium | **Already flagged** | The block spec already flags this gap in Section 3.8. Added cross-reference to cross-block observation X-13 in the new Section 3 header note. This is a top-level spec issue. |
+| Per-class tables have minor redundancy between Section 2.3 and Section 5 | K-SB-7 | Info | **Yes** | Added cross-reference in Section 5 storage size paragraph pointing to the per-class behavior table in Section 2.3 and the concrete numerical example in Section 5. |
+| Function call mapping table lacks consumer annotations and full signal pairs | K-SB-8, DS SB-2 | Info | **Yes** | Expanded Section 6 mapping table: split `getReg` into separate Rename and IQ rows with full request+response signal pairs; added `sb_unset_phys_reg`, `wb_sb_set_phys_reg`, and `sq_sb_set_phys_reg` to the `setReg`/`unsetReg` rows. |
+| `MaxPinnedWrites` parameter missing C++ reference | GLM Issue 9 | Info | **Yes** | Added C++ reference to `numPinnedWritesToComplete` in [rename_map.hh:211-215](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L211-L215) in the Section 5 design parameters table. |
+| Banking scheme sensitivity to ISA variation not analyzed | GLM Issue 3 | Low | **Yes** | Added "ISA variation impact" paragraph in Section 2.6.1 noting that the five-bank grouping is based on typical ARM/RISC-V and may need adjustment for ISAs with different register class distributions. |
+| Multi-cycle query dismissal too specific to 4–8 wide | GLM Issue 4 | Low | **Yes** | Added nuance in Section 2.6.2 Option B: for narrow (2-wide) configs the relative cost is smaller but still negative; for very wide (≥12-wide) configs where banking alone is insufficient, Option C is preferred over multi-cycle query. |
+| Cross-block observations X-14, X-15 not referenced in block spec | Cross-block | Info | **Yes** | Added cross-block observations note at the top of Section 3 referencing X-12, X-13, X-14, X-15 with brief descriptions and cross-references to relevant spec sections. |
+| IQ→Scoreboard signal naming inconsistency in mapping table | DS SB-2, MM SB-2 | Info | **No** | The mapping table correctly uses `sb_rename_query_*` for Rename and `sb_query_*` for IQ — these are different interfaces with different naming conventions, which is intentional. The table now includes full signal pairs for both paths (fixed via K-SB-8 resolution above). No naming inconsistency exists. |
+| Multi-ISA `is_always_ready` LUT not addressed | GLM Issue 7 | Info | **No** | The spec recommends a synthesis-time ROM (Section 7.4, Option 1) which is ISA-specific by design. For multi-ISA or runtime-configurable designs, the LUT would need to be a RAM loaded at context-switch time — this is a system-level design decision outside the scope of this block spec. The current recommendation is correct for single-ISA hardware. |
+| `unblock()`/`block()` methods in IQ | GLM Issue 14 | Info | **No** | These are IQ-internal methods that do not interact with the Scoreboard. The Scoreboard is only queried at dispatch time; after dispatch, the IQ manages readiness through its own shadow and `wakeDependents()`. Not relevant to the Scoreboard block spec. |
+| 7nm read-port fanout formula | GLM Issue 8 | Info | **No** | Providing a technology-node-specific formula is outside the scope of a microarchitecture spec. The existing qualifier ("this range assumes a 7nm-class process and may vary significantly") is sufficient. Physical design teams should derive exact numbers from their technology library. |

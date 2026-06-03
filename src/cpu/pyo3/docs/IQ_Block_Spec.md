@@ -8,7 +8,7 @@ The Instruction Queue (IQ) sits between the Dispatch (within IEW) and Execute st
 
 1. **Dependency tracking** — Maintain a producer-consumer dependency graph keyed by physical register. When a producer completes, the IQ walks the graph to wake all dependents.
 2. **Wakeup and select scheduling** — Age-ordered priority queues per operation class. Each cycle, the IQ selects the globally oldest ready instruction(s) subject to FU availability and issue-width constraints.
-3. **IQ-internal regScoreboard** — A write-through shadow of the main Scoreboard, maintained locally so that dispatch-time source-operand readiness checks and writeback-time wakeup both operate without external Scoreboard reads on the critical path.
+3. **IQ-internal regScoreboard** — A separate structure from the main Scoreboard that receives the same update events, maintained locally so that dispatch-time source-operand readiness checks and writeback-time wakeup both operate without external Scoreboard reads on the critical path.
 4. **Non-speculative / barrier scheduling** — Certain instructions (e.g., fences, system operations) must not issue until explicitly released by Commit via `iq_non_spec_seqnum`. Barriers additionally insert into the MemDepUnit. When a barrier completes execution, the MemDepUnit is notified, which releases dependent memory instructions.
 5. **Memory replay coordination** — Four distinct replay paths (reschedule, replay, retry, block) for memory instructions that encounter TLB misses, cache misses, or cache blocking.
 6. **FU allocation** — Request functional units from the FUPool, track pipelined vs. non-pipelined occupancy, and free units on completion.
@@ -31,7 +31,7 @@ The IQ receives dispatched instructions via the `iq_insert_valid[MaxWidth]` / `i
 | `00` | Normal speculative | Full insert: `addToDependents` + `addToProducers` + memory-dependency or `addIfReady` |
 | `01` | Non-speculative | Skip `addToDependents`, skip `addIfReady`; add to `nonSpecInsts` map; wait for `iq_non_spec_seqnum` |
 | `10` | Barrier | Same as non-spec (`01`) + `memDepUnit.insertBarrier()` |
-| `11` | Reserved | — |
+| `11` | Reserved | **Fatal error.** Hardware must treat this encoding as an invalid qualifier and assert a fatal error. It must not be silently treated as any other qualifier. |
 
 #### 2.1.1 Normal Insertion (qualifier = `00`)
 
@@ -62,8 +62,12 @@ Barriers are always non-speculative. The 2-bit encoding (`10`) encodes this rela
 
 After all dependencies are checked, if `inst->readyToIssue()` (all source registers ready and `canIssue` flag set):
 
+**`readyToIssue()` predicate:**
+- **Non-memory instructions:** `can_issue && all(src_ready[])` — all source register ready bits are set and the `can_issue` flag is asserted.
+- **Memory instructions:** `can_issue && all(src_ready[]) && mem_deps_ready` — in addition to source readiness, the MemDepUnit must have asserted `mdu_wakeup_valid` for this instruction, setting the `mem_deps_ready` bit.
+
 - **Non-memory instructions**: Push onto `readyInsts[op_class]` priority queue. Update the global age-ordered `listOrder` if this instruction is older than the current head of its op-class queue.
-- **Memory instructions**: Notify the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction becomes eligible for select. See the MemDepUnit block spec Section 2.4 for details. This means memory instructions whose registers become ready at dispatch are eligible for select in cycle N+1 (after MemDepUnit wakeup), not cycle N — a 1-cycle latency penalty compared to non-memory instructions that are eligible for select in the same cycle their registers become ready.
+- **Memory instructions**: Notify the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction becomes eligible for select. See the MemDepUnit block spec Section 2.4 for details. This means memory instructions whose registers become ready at dispatch receive the MemDepUnit wakeup in cycle N+1 and are select-eligible in cycle N+2 (for `IQ_WAKE_SELECT_CYCLES = 1`), not cycle N — a 2-cycle latency penalty compared to non-memory instructions that are eligible for select in the same cycle their registers become ready. The "cycle N+1" refers to when the wakeup arrives at the IQ, not when the instruction is select-eligible.
 
 #### 2.1.5 `recordProducer(inst)`
 
@@ -102,6 +106,8 @@ In hardware, this maps to:
 
 2. **Consumer pool** — A fixed-size SRAM of `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` entries. Each entry stores: `{valid, consumer_seqnum, next_ptr}`. The `next_ptr` links consumers into a per-register chain. A free-list allocator manages consumer pool entries. At insert time (`addToDependents`), a free entry is allocated from the pool and linked into the chain for the source register. At wakeup time (`wakeDependents`), entries are popped from the chain and returned to the free list. At squash time, entries are removed from the chain by walking the list and matching the squashed instruction's sequence number.
 
+   **Free-list allocator implementation:** A LIFO stack is recommended for the consumer pool free-list. The stack depth equals `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE`, with each entry storing a `log2(IQ_DEP_GRAPH_CONSUMER_POOL_SIZE)`-bit index. The LIFO stack provides O(1) allocate and deallocate with minimal hardware (a stack pointer register + SRAM for the stack body). Fragmentation is not a concern because all consumer pool entries are identical in size — a freed entry is interchangeable with any other. The stack pointer wraps on overflow/underflow; overflow triggers the broadcast-wakeup fallback (Section 2.2). An alternative is a bitmap + priority encoder (avoids any fragmentation concern but has higher area due to the wide OR-reduction tree); for typical configurations the LIFO stack is simpler and sufficient.
+
 3. **Wakeup CAM** — The consumer pool entries' `consumer_seqnum` fields are compared against the completing producer's destination register(s) during wakeup. However, since the dependency graph is indexed by physical register (not by instruction), the wakeup does not require a full CAM scan — it directly accesses the consumer chain at the producer's destination register index. This is an SRAM lookup, not a CAM match, which is a key advantage of the dependency graph structure over a flat CAM-based wakeup.
 
 This structure avoids the O(IQSize) CAM scan per wakeup that a flat instruction-entry CAM would require, replacing it with an O(consumers_per_register) linked-list traversal that is typically much shorter.
@@ -118,6 +124,8 @@ The C++ implementation uses dynamic memory allocation (`new DepEntry` at [dep_gr
 2. The instruction may become eligible for `addIfReady()` prematurely (before the producer completes). To prevent incorrect execution, the IQ maintains a **broadcast-wakeup pending flag** per IQ entry. When set, the instruction is held in the ready queue but gated from issue.
 3. When any producer completes writeback, the IQ performs a **broadcast wakeup scan**: all entries with the broadcast-wakeup pending flag set are checked against the completing producer's destination registers. If a match is found, the pending flag is cleared for that source register. When all pending flags are cleared, the instruction is eligible for issue.
 4. The broadcast-wakeup scan is O(IQSize) per writeback, which is acceptable as a fallback path because consumer pool overflow is expected to be rare (the pool is sized for the common case).
+
+**Broadcast-wakeup scan implementation:** For `IQSize ≤ 128`, a combinational parallel compare is recommended — all IQ entries' source register tags are compared against the completing producer's destination register(s) in a single cycle. This is feasible within typical cycle-time budgets for moderate IQ sizes. For larger IQs (`IQSize > 128`), a multi-cycle sequential scan is recommended, controlled by the design parameter `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` (default 1). In multi-cycle mode, the scan processes `IQSize / IQ_BROADCAST_WAKEUP_SCAN_CYCLES` entries per cycle, and the `broadcast_wakeup_pending` flags are cleared incrementally. The instruction remains gated from issue until all its pending flags are resolved. The scan is triggered only when `broadcast_wakeup_pending` is set for at least one entry, so the power cost is zero in the common (no-overflow) case.
 
 **Sizing guidance to avoid overflow:** The consumer pool should be sized to `IQSize × MaxSrcRegs` (every IQ entry consuming all source registers). In practice, the average number of unresolved dependencies per instruction is much lower. A hardware implementation may choose a smaller pool (e.g., `IQSize × 4`) to save area, accepting occasional broadcast-wakeup fallback. The `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` parameter allows this trade-off.
 
@@ -176,7 +184,7 @@ Wakeup is triggered by the `iq_wakeup_valid[MaxWidth]` / `iq_wakeup_inst[MaxWidt
 2. If the instruction is a read barrier or write barrier (non-memory-reference barrier): notify `memDepUnit[tid].completeInst(inst)`. This releases any memory instructions that were waiting for the barrier to complete, allowing them to become ready for scheduling through the MemDepUnit's `addReadyMemInst()` callback.
 3. For each destination physical register of the completed instruction:
    a. Skip if `isAlwaysReady()` (fixed-mapping registers).
-   b. Decrement pinned-write counter; skip if pinned writes remain.
+   b. Decrement pinned-write counter; skip if pinned writes remain. **Pinned registers** are an ISA-specific feature (primarily ARM SVE) where a physical register is "pinned" to a producer until a configurable number of writes have completed. The `numPinnedWritesToComplete()` counter is decremented each time a writeback occurs for the register; the register is not marked ready until the counter reaches zero. This prevents premature wakeup of consumers that depend on the final value of a multi-write register. See [inst_queue.cc:1127-1135](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1127) for the C++ implementation.
    c. **CAM match**: Walk the consumer chain in the dependency graph at `dest_reg->flatIndex()` via `dependGraph.pop()`. For each consumer: call `markSrcRegReady()` (sets the appropriate source-ready bit) and call `addIfReady()` to potentially enqueue the consumer into the ready priority queue.
    d. After draining all consumers: `dependGraph.clearInst(dest_reg->flatIndex())` (clear head node).
    e. Set `regScoreboard[dest_reg->flatIndex()] = true`.
@@ -241,7 +249,7 @@ The select logic picks the oldest ready instruction(s) per operation class, subj
       - `NoNeedFU` (e.g., NOP): proceed without FU.
       - `NoCapableFU`: no FU in the pool provides this operation class. The instruction is **still issued** (placed into `instsToExecute`) with latency 1 and `setNoCapableFU()` is called on it. Since no FU was actually allocated (`idx < 0`), `freeUnitNextCycle` is **not** called — there is no FU to free. If the instruction is later squashed before reaching Commit, no harm results. If it reaches Commit without being squashed, Commit will treat this as a fatal error (unsupported instruction). This allows speculative execution past unsupported instructions that may be on a wrong-path.
 
-        **NoCapableFU dependency graph interaction:** A `NoCapableFU` instruction's destination registers were marked busy in `addToProducers()` at insert time, and `regScoreboard[dest_reg]` was set to `false`. Since no FU can execute the instruction, `wakeDependents()` will never be called for it, and its destination registers remain busy indefinitely. This is correct because: (1) `NoCapableFU` instructions are expected to be on the wrong path and will be squashed; (2) keeping destination registers busy prevents dependent instructions from issuing with stale data; (3) squash cleanup (Section 2.11) properly clears the dependency graph head nodes for the squashed instruction's destination registers, releasing the `DynInstPtr` and allowing the physical registers to be reclaimed by Rename. If a `NoCapableFU` instruction is NOT squashed (correct path), the destination registers remain permanently busy and dependent instructions are permanently blocked — but this is a fatal error condition (unsupported instruction reaching Commit), so the system is already in an unrecoverable state.
+        **NoCapableFU dependency graph interaction:** A `NoCapableFU` instruction's destination registers were marked busy in `addToProducers()` at insert time, and `regScoreboard[dest_reg]` was set to `false`. Since no FU can execute the instruction, `wakeDependents()` will never be called for it, and its destination registers remain busy indefinitely. This is correct because: (1) `NoCapableFU` instructions are expected to be on the wrong path and will be squashed; (2) keeping destination registers busy prevents dependent instructions from issuing with stale data; (3) squash cleanup (Section 2.11) properly clears the dependency graph head nodes for the squashed instruction's destination registers, releasing the `DynInstPtr` and allowing the physical registers to be reclaimed by Rename. **Fatal error if not squashed:** If a `NoCapableFU` instruction is NOT squashed (correct path), the destination registers remain permanently busy and dependent instructions are permanently blocked — but this is a fatal error condition (unsupported instruction reaching Commit), so the system is already in an unrecoverable state. A `NoCapableFU` instruction reaching Commit is architecturally undefined; the hardware should treat this as a fatal trap.
       - `NoFreeFU`: all FUs of this class are busy; skip this instruction (try next in round-robin).
       - Valid `fu_idx`: FU allocated.
    d. **Issue**:
@@ -265,7 +273,7 @@ Issued instructions are placed onto the `issueToExecuteQueue` (`TimeBuffer<Issue
 
 Each issued instruction carries the allocated `fu_idx` so Execute knows which FU to route to. The instruction remains in the IQ's `instList` until it completes (for memory instructions) or until commit (for non-memory instructions, which are removed at issue via `clearInIQ()`).
 
-**FU completion tracking (`wbOutstanding`):** The IQ maintains a `wbOutstanding` counter that tracks the number of multi-cycle FU operations currently in flight. This counter is incremented when an instruction with `op_latency > 1` is issued and a `FUCompletion` event is scheduled, and decremented when the `FUCompletion` event fires in `processFUCompletion()`. The counter is used for drain detection: the IQ is considered drained when `wbOutstanding == 0` and all other queues (instList, deferredMemInsts, blockedMemInsts, retryMemInsts) are empty.
+**FU completion tracking (`wbOutstanding`):** The IQ maintains a `wbOutstanding` counter that tracks the number of multi-cycle FU operations currently in flight. This counter is incremented when an instruction with `op_latency > 1` is issued and a `FUCompletion` event is scheduled, and decremented when the `FUCompletion` event fires in `processFUCompletion()`. The counter is used for drain detection: the IQ is considered drained when `wbOutstanding == 0` and all other queues (instList, deferredMemInsts, blockedMemInsts, retryMemInsts) are empty. See Section 5.8 for the canonical data structure description.
 
 **FU completion → issue timing for multi-cycle operations:** When an instruction with `op_latency > 1` is issued, the following sequence occurs:
 
@@ -603,6 +611,12 @@ This is a bookkeeping operation — the actual instruction resources (FU, depend
 1. **Single-cycle squash** (simpler design): Process all squashed entries in one cycle. Feasible for small IQs (≤64 entries) where the combinational squash walk fits within the cycle budget. During the squash cycle, the IQ stalls dispatch — no new inserts or wakeups are processed.
 2. **Multi-cycle squash** (scalable design): Process a fixed number of entries per cycle (`SquashWidth` entries/cycle). During the squash walk, the IQ must stall dispatch inserts and buffer incoming wakeup events. The squash walk has priority over new inserts — the IQ does not accept new instructions until the squash is complete. Wakeup events that arrive during the squash walk must be held in a buffer and processed after the squash completes, because the dependency graph is in an inconsistent state during the walk (some consumer edges have been removed, others have not).
 
+   **Multi-cycle squash state management:**
+   - **Walk state register:** A register holding the last-processed `instList` iterator (or equivalently, the last-processed sequence number). On the next cycle, the walk resumes from this point.
+   - **Dispatch stall:** While the squash walk is in progress, the IQ deasserts `iq_insert_ack[MaxWidth]` for all slots of the squashed thread and asserts `iq_insert_full` if all threads are affected. New inserts for non-squashed threads may proceed if the dependency graph partitioning allows it.
+   - **Wakeup event buffer:** A FIFO buffer of depth `MaxWidth × IQ_MAX_WAKEUP_FANOUT × MaxDestRegs` entries holds wakeup events that arrive during the squash walk. After the squash walk completes, the buffered events are processed in FIFO order before the next cycle's normal wakeup processing begins.
+   - **"Squash in progress" signal:** An optional output signal `iq_squash_in_progress[tid]` may be provided to inform the dispatch stage that a multi-cycle squash is in progress for thread `tid`. This allows the dispatch stage to proactively stall inserts for that thread rather than relying on `iq_insert_ack` rejection.
+
 The C++ implementation guarantees single-cycle completion because it processes the squash synchronously. A hardware implementation should choose the model based on IQ size and timing constraints. The `IQSize / SquashWidth` formula gives the worst-case squash latency in cycles.
 
 ---
@@ -698,6 +712,8 @@ When an instruction completes execution, the writeback stage performs three simu
 
 All three updates occur in the same cycle, consistent with the top-level spec's timing classification (Section 5.6 of the top-level spec: WB→ROB is combinational/same-cycle).
 
+**Cross-block ordering note (X-15):** The IQ wakeup (`wakeDependents`) and the Scoreboard update (`wb_sb_set_req_*`) both occur combinationally in the writeback cycle. The IQ's `regScoreboard[dest_reg]` is set to `true` in `wakeDependents()` (step 3e of Section 2.4), while the main Scoreboard's corresponding bit is set by the `wb_sb_set_req_*` signals. These two updates are independent — the IQ does not read the main Scoreboard during wakeup (it uses its own `regScoreboard`), and the main Scoreboard does not depend on the IQ's state. However, the ROB must observe the Scoreboard update before using it to determine commit readiness. See the ROB block spec for the Scoreboard-update ordering constraint during squash recovery.
+
 ---
 
 ## 3. Interfaces
@@ -711,7 +727,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `iq_insert_valid[MaxWidth]` | MaxWidth | IEW → IQ | Dispatch cycle | Per-slot insert valid. Up to MaxWidth instructions may be inserted per cycle. |
 | `iq_insert_inst[MaxWidth]` | DynInstWidth each | IEW → IQ | Dispatch cycle | Per-slot instruction payload (see Section 3.4.7 for fields) |
 | `iq_insert_qualifier[MaxWidth]` | 2 each | IEW → IQ | Dispatch cycle | Per-slot qualifier: `00` = normal, `01` = non-spec, `10` = barrier, `11` = reserved |
-| `iq_insert_size` | log2(MaxWidth+1) | IEW → IQ | Dispatch cycle | Number of valid insert slots this cycle. **Optional:** This signal can be omitted when the IQ internally counts the asserted bits in `iq_insert_valid[MaxWidth]` to determine the number of valid inserts. It is provided for hardware convenience — the IQ can use `iq_insert_size` to avoid a population-count operation on `iq_insert_valid[]`. If omitted, the IQ must implement an internal popcount on `iq_insert_valid[]` at the beginning of the insert phase. |
+| `iq_insert_size` | log2(MaxWidth+1) | IEW → IQ | Dispatch cycle | Number of valid insert slots this cycle. **Optional:** This signal can be omitted when the IQ internally counts the asserted bits in `iq_insert_valid[MaxWidth]` to determine the number of valid inserts. It is provided for hardware convenience — the IQ can use `iq_insert_size` to avoid a population-count operation on `iq_insert_valid[]`. If omitted, the IQ must implement an internal popcount on `iq_insert_valid[]` at the beginning of the insert phase. **Build-time choice:** Whether `iq_insert_size` is present or omitted is a build-time parameter fixed at design time. The IQ does not need to support both modes simultaneously. |
 | `iq_wakeup_valid[MaxWidth]` | MaxWidth | IEW → IQ | Writeback cycle | Per-slot wakeup valid. Up to MaxWidth producers may complete per cycle. |
 | `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | IEW → IQ | Writeback cycle | Per-slot completed instruction (see Section 3.4.8 for fields) |
 | `iq_commit_seqnum` | SeqNumWidth | IEW → IQ | Commit cycle (delayed by `commitToIEWDelay`) | Commit all instructions ≤ this seqNum |
@@ -723,6 +739,8 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `bc_serialize_after_active` | MaxThreads | Commit → IQ | Commit cycle (delayed by `commitToIEWDelay`) | `SerializeAfter` instruction is in-flight but not yet committed. IQ must hold younger instructions in not-ready state until deasserted. Produced by Commit, consumed by IQ. The signal is `MaxThreads` bits wide on the backward control bus (one bit per thread); the IQ checks the bit corresponding to each instruction's thread ID. See top-level spec Section 2.5 HW Implementation Note on `SerializeAfter`. |
 
 ### 3.2 IQ → IEW (Response / Issue / Status)
+
+> **Signal naming convention:** The block spec uses `iq_`-prefixed signal names (e.g., `iq_issue_valid`, `iq_issue_insts`, `iq_issue_size`) for IQ-specific signals. The top-level spec uses `ie_`-prefixed names for the same signals in the IQ→Execute interface (Section 3.1.8): `iq_issue_valid[MaxWidth]` → `ie_valid[MaxWidth]`, `iq_issue_insts[MaxWidth]` → `ie_insts[MaxWidth]`, `iq_issue_size` → `ie_size`. The mapping is a naming convention only — the signals carry identical data.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
@@ -742,7 +760,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 
 > **Note on `iq_issue_size` vs `iq_issue_valid[]` redundancy:** The `iq_issue_size` signal is derivable from `iq_issue_valid[]` by counting the number of asserted valid bits. It is retained for hardware convenience: the Execute stage uses `iq_issue_size` to determine how many instruction slots to process without scanning all `MaxWidth` valid bits. In the top-level spec's `iq_to_exec` interface (Section 3.1.8), the equivalent signals are `ie_size` and `ie_valid[MaxWidth]`. Both are kept for the same reason — `ie_size` provides a fast count for the Execute stage's issue-width loop, while `ie_valid[]` provides per-slot granularity for routing and validation.
 | `iq_free_entries` | log2(IQSize+1) | IQ → IEW | Every cycle | Available IQ entries (global count). Per-thread free entry counts are available via the backward control bus signal `bc_free_iq_entries[MaxThreads]` (Section 3.2.1 of the top-level spec). The C++ implementation provides both `numFreeEntries()` (global) and `numFreeEntries(tid)` (per-thread) — the global signal is used for dispatch throttling, while per-thread signals are used for SMT policy enforcement. **Update timing:** Reflects the state at the **beginning of the cycle** (before inserts and commits in the current cycle are processed). Dispatch uses this value for pre-insertion throttling — if `iq_free_entries < MaxWidth`, dispatch knows that not all slots can be accepted. The count is updated at the end of each cycle to reflect inserts (decrement) and commits (increment) processed during that cycle. |
-| `iq_has_ready` | 1 | IQ → IEW | Every cycle | At least one ready instruction exists. **Semantics:** `iq_has_ready` is asserted when `listOrder` is non-empty — i.e., at least one op-class has a ready instruction in its `readyInsts` queue. This includes instructions gated by `bc_serialize_after_active[tid]` (they are in the ready queue but not eligible for issue). The signal does **not** consider `broadcast_wakeup_pending` or `can_issue` — it reflects pure ready-queue occupancy. It is **global** (not per-thread) and **combinational** (reflects the current cycle's ready-queue state after wakeup and before select). |
+| `iq_has_ready` | 1 | IQ → IEW | Every cycle | At least one ready instruction exists. **Semantics:** `iq_has_ready` is asserted when `listOrder` is non-empty — i.e., at least one op-class has a ready instruction in its `readyInsts` queue. This includes instructions gated by `bc_serialize_after_active[tid]` (they are in the ready queue but not eligible for issue). The signal does **not** consider `broadcast_wakeup_pending` or `can_issue` — it reflects pure ready-queue occupancy. It is **global** (not per-thread) and **combinational** (reflects the current cycle's ready-queue state after wakeup and before select). **Usage guidance:** Consumers using `iq_has_ready` for dispatch throttling or SMT policy decisions should be aware that this signal does NOT guarantee that an instruction can actually issue — it may be gated by `bc_serialize_after_active[tid]` or `broadcast_wakeup_pending`. If "truly issuable" status is needed, the consumer should additionally check `bc_serialize_after_active` or the IQ should provide a separate `iq_can_issue` signal that deasserts when all ready instructions are serialization-gated. |
 | `iq_deferred_mem_valid` | 1 | IQ → IEW | Issue cycle | Deferred memory instruction ready |
 | `iq_deferred_mem_inst` | DynInstWidth | IQ → IEW | Issue cycle | Deferred mem instruction (see Section 3.4.10) |
 | `iq_blocked_mem_valid` | 1 | IQ → IEW | Issue cycle | Blocked memory instruction ready |
@@ -778,8 +796,8 @@ See Section 3.3.7 of the top-level spec and [FUPool_Block_Spec.md](FUPool_Block_
 | `fu_free_req_valid` | 1 | IQ → FUPool | Issue cycle (combinational) | Free a functional unit (appended to `unitsToBeFreed`; actual free at end of cycle via `processFreeUnits()`) |
 | `fu_free_fu_idx` | FUIdxWidth | IQ → FUPool | Issue cycle (combinational) | FU index to free |
 | `fu_free_next_cycle` | 1 | IQ → FUPool | Issue cycle (combinational) | Always `1` — all frees are deferred to end-of-cycle. Non-pipelined FU frees are handled internally by FUPool upon completion. |
-| `fu_squash_valid` | 1 | IQ → FUPool | Squash cycle (combinational) | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from `bc_iew_squash[tid]`. |
-| `fu_squash_seqnum` | SeqNumWidth | IQ → FUPool | Squash cycle (combinational) | Squash all instructions younger than this sequence number. FUPool compares against `completionSeqNum[fu_idx]`. |
+| `fu_squash_valid` | 1 | IQ → FUPool | Squash cycle (combinational) | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from `bc_iew_squash[tid]` on the backward bus. When the IQ receives a squash signal for thread `tid`, it asserts `fu_squash_valid` in the same cycle, prompting the FUPool to cancel all in-flight FU operations whose `completionSeqNum` is younger than `fu_squash_seqnum` and free the corresponding FUs. This implements the eager-free squash policy (see Section 7.11). |
+| `fu_squash_seqnum` | SeqNumWidth | IQ → FUPool | Squash cycle (combinational) | Squash all instructions younger than this sequence number. FUPool compares against `completionSeqNum[fu_idx]`. Sourced from `squashedSeqNum[tid]` which is derived from `bc_done_seqnum` on the backward bus. |
 | `fu_complete_valid` | 1 | FUPool → IQ | Completion cycle (combinational) | FU operation completed (latency counter reached 0) |
 | `fu_complete_fu_idx` | FUIdxWidth | FUPool → IQ | Completion cycle (combinational) | Index of completed FU |
 | `fu_complete_inst_seqnum` | SeqNumWidth | FUPool → IQ | Completion cycle (combinational) | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]`) |
@@ -833,6 +851,22 @@ The MemDepUnit uses a **proactive push/wakeup model** with an IQ-internal scoreb
 |--------|-------|-----------|--------|-------------|
 | `mdu_wakeup_valid` | MDU_WakeupWidth | MDU → IQ | Next cycle after wakeup event | Per-port wakeup valid. The MemDepUnit pushes up to `MDU_WakeupWidth` wakeups per cycle. |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | MDU → IQ | Next cycle after wakeup event | Sequence numbers of woken instructions (one per wakeup port). The IQ sets `mem_deps_ready` for the identified instruction. |
+| `mdu_squash_done` | 1 | MDU → IQ | Squash cycle | Squash walk complete acknowledgment. Asserted by the MemDepUnit when its internal squash walk has finished. Used for multi-cycle squash handshake coordination. |
+| `mdu_drain_done` | 1 | MDU → IQ | Drain cycle | Drain complete acknowledgment. Asserted by the MemDepUnit when it has no remaining in-flight memory dependencies. Used for CPU drain/sleep transitions. |
+
+> **Top-level spec note:** The `mdu_squash_done` and `mdu_drain_done` signals are block-spec additions not yet present in the top-level spec Section 3.3.15. They are defined in both the IQ block spec and the MemDepUnit block spec for completeness. The top-level spec should be updated to include them.
+
+### 3.6 IQ → Backward Bus (Occupancy Signals)
+
+The IQ provides occupancy information to the backward control bus for use by Rename (dispatch throttling), Commit (SMT policy), and Fetch (IQ full feedback). These signals are written by the IQ into the IEW stage's backward time buffer slot, which forwards them to the global backward bus.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) × MaxThreads | IQ → Backward Bus | Every cycle (registered, +`commitToIEWDelay` cycles) | Per-thread free IQ entry count. Used by Rename for dispatch throttling and SMT policy enforcement. Derived from `maxEntries[tid] - count[tid]` for each thread. |
+| `bc_iq_count[MaxThreads]` | log2(IQSize+1) × MaxThreads | IQ → Backward Bus | Every cycle (registered, +`commitToIEWDelay` cycles) | Per-thread IQ entry usage count. Used by Commit for SMT policy decisions. Corresponds to `IQUnit::getCount(tid)` in C++. |
+| `bc_used_iq[MaxThreads]` | MaxThreads | IQ → Backward Bus | Every cycle (registered) | Per-thread IQ-in-use flag (1 bit per thread). Asserted when `count[tid] > 0`. Used by Fetch for IQ-full feedback. |
+
+> **Note on naming convention:** The IQ's internal `iq_free_entries` signal (Section 3.2) is a **global** free-entry count provided to the IEW dispatch stage over dedicated wires. The backward bus signals `bc_free_iq_entries[MaxThreads]` and `bc_iq_count[MaxThreads]` are **per-thread** counts that traverse the backward time buffer to other pipeline stages. The global signal is used for same-cycle dispatch throttling; the per-thread signals are used for cross-stage decisions with registered latency.
 
 ---
 
@@ -926,6 +960,7 @@ When `IQ_WAKE_SELECT_CYCLES = 2`, wakeup and select are pipelined across two cyc
 | WB → ROB update | 0 cycles (combinational) | Same-cycle update, consistent with top-level spec Section 5.6 |
 | Commit → IQ notification | `commitToIEWDelay` cycles | Delayed by backward time buffer latency |
 | Non-speculative scheduling | 2 cycles | From `iq_non_spec_seqnum` assertion to instruction eligible for select: Cycle N — Commit asserts `iq_non_spec_seqnum`; Cycle N+1 — IQ's `scheduleNonSpec()` looks up the instruction in `nonSpecInsts`, calls `addIfReady()` (non-memory) or `memDepUnit.nonSpecInstReady()` (memory); Cycle N+2 — instruction eligible for select (or awaits MemDepUnit wakeup if memory). This matches the C++ `scheduleNonSpec()` behavior ([inst_queue.cc:1032-1056](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1032)). |
+| Dispatch insert processing | 0 cycles (combinational) | `addToDependents` + `addToProducers` + `addIfReady` are processed combinationally within the dispatch cycle, matching the C++ synchronous processing within `IEW::tick()`. The instruction is visible to the select logic in the same cycle it is inserted (for `IQ_WAKE_SELECT_CYCLES = 1`). |
 
 ---
 
@@ -1017,6 +1052,8 @@ readyIt[Num_OpClasses]: ListOrderIt
   Enables O(1) removal and reinsertion during age-order updates.
 ```
 
+**Correctness note:** The `queueOnList[]` and `readyIt[]` arrays must be maintained coherently with the `listOrder` structure. A bug in this maintenance (e.g., failing to update `readyIt[op_class]` after a `moveToYoungerInst()` call, or leaving `queueOnList[op_class] = true` when the queue is empty) could cause instructions to be issued out of age order or cause the select loop to access invalid iterators. In the comparator tree implementation, these arrays map to the valid bits and index registers in the tree, which are inherently self-consistent because the tree is re-evaluated each cycle.
+
 ### 5.4 IQ-Internal regScoreboard
 
 ```
@@ -1088,6 +1125,8 @@ Each IQ entry (one per in-flight instruction in the IQ) holds:
 | `fu_idx` | 4 |
 | **Total** | **~212 bits** |
 
+**SeqNumWidth optimization:** The per-entry bit count above uses `SeqNumWidth = 64` (matching gem5's `InstSeqNum` type). Hardware implementations can use a much narrower sequence number (e.g., 16–32 bits with wrapping) since the IQ only needs to order in-flight instructions, not span the full 64-bit address space. With `SeqNumWidth = 32`, the per-entry total drops to ~180 bits; with `SeqNumWidth = 16`, it drops to ~148 bits. The wrapping comparator must handle the wrap-around case correctly (comparing signed differences rather than unsigned values).
+
 **SRAM organization:** The IQ entry array is implemented as a multi-port SRAM with the following organization:
 - **Depth:** `IQSize` entries
 - **Width:** ~212 bits per entry
@@ -1126,6 +1165,8 @@ The `instList[tid]` is the authoritative tracking structure for all instructions
 - **Squash**: `doSquash(tid)` walks `instList` from the back (youngest), erasing entries with `seqNum > squashedSeqNum`. Squashed entries are removed from the list after their dependency graph and nonSpecInsts cleanup is performed.
 - **Purpose**: `instList` serves two critical functions: (1) it enables squash handling by providing an ordered list of all in-flight instructions that can be walked from youngest to oldest, and (2) it enables commit cleanup by providing an ordered list that can be walked from oldest to youngest.
 
+**Walk complexity:** The commit walk (front-to-back) and squash walk (back-to-front) are both O(N) in the number of entries traversed, where N is the number of committed or squashed entries. In the C++ implementation, `std::list::erase()` with a known iterator is O(1), so the per-entry cost is constant. In hardware, the `instList` is implemented as a doubly-linked SRAM with next/prev pointers, enabling O(1) erase and O(N) traversal. The worst-case walk covers the entire `instList` (all entries committed or all entries squashed), which is O(IQSize).
+
 ---
 
 ## 6. Design Parameters
@@ -1142,6 +1183,7 @@ The `instList[tid]` is the authoritative tracking structure for all instructions
 | `IQ_MAX_WAKEUP_FANOUT` | int | IssueWidth | Maximum number of consumers woken per destination register per cycle. Limits combinational fanout in the wakeup path. See Section 2.4 for deferral mechanism. |
 | `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` | int | IQSize × MaxSrcRegs | Total number of consumer entries in the dependency graph SRAM. When exhausted, the broadcast-wakeup fallback is used (Section 2.2). |
 | `IQ_BANK_SIZE` | int | 32 | IQ entry bank size for `PartitionedByIQBank` CAM organization. Only used when `IQ_CAM_PARTITION = PartitionedByIQBank`. |
+| `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` | int | 1 | Number of cycles for broadcast-wakeup scan when consumer pool overflows. 1 = combinational parallel compare (recommended for `IQSize ≤ 128`). >1 = multi-cycle sequential scan. See Section 2.2. |
 | `MaxThreads` | int | Architecture-defined | Maximum number of SMT threads |
 | `NumOpClasses` | int | Architecture-defined | Number of operation classes (determines ready queue count) |
 | `NumPhysRegs` | int | Configurable | Total physical registers (int + FP + vec + vec-pred + mat + CC + misc) |
@@ -1216,6 +1258,38 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 **This spec:** The `iq_insert_ack[MaxWidth]` signal provides 1 bit per slot, allowing the dispatch stage to determine which specific slots succeeded or failed when up to MaxWidth instructions are inserted in parallel.
 
 **Rationale:** With parallel inserts, a scalar acknowledgment cannot identify which slots succeeded. Per-slot acknowledgment is standard for wide hardware interfaces and enables precise dispatch tracking.
+
+### 7.8 processFUCompletion Squash Check
+
+**gem5 behavior:** `processFUCompletion()` (inst_queue.cc:822-843) unconditionally decrements `wbOutstanding`, wakes the CPU, and pushes the instruction to `instsToExecute` without checking squash status. Squashed FUCompletion events still fire, and the squash check happens later in the Execute/Writeback path.
+
+**This spec:** Section 4.2.1 step 1 adds a squash check in FU completion processing: if the instruction is squashed, the FU is freed (if non-pipelined) but the instruction is NOT marked executed/commit-ready and is NOT pushed to `instsToExecute`. This prevents squashed instructions from consuming Execute-stage bandwidth.
+
+**Rationale:** In hardware, filtering squashed instructions at the IQ's FU completion stage is more efficient than letting them flow to Execute and discarding them there. The C++ approach works because software can afford the overhead of processing squashed instructions through the pipeline; hardware cannot. This is a hardware improvement over the C++ implementation.
+
+### 7.9 getBlockedMemInstToExecute Squash Check
+
+**gem5 behavior:** `getBlockedMemInstToExecute()` (inst_queue.cc:1264-1273) unconditionally returns the front of `retryMemInsts` without checking squash status. Squashed instructions on the retry list are returned and re-entered into the ready queue via `addReadyMemInst()`.
+
+**This spec:** Section 2.11 adds a design requirement that hardware must check squash status when draining retry memory instructions. If a blocked/retry instruction has been squashed, it is discarded instead of re-issued via `addReadyMemInst()`.
+
+**Rationale:** The C++ code relies on the select path's squash check (`isSquashed()` in `scheduleReadyInsts()` at inst_queue.cc:895) to discard squashed instructions that were re-entered into the ready queue. In hardware, it is more efficient to filter squashed instructions at the retry drain point, preventing them from consuming ready-queue and select bandwidth. This is a hardware safety improvement.
+
+### 7.10 Multiple IQUnit Architecture Simplification
+
+**gem5 behavior:** The C++ `InstructionQueue` class contains a vector of `IQUnit` objects (`iqs`, inst_queue.hh:394), each with its own `FUPool`. Instructions are routed to a specific IQUnit via `findIQ()` based on the instruction's properties (e.g., integer IQ vs. floating-point IQ). Each IQUnit independently manages its entries, ready queues, and FU allocation.
+
+**This spec:** Treats the IQ as a monolithic structure with a single FUPool. The `findIQ()` routing mechanism and multi-IQUnit partitioning are not described.
+
+**Rationale:** The monolithic model is simpler to specify and sufficient for most hardware implementations, which typically use a single unified IQ or a fixed partitioning scheme determined at design time. Hardware implementations that choose partitioned IQs (e.g., separate integer and floating-point schedulers) can apply the same block spec to each partition independently, with `findIQ()` implemented as a static decode of the instruction's op-class. The multi-IQUnit architecture is an implementation optimization that does not change the fundamental scheduling semantics.
+
+### 7.11 Eager FU Squash on IQ Squash
+
+**gem5 behavior:** The C++ code uses lazy FU freeing — squashed FUCompletion events still fire and FUs are freed when the completion event is processed. There is no explicit FU squash signal from the IQ to the FUPool on squash.
+
+**This spec:** Section 3.4 defines `fu_squash_valid` / `fu_squash_seqnum` signals that the IQ asserts to the FUPool on squash, triggering eager cancellation of in-flight FU operations and freeing of busy FUs. This is consistent with the top-level spec's Section 3.3.7 "eager-free" squash policy.
+
+**Rationale:** Eager FU squash reduces the latency between a mis-speculation event and FU availability for correct-path instructions. In the C++ implementation, squashed FUCompletion events still consume event-queue bandwidth; in hardware, the eager-free approach immediately releases FU resources. The `fu_squash_valid` signal is derived from `bc_iew_squash[tid]` on the backward bus, and `fu_squash_seqnum` is the squash-point sequence number. The FUPool compares `fu_squash_seqnum` against each busy FU's `completionSeqNum[fu_idx]` and frees all FUs with younger sequence numbers.
 
 ---
 
@@ -1349,3 +1423,32 @@ This section documents each review issue, whether it was validated against the C
 | `iq_insert_ack` timing relative to `iq_insert_valid` not specified | GLM | LOW | Yes | The spec stated `iq_insert_ack` is in the "Dispatch cycle" but did not specify whether combinational (same cycle) or registered (next cycle). | Updated `iq_insert_ack` timing to "Dispatch cycle (combinational, same cycle as `iq_insert_valid`)" with explicit note that acknowledgment is available in the same cycle. |
 | Non-speculative scheduling latency not in timing section | MM | MEDIUM | Yes | The non-spec scheduling latency (2 cycles from `iq_non_spec_seqnum` to select-eligible) was described in Section 2.7 but not listed in the timing summary (Section 4.3). | Added "Non-speculative scheduling" row to Section 4.3 latency table with 2-cycle breakdown. |
 | Scoreboard query vs Rename-provided ready bits not resolved | GLM | HIGH | Partially | The spec mentioned two alternatives for initial register readiness but did not recommend one as the default. | Added "Recommended approach" note to Section 3.3: receiving ready bits from Rename at dispatch time is preferred (eliminates Scoreboard query port on critical path); `sb_query_*` interface retained as alternative. |
+
+### Round 6 Review (DS, GLM, Kimi, MM)
+
+| Issue | Source | Severity | Validated | Summary | Change |
+|-------|--------|----------|-----------|---------|--------|
+| MemDepUnit wakeup timing discrepancy in Section 2.1.4 | GLM #1 | HIGH | Yes | Section 2.1.4 stated memory instructions with registers ready at dispatch are eligible for select in "cycle N+1," but Section 4.3 and the top-level spec Section 3.3.15 timing diagram show eligibility in cycle N+2 (dispatch in N → regs_ready_notify in N → mdu_wakeup in N+1 → mem_deps_ready set in N+1 → select-eligible in N+2 for `IQ_WAKE_SELECT_CYCLES=1`). The "cycle N+1" text was ambiguous about whether it referred to wakeup arrival or select eligibility. | Fixed Section 2.1.4: changed "eligible for select in cycle N+1" to "receive the MemDepUnit wakeup in cycle N+1 and are select-eligible in cycle N+2 (for `IQ_WAKE_SELECT_CYCLES = 1`)." Changed "1-cycle latency penalty" to "2-cycle latency penalty." Added clarifying sentence that "cycle N+1" refers to when the wakeup arrives, not when the instruction is select-eligible. |
+| Undocumented deviation: processFUCompletion squash check | GLM #2 | HIGH | Yes | Section 4.2.1 step 1 describes squash checking in FU completion processing, but the C++ `processFUCompletion()` (inst_queue.cc:822-843) does not check squash status — it unconditionally decrements `wbOutstanding` and pushes to `instsToExecute`. This hardware improvement was not listed in Section 7 (gem5 Deviations). | Added Section 7.8 "processFUCompletion Squash Check" documenting the deviation: spec adds squash check not present in C++; rationale is that filtering squashed instructions at IQ FU completion is more efficient than letting them flow to Execute. |
+| Undocumented deviation: getBlockedMemInstToExecute squash check | GLM #3 | HIGH | Yes | Section 2.11 adds a design requirement that hardware must check squash status when draining retry memory instructions, but the C++ `getBlockedMemInstToExecute()` (inst_queue.cc:1264-1273) does not perform this check. This hardware safety improvement was not listed in Section 7. | Added Section 7.9 "getBlockedMemInstToExecute Squash Check" documenting the deviation: spec requires squash check in retry path not present in C++; rationale is that filtering at retry drain point prevents squashed instructions from consuming ready-queue and select bandwidth. |
+| Missing IQ backward bus output signals | GLM #4 | MEDIUM | Yes | The spec did not describe the IQ's role in producing backward bus signals (`bc_free_iq_entries[MaxThreads]`, `bc_iq_count[MaxThreads]`, `bc_used_iq[MaxThreads]`). The C++ code writes these via the time buffer (iew.cc:1516). | Added Section 3.6 "IQ → Backward Bus (Occupancy Signals)" with signal table documenting `bc_free_iq_entries`, `bc_iq_count`, `bc_used_iq`, their widths, timing, and descriptions. Added naming convention note distinguishing global `iq_free_entries` from per-thread `bc_free_iq_entries`. |
+| Missing FU squash trigger mechanism | GLM #5 | MEDIUM | Yes | The spec defined `fu_squash_valid`/`fu_squash_seqnum` in Section 3.4 but did not describe when the IQ asserts these signals. The C++ code does not have explicit FU squash. | Expanded `fu_squash_valid`/`fu_squash_seqnum` descriptions in Section 3.4 to document the trigger condition (on `bc_iew_squash[tid]` from backward bus), the eager-free squash policy, and cross-reference to Section 7.11. Added Section 7.11 "Eager FU Squash on IQ Squash" documenting the deviation from C++ lazy-free behavior. |
+| Missing multiple IQUnit architecture | GLM #6 | MEDIUM | Yes | The C++ code supports a vector of IQUnit objects with separate FUPools (`iqs` parameter). The spec treats the IQ as monolithic. | Added Section 7.10 "Multiple IQUnit Architecture Simplification" documenting the simplification and explaining that hardware implementations can apply the block spec to each partition independently. |
+| Consumer pool free-list allocator unspecified | GLM #7 | MEDIUM | Yes | Section 2.2 described the consumer pool as "fixed-size SRAM with free-list allocator" but did not specify the allocator's hardware structure. | Added "Free-list allocator implementation" paragraph to Section 2.2 recommending LIFO stack (simple, O(1), no fragmentation concern for fixed-size entries) with alternative of bitmap + priority encoder. |
+| Broadcast wakeup scan implementation unspecified | GLM #8 | MEDIUM | Yes | Section 2.2 described the broadcast-wakeup fallback as "O(IQSize) per writeback" but did not specify whether combinational or sequential. | Added "Broadcast-wakeup scan implementation" paragraph to Section 2.2 recommending combinational parallel compare for `IQSize ≤ 128` and multi-cycle sequential scan for larger IQs. Added `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` design parameter to Section 6. |
+| Multi-cycle squash state management unspecified | GLM #9 | MEDIUM | Yes | Section 2.11 discussed multi-cycle squash with `SquashWidth` entries/cycle but did not specify walk state management, dispatch stall behavior, or wakeup buffering. | Added "Multi-cycle squash state management" subsection to Section 2.11 with: walk state register, dispatch stall behavior, wakeup event buffer depth, and optional "squash in progress" output signal. |
+| `iq_has_ready` vs issue eligibility confusion | GLM #10, Kimi IQ-K2 | LOW | Yes | `iq_has_ready` reflects ready-queue occupancy (including `bc_serialize_after_active`-gated instructions) but does not indicate whether any instruction can actually issue. | Added "Usage guidance" to `iq_has_ready` description in Section 3.2: signal does NOT guarantee issue eligibility; consumer should check `bc_serialize_after_active` or use a separate `iq_can_issue` signal. |
+| Insert processing timing not explicit | GLM #11 | LOW | Yes | The spec did not state whether insert processing is combinational within the dispatch cycle. | Added "Dispatch insert processing" row to Section 4.3 latency table: 0 cycles (combinational), matching C++ synchronous processing. |
+| Pinned register semantics under-specified | GLM #12 | LOW | Yes | Section 2.4 step 3b mentions "decrement pinned-write counter; skip if pinned writes remain" but does not explain what pinned registers are. | Added explanation to Section 2.4 step 3b: pinned registers are an ISA-specific feature (primarily ARM SVE) where a physical register is pinned until a configurable number of writes complete, with C++ reference. |
+| `readyToIssue()` predicate not explicitly defined | GLM #13 | LOW | Yes | The spec referenced `inst->readyToIssue()` in Section 2.1.4 but did not define its precise condition. | Added "`readyToIssue()` predicate" definition to Section 2.1.4: `can_issue && all(src_ready[])` for non-memory; `can_issue && all(src_ready[]) && mem_deps_ready` for memory. |
+| Signal naming inconsistency with top-level spec | GLM #14 | LOW | Yes | Block spec uses `iq_issue_valid`/`iq_issue_insts` while top-level spec uses `ie_valid`/`ie_insts`. No mapping between the two. | Added "Signal naming convention" note to Section 3.2 mapping block spec names to top-level spec names. |
+| SeqNumWidth optimization opportunity | GLM #16 | INFO | Yes | Section 5.6 per-entry bit count uses SeqNumWidth = 64, but hardware implementations can use narrower sequence numbers. | Added "SeqNumWidth optimization" note to Section 5.6: hardware can use 16-32 bit wrapping sequence numbers, reducing per-entry storage significantly. |
+| `iq_insert_qualifier = 11` hardware behavior unspecified | MM #7 | LOW | Yes | The 2-bit qualifier encoding has a reserved value (`11`) but the spec did not specify the hardware behavior. | Changed `11` (Reserved) description in Section 2.1 qualifier table to specify "Fatal error" — hardware must assert on this encoding. |
+| `iq_insert_size` support mode unclear | Kimi IQ-K5 | LOW | Yes | `iq_insert_size` is marked optional but the spec did not state whether both modes must be supported or the choice is fixed at design time. | Added "Build-time choice" note to `iq_insert_size` description in Section 3.1: the choice is a build-time parameter, not runtime. |
+| `mdu_squash_done`/`mdu_drain_done` missing from top-level spec | DS IQ-S1, Kimi IQ-K1 | MINOR | Yes (out of scope) | These signals are present in the IQ block spec's MemDepUnit interface table but missing from the top-level spec Section 3.3.15. | Added `mdu_squash_done` and `mdu_drain_done` rows to Section 3.5 MemDepUnit→IQ table with top-level spec note. The top-level spec update is out of scope for this block spec. |
+| IQ wakeup vs. Scoreboard update ordering | Cross-block X-15 | MEDIUM | Yes | The IQ wakeup and Scoreboard update both occur in the writeback cycle, but the ordering relationship was not documented. | Added "Cross-block ordering note (X-15)" to Section 2.16 documenting that IQ wakeup and Scoreboard update are independent, and cross-referencing the ROB block spec for Scoreboard-update ordering constraints during squash recovery. |
+| regScoreboard "write-through shadow" terminology in Section 1 overview | GLM #1.6.2 | LOW | Yes | Section 1 overview used "write-through shadow" while Section 2.3 correctly says "separate structure." Inconsistent terminology within the spec. | Fixed Section 1 overview item 3 to use "A separate structure from the main Scoreboard that receives the same update events" instead of "write-through shadow." |
+| `listOrder` maintenance correctness not flagged as common bug source | MM #6 | LOW | Yes | The `queueOnList[]` and `readyIt[]` arrays must be coherently maintained with `listOrder`. A bug could cause out-of-order issue. | Added "Correctness note" to Section 5.3 helper arrays documenting the coherence requirement and noting that the comparator tree implementation is inherently self-consistent. |
+| NoCapableFU fatal-error semantics not prominent enough | MM #4 | LOW | Yes | The spec notes NoCapableFU behavior is correct (should be squashed) but could emphasize the fatal-error condition more strongly. | Added "Fatal error if not squashed" emphasis to Section 2.5 NoCapableFU dependency graph interaction note, stating that hardware should treat this as a fatal trap. |
+| `wbOutstanding` referenced in multiple sections without cross-reference | MM #8 | LOW | Yes | `wbOutstanding` is described in Section 2.6, Section 4.3, and Section 5.8 without pointing to a canonical reference. | Added cross-reference to Section 5.8 in Section 2.6's `wbOutstanding` description. |
+| `instList` walk complexity not quantified | MM #9 | INFO | Yes | The `instList[tid]` walk is described but its O(N) complexity and O(1) per-erase cost are not noted. | Added "Walk complexity" paragraph to Section 5.9 documenting O(N) traversal with O(1) per-erase, and the hardware implementation as doubly-linked SRAM. |

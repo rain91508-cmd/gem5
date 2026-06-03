@@ -106,10 +106,22 @@ cycle frequently.
 | `MaxDataWidth > 256b` and wide ops > 10% of dynamic mix | `DEDICATED_PORT` | Avoids scalar port contention for frequent wide accesses |
 | Wide and scalar ops frequently issue same cycle | `DEDICATED_PORT` | Eliminates port contention between wide and scalar paths |
 | `WideBeats > 16` and back-to-back wide deps common | `WIDE_BUS` (if area allows) or `DEDICATED_PORT` | `MULTI_BEAT` latency too high for dependent chains; wide bypass only available in `WIDE_BUS`/`DEDICATED_PORT` |
+| `VecDataWidth > 1024b` and `DataWidth < 64b` (e.g., SVE 2048b on 32b bus → 64 beats) | Sub-banked `MULTI_BEAT` or `DEDICATED_PORT` | 64+ beats per transfer severely degrades throughput; split the wide sub-file into multiple parallel sub-SRAMs, each servicing a slice of the vector, to reduce lock duration per sub-SRAM to `WideBeats / NumSubBanks` |
 
 The 10% threshold is a design guideline, not a hard rule. The actual crossover
 depends on the target frequency, SRAM area budget, and the criticality of
 wide-register latency for the target workload.
+
+**Byte ordering:** All multi-beat transfers use **little-endian** byte
+ordering — beat 0 carries the least-significant bytes (bits `[DataWidth-1:0]`
+of the register), beat 1 carries the next chunk (`[2×DataWidth-1:DataWidth]`),
+and so on. This matches gem5's `memcpy`-based wide register access
+([regfile.hh:219-234](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L219-L234)),
+which copies bytes in ascending address order. For big-endian ISAs (e.g., ARM
+in BE mode), the writeback stage must reverse the per-beat byte order before
+presenting data to the PhysRegFile, and the execute stage must reverse it on
+read. Alternatively, a `rf_wide_endian` design parameter (`Little` default,
+`Big`) may be added to configure the beat byte order at synthesis time.
 
 Wide register topics are covered across multiple sections of this spec. For
 reference: mode selection and data-transfer semantics (this section); multi-beat
@@ -144,6 +156,15 @@ Approach 1 is preferred when the ISA guarantees that wide-register-modifying
 instructions always have the original register value available (as in gem5's
 pointer-based model). Approach 2 is a fallback for hardware pipelines where
 the FU does not retain the original value.
+
+**Default recommendation:** Approach 1 (full-width writeback with byte-write
+strobes) is recommended as the default. In gem5, `getWritableReg()` returns a
+raw pointer into the SRAM storage ([regfile.hh:244-260](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L244-L260)),
+implying the FU always operates on the full register value. Hardware that
+preserves this model — where the FU receives the full source register and
+produces a full-width result — can use byte-write strobes to mask unmodified
+bytes without a read-modify-write sequence. Approach 2 (RMW via the register
+file) should be used only when the FU cannot retain the full register value.
 
 ### 2.4 MiscRegClass Special Handling
 
@@ -330,11 +351,34 @@ above must be coordinated with the pipeline-wide reset sequence:
    presented. The FreeList and Scoreboard must handle the squash
    coordination.
 
+**Per-thread reset isolation:** When `rf_thread_reset_valid[tid]` is asserted
+for a specific thread (e.g., during thread context switch), only that
+thread's architected register state is affected. Other threads' in-flight
+reads and writes proceed unimpeded — the PhysRegFile is thread-agnostic and
+does not track which thread owns which physical register. The per-thread
+reset is implemented by the pipeline control logic writing zero values to the
+physical registers belonging to the reset thread's architected mapping, via
+the normal writeback path. The FreeList and rename map handle the thread's
+register reclamation; the PhysRegFile simply accepts the writes.
+
 The PhysRegFile itself has no knowledge of the pipeline reset state machine.
 It is a passive storage element that responds to reads and writes whenever
 `rst_n` is deasserted. The pipeline control logic is responsible for ensuring
 that no reads or writes are presented to the PhysRegFile before the
 appropriate initialization steps have completed.
+
+**Cross-block reset coordination with Scoreboard:** After a full PhysRegFile
+reset, the Scoreboard must also be re-initialized. The Scoreboard's reset
+(all-ready) must complete before the IQ is enabled, and both the PhysRegFile
+and Scoreboard resets must complete before architected register state loading
+begins. The recommended handshake protocol is:
+1. PhysRegFile reset sweep completes → `rf_reset_done` asserted.
+2. Scoreboard reset sweep completes → `sb_reset_done` asserted.
+3. CPU control logic asserts `init_done` only after both `rf_reset_done` and
+   `sb_reset_done` are asserted.
+4. Architected register state loading begins after `init_done`, writing both
+   the PhysRegFile (data) and the Scoreboard (readiness bits) via the normal
+   writeback path.
 
 ---
 
@@ -367,6 +411,14 @@ in a future update.
 `PhysRegIdWidth` decomposes as:
 - `phys_reg_class`: `RegClassWidth` bits (register class selector)
 - `phys_reg_index`: `log2(MaxPhysRegsPerClass)` bits (index within class)
+
+**`PhysRegIdWidth` does not include a thread-ID field.** In SMT
+configurations, thread isolation is provided entirely by the per-thread
+rename maps, which ensure disjoint physical register ID allocation. SRAM
+arrays are indexed solely by `(reg_class, phys_reg_index)` with no
+thread-ID tagging. In gem5, `PhysRegId` carries no thread ID — the single
+shared `regFile` instance is accessed identically by all threads via their
+respective rename maps ([cpu.hh:436](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L436)).
 
 `rf_read_reg_class` is carried explicitly for sub-file dispatch. It is
 redundant with the class field embedded in `rf_read_phys_reg` but is provided
@@ -511,6 +563,17 @@ register writes using `WIDE_BUS` mode, all `MaxDataWidth/8` bits are used.
 For `MULTI_BEAT` mode, byte enables are carried on the wide write interface
 (see Section 3.6).
 
+**Wire overhead note:** The uniform `MaxDataWidth/8` byte-enable width
+results in `WritebackWidth × (MaxDataWidth - DataWidth)/8` permanently
+unused wires for scalar classes. For example, with `MaxDataWidth = 2048`,
+`DataWidth = 64`, and `WritebackWidth = 4`, this is `4 × (2048-64)/8 = 992`
+unused wires. An alternative design may use a per-slot `write_data_width`
+signal or class-indexed byte-enable width to reduce routing, at the cost of
+additional decode logic. The uniform-width approach is recommended for
+interface simplicity; the wire overhead is acceptable when `MaxDataWidth` is
+moderate (≤ 512b) or when the byte-enable bus is internally muxed before
+routing to the SRAM macros.
+
 **SRAM implementation requirement:** The byte-enable signal maps directly to
 per-byte write strobes on the SRAM macro. If the target SRAM compiler does not
 support per-byte write strobes, the writeback stage must perform a
@@ -648,6 +711,22 @@ register value and only initiate the multi-beat write when all beats are
 available, avoiding restart scenarios entirely (recommended; see Section 4.6
 for write buffer sizing).
 
+**Sub-file lock behavior during restart:** When the writeback stage deasserts
+`rf_write_wide_valid` mid-transfer (triggering a restart), the sub-file write
+port lock is released on the next cycle. When the writeback stage re-initiates
+the transfer from beat 0, the lock is re-acquired. No other write to the same
+sub-file can occur between the aborted and restarted transfers because the
+writeback stage owns the port — it will not issue another write to the same
+sub-file until the multi-beat transfer completes or is aborted. Reads from the
+same sub-file are not blocked by the write port lock (read and write ports are
+independent; see Section 4.5). However, a read of the partially-written
+register between the aborted and restarted writes would return corrupted data
+(some beats from the old value, some from the new). This is safe because the
+partially-written register's destination is either (a) a squashed instruction's
+result, which will be reclaimed, or (b) an in-flight instruction whose
+Scoreboard bit is still not-ready, preventing the IQ from issuing a read of
+that register.
+
 ### 3.7 PhysRegFile → Execute (Wide Register Read Response)
 
 For wide registers that use multi-beat transfer:
@@ -777,6 +856,17 @@ This rule applies regardless of `RF_READ_LATENCY`:
   read data. The write data from cycle N is forwarded to the read response
   in cycle N+1, overriding the registered SRAM output.
 
+- **`RF_READ_LATENCY = 2`**: The bypass path must be pipelined across two
+  stages. Write data from cycle N is captured in a first-stage pipeline
+  register at cycle N+1, then forwarded to the second-stage read response
+  at cycle N+2, overriding the double-registered SRAM output. The comparator
+  array is replicated at each pipeline stage: stage 1 compares the
+  first-stage registered write data against the first-stage registered read
+  address, and stage 2 compares the second-stage registered write data
+  against the second-stage registered read address. The final bypass MUX at
+  the second-stage output selects between the double-registered SRAM read
+  data and the forwarded write data.
+
 Multiple write ports may match the same read; in that case, the **highest-
 priority writeback slot** (determined by a fixed priority encoding, typically
 lowest slot index wins) supplies the bypass data.
@@ -796,6 +886,17 @@ period:
   The writeback stage must not initiate a second multi-beat write to the same
   sub-file until the first completes.
 
+**SMT interaction:** A multi-beat transfer locks the sub-file port for **all**
+threads, not just the issuing thread. Since the PhysRegFile is shared across
+all hardware threads with no thread-ID tagging on SRAM arrays (Section 1), a
+wide write initiated by thread A that locks the vector sub-file's write port
+will stall scalar writes to the vector sub-file from any thread for the
+duration of the transfer. Similarly, a multi-beat read locks the sub-file's
+read port for all threads. This is the natural consequence of the unified
+SRAM design — thread isolation is provided by rename maps, not by SRAM
+partitioning. The IQ must account for multi-beat port lock duration when
+scheduling wide-register accesses across threads.
+
 **Sub-file lock acquisition and release protocol:**
 
 | Event | Lock Acquisition | Lock Release |
@@ -809,6 +910,16 @@ The lock is per-sub-file, not per-port. A multi-beat write locks the
 sub-file's write port; a multi-beat read locks the sub-file's read port.
 Read and write ports are independent — a multi-beat read does not block
 scalar writes to the same sub-file, and vice versa.
+
+**Optional lock status output:** An implementation may provide an
+`rf_wide_locked[NumRegClasses_renameable]` status signal that asserts for one
+cycle when a sub-file's read or write port becomes locked (on multi-beat
+transfer initiation) and deasserts when the lock is released. This gives the
+IQ a clean signal to gate issue decisions for wide-register accesses, rather
+than requiring the IQ to infer lock state from prior-cycle `rf_write_wide_valid`
+and `rf_read_wide_valid` assertions. This signal is optional — the IQ can
+function without it by tracking multi-beat transfers in its own issue
+arbitration logic.
 
 For wide reads, the same locking applies: the read port of the sub-file is
 occupied for `WideBeats` cycles. The IQ must not issue another instruction
@@ -846,7 +957,7 @@ the following overheads beyond the raw data beats:
 
 | Component | Cycles | Description |
 |-----------|--------|-------------|
-| Request assertion | 1 | `rf_read_req_valid` / `rf_write_wide_valid` + phys_reg assertion; overlaps with beat 0 for writes |
+| Request assertion | 1 | `rf_read_req_valid` / `rf_write_wide_valid` + phys_reg assertion; overlaps with beat 0 for writes only (for reads, the request phase is separate from beat delivery — see read timing diagrams in Section 4.8) |
 | Beat transfer | `WideBeats` | One beat per cycle over the `DataWidth` bus |
 | **Total write latency** | **WideBeats** | First beat delivered in request cycle; data committed on each beat; request assertion overlaps with beat 0 |
 | **Total read latency** | **RF_READ_LATENCY + WideBeats** | SRAM access (`RF_READ_LATENCY` cycles) + beat delivery (`WideBeats` cycles, starting one cycle after SRAM read completes) |
@@ -979,7 +1090,14 @@ Execute staging buffer: assembles beats 0..WideBeats-1; full operand
 **Total read latency (RF_READ_LATENCY = 0):** `WideBeats` cycles
 (WideBeats beat delivery; SRAM access is combinational for
 RF_READ_LATENCY = 0, with one cycle of output registration before
-first beat).
+first beat). Note: for `RF_READ_LATENCY = 0`, the `WideBeats` total
+includes one cycle of output registration between the SRAM read
+(combinational, cycle N) and first beat delivery (cycle N+1). This
+registration delay is inherent in the SRAM output pipeline and is not
+separately parameterized. The formula `RF_READ_LATENCY + WideBeats`
+evaluates to `WideBeats` for `RF_READ_LATENCY = 0`, which is numerically
+correct — the output registration is accounted for within the beat delivery
+phase.
 
 #### 4.8.3 Multi-Beat Read Timing (RF_READ_LATENCY = 1)
 
@@ -1211,6 +1329,15 @@ operand reads from issued instructions.
 total number of source-operand read requests per cycle is bounded by
 `MaxWidth × MaxSrcRegs` (see Section 3.1). In a typical 4-wide machine:
 8–12 int, 4–8 float, 2–4 vector, 2–4 CC.
+
+**Duplicate read port sharing:** If two source operands in the same issue
+group target the same `(reg_class, phys_reg_index)` (e.g., `ADD x1, x1, x2`
+where both source operands 1 and 2 read the same register), they may share
+a single SRAM read port. The PhysRegFile performs one SRAM read and broadcasts
+the result to both operand slots. This reduces effective port pressure for
+common ISA patterns where instructions frequently reuse a source register.
+The IQ's issue select logic should detect duplicate source-register reads and
+count them as a single port request when checking per-class port limits.
 
 ### 6.2 Write Ports Per Class
 
@@ -1510,6 +1637,17 @@ full multi-beat read to complete. A separate wide forwarding path could be
 added but is typically not cost-effective given the low frequency of
 back-to-back wide register dependencies.
 
+**Bypass wiring area for WIDE_BUS mode:** In `WIDE_BUS` mode, the bypass
+MUX tree routes `WritebackWidth × MaxDataWidth`-wide data to each of the
+`MaxWidth × MaxSrcRegs` read slots. The total MUX routing width is
+`(MaxWidth × MaxSrcRegs) × WritebackWidth × MaxDataWidth` bits. For an
+8-wide machine with 3 source operands, 4 writeback slots, and 2048b vectors,
+this is `24 × 4 × 2048 = 196,608` bits of MUX routing — a significant
+physical design constraint. Mitigations include: (1) per-class partitioning
+of the bypass network (only wide-class read slots carry wide MUXes), (2)
+limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
+`MULTI_BEAT` mode for very wide registers to avoid wide bypass paths entirely.
+
 ---
 
 ## 7. Design Parameters
@@ -1534,6 +1672,7 @@ back-to-back wide register dependencies.
 | `MaxDataWidth` | Max across all classes | max of above | For wide bus sizing |
 | `ReadPorts[class]` | Read ports per class sub-file | 2–8 per class | Section 6.1 |
 | `WritePorts[class]` | Write ports per class sub-file | 1–4 per class | Section 6.2 |
+| `NumWritePorts` | Total write ports (`WritebackWidth × MaxDestRegs`) | 2–8 | Derived; for symmetry with read-port count |
 | `PhysRegIdWidth` | Physical register ID width | `RegClassWidth + log2(MaxPhysRegsPerClass)` | Top-level spec Section 3.4.17 |
 | `RegClassWidth` | Register class selector width | `ceil(log2(NumRegClasses))` = 3–4 bits | 8 classes |
 | `MaxWidth` | Issue width (max simultaneous instructions) | 4–8 | Top-level spec |
@@ -1543,6 +1682,9 @@ back-to-back wide register dependencies.
 | `RF_WRITE_LATENCY` | Write latency in cycles (0=same-cycle commit, 1=registered input) | 0 or 1 | Design choice (Section 4.2) |
 | `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3); default: `WIDE_BUS` for `MaxDataWidth ≤ 256b`, `MULTI_BEAT` otherwise |
 | `WideBeats` | Beats per wide register (if multi-beat) | `ceil(MaxDataWidth / DataWidth)` | Derived |
+| `RF_RESET_BANDWIDTH` | Number of register entries zeroed per cycle during reset sweep | `WritebackWidth` | Default: `WritebackWidth` (one writeback slot's worth of sweep bandwidth per cycle); worst-case reset latency: `ceil(NumPhysRegs / RF_RESET_BANDWIDTH)` cycles (see Section 2.6) |
+| `MaxThreads` | Number of hardware threads sharing the PhysRegFile | 1–8 | Top-level spec; determines `rf_thread_reset_valid[tid]` width (`MaxThreads` bits) |
+| `rf_wide_endian` | Byte ordering for multi-beat wide register transfers | `Little` | Default: `Little`; set to `Big` for big-endian ISAs (see Section 2.3) |
 
 ---
 

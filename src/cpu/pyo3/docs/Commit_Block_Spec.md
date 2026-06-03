@@ -185,6 +185,21 @@ If the instruction carries a fault (`head_inst->getFault() != NoFault`):
    > `noSquashFromTC` guard ensures no TC squash interrupts the trap's
    > state update, regardless of whether the update takes one or multiple
    > cycles.
+   >
+   > **Multi-cycle trap handling (optional extension):** For hardware
+   > implementations where `cpu->trap()` requires multiple cycles, the
+   > following interface signals extend the trap state machine:
+   >
+   > | Signal | Width | Direction | Timing | Description |
+   > |--------|-------|-----------|--------|-------------|
+   > | `trap_state[tid]` | 2 | Commit (internal) | Registered | Trap FSM state: `00`=Idle, `01`=Updating (ISA state update in progress), `10`=Waiting (waiting for `processTrapEvent`), `11`=reserved |
+   > | `trap_update_done[tid]` | 1 | ISA → Commit | Combinational | Asserted when the multi-cycle ISA state update completes. Commit transitions from `Updating` to `Waiting` and schedules `processTrapEvent`. |
+   >
+   > When `trap_state[tid] == Updating`, `noSquashFromTC` must remain
+   > asserted and `commitStatus[tid]` remains `TrapPending`. The
+   > `processTrapEvent` is scheduled only after `trap_update_done[tid]`
+   > is asserted. This ensures the trap latency (`trapLatency`) is measured
+   > from the completion of the ISA state update, not from its start.
 
 4. **Trap event generation**: `generateTrapEvent(tid, inst_fault)` schedules a
    trap squash event with latency `trapLatency` (or `syscallRetryLatency` for
@@ -316,6 +331,23 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
     > typically handled by the debug infrastructure (e.g., hardware
     > breakpoint registers triggering debug exceptions). This step is
     > omitted from hardware.
+
+> **Additional simulation artifacts omitted from hardware:**
+> - **`cpu->checker` interactions** ([commit.cc:1029-1031](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1029-L1031),
+>   [commit.cc:1201-1203](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1201-L1203)):
+>   The checker is a simulation-only verification mechanism that compares
+>   the O3 model's results against a simple scalar model. It has no hardware
+>   equivalent — hardware verification uses formal methods, scan chains, and
+>   on-chip debug logic instead.
+> - **`cpu->traceFunctions()` call** ([commit.cc:1033](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1033)):
+>   Execution trace data dumping for simulation analysis. No hardware equivalent.
+> - **`updateComInstStats()`** ([commit.cc:1348-1420](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1348-L1420)):
+>   Per-instruction-type statistics collection. Hardware may implement
+>   performance counters as a subset, but the full per-type breakdown is
+>   simulation-only.
+> - **`cpu->instDone()` callback** ([commit.cc:1371](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1371)):
+>   Simulation callback for instruction completion notification. No hardware
+>   equivalent.
 
 **If `commitHead` returns false**, the commit loop **breaks**; no further
 instructions are committed this cycle
@@ -478,6 +510,20 @@ waiting for the ROB to drain. The drain sequence is:
 
 gem5 source: [commit.cc:503-535](file:///home/cp/gem5/src/cpu/o3/commit.cc#L503-L535).
 
+**SMT drain behavior:** In gem5, `drainPending` and `drainImminent` are global
+variables (not per-thread). When drain is requested, all threads must reach a
+clean instruction boundary before the pipeline is considered drained. The
+`squashAfter` call in Section 2.3.3 step 14 is issued for the thread that
+commits the last instruction, but the resulting squash affects all in-flight
+instructions across all threads. In an SMT configuration, one thread may be
+draining while others still have instructions in the ROB — the draining thread
+enters `SquashAfterPending` → `ROBSquashing`, while the other threads continue
+normal commit until they also reach an instruction boundary. The pipeline is
+not fully drained until all threads' ROBs are empty and `bc_rob_empty[tid]` is
+asserted for all threads. A hardware implementation should ensure that the
+drain logic waits for all threads to reach a quiescent state before asserting
+the global drain-complete signal.
+
 ### 2.5 Store Commit Signaling
 
 The `committedStores[tid]` flag is a per-thread **register** (not a wire):
@@ -621,6 +667,19 @@ architectural rationale.
 This ensures `emptyROB` is only asserted on the cycle when a ROB entry change
 actually happens (commit or squash) and the ROB is empty at that point — not
 held high indefinitely once the ROB becomes empty.
+
+**`checkEmptyROB` set/clear truth table:**
+
+| Condition | `changedROBNumEntries` | `rob->isEmpty` | `checkEmptyROB` (next) | Notes |
+|-----------|:---:|:---:|:---:|-------|
+| ROB entry changes, ROB empty | 1 | 1 | **1** (set) | Normal case: commit or squash empties the ROB |
+| ROB entry changes, ROB not empty | 1 | 0 | **0** (unchanged) | ROB still has entries |
+| No ROB entry change | 0 | X | **0** (cleared) | No change this cycle — clear to prevent stale signal |
+| After `emptyROB` evaluation | X | X | **0** (cleared) | Unconditional clear after broadcast phase ([commit.cc:888](file:///home/cp/gem5/src/cpu/o3/commit.cc#L888)) |
+| Safety clear in `updateStatus()` | X | X | **0** (cleared) | End-of-cycle safety clear ([commit.cc:429](file:///home/cp/gem5/src/cpu/o3/commit.cc#L429)) |
+
+The key invariant: `checkEmptyROB[tid]` is never held across cycles — it is
+set and cleared within the same cycle (combinational pulse).
 
 **Half-cycle timing requirement:** `checkEmptyROB[tid]` is set and evaluated
 within the same cycle. At [commit.cc:875](file:///home/cp/gem5/src/cpu/o3/commit.cc#L875),
@@ -859,7 +918,48 @@ bandwidth. See FreeList block spec Sections 2.3–2.5 and 4.4 for the full
 reclamation interface specification.
 
 **Buffer depth:** Worst case `ROBSize × MaxDestRegs` entries per thread.
-In practice, `ROBSize × 2` is sufficient for most ISAs.
+In practice, `ROBSize × 2` is sufficient for most ISAs (most instructions
+have ≤2 destination registers — e.g., RISC-V integer instructions have at most
+1 integer destination + 1 floating-point destination; x86 may have 2 due to
+flag registers; ARM typically 1–2). A hardware implementation should size the
+buffer for the target ISA's worst-case `MaxDestRegs` value.
+
+**Drain starvation resolution:** When commit-time frees consume all
+`MaxWidth × MaxDestRegs` ports (e.g., `commitWidth × MaxDestRegs ==
+MaxWidth × MaxDestRegs`), the FIP drain is completely starved. To guarantee
+forward progress, a hardware implementation must implement one of the
+following mechanisms:
+
+1. **Minimum drain reservation (recommended):** Reserve at least
+   `MaxDestRegs` ports for FIP drain when the FIP buffer is non-empty and
+   `!squash_in_progress[tid]`. This limits the effective commit-time free
+   bandwidth to `MaxWidth × MaxDestRegs - MaxDestRegs`, which is acceptable
+   for `MaxWidth ≥ 4`. The reservation is only active when the FIP buffer
+   has entries — when the buffer is empty, all ports are available for
+   commit-time frees.
+
+2. **Starvation counter:** Maintain a per-thread counter that increments
+   each cycle the FIP buffer is non-empty and no drain occurs. When the
+   counter exceeds a configurable threshold (e.g., `ROBSize / MaxWidth`
+   cycles), force drain priority for one cycle (commit-time frees are
+   limited to `MaxWidth × MaxDestRegs - MaxDestRegs` ports). Reset the
+   counter after a drain cycle. This approach avoids the permanent port
+   reservation of option 1 but adds counter state and comparison logic.
+
+3. **Proof of no persistent starvation:** In steady-state execution after a
+   squash, the pipeline must refill from fetch before commit bandwidth is
+   fully utilized. During the refill period (fetch latency + rename latency
+   + execution latency), no commit-time frees are generated, so the FIP
+   buffer drains unimpeded. If the implementation can guarantee that the
+   refill period is always longer than the time to drain the FIP buffer
+   through the refill-period ports, then starvation cannot persist
+   indefinitely and no additional mechanism is needed. This proof is
+   workload-dependent and may not hold for all microarchitectural
+   configurations.
+
+**Recommendation:** Use option 1 (minimum drain reservation) as the default.
+The area cost is minimal (one mux select per cycle), and it provides a
+deterministic forward-progress guarantee.
 
 **Buffer structure:** The `freeingInProgress` buffer is a per-thread FIFO
 owned by Commit. Each entry is a `PhysRegIdWidth`-wide physical register
@@ -950,6 +1050,29 @@ and per-thread `avoidQuiesceLiveLock[MaxThreads]`. The interrupt controller
 interface (Section 2.10) must also be extended to support per-thread interrupt
 polling and acknowledgment.
 
+**SMT interrupt extension (optional):** For hardware implementations
+targeting full SMT with per-thread interrupt support, the following
+modifications are required:
+
+| Signal/Variable | Current (thread 0 only) | Extended (per-thread) |
+|-----------------|------------------------|----------------------|
+| `interrupt` | Global `Fault` | `interrupt[MaxThreads]` — per-thread captured fault |
+| `canHandleInterrupts` | Global `bool` | `canHandleInterrupts[MaxThreads]` — per-thread enable |
+| `avoidQuiesceLiveLock` | Global `bool` | `avoidQuiesceLiveLock[MaxThreads]` — per-thread live-lock guard |
+| `int_controller_pending` | `cpu->checkInterrupts(0)` | `int_controller_pending[MaxThreads]` — per-thread poll |
+| `int_controller_get` | `cpu->getInterrupts()` | `int_controller_get[MaxThreads]` — per-thread fault |
+| `int_controller_clear` | `cpu->clearInterrupts(0)` | `int_controller_clear[MaxThreads]` — per-thread ack |
+| `bc_interrupt_pending` | `[MaxThreads]` (only [0] used) | `[MaxThreads]` — all threads active |
+| `bc_clear_interrupt` | `[MaxThreads]` (only [0] used) | `[MaxThreads]` — all threads active |
+
+The `handleInterrupt()` logic is replicated per-thread: each thread's
+interrupt is checked independently at the top of the commit loop, and the
+per-thread `canHandleInterrupts[tid]` and `instList.empty()` conditions
+are evaluated separately. The SMT commit policy (Section 2.8) already
+selects one thread per cycle, so at most one interrupt is processed per
+cycle. This extension is optional — single-thread or thread-0-only designs
+can use the current global interface without modification.
+
 ### 2.11 Key State Variables
 
 | Variable | Scope | Description | gem5 Source |
@@ -974,6 +1097,19 @@ within transactions to `GenericHtmFailureFault`, and postponing interrupts
 during transactions. These mechanisms are out of scope for this specification.
 A hardware implementation targeting HTM must extend the commit logic with
 transaction-aware fault handling and interrupt postponement.
+
+**Key C++ HTM references for future extension:**
+- Transaction nesting depth update: [commit.cc:996-1008](file:///home/cp/gem5/src/cpu/o3/commit.cc#L996-L1008)
+  (`isHtmStart()`/`isHtmStop()` increment/decrement `htmStarts`/`htmStops`)
+- Fault conversion within transaction: [commit.cc:1166-1178](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1166-L1178)
+  (non-HTM faults converted to `GenericHtmFailureFault` with `HtmFailureFaultCause::EXCEPTION`)
+- Interrupt postponement during transaction: [commit.cc:929-933](file:///home/cp/gem5/src/cpu/o3/commit.cc#L929-L933)
+  (`executingHtmTransaction()` check before `handleInterrupt()`)
+- Transaction state assertion: [commit.cc:1000-1004](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1000-L1004)
+  (`inHtmTransactionalState()` consistency check)
+- HTM state variables: `htmStarts[MaxThreads]`, `htmStops[MaxThreads]` at
+  [commit.hh:462-463](file:///home/cp/gem5/src/cpu/o3/commit.hh#L462-L463)
+- HTM reset: `resetHtmStartsStops(tid)` at [commit.hh:203-204](file:///home/cp/gem5/src/cpu/o3/commit.hh#L203-L204)
 
 gem5 source: [commit.cc:929-933,1166-1178,996-1008](file:///home/cp/gem5/src/cpu/o3/commit.cc#L929).
 
@@ -1016,6 +1152,18 @@ define the initialization values:
 | `_nextStatus` | `Inactive` | Will be updated on first tick ([commit.cc:127](file:///home/cp/gem5/src/cpu/o3/commit.cc#L127)) |
 | `htmStarts[tid]` / `htmStops[tid]` | `0` | No HTM transaction nesting |
 
+**`_status` / `_nextStatus` hardware mapping:** The C++ code maintains two
+overall commit status variables: `_status` (current) and `_nextStatus`
+(computed during `commit()` and copied to `_status` at the end of `tick()`).
+In hardware, this maps to a single registered state register with a
+combinational next-state function. The register is updated at the end of
+each cycle (rising clock edge). The two C++ variables are an artifact of
+the software simulation model — hardware uses the standard registered
+state pattern: `status <= next_status` at the clock edge. The `Active`
+state means Commit has activity this cycle; `Inactive` means no activity
+(and the CPU may deschedule). The transition to `Inactive` occurs when
+`wroteToTimeBuffer == false` and no threads are in `ROBSquashing` state.
+
 **Reset sequence in hardware:**
 1. Assert hardware reset signal (synchronous or asynchronous).
 2. All registers above take their reset values on the next rising clock edge.
@@ -1054,6 +1202,9 @@ this block spec are missing or have incorrect dimensions in the top-level spec
 | `cmt_fip_write_phys_reg` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
 | `cmt_fip_write_thread` | 3.4.2 | 3.3.14 | Missing from Commit ↔ FreeList table |
 | `bc_squash_inst` | 3.5.1 | 3.2.1 (Fetch) | **Semantic mismatch:** Top-level spec describes `bc_squash_inst` as "Instruction causing non-mispredict squash" (implying it is NULL for branch mispredicts), but the C++ code at [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) sets it for **all** IEW-originated squashes including branch mispredicts. The block spec's description (Section 3.5.1) is correct; the top-level spec's description needs updating. |
+| `cmt_map_is_commit` | 3.3.1 | 3.3.13 | Top-level spec does not specify granularity. Block spec clarifies this is a global cycle qualifier (1 bit for all slots), not per-slot. |
+| Top-level spec Section 2.7 | 7.1 | 2.7 | **Outdated reclamation description:** Top-level spec states "Signals `doneSeqNum` to the Rename stage, which reclaims old physical registers back to FreeList" — this describes gem5's indirect reclamation path. The block spec deviates (Section 7.1) by having Commit directly free registers to the FreeList. The top-level spec should be updated to reflect the direct Commit→FreeList deviation. |
+| Top-level spec Section 3.3.14 | 2.9, 7.3 | 3.3.14 | **FIP buffer location ambiguity:** Top-level spec states the `freeingInProgress` buffer "can be physically located in either Rename or Commit." Block spec Section 2.9 is more specific: "physically located within the Commit block, not in Rename." The top-level spec should be updated to reflect this design choice. |
 
 ### 3.1 IEW → Commit Forward Bus: `iew_to_commit`
 
@@ -1206,6 +1357,19 @@ These signals allow Rename to populate the buffer without directly accessing
 the FreeList. Commit drains the buffer to the FreeList via the signals in
 Section 3.4.1 when the squash is confirmed complete.
 
+**`SquashWidth` vs. `RmapSquashWidth`:** The Commit spec uses `SquashWidth`
+for the ROB walk width (number of entries processed per cycle during squash
+recovery), which determines the FIP write port count (`SquashWidth ×
+MaxDestRegs`). The RenameMap block spec uses `RmapSquashWidth` for the
+RenameMap write-port count during squash recovery, which is decoupled from
+the ROB walk width. The recommended default is `SquashWidth = RmapSquashWidth`,
+but they may differ in implementations with port-constrained RenameMaps —
+e.g., `SquashWidth = 8` with `RmapSquashWidth = 4` would process 8 ROB
+entries per cycle but update only 4 RenameMap entries per cycle, requiring
+multiple cycles for RenameMap recovery. In this case, the FIP write port
+count should match `SquashWidth` (the ROB walk produces entries at this
+rate), while the RenameMap recovery latency increases proportionally.
+
 ### 3.5 Backward Control Bus Signals Produced by Commit
 
 Commit writes to the backward bus via `toIEW->commitInfo[tid]` in gem5.
@@ -1217,6 +1381,17 @@ Section 4 for timing rationale.
 | Signal | Width | Direction | Timing | Description | gem5 Source |
 |--------|-------|-----------|--------|-------------|-------------|
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit → Fetch/BAC | Combinational | Corrected next PC after mispredict/squash | `CommitComm.pc` at [commit.cc:534,844](file:///home/cp/gem5/src/cpu/o3/commit.cc#L534) |
+
+> **`bc_commit_pc` HW encoding note:** In gem5, `pc[tid]` is a polymorphic
+> `PCStateBase` object. For hardware, this must be encoded as a fixed-width
+> bundle. The required fields depend on the ISA but typically include: PC
+> (instruction address), NPC (next sequential PC), micro-PC (for microcoded
+> instructions), and privilege level (for trap redirect). The `PCStateWidth`
+> parameter must be sized to accommodate all fields for the target ISA.
+> For RISC-V, this is typically PC + privilege mode (≈ 34 + 2 bits). For
+> x86, additional fields (e.g., CS base, REX prefix state) may be needed.
+> The specific field enumeration is ISA-dependent and should be defined in
+> the ISA-specific implementation, not in this microarchitecture spec.
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit → Fetch/BAC | Combinational | Mispredicting branch instruction. Non-null = branch mispredict; mispredicting instruction **excluded** from squash. Only branch-specific fields needed — narrower than `DynInstWidth`. | `CommitComm.mispredictInst` at [commit.cc:831-832](file:///home/cp/gem5/src/cpu/o3/commit.cc#L831-L832) |
 
 **`bc_mispredict_inst` field subset (BranchInfoWidth):**
@@ -1273,13 +1448,13 @@ When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Commit → IEW | Combinational | Non-speculative instruction seqNum. Triggers scheduling of non-spec instructions held in IQ. Two-condition guard: no-commits-yet AND no-stores-pending-WB. | `CommitComm.nonSpecSeqNum` at [commit.cc:1141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1141) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Commit → IEW | Combinational | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` at [commit.cc:1152](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1152) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | Strictly ordered flag | `CommitComm.strictlyOrdered` at [commit.cc:1151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1151) |
-| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. **Recommended mitigation:** Add a `rob_insert_is_serialize_after[InsertWidth]` signal from Rename to IQ (asserted at ROB insert time when the inserted instruction has `IsSerializeAfter`), allowing the IQ to hold younger instructions immediately upon dispatch. This closes the detection window at the cost of one additional signal per insert slot from Rename to IQ. The Commit-produced `bc_serialize_after_active` signal remains as the authoritative deassertion mechanism (when the `SerializeAfter` instruction commits). **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. See also IQ block spec Section 2.13 and Rename block spec Section 7.4 for cross-references on this deviation. | New signal, no gem5 equivalent (see Section 6) |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. **Recommended mitigation:** Add a `rob_insert_is_serialize_after[InsertWidth]` signal from Rename to IQ (asserted at ROB insert time when the inserted instruction has `IsSerializeAfter`), allowing the IQ to hold younger instructions immediately upon dispatch. This closes the detection window at the cost of one additional signal per insert slot from Rename to IQ. The Commit-produced `bc_serialize_after_active` signal remains as the authoritative deassertion mechanism (when the `SerializeAfter` instruction commits). **Signal ownership note:** The `rob_insert_is_serialize_after` signal is produced by Rename and consumed by IQ — its definition (width, direction, protocol) belongs in the IQ block spec (Section 2.13) and Rename block spec (Section 2.7.2), not in the Commit spec. The Commit spec references it here only to document the detection-window mitigation. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2 for the full deviation rationale). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. **Cross-references:** Signal definition: this section (3.5.4). Deviation rationale: Section 7.2. IQ consumption: IQ block spec Section 2.13. Rename-side handling: Rename block spec Section 2.7.2. Top-level note: top-level spec Section 2.5. | New signal, no gem5 equivalent (see Section 7.2) |
 
 ### 3.6 Cross-Stage Input from IEW: `iew_has_stores_to_wb`
 
 | Signal | Width | Direction | Timing | Description | gem5 Source |
 |--------|-------|-----------|--------|-------------|-------------|
-| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW → Commit | Combinational (dedicated wire) | IEW/LSQ has stores pending writeback. Used in `emptyROB` four-way conjunction and `bc_non_spec_seqnum` guard. Must be a dedicated IEW→Commit wire, not on shared backward bus. **Timing:** Same-cycle combinational — no register at the IEW→Commit boundary. In gem5, `iewStage->hasStoresToWB(tid)` is a direct function call with no cycle delay; the hardware equivalent is a combinational point-to-point wire. **Naming note:** The top-level spec (Section 3.2.1) lists this as `bc_iew_has_stores_to_wb` in its backward bus IEW section, but the `bc_` prefix is misleading — this is a dedicated point-to-point wire, not a backward bus signal. This spec uses the plain `iew_has_stores_to_wb` naming. | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — cross-stage pointer call |
+| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW → Commit | Combinational (dedicated wire) | IEW/LSQ has stores pending writeback. Used in `emptyROB` four-way conjunction and `bc_non_spec_seqnum` guard. Must be a dedicated IEW→Commit wire, not on shared backward bus. **Timing:** Same-cycle combinational — no register at the IEW→Commit boundary. In gem5, `iewStage->hasStoresToWB(tid)` is a direct function call with no cycle delay; the hardware equivalent is a combinational point-to-point wire. **Naming note:** The top-level spec (Section 3.2.1) lists this as `bc_iew_has_stores_to_wb` in its backward bus IEW section, but the `bc_` prefix is misleading — this is a dedicated point-to-point wire, not a backward bus signal. This spec uses the plain `iew_has_stores_to_wb` naming. **Recommendation:** The top-level spec should either (a) use the plain name `iew_has_stores_to_wb` and note it as a dedicated wire (preferred, since it is not on the backward bus), or (b) add a prominent note that the `bc_` prefix is a naming convention artifact and the signal is a point-to-point wire, not a broadcast signal. | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — cross-stage pointer call |
 
 ### 3.7 SMT Arbitration Signals
 
@@ -1401,6 +1576,19 @@ sequence, with timing phase annotations:
       This allows all `commitWidth` head entries to be read simultaneously
       without multi-port SRAM overhead. The head pointer advancement is a
       simple bank-select increment.
+
+   **Default recommendation:** For `commitWidth ≤ 4`, the combinational
+   cascade is typically manageable without additional mitigation. For
+   `commitWidth ≥ 4`, use mitigations 1+2 (eligibility pre-compute +
+   speculative head offset fast path) as the default — these convert the
+   sequential eligibility chain to a parallel operation and eliminate the
+   carry-propagation bottleneck in head-pointer advancement. For
+   `commitWidth ≥ 8`, additionally use mitigation 5 (banked ROB SRAM) to
+   avoid multi-port SRAM overhead. Mitigation 3 (two-phase commit) is
+   recommended only for `commitWidth ≥ 16` or very high-frequency designs
+   where the half-cycle split is needed for timing closure. Mitigation 4
+   (commit-width throttling) is a fallback for area-constrained designs that
+   cannot afford the pre-compute logic or banked SRAM.
 4. **[Combinational] Broadcast**: Update backward bus signals
    (`freeROBEntries`, `emptyROB`, `usedROB`, `doneSeqNum`, squash signals).
    Clear `changedROBNumEntries[tid]` after broadcasting.
@@ -1761,7 +1949,19 @@ regs). The drain proceeds as follows:
 | `ROBSize` | unsigned | — | ROB entries per thread (or total for Dynamic partitioning) | `params.numROBEntries` |
 | `MaxDestRegs` | compile-time | — | Maximum destination registers per instruction | [limits.hh](file:///home/cp/gem5/src/cpu/o3/limits.hh) |
 | `CommitPolicy` | enum | RoundRobin | SMT commit arbitration policy (RoundRobin / OldestReady) | `params.smtCommitPolicy` at [commit.cc:105](file:///home/cp/gem5/src/cpu/o3/commit.cc#L105) |
-| `trapLatency` | Cycles | 13 | Latency from trap event generation to squash. Measured in **core clock cycles** (not ISA timer ticks). `generateTrapEvent()` schedules `processTrapEvent()` at `cpu->clockEdge(trapLatency)`; after this many core clock cycles, `trapSquash[tid]` is set and the squash is processed in the next `commit()` call. Total trap-to-squash latency is `trapLatency + 1` cycles (Section 4.2). The default of 13 cycles models the OS's interrupt-delivery latency — the time from trap detection to the OS handler being ready to receive control. This value is ISA- and OS-dependent; RISC-V may use a smaller value (e.g., 3–5) while x86 with its legacy interrupt controller may require more. A hardware implementation should make this parameter configurable per ISA. | `params.trapLatency` at [commit.cc:116](file:///home/cp/gem5/src/cpu/o3/commit.cc#L116); default from [BaseO3CPU.py:132](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L132) |
+| `trapLatency` | Cycles | 13 | Latency from trap event generation to squash. Measured in **core clock cycles** (not ISA timer ticks). `generateTrapEvent()` schedules `processTrapEvent()` at `cpu->clockEdge(trapLatency)`; after this many core clock cycles, `trapSquash[tid]` is set and the squash is processed in the next `commit()` call. Total trap-to-squash latency is `trapLatency + 1` cycles (Section 4.2). The default of 13 cycles models the OS's interrupt-delivery latency — the time from trap detection to the OS handler being ready to receive control. This value is ISA- and OS-dependent; RISC-V may use a smaller value (e.g., 3–5) while x86 with its legacy interrupt controller may require more. A hardware implementation should make this parameter configurable per ISA. **ISA-specific guidance:** | `params.trapLatency` at [commit.cc:116](file:///home/cp/gem5/src/cpu/o3/commit.cc#L116); default from [BaseO3CPU.py:132](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L132) |
+
+> **Recommended `trapLatency` values by ISA:**
+>
+> | ISA | Recommended `trapLatency` | Rationale |
+> |-----|--------------------------|-----------|
+> | RISC-V | 3–5 | Simple trap handling: write CSR, update PC. No vector table indirection. |
+> | ARM (AArch64) | 5–10 | Vector table indirection + syndrome register write. VBAR read adds latency. |
+> | x86-64 | 10–15 | IDT descriptor read + TSS switch potential + legacy interrupt controller overhead. Default of 13 models this path. |
+>
+> These values are starting points for hardware implementations. The actual
+> value depends on the specific trap handler implementation, interrupt
+> controller design, and whether the trap involves a privilege level change.
 | `iewToCommitDelay` | Cycles | 1 | Forward bus pipeline latency (IEW → Commit) | `params.iewToCommitDelay` at [commit.cc:108](file:///home/cp/gem5/src/cpu/o3/commit.cc#L108) |
 | `commitToIEWDelay` | Cycles | — | Backward bus pipeline latency (Commit → IEW) | `params.commitToIEWDelay` at [commit.cc:109](file:///home/cp/gem5/src/cpu/o3/commit.cc#L109) |
 | `renameWidth` | unsigned | — | Rename bandwidth (for getInsts in gem5; superseded in this spec) | `params.renameWidth` at [commit.cc:111](file:///home/cp/gem5/src/cpu/o3/commit.cc#L111) |
@@ -1813,6 +2013,9 @@ the `SerializeAfter` instruction commits.
   eliminates the `serializeOnNextInst` edge case and `SerializeBefore`
   conversion).
 - Top-level spec Section 2.5 (HW Implementation Note on `SerializeAfter`).
+- Commit block spec Section 3.5.4 (signal definition, detection window, and
+  `rob_insert_is_serialize_after` mitigation — the authoritative signal
+  definition is in Section 3.5.4; this section provides the deviation rationale).
 
 Reference: Section 2.5 HW Implementation Note on `SerializeAfter`.
 
@@ -1917,6 +2120,27 @@ normal insert cycles and overridden during squash processing.
 (Section 7.5) is the canonical reference for the `youngestSeqNum` dual-writer
 design; the ROB block spec Section 2.7.3 provides the ROB-side perspective but
 should defer to this section for arbitration priority.**
+
+**ROB SRAM write-port analysis for WB→ROB `canCommit` updates:** With the
+removal of `markCompletedInsts()`, the WB→ROB direct update path requires
+the ROB SRAM to support `MaxWidth` simultaneous `canCommit` writes per cycle
+(one per completing instruction). The total ROB write port requirement is:
+
+| Write Source | Ports | Width per Port | Notes |
+|-------------|-------|---------------|-------|
+| WB→ROB `canCommit` | `MaxWidth` | 1 bit | One per completing instruction |
+| WB→ROB fault flag | `MaxWidth` | 1 bit | One per completing instruction |
+| WB→ROB execution result | `MaxWidth` | ResultWidth | One per completing instruction |
+| Commit `clearCanCommit` | 1 | 1 bit | Only for non-speculative head |
+| Rename ROB insert | `InsertWidth` | DynInstWidth | New instruction insertion |
+
+For `MaxWidth = 8`, the ROB must support at least 8 `canCommit` write ports
+plus 8 fault flag write ports. This is a significant SRAM port requirement.
+A banked ROB SRAM (mitigation 5 in Section 4.1) distributes these writes
+across banks, reducing per-bank port count. Alternatively, a time-multiplexed
+write schedule (e.g., two half-cycle writes per port) can halve the physical
+port count at the cost of reduced per-cycle bandwidth. See ROB block spec
+Section on SRAM port arbitration for the detailed analysis.
 
 Reference: Sections 3.1.6, 3.3.4, 3.3.22 of the top-level spec.
 
@@ -2539,3 +2763,285 @@ the current spec (from prior review rounds):
 **Validated:** Yes. The semantics were not specified.
 
 **Change:** Added note to Section 3.2.2 `rob_retire_count_actual` signal description clarifying it is for debug/observability and may be omitted.
+
+### Fourth-Round Review Issues
+
+#### COMMIT-S13 (SIGNIFICANT): `freeingInProgress` drain starvation has no resolution mechanism
+
+**Issue (GLM #1, Kimi #2, MM CMT-8):** When commit-time frees consume all
+`MaxWidth × MaxDestRegs` ports, the FIP drain is completely starved. The spec
+documents this scenario but provides no mitigation.
+
+**C++ Validation:** Not applicable — FIP drain is a spec-only deviation
+(gem5 drains FIP in Rename, not Commit). The starvation scenario is real
+for hardware implementations.
+
+**Validated:** Yes. Forward-progress guarantee is needed.
+
+**Change:** Added "Drain starvation resolution" subsection to Section 2.9
+with three concrete mechanisms: (1) minimum drain reservation (recommended),
+(2) starvation counter, (3) proof of no persistent starvation. Recommended
+option 1 as the default.
+
+#### COMMIT-S14 (SIGNIFICANT): Commit loop critical path mitigation lacks default recommendation
+
+**Issue (GLM #4, Kimi #1):** Five mitigation strategies are listed but no
+default is mandated. A hardware designer must evaluate all five independently.
+
+**C++ Validation:** The combinational cascade is a hardware-only concern.
+The C++ loop is sequential software.
+
+**Validated:** Yes. A default recommendation is needed.
+
+**Change:** Added "Default recommendation" paragraph to Section 4.1 after
+the five mitigation strategies, recommending mitigations 1+2 for
+`commitWidth ≥ 4`, additionally mitigation 5 for `commitWidth ≥ 8`, and
+mitigation 3 only for `commitWidth ≥ 16`.
+
+#### COMMIT-M29 (MINOR): `cpu->trap()` multi-cycle handling interface not specified
+
+**Issue (GLM #5, Kimi I8):** The atomicity assumption note acknowledges
+hardware may need multiple cycles but no interface signals or state machine
+are defined for multi-cycle trap handling.
+
+**C++ Validation:** gem5's own comment at [commit.cc:1212-1213](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1212-L1213)
+notes this is "slightly unrealistic in terms of timing." The `noSquashFromTC`
+guard exists but no multi-cycle extension is defined.
+
+**Validated:** Yes. Interface signals are needed for multi-cycle trap.
+
+**Change:** Added "Multi-cycle trap handling (optional extension)" note to
+Section 2.3.2 with `trap_state[tid]` and `trap_update_done[tid]` signal
+definitions and the state machine behavior.
+
+#### COMMIT-M30 (MINOR): `bc_serialize_after_active` detection window mitigation signal ownership unclear
+
+**Issue (GLM #6, DS CMT-3, Kimi #10/15):** The recommended
+`rob_insert_is_serialize_after` signal is defined in the Commit spec but
+would be implemented in the Rename and IQ blocks. Cross-spec ownership is
+unclear. Cross-references between Section 3.5.4 and Section 7.2 are loose.
+
+**C++ Validation:** In gem5, `SerializeAfter` is handled by Rename converting
+to `SerializeBefore` at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
+The `rob_insert_is_serialize_after` signal is a spec-only addition.
+
+**Validated:** Yes. Signal ownership and cross-references need clarification.
+
+**Change:** (1) Added "Signal ownership note" to Section 3.5.4 clarifying
+that `rob_insert_is_serialize_after` definition belongs in IQ/Rename specs.
+(2) Added explicit cross-reference from Section 7.2 to Section 3.5.4 as
+the authoritative signal definition. (3) Added "Cross-references" block to
+Section 3.5.4 signal description with pointers to all related sections.
+
+#### COMMIT-M31 (MINOR): Interrupt SMT extension not specified
+
+**Issue (GLM #7, DS CMT-4, MM CMT-4):** The spec documents the thread-0-only
+limitation but provides no concrete hardware extension design for per-thread
+interrupt support.
+
+**C++ Validation:** `interrupt` is global ([commit.hh:420](file:///home/cp/gem5/src/cpu/o3/commit.hh#L420)),
+`canHandleInterrupts` is global ([commit.hh:450](file:///home/cp/gem5/src/cpu/o3/commit.hh#L450)),
+`handleInterrupt()` only processes thread 0 ([commit.cc:683](file:///home/cp/gem5/src/cpu/o3/commit.cc#L683)).
+
+**Validated:** Yes. A concrete extension proposal is needed.
+
+**Change:** Added "SMT interrupt extension (optional)" subsection to
+Section 2.10 with a table of per-thread signal/variable modifications and
+the logic replication description.
+
+#### COMMIT-M32 (MINOR): `checker` interactions not explicitly marked as simulation artifacts
+
+**Issue (GLM #12):** The spec marks `commitTick` and PC event queue as
+simulation artifacts but does not mention `cpu->checker` calls.
+
+**C++ Validation:** `cpu->checker->verify()` at [commit.cc:1029-1031](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1029-L1031)
+and [commit.cc:1201-1203](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1201-L1203)
+is a simulation-only verification mechanism.
+
+**Validated:** Yes. Explicit marking is needed for consistency.
+
+**Change:** Added "Additional simulation artifacts omitted from hardware"
+note after Section 2.3.3 step 15, listing `cpu->checker`,
+`cpu->traceFunctions()`, `updateComInstStats()`, and `cpu->instDone()`.
+
+#### COMMIT-M33 (MINOR): `checkEmptyROB` gating conditions not fully specified
+
+**Issue (Kimi #6):** The spec captures the role of `checkEmptyROB` but does
+not enumerate the exact conditions for setting and clearing it in a truth table.
+
+**C++ Validation:** The set condition is `changedROBNumEntries[tid] AND
+rob->isEmpty(tid)` at [commit.cc:868-875](file:///home/cp/gem5/src/cpu/o3/commit.cc#L868-L875).
+Clear is unconditional after evaluation at [commit.cc:888](file:///home/cp/gem5/src/cpu/o3/commit.cc#L888)
+and safety-cleared in `updateStatus()` at [commit.cc:429](file:///home/cp/gem5/src/cpu/o3/commit.cc#L429).
+
+**Validated:** Yes. A truth table makes the conditions explicit.
+
+**Change:** Added "`checkEmptyROB` set/clear truth table" to Section 2.7
+with all conditions and the key invariant that the flag is never held across
+cycles.
+
+#### COMMIT-M34 (MINOR): `SquashWidth` vs. `RmapSquashWidth` terminology unclear
+
+**Issue (Kimi #11):** The Commit spec uses `SquashWidth` while the RenameMap
+block spec uses `RmapSquashWidth`. A designer's mental model may diverge.
+
+**C++ Validation:** Both parameters are hardware-only (no gem5 equivalent).
+`SquashWidth` models the ROB walk bandwidth; `RmapSquashWidth` models the
+RenameMap write-port count.
+
+**Validated:** Yes. Clarification is needed.
+
+**Change:** Added "`SquashWidth` vs. `RmapSquashWidth`" note to Section 3.4.2
+explaining the relationship and recommended default.
+
+#### COMMIT-M35 (MINOR): HTM C++ line references not cited
+
+**Issue (Kimi #12):** The spec omits HTM but does not cite the specific C++
+lines, making it harder to revisit HTM support later.
+
+**C++ Validation:** HTM interactions are at [commit.cc:929-933](file:///home/cp/gem5/src/cpu/o3/commit.cc#L929-L933),
+[commit.cc:996-1008](file:///home/cp/gem5/src/cpu/o3/commit.cc#L996-L1008),
+[commit.cc:1143,1166-1178](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1143).
+
+**Validated:** Yes. Line references aid future extension.
+
+**Change:** Added "Key C++ HTM references for future extension" list to
+Section 2.12 with 6 specific line references covering nesting depth, fault
+conversion, interrupt postponement, state assertion, state variables, and reset.
+
+#### COMMIT-M36 (MINOR): `_status` / `_nextStatus` hardware mapping not documented
+
+**Issue (Kimi #14):** The C++ per-cycle update mechanism for `_status` and
+`_nextStatus` is not explicitly mapped to hardware.
+
+**C++ Validation:** `_status` is copied from `_nextStatus` at the end of
+`tick()` at [commit.cc:126-127](file:///home/cp/gem5/src/cpu/o3/commit.cc#L126-L127).
+
+**Validated:** Yes. The hardware equivalent should be documented.
+
+**Change:** Added "`_status` / `_nextStatus` hardware mapping" note to
+Section 2.14 explaining the registered state register pattern.
+
+#### COMMIT-M37 (MINOR): `pc[tid]` PCStateBase requires fixed-width encoding for HW
+
+**Issue (Kimi #9):** The spec does not enumerate the `PCStateBase` fields
+needed for the trap-squash redirect via `bc_commit_pc`.
+
+**C++ Validation:** `PCStateBase` is ISA-specific with polymorphic fields.
+
+**Validated:** Yes. A brief HW encoding note is needed.
+
+**Change:** Added "`bc_commit_pc` HW encoding note" to Section 3.5.1 with
+typical field list and ISA-specific sizing guidance.
+
+#### COMMIT-M38 (MINOR): ROB SRAM write-port analysis for WB→ROB `canCommit` updates
+
+**Issue (Kimi #7):** The `getInsts()`/`markCompletedInsts()` removal requires
+WB→ROB `canCommit` writes, but the ROB SRAM write port pressure is not analyzed.
+
+**C++ Validation:** Not applicable — area estimation is a hardware-only concern.
+
+**Validated:** Yes. Port-count analysis is needed.
+
+**Change:** Added "ROB SRAM write-port analysis" table to Section 7.5
+enumerating all write sources (WB→ROB, Commit clearCanCommit, Rename insert)
+with port counts and mitigation options.
+
+#### COMMIT-M39 (MINOR): `freeingInProgress` buffer depth justification
+
+**Issue (MM CMT-8):** The claim that `ROBSize × 2` is "sufficient for most
+ISAs" lacks empirical justification.
+
+**C++ Validation:** Not applicable — buffer sizing is a hardware-only concern.
+
+**Validated:** Yes. ISA-specific justification is needed.
+
+**Change:** Updated Section 2.9 buffer depth note with ISA-specific data
+(RISC-V ≤2, x86 ≤2, ARM ≤2 destination registers) and recommendation to
+size for the target ISA's worst-case `MaxDestRegs`.
+
+#### COMMIT-M40 (MINOR): `trapLatency` ISA-specific guidance missing
+
+**Issue (MM CMT-9):** No guidance on how to derive `trapLatency` for a new ISA.
+
+**C++ Validation:** The default of 13 comes from [BaseO3CPU.py:132](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L132).
+
+**Validated:** Yes. ISA-specific guidance is needed.
+
+**Change:** Added "Recommended `trapLatency` values by ISA" table to Section 6
+with RISC-V (3–5), ARM (5–10), and x86-64 (10–15) recommendations.
+
+#### COMMIT-M41 (MINOR): SMT drain behavior not documented
+
+**Issue (MM R10):** The spec does not discuss what happens when one thread
+drains while others continue executing.
+
+**C++ Validation:** `drainPending` and `drainImminent` are global variables
+in gem5 ([commit.hh:405-412](file:///home/cp/gem5/src/cpu/o3/commit.hh#L405-L412)).
+
+**Validated:** Yes. SMT drain behavior needs clarification.
+
+**Change:** Added "SMT drain behavior" note to Section 2.4.4 explaining
+global drain semantics, per-thread drain progression, and the requirement
+for all threads to reach quiescent state.
+
+#### COMMIT-M42 (MINOR): Consistency table missing `cmt_map_is_commit` granularity and top-level spec deviations
+
+**Issue (GLM #8, #13):** The consistency table in Section 3 does not include
+the `cmt_map_is_commit` granularity gap, the outdated reclamation description
+in top-level spec Section 2.7, or the FIP buffer location ambiguity in
+top-level spec Section 3.3.14.
+
+**C++ Validation:** These are documentation gaps between the block spec and
+the top-level spec, confirmed by cross-referencing.
+
+**Validated:** Yes. The consistency table should be comprehensive.
+
+**Change:** Added 3 entries to the Section 3 consistency table:
+`cmt_map_is_commit` granularity, top-level spec Section 2.7 outdated
+reclamation description, and top-level spec Section 3.3.14 FIP buffer
+location ambiguity.
+
+#### COMMIT-M43 (MINOR): `iew_has_stores_to_wb` naming reconciliation recommendation missing
+
+**Issue (GLM #9, MM CMT-3):** The naming inconsistency is documented but no
+reconciliation recommendation is provided.
+
+**C++ Validation:** `iewStage->hasStoresToWB(tid)` is a direct function call,
+not a backward bus signal.
+
+**Validated:** Yes. A recommendation is needed.
+
+**Change:** Added "Recommendation" to Section 3.6 signal description
+proposing two options: (a) use plain name (preferred) or (b) add prominent
+note about `bc_` prefix being a naming convention artifact.
+
+#### Issues Found to Be Already Addressed
+
+The following issues from the fourth-round reviews were found to be already
+addressed in the current spec (from prior review rounds):
+
+| Issue | Reviewer | Status | Location |
+|-------|----------|--------|----------|
+| Top-level spec has 10+ missing/incorrect signals | DS CMT-1, MM CMT-1 | Already documented | Section 3 consistency table |
+| `bc_squash_inst` semantic mismatch with top-level spec | DS CMT-2, GLM #2, Kimi #5 | Already documented | Section 3 consistency table + Section 3.5.1 |
+| `bc_serialize_after_active` detection window hazard | DS CMT-3 | Already documented with mitigation | Section 3.5.4 |
+| RenameMap `setEntry` port scaling deferred | DS CMT-5 | Already documented with area budget note | Section 3.3.1 |
+| `rob_retire_count_actual` optional | DS CMT-6, GLM #14, Kimi #13 | Already documented | Section 3.2.2 |
+| HTM support omitted | DS CMT-7, MM CMT-7 | Already documented | Section 2.12 |
+| `cmt_map_set_req_valid` dimension incorrect in top-level spec | GLM #3, Kimi #3 | Already documented | Section 3 consistency table + Section 3.3.1 |
+| Drain logic fragmented across sections | GLM #11 | Already addressed with cross-references | Section 2.3.3 step 14, Section 2.4.4 |
+| 8 signals missing from top-level spec | GLM #10 | Already documented | Section 3 consistency table |
+| `FetchTrapPending` dead code | GLM #15 | Already documented | Section 5.1 |
+| `Idle`/`Running` merge | GLM #16 | Already documented | Section 5.1 |
+| D-cache latency unboundedly blocks `emptyROB` | Kimi #8 | Already documented | Section 4.3 |
+| `bc_serialize_after_active` is HW-only | Kimi #10 | Already documented | Section 3.5.4, Section 7.2 |
+| No verification/test plan | MM CMT-10 | Out of scope for block spec | — |
+
+#### Issues Found to Be Invalid
+
+| Issue | Reviewer | Assessment |
+|-------|----------|------------|
+| Missing detailed signal definitions | GLM | **Invalid** — Section 3 already provides complete signal definitions. Remaining gaps are in the top-level spec. |
+| Missing timing constraints/latencies | GLM, Kimi | **Partially invalid** — Section 4 already provides substantial timing info. Specific gaps addressed as COMMIT-S8/S9 in prior rounds. |
+| Three SRAM write ports for ROB half-cycle time-multiplexing | MM | **Out of scope** — ROB SRAM port arbitration is in the ROB block spec. |

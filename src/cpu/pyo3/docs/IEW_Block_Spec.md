@@ -106,10 +106,23 @@ For each instruction entering dispatch:
 > `setCanCommit()` flag at dispatch does **not** mean the instruction has
 > executed; it means the instruction is eligible for commit processing once it
 > reaches the ROB head. Commit still waits for the instruction to complete
-> execution before actually committing it. In the hardware interface, this
-> maps to asserting `wb_rob_update_set_can_commit` at dispatch time for
-> non-speculative instruction types, separate from the writeback-phase
-> assertion for normal instructions.
+> execution before actually committing it.
+>
+> **Signal path for dispatch-time `setCanCommit()`:** Since ROB insertion
+> happens at Rename time (deviation #3, Section 7), the dispatch-time
+> `setCanCommit()` for non-speculative instructions is communicated to the
+> ROB via the Rename→ROB `rob_insert_set_can_commit[InsertWidth]` signal
+> (top-level spec Section 3.3.4), not via `wb_rob_update_set_can_commit`.
+> The IEW dispatch logic determines the instruction type and must signal
+> Rename (or directly drive the ROB insert interface) to assert
+> `rob_insert_set_can_commit` for non-speculative instruction types and
+> `rob_insert_set_executed` for NOPs at ROB insertion time. The
+> `wb_rob_update_set_can_commit` signal (Section 3.11) is used **only** for
+> writeback-phase assertions — it updates the ROB when an instruction
+> completes execution. These are two distinct signal paths with different
+> timing: insert-time (combinational with Rename→ROB insert) vs.
+> writeback-time (combinational with WB→ROB update). See ROB block spec
+> Section 2.2 for the interaction between insert-time and WB-time flags.
 
 > **`iq_insert_qualifier` encoding (Section 3.3.5):** `00` = normal speculative,
 > `01` = non-speculative (no source dependency edges registered; waits for
@@ -365,6 +378,18 @@ The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 > violations, and place completed instructions into the writeback pipeline
 > register. A hardware implementation should treat Execute as a dispatch mux and
 > result-collection network, not as a monolithic execution unit.
+>
+> **`inst->execute()` HW decomposition:** In gem5, `inst->execute()` is an
+> atomic function call that reads source registers, performs the operation, and
+> writes the result to the destination register — all within a single function
+> call, modeling zero-latency execution. For hardware, this must be decomposed
+> into three distinct phases: (a) **source register read** from PhysRegFile via
+> `rf_read_*` signals (Section 3.10), (b) **FU computation** — the result is
+> available after the FU's operation latency (tracked by `FUCompletion` events
+> in the IQ, Section 2.3.2), and (c) **destination register write** to
+> PhysRegFile via `rf_write_*` signals in the writeback stage (Section 2.4.4).
+> See Section 2.4.4 for the complete Read→Compute→Write timing diagram and
+> WAR hazard analysis.
 
 **Non-memory instructions:**
 - `inst->execute()` is called (reads source registers, performs the operation,
@@ -383,6 +408,16 @@ The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 - **Atomics (AMOs)**: Treated as stores for execution (`ldstQueue.executeStore()`).
   Produce a load-like result (previous memory value) that must be written to the
   destination register.
+
+**Software prefetch fault suppression:** After a load executes, if the
+instruction is a data prefetch (`inst->isDataPrefetch()`) or instruction
+prefetch (`inst->isInstPrefetch()`), any fault is explicitly cleared
+(`inst->fault = NoFault` at [iew.cc:1225-1227](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1225-L1227)).
+Prefetch instructions are performance hints — faults on them must not be
+raised to the architectural state. A hardware implementation must detect
+prefetch instructions in the Execute stage and clear any fault before
+placing the instruction into the writeback pipeline register, preventing
+the fault from reaching Commit.
 
 **Delayed translation:** If `inst->isTranslationDelayed()` and `fault == NoFault`,
 the instruction is deferred via `instQueue.deferMemInst(inst)` — a hardware page
@@ -623,6 +658,14 @@ arbitration (oldest seqNum first) as a design enhancement to reduce
 worst-case writeback latency for older instructions, but this is not modeled
 in gem5.
 
+> **Minimum writeback arbitration policy for HW:** A hardware implementation
+> must define an explicit writeback arbitration policy. **FIFO (issue-order)**
+> is the minimum requirement, matching gem5's behavior. **Age-based (oldest
+> seqNum first)** is recommended for performance, as it reduces worst-case
+> writeback latency for older instructions that may be on the critical path.
+> Any policy that can cause indefinite starvation of an instruction is
+> unacceptable.
+
 **Pending writeback queue:** When writeback bandwidth is exceeded, excess
 instructions occupy future slots in the writeback pipeline register (via the
 `wbCycle` offset). In gem5, this is not a separate queue structure — the
@@ -723,6 +766,22 @@ issued instruction reads from P, the read port must return the **newly
 written** value (bypass), not the stale value. This is a standard
 register file design requirement for out-of-order pipelines.
 
+> **Forwarding/bypass network specification:** The write→read bypass is
+> implemented as a forwarding mux on each PhysRegFile read port. When a
+> read request for physical register P arrives in the same cycle that a
+> writeback writes to P, the read port's output mux selects the writeback
+> data instead of the stored value. This requires: (1) a comparator per
+> read port that matches the read address against all active write addresses
+> in the same cycle, and (2) a priority mux that selects the **most recent**
+> write when multiple writebacks target the same register (which should not
+> occur per the same-register double-write invariant, but the mux must handle
+> it gracefully). The bypass is combinational — it does not add pipeline
+> latency. For multi-cycle operations, the bypass is not needed because the
+> write occurs in a later cycle than the read (the IQ's `issueToExecuteDelay`
+> pipeline register separates them). The bypass is only needed for
+> back-to-back dependent instructions where the producer's writeback and the
+> consumer's read occur in the same cycle (when `IQ_WAKE_SELECT_CYCLES=1`).
+
 **gem5 modeling:** gem5 models zero-latency PhysRegFile access. Source
 operands are read inside `inst->execute()` (via `inst->readIntRegOperand()`,
 etc.), which directly accesses the PhysRegFile's flat `RegFile` arrays
@@ -767,7 +826,7 @@ overridden by this older one.
      - Write `ic_squash_seqnum[tid] = inst->seqNum`
      - Write `ic_next_pc[tid] = advancePC(inst->pcState())` — the **redirect target** (correct PC to fetch from), not the mispredicted PC. In gem5, this is implemented as `set(toCommit->pc[tid], inst->pcState())` followed by `inst->staticInst->advancePC(*toCommit->pc[tid])` ([iew.cc:485-486](file:///home/cp/gem5/src/cpu/o3/iew.cc#L485-L486)). The `advancePC()` advances past the branch to the correct fall-through or taken target.
      - Write `ic_branch_taken[tid] = inst->pcState().branching()`
-     - Write `ic_mispredict_inst[tid] = inst` (non-null = branch mispredict)
+     - Write `ic_mispredict_inst[tid] = inst` (valid because `ic_squash_is_mispredict = 1`)
      - Write `ic_include_squash_inst[tid] = false`
    - Notify `ppMispredict` probe point
 
@@ -775,10 +834,10 @@ overridden by this older one.
 each using a different comparison to decide whether to overwrite an existing
 pending squash:
 
-| Squash Type | Comparison | Overwrite Condition | `includeSquashInst` | `mispredictInst` |
-|-------------|-----------|--------------------|--------------------|-------------------|
-| Branch mispredict (`squashDueToBranch`) | `inst->seqNum < squashedSeqNum` (strict) | New squash point is **strictly older** | `false` | `inst` (non-null) |
-| Memory violation (`squashDueToMemOrder`) | `inst->seqNum <= squashedSeqNum` (non-strict) | New squash point is **older or equal** | `true` | `NULL` |
+| Squash Type | Comparison | Overwrite Condition | `includeSquashInst` | `squashIsMispredict` |
+|-------------|-----------|--------------------|--------------------|----------------------|
+| Branch mispredict (`squashDueToBranch`) | `inst->seqNum < squashedSeqNum` (strict) | New squash point is **strictly older** | `false` | `1` (mispredict) |
+| Memory violation (`squashDueToMemOrder`) | `inst->seqNum <= squashedSeqNum` (non-strict) | New squash point is **older or equal** | `true` | `0` (violation) |
 
 The non-strict `<=` in the memory violation path ensures that if a branch
 mispredict and a memory violation are detected at the **same** instruction
@@ -803,6 +862,25 @@ unconditionally write their squash signals.
 `checkMisprediction()` ([iew.cc:1595-1625](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1595-L1625)),
 called from `LSQUnit::writeback()` when a load completes and its data changes
 the outcome of a dependent branch.
+
+> **`fetchRedirect[tid]` multi-squash behavior:** The `fetchRedirect[tid]`
+> flag is explicitly cleared to `false` at the start of `executeInsts()` every
+> cycle ([iew.cc:1144](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1144)). This
+> means that within a single cycle, only one squash direction can be recorded
+> per thread — the first squash (synchronous or async) to set
+> `fetchRedirect[tid] = true` wins, and subsequent squashes in the same cycle
+> can only override it if they target an older instruction (per the guard
+> condition). For the async path specifically: if `checkMisprediction()` fires
+> asynchronously (via `LdWritebackEvent`) in a cycle where
+> `executeInsts()` has not yet run, the async path sets
+> `fetchRedirect[tid] = true`. When `executeInsts()` later runs in the same
+> cycle, it first clears `fetchRedirect[tid]` to `false`, then processes
+> synchronous mispredicts which may re-set it. The net effect is that the
+> synchronous path's result takes precedence if it fires in the same cycle,
+> because the clearing at the start of `executeInsts()` resets the flag before
+> synchronous checks. However, the async path's `instToCommit()` write is not
+> undone — the instruction is still placed in the writeback pipeline register.
+> See Section 4.6.5 for the full squash-async-writeback priority analysis.
 
 **Two call sites — synchronous vs. asynchronous:**
 
@@ -861,11 +939,11 @@ per violation event.
    - Call `squashDueToMemOrder(violator, tid)`:
      - Write `ic_squash[tid] = true`
      - Write `ic_squash_seqnum[tid] = violator->seqNum`
-     - Write `ic_mispredict_inst[tid] = NULL` (null = memory violation, not branch)
+     - Write `ic_mispredict_inst[tid]` = don't-care (because `ic_squash_is_mispredict = 0`)
      - Write `ic_include_squash_inst[tid] = true` (must include the violator)
 
-**Squash discrimination:** `ic_mispredict_inst != null` signals a branch
-mispredict; `ic_mispredict_inst == null` signals a memory ordering violation.
+**Squash discrimination:** `ic_squash_is_mispredict = 1` signals a branch
+mispredict; `ic_squash_is_mispredict = 0` signals a memory ordering violation.
 Commit uses this to distinguish squash types and apply the correct recovery.
 
 **Memory violation vs. branch mispredict priority:** If both are detected in
@@ -897,6 +975,16 @@ until cycle N+1 at the earliest.
 in-flight to D-cache at a time. A `storeInFlight` boolean (per LSQ unit) gates
 the writeback loop. See LSQ block spec Section 2.6 for the complete store
 writeback state machine and TSO enforcement.
+
+> **`LsqWritebackEvent` vs. `LdWritebackEvent`:** The store writeback path
+> uses a distinct `LsqWritebackEvent` (or `WritebackEvent` in the LSQ code)
+> that fires when a store conditional fails or when a store writeback D-cache
+> response arrives. This is different from the `LdWritebackEvent` used for
+> async load writeback (Section 2.3.7). The key asymmetry: load writeback is
+> triggered by D-cache response to a load request, while store writeback is
+> triggered by the commit-driven `writebackStores()` loop (Phase 5) and by
+> store conditional failure events. See LSQ block spec Section 2.6 for the
+> complete `LsqWritebackEvent` lifecycle.
 
 **Store writeback timing diagram:**
 
@@ -1388,6 +1476,16 @@ Execute in cycle N+1 (or after `issueToExecuteDelay` cycles).
 > **gem5:** `TimeBuffer<IssueStruct> issueToExecQueue` with `backComSize` and
 > `forwardComSize` parameters.
 
+> **`issueToExecuteDelay > 1` pipeline register:** With the default value of
+> 1, `iq_to_exec` is a single-entry pipeline register — instructions written
+> in cycle N are available to Execute in cycle N+1. If `issueToExecuteDelay`
+> is increased (e.g., for timing relaxation), `iq_to_exec` becomes a
+> multi-entry shift register with `issueToExecuteDelay` entries. Instructions
+> issued in cycle N emerge at Execute in cycle N + `issueToExecuteDelay`. The
+> IQ must account for this additional latency when scheduling back-to-back
+> dependent instructions — the `FUCompletion` event scheduling already
+> incorporates `issueToExecuteDelay` into its timing calculation.
+
 ### 3.3 Forward Interface: IEW → Commit (`iew_to_commit`)
 
 Carries **only squash signals** (instruction bundle removed — see Section 2.4).
@@ -1395,20 +1493,22 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Registered (arrives `iewToCommitDelay` after IEW output) | Squash request flag |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Registered | Instruction that mispredicted (non-null = branch mispredict; null = memory violation) |
+| `ic_squash_is_mispredict[MaxThreads]` | MaxThreads | Registered | Squash type: 1 = branch mispredict, 0 = memory violation. Required hardware encoding replacing the null-pointer convention on `ic_mispredict_inst`. |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Registered | Instruction that mispredicted (valid only when `ic_squash_is_mispredict = 1`; don't-care when 0) |
 
 > **`ic_mispredict_inst` encoding:** `BranchInfoWidth` is a narrower bundle
 > than full `DynInstWidth`, carrying only the fields needed for squash
 > discrimination and redirect: `seqnum`, `tid`, `pc`, `branchType`,
 > `predictedTarget`, and `branchTaken`. See top-level spec Section 3.4.5 for
-> the complete per-field breakdown. In hardware, the null-pointer convention
-> (`ic_mispredict_inst == null` for memory violation) must be encoded as a
-> specific bit pattern. Two options: (1) use an all-zeros encoding for null
-> (since a valid instruction always has a non-zero seqnum), or (2) replace
-> the null-pointer convention with an explicit `ic_squash_is_mispredict[MaxThreads]`
-> 1-bit flag (1 = branch mispredict, 0 = memory violation). Option (2) is
-> recommended for hardware clarity — it eliminates the need for null detection
-> logic and makes the squash type explicit on the interface.
+> the complete per-field breakdown. For hardware, the null-pointer convention
+> (`ic_mispredict_inst == null` for memory violation) must be replaced with an
+> explicit `ic_squash_is_mispredict[MaxThreads]` 1-bit flag (1 = branch
+> mispredict, 0 = memory violation). This is the **required** hardware
+> encoding — it eliminates null-detection logic, makes the squash type
+> unambiguous on the interface, and avoids the need for a special all-zeros
+> bit pattern. The `ic_mispredict_inst` signal is valid only when
+> `ic_squash_is_mispredict = 1`; when `ic_squash_is_mispredict = 0`, the
+> `ic_mispredict_inst` fields are don't-care.
 
 > **`ic_next_pc` per-squash-type semantics:**
 >
@@ -1419,7 +1519,7 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Registered | **Redirect target** — the correct PC to fetch from after the branch. For branch mispredicts: set to `inst->pcState()` (the mispredicted branch's resolved PC state) with `advancePC()` applied, yielding the fall-through or taken target. For memory violations: set to `inst->pcState()` of the violator (no advancePC). This is **not** the mispredicted PC — it is the PC that Fetch should redirect to. See Section 2.5 for the generation logic. |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Registered | Squash all younger than this seqNum. For branch mispredict: the mispredicted branch's seqNum. For memory violation: the violator load's seqNum (sourced from `lsq_store_violator_seqnum`, Section 3.8). |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Registered | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
-| `ic_branch_taken[MaxThreads]` | MaxThreads | Registered | Actual branch direction (valid only when `ic_mispredict_inst != null`) |
+| `ic_branch_taken[MaxThreads]` | MaxThreads | Registered | Actual branch direction (valid only when `ic_squash_is_mispredict = 1`) |
 
 > **gem5:** TimeBuffer<IEWStruct> with `iewToCommitDelay = 1`.
 > Fields `branchMispredict` and `mispredPC` in `IEWStruct` are dead code —
@@ -1471,7 +1571,10 @@ Signal source is indicated in the "gem5 Origin" column.
 > real-time status signal needed for cycle-by-cycle commit decisions. The `bc_`
 > prefix is retained for naming consistency with other backward bus signals,
 > but this signal is **not routed through the shared backward bus** — it is a
-> point-to-point dedicated wire from IEW to Commit.
+> point-to-point dedicated wire from IEW to Commit. The preferred name
+> `iew_has_stores_to_wb` (without the `bc_` prefix) is used in the Commit
+> block spec and the top-level spec; the two names refer to the same signal.
+> A hardware implementation should adopt one naming convention consistently.
 
 ### 3.5 IEW → IQ Interface (insert / commit / wake)
 
@@ -1563,6 +1666,16 @@ Signal source is indicated in the "gem5 Origin" column.
 | `lsq_commit_load_seqnum` | SeqNumWidth | Commit cycle (delayed by `commitToIEWDelay`) | Commit loads up to this seqNum |
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit cycle (delayed by `commitToIEWDelay`) | Commit stores up to this seqNum |
 | `lsq_writeback_req` | 1 | Writeback cycle (≥1 cycle after commit) | Request store writeback to D-cache |
+
+> **Store writeback bandwidth enforcement:** The `StoreWritebackWidth`
+> design parameter (Section 6) limits the number of stores written back to
+> D-cache per cycle. When more stores are ready than `StoreWritebackWidth`,
+> excess stores wait for the next cycle. Under TSO, `storeInFlight` constrains
+> this to 1 store per cycle regardless. The LSQ block spec Section 2.6
+> defines the store writeback state machine that enforces this bandwidth limit.
+> A `lsq_writeback_credit` signal (credit-based flow control from the D-cache
+> side) may be added if the D-cache has limited store ports; see LSQ block
+> spec Section 3.3 for the complete signal definition.
 
 > **`lsq_insert_load_inst` / `lsq_insert_store_inst` DynInstWidth decomposition:**
 > These bundles carry 9 sub-fields per instruction, including `lsqii_seqnum`,
@@ -1701,7 +1814,7 @@ Up to `MaxWidth` completions per cycle (Section 3.3.22).
 | `wb_rob_update_result[MaxWidth][MaxDestRegs]` | RegDataWidth | Writeback cycle | Execution result data |
 | `wb_rob_update_fault[MaxWidth]` | FaultWidth | Writeback cycle | Fault encountered (0 = no fault) |
 | `wb_rob_update_set_completed[MaxWidth]` | 1 | Writeback cycle | Mark execution-complete (`setExecuted()`) |
-| `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Writeback cycle | Mark commit-ready (`setCanCommit()`) |
+| `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Writeback cycle | Mark commit-ready (`setCanCommit()`). **Writeback-phase only** — this signal updates the ROB when an instruction completes execution. For dispatch-time `setCanCommit()` (non-speculative instructions and NOPs), use the Rename→ROB `rob_insert_set_can_commit` signal instead (see Section 2.1 and top-level spec Section 3.3.4). |
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Writeback cycle | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Writeback cycle | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Writeback cycle | Effective address for load/store |
@@ -1934,6 +2047,27 @@ interacts with synchronous IEW state:
 3. **Activity notification:** `activityThisCycle()` is called in both paths to
    ensure the CPU does not deschedule while async work is pending.
 
+4. **Squash-async-writeback priority rule:** When a synchronous squash (from
+   `executeInsts()` in Phase 4) and an asynchronous writeback (from
+   `LdWritebackEvent`) fire in the same cycle, the synchronous squash takes
+   priority for `toCommit->squash[]` and `fetchRedirect[]` writes. The async
+   writeback's `checkMisprediction()` is suppressed if `fetchRedirect[tid]`
+   is already set by the synchronous path. This is consistent with the guard
+   condition `!fetchRedirect[tid] || !toCommit->squash[tid] ||
+   toCommit->squashedSeqNum[tid] > inst->seqNum` — if the synchronous path
+   has already set `fetchRedirect[tid] = true`, the async path will not
+   overwrite it unless the async instruction is older (smaller seqNum).
+
+5. **Async writeback bandwidth bound:** The maximum number of asynchronous
+   load writebacks that can fire in the same cycle is bounded by the D-cache
+   response port count. A hardware implementation should define a design
+   parameter `MaxAsyncWritebacksPerCycle` (typically 1 or equal to the number
+   of D-cache response ports). If the number of simultaneous D-cache responses
+   exceeds this bound, excess responses are serialized across consecutive
+   cycles. This parameter bounds the `instToCommit()` slot consumption by
+   async events, preventing unbounded writeback pipeline register writes
+   outside of Phase 4.
+
 #### 4.6.6 Interface Handshake Requirements
 
 All request-response interfaces must follow a valid/ack handshake protocol:
@@ -1953,7 +2087,9 @@ All request-response interfaces must follow a valid/ack handshake protocol:
 
 ### 5.1 IEW Thread Dispatch States
 
-The dispatch sub-stage maintains per-thread state (`dispatchStatus[tid]`).
+The dispatch sub-stage maintains per-thread state (`dispatchStatus[tid]`,
+declared as `StageStatus dispatchStatus[MaxThreads]` at
+[iew.hh:115](file:///home/cp/gem5/src/cpu/o3/iew.hh#L115)).
 
 ```
                   ┌──────────────┐
@@ -2124,6 +2260,8 @@ stores cannot be written back while another store is in flight.
 | `issueWidth` | runtime | — | Maximum instructions issued per cycle |
 | `wbWidth` | runtime | — | Maximum instructions written back per cycle |
 | `StoreWritebackWidth` | design | 1 (minimum under TSO) | Maximum stores written back to D-cache per cycle. In gem5, `writebackStores()` is unbounded; hardware requires a fixed limit. Under TSO, `storeInFlight` constrains this to 1. |
+| `PendingWBQueueDepth` | design | `wbWidth * 2` (recommended) | Depth of the bounded pending writeback queue. When the writeback pipeline register is full (all `wbWidth` slots occupied across `wbCycle` entries), excess instructions are buffered in this queue. If the queue is also full, execute stalls. In gem5, the `TimeBuffer<IEWStruct>` serves this role with depth `iewToCommitDelay + 1` (default 2), but hardware should use a dedicated queue with an explicit depth bound to prevent unbounded `wbCycle` growth (Section 2.4.3). |
+| `MaxAsyncWritebacksPerCycle` | design | 1 (or equal to D-cache response ports) | Maximum number of asynchronous load writebacks (`LdWritebackEvent`) that can fire in the same cycle. Bounds the `instToCommit()` slot consumption by async events outside of Phase 4 (Section 4.6.5). Excess D-cache responses are serialized across consecutive cycles. |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
 | `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
 | `commitToIEWDelay` | runtime | — | Pipeline register delay Commit→IEW (backward bus) |
