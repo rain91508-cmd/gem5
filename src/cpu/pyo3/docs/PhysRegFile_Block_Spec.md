@@ -44,11 +44,15 @@ class, plus a `PhysRegId`-only vector for the non-renameable misc class:
 | Vector-element | `VecElemClass` | `vectorElemRegFile` | `VecElemDataWidth` | Per-lane scalar view of vector regs; sizing per Section 2.2 |
 | Predicate | `VecPredRegClass` | `vecPredRegFile` | `VecPredDataWidth` | Wide — see Section 2.3 |
 | Matrix | `MatRegClass` | `matRegFile` | `MatDataWidth` | Wide — see Section 2.3 |
-| Condition-code | `CCRegClass` | `ccRegFile` | `CCDataWidth` | Scalar CC regs |
+| Condition-code | `CCRegClass` | `ccRegFile` | `CCDataWidth` | Scalar CC regs; `NumPhysCCRegs` may be 0 for ISAs that encode condition codes within integer registers (e.g., RISC-V) |
 | Miscellaneous | `MiscRegClass` | **none** (PhysRegId-only) | N/A | No data in PhysRegFile; see Section 2.4 |
 
 Each sub-file is a flat array of `NumPhysRegs[class]` entries. Data width
-parameters are defined in Section 7 (Design Parameters).
+parameters are defined in Section 7 (Design Parameters). When a class has
+zero physical registers (e.g., `NumPhysCCRegs = 0` for RISC-V), the
+corresponding sub-file and `PhysRegId` vector are empty — no SRAM is
+instantiated and no flat index range is allocated for that class. The
+Scoreboard bit-vector length is reduced accordingly.
 
 ### 2.2 Vector-Element Register File Sizing
 
@@ -74,11 +78,24 @@ Vector, predicate, and matrix registers may exceed `RegVal` width (typically
 
 - **Scalar classes** (Int, Float, VecElem, CC): `getReg()` returns `RegVal`
   directly ([regfile.hh:173-203](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173-L203)).
+  **Note:** The scalar `getReg()` overload panics on wide register classes
+  (Vec, VecPred, Mat) and `InvalidRegClass` — it hits the `default` case
+  in the switch ([regfile.hh:200-201](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L201)).
+  In hardware, this means `rf_read_req_valid` must never be asserted for a
+  wide-class register on the scalar read path; wide reads must use the wide
+  read interface (Section 3.7 for `MULTI_BEAT`, or `MaxDataWidth`-wide
+  `rf_read_data` for `WIDE_BUS`/`DEDICATED_PORT`).
 - **Wide classes** (VecReg, VecPredReg, MatReg): `getReg(phys_reg, void*)`
   copies via `memcpy` into a caller-provided buffer
   ([regfile.hh:218-234](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L218-234));
   `getWritableReg()` returns a raw pointer into the internal storage
-  ([regfile.hh:244-260](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L244-260)).
+  ([regfile.hh:244-260](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L244-L260)).
+  **Note:** `getWritableReg()` supports **only** Vec, VecPred, and Mat
+  classes — it panics on all other classes
+  ([regfile.hh:257-258](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L257-L258)).
+  In hardware, this means the read-modify-write path (Section 2.3,
+  "Hardware equivalent of `getWritableReg()`") is only applicable to wide
+  register classes.
 
 For hardware, wide register transfers use one of:
 1. **Wide data bus** (`WIDE_REGISTER_MODE = WIDE_BUS`): `MaxDataWidth`-bit bus
@@ -389,15 +406,18 @@ spec Section 3.3.11.
 defines the PhysRegFile interface signals. The following signals are defined in
 this block spec but not present in the top-level spec's interface tables:
 `rf_read_data_valid`, `rf_write_byte_enable`, `rf_write_wide_phys_reg`,
-`rf_write_wide_byte_enable`. These signals should be added to the top-level
-spec Section 3.3.11 in a future update to maintain consistency.
+`rf_write_wide_byte_enable`, `rf_ecc_corrected`, `rf_ecc_uncorrectable`.
+These signals should be added to the top-level spec Section 3.3.11 in a
+future update to maintain consistency.
 
 **Top-level spec parameter consistency note:** The top-level spec Section 5.7
 lists `RF_READ_LATENCY` as "0 or 1", while this block spec supports values
 0, 1, or 2 (see Section 4.1). The extended range accommodates high-frequency
 designs where a single SRAM read cannot complete within one clock cycle. The
 top-level spec Section 5.7 should be updated to reflect the range "0, 1, or 2"
-in a future update.
+in a future update. Additionally, the top-level spec Section 5.7 is missing
+`RF_WRITE_LATENCY` (0 or 1; see Section 4.2) and `rf_wide_endian` (default
+`Little`; see Section 2.3) parameters that are defined in this block spec.
 
 ### 3.1 Execute → PhysRegFile (Read Request)
 
@@ -910,6 +930,41 @@ The lock is per-sub-file, not per-port. A multi-beat write locks the
 sub-file's write port; a multi-beat read locks the sub-file's read port.
 Read and write ports are independent — a multi-beat read does not block
 scalar writes to the same sub-file, and vice versa.
+
+**Sub-file write port lock FSM (MULTI_BEAT mode only):**
+
+```
+                rf_write_wide_valid && rf_write_wide_beat == 0
+   IDLE  ───────────────────────────────────────────────────▶  LOCKED
+     ▲                                                          │
+     │                                                          │
+     │  rf_write_wide_last == 1 (lock held through last beat)   │
+     └──────────────────────────────────────────────────────────┘
+     (or: rf_write_wide_valid deasserted → lock released next cycle)
+```
+
+- **Lock acquisition:** Cycle in which `rf_write_wide_valid` is first
+  asserted with `rf_write_wide_beat = 0`.
+- **Lock release:** Cycle after `rf_write_wide_last` is asserted (or after
+  `rf_write_wide_valid` deasserts due to squash/abort).
+
+**Sub-file read port lock FSM (MULTI_BEAT mode only):**
+
+```
+                rf_read_req_valid && (reg_class is wide)
+   IDLE  ───────────────────────────────────────────────────▶  LOCKED
+     ▲                                                          │
+     │                                                          │
+     │  Cycle after SRAM read completes (RF_READ_LATENCY+1)     │
+     └──────────────────────────────────────────────────────────┘
+```
+
+- **Lock acquisition:** Cycle in which `rf_read_req_valid` is asserted for
+  a wide-register class.
+- **Lock release:** `RF_READ_LATENCY + 1` cycles after acquisition (cycle
+  N+1 for `RF_READ_LATENCY = 0`, N+2 for `RF_READ_LATENCY = 1`, N+3 for
+  `RF_READ_LATENCY = 2`). The port is released after the SRAM read
+  completes — beat delivery continues after lock release (Section 4.7).
 
 **Optional lock status output:** An implementation may provide an
 `rf_wide_locked[NumRegClasses_renameable]` status signal that asserts for one
@@ -1660,7 +1715,7 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `NumPhysVecElemRegs` | Physical vector-element registers | `NumPhysVecRegs × ElemsPerVec` | Derived (Section 2.2) |
 | `NumPhysVecPredRegs` | Physical predicate registers | 128–256 | Top-level spec `NumPhysRegs` per class |
 | `NumPhysMatRegs` | Physical matrix registers | 64–128 | Top-level spec `NumPhysRegs` per class |
-| `NumPhysCCRegs` | Physical condition-code registers | 128–256 | Top-level spec `NumPhysRegs` per class |
+| `NumPhysCCRegs` | Physical condition-code registers | 0 or 128–256 | Top-level spec `NumPhysRegs` per class; may be 0 for ISAs that encode condition codes within integer registers (e.g., RISC-V) |
 | `NumMiscRegs` | Miscellaneous (CSR) registers (ISA-defined) | 256–1024 | ISA-specific; no data in PhysRegFile |
 | `IntDataWidth` | Integer register data width | 64 | Arch-width `RegVal` |
 | `FltDataWidth` | Float register data width | 64 | Arch-width `RegVal` |
@@ -1685,6 +1740,40 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `RF_RESET_BANDWIDTH` | Number of register entries zeroed per cycle during reset sweep | `WritebackWidth` | Default: `WritebackWidth` (one writeback slot's worth of sweep bandwidth per cycle); worst-case reset latency: `ceil(NumPhysRegs / RF_RESET_BANDWIDTH)` cycles (see Section 2.6) |
 | `MaxThreads` | Number of hardware threads sharing the PhysRegFile | 1–8 | Top-level spec; determines `rf_thread_reset_valid[tid]` width (`MaxThreads` bits) |
 | `rf_wide_endian` | Byte ordering for multi-beat wide register transfers | `Little` | Default: `Little`; set to `Big` for big-endian ISAs (see Section 2.3) |
+
+### 7.1 Hardware Resource Usage Estimates
+
+The following estimates are for a 4-wide machine with SVE 512b vectors and
+default configuration parameters (`NumPhysIntRegs=256`, `NumPhysFloatRegs=256`,
+`NumPhysVecRegs=128`, `NumPhysVecPredRegs=32`, `NumPhysMatRegs=2`,
+`NumPhysCCRegs=64`):
+
+**Storage resources:**
+
+| Sub-file | Entries | Width (bits) | Total (bits) | Notes |
+|----------|---------|--------------|--------------|-------|
+| `intRegFile` | 256 | 64 | 16,384 | 2 KB |
+| `floatRegFile` | 256 | 64 | 16,384 | 2 KB |
+| `vectorRegFile` | 128 | 512 | 65,536 | 8 KB (WIDE_BUS mode) |
+| `vectorElemRegFile` | 128×8 = 1024 | 64 | 65,536 | 8 KB |
+| `vecPredRegFile` | 32 | 256 | 8,192 | 1 KB |
+| `matRegFile` | 2 | 512 | 1,024 | 128 B |
+| `ccRegFile` | 64 | 64 | 4,096 | 512 B |
+| **Total data SRAM** | — | — | **~177 KB** | Dominated by Vec/VecElem |
+
+For wider vectors (SVE 2048b), multiply Vec/VecElem by 4×: ~370 KB total.
+
+**Bypass network (4-wide, 3 src, 4 WB slots):**
+
+| Resource | Count | Width (bits) | Total (bits) | Notes |
+|----------|-------|--------------|--------------|-------|
+| Comparators | 12 × 4 = 48 | PhysRegIdWidth | ~1,296 | One per (src, WB) pair |
+| Bypass MUX (scalar) | 12 | 64 | 768 | Per-source 4:1 priority select |
+| Bypass MUX (wide, WIDE_BUS) | 12 | 512 | 6,144 | Per-source 4:1 wide select |
+
+**ECC overhead:** SECDED on 64-bit sub-files adds 7 bits per entry (10.9%
+overhead). For wide sub-files in `MULTI_BEAT` mode, per-beat SECDED adds
+7 bits per 64-bit beat.
 
 ---
 
@@ -1740,6 +1829,15 @@ The `PhysRegIdWidth` signal carries `phys_reg_class` + `phys_reg_index`; the
 flat index can be computed locally in the PhysRegFile for SRAM addressing if
 a unified address space is desired, or each sub-file can be addressed
 independently via the class selector.
+
+**Flat index is construction-time only:** The flat index is computed at
+construction and never updated. The `flatIndex` field is consumed only by
+the Scoreboard (readiness bit-vector index) and the FreeList (allocation
+tracking). The PhysRegFile's `getReg()` and `setReg()` methods use
+`classValue()` and `index()` only — the flat index is irrelevant to the
+read/write path. In hardware, the `PhysRegIdWidth` signal bundle does not
+need to carry the flat index as a separate wire; it can be computed on
+demand from `(class, index)` via a small per-class offset lookup table.
 
 ### 8.4 gem5's `setReg(InvalidRegClass)` No-Op
 
@@ -1894,6 +1992,26 @@ pass/fail indication.
 
 gem5 does not model BIST or DFT. A hardware implementation must include MBIST
 controllers and scan insertion per the foundry's SRAM compiler guidelines.
+
+---
+
+### 9.5 Function-to-Signal Mapping
+
+The following table maps each gem5 C++ method to its corresponding hardware
+signal interface, providing a direct translation reference for implementers:
+
+| gem5 Function | Lines | Hardware Signal Mapping | Spec Section |
+|---------------|-------|------------------------|--------------|
+| `PhysRegFile` ctor | regfile.cc:52-141 | `rst_n` + `RF_RESET_BANDWIDTH` sweep; flat index assignment in PhysRegId table | 2.5, 2.6 |
+| `~PhysRegFile` | regfile.hh:159 | (trivial — no HW equivalent) | — |
+| `initFreeList` | regfile.cc:144-194 | FreeList population via FreeList block (post-reset) | 2.5 |
+| `totalNumPhysRegs` | regfile.hh:165 | `totalNumRegs` (for scoreboard bit-vector length) | 5.4 |
+| `getMiscRegId` | regfile.hh:168-170 | `miscRegIds` table lookup for CSR file index | 2.4, 5.3 |
+| `getReg(PhysRegIdPtr)` | regfile.hh:172-203 | `rf_read_req_*` + `rf_read_data` (scalar path) | 3.1, 3.2 |
+| `getReg(PhysRegIdPtr, void*)` | regfile.hh:205-242 | `rf_read_req_*` + `rf_read_data` (wide path) or `rf_read_wide_*` (MULTI_BEAT) | 3.1, 3.2, 3.7 |
+| `getWritableReg` | regfile.hh:244-260 | RMW sequence or byte-write strobe on write port | 2.3, 6.3.3 |
+| `setReg(PhysRegIdPtr, RegVal)` | regfile.hh:262-294 | `rf_write_req_*` + `rf_write_data` (scalar) | 3.3 |
+| `setReg(PhysRegIdPtr, const void*)` | regfile.hh:296-333 | `rf_write_req_*` + `rf_write_data` (wide) or `rf_write_wide_*` (MULTI_BEAT) | 3.3, 3.6 |
 
 ---
 
@@ -2609,3 +2727,142 @@ arrays are **thread-agnostic** — indexed solely by
 `(reg_class, phys_reg_index)` with no thread-ID tagging. Thread isolation
 is provided by the per-thread rename maps. Added C++ reference to the single
 shared `regFile` instance.
+
+### Round 5 Review Issues (DS / GLM / Kimi / MM)
+
+#### PRF-R5-M1 (MINOR): NumPhysCCRegs may be 0 for some ISAs
+
+**Issue:** (DS, GLM) The default parameter set in PyMTL3 has
+`NumPhysCCRegs = 0`, which would make the CC sub-file empty. This is
+likely a RISC-V-specific default (RISC-V encodes condition codes within
+integer registers). The spec should note that `NumPhysCCRegs` may be 0.
+
+**C++ Validation:** The `numPhysicalCCRegs` constructor parameter
+([regfile.cc:57](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L57)) can be
+0. When 0, the `ccRegFile` `RegFile` instance is constructed with size 0
+and `ccRegIds` is an empty vector. The `totalNumRegs` computation
+([regfile.cc:79-83](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L79-L83))
+simply adds 0 for the CC class. The `initFreeList()` method skips the CC
+loop when `numPhysicalCCRegs = 0` (the loop bound is 0). No SRAM is
+instantiated for an empty class.
+
+**Validated:** Yes. The spec should document this ISA-specific behavior.
+
+**Change:** Added note in Section 2.1 (Register Classes table) that
+`NumPhysCCRegs` may be 0 for ISAs that encode condition codes within
+integer registers (e.g., RISC-V). Added paragraph explaining that when a
+class has zero physical registers, no SRAM is instantiated and no flat
+index range is allocated.
+
+#### PRF-R5-M2 (MINOR): Scalar getReg() panics on wide classes
+
+**Issue:** (MM) The scalar `getReg(PhysRegIdPtr)` overload panics on wide
+register classes (Vec, VecPred, Mat) and `InvalidRegClass`. The spec
+mentions that wide reads use `getReg(void*)` but does not explicitly state
+that the scalar overload is invalid for wide classes.
+
+**C++ Validation:** The scalar `getReg()` at
+[regfile.hh:200-201](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L201)
+hits `default: panic("Unsupported register class type %d.", type)` for
+Vec, VecPred, Mat, and InvalidRegClass. Only Int, Float, VecElem, and CC
+are handled. This is a hard constraint — the scalar read path cannot be
+used for wide registers.
+
+**Validated:** Yes. Hardware implementers need to know that the scalar
+read path must never be used for wide register classes.
+
+**Change:** Added note in Section 2.3 (Wide Register Support) that the
+scalar `getReg()` overload panics on wide classes, and that in hardware
+`rf_read_req_valid` must never be asserted for a wide-class register on
+the scalar read path.
+
+#### PRF-R5-M3 (MINOR): getWritableReg() only supports wide classes
+
+**Issue:** (MM) `getWritableReg()` supports only Vec, VecPred, and Mat
+classes — it panics on all other classes. The spec mentions
+`getWritableReg()` in the context of wide register modification but does
+not explicitly state this class restriction.
+
+**C++ Validation:** `getWritableReg()` at
+[regfile.hh:257-258](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L257-L258)
+hits `default: panic("Unrecognized register class type %d.", type)` for
+all classes except Vec, VecPred, and Mat. This confirms the RMW path is
+only applicable to wide register classes.
+
+**Validated:** Yes. The class restriction should be documented for
+hardware implementers.
+
+**Change:** Added note in Section 2.3 that `getWritableReg()` supports
+only Vec, VecPred, and Mat classes, and that the RMW path is only
+applicable to wide register classes.
+
+#### PRF-R5-M4 (MINOR): Flat index is construction-time only and unused by read/write path
+
+**Issue:** (MM) The flat index is computed at construction and never
+updated. `getReg()` and `setReg()` use `classValue()` and `index()` only
+— the flat index is irrelevant to the read/write path. The spec should
+make this explicit to avoid hardware implementers unnecessarily carrying
+the flat index as a separate wire.
+
+**C++ Validation:** The `getReg()` and `setReg()` methods dispatch on
+`phys_reg->classValue()` and use `phys_reg->index()` for sub-file
+addressing ([regfile.hh:175-176](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L175-L176),
+[regfile.hh:265-266](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L265-266)).
+The `flatIndex()` field is never accessed in the read/write path. It is
+used only by the Scoreboard and FreeList.
+
+**Validated:** Yes. Making this explicit prevents unnecessary hardware
+complexity.
+
+**Change:** Added "Flat index is construction-time only" paragraph in
+Section 8.3, noting that the flat index is consumed only by the Scoreboard
+and FreeList, and that the PhysRegIdWidth signal bundle does not need to
+carry the flat index as a separate wire.
+
+#### PRF-R5-M5 (MINOR): Sub-file lock FSM diagrams missing
+
+**Issue:** (MM) The multi-beat transfer lock state is described in tables
+and prose in Section 4.5 but not as explicit FSM diagrams, which would
+improve clarity for hardware implementers.
+
+**C++ Validation:** No port locking concept in gem5 — reads are direct
+array accesses. The FSM diagrams are a hardware-only concern.
+
+**Validated:** Yes. FSM diagrams provide a clearer specification of the
+lock behavior than prose alone.
+
+**Change:** Added "Sub-file write port lock FSM" and "Sub-file read port
+lock FSM" diagrams in Section 4.5, with acquisition/release conditions
+for each state transition.
+
+#### PRF-R5-M6 (MINOR): Hardware resource usage estimates missing
+
+**Issue:** (MM) The spec does not provide hardware resource usage estimates
+(storage, bypass network, ECC overhead), which are important for hardware
+implementers evaluating area budgets.
+
+**C++ Validation:** The C++ source defines the data structure sizes
+([regfile.hh:74-103](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L74-L103))
+but has no area model. Resource estimates are hardware-only.
+
+**Validated:** Yes. Resource estimates help hardware architects evaluate
+design trade-offs.
+
+**Change:** Added Section 7.1 (Hardware Resource Usage Estimates) with
+storage, bypass network, and ECC overhead tables for a representative
+4-wide machine configuration.
+
+#### PRF-R5-M7 (MINOR): Function-to-signal mapping table missing
+
+**Issue:** (MM) The spec does not provide a direct mapping from gem5 C++
+functions to hardware signal interfaces, making it harder for implementers
+to trace the C++ behavior to the hardware specification.
+
+**C++ Validation:** The C++ functions are the source of truth for the
+PhysRegFile's behavior; the hardware signals are derived from them.
+
+**Validated:** Yes. A mapping table provides a useful cross-reference.
+
+**Change:** Added Section 9.5 (Function-to-Signal Mapping) with a table
+mapping each gem5 C++ method to its corresponding hardware signal
+interface and spec section.

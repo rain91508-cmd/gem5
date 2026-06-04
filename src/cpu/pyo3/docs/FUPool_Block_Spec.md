@@ -514,6 +514,37 @@ Source: [fu_pool.hh:203](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L203), [fu_p
 
 Returns `true` when all FUs are free (`!unitBusy[i]` for all `i`). This is a simulation drain method used by gem5's `Drainable` interface for checkpointing and CPU switching. It has no hardware equivalent — hardware does not need to "drain" for simulation purposes. Omitted from the hardware spec interfaces and data structures. See Section 7.9 for rationale.
 
+**`fuPool->size()` → returns `int`** *(compile-time constant in hardware)*
+
+Source: [fu_pool.hh:187](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L187)
+
+Returns `numFU` (the total number of FU instances). In hardware, `numFU` is a compile-time configuration constant derived from the `FUList` parameter — no runtime `size()` method or signal is needed.
+
+**`fuPool->dump()`** *(debug-only, omitted from hardware spec)*
+
+Source: [fu_pool.hh:190](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L190), [fu_pool.cc:212-244](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L212)
+
+Prints FU pool state (free/busy lists with FU names) to `std::cout`. Debug-only method with no hardware equivalent. If hardware debug visibility is needed, the `unitBusy` vector and completion counter state can be exposed as scan-readable debug registers.
+
+**`funcUnits[]` vector** *(simulation metadata, not needed in hardware)*
+
+Source: [fu_pool.hh:132](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L132)
+
+In C++, `funcUnits` is a `std::vector<FuncUnit*>` storing per-FU `FuncUnit` objects with `opLatencies[]`, `pipelined[]`, `capabilityList`, and `name` fields. It is used only by `dump()` for debug output and by the constructor for template duplication. In hardware, all per-FU capability data is encoded in the `capabilityMatrix` ROM (Section 5.1) — the `funcUnits` vector has no hardware equivalent. The FU name strings are simulation-only metadata.
+
+### 3.7 PyMTL3 Interface Definition Discrepancies
+
+The PyMTL3 interface definition file ([`iq_fu_pool_ifc.py`](../../pymtl3/o3/interfaces/iq_fu_pool_ifc.py)) has several known discrepancies with this block spec and the top-level spec (Section 3.3.7). These should be resolved in the PyMTL3 model to match the spec:
+
+| Discrepancy | PyMTL3 File | Block Spec / Top-Level Spec | Impact |
+|-------------|-------------|----------------------------|--------|
+| `fu_alloc_no_need` present in `FUPoolToIQResp` | Line 57 | Removed — `NoNeedFU` is IQ-determined (Section 2.6, Section 7.4) | Stale signal; IQ should not expect this from FUPool |
+| `fu_op_pipelined` naming | Line 61 | Renamed to `fu_alloc_fu_pipelined` (per-FU flag, Section 3.2) | Naming inconsistency; semantics changed from pool-level to per-FU |
+| `fu_free_next_cycle` present in `IQFUPoolReq` | Line 29 | Recommended for removal — always `1` (Section 3.3) | Redundant signal; deferred-free should be implicit |
+| `fu_alloc_inst_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool input (Section 3.1) | FUPool cannot track completion seqnums or perform squash matching |
+| `fu_squash_valid` / `fu_squash_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool inputs (Section 3.4) | FUPool cannot perform eager-free squash |
+| `OpClassWidth = 5` in `params.py` | params.py line 26 | `OpClassWidth = ceil(log2(Num_OpClasses)) = 7` bits for ~80 ARM op classes (Section 6) | 5 bits can only encode 32 op classes; op classes ≥ 32 would cause `NoCapableFU` errors |
+
 ---
 
 ## 4. Timing
@@ -576,6 +607,20 @@ Returns `true` when all FUs are free (`!unitBusy[i]` for all `i`). This is a sim
 | IQ → FUPool | `fu_free_req_*` | Combinational (same-cycle) | Append to `unitsToBeFreed` list; actual free deferred to `processFreeUnits()` |
 | IQ → FUPool | `fu_squash_*` | Combinational (same-cycle) | Eager-free requires immediate state clearing |
 | FUPool → IQ | `fu_complete_*` | Combinational (same cycle as counter reaches 0) | Completion counter zero-detect is combinational; output asserted in same cycle |
+
+### 4.6 Simultaneous Event Arbitration
+
+Three state-mutating inputs can fire in the same cycle: allocation (`getUnit`), end-of-cycle free (`processFreeUnits`), and squash (`fu_squash_valid`). Their interactions are determined by data dependencies, not by a priority encoder:
+
+| Simultaneous Events | Order of Effect | Result |
+|---------------------|-----------------|--------|
+| `getUnit` sets `unitBusy[fu] ← 1` and `freeUnitNextCycle` adds `fu` to `unitsToBeFreed` (pipelined/1-cycle issue) | Allocation in cycle N, `processFreeUnits` at end of cycle N | FU busy in cycle N, free in cycle N+1. Correct — same-cycle visibility rule (Section 2.3). |
+| `getUnit` sets `unitBusy[fu] ← 1` and `fu_squash_valid` matches `completionSeqNum[fu]` | Squash evaluated combinationally in cycle N | Eager free in cycle N (squash wins, FU free in cycle N+1). Correct — squash takes priority over allocation. |
+| `fu_complete_valid` fires and `fu_squash_valid` matches same FU | Squash evaluated first; `completionActive` cleared | `fu_complete_valid` suppressed (gated by `!squash_match[fu]`). Correct — squash wins over completion (Section 3.4). |
+| `freeUnitNextCycle` adds `fu` in cycle N and `fu_squash_valid` matches `completionSeqNum[fu]` in cycle N | Squash eager-frees `unitBusy[fu]` in cycle N; `processFreeUnits` at end of N runs the `filter`, which sees `unitBusy[fu] == 0` and drops the pending entry | No double-free, no FU leak. Correct — filter removes eagerly-freed entries. |
+| `processFreeUnits` drains `unitsToBeFreed` and squash adds new eager-frees in the same cycle | Squash writes `unitBusy[fu] ← 0`; `processFreeUnits` runs the `filter` after squash settles | Filter sees the updated `unitBusy` and drops the squash-freed entries. Correct — filter evaluation ordering (Section 3.4). |
+
+No FSM is needed for this arbitration — it falls out of the dataflow if the squash loop runs **before** the `unitsToBeFreed` filter and the end-of-cycle free, which is what the spec mandates (Section 3.4).
 
 ---
 
@@ -737,6 +782,8 @@ completionPipelined[0..numFU-1] : bool
 | `completionActive` | Register file | `numFU` | 1 | `numFU` | `IssueWidth` (set at issue) + `numFU` (clear at completion) + `numFU` (clear on squash) |
 | `completionSeqNum` | Register file | `numFU` | `SeqNumWidth` | `numFU` (squash comparison + completion output) | `IssueWidth` (set at issue) |
 | `completionPipelined` | Register file | `numFU` | 1 | `numFU` (completion output for `fu_complete_free_fu`) | `IssueWidth` (set at issue) + `numFU` (clear at completion) + `numFU` (clear on squash) |
+
+> **Write port note:** The write port counts for `unitBusy`, `completionActive`, `completionCounter`, and `completionPipelined` include `numFU` ports for squash and `numFU` ports for end-of-cycle free/completion clears. These are worst-case counts — in practice, squash writes are gated by `fu_squash_valid` (they do not fire unless a squash is asserted), and end-of-cycle free writes only touch FUs whose `unitBusy` is `true`. A real implementation would time-multiplex the squash and free paths rather than providing `IssueWidth + 2 × numFU` independent write ports. The squash and free writes are also idempotent with each other in the same cycle (both clear `unitBusy`), so there is no write conflict.
 
 ---
 
@@ -1331,3 +1378,31 @@ This section documents each review issue, its validation against the C++ O3 sour
 **Issue:** For 32 FUs with 5-bit counters, 32 parallel decrements per cycle. Clock-gating via `completionActive[fu]` is mentioned but not analyzed for power savings.
 
 **Validation:** NOT ADOPTED. Power estimation is technology-dependent and beyond the scope of a functional specification. The spec already documents the clock-gating optimization (Section 2.5 hardware consideration note) and the fanout concern. Detailed power analysis belongs in an implementation guide.
+
+### Kimi §3.6 / §3.7 (MEDIUM): `processFreeUnits()` trigger source and `unitBusy` write port over-counting
+
+**Issue:** The spec does not explicitly document that `processFreeUnits()` is driven by the IEW stage tick (not by the IQ), and the Section 5.6 state summary table lists `numFU` write ports for squash and `numFU` for free without noting that these are worst-case counts that over-count the actual port requirements.
+
+**Validation:** PARTIALLY VALIDATED. Section 3.6 already states "Called once per cycle by the IEW stage to release all FUs scheduled for freeing," so the trigger source is documented. However, the `unitBusy` write port over-counting is a genuine gap — the table lists `IssueWidth + numFU + numFU` write ports for `unitBusy`, which is infeasible at large `numFU`. In practice, squash writes are gated by `fu_squash_valid` and end-of-cycle free writes only touch FUs whose `unitBusy` is `true`, so the actual port requirement is much lower.
+
+**Changes made:**
+- Section 5.6: Added "Write port note" after the state summary table clarifying that the write port counts are worst-case, squash writes are gated by `fu_squash_valid`, and a real implementation would time-multiplex the squash and free paths.
+
+### Kimi §4.3 (MEDIUM): No consolidated simultaneous event arbitration table
+
+**Issue:** The spec documents allocation, free, squash, and completion interactions in separate sections but does not provide a consolidated table showing what happens when multiple state-mutating events occur simultaneously. This is critical for hardware implementers to get the priority ordering correct.
+
+**Validation:** VALIDATED. The spec discusses squash-completion priority (Section 3.4), same-cycle visibility (Section 2.3), and filter evaluation ordering (Section 3.4), but these are scattered across multiple sections. A consolidated arbitration table would prevent implementation errors.
+
+**Changes made:**
+- Section 4.6: Added "Simultaneous Event Arbitration" subsection with a table covering all five combinations of simultaneous events (alloc+free, alloc+squash, completion+squash, free+squash, processFreeUnits+squash) and their correct resolution.
+
+### Kimi §7.5 / GLM §8.2-8.6 (LOW): Missing C++ method documentation and PyMTL3 interface discrepancies
+
+**Issue:** The spec's Section 3.6 function mapping does not cover `dump()`, `size()`, or the `funcUnits[]` vector. Additionally, the PyMTL3 interface definition file (`iq_fu_pool_ifc.py`) has several discrepancies with the block spec: `fu_alloc_no_need` is still present, `fu_op_pipelined` should be `fu_alloc_fu_pipelined`, `fu_alloc_inst_seqnum` and `fu_squash_*` signals are missing, and `OpClassWidth = 5` in `params.py` is insufficient for ~80 ARM op classes.
+
+**Validation:** VALIDATED. C++ confirms `dump()` at [fu_pool.hh:190](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L190)/[fu_pool.cc:212-244](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L212) is debug-only, `size()` at [fu_pool.hh:187](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L187) returns `numFU`, and `funcUnits[]` at [fu_pool.hh:132](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L132) is simulation metadata. The PyMTL3 interface file discrepancies are confirmed by inspecting `iq_fu_pool_ifc.py` and `params.py`.
+
+**Changes made:**
+- Section 3.6: Added `fuPool->size()`, `fuPool->dump()`, and `funcUnits[]` vector entries to the gem5 function call mapping.
+- Section 3.7: Added "PyMTL3 Interface Definition Discrepancies" subsection documenting six known discrepancies between the block spec and the PyMTL3 interface/parameter files.

@@ -498,6 +498,20 @@ procedure squash(tid):
 >   Called by BAC before FTQ-squash.
 > The ordering invariant is always: BPU-squash → FTQ-squash.
 >
+> **The FTQ is purely passive in recovery** — it never initiates a squash on
+> its own. All recovery actions are driven by external agents:
+> - `ftq_squash[tid]` is asserted by **BAC** after processing a redirect or
+>   drain signal.
+> - `ftq_invalidate[tid]` is asserted by **Fetch** in `bacResteer()`.
+> - `ftq_lock[tid]` is asserted by **BAC** during pre-decode.
+>
+> The FTQ does not have an internal recovery FSM or timer. It simply responds
+> to control signals by updating its status register and pointer state. This
+> design keeps the FTQ simple and avoids the need for the FTQ to observe the
+> backward bus or track recovery progress. Implementers should not add
+> recovery initiation logic to the FTQ — all recovery coordination belongs in
+> BAC and Fetch.
+
 > **"Squash" vs. "redirect" terminology:** "Redirect" is a pipeline-level concept
 > meaning "change the fetch PC to a new target." A redirect **triggers** an FTQ
 > squash as part of its recovery flow, but they are not the same operation:
@@ -817,7 +831,56 @@ procedure resetState(tid):
     ftqStatus[tid] = Valid
 ```
 
-### 2.10 Iterator Operations
+**Power-on / warm reset behavior:** The FTQ constructor calls `resetState(tid)`
+for all threads at [ftq.cc:91-93](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L91).
+In the C++ code, `resetState()` is also called by BAC's `clearStates()` at
+[bac.cc:158](file:///home/cp/gem5/src/cpu/o3/bac.cc#L158), which is invoked
+when a thread is removed from the CPU
+([cpu.cc:658](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L658)) or during BAC's
+`resetStage()` ([bac.cc:162-167](file:///home/cp/gem5/src/cpu/o3/bac.cc#L162)).
+
+**Initial signal states after reset:**
+
+| Signal | Initial Value | Rationale |
+|--------|--------------|-----------|
+| `ftqStatus[tid]` | Valid | Queue is empty and ready to accept entries |
+| `count[tid]` | 0 | No entries in queue |
+| `head[tid]`, `tail[tid]` | 0 | Pointers at origin |
+| `ftq_head_valid[tid]` | 0 | No head entry available (queue empty) |
+| `ftq_head_ready[tid]` | 0 | `Valid && count > 0` is false (count = 0) |
+| `ftq_empty[tid]` | 1 | Queue is empty |
+| `ftq_full[tid]` | 0 | `count >= FTQSize` is false (count = 0) |
+| `ftq_ready[tid]` | 1 | `ftqStatus != Invalid` is true (Valid) |
+| `ftq_locked[tid]` | 0 | `ftqStatus == Locked` is false (Valid) |
+
+**Reset sequencing:** BAC's `clearStates()` resets both BAC state and the FTQ
+in the same call. The ordering is: (1) BAC sets its own `bacPC[tid]` and
+`bacStatus[tid] = Running`, (2) BAC calls `ftq->resetState(tid)`. After reset,
+BAC can immediately begin producing fetch targets for the thread. No
+cross-thread sequencing is required — each thread's reset is independent.
+
+### 2.10 Drain Semantics
+
+When the CPU is draining (preparing for a checkpoint or shutdown), the FTQ
+must be empty. The C++ code enforces this invariant:
+
+- `BAC::drainSanityCheck()` at [bac.cc:183-193](file:///home/cp/gem5/src/cpu/o3/bac.cc#L183)
+  asserts `ftq->isEmpty(i)` for all threads.
+- `CPU::removeThread()` at [cpu.cc:670](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L670)
+  asserts `ftq.isEmpty(tid)` before removing a thread.
+- `CPU::drainSanityCheck()` at [cpu.cc:806-814](file:///home/cp/gem5/src/cpu/o3/cpu.cc#L806)
+  calls `bac.drainSanityCheck()` which checks the FTQ.
+
+**HW drain requirement:** A hardware implementation must ensure the FTQ is
+empty before acknowledging a drain request. The drain signal causes BAC to
+stop producing new entries (BAC enters drain stall at
+[bac.cc:388-389](file:///home/cp/gem5/src/cpu/o3/bac.cc#L388)), and Fetch
+continues consuming until the queue is empty. The FTQ asserts `ftq_empty[tid]`
+when `count[tid] == 0`, which the drain controller uses as the drain-complete
+indicator for the FTQ. No special FTQ drain logic is needed — the existing
+empty signal suffices.
+
+### 2.11 Iterator Operations
 
 The FTQ supports forward and backward iteration over all entries for a given
 thread. These are used by BAC during squash recovery and history management:
@@ -899,6 +962,12 @@ All signals in this interface are **registered** (pipeline register between BAC 
 > FTQ entry stores it internally as part of the SRAM entry. It is later cleared
 > to `0` by BAC's `squashBpuHistories()` (see Section 2.4).
 
+> **Python interface definition:** The `bac_to_ftq` interface is implemented in
+> `src/cpu/pyo3/pymtl3/o3/interfaces/bac_ftq_ifc.py` as `BacToFtqReq`
+> (matching the signals above) and `BacToFtqResp` (carrying `ftq_full` and
+> `ftq_entry_count` status signals back to BAC). The Python implementation
+> should be kept consistent with this spec's signal definitions.
+
 ### 3.2 FTQ → Fetch: `ftq_to_fetch`
 
 > **Timing:** All signals in this interface are **combinational** — Fetch reads
@@ -939,6 +1008,16 @@ All signals in this interface are **registered** (pipeline register between BAC 
 > signal with a different width (e.g., `log2(MaxWidth+1)` based on fetch width).
 > The FTQ spec's width is authoritative — the entry count reflects FTQ occupancy,
 > not fetch width.
+
+> **Python interface definition:** The `ftq_to_fetch` interface is implemented in
+> `src/cpu/pyo3/pymtl3/o3/interfaces/ftq_fetch_ifc.py` as `FtqToFetchReq`
+> (carrying `ftq_entries`, `ftq_entry_count`, `ftq_empty`, `ftq_full`). The
+> Python implementation currently uses `ftq_entries: List[dict]` (a list of
+> dicts), while this spec defines `ftq_head_entry` as a single struct with
+> `ftq_head_valid`. The Python implementation should be updated to align with
+> the single-entry consumption model documented here (see Section 7.7 for the
+> reconciliation rationale). Additionally, `ftq_head_ready` should be added to
+> `FtqToFetchReq` as the primary gating signal for Fetch consumption.
 
 ### 3.3 Fetch → FTQ: Control Signals
 
@@ -1506,6 +1585,26 @@ notifications or assert checks.
 | `maxFTPerCycle` | int | Maximum fetch targets consumed per cycle by Fetch | 1 (HW default; gem5 default is 4 at [BaseO3CPU.py:238](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L238), but `maxFTPerCycle > 1` requires speculative prefetch — see Section 2.3.3) | Dequeue bandwidth |
 | `maxTakenPredPerCycle` | int | Maximum taken predictions consumed per cycle by Fetch | 1 | Dequeue bandwidth (limits taken-branch FT consumption) |
 
+> **`HistWidth` vs. `HistPtrWidth` naming clarification:** This spec uses
+> `HistWidth` for the BPU history checkpoint index width stored in the FTQ
+> entry's `bpu_history_idx` field. The BAC block spec and BPredUnit block spec
+> use `HistPtrWidth` for the same concept — a fixed-width index into the BPU's
+> checkpoint SRAM under the anchor/index encoding (Option 1 in Section 5.3 of
+> the parent spec). The relationship is:
+>
+> `HistPtrWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`
+>
+> Where `MaxBPUHistoryDepth` is the maximum number of in-flight predictor
+> history entries per thread (see BPredUnit block spec Section 6). The
+> top-level spec uses `HistWidth` as a generic placeholder; once the
+> anchor/index encoding is chosen, `HistWidth = HistPtrWidth`. The `params.py`
+> file defines both `HistWidth = 64` (the full BPU history register width,
+> not the checkpoint index) and `HistPtrWidth = 8` (the checkpoint index
+> width). **This spec's `HistWidth` parameter corresponds to `HistPtrWidth`
+> in `params.py`, not the 64-bit full history width.** Implementers should
+> use `HistPtrWidth`-sized fields in the FTQ entry, not the full 64-bit
+> history register width.
+
 > **Area estimate (RV64, FTQSize=8, MaxThreads=4):**
 >
 > | Component | Per-Thread Area | Total (4 threads) | Notes |
@@ -1516,6 +1615,18 @@ notifications or assert checks.
 > | Head/tail/count pointers | ~4 bytes | ~16 bytes | log2(FTQSize) + log2(FTQSize) + log2(FTQSize+1) bits |
 > | Priority encoder (3-way arbitration) | ~50 gates | ~50 gates | Shared across threads |
 > | **Total** | **~290 bytes** | **~1.2 KB** | Excluding SRAM macro overhead |
+
+> **Combinational logic resource estimates (per FTQ instance, RV64, FTQSize=8):**
+>
+> | Logic Block | Estimated Gate Count | Notes |
+> |-------------|----------------------|-------|
+> | Status FSM (3 states, 2 bits) | ~20 gates | Priority encoder for squash/lock/invalidate arbitration |
+> | Counter compare `count >= FTQSize` | ~30 gates | 4-bit compare for FTQSize=8 |
+> | Head/tail pointer increment + wrap | ~10 gates | 3-bit increment with modular wrap |
+> | Failure-reason encoding for `pop_head_resp_fail_reason` | ~10 gates | 2-bit mux based on bpu_history_valid and Locked |
+> | Iteration index logic | ~20 gates | Initial value from tail, decrement, done detect |
+> | `ftq_head_valid` / `ftq_head_reg` next-state logic | ~30 gates | Truth table in Section 2.7 |
+> | **Total combinational logic** | **~120 gates** | Excluding SRAM decode and I-cache tag path |
 
 ---
 
@@ -2711,3 +2822,101 @@ reconciled.
 **Change:** Updated the FTQSize practical range note in Section 6 to include
 the high-BPU-latency case (16–32 entries) with a recommendation to implement
 bulk BPU checkpoint reset for such configurations.
+
+### 10.51 DS/GLM/Kimi/MM: Reset and power-on behavior not documented
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** Multiple reviewers noted the spec lacks reset/power-on
+behavior, initial signal states, and warm-reset vs power-on-reset
+distinction.
+
+**Validation against C++ code:** `FTQ::resetState()` (ftq.cc:97-101) sets
+`ftq[tid].clear()` and `ftqStatus[tid] = Valid`. `BAC::clearStates()`
+calls `ftq->resetState()` for all threads. After reset: queue is empty
+(count=0), status is Valid, head/tail pointers are 0.
+
+**Change:** Expanded Section 2.9 (Reset) with: power-on reset behavior,
+warm-reset behavior, initial signal states table (ftqStatus=Valid, count=0,
+ftq_head_valid=0, ftq_empty=1, ftq_full=0, ftq_ready=1, ftq_locked=0),
+and reset sequencing via BAC's `clearStates()`.
+
+### 10.52 MM: Drain semantics not documented
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec does not document FTQ's role in CPU drain
+operations or what state FTQ must be in before drain-complete.
+
+**Validation against C++ code:** `BAC::drainSanityCheck()` (bac.cc) asserts
+`ftq->isEmpty()`. `CPU::removeThread()` (cpu.cc) asserts `ftq.isEmpty()`.
+`CPU::drainSanityCheck()` calls `bac.drainSanityCheck()`. FTQ must be
+empty (count=0, ftq_empty=1) before drain is considered complete.
+
+**Change:** Added new Section 2.10 (Drain Semantics) documenting that FTQ
+must be empty before drain-complete, with C++ references to
+`BAC::drainSanityCheck()` and `CPU::removeThread()`.
+
+### 10.53 GLM/MM: FTQ role in recovery — passive vs active
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** Reviewers noted ambiguity about whether FTQ can initiate
+squash or recovery on its own, or is purely passive.
+
+**Validation against C++ code:** FTQ has no internal recovery FSM. All
+squash/lock/invalidate signals come from external agents: BAC drives
+`ftq_squash`, Fetch drives `ftq_invalidate`, BAC pre-decode drives
+`ftq_lock`. FTQ never calls back into BAC or Fetch to request recovery.
+`FTQ::lock()` (ftq.cc:158-161) simply sets status to Locked — no further
+action. `FTQ::squash()` (ftq.cc:163-170) simply clears the list — no
+callback.
+
+**Change:** Added "FTQ is purely passive in recovery" note to Section 2.4
+(Squash) explaining that FTQ never initiates squash — all recovery driven
+by BAC, Fetch, or BAC pre-decode. No internal recovery FSM.
+
+### 10.54 DS: HistWidth vs HistPtrWidth naming confusion with params.py
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec uses `HistWidth` (64 bits) but `params.py` defines
+`HistPtrWidth` (8 bits) as the BPU checkpoint index width. These are
+different quantities and the naming is confusing.
+
+**Validation against C++ code:** In gem5 C++, `FetchTarget::bpuHistory` is
+a pointer (`HistoryItem *`), stored as an index into the BPU's checkpoint
+array. The 8-bit `HistPtrWidth` in params.py is the checkpoint index width.
+The 64-bit `HistWidth` would be the full branch history register width,
+which is not stored in the FTQ entry. The FTQ entry stores only the
+checkpoint index.
+
+**Change:** Added naming clarification note to Section 6 (Design Parameters)
+explaining that this spec's `HistWidth` corresponds to `HistPtrWidth` in
+`params.py` (8-bit checkpoint index), not the 64-bit full history register
+width. Also added combinational logic resource estimates table (~120 gates
+total for status FSM, counter compare, pointer increment, failure-reason
+encoding, iteration index logic, head_valid next-state logic).
+
+### 10.55 GLM: Python interface cross-references and inconsistencies
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec does not reference the Python interface definitions
+(`bac_ftq_ifc.py`, `ftq_fetch_ifc.py`). `FtqToFetchReq` is missing
+`ftq_head_ready`, and uses `ftq_entries: List[dict]` while the spec defines
+`ftq_head_entry` as a single struct.
+
+**Validation against C++ code:** The C++ `FTQ` class provides `getHead()`
+returning a single `FetchTarget *`, consistent with the spec's single
+`ftq_head_entry` design. The Python `FtqToFetchReq.ftq_entries` list does
+not match the spec's single-entry registered head buffer design. The
+`ftq_head_ready` signal (combinational, indicates head entry is valid and
+not locked) is present in the spec but absent from `FtqToFetchReq`.
+
+**Change:** Added Python interface cross-references to Section 3.1
+(bac_to_ftq: `BacToFtqReq`/`BacToFtqResp` in `bac_ftq_ifc.py`) and
+Section 3.2 (ftq_to_fetch: `FtqToFetchReq` in `ftq_fetch_ifc.py`), flagging
+that Python uses `ftq_entries: List[dict]` while spec defines
+`ftq_head_entry` single struct, and that `ftq_head_ready` should be added
+to `FtqToFetchReq`.

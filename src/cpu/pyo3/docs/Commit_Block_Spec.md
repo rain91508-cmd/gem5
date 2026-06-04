@@ -555,6 +555,26 @@ During `commitInsts()`, when a squash-triggering event is detected:
 1. `commitStatus[tid] = SquashAfterPending`.
 2. `squashAfterInst[tid] = head_inst` — buffered for Phase 2.
 
+**`squashAfterInst` holding register specification:** In hardware,
+`squashAfterInst[tid]` is stored as two per-thread flip-flop registers
+(not a full instruction reference):
+
+| Field | Width | Description |
+|-------|-------|-------------|
+| `squashAfterSeqNum[tid]` | `SeqNumBits` (64 bits) | Sequence number of the instruction that triggered `squashAfter` |
+| `squashAfterPC[tid]` | `PCBits` (ISA-dependent, see Section 3.5.1) | PC of the instruction for fetch redirect |
+
+The holding register stores only the sequence number and PC because:
+(1) `squashFromSquashAfter()` uses `squashAfterInst` only to set
+`bc_squash_inst` (sequence number) and `bc_commit_pc` (PC redirect);
+(2) the ROB can locate the instruction by sequence number if additional
+fields are needed during the squash walk; (3) storing a full instruction
+reference would require an SRAM entry or pointer width equal to the ROB
+entry size, which is wasteful for a single-entry holding register. The
+register is written in Phase 1 (cycle N) when `squashAfter()` is called
+and read/cleared in Phase 2 (cycle N+1) when `squashFromSquashAfter()`
+executes. It has one write and one read per cycle maximum.
+
 No squash occurs in this cycle. The instruction has already committed.
 
 gem5 source: [commit.cc:589-597](file:///home/cp/gem5/src/cpu/o3/commit.cc#L589-L597).
@@ -667,6 +687,20 @@ architectural rationale.
 This ensures `emptyROB` is only asserted on the cycle when a ROB entry change
 actually happens (commit or squash) and the ROB is empty at that point — not
 held high indefinitely once the ROB becomes empty.
+
+**`bc_rob_empty` pulse behavior:** `bc_rob_empty[tid]` is a **single-cycle
+pulse**, not a level signal. It asserts for exactly one cycle when the
+four-way conjunction evaluates true and `checkEmptyROB[tid]` was set in the
+prior cycle. It deasserts on the next cycle regardless of whether the ROB
+remains empty. **Consumer requirement:** All consumers of `bc_rob_empty`
+must latch the signal on the cycle it is asserted. A level-detecting
+consumer that polls the signal on a subsequent cycle will observe it as
+deasserted even if the ROB is still empty. Recommended latching convention:
+
+| Consumer | Latch Register | Set On | Clear On |
+|----------|----------------|--------|----------|
+| Rename | `rob_empty_latched[tid]` | `bc_rob_empty[tid]` rising edge | Next Rename allocation for thread `tid` |
+| IEW | `rob_empty_seen[tid]` | `bc_rob_empty[tid]` rising edge | Next IEW instruction dispatch for thread `tid` |
 
 **`checkEmptyROB` set/clear truth table:**
 
@@ -961,6 +995,35 @@ following mechanisms:
 The area cost is minimal (one mux select per cycle), and it provides a
 deterministic forward-progress guarantee.
 
+**Map-write-before-free ordering constraint:** When Commit retires an
+instruction, the RenameMap `setEntry` write (architectural register
+mapping update) must be visible to Rename before the FreeList `free` write
+(old physical register reclamation). This is enforced by:
+
+1. **RenameMap write:** Registered (1-cycle latency). The `setEntry`
+   write is clocked at the rising edge of cycle N and becomes visible to
+   Rename reads at the start of cycle N+1.
+2. **FreeList free:** The `cmt_fip_write_valid` signal and physical
+   register number are computed combinationally from the commit results
+   and asserted in cycle N, but the FreeList entry only becomes available
+   for Rename allocation at the start of cycle N+1 (same as the RenameMap
+   update).
+
+Since both the RenameMap update and the FreeList update become visible to
+Rename at the same cycle boundary (start of cycle N+1), there is no
+ordering hazard: Rename will see the updated architectural mapping before
+or simultaneously with the freed register becoming available. If a Rename
+allocation in cycle N+1 targets the same architectural register, it will
+read the new mapping (from the committed instruction) and allocate a
+different physical register.
+
+**Critical implementation note:** The FreeList must NOT combinationally
+propagate the freed register to a Rename allocation within the same cycle
+N. The free must be registered. This is naturally satisfied by the FIP
+buffer's registered write port — the freed register is written to the FIP
+in cycle N and only becomes available for drain to the FreeList in cycle
+N+1 or later.
+
 **Buffer structure:** The `freeingInProgress` buffer is a per-thread FIFO
 owned by Commit. Each entry is a `PhysRegIdWidth`-wide physical register
 identifier. The FIFO has the following properties:
@@ -1073,6 +1136,29 @@ selects one thread per cycle, so at most one interrupt is processed per
 cycle. This extension is optional — single-thread or thread-0-only designs
 can use the current global interface without modification.
 
+**`drainImminent` interrupt disable:** When `drainImminent` is asserted
+([commit.cc:1054](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1054)),
+Commit must deassert `bc_interrupt_pending[tid]` on the backward bus,
+even if a previously latched interrupt is still pending in the `interrupt`
+register. This prevents Fetch from stalling on an interrupt that will not
+be serviced until after the drain completes. Logic:
+
+```
+bc_interrupt_pending[tid] = interrupt.valid[tid]
+                            && !drainImminent
+                            && commitStatus[tid] != TrapPending
+```
+
+After the drain completes and `drainImminent` is deasserted,
+`propagateInterrupt()` will re-evaluate on the next cycle. If the
+interrupt is still asserted by the interrupt controller, a new
+`propagateInterrupt()` call will latch it and `bc_interrupt_pending`
+will be re-asserted. In gem5, `drainImminent` is global (not per-thread)
+because drain requires all threads to reach quiescent state. The
+per-thread extension above applies the same logic to each thread
+independently: `bc_interrupt_pending[tid]` is gated by the global
+`drainImminent` signal.
+
 ### 2.11 Key State Variables
 
 | Variable | Scope | Description | gem5 Source |
@@ -1135,7 +1221,7 @@ define the initialization values:
 | `changedROBNumEntries[tid]` | `false` | No ROB changes yet ([commit.cc:138](file:///home/cp/gem5/src/cpu/o3/commit.cc#L138)) |
 | `trapSquash[tid]` | `false` | No trap squash pending ([commit.cc:139](file:///home/cp/gem5/src/cpu/o3/commit.cc#L139)) |
 | `tcSquash[tid]` | `false` | No TC squash pending ([commit.cc:140](file:///home/cp/gem5/src/cpu/o3/commit.cc#L140)) |
-| `squashAfterInst[tid]` | `NULL` | No buffered squashAfter ([commit.cc:141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L141)) |
+| `squashAfterInst[tid]` | `NULL` | No buffered squashAfter ([commit.cc:141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L141)). In hardware, stored as `squashAfterSeqNum[tid]` (64-bit) + `squashAfterPC[tid]` (ISA-dependent) — see Section 2.6 holding register specification. |
 | `pc[tid]` | ISA-specific reset PC | From `params.isa[0]->newPCState()` ([commit.cc:142](file:///home/cp/gem5/src/cpu/o3/commit.cc#L142)) |
 | `youngestSeqNum[tid]` | `0` | No instructions in ROB ([commit.cc:143](file:///home/cp/gem5/src/cpu/o3/commit.cc#L143)) |
 | `lastCommitedSeqNum[tid]` | `0` | No committed instructions ([commit.cc:144](file:///home/cp/gem5/src/cpu/o3/commit.cc#L144)) |
@@ -1599,7 +1685,7 @@ sequence, with timing phase annotations:
 |---------------|------|---------------|
 | **IEW branch mispredict** | IEW write (1 cycle forward register) → Commit reads → backward bus (combinational in this spec) | **1 cycle** |
 | **IEW memory violation** | Same as above | **1 cycle** |
-| **Commit trap** | `generateTrapEvent()` schedules event at `trapLatency` cycles → `processTrapEvent()` sets `trapSquash` → squash in next `commit()` | **trapLatency + 1 cycles** |
+| **Commit trap** | `generateTrapEvent()` schedules event at `trapLatency` cycles → `processTrapEvent()` sets `trapSquash` → squash in next `commit()` | **trapLatency + 2 cycles** |
 | **squashAfter** | Phase 1: detect + store (cycle N) → Phase 2: squash (cycle N+1) | **2 cycles (squash initiation) + ROB walk recovery time** |
 
 #### 4.2.1 Trap Handling Cycle-by-Cycle Timing
@@ -1759,6 +1845,25 @@ A hardware implementation with combinational WB→ROB update (same-cycle
 the ROB SRAM to support a same-cycle write-then-read on the `canCommit`
 bit, which may not be feasible for large ROBs. The recommended default is
 1-cycle registered latency.
+
+**WB→ROB `canCommit` write ordering constraint:** When WB sets `canCommit`
+and Commit clears `canCommit` on the same ROB entry in the same cycle
+(e.g., a non-speculative instruction at the ROB head that WB just
+completed), a write-after-read collision can occur. Hardware must ensure:
+
+1. The `canCommit` SRAM/flip-flop write port from WB is evaluated at the
+   rising clock edge (registered write).
+2. The Commit `clearCanCommit` is a combinational clear that takes effect
+   only if the WB write port is not driving the same entry in the same
+   cycle.
+3. If both sources target the same ROB entry in the same cycle, the WB
+   write wins (instruction becomes eligible for commit on the next cycle).
+
+This is implemented by a write-port priority mux: WB `setCanCommit` has
+higher priority than Commit `clearCanCommit` on the same entry. The
+`clearCanCommit` is effectively masked when WB is simultaneously writing
+the same entry. This ensures forward progress — the instruction will be
+re-evaluated on the next cycle with `canCommit = true`.
 
 ### 4.5 ROB Insertion → Commit Eligibility Timing
 
@@ -1949,7 +2054,7 @@ regs). The drain proceeds as follows:
 | `ROBSize` | unsigned | — | ROB entries per thread (or total for Dynamic partitioning) | `params.numROBEntries` |
 | `MaxDestRegs` | compile-time | — | Maximum destination registers per instruction | [limits.hh](file:///home/cp/gem5/src/cpu/o3/limits.hh) |
 | `CommitPolicy` | enum | RoundRobin | SMT commit arbitration policy (RoundRobin / OldestReady) | `params.smtCommitPolicy` at [commit.cc:105](file:///home/cp/gem5/src/cpu/o3/commit.cc#L105) |
-| `trapLatency` | Cycles | 13 | Latency from trap event generation to squash. Measured in **core clock cycles** (not ISA timer ticks). `generateTrapEvent()` schedules `processTrapEvent()` at `cpu->clockEdge(trapLatency)`; after this many core clock cycles, `trapSquash[tid]` is set and the squash is processed in the next `commit()` call. Total trap-to-squash latency is `trapLatency + 1` cycles (Section 4.2). The default of 13 cycles models the OS's interrupt-delivery latency — the time from trap detection to the OS handler being ready to receive control. This value is ISA- and OS-dependent; RISC-V may use a smaller value (e.g., 3–5) while x86 with its legacy interrupt controller may require more. A hardware implementation should make this parameter configurable per ISA. **ISA-specific guidance:** | `params.trapLatency` at [commit.cc:116](file:///home/cp/gem5/src/cpu/o3/commit.cc#L116); default from [BaseO3CPU.py:132](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L132) |
+| `trapLatency` | Cycles | 13 | Latency from trap event generation to squash. Measured in **core clock cycles** (not ISA timer ticks). `generateTrapEvent()` schedules `processTrapEvent()` at `cpu->clockEdge(trapLatency)`; after this many core clock cycles, `trapSquash[tid]` is set and the squash is processed in the next `commit()` call. Total trap-to-squash latency is `trapLatency + 2` cycles (Section 4.2). The default of 13 cycles models the OS's interrupt-delivery latency — the time from trap detection to the OS handler being ready to receive control. This value is ISA- and OS-dependent; RISC-V may use a smaller value (e.g., 3–5) while x86 with its legacy interrupt controller may require more. A hardware implementation should make this parameter configurable per ISA. **ISA-specific guidance:** | `params.trapLatency` at [commit.cc:116](file:///home/cp/gem5/src/cpu/o3/commit.cc#L116); default from [BaseO3CPU.py:132](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L132) |
 
 > **Recommended `trapLatency` values by ISA:**
 >
@@ -3045,3 +3150,253 @@ addressed in the current spec (from prior review rounds):
 | Missing detailed signal definitions | GLM | **Invalid** — Section 3 already provides complete signal definitions. Remaining gaps are in the top-level spec. |
 | Missing timing constraints/latencies | GLM, Kimi | **Partially invalid** — Section 4 already provides substantial timing info. Specific gaps addressed as COMMIT-S8/S9 in prior rounds. |
 | Three SRAM write ports for ROB half-cycle time-multiplexing | MM | **Out of scope** — ROB SRAM port arbitration is in the ROB block spec. |
+
+### Fifth-Round Review Issues
+
+The following five issues were identified across the DS, GLM, Kimi, and MM
+reviews as open design questions that lacked concrete hardware resolution
+guidance. They are validated against the C++ source and resolved with specific
+hardware design decisions below.
+
+#### COMMIT-S15 (SIGNIFICANT): `canCommit` race between WB write and Commit clear
+
+**Issue (GLM #1, MM CMT-5):** In this spec's WB→ROB direct update model,
+WB sets `canCommit` via a registered write (cycle N+1 visibility) while
+Commit may clear `canCommit` on the same ROB entry in the same cycle for
+non-speculative instructions. If the commit-head read and the WB write target
+the same entry, a write-after-read collision occurs: Commit reads
+`canCommit = false` (not yet visible from WB), clears it again (redundant),
+and the instruction remains blocked until WB re-asserts on the next cycle.
+
+**C++ Validation:** In gem5, `markCompletedInsts()` at
+[commit.cc:1330-1345](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1330-L1345)
+and `clearCanCommit()` at
+[commit.cc:1145](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1145)
+execute within the same `tick()` call. The C++ sequential loop processes
+`markCompletedInsts()` (which reads from the `iewQueue` TimeBuffer) before
+`commitInsts()`, so there is no race in software. The race is a hardware-only
+concern arising from the spec's direct WB→ROB model replacing the buffered
+TimeBuffer.
+
+**Validated:** Yes. The race exists only in the hardware model.
+
+**Resolution:** Add the following ordering constraint to Section 4.4:
+
+> **WB→ROB `canCommit` write ordering constraint:** The WB write to the ROB
+> `canCommit` flag uses a registered (flip-flop) write that becomes visible
+> at the rising edge of cycle N+1. The Commit read of `canCommit` at the ROB
+> head occurs combinationally in cycle N+1 after the clock edge. Since the
+> registered write is evaluated before the combinational read within the same
+> cycle, the WB write takes priority over any simultaneous Commit
+> `clearCanCommit` on the same entry. Hardware must ensure:
+>
+> 1. The `canCommit` SRAM/flip-flop write port from WB is evaluated at the
+>    rising clock edge (registered write).
+> 2. The Commit `clearCanCommit` is a combinational clear that takes effect
+>    only if the WB write port is not driving the same entry in the same
+>    cycle.
+> 3. If both sources target the same ROB entry in the same cycle, the WB
+>    write wins (instruction becomes eligible for commit on the next cycle).
+>
+> This is implemented by a write-port priority mux: WB `setCanCommit` has
+> higher priority than Commit `clearCanCommit` on the same entry. The
+> `clearCanCommit` is effectively masked when WB is simultaneously writing
+> the same entry. This ensures forward progress — the instruction will be
+> re-evaluated on the next cycle with `canCommit = true`.
+
+#### COMMIT-S16 (SIGNIFICANT): `squashAfterInst` holding register specification
+
+**Issue (GLM #2, MM CMT-6):** The spec documents `squashAfterInst[tid]` as a
+per-thread pointer to the instruction that triggered `squashAfter`, but does
+not specify the hardware storage: how many bits, what format, and whether it
+holds an instruction reference or a sequence number.
+
+**C++ Validation:** At [commit.cc:596](file:///home/cp/gem5/src/cpu/o3/commit.cc#L596),
+`squashAfterInst[tid] = head_inst` stores a `DynInstPtr` (smart pointer to
+the full instruction object). At [commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581),
+it is used only as `toIEW->commitInfo[tid].squashInst = squashAfterInst[tid]`
+— the pointer is forwarded to the backward bus. The only field consumed by
+downstream stages is the sequence number (for squash boundary) and the PC
+(for fetch redirect).
+
+**Validated:** Yes. The hardware storage format was not specified.
+
+**Resolution:** Add the following specification to Section 2.6 and Section
+2.11:
+
+> **`squashAfterInst` holding register specification:**
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `squashAfterSeqNum[tid]` | `SeqNumBits` (64 bits) | Sequence number of the instruction that triggered `squashAfter` |
+> | `squashAfterPC[tid]` | `PCBits` (ISA-dependent, see Section 3.5.1) | PC of the instruction for fetch redirect |
+>
+> The holding register stores only the sequence number and PC, not a full
+> instruction reference. This is sufficient because:
+>
+> 1. `squashFromSquashAfter()` uses `squashAfterInst` only to set
+>    `bc_squash_inst` (sequence number) and `bc_commit_pc` (PC redirect).
+> 2. The ROB can locate the instruction by sequence number if additional
+>    fields are needed during the squash walk.
+> 3. Storing a full instruction reference would require an SRAM entry or
+>    pointer width equal to the ROB entry size, which is wasteful for a
+>    single-entry holding register.
+>
+> The register is written in Phase 1 (cycle N) when `squashAfter()` is
+> called and read/cleared in Phase 2 (cycle N+1) when
+> `squashFromSquashAfter()` executes. It is a per-thread flip-flop
+> register with one write and one read per cycle maximum.
+
+#### COMMIT-S17 (SIGNIFICANT): Map-write-before-free ordering constraint
+
+**Issue (GLM #3, MM CMT-2):** When Commit retires an instruction, it must
+update the RenameMap (architectural register mapping) before freeing the old
+physical register to the FreeList. If the free occurs before the map write,
+a subsequent Rename could allocate the freed register before the architectural
+mapping is updated, causing incorrect data forwarding.
+
+**C++ Validation:** In gem5, the map update and free list reclamation are
+separated by the pipeline: Commit calls `setEntry()` synchronously within
+`commitHead()`, while the free list is reclaimed indirectly through Rename
+on a later cycle. The ordering is guaranteed by the pipeline latency. In this
+spec's direct Commit→FreeList model, both operations happen in the same
+commit cycle, creating a potential ordering hazard.
+
+**Validated:** Yes. The ordering constraint is specific to the direct
+Commit→FreeList deviation.
+
+**Resolution:** Add the following ordering constraint to Section 2.9 and
+Section 3.4:
+
+> **Map-write-before-free ordering constraint:**
+>
+> Within a single commit cycle, the RenameMap `setEntry` writes must be
+> visible to subsequent Rename reads before the FreeList `free` writes are
+> visible to subsequent Rename allocations. This is enforced by:
+>
+> 1. **RenameMap write:** Registered (1-cycle latency). The `setEntry`
+>    write is clocked at the rising edge of cycle N and becomes visible to
+>    Rename reads at the start of cycle N+1.
+> 2. **FreeList free:** Combinationally propagated after the RenameMap write
+>    within the same cycle. The `cmt_fip_write_valid` signal and physical
+>    register number are computed combinationally from the commit results
+>    and asserted in cycle N, but the FreeList entry only becomes available
+>    for Rename allocation at the start of cycle N+1 (same as the RenameMap
+>    update).
+>
+> Since both the RenameMap update and the FreeList update become visible to
+> Rename at the same cycle boundary (start of cycle N+1), there is no
+> ordering hazard: Rename will see the updated architectural mapping before
+> or simultaneously with the freed register becoming available. If a Rename
+> allocation in cycle N+1 targets the same architectural register, it will
+> read the new mapping (from the committed instruction) and allocate a
+> different physical register.
+>
+> **Critical implementation note:** The FreeList must NOT combinationally
+> propagate the freed register to a Rename allocation within the same cycle
+> N. The free must be registered. This is naturally satisfied by the FIP
+> buffer's registered write port — the freed register is written to the FIP
+> in cycle N and only becomes available for drain to the FreeList in cycle
+> N+1 or later.
+
+#### COMMIT-M43 (MINOR): `bc_rob_empty` is a pulse, not a level signal
+
+**Issue (GLM #4, Kimi #3, MM CMT-1):** The `bc_rob_empty[tid]` signal is
+asserted for exactly one cycle when the four-way conjunction
+(`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`)
+evaluates true. It is not a level signal that remains asserted while the ROB
+is empty. Consumers (Rename, IEW) that level-detect this signal will miss
+the assertion if they sample on a different cycle.
+
+**C++ Validation:** At [commit.cc:886-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L886-L893),
+`emptyROB` is set in the `toIEW` TimeBuffer only when `checkEmptyROB[tid]`
+is true. `checkEmptyROB` is cleared unconditionally at
+[commit.cc:888](file:///home/cp/gem5/src/cpu/o3/commit.cc#L888) after
+evaluation, and also safety-cleared in `updateStatus()` at
+[commit.cc:429](file:///home/cp/gem5/src/cpu/o3/commit.cc#L429). The signal
+is indeed a single-cycle pulse.
+
+**Validated:** Yes. The pulse behavior is confirmed by C++ but not
+explicitly documented in the signal definition.
+
+**Resolution:** Add the following note to Section 3.5.1 and Section 2.7:
+
+> **`bc_rob_empty` pulse behavior:**
+>
+> `bc_rob_empty[tid]` is a **single-cycle pulse**, not a level signal. It
+> asserts for exactly one cycle when the four-way conjunction evaluates true
+> and `checkEmptyROB[tid]` was set in the prior cycle. It deasserts on the
+> next cycle regardless of whether the ROB remains empty.
+>
+> **Consumer requirement:** All consumers of `bc_rob_empty` must latch the
+> signal on the cycle it is asserted. A level-detecting consumer that polls
+> the signal on a subsequent cycle will observe it as deasserted even if the
+> ROB is still empty.
+>
+> Recommended latching convention:
+>
+> | Consumer | Latch Register | Set On | Clear On |
+> |----------|----------------|--------|----------|
+> | Rename | `rob_empty_latched[tid]` | `bc_rob_empty[tid]` rising edge | Next Rename allocation for thread `tid` |
+> | IEW | `rob_empty_seen[tid]` | `bc_rob_empty[tid]` rising edge | Next IEW instruction dispatch for thread `tid` |
+>
+> This convention ensures that the empty state is not lost between the
+> assertion cycle and the consumer's processing cycle.
+
+#### COMMIT-M44 (MINOR): `drainImminent` must deassert `bc_interrupt_pending`
+
+**Issue (GLM #5, MM CMT-3):** When `drainImminent` is set (at
+[commit.cc:1054](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1054)),
+`propagateInterrupt()` at
+[commit.cc:726-728](file:///home/cp/gem5/src/cpu/o3/commit.cc#L726-L728)
+returns early, preventing new interrupt detection. However, an interrupt
+that was already latched in `interrupt` (from a prior `propagateInterrupt()`
+call) may still be pending. The spec does not document that
+`bc_interrupt_pending` must be deasserted when `drainImminent` is true.
+
+**C++ Validation:** At [commit.cc:726-728](file:///home/cp/gem5/src/cpu/o3/commit.cc#L726-L728):
+```cpp
+if (commitStatus[0] == TrapPending || interrupt || trapSquash[0] ||
+        tcSquash[0] || drainImminent)
+    return;
+```
+When `drainImminent` is true, `propagateInterrupt()` returns without
+checking for new interrupts. However, if `interrupt` was already set from a
+prior cycle, the `interrupt ||` condition also causes early return, but
+`handleInterrupt()` at [commit.cc:683](file:///home/cp/gem5/src/cpu/o3/commit.cc#L683)
+requires `canHandleInterrupts && cpu->instList.empty()`. During drain, the
+instruction list may not be empty yet, so the interrupt remains pending but
+unhandled. The `bc_interrupt_pending` signal (if it were a hardware signal)
+would remain asserted, causing Fetch to stall unnecessarily.
+
+**Validated:** Yes. The `drainImminent` interaction with the interrupt
+signal path is not documented.
+
+**Resolution:** Add the following note to Section 2.10 and Section 2.4.4:
+
+> **`drainImminent` interrupt disable:**
+>
+> When `drainImminent` is asserted, Commit must deassert
+> `bc_interrupt_pending[tid]` on the backward bus, even if a previously
+> latched interrupt is still pending in the `interrupt` register. This
+> prevents Fetch from stalling on an interrupt that will not be serviced
+> until after the drain completes.
+>
+> Logic:
+> ```
+> bc_interrupt_pending[tid] = interrupt.valid[tid]
+>                             && !drainImminent
+>                             && commitStatus[tid] != TrapPending
+> ```
+>
+> After the drain completes and `drainImminent` is deasserted,
+> `propagateInterrupt()` will re-evaluate on the next cycle. If the
+> interrupt is still asserted by the interrupt controller, a new
+> `propagateInterrupt()` call will latch it and `bc_interrupt_pending`
+> will be re-asserted.
+>
+> **Note:** In gem5, `drainImminent` is global (not per-thread) because
+> drain requires all threads to reach quiescent state. The per-thread
+> extension in Section 2.10 applies the same logic to each thread
+> independently: `bc_interrupt_pending[tid]` is gated by the global
+> `drainImminent` signal.

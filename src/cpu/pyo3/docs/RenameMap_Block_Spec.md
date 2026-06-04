@@ -253,7 +253,7 @@ Pinned writes prevent a physical register's scoreboard entry from being marked r
 |-------|-------|-------------|
 | `numPinnedWrites` | `log2(MaxPinnedWrites+1)` | Number of remaining writes before this register can be marked ready. Decremented on each writeback. Unsigned. Saturating decrement at 0 (underflow prevented by construction: `numPinnedWrites > 0` is checked before decrement in `rename()`, and `decrNumPinnedWrites()` in `dyn_inst.cc` is guarded by `isPinned()`). |
 | `numPinnedWritesToComplete` | `log2(MaxPinnedWrites+1)` | Total expected writes (including the current one). Set at rename time. The Scoreboard update is gated until `numPinnedWritesToComplete == 0`. Unsigned. Saturating decrement at 0 (underflow prevented by construction: the IEW writeback path only decrements when a write completes, and the counter is set to the total expected count at rename). |
-| `pinned` | 1 | Sticky flag indicating whether this physical register was ever assigned pinned writes. Set when `setNumPinnedWrites(numWrites)` is called with `numWrites != 0`. Never cleared (even when `numPinnedWrites` decrements to 0). Used during squash recovery to determine whether to restore pinned-write counters. **Hardware storage:** 1 bit per `PhysRegId`, stored in the PhysRegFile (not in the RenameMap). The flag is **not** restored from checkpoint — it is a runtime invariant of the physical register, not a rename-map entry. Area cost: `NumPhysRegs × NumRegClasses_renameable` bits per thread (e.g., 512 × 7 = 3584 bits = 448 bytes per thread). |
+| `pinned` | 1 | Sticky flag indicating whether this physical register was ever assigned pinned writes. Set when `setNumPinnedWrites(numWrites)` is called with `numWrites != 0`. Never cleared (even when `numPinnedWrites` decrements to 0). Used during squash recovery to determine whether to restore pinned-write counters. **Hardware storage:** 1 bit per `PhysRegId`, stored in the PhysRegFile (not in the RenameMap). The flag is **not restored from checkpoint** — it is a runtime invariant of the physical register, not a rename-map entry. Since the `pinned` flag is set when a physical register is first allocated with pinned writes and never cleared, its value is determined by the physical register's allocation history, not by the rename map state. Area cost: `NumPhysRegs × NumRegClasses_renameable` bits per thread (e.g., 512 × 7 = 3584 bits = 448 bytes per thread). |
 
 **Counter width derivation:** `MaxPinnedWrites` is ISA-dependent. In gem5, ARM SVE memory instructions set `numPinnedWrites = numElems - 1` (up to 255 for 2048-bit SVE vectors with 8-bit elements). RISC-V vector instructions use `_numVdPins` which depends on the vector configuration. For a hardware implementation targeting a specific ISA, `MaxPinnedWrites` should be set to the maximum possible `numPinnedWrites` value for that ISA. The counter width is `ceil(log2(MaxPinnedWrites + 1))` bits. For ARM SVE with 256-byte maximum vector length and 1-byte elements: `MaxPinnedWrites = 255`, requiring 8-bit counters. For simpler ISAs or implementations that do not support wide SIMD: `MaxPinnedWrites = 2–4`, requiring 2–3 bit counters.
 
@@ -308,6 +308,14 @@ handleMiscRegWaW(inst, tid):
 | Non-`MiscRegClass` | any | any | No | No action (handled by renaming) |
 
 **Key insight:** The detection relies on comparing the Scoreboard readiness of the fixed-mapping physical register. For renameable registers, WAW hazards are resolved by allocating a new physical register — the old mapping is simply superseded. For fixed-mapping registers, `newPhysReg == prevPhysReg`, so no new physical register is allocated; the only way to detect a WAW hazard is to check whether the Scoreboard indicates an in-flight write to that physical register. The `!phys_reg.isAlwaysReady()` guard excludes serializing misc registers (e.g., ARM NZCV) which are handled by the Scoreboard's `isAlwaysReady` short-circuit — these registers are never marked not-ready, so they cannot produce a WAW hazard via this path.
+
+**Relationship between `isFixedMapping()`, `isAlwaysReady()`, and `isSerializing()`:** The parent spec (Section 3.3.1) references "the `isAlwaysReady`/`isSerializing` (on `RegClass`)/`isFixedMapping` chain" in the context of WAW hazard detection. These three flags are related but serve different purposes:
+
+- **`isFixedMapping()`** (on `RegClass`): Returns true for `MiscRegClass` — indicates the register class uses a fixed architectural-to-physical mapping (no rename). This is the top-level filter: only fixed-mapping registers can produce the WAW hazard described here, because renameable registers resolve WAW via physical register allocation.
+- **`isSerializing()`** (on `RegClass`): A property of the register class that indicates instructions writing this register class must be serialized. In gem5, `MiscRegClass` registers can be serializing or non-serializing. Serializing misc registers (e.g., ARM NZCV with `serializing=true`) are always `isAlwaysReady()`, so the `!isAlwaysReady()` guard in the detection logic implicitly excludes them.
+- **`isAlwaysReady()`** (on `PhysRegId`/`RegClass`): Indicates the register's Scoreboard entry is always marked ready — no `unsetReg()`/`setReg()` tracking. This is the critical filter in the detection logic: `isAlwaysReady()` registers never appear not-ready in the Scoreboard, so they cannot trigger the WAW hazard.
+
+The truth table above is complete: `isFixedMapping()` is equivalent to `classValue() == MiscRegClass`, and `isSerializing()` is subsumed by `isAlwaysReady()` for the purpose of WAW detection (all serializing misc registers in gem5 are `isAlwaysReady()`). No additional flag combinations produce a WAW hazard beyond those shown in the truth table.
 
 ### 2.7 `canRename()` — Capacity Check
 
@@ -777,6 +785,7 @@ Port counts below are **per register class**. The total across all `NumRegClasse
 | `rename()` (up to `MaxWidth` instructions) | `MaxWidth × MaxDestRegs` | `MaxWidth × MaxDestRegs` | Each instruction reads prev mapping and writes new mapping for each dest reg. |
 | `lookup()` (source register reads) | `MaxWidth × MaxSrcRegs` | 0 | All source register lookups for the rename bundle. |
 | Commit `setEntry()` | 0 | `MaxDestRegs` | One commit per cycle, up to `MaxDestRegs` destination updates. |
+| Commit `setEntry()` (architectural map) | 0 | `MaxDestRegs` | Same write ports on the architectural map SRAM (independent from speculative map). See Section 2.8 for the architectural map port-count table. |
 | Squash `setEntry()` (ROB walk) | 0 | `RmapSquashWidth × MaxDestRegs` | ROB walk issues `setEntry` for multiple entries per cycle. |
 | **Total (per class)** | `(MaxWidth × MaxSrcRegs) + (MaxWidth × MaxDestRegs)` | `(MaxWidth × MaxDestRegs) + MaxDestRegs + (RmapSquashWidth × MaxDestRegs)` | Worst case: rename + commit + squash all active. Squash and commit are mutually exclusive, so practical worst case is rename + commit or rename + squash. |
 
@@ -1496,3 +1505,42 @@ The following issues were identified during a cross-review of four independent r
 **Validation:** **Validated.** The block spec already uses `rmap_ckpt_*/done`. The top-level spec uses `rmap_checkpoint_*/ack`. The `ckpt` abbreviation is shorter and consistent with `fl_ckpt_*` in the FreeList spec.
 
 **Change:** Updated the cross-reference note in Section 3 to explicitly recommend `rmap_ckpt_*/done` as the standard convention per X-9, and note that the top-level spec should be updated to match.
+
+### Round 3 Review Resolutions
+
+The following issues were identified during a cross-review of four independent reviews (DS, GLM, Kimi, MM) and validated against the C++ source code.
+
+#### R3-1: `isFixedMapping()`/`isSerializing()`/`isAlwaysReady()` relationship to WAW hazard detection unclear
+
+**Issue:** The parent spec (Section 3.3.1) references "the `isAlwaysReady`/`isSerializing` (on `RegClass`)/`isFixedMapping` chain" in the context of WAW hazard detection, but the block spec's Section 2.6 truth table only covers `classValue() == MiscRegClass` and `isAlwaysReady()`. Implementors may not understand how these three flags relate and whether additional flag combinations produce WAW hazards.
+
+**Validation:** **Validated.** The C++ code at [rename.cc:1174-1203](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1174-L1203) checks `phys_reg->classValue() == MiscRegClass && !phys_reg->isAlwaysReady() && !scoreboard.getReg(phys_reg)`. The `isFixedMapping()` method on `RegClass` returns true only for `MiscRegClass` — it is equivalent to `classValue() == MiscRegClass`. The `isSerializing()` method on `RegClass` indicates that instructions writing this register class must be serialized; in gem5, all serializing misc registers are `isAlwaysReady()`, so the `!isAlwaysReady()` guard implicitly excludes them. The truth table in Section 2.6 is complete — no additional flag combinations produce a WAW hazard. However, the relationship between these flags was not documented, which could confuse implementors referencing the parent spec's chain description.
+
+**Change:** Added "Relationship between `isFixedMapping()`, `isAlwaysReady()`, and `isSerializing()`" paragraph to Section 2.6, explaining: (a) `isFixedMapping()` is equivalent to `classValue() == MiscRegClass` and serves as the top-level filter; (b) `isSerializing()` is subsumed by `isAlwaysReady()` for WAW detection purposes; (c) the truth table is complete — no additional flag combinations produce a WAW hazard.
+
+#### R3-2: Architectural map port count missing from Section 4.3 port analysis
+
+**Issue:** Section 4.3 (Port Requirements per Cycle) lists port counts for speculative map operations but does not include the architectural map's write ports. Section 2.8 has an "Architectural map port-count table" but it is not cross-referenced from Section 4.3, so an implementor reading the port analysis table may miss the architectural map's port requirements.
+
+**Validation:** **Validated.** The C++ code has no architectural map — Commit updates the speculative map directly via `setEntry()` at [commit.cc:1263-1265](file:///home/cp5/src/cpu/o3/commit.cc#L1263-L1265). The architectural map is a hardware addition. Section 2.8 already has the port-count table, but Section 4.3's port analysis table omits the architectural map row, creating an incomplete picture of total port requirements.
+
+**Change:** Added "Commit `setEntry()` (architectural map)" row to the Section 4.3 port requirements table, with `MaxDestRegs` write ports (same as speculative map commit row) and a cross-reference to Section 2.8's architectural map port-count table.
+
+#### R3-3: `pinned` flag checkpoint-restoration behavior underspecified
+
+**Issue:** Section 2.5 documents the `pinned` flag as "Never cleared" and "Stored in PhysRegFile, not RenameMap" but does not explicitly state that the flag is not restored from checkpoint. An implementor might assume that checkpoint restore must also restore the `pinned` flag, adding unnecessary checkpoint SRAM area and complexity.
+
+**Validation:** **Validated.** The C++ `PhysRegId` at [reg_class.hh:435](file:///home/cp5/src/cpu/reg_class.hh#L435) has a `pinned` boolean that is set when `setNumPinnedWrites(n)` is called with `n != 0` and never cleared. The flag is a property of the physical register's allocation history — once a physical register has been used with pinned writes, the flag stays set for the register's lifetime. Since checkpoint restore does not reallocate physical registers (it restores the rename map and FreeList state, but the physical register file is unchanged), the `pinned` flag retains its pre-squash value. No checkpoint storage or restoration is needed.
+
+**Change:** Updated the `pinned` field description in Section 2.5 to explicitly state: "The flag is **not restored from checkpoint** — it is a runtime invariant of the physical register, not a rename-map entry. Since the `pinned` flag is set when a physical register is first allocated with pinned writes and never cleared, its value is determined by the physical register's allocation history, not by the rename map state."
+
+#### R3-4: PyMTL3 interface definitions missing signals
+
+**Issue:** The PyMTL3 interface dataclasses in `src/cpu/pyo3/pymtl3/o3/interfaces/` are missing several signals defined in this block spec: (a) `cmt_map_is_commit` missing from `CommitRenameMapReq`; (b) `fl_free_req_valid`/`fl_free_phys_reg` still in `RenameFreeListReq` but removed from the spec (all reclamation flows through Commit); (c) checkpoint signals (`rmap_ckpt_*`) not in `RenameRenameMapReq`/`RenameRenameMapResp`; (d) `rmap_can_rename_result`, `rmap_free_entries`, `rmap_bypass_stall`, `rmap_arch_verify_fail` not in `RenameRenameMapResp`.
+
+**Validation:** **Validated.** The C++ code at [rename_map.hh:253-267](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L253-L267) has a single `setEntry()` function with no `is_commit` distinction — both commit and squash recovery callers use the same function. The hardware `cmt_map_is_commit` signal is a spec addition. The `fl_free_req_valid`/`fl_free_phys_reg` signals in the PyMTL3 `RenameFreeListReq` dataclass correspond to the C++ `freeList->addReg()` call at [rename.cc:990](file:///home/cp/gem5/src/cpu/o3/rename.cc#L990) in `removeFromHistory()`, which is eliminated in this spec (Deviation #4: direct Commit→FreeList reclamation). The checkpoint and capacity-check signals are hardware additions with no C++ function equivalent. All four gaps are valid.
+
+**Change:** Added this resolution entry documenting the PyMTL3 interface gaps. The actual PyMTL3 interface file updates are outside the scope of this block spec — they should be updated in the respective interface definition files:
+- `commit_renamemap_ifc.py`: Add `cmt_map_is_commit: bool` to `CommitRenameMapReq`
+- `rename_freelist_ifc.py`: Remove or deprecate `fl_free_req_valid`/`fl_free_phys_reg` from `RenameFreeListReq`
+- `rename_renamemap_ifc.py`: Add checkpoint signals (`rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_tid`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_restore_tid`) to `RenameRenameMapReq`; add checkpoint response signals (`rmap_ckpt_save_done`, `rmap_ckpt_save_done_id`, `rmap_ckpt_restore_done`, `rmap_ckpt_restore_done_id`) and capacity/verification signals (`rmap_can_rename_result`, `rmap_free_entries`, `rmap_bypass_stall`, `rmap_arch_verify_fail`) to `RenameRenameMapResp`

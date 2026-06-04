@@ -67,7 +67,7 @@ After all dependencies are checked, if `inst->readyToIssue()` (all source regist
 - **Memory instructions:** `can_issue && all(src_ready[]) && mem_deps_ready` — in addition to source readiness, the MemDepUnit must have asserted `mdu_wakeup_valid` for this instruction, setting the `mem_deps_ready` bit.
 
 - **Non-memory instructions**: Push onto `readyInsts[op_class]` priority queue. Update the global age-ordered `listOrder` if this instruction is older than the current head of its op-class queue.
-- **Memory instructions**: Notify the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction becomes eligible for select. See the MemDepUnit block spec Section 2.4 for details. This means memory instructions whose registers become ready at dispatch receive the MemDepUnit wakeup in cycle N+1 and are select-eligible in cycle N+2 (for `IQ_WAKE_SELECT_CYCLES = 1`), not cycle N — a 2-cycle latency penalty compared to non-memory instructions that are eligible for select in the same cycle their registers become ready. The "cycle N+1" refers to when the wakeup arrives at the IQ, not when the instruction is select-eligible.
+- **Memory instructions**: `addIfReady()` does **not** directly enqueue the instruction into `readyInsts`. Instead, it notifies the MemDepUnit via `mdu_regs_ready_notify` / `mdu_regs_ready_inst` that register operands are resolved. The MemDepUnit checks if memory ordering dependencies are also satisfied. If `memDeps == 0`, the MemDepUnit pushes a wakeup (`mdu_wakeup_valid` / `mdu_wakeup_seqnum`) in the next cycle. When the wakeup arrives, the IQ sets the `mem_deps_ready` scoreboard bit and the instruction is then enqueued into `readyInsts` via `addReadyMemInst()`. This two-step process (notify → wakeup → enqueue) means the IQ's ready queue is updated only after the MemDepUnit's wakeup, not at `addIfReady()` call time. See the MemDepUnit block spec Section 2.4 for details. This means memory instructions whose registers become ready at dispatch receive the MemDepUnit wakeup in cycle N+1 and are select-eligible in cycle N+2 (for `IQ_WAKE_SELECT_CYCLES = 1`), not cycle N — a 2-cycle latency penalty compared to non-memory instructions that are eligible for select in the same cycle their registers become ready. The "cycle N+1" refers to when the wakeup arrives at the IQ, not when the instruction is select-eligible.
 
 #### 2.1.5 `recordProducer(inst)`
 
@@ -169,6 +169,8 @@ The two structures converge to the same state over time because they observe the
 This means the regScoreboard is always locally consistent with the events that drive it (producer dispatch clears, writeback sets), so no separate IQ-side recovery pass is needed.
 
 **Hardware sequencing constraint:** The implicit correction argument relies on the invariant that the squash signal reaches Rename and the IQ before any newly-renamed instructions enter `addToDependents()`. In the C++ implementation, this is guaranteed by `IEW::tick()` processing order: `checkSignalsAndUpdate()` (squash) runs before the dispatch path, so no new instructions are inserted while a squash is pending. A hardware implementation must ensure the same ordering — the backward bus squash signal must arrive at the IQ and Rename before any newly-renamed instructions from post-squash execution reach the IQ's insert interface. This is a standard pipeline design constraint but must be explicitly verified during timing closure.
+
+**Multi-cycle squash interaction:** During a multi-cycle squash walk (Section 2.11), the dispatch stall mechanism (deasserting `iq_insert_ack[MaxWidth]` for the squashed thread) is what closes the timing window for regScoreboard correctness. Without the dispatch stall, newly-dispatched instructions from the squashed thread could reference stale physical registers in `addToDependents()` before the squash walk has finished clearing the dependency graph. The stall ensures that no new `addToDependents()` calls occur for the squashed thread until the squash walk is complete, preserving the invariant that stale regScoreboard entries are never queried.
 
 **Initialization:** All entries are initialized to `false` (busy) at reset. This is correct because at reset no physical registers have been produced yet; the initial architectural state is established by Rename mapping the initial architected registers to their physical counterparts and the main Scoreboard marking those as ready. The IQ-internal regScoreboard will converge to the correct state as instructions flow through: the first `addToProducers` calls will set busy, and the first `wakeDependents` calls will set ready.
 
@@ -718,6 +720,8 @@ All three updates occur in the same cycle, consistent with the top-level spec's 
 
 ## 3. Interfaces
 
+> **Uniform backward bus latency:** All signals arriving at the IQ from the backward control bus — including squash (`bc_iew_squash[tid]`), commit notification (`iq_commit_seqnum`), non-speculative release (`iq_non_spec_seqnum`), and SerializeAfter gating (`bc_serialize_after_active[tid]`) — share the same `commitToIEWDelay`-cycle latency. This uniform delay is a property of the backward time buffer structure, not of the individual signals. The only signals that bypass this delay are combinational (same-cycle) signals such as `iq_wakeup_valid`/`iq_wakeup_inst` (writeback → IQ) and `iq_insert_valid`/`iq_insert_inst` (dispatch → IQ), which travel over dedicated wires rather than the backward time buffer.
+
 ### 3.1 IEW → IQ (Insert / Commit / Wake)
 
 All signals are defined in Section 3.3.5 of the top-level spec.
@@ -745,7 +749,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
 | `iq_insert_ack[MaxWidth]` | MaxWidth | IQ → IEW | Dispatch cycle (combinational, same cycle as `iq_insert_valid`) | Per-slot insertion acknowledgment (1 bit per slot). Asserted when the corresponding slot's instruction is successfully inserted; deasserted if the slot's insertion was rejected (e.g., IQ full for that thread, SMT policy limit reached). A per-slot bitmap is required because up to MaxWidth instructions may be inserted in parallel and individual slots may succeed or fail independently. **Timing:** Combinational — the acknowledgment is available in the same cycle as `iq_insert_valid`, enabling the dispatch stage to immediately determine which slots were accepted and retry rejected slots in the next cycle. |
-| `iq_insert_full` | 1 | IQ → IEW | Dispatch cycle | IQ is full; insertion rejected |
+| `iq_insert_full` | 1 | IQ → IEW | Dispatch cycle | IQ is full; insertion rejected. **Known redundancy with `iq_insert_ack[]`:** `iq_insert_full` is derivable from `iq_insert_ack[]` as `iq_insert_full = !any(iq_insert_ack[])`. Both signals are retained for hardware convenience: `iq_insert_full` provides a single-bit fast check for the dispatch stage to skip the entire insert phase, while `iq_insert_ack[]` provides per-slot granularity for partial-insert tracking. |
 
 **Partial failure semantics for parallel inserts:** When up to `MaxWidth` instructions are presented simultaneously, some slots may succeed while others fail. The IQ processes inserts in program order within each thread (slot 0 first, then slot 1, etc.). The following rules govern partial failure:
 
@@ -1155,6 +1159,8 @@ wbOutstanding: int
   lists are empty.
 ```
 
+**Hardware implementation note:** The C++ declaration uses `int` ([inst_queue.hh:517](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L517)), but the counter is never negative. Hardware should use an unsigned counter (recommended: `ceil(log2(IssueWidth × MaxFULatency + 1))` bits, typically 8–16 bits) with overflow detection. Underflow indicates a bug (more completions than issues) and should be treated as a fatal error.
+
 ### 5.9 instList Lifetime
 
 The `instList[tid]` is the authoritative tracking structure for all instructions currently in the IQ for a given thread. Its lifetime management:
@@ -1185,7 +1191,7 @@ The `instList[tid]` is the authoritative tracking structure for all instructions
 | `IQ_BANK_SIZE` | int | 32 | IQ entry bank size for `PartitionedByIQBank` CAM organization. Only used when `IQ_CAM_PARTITION = PartitionedByIQBank`. |
 | `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` | int | 1 | Number of cycles for broadcast-wakeup scan when consumer pool overflows. 1 = combinational parallel compare (recommended for `IQSize ≤ 128`). >1 = multi-cycle sequential scan. See Section 2.2. |
 | `MaxThreads` | int | Architecture-defined | Maximum number of SMT threads |
-| `NumOpClasses` | int | Architecture-defined | Number of operation classes (determines ready queue count) |
+| `Num_OpClasses` | int | Architecture-defined | Number of operation classes (determines ready queue count). Named `Num_OpClasses` in C++ ([inst_queue.hh:453](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L453)). |
 | `NumPhysRegs` | int | Configurable | Total physical registers (int + FP + vec + vec-pred + mat + CC + misc) |
 | `commitToIEWDelay` | Cycles | Configurable | Delay from Commit to IEW backward bus (affects commit notification latency to IQ) |
 | `smtIQPolicy` | enum | Configurable | SMT sharing policy: Dynamic, Partitioned, Threshold |
@@ -1290,6 +1296,22 @@ This section documents intentional deviations from the gem5 C++ implementation, 
 **This spec:** Section 3.4 defines `fu_squash_valid` / `fu_squash_seqnum` signals that the IQ asserts to the FUPool on squash, triggering eager cancellation of in-flight FU operations and freeing of busy FUs. This is consistent with the top-level spec's Section 3.3.7 "eager-free" squash policy.
 
 **Rationale:** Eager FU squash reduces the latency between a mis-speculation event and FU availability for correct-path instructions. In the C++ implementation, squashed FUCompletion events still consume event-queue bandwidth; in hardware, the eager-free approach immediately releases FU resources. The `fu_squash_valid` signal is derived from `bc_iew_squash[tid]` on the backward bus, and `fu_squash_seqnum` is the squash-point sequence number. The FUPool compares `fu_squash_seqnum` against each busy FU's `completionSeqNum[fu_idx]` and frees all FUs with younger sequence numbers.
+
+### 7.12 Per-FU Pipelined Flag
+
+**gem5 behavior:** The FUPool provides a pool-level `isPipelined[opClass]` flag that indicates whether all FUs providing a given op-class are pipelined. The IQ uses this pool-level flag to determine whether to free the FU at issue time (pipelined) or at completion time (non-pipelined). When a pool contains a mix of pipelined and non-pipelined FUs for the same op-class, the pool-level flag is conservative (treats all as non-pipelined), which can unnecessarily delay FU re-allocation for pipelined FUs.
+
+**This spec:** Uses a per-FU `fu_alloc_fu_pipelined` flag (Section 3.4) derived from `capabilityMatrix[fu_idx][opClass].pipelined` in the FUPool. The IQ receives this flag at allocation time and uses it to determine the correct freeing policy for the specific FU allocated, rather than relying on a conservative pool-level flag.
+
+**Rationale:** The per-FU flag enables correct pipelined FU freeing in mixed pools (where some FUs for an op-class are pipelined and others are not). This is a hardware improvement over gem5's conservative pool-level flag, which can delay FU re-allocation by treating all FUs in a mixed pool as non-pipelined. See FUPool block spec Sections 2.4 and 2.8 for the per-FU pipelined flag definition.
+
+### 7.13 Dead Code: `dcacheInterface`
+
+**gem5 behavior:** The `dcacheInterface` field ([inst_queue.hh:388](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L388)) is declared in the `InstructionQueue` class but is **never used** anywhere in `inst_queue.cc`. This is dead code from a prior version of the implementation.
+
+**This spec:** Omitted entirely. The IQ does not directly interface with the data cache — memory instructions are routed through the LSQ.
+
+**Rationale:** Dead code should not be carried into hardware. The IQ's memory instruction interaction is through the MemDepUnit and LSQ, not through a direct cache interface.
 
 ---
 

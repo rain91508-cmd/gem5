@@ -53,7 +53,9 @@ Where `NumPhysRegs_class` for renameable classes equals the per-class physical r
 
 **Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). This is the authoritative reset state — see Section 2.7 for the hardware reset protocol and consistency requirements with PhysRegFile.
 
-**Bounds checking:** The C++ code includes `assert(phys_reg->flatIndex() < numPhysRegs)` in all three operations ([scoreboard.hh:105](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L105), [scoreboard.hh:122](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L122), [scoreboard.hh:142](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L142)). These are debug-only assertions — in a hardware implementation, the flat index is always valid because it is produced by the Rename/Writeback/Squash logic which operates on allocated physical registers. A hardware implementation may omit bounds checking for area/timing efficiency, or include it as a debug assertion that fires an error interrupt if an out-of-range index is detected.
+**C++ storage class:** The C++ implementation uses `std::vector<bool>` ([scoreboard.hh:75](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L75)), which is a packed bit-vector specialization in libstdc++/libc++ (proxy references, bit-packed storage). A hardware implementation should **not** replicate this packing — use a flat bit array or a dedicated register file, not word-oriented storage. The C++ packing is an implementation detail of the simulation model.
+
+**Bounds checking:** The C++ code includes `assert(phys_reg->flatIndex() < numPhysRegs)` in all three operations ([scoreboard.hh:105](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L105), [scoreboard.hh:122](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L122), [scoreboard.hh:142](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L142)). These are debug-only assertions — in a hardware implementation, the flat index is always valid because it is produced by the Rename/Writeback/Squash logic which operates on allocated physical registers. A hardware implementation may omit bounds checking for area/timing efficiency, or include it as a debug assertion that fires an error interrupt if an out-of-range index is detected. The `numPhysRegs` member ([scoreboard.hh:78](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L78)) is only used by these `assert()` calls — it is dead in release builds (`NDEBUG` defined), with `GEM5_CLASS_VAR_USED` suppressing the unused-variable warning. A hardware implementation does not need to store `numPhysRegs` at all; the fixed array size is implicit in the hardware structure.
 
 ### 2.2 Core Operations
 
@@ -139,6 +141,31 @@ In the squash recovery path, `setReg` is called on the **same physical register*
 | Misc (non-serializing, `isAlwaysReady()=false`) | **Required** — restores readiness | The register uses a fixed architectural mapping and may be re-referenced as a source after squash; without `setReg`, it would remain busy indefinitely |
 
 See Section 3.4 for the squash recovery interface signals and Section 7.3 for the per-ISA analysis of which misc registers are non-serializing.
+
+**Per-register state machine:** Each Scoreboard entry is an independent two-state machine. Transitions are driven solely by `setReg` and `unsetReg` operations on that entry — there is no global Scoreboard state.
+
+```
+                              unsetReg(p)
+                                │
+                                ▼
+        ┌──────────────────────────────────────┐
+        │            regScoreBoard[p]          │
+        │                                      │
+        │   ┌──────────┐         ┌──────────┐  │
+        │   │  ready   │◄──setReg┤   busy   │  │
+        │   │  (true)  │         │  (false) │  │
+        │   └──────────┘         └──────────┘  │
+        │       │     ▲                │        │
+        │       │     │                │        │
+        │       │     └──setReg────────┘        │
+        │       │       (squash recovery)       │
+        │       │                               │
+        │       │  getReg → true                │
+        │       │  getReg → false               │
+        └──────────────────────────────────────┘
+```
+
+The squash recovery `setReg` arrow from `busy` back to `ready` represents the `unsetReg`→`setReg` reversal documented in the squash recovery path above. This is the only transition that can move an entry from `busy` to `ready` without a writeback completing — it restores the register to its pre-allocation state.
 
 ### 2.3 `isAlwaysReady()` Short-Circuit
 
@@ -541,6 +568,17 @@ See Section 2.7 for reset protocol details.
 
 > **Top-level spec gap note:** The `sb_reset_valid` signal is defined in this block spec but is not present in the top-level architecture spec. The top-level spec should be updated to include `sb_reset_valid` in its Scoreboard interface table (Section 3.3 of [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md)). This signal is required for hardware implementations that support runtime reset or power-up initialization.
 
+### 3.9 Backward Control Bus Interactions
+
+The Scoreboard does **not** directly consume or produce backward control bus signals. However, it is indirectly affected by backward control signals through the pipeline stages that drive its interfaces:
+
+| Backward Bus Signal | Indirect Effect on Scoreboard | Mechanism |
+|---------------------|-------------------------------|-----------|
+| `bc_rename_squash[tid]` | Triggers squash recovery `setReg` | `Rename::doSquash()` calls `scoreboard->setReg(hb_it->newPhysReg)` for all squashed registers — see Section 3.4 |
+| `bc_iew_squash[tid]` | Suppresses writeback `setReg` for squashed instructions | Squashed in-flight instructions in IEW fail the writeback preconditions (`!inst->isSquashed()`) — see Section 2.4 |
+
+These indirect effects are fully captured by the Scoreboard's existing interface signals (`sq_sb_set_req_valid` for squash recovery, `wb_sb_set_req_valid` for writeback). The backward control bus signals do not create any additional Scoreboard interface requirements — they simply cause the producer stages (Rename, IEW) to assert or suppress the existing signals.
+
 ---
 
 ## 4. Timing
@@ -738,6 +776,14 @@ Bandwidth is `Width × MaxDestRegs` per source. After arbitration (Section 2.5.3
 
 For ISAs where all misc registers are serializing (x86, RISC-V), the MiscReg Scoreboard bits are dead storage (see Section 2.3). For ARM, a small number of non-serializing misc registers (e.g., ID registers, thread pointers) require active Scoreboard tracking. A hardware implementation that omits always-ready entries from storage (Section 2.3, option b) can reduce the active Scoreboard size accordingly.
 
+**Bit-vector hardware implementation options:** The Scoreboard storage can be implemented in hardware as:
+
+1. **Flip-flop array:** `NumPhysRegs` DFFs with per-entry write-enable. Simple, but consumes area for configurations with many physical registers. Suitable for small configurations (`NumPhysRegs` ≤ 256).
+
+2. **Multi-ported register file:** A register file with 1 write port (after arbitration, Section 2.5) and `MaxRenameWidth × MaxSrcRegs + MaxDispatchWidth × MaxSrcRegs` read ports. Recommended for most configurations — the storage is small enough (~1 Kb) that multi-ported register file implementations are feasible.
+
+3. **Banked register file:** As described in Section 2.6.1, banking by register class reduces per-bank port count and improves timing. Recommended for configurations with `NumPhysRegs` ≥ 256 or wide pipelines (≥6-wide).
+
 ---
 
 ## 6. Summary of gem5 Function Call Mapping
@@ -907,3 +953,17 @@ This section documents the resolution of review issues raised during the DS, GLM
 | Multi-ISA `is_always_ready` LUT not addressed | GLM Issue 7 | Info | **No** | The spec recommends a synthesis-time ROM (Section 7.4, Option 1) which is ISA-specific by design. For multi-ISA or runtime-configurable designs, the LUT would need to be a RAM loaded at context-switch time — this is a system-level design decision outside the scope of this block spec. The current recommendation is correct for single-ISA hardware. |
 | `unblock()`/`block()` methods in IQ | GLM Issue 14 | Info | **No** | These are IQ-internal methods that do not interact with the Scoreboard. The Scoreboard is only queried at dispatch time; after dispatch, the IQ manages readiness through its own shadow and `wakeDependents()`. Not relevant to the Scoreboard block spec. |
 | 7nm read-port fanout formula | GLM Issue 8 | Info | **No** | Providing a technology-node-specific formula is outside the scope of a microarchitecture spec. The existing qualifier ("this range assumes a 7nm-class process and may vary significantly") is sufficient. Physical design teams should derive exact numbers from their technology library. |
+
+### 8.9 Sixth-Round Review Issues (DS, GLM, Kimi, MM)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Backward control bus interactions not documented | DS §3.9, GLM §3.9 | Medium | **Yes** | Added Section 3.9 documenting how `bc_rename_squash` and `bc_iew_squash` indirectly affect the Scoreboard through the pipeline stages that drive its interfaces. The C++ code confirms: `Rename::doSquash()` is triggered by squash signals and calls `scoreboard->setReg()`; IEW squash causes instructions to fail the `!inst->isSquashed()` precondition, suppressing writeback `setReg`. The Scoreboard does not directly consume backward control bus signals — the effects are fully captured by existing interface signals. |
+| C++ `std::vector<bool>` packing not noted — hardware may replicate | Kimi §7.8, MM §2.1 | Low | **Yes** | Added "C++ storage class" paragraph in Section 2.1 noting that the C++ `std::vector<bool>` ([scoreboard.hh:75](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L75)) is a packed bit-vector specialization. A hardware implementation should use a flat bit array or dedicated register file, not replicate the C++ packing. The packing is an implementation detail of the simulation model. |
+| Per-register state machine not visualized | Kimi §4.3 | Low | **Yes** | Added per-register state machine diagram in Section 2.2.4 showing the two-state (ready/busy) machine with `setReg`/`unsetReg` transitions and the squash recovery `setReg` reversal path. Each entry is independent — there is no global Scoreboard state. |
+| `numPhysRegs` dead code in release builds not documented | Kimi §7.1 | Low | **Yes** | Expanded the bounds checking paragraph in Section 2.1 to note that `numPhysRegs` ([scoreboard.hh:78](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L78)) is only used by `assert()` calls and is dead in release builds (`NDEBUG` defined), with `GEM5_CLASS_VAR_USED` suppressing the unused-variable warning. A hardware implementation does not need to store `numPhysRegs`. |
+| Bit-vector hardware implementation options not documented | DS §5.4 | Low | **Yes** | Added "Bit-vector hardware implementation options" paragraph in Section 5 describing three implementation choices: flip-flop array (small configs), multi-ported register file (most configs), and banked register file (large/wide configs). Cross-references Section 2.6.1 for banking details. |
+| Combinational logic gate count estimates | Kimi §9.5 | Info | **No** | Technology-node-specific gate count estimates are outside the scope of a microarchitecture spec. The existing port count and storage size analysis (Sections 2.6.2, 5) provides sufficient information for physical design teams to derive implementation-specific estimates. |
+| Critical path timing estimate (35–70 ps at 7nm) | Kimi §9.6 | Info | **No** | Technology-node-specific timing estimates are outside the scope of a microarchitecture spec. The existing critical path analysis (Section 4.1, 4.4) identifies the path components (`isAlwaysReady` ROM → MUX → storage read → bypass CAM OR → output) which is sufficient for physical design teams to perform their own timing analysis. |
+| PyMTL3 interface file cross-references | GLM §8.3 | Info | **No** | PyMTL3 interface files are implementation artifacts that may change independently of the spec. The block spec documents the logical interface signals; specific implementation file mappings belong in the implementation documentation, not the architecture spec. |
+| PyMTL3 `RenameScoreboardSetReq` naming inconsistency (`sb_set_*` vs `sq_sb_set_*`) | GLM §11 #3 | Info | **No** | This is a PyMTL3 implementation naming issue, not a spec issue. The block spec's `sq_sb_set_*` naming correctly disambiguates the squash recovery path from the writeback path. The PyMTL3 implementation should be updated to match the spec naming, not the other way around. |

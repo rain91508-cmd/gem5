@@ -84,6 +84,16 @@ The Rename stage processes one cycle of work in the following order:
    by IEW this cycle (reported via `bc_iq_dispatched`, `bc_dispatched_to_lq`,
    `bc_dispatched_to_sq`).
 
+> **Loop iteration convention:** In gem5, steps 2–3 iterate over
+> `*activeThreads` (the live-thread list), while step 6 iterates over
+> `0..numThreads` (all hardware threads). This inconsistency is benign because
+> inactive threads have zero in-flight counts. A hardware implementation should
+> adopt a single convention: **iterate `*activeThreads` for all per-thread
+> processing** (steps 2–3 and step 6), and iterate `0..numThreads` only for
+> reset/initialization (Section 2.17). This avoids unnecessary iteration over
+> idle threads during normal operation while ensuring complete state coverage
+> during reset.
+
 > **`readFreeEntries` conditional update:** Free-entry counts from the backward
 > bus are only updated when the corresponding `bc_used_*` signal is asserted
 > for that cycle. This gating protocol prevents stale zero-values from
@@ -1222,14 +1232,46 @@ reset(tid):
     toIEWIndex ← 0
 ```
 
+**Context-switch flushing (`clearStates` equivalent):**
+
+In addition to the per-thread state reset above, a context switch requires
+flushing per-thread state from the forward pipeline registers and the
+time-buffer wires. In gem5, `clearStates(tid)` at
+[rename.cc:247-282](file:///home/cp/gem5/src/cpu/o3/rename.cc#L247-L282)
+performs the following additional steps beyond `resetStage()`:
+
+1. **Forward pipeline walk** — Walk the `renameQueue`'s past and future
+   entries, removing any instructions for this thread via
+   `removeCommThreadInsts(tid, rename_struct)`
+   ([rename.cc:270-272](file:///home/cp/gem5/src/cpu/o3/rename.cc#L270-L272)).
+   This ensures that in-flight instructions from the switched-out thread do
+   not appear in the forward pipeline registers.
+2. **Time-buffer wire clearing** — Walk the `timeBuffer`'s past and future
+   entries, zeroing `time_struct.renameInfo[tid]`, `renameBlock[tid]`, and
+   `renameUnblock[tid]`
+   ([rename.cc:274-281](file:///home/cp/gem5/src/cpu/o3/rename.cc#L274-L281)).
+   This ensures that stale block/unblock signals from the switched-out thread
+   are not visible to other stages.
+
+A hardware implementation that retains per-thread state in forward pipeline
+registers across context switches must implement equivalent flushing logic.
+If the forward pipeline registers are thread-tagged and can be selectively
+invalidated (e.g., via a per-entry valid bit indexed by thread ID), the walk
+can be replaced by a single-cycle bulk invalidation. If the pipeline registers
+are not thread-tagged, a sequential walk is required — the same approach as
+gem5's `removeCommThreadInsts`.
+
 **Reset timing:** Reset may take multiple cycles if the `freeingInProgress`
-buffer requires sequential clearing. Rename is stalled (`renameStatus = Idle`)
-until reset completes. Normal operation begins the cycle after `thread_reset[tid]`
+buffer requires sequential clearing, or if the context-switch flushing requires
+a pipeline walk. Rename is stalled (`renameStatus = Idle`) until reset
+completes. Normal operation begins the cycle after `thread_reset[tid]`
 is deasserted.
 
 ```cpp
 // gem5 equivalent: Rename thread initialization at rename.cc:137-174
 // (clearInsts, reset state, resumeSerialize/resumeUnblocking = false)
+// gem5 equivalent: Context-switch flushing at rename.cc:247-282
+// (clearStates: removeCommThreadInsts + timeBuffer clearing)
 ```
 
 > **Cross-reference:** The RenameMap, FreeList, and Scoreboard each have
@@ -2112,6 +2154,17 @@ When Rename blocks:
 > reads "Not Used"). It is intentionally omitted from this spec. The squash
 > transition goes directly to `Squashing` without an intermediate state.
 
+> **Per-stage `Active`/`Inactive` semantics:** The stage-level status
+> (`updateStatus()`, [rename.cc:847-878](file:///home/cp/gem5/src/cpu/o3/rename.cc#L847-L878))
+> is `Active` iff any thread is in the `Unblocking` state. A thread in
+> `Running` does **not** keep the stage `Active`. This is a gem5-specific
+> detail about how `cpu->activateStage` / `cpu->deactivateStage` interact
+> with the broader CPU scheduler: `Running` threads signal activity via
+> `cpu->activityThisCycle()` (driven by `wroteToTimeBuffer`), not via the
+> stage status. A hardware implementation should treat `Active`/`Inactive`
+> as a coarse-grained "stage participates in clock gating" indicator, not
+> as a precise "stage is doing work" flag.
+
 > **`bc_rename_serialize_stall` and the state machine:** The optional
 > `bc_rename_serialize_stall[tid]` signal (Section 3.2.3) is asserted whenever
 > the thread is in the `SerializeStall` state. It is a derived signal — a
@@ -2148,6 +2201,20 @@ On transition: `skidInsert(tid)` captures remaining instructions; `bc_rename_blo
 > `SerializeStall` state (it does not overwrite it with `Blocked` — see
 > [rename.cc:903](file:///home/cp/gem5/src/cpu/o3/rename.cc#L903)). This
 > condition simply keeps the stall active until the ROB drains.
+
+> **`block()` early-return and `blockThisCycle` accumulation:** The `block(tid)`
+> function can be called multiple times for the same thread in a single cycle
+> (e.g., once from `checkStall()` and once from the rename loop on
+> `blockThisCycle`). This is safe because `block()` early-returns when the
+> thread is already `Blocked` or `SerializeStall`
+> ([rename.cc:891-908](file:///home/cp/gem5/src/cpu/o3/rename.cc#L891-L908)).
+> In hardware, this pattern can be implemented as a single combinational
+> "thread should be blocked" OR-reduction across all blocking conditions
+> (IEW stall, structural hazard, canRename failure, SerializeBefore detection),
+> latched into the `Blocked` state only on a state transition. The
+> `blockThisCycle` flag accumulates these conditions within the rename loop
+> and is evaluated once after the loop completes
+> ([rename.cc:783-788](file:///home/cp/gem5/src/cpu/o3/rename.cc#L783-L788)).
 
 #### 5.3.2 Blocked → Unblocking
 
@@ -2243,7 +2310,8 @@ After ROB walk completes:
 | `SeqNumWidth` | int | Sequence number bit width | 48–64 | `rob_insert_inst`, squash signals |
 | `NumPhysRegs` | int | Total physical registers per class | 256–512 | RenameMap capacity |
 | `NumArchRegs` | int | Architectural registers per class | 32–64 | RenameMap checkpoint size |
-| `NumRegClasses` | int | Number of register classes | 4–8 | FreeList, RenameMap partitioning |
+| `NumRegClasses` | int | Number of register classes (including MiscRegClass) | 4–8 | FreeList, RenameMap partitioning |
+| `NumRegClasses_renameable` | int | Number of renameable register classes (excluding MiscRegClass, which uses identity mapping) | 7 | Checkpoint SRAM sizing, FreeList array optimization |
 | `SquashWidth` | int | ROB entries processed per cycle during squash walk | 4–8 | `rob_squash_walk_*` bandwidth |
 | `RegIdWidth` | int | Width of architectural register ID (class + index) | — | `rmap_*_arch_reg`, `rob_insert_inst` fields |
 | `PhysRegIdWidth` | int | Width of physical register ID | — | All phys reg signals |
@@ -2630,6 +2698,106 @@ The following performance counters are maintained per-thread:
 | `tempSerializing` | Scalar | Temporarily serializing instructions handled |
 | `skidInsts` | Scalar | Instructions inserted into skid buffers |
 | `intReturned` / `fpReturned` | Scalar | Registers returned to integer/FP free lists |
+
+---
+
+## 9.1 Hardware Resource Usage Guidance
+
+This section provides hardware resource estimates for the Rename block and its
+subordinate structures (RenameMap, FreeList, Scoreboard). Estimates assume
+`MaxWidth=8`, `MaxSrcRegs=4`, `MaxDestRegs=2`, `MaxThreads=4`, `ROBSize=256`,
+`NumPhysRegs=256` per class, `NumArchRegs=64` per class, `NumRegClasses=8`.
+
+### 9.1.1 Storage Resources
+
+| Resource | Size | Width (bits) | Total (bits) | Notes |
+|----------|------|-------------|-------------|-------|
+| `renameStatus[MaxThreads]` | 4 | 3 | 12 | Per-thread status (6 states) |
+| `insts[tid]` queue | 4 × 8 | 32+ | ~1 K | Per-thread input queue, ~8 entries typical |
+| `skidBuffer[tid]` | 4 | 32+ | ~1 K | Per-thread skid, `skidBufferMax` entries |
+| `serializeInst[tid]` | 4 | ~64 | 256 | Per-thread held instruction pointer |
+| `freeingInProgress[tid]` | 4 × ~512 | 9 | 18 K | FIP FIFO, `ROBSize × 2` depth |
+| `freeEntries[tid]` | 4 × 4 (ROB/IQ/LQ/SQ) | ~10 | 160 | Cached free counts (eliminated with combinational readback) |
+| `emptyROB[tid]`, `stalls[tid]`, `resumeSerialize[tid]`, `resumeUnblocking[tid]` | 4 × 4 | 1 | 16 | Per-thread flags |
+| **Total Rename-internal** | — | — | **~20 K** | ≈ 2.5 KB |
+| ROB squash walk speculative buffer | 1 (shared) | 256 × 27 | ~7 K | Walk-abort rollback (`SquashWidth × MaxDestRegs` entries) |
+| RenameMap (per-class) | 7 × 64 | 9 | 4 K | Main map (renameable classes only) |
+| RenameMap checkpoint SRAM | 8 × 7 × 64 | 9 | 32 K | Per checkpoint |
+| FreeList per-class FIFO | 7 × 256 | 9 | 16 K | Allocation pool (renameable classes) |
+| FreeList checkpoint | 8 × 7 | 27 | 1.5 K | Per-checkpoint head/tail/count |
+
+**Total memory across Rename + RenameMap + FreeList + Scoreboard (rough):** ~70–80 KB.
+
+### 9.1.2 Combinational Logic Resources
+
+| Logic Block | Estimated Gate Count | Notes |
+|-------------|---------------------|-------|
+| `checkSignalsAndUpdate` priority chain | 200–400 | 7-way if/else-if per thread × MaxThreads |
+| `renameSrcRegs` chain (per src reg) | 200–400 | `flatten → lookup → scoreboard → ready flag` |
+| `renameDestRegs` chain (per dest reg) | 300–500 | `flatten → rename → unset` |
+| `canRenameBundle` pre-scan | 100–200 | NOR reduction of `fl_alloc_empty[]` |
+| `handleMiscRegWaW` | 50–100 | Per-dest misc check |
+| Bypass write buffer CAM (HW deviation) | N × `MaxWidth × MaxDestRegs` × 100 | N per-class partitions |
+| Scoreboard unset/query bypass | 100–200 | Same-cycle visibility for intra-bundle deps |
+| **Total Rename-internal combinational** | **~5,000–7,000** | Dominated by per-instruction logic |
+
+### 9.1.3 Critical Path Estimates
+
+For a 32 nm / 7 nm process at 2 GHz target:
+
+| Path | Estimated Delay | Notes |
+|------|-----------------|-------|
+| `arch_reg → rmap lookup → scoreboard → ready` | ~600–800 ps | Dominant path; must fit in half-cycle if combinational |
+| `rmap_rename → fl_alloc → rmap_write` | ~400–600 ps | Allocation + write |
+| ROB insert (with half-cycle boundary) | ~300–500 ps | First half-cycle |
+| Bypass CAM (per source) | ~200–400 ps | If intra-bundle dep is on critical path |
+
+> **Pipeline depth recommendation:** For ≥2 GHz operation, the rename loop
+> critical path likely requires **two-cycle pipelining** of the
+> source-lookup + scoreboard-query chain. The first cycle does RenameMap
+> lookup; the second cycle does Scoreboard query and forwards to
+> `ri_inst_src_ready`. The bypass write buffer mitigates intra-bundle
+> dependencies.
+
+### 9.1.4 Bandwidth Requirements
+
+| Bus | Width | Frequency | Notes |
+|-----|-------|-----------|-------|
+| `decode_to_rename` | `MaxWidth × DynInstWidth` | 1× clk | 8 × ~256 bits = 2 Kb/cycle |
+| `rename_to_iew` | `MaxWidth × DynInstWidth` | 1× clk | Same as above |
+| `rob_insert_inst` | `InsertWidth × DynInstWidth` | 1× clk | Includes `robii_prev_phys_reg` |
+| `rob_squash_walk_*` | `SquashWidth × ~100 bits` | 1× clk | 8 × ~100 bits = 800 b/cycle |
+| Backward bus (bc_*) | MaxThreads × signal widths | 1× clk | Sub-Kb/cycle |
+| `rmap_*` per port | `MaxWidth × MaxSrcRegs` × 9 bits | 1× clk | 32 × 9 = 288 bits/port |
+| `fl_alloc_*` | `MaxWidth × MaxDestRegs` × 9 bits | 1× clk | 16 × 9 = 144 bits |
+
+### 9.1.5 Squash Recovery Latency
+
+| Recovery Mode | Latency | Stall Impact |
+|---------------|---------|--------------|
+| Full ROB walk | `ceil(ROBSize / SquashWidth)` cycles | Rename fully stalled |
+| Checkpoint restore + gap walk | `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth) + ceil(SquashCheckpointInterval / SquashWidth)` cycles | Rename fully stalled during restore; partial stall during gap walk |
+| Checkpoint save | `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles | Background — Rename not stalled |
+
+With `ROBSize=256`, `SquashWidth=8`: full walk = 32 cycles. With checkpoint
+interval 32, restore width 16, gap walk 4 cycles: total ~32 cycles.
+**Checkpoint-based recovery is recommended for ROBs larger than 64 entries**
+(see Section 2.11 impact statement).
+
+### 9.1.6 Recommended Configuration
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| `MaxWidth` | 4 | Single-cycle feasibility for source-lookup + scoreboard-query critical path at 2 GHz; can be widened to 6–8 with two-cycle pipelining |
+| `MaxSrcRegs` | 4 | Covers RISC-V/RV64 + ARM + most x86 instructions |
+| `MaxDestRegs` | 2 | Covers integer + FP; rare instructions with 3+ dests are serialized |
+| `SquashWidth` | 8 | Walk bandwidth = `MaxWidth` × 2 for two-pass recovery |
+| `ROBSize` | 256 | Standard high-performance O3 |
+| `IQSize` | 64–128 | Per-thread |
+| `LQSize` / `SQSize` | 32–64 | Per-thread |
+| `NumPhysRegs` per class | 128–192 | Renameable classes; 2–3× arch reg count |
+| `SquashCheckpointInterval` | 32 | Gap-walk latency = 4 cycles at `SquashWidth=8` |
+| `NumCheckpoints` | 8 | `256 / 32` |
 
 ---
 
@@ -3262,3 +3430,129 @@ for hardware implementation — signal names must be mapped across specs.
   spec (`fip_drain_*`).
 - Added explicit reference to the `cmt_fl_free_req_*` drain-side signals
   with cross-references to the FreeList and Commit block specs.
+
+### 10.28 MEDIUM GLM-S6: clearStates Context-Switch Flushing Not Documented
+
+**Issue:** The spec's Section 2.17 documents the per-thread `reset(tid)`
+sequence but does not mention the `removeCommThreadInsts(tid, rename_struct)`
+walk and the `timeBuffer` clearing that `clearStates` performs in C++
+([rename.cc:247-282](file:///home/cp/gem5/src/cpu/o3/rename.cc#L247-L282)).
+A hardware implementation that retains per-thread state in forward pipeline
+registers across context switches may need equivalent flushing logic.
+
+**Validation against C++:** Valid. `clearStates(tid)` at
+[rename.cc:247-282](file:///home/cp/gem5/src/cpu/o3/rename.cc#L247-L282)
+performs two additional steps beyond `resetStage()`:
+1. Walks the `renameQueue`'s past and future entries, removing instructions
+   for the switched-out thread via `removeCommThreadInsts(tid, rename_struct)`
+   ([rename.cc:270-272](file:///home/cp/gem5/src/cpu/o3/rename.cc#L270-L272)).
+2. Walks the `timeBuffer`'s past and future entries, zeroing per-thread
+   fields ([rename.cc:274-281](file:///home/cp/gem5/src/cpu/o3/rename.cc#L274-L281)).
+Both steps are necessary to prevent stale instructions and signals from the
+switched-out thread from appearing in the pipeline after the context switch.
+
+**Changes made:**
+- Added "Context-switch flushing (`clearStates` equivalent)" subsection in
+  Section 2.17 documenting the forward pipeline walk and time-buffer wire
+  clearing steps.
+- Added hardware implementation guidance: thread-tagged pipeline registers
+  can use single-cycle bulk invalidation; non-tagged registers require a
+  sequential walk.
+- Updated reset timing note to account for multi-cycle context-switch flushing.
+
+### 10.29 MEDIUM GLM-S7: block() Early-Return and blockThisCycle Accumulation Pattern
+
+**Issue:** The spec does not explicitly document that `block(tid)` can be
+called multiple times for the same thread per cycle with early-return semantics,
+or that `blockThisCycle` accumulates blocking conditions within the rename loop.
+This pattern is important for hardware implementations that need to translate
+the software sequential-call pattern into combinational logic.
+
+**Validation against C++:** Valid. `block()` at
+[rename.cc:891-908](file:///home/cp/gem5/src/cpu/o3/rename.cc#L891-L908)
+early-returns when the thread is already `Blocked` or `SerializeStall`.
+`blockThisCycle` is set at multiple points in the rename loop
+([rename.cc:577, 594, 691, 730, 783](file:///home/cp/gem5/src/cpu/o3/rename.cc#L577))
+and evaluated once after the loop
+([rename.cc:786-788](file:///home/cp/gem5/src/cpu/o3/rename.cc#L786-L788)).
+
+**Changes made:**
+- Added "`block()` early-return and `blockThisCycle` accumulation" note in
+  Section 5.3.1 explaining the multiple-call pattern and the hardware
+  implementation approach (single combinational OR-reduction latched on state
+  transition).
+
+### 10.30 MINOR GLM-L4: 0..numThreads vs *activeThreads Loop Iteration Inconsistency
+
+**Issue:** The gem5 `tick()` function uses two different iteration sets:
+`*activeThreads` for `checkSignalsAndUpdate`, `rename`, and the
+`removeFromHistory` loop, and `0..numThreads` for the `instsInProgress`
+decrement loop. This inconsistency is benign but should be documented with a
+recommended convention for hardware implementations.
+
+**Validation against C++:** Valid. The inconsistency is at
+[rename.cc:439, 456, 468](file:///home/cp/gem5/src/cpu/o3/rename.cc#L439).
+It is benign because inactive threads have zero in-flight counts.
+
+**Changes made:**
+- Added "Loop iteration convention" note in Section 2.1 recommending
+  `*activeThreads` for all per-thread processing and `0..numThreads` only
+  for reset/initialization.
+
+### 10.31 MINOR GLM-L5: Per-Stage Active/Inactive Semantics
+
+**Issue:** The spec mentions the stage-level `Active`/`Inactive` status but
+does not clarify that the stage is `Active` only when any thread is
+`Unblocking` — a thread in `Running` does not keep the stage `Active`. This
+gem5-specific detail is important for hardware implementations that use the
+stage status for clock gating.
+
+**Validation against C++:** Valid. `updateStatus()` at
+[rename.cc:847-878](file:///home/cp/gem5/src/cpu/o3/rename.cc#L847-L878)
+sets `Active` iff any thread is `Unblocking`. `Running` threads signal
+activity via `cpu->activityThisCycle()` (driven by `wroteToTimeBuffer`), not
+via the stage status.
+
+**Changes made:**
+- Added "Per-stage `Active`/`Inactive` semantics" note in Section 5.2
+  explaining that `Active` is driven only by `Unblocking` threads and that
+  hardware should treat it as a coarse-grained clock-gating indicator.
+
+### 10.32 MINOR MM-L1: NumRegClasses_renameable Missing from Design Parameters
+
+**Issue:** The spec uses `NumRegClasses_renameable` in checkpoint timing
+calculations (Section 2.11) and signal definitions (Section 3.4.2) but does
+not list it as a design parameter in Section 6. This omission makes it
+difficult for hardware implementors to discover the parameter and its
+relationship to `NumRegClasses`.
+
+**Validation against C++:** Valid. gem5 does not explicitly define
+`NumRegClasses_renameable` — the distinction is implicit in the code
+(MiscRegClass is handled as an identity mapping in `rename_map.cc:96-98`).
+The hardware parameter is a useful explicit distinction.
+
+**Changes made:**
+- Added `NumRegClasses_renameable` to the design parameters table in
+  Section 6 with description "Number of renameable register classes
+  (excluding MiscRegClass, which uses identity mapping)" and typical value 7.
+
+### 10.33 MEDIUM MM-S3: Hardware Resource Usage Guidance Missing
+
+**Issue:** The spec does not provide hardware resource estimates (storage,
+combinational logic, critical paths, bandwidth) or recommended configuration
+values. This information is essential for hardware implementors to assess
+feasibility and make design trade-offs.
+
+**Validation against C++:** Valid. gem5 does not provide hardware resource
+estimates — it is a functional simulator. The estimates are a hardware-specific
+addition.
+
+**Changes made:**
+- Added Section 9.1 "Hardware Resource Usage Guidance" with subsections:
+  - 9.1.1 Storage Resources — per-resource bit counts and totals
+  - 9.1.2 Combinational Logic Resources — per-block gate count estimates
+  - 9.1.3 Critical Path Estimates — per-path delay estimates with pipeline
+    depth recommendation
+  - 9.1.4 Bandwidth Requirements — per-bus width and frequency
+  - 9.1.5 Squash Recovery Latency — per-mode latency table
+  - 9.1.6 Recommended Configuration — per-parameter value and rationale

@@ -113,16 +113,19 @@ For each instruction entering dispatch:
 > `setCanCommit()` for non-speculative instructions is communicated to the
 > ROB via the Rename→ROB `rob_insert_set_can_commit[InsertWidth]` signal
 > (top-level spec Section 3.3.4), not via `wb_rob_update_set_can_commit`.
-> The IEW dispatch logic determines the instruction type and must signal
-> Rename (or directly drive the ROB insert interface) to assert
+> **No additional IEW→Rename or IEW→ROB signal is required** — Rename already
+> has the instruction type information (isAtomic, isStoreConditional, isBarrier,
+> isNop, isNonSpeculative) at the time of ROB insertion and can assert
 > `rob_insert_set_can_commit` for non-speculative instruction types and
-> `rob_insert_set_executed` for NOPs at ROB insertion time. The
-> `wb_rob_update_set_can_commit` signal (Section 3.11) is used **only** for
-> writeback-phase assertions — it updates the ROB when an instruction
-> completes execution. These are two distinct signal paths with different
-> timing: insert-time (combinational with Rename→ROB insert) vs.
-> writeback-time (combinational with WB→ROB update). See ROB block spec
-> Section 2.2 for the interaction between insert-time and WB-time flags.
+> `rob_insert_set_executed` for NOPs during the insert operation. In gem5,
+> `setCanCommit()` is called at IEW dispatch time because ROB insertion happens
+> at Commit; in this hardware design, the equivalent flag is set at Rename
+> during ROB insertion. The `wb_rob_update_set_can_commit` signal
+> (Section 3.11) is used **only** for writeback-phase assertions — it updates
+> the ROB when an instruction completes execution. These are two distinct signal
+> paths with different timing: insert-time (combinational with Rename→ROB
+> insert) vs. writeback-time (combinational with WB→ROB update). See ROB block
+> spec Section 2.2 for the interaction between insert-time and WB-time flags.
 
 > **`iq_insert_qualifier` encoding (Section 3.3.5):** `00` = normal speculative,
 > `01` = non-speculative (no source dependency edges registered; waits for
@@ -1455,6 +1458,18 @@ Read via `fromRename` wire at time buffer offset `-renameToIEWDelay`.
 > The `ri_` prefix matches the top-level spec Section 3.1.5 naming
 > convention (`ri_valid` / `ri_insts` / `ri_size`).
 
+> **`sortInsts()` precondition:** The `sortInsts()` function
+> ([iew.cc:781-791](file:///home/cp/gem5/src/cpu/o3/iew.cc#L781-L791))
+> demultiplexes `fromRename` inputs into per-thread `insts[tid]` queues. A
+> debug-only assertion at [iew.cc:784-787](file:///home/cp/gem5/src/cpu/o3/iew.cc#L784-L787)
+> requires that all `insts[tid]` queues are empty at the start of the cycle.
+> This precondition is guaranteed by the dispatch logic: every cycle, either
+> `dispatchInsts(tid)` consumes all entries from `insts[tid]`, or
+> `emptyRenameInsts(tid)` drains them (during squash). A hardware
+> implementation must ensure that no per-thread instruction queue retains
+> entries across cycle boundaries — any leftover instructions from a previous
+> cycle indicate a dispatch stall or squash handling bug.
+
 ### 3.2 Forward Interface: IQ → Execute (`iq_to_exec`)
 
 Registered pipeline stage — instructions written in cycle N are available to
@@ -1766,6 +1781,7 @@ are defined in the LSQ and top-level specs.
 |--------|-------|--------|-------------|
 | `wb_sb_set_req_valid` | 1 | Writeback cycle (combinational) | Mark register as ready. Assert only when all writeback preconditions are met AND `pinnedWritesToComplete == 0`. The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it. See Section 2.4 for the gating flow. |
 | `wb_sb_set_phys_reg` | PhysRegIdWidth | Writeback cycle (combinational) | Physical register to set ready |
+| `wb_sb_set_pinned_writes_remaining` | log2(MaxPinnedWrites+1) | Writeback cycle (combinational) | Remaining pinned writes for the destination register after this writeback completes. Used by the Scoreboard to track when all pinned writes have completed and the register can be marked as ready. When `wb_sb_set_pinned_writes_remaining > 0`, the Scoreboard keeps the register in the "busy" state and decrements the counter; when it reaches 0, the register is marked ready. This is an alternative to the IEW-internal pinned-writes tracking described in Section 2.4 — the two approaches are functionally equivalent. The interface definition file `wb_scoreboard_ifc.py` uses this signal; the spec's Section 2.4.4 describes the IEW-internal approach where the check `pinnedWritesToComplete == 0` is performed before asserting `wb_sb_set_req_valid`. A hardware implementation may choose either approach. |
 
 **Scoreboard write port arbitration priority** (Section 3.3.10):
 1. **Rename squash recovery `setReg`** (highest) — restores correct architectural state
@@ -2268,6 +2284,7 @@ stores cannot be written back while another store is in flight.
 | `iewToCommitDelay` | fixed | 1 | Pipeline register delay IEW→Commit |
 | `IQ_WAKE_SELECT_CYCLES` | design | 1 | Wakeup+select cycles: 1 (combined) or 2 (pipelined) |
 | `DCACHE_HIT_CYCLES` | design | — | D-cache load hit latency |
+| `RF_READ_LATENCY` | design | 0 or 1 | PhysRegFile read latency. With 0, register reads are combinational (same cycle as Execute); with 1, reads are registered (result available in the next cycle). Affects the Execute→compute→writeback timing path (Section 2.3.5). |
 | `IQSize` | runtime | — | Instruction Queue capacity |
 | `LQSize` | runtime | — | Load Queue capacity |
 | `SQSize` | runtime | — | Store Queue capacity |
@@ -2275,6 +2292,7 @@ stores cannot be written back while another store is in flight.
 | `MaxThreads` | compile-time | — | Maximum hardware thread count |
 | `MaxDestRegs` | compile-time | — | Maximum destination registers per instruction |
 | `MaxPinnedWrites` | compile-time | — | Maximum pinned write count per instruction |
+| `MaxMiscRegs` | compile-time | — | Maximum misc (CSR) destination registers per instruction. Used by `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` and `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` (Section 3.11). Most instructions have 0 or 1 misc dest regs; see ROB block spec Section 8 for the sparse SRAM storage recommendation. |
 
 ### 6.1 Skid Buffer Sizing
 
@@ -2314,6 +2332,13 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 | 10 | **IEW→Rename accounting signals** | Dispatched counts and free-entry counts communicated via shared `IewComm` struct in `TimeBuffer<TimeStruct>` | Explicit `bc_iq_dispatched`, `bc_dispatched_to_lq/sq`, `bc_free_iq/lq/sq_entries`, `bc_used_iq/lsq` signals | Section 3.4 |
 | 11 | **`bc_serialize_after_active` signal** | Rename converts `SerializeAfter` into `SerializeBefore` on the next instruction via `serializeAfter()` | Direct Commit→IQ signal; IQ holds younger instructions until deasserted | Section 2.11 |
 | 12 | **`fu_alloc_no_need` removed** | FUPool returns `NoNeedFU` for instructions with `opClass == No_OpClass` | IQ pre-checks `opClass == No_OpClass` and skips FU allocation request entirely | Section 3.7 |
+| 13 | **FUPool eager-free squash** | Squashed `FUCompletion` events still fire; FUs freed lazily | `fu_squash_valid`/`fu_squash_seqnum` cancel in-flight FU operations immediately | Section 3.7 |
+| 14 | **`wbStatus` dead code** | `StageStatus wbStatus` at [iew.hh:119](file:///home/cp/gem5/src/cpu/o3/iew.hh#L119) initialized to `Idle` but never read or modified | Omitted — execute/writeback status tracked by `exeStatus` | Section 5.3 |
+| 15 | **`toFetch` wire dead code** | `TimeBuffer<TimeStruct>::wire toFetch` at [iew.hh:307](file:///home/cp/gem5/src/cpu/o3/iew.hh#L307) declared and assigned but never written to in `iew.cc` | Omitted — IEW does not produce signals for Fetch directly | — |
+| 16 | **`exeStatus != Squashing` no-op gate** | `if (exeStatus != Squashing)` at [iew.cc:1455](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1455) gates Phase 4, but `exeStatus` is only ever `Running` or `Idle` | Gate is a no-op; squashed instructions handled individually via `isSquashed()` checks | Section 5.2 |
+| 17 | **`StartSquash`/`ThreadStatusMax` enum sentinels** | `StageStatus` enum at [iew.hh:100-109](file:///home/cp/gem5/src/cpu/o3/iew.hh#L100-L109) includes `StartSquash` (never assigned) and `ThreadStatusMax` (statistics-only) | Omitted from hardware — no pipeline control function | — |
+| 18 | **Probe points simulation-only** | `ppDispatch`, `ppMispredict`, `ppExecute`, `ppToCommit` at [iew.hh:122-127](file:///home/cp/gem5/src/cpu/o3/iew.hh#L122-L127) are simulation infrastructure | Omitted from hardware — no functional role | — |
+| 19 | **`wroteToTimeBuffer` flag redundancy** | `bool wroteToTimeBuffer` at [iew.hh:352](file:///home/cp/gem5/src/cpu/o3/iew.hh#L352) tracks activity for CPU descheduling; functionally redundant with `updatedQueues` | Hardware can derive activity from `updatedQueues` alone | Section 5.3 |
 
 ---
 
@@ -2502,3 +2527,24 @@ This section documents the review issues that were validated against the C++ sou
 | **GLM-R11**: Consider adding dedicated `ic_squash_type` signal. | **Partially addressed.** The `ic_mispredict_inst` encoding blockquote added for GLM-R7 recommends an explicit `ic_squash_is_mispredict` flag as the preferred hardware encoding, which serves the same purpose as a dedicated squash type signal. | No additional change. |
 | **Kimi-M5**: Redundant `wbNumInst` reset descriptions in four sections. | **Not a functional gap.** Each section provides the reset information in its specific context (async writeback, multi-cycle writeback, branch mispredict, timing constraints). Consolidation would force readers to cross-reference, reducing readability. | No change. |
 | **Kimi-L3**: `wbOutstanding` counter explanation overlaps with IQ block spec. | **Not a functional gap.** The IEW spec already defers to the IQ block spec for internal IQ mechanics. The `wbOutstanding` explanation in Section 2.3.2 provides IEW-specific context (how FU completions flow through the IEW pipeline) that is not duplicated in the IQ spec. | No change. |
+
+### Round 5 Review Issues (DS/GLM §9 Required Spec Updates)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **DS-9.1/GLM-9.1**: `fu_alloc_no_need` still present in interface definition file `iq_fu_pool_ifc.py:FUPoolToIQResp` (line 57). Block spec §7.12 and Section 3.7 say it is removed. | **Validated.** The Python interface definition file `iq_fu_pool_ifc.py` still contains `fu_alloc_no_need: bool = False`. The block spec correctly documents the removal. This is an interface definition file inconsistency, not a spec error. | No spec change needed. The interface definition file should be updated to remove `fu_alloc_no_need`. |
+| **DS-9.2/GLM-9.2**: `ic_squash_is_mispredict` not in interface definition file `iew_commit_ifc.py:IEWToCommitReq`. Block spec Section 3.3 defines this signal. | **Validated.** The Python interface definition file `iew_commit_ifc.py` does not include `ic_squash_is_mispredict`. The block spec correctly defines it. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `ic_squash_is_mispredict`. |
+| **DS-9.3/GLM-9.3**: `lsq_store_violator_seqnum` not in interface definition file `iew_lsq_ifc.py:LSQToIEWResp`. Block spec Section 3.8.2 defines this signal. | **Validated.** The Python interface definition file `iew_lsq_ifc.py` does not include `lsq_store_violator_seqnum`. The block spec correctly defines it. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `lsq_store_violator_seqnum`. |
+| **DS-9.4/GLM-9.4**: `wb_sb_set_pinned_writes_remaining` in interface definition file `wb_scoreboard_ifc.py:WBToScoreboardReq` but not documented in block spec Section 3.9. | **Validated.** The Python interface definition file includes `wb_sb_set_pinned_writes_remaining: int = 0`. The block spec Section 3.9 previously stated "The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it." The two approaches are functionally equivalent: (1) IEW-internal tracking with `pinnedWritesToComplete == 0` gate before `wb_sb_set_req_valid`, or (2) Scoreboard-internal tracking with `wb_sb_set_pinned_writes_remaining` signal. | Added `wb_sb_set_pinned_writes_remaining` signal to Section 3.9 with description explaining both design approaches and noting that a hardware implementation may choose either. |
+| **DS-9.5/GLM-9.5**: `fu_squash_valid`/`fu_squash_seqnum` not in interface definition file `iq_fu_pool_ifc.py:IQFUPoolReq`. Block spec Section 3.7 defines these signals. | **Validated.** The Python interface definition file does not include these signals. The block spec correctly defines them. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `fu_squash_valid` and `fu_squash_seqnum`. |
+| **DS-9.6/GLM-9.6**: Dispatch `setCanCommit()` signal path ambiguity — does IEW drive `rob_insert_set_can_commit` directly or communicate back to Rename? | **Validated.** The previous spec wording implied IEW must signal Rename or the ROB. However, since Rename processes the instruction before IEW and already has the instruction type information (isAtomic, isStoreConditional, isBarrier, isNop, isNonSpeculative), Rename can set `rob_insert_set_can_commit` during ROB insertion without any additional signal from IEW. No IEW→Rename or IEW→ROB signal is required. | Updated the **Signal path for dispatch-time `setCanCommit()`** note in Section 2.1 to explicitly state that no additional IEW→Rename or IEW→ROB signal is required, and explain why Rename already has the information. |
+| **DS-9.7/GLM-9.7**: `sortInsts()` precondition not documented — `insts[tid]` queues must be empty at start of cycle. | **Validated.** The debug-only assertion at [iew.cc:784-787](file:///home/cp/gem5/src/cpu/o3/iew.cc#L784-L787) requires `insts[tid].empty()`. This precondition is guaranteed by the dispatch logic (every cycle, either `dispatchInsts()` or `emptyRenameInsts()` drains the queues). | Added **`sortInsts()` precondition** note to Section 3.1 documenting the empty-queue requirement and its guarantee mechanism. |
+| **DS-9.8/GLM-9.8**: `bc_iew_has_stores_to_wb` naming consistency — `bc_` prefix retained but preferred name is `iew_has_stores_to_wb`. | **Not a functional gap.** The spec already documents this in Section 3.4 with a HW Design Note explaining the naming convention. The `backward_ctrl_ifc.py` uses `bc_iew_has_stores_to_wb`, consistent with the spec. | No change. |
+| **DS-9.9/GLM-9.9**: `fu_alloc_inst_seqnum` not in interface definition file `iq_fu_pool_ifc.py:IQFUPoolReq`. Block spec Section 3.7 defines this signal. | **Validated.** The Python interface definition file does not include this signal. The block spec correctly defines it. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `fu_alloc_inst_seqnum`. |
+| **GLM-7.15**: `toFetch` wire dead code — declared and assigned but never written to. | **Validated.** `TimeBuffer<TimeStruct>::wire toFetch` at [iew.hh:307](file:///home/cp/gem5/src/cpu/o3/iew.hh#L307) is assigned at [iew.cc:329](file:///home/cp/gem5/src/cpu/o3/iew.cc#L329) but never written to in `iew.cc`. IEW does not produce signals for Fetch directly. | Added deviation #15 to Section 7 documenting `toFetch` wire as dead code. |
+| **GLM-7.17**: `StartSquash`/`ThreadStatusMax` enum sentinels never used for pipeline control. | **Validated.** `StartSquash` is never assigned; `ThreadStatusMax` is statistics-only. | Added deviation #17 to Section 7 documenting these as dead code. |
+| **GLM-7.18**: Probe points (`ppDispatch`, `ppMispredict`, `ppExecute`, `ppToCommit`) are simulation-only. | **Validated.** These are declared at [iew.hh:122-127](file:///home/cp/gem5/src/cpu/o3/iew.hh#L122-L127) and notified at various points but have no functional role in hardware. | Added deviation #18 to Section 7 documenting probes as simulation-only. |
+| **GLM-7.19**: `wroteToTimeBuffer` flag functionally redundant with `updatedQueues`. | **Validated.** `wroteToTimeBuffer` at [iew.hh:352](file:///home/cp/gem5/src/cpu/o3/iew.hh#L352) is set in multiple places and read once at [iew.cc:1546](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1546) for `activityThisCycle()`. Hardware can derive activity from `updatedQueues` alone. | Added deviation #19 to Section 7 documenting the redundancy. |
+| **GLM-7.20**: `sortInsts()` debug-only assertion precondition. | **Validated.** Same as DS-9.7. | Addressed by the same **`sortInsts()` precondition** note added to Section 3.1. |
+| **Missing `RF_READ_LATENCY` parameter**: Referenced in Section 3.10 timing column but not defined in Section 6. | **Validated.** The PhysRegFile interface (Section 3.10) references `RF_READ_LATENCY` but the Design Parameters table (Section 6) did not include it. | Added `RF_READ_LATENCY` parameter to Section 6 with description. |
+| **Missing `MaxMiscRegs` parameter**: Referenced in Section 3.11 `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` but not defined in Section 6. | **Validated.** The WB→ROB interface (Section 3.11) uses `MaxMiscRegs` in signal widths but the Design Parameters table (Section 6) did not include it. | Added `MaxMiscRegs` parameter to Section 6 with description. |

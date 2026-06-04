@@ -1345,6 +1345,8 @@ Source: Section 3.3.8 of the parent spec.
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit stores up to this seqNum |
 | `lsq_commit_thread` | ThreadIdWidth | Thread ID for commit operations |
 | `lsq_writeback_req` | 1 | Trigger for the LSQ's internal `writebackStores()` loop. When asserted, the LSQ attempts to send committed store data to the D-cache via the `dcache_req_*` interface (Section 3.3). This signal is **not** a D-cache request itself — it enables the LSQ's writeback state machine which uses `dcache_req_valid`/`dcache_req_addr`/`dcache_req_data` to perform the actual D-cache access. Asserted ≥1 cycle after commit (see Section 2.17). |
+| `lsq_squash_seqnum` | SeqNumWidth | Sequence number for squash operation. All instructions with `seqNum > lsq_squash_seqnum` are invalidated in the LQ and SQ (subject to `canWB` survival for committed stores, see Section 2.16). Corresponds to the `squash(squashed_seq_num)` call at [lsq_unit.cc:944](../../../../src/cpu/o3/lsq_unit.cc#L944). |
+| `lsq_squash_thread` | ThreadIdWidth | Thread ID for the squash operation |
 
 ### 3.2 LSQ → IEW (Response / Status)
 
@@ -1435,21 +1437,29 @@ Source: Section 3.3.9 of the parent spec.
 
 > **⚠ Consistency Gap — D-Cache interface signals missing from top-level spec:**
 >
-> The top-level spec's Section 3.3.9 (LSQ → D-Cache request table) omits
-> two signals that are defined in this block spec's Section 3.3. These
-> signals are validated against the C++ source code and are required for
-> correct hardware implementation:
+> The top-level spec's Section 3.3.9 omits four signals that are defined in
+> this block spec's Section 3.3. These signals are validated against the C++
+> source code and are required for correct hardware implementation:
+>
+> **LSQ → D-Cache request table (2 missing):**
 >
 > | Missing Signal | C++ Source | Function |
 > |----------------|-----------|----------|
 > | `dcache_req_byte_enable` | Byte enable mask set by ISA for masked stores; derived from `dcache_req_size` for normal stores. In gem5, the `Packet` carries byte enables via `req->getByteEnable()` built during `buildPackets()`. | Partial-write byte masking; required for masked stores and sub-word stores |
 > | `dcache_req_tid` | Thread ID from `inst->threadId` used for per-thread port accounting in `cachePortBusy()` at [lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L936) and for response routing in SMT configurations. | Per-thread request identification and port arbitration |
 >
+> **D-Cache → LSQ response table (2 missing):**
+>
+> | Missing Signal | C++ Source | Function |
+> |----------------|-----------|----------|
+> | `dcache_req_retry` | `recvReqRetry()` callback at [lsq_unit.cc:1297](../../../../src/cpu/o3/lsq_unit.cc#L1297). Triggers `writebackBlockedStore()` for stores or `cacheUnblocked()` for loads. | Per-port retry grant; D-cache can now accept a previously NAK'd request |
+> | `dcache_resp_stall` | Replaces gem5's `recvRespThrottling` simulation artifact at [lsq.cc:1391](../../../../src/cpu/o3/lsq.cc#L1391). See Section 8.7. | Back-pressure from LSQ response buffer to D-cache |
+>
 > Note: `dcache_resp_retry` IS present in the top-level spec (Section 3.3.9
 > D-Cache → LSQ response table) and is not missing. The top-level spec should
-> be updated to include `dcache_req_byte_enable` and `dcache_req_tid` for
-> consistency. In case of discrepancy, the tables in this section take
-> precedence (see authoritativeness note at the start of Section 3).
+> be updated to include the four signals above for consistency. In case of
+> discrepancy, the tables in this section take precedence (see authoritativeness
+> note at the start of Section 3).
 
 #### LSQ → D-Cache (request)
 
@@ -1471,7 +1481,9 @@ Source: Section 3.3.9 of the parent spec.
 | `dcache_resp_valid` | 1 | Response valid |
 | `dcache_resp_data` | DataWidth | Load data |
 | `dcache_resp_fault` | FaultWidth | Fault encountered |
-| `dcache_resp_retry` | 1 | Retry request later (NAK) |
+| `dcache_resp_retry` | 1 | Retry request later (NAK). Corresponds to `sendTimingReq()` returning false in gem5. On NAK: if cache is not blocked, the load is pushed to the IQ retry list via `retryMemInst()` ([lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625)); if cache is blocked, the load is pushed to the IQ blocked list via `blockMemInst()` ([lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627)). |
+| `dcache_req_retry` | 1 | Per-port retry grant from D-cache. Corresponds to `recvReqRetry()` callback in gem5 ([lsq_unit.cc:1297](../../../../src/cpu/o3/lsq_unit.cc#L1297)). Indicates the D-cache can now accept a previously NAK'd request. For stores, triggers `writebackBlockedStore()` ([lsq_unit.cc:802-809](../../../../src/cpu/o3/lsq_unit.cc#L802-L809)); for loads, triggers `cacheUnblocked()` ([lsq.cc:226](../../../../src/cpu/o3/lsq.cc#L226)) which moves blocked loads to the retry list. |
+| `dcache_resp_stall` | 1 | Back-pressure from LSQ response buffer to D-cache. Asserted when the LSQ's response buffer is full, preventing the D-cache from sending additional responses. Replaces gem5's `recvRespThrottling` simulation artifact (see Section 8.7). The D-cache must hold the response until `dcache_resp_stall` is deasserted. |
 
 ### 3.4 LSQ ↔ DTLB Interface
 
@@ -1533,6 +1545,7 @@ Source: Section 3.3.20 of the parent spec.
 |--------|-------|-------------|
 | `dcache_load_ports_free` | log2(LoadPorts+1) | Available load ports this cycle |
 | `dcache_store_ports_free` | log2(StorePorts+1) | Available store ports this cycle |
+| `cacheBlocked` | 1 | D-cache is globally blocked — cannot accept any new requests. Corresponds to the `cacheBlocked` flag at [lsq.hh:909](../../../../src/cpu/o3/lsq.hh#L909). Set when `sendTimingReq()` returns false (NAK); cleared on `recvReqRetry()` callback. While blocked, all load requests are pushed to the IQ blocked list via `blockMemInst()` ([lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627)). |
 
 Port accounting in gem5 ([lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L936)):
 
@@ -1616,6 +1629,20 @@ is still pending.
 | Signal | Direction | Description |
 |--------|-----------|-------------|
 | `bc_strictly_ordered_load` | Commit → IEW → LSQ | Indicates a strictly-ordered load has reached the commit head and may now execute. In gem5, Commit sets `toIEW->commitInfo[tid].strictlyOrderedLoad` ([commit.cc:1151-1152](../../../../src/cpu/o3/commit.cc#L1151-L1152)). IEW reads it from the backward bus and calls `setAtCommit()` on the instruction ([iew.cc:1505-1508](../../../../src/cpu/o3/iew.cc#L1505-L1508)), which clears the strictly-ordered flag. The LSQ's `executeLoad()` path then sees the flag cleared and allows the load to complete. Strictly-ordered loads are rescheduled until they reach the head of the LQ and the ROB ([lsq_unit.cc:1355-1374](../../../../src/cpu/o3/lsq_unit.cc#L1355-L1374)). |
+
+### 3.9 Backward Control Bus — Signals Produced by LSQ
+
+The LSQ produces the following signals that are broadcast on the backward control bus to other pipeline stages:
+
+| Signal | Destination | Width | Description |
+|--------|-------------|-------|-------------|
+| `bc_free_lq_entries[tid]` | Rename | log2(LQSize+1) | Available LQ entries for thread `tid`. Same as `lsq_free_lq_entries` in Section 3.2, broadcast to Rename for dispatch gating. |
+| `bc_free_sq_entries[tid]` | Rename | log2(SQSize+1) | Available SQ entries for thread `tid`. Same as `lsq_free_sq_entries` in Section 3.2, broadcast to Rename for dispatch gating. |
+| `bc_used_lsq[tid]` | Rename | 1 | LSQ was used this cycle by thread `tid`. Used for SMT dispatch accounting. |
+| `bc_dispatched_to_lq[tid]` | Rename | 1 | Instructions dispatched to LQ for thread `tid` this cycle. |
+| `bc_dispatched_to_sq[tid]` | Rename | 1 | Instructions dispatched to SQ for thread `tid` this cycle. |
+| `bc_ldstq_count[tid]` | Fetch | log2(LQSize + SQSize + 1) | Total LSQ occupancy for thread `tid`. Used by Fetch for SMT I-count policy. |
+| `bc_iew_has_stores_to_wb[tid]` | Commit | 1 | Same as `iew_has_stores_to_wb` in Section 3.2. Per-thread flag indicating stores pending writeback. Consumed by Commit for the `emptyROB` four-way conjunction ([commit.cc:887](../../../../src/cpu/o3/commit.cc#L887)), non-speculative scheduling gating ([commit.cc:1133](../../../../src/cpu/o3/commit.cc#L1133)), and fault handling ([commit.cc:1189](../../../../src/cpu/o3/commit.cc#L1189)). **Naming note:** The top-level spec uses `bc_iew_has_stores_to_wb`; the block spec uses `iew_has_stores_to_wb` in Section 3.2 for the LSQ→IEW hop. Both refer to the same signal — the block spec name is the LSQ-internal view, the top-level spec name is the backward-bus-qualified view. |
 
 ---
 
@@ -1884,6 +1911,10 @@ the LSQ execute interface.
 | `LSQCheckLoads` | bool | true | Enable load-on-load violation checking via snoop tracking. When false, `checkViolations()` is not called for loads. |
 | `SquashWidth` | int | — | Entries walked per cycle during squash (from parent spec Section 5.1) |
 | `MaxDataBytes` | int | MaxVecRegLenInBytes | Maximum store data width (matches vector register width) |
+| `DTLB_HIT_CYCLES` | int | 1 | Cycles from `dtlb_req_valid` to `dtlb_resp_valid` for a TLB hit. Must be at least 1 (registered output). See Section 2.23.1. |
+| `ReqTagWidth` | int | log2(LQSize + SQSize) | Width of DTLB request/response tag for matching translations to LQ/SQ entries. See Section 8.9. |
+| `WritebackWidth` | int | 2–4 | Number of store writeback completions the LSQ can process per cycle. Affects the Result Queue depth and the `completeStore()` batch-pop throughput. See Section 2.20.1. |
+| `ResponseBufferDepth` | int | `LoadPorts × DCACHE_HIT_CYCLES` | Depth of the D-cache response buffer (hardware replacement for gem5's `recvRespThrottling`). See Section 8.7. |
 | `recvRespThrottling` | bool | false | Enable D-cache response throttling for load responses |
 | `recvRespMaxCachelines` | int | — | Maximum cache lines processed per cycle when throttling is enabled |
 | `recvRespBufferSize` | int | — | Maximum bytes processed per cycle when throttling is enabled |
@@ -2170,3 +2201,13 @@ were made.
 | DynInst field cross-reference to parent spec | Kimi LSQ-L4 | LOW | **Yes** — Section 6.1 says "Source: Section 3.4.11 of the parent spec" but does not explicitly state that the parent spec has the authoritative field breakdown. | Added explicit statement to Section 6.1 that the parent spec's Section 3.4.11 is the authoritative reference for the complete DynInst field breakdown. |
 | `storeInFlight` cleanup on squash | GLM Info #18 | INFO | **Yes** — If a store is squashed after its packet has been sent, `storeInFlight` remains true until the D-cache response completes the store. The C++ code at [lsq_unit.cc:1207](../../../../src/cpu/o3/lsq_unit.cc#L1207) clears it in `completeStore()`. This was not documented. | Added "`storeInFlight` cleanup on squash" note to Section 2.9 documenting the cleanup path and hardware considerations for request cancellation. |
 | CAM comparator count scaling for different SQ sizes | GLM Info #10 | INFO | **Yes** — The 6,144 comparator count assumes SQSize=32; for larger SQ the count scales linearly. | Addressed by the scaling note added to Section 2.22 (same change as GLM Medium #3). |
+
+### 9.8 Fifth-Round Review Issues (Cross-Review Validation)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Missing D-Cache → LSQ response signals (`dcache_req_retry`, `dcache_resp_stall`) | DS §11.6, GLM §8.6, MM §11.4 | SIGNIFICANT | **Yes** — The C++ code has `recvReqRetry()` callback ([lsq_unit.cc:1297](../../../../src/cpu/o3/lsq_unit.cc#L1297)) for retry grants and `recvRespThrottling` ([lsq.cc:1391](../../../../src/cpu/o3/lsq.cc#L1391)) for response back-pressure. The block spec's D-Cache → LSQ response table (Section 3.3) had `dcache_resp_retry` but was missing the per-port retry grant signal and the response back-pressure signal. | Added `dcache_req_retry` and `dcache_resp_stall` signals to Section 3.3 D-Cache → LSQ response table with C++ source references and hardware semantics. |
+| Missing `cacheBlocked` flag in D-Cache port status table | GLM §8.6, MM §11.4 | MEDIUM | **Yes** — The C++ code has `cacheBlocked` flag at [lsq.hh:909](../../../../src/cpu/o3/lsq.hh#L909) that gates all new requests when the D-cache NAKs. The block spec's D-Cache port status table (Section 3.6) had port counters but not the global blocked flag. | Added `cacheBlocked` signal to Section 3.6 D-Cache → LSQ port status table with flag lifecycle description (set on NAK, cleared on `recvReqRetry`). |
+| Missing design parameters (`DTLB_HIT_CYCLES`, `ReqTagWidth`, `WritebackWidth`, `ResponseBufferDepth`) | GLM §8.6, Kimi §12, MM §11.4 | MEDIUM | **Yes** — The timing table in Section 4.1 references `DTLB_HIT_CYCLES` and the DTLB interface uses `ReqTagWidth`, but neither was in the design parameters table (Section 7). `WritebackWidth` and `ResponseBufferDepth` are referenced in Sections 2.17 and 8.7 respectively but were also missing from Section 7. | Added four design parameters to Section 7: `DTLB_HIT_CYCLES` (default 1), `ReqTagWidth` (default 4), `WritebackWidth` (default 1), `ResponseBufferDepth` (default `LoadPorts × DCACHE_HIT_CYCLES`). |
+| Missing squash request signals in IEW → LSQ table | DS §11.6, MM §11.4 | MEDIUM | **Yes** — The C++ `squash()` call at [lsq_unit.cc:944](../../../../src/cpu/o3/lsq_unit.cc#L944) takes `squashed_seq_num` and uses the thread's LSQUnit. The block spec's IEW → LSQ table (Section 3.1) had commit signals but not the squash request signals. | Added `lsq_squash_seqnum` and `lsq_squash_thread` signals to Section 3.1 IEW → LSQ table with C++ source references and squash semantics. |
+| Missing backward bus signals section and `iew_has_stores_to_wb` naming inconsistency | DS §11.6, GLM §8.6, MM §11.2.9 | SIGNIFICANT | **Yes** — The top-level spec defines backward bus signals (`bc_free_lq_entries`, `bc_free_sq_entries`, `bc_used_lsq`, `bc_dispatched_to_lq`, `bc_dispatched_to_sq`, `bc_ldstq_count`, `bc_iew_has_stores_to_wb`) that the block spec did not document. The `iew_has_stores_to_wb` signal was added to Section 3.2 in the third round but the backward bus view and naming convention were missing. | Added Section 3.9 "Backward Control Bus — Signals Produced by LSQ" with all 7 backward bus signals, their destinations, widths, and descriptions. Added naming note for `bc_iew_has_stores_to_wb` vs `iew_has_stores_to_wb` explaining the LSQ-internal vs backward-bus-qualified naming convention. |

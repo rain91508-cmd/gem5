@@ -415,6 +415,12 @@ The checkpoint save/restore interface is driven by Rename (which controls checkp
 
 These signals are separate from the RenameMap checkpoint signals (`rmap_ckpt_save_valid`, `rmap_ckpt_restore_valid`) but are asserted simultaneously by Rename so that the rename map and FreeList checkpoints are saved/restored atomically.
 
+### 2.12 Zero/Constant Registers and Locked Registers
+
+**Zero registers:** In ISAs with a hardwired-zero architectural register (e.g., RISC-V `x0`), the architectural register is mapped to a fixed physical register during rename map initialization. This mapping is never changed — the zero register's `newPhysReg == prevPhysReg` guard always evaluates to true, so it is never freed or re-allocated. The FreeList has no special handling for zero registers; the `newPhysReg != prevPhysReg` guard condition in commit-time reclamation (Section 2.4.1), squash-time FIP population (Section 2.6), and rename map restoration (Section 2.5 Phase 2) naturally prevents zero register physical IDs from entering the free/reclaim paths. In gem5, the zero register is mapped during `UnifiedRenameMap::init()` and is never subsequently renamed.
+
+**Locked registers (pinned mappings):** gem5 does not have an explicit "locked register" concept in the FreeList. However, the initial architectural mappings established during rename map initialization effectively "lock" those physical registers — they are consumed from the free list at initialization and are never returned unless the corresponding architectural register is renamed to a different physical register. The FreeList has no awareness of which physical registers are currently mapped; it only tracks which are free. The count invariant `outstanding_allocations + free_list_count = NumPhysRegs[class]` (Section 8, constraint 3) ensures that the free list count always reflects the true number of available registers, accounting for both locked and in-flight mappings.
+
 ---
 
 ## 3. Interfaces
@@ -604,6 +610,52 @@ These signals are asserted simultaneously with the RenameMap checkpoint signals 
 | Rename → FreeList | `fl_ckpt_restore_*` | 1-cycle latency | Checkpoint restore of FIFO head/tail/count |
 | FreeList → Rename | `fl_ckpt_restore_done` | 1-cycle latency (asserted 1 cycle after restore request) | Checkpoint restore completion signal |
 
+### 4.7 State Machines
+
+The FreeList is a passive storage block with no explicit FSM. However, three protocol state machines govern the interactions between the FreeList, Rename, and Commit:
+
+#### 4.7.1 Per-Thread Squash State Machine
+
+```
+                          Commit detects squash
+                    ┌──────────────────────┐
+                    │                      │
+                    ▼                      │
+            ┌─────────────┐   rob_squash_walk_done   ┌───────────┐
+  reset ──►│ squash_in_   │──────────────────────►│  Drain    │
+            │ progress = 1 │                       │  Phase 3  │
+            │ (Phase 2)    │                       │ (flag = 0) │
+            └─────────────┘                       └───────────┘
+                    ▲                                      │
+                    │  superseding squash                  │ FIP empty
+                    │  (flag ← 1)                          ▼
+                    │                                (dormant)
+                    └────── superseding squash (re-set flag = 1)
+```
+
+`squash_in_progress[tid]` is a 1-bit register per thread:
+- **Set:** on squash initiation (Commit asserts `bc_rob_squashing[tid]`).
+- **Cleared:** on the rising edge of the cycle in which `rob_squash_walk_done` is asserted (registered timing).
+- **Re-set:** on a superseding squash — may re-set even if the prior walk completed and the flag was cleared.
+
+#### 4.7.2 FIP Buffer Drain Cadence
+
+```
+every cycle:
+    if !squash_in_progress[tid] AND freeingInProgress[tid] not empty:
+        available_ports ← MaxWidth × MaxDestRegs − commit_time_frees_this_cycle
+        pop up to available_ports entries from freeingInProgress[tid] head
+        issue cmt_fl_free_req_valid / cmt_fl_free_phys_reg for each
+    else:
+        no drain this cycle
+```
+
+Drain is **fire-and-forget** into the FreeList — there is no completion handshake. When `freeingInProgress[tid]` becomes empty, the drain simply stops issuing valid requests.
+
+#### 4.7.3 Per-Class FIFO Count State
+
+Each per-class FIFO has a `count` register that drives both `fl_alloc_empty[c]` (combinational decode: `count == 0`) and `fl_alloc_count[c]` (direct output). The count tracks `count + pushes − pops` per cycle. No explicit FSM — the count is a simple up/down counter.
+
 ---
 
 ## 5. Data Structures
@@ -665,6 +717,46 @@ freeingInProgress[MaxThreads]:
 | `ckpt_count[c]` (c = 0..6) | Register | `NumCheckpoints` | `ceil(log2(NumPhysRegs[c] + MaxPushesBetweenCheckpoints + 1))` | Saved entry count per class per checkpoint slot |
 | `ckpt_seqNum` | Register | `NumCheckpoints` | `SeqNumWidth` | Sequence number at checkpoint time |
 | `ckpt_valid` | Register | `NumCheckpoints` | 1 | Checkpoint slot valid bit |
+
+### 5.5 Hardware Resource Estimation
+
+Assuming `NumPhysRegs = 256–512`, `MaxWidth = 8`, `MaxDestRegs = 2`, `MaxThreads = 4`, `NumCheckpoints = 8`, `SquashCheckpointInterval = 32`, `MaxPushesBetweenCheckpoints = 64`:
+
+#### 5.5.1 Storage Resources
+
+| Resource | Size | Width (bits) | Total (bits) | Notes |
+|----------|------|-------------|-------------|-------|
+| Per-class FIFO (7 classes) | `7 × (512 + 64)` | 9 | ~35,840 | Oversized by `MaxPushesBetweenCheckpoints` |
+| Head/tail/count registers | 7 × 3 | 9–10 | ~200 | Registered pointers |
+| FIP buffer | 4 × 512 | 9 | 18,432 | Per-thread, worst-case depth |
+| Checkpoint state | 8 × 7 × 3 | 9–10 | ~1,500 | Head+tail+count per class per slot |
+| **Total (FreeList block)** | — | — | **~56,000** | **≈ 7 KB** |
+
+The FreeList is SRAM-dominated. The FIP buffer is the largest single component (~4.5 KB for 4 threads at worst-case depth). The checkpoint state is negligible (~200 bytes).
+
+#### 5.5.2 Multi-Port SRAM Configuration
+
+A **per-class banking design** is recommended. Each renameable class gets its own circular buffer SRAM bank. With multi-pump (2× clock), effective per-sub-bank capacity is ~4R/4W, sufficient for worst-case allocation + reclamation.
+
+| Operation | Read ports | Write ports |
+|-----------|------------|-------------|
+| Allocation (`getReg`) | `MaxWidth × MaxDestRegs` | 0 |
+| Reclamation (`addReg`) | 0 | `MaxWidth × MaxDestRegs` |
+| Checkpoint save | 0 | 1 (snapshot buffer) |
+| Checkpoint restore | 1 | 1 (pointer update) |
+
+After per-class banking and time-multiplexing, effective per-class port count reduces to ~4–6 read and ~4–6 write ports.
+
+#### 5.5.3 Critical Path Estimates
+
+| Path | Estimated Delay | Notes |
+|------|----------------|-------|
+| `fl_alloc_req_valid` → `fl_alloc_resp_phys_reg` | ~200–350 ps | FIFO SRAM read + output mux |
+| `cmt_fl_free_req_phys_reg` → tail pointer update | ~150–250 ps | Write address decode + SRAM write enable |
+| `count` register → `fl_alloc_empty[]` | ~50–100 ps | Simple equality compare |
+| `fl_ckpt_restore_valid` → head/tail/count load | ~1 cycle | Registered — SRAM read + register write |
+
+The allocation path (`fl_alloc_req` → `fl_alloc_resp`) is likely on the Rename stage critical path. The FIFO read must complete within the Rename stage's clock period. For a 16:1 read mux with `PhysRegIdWidth = 9` bits, this is a ~2-level mux delay plus SRAM access — achievable in 200–350 ps at 7 nm, fitting comfortably in a 1 GHz+ pipeline stage.
 
 ---
 
@@ -875,3 +967,11 @@ This section documents the review issues raised against the FreeList block spec,
 | GLM #8 / KIMI-FL-L1 | LOW | Combinational bypass lacks detailed specification / explicit signal. | **Partially valid** — The bypass is an optional optimization. Adding a dedicated signal would over-specify an implementation detail. The strengthened recommendation in Section 4.2 is sufficient. | Strengthened recommendation language (see MM #2 above). No dedicated bypass signal added — this is an implementation optimization that should not be mandated at the interface level. |
 | KIMI-FL-L2 | LOW | Tail-stall alternative for checkpoint data integrity lacks performance analysis. | **Not addressed** — The tail-stall mechanism is mentioned as an alternative in Section 2.11.3 but a full performance analysis is out of scope for the FreeList block spec. The recommended approach (oversized buffer) avoids the stall entirely. | No change. The oversized buffer is the recommended approach; tail-stall is documented as an alternative for area-constrained designs. |
 | MM #4 | LOW | No default `SquashCheckpointInterval` value recommended. | **Partially valid** — The parameter is defined in the parent spec Section 5.1 with typical value "Per-branch or 16–32". The block spec should not override the parent spec's parameter definition. | No change. The `SquashCheckpointInterval` parameter is defined in the parent spec; the block spec Section 6 references it. |
+
+### 9.8 Fifth-Round Review Issues (DS, GLM, Kimi, MM)
+
+| Issue ID | Severity | Description | Validated | Change Made |
+|----------|----------|-------------|-----------|-------------|
+| DS/GLM/MM §2.12 | MEDIUM | Zero/constant register and locked register handling not explicitly documented. The `newPhysReg != prevPhysReg` guard naturally handles these cases, but the spec does not explain the semantics. | **Yes** — In gem5, zero registers (e.g., RISC-V `x0`) are mapped during `UnifiedRenameMap::init()` and never renamed, so the guard always evaluates to true. Initial architectural mappings "lock" physical registers by consuming them from the free list. The FreeList has no awareness of mapped registers — it only tracks free ones. Validated against C++: the guard at `rename.cc:1029` and `rename.cc:957` prevents zero/locked registers from entering the free/reclaim paths. | Added Section 2.12 documenting zero register handling and locked register semantics. |
+| MM §4 | MEDIUM | No explicit state machine descriptions for the per-thread squash protocol, FIP drain cadence, and per-class FIFO count state. Hardware implementers benefit from FSM-style descriptions. | **Yes** — The spec describes these behaviors textually in Sections 2.5, 2.10, and 4.2 but does not provide FSM diagrams or pseudocode state machines. The C++ source has no explicit FSM (it is a passive data structure), but the hardware protocol has implicit state machines that should be documented for hardware-friendliness. | Added Section 4.7 with state machine descriptions for per-thread squash state (FSM diagram), FIP drain cadence (pseudocode), and per-class FIFO count state. |
+| DS §5.2 / MM §8 | LOW | No consolidated hardware resource estimation section. Storage resources, multi-port SRAM configuration, and critical path estimates are spread across multiple sections or absent. | **Yes** — The spec has data structure sizes in Section 5 but no consolidated resource estimation, SRAM configuration guidance, or critical path analysis. These are useful for hardware implementers sizing the block. The C++ source provides no hardware resource guidance (it is a software model). | Added Section 5.5 with storage resource estimates, multi-port SRAM configuration, and critical path estimates. |

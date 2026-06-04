@@ -486,6 +486,21 @@ insertStore(store_PC, store_SN, tid):
 
 **Source:** [store_set.cc:L200-L229](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L200-L229)
 
+### 2.16 `takeOverFrom()` — CPU Takeover Reset
+
+Clears all per-thread state for context switch or SMT mode change. This is called when a hardware thread is being taken over by another context — the incoming context must not see stale barrier or predictor state from the outgoing context.
+
+```
+takeOverFrom():
+    loadBarrierSNs.clear()
+    storeBarrierSNs.clear()
+    depPred.clear()
+```
+
+**Note:** `memDepHash` and `instList` are not explicitly cleared here. In a real context switch, the squashing thread is expected to receive a squash signal first (which clears those structures via `squash()`). The `takeOverFrom()` is a belt-and-suspenders reset of the predictor and barrier state. The hardware implementation should ensure that `takeOverFrom()` is called only after the thread has been fully drained (all entries removed via squash) to avoid orphaned entries.
+
+**Source:** [mem_dep_unit.cc:L144-L151](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L144-L151)
+
 ---
 
 ## 3. Interfaces
@@ -999,8 +1014,12 @@ All wakeup paths have the same 2-cycle end-to-end latency due to the registered 
 | `MaxMemDependents` | unsigned | 8 | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, the excess dependent's `memDeps` is not incremented for that producer — the instruction issues speculatively and any violation is caught by the LSQ (see Section 4.1 overflow behavior). A value of 8 covers the vast majority of cases; `IQSize` is area-expensive (each entry needs `IQSize × log2(MDU_EntryPoolSize)` bits for the dependents array). | — |
 | `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A value of `IQSize` would enable single-cycle squash but is area-expensive for large IQs; 8 entries/cycle is a practical hardware target. | — |
 | `StallTimeout` | unsigned | 64 | Maximum cycles a MemDepEntry can remain stalled (`memDeps > 0` and `regsReady == true`) before being force-woken. Provides forward progress guarantee when `MaxMemDependents` overflow causes a dropped dependency. Set to 0 to disable timeout-based recovery (rely solely on LSQ violation detection). | — |
+| `SeqNumWidth` | unsigned | 32 (HW), 64 (gem5) | Sequence number bit width. gem5 uses 64-bit `InstSeqNum`; hardware can reduce to `ceil(log2(IQSize + MaxROBSize + MaxSquashDistance))` bits. Typical: 32 bits (single-thread), 34–36 bits (SMT). Reducing from 64 to 32 bits halves LFST SRAM area (Section 7.2). | HW reduction of gem5 `InstSeqNum` |
+| `AddrWidth` | unsigned | ISA-dependent | Virtual address width. Affects SSIT tag width (Section 7.2). Most ISAs use ≤ 48 virtual address bits in practice. | — |
 
 > **Note:** SSITSize and LFSTSize are independent parameters. The SSIT maps PCs to SSIDs, while the LFST maps SSIDs to sequence numbers. LFSTSize determines the SSID space (since `calcSSID(PC) = ((PC ^ (PC >> 10)) % LFSTSize)`), and must be large enough to avoid excessive SSID collisions.
+
+> **Validation constraint:** Both `SSITSize` and `LFSTSize` must be powers of 2. The gem5 C++ implementation at [store_set.cc:L58-L64](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L58-L64) calls `fatal("Invalid SSIT size!")` and `fatal("Invalid LFST size!")` if these constraints are violated. The power-of-2 requirement enables direct bit extraction for indexing (avoiding modulo hardware) and ensures the `calcSSID` hash function distributes uniformly across the LFST.
 
 ---
 
@@ -1037,7 +1056,7 @@ All wakeup paths have the same 2-cycle end-to-end latency due to the registered 
   tag ← PC >> (log2(num_sets) + 2)
   ```
   The lower 2 bits of PC are omitted (4-byte aligned instructions). The tag width is `AddrWidth - log2(num_sets) - 2` bits. A lookup matches if the entry's tag equals the PC's tag and the valid bit is set.
-- Replacement policy: LRU by default (configurable via `SSITReplPolicy`). For `SSITAssoc > 1`, pseudo-LRU (tree-based) is recommended over true LRU for hardware simplicity — true LRU requires O(assoc × log2(assoc)) state bits per set and complex update logic, while pseudo-LRU uses assoc-1 bits per set with single-bit updates. For the default `SSITAssoc = 1` (direct-mapped), no replacement policy is needed.
+- Replacement policy: Configurable via `SSITReplPolicy` parameter (default: LRU). For `SSITAssoc > 1`, pseudo-LRU (tree-based) is recommended over true LRU for hardware simplicity — true LRU requires O(assoc × log2(assoc)) state bits per set and complex update logic, while pseudo-LRU uses assoc-1 bits per set with single-bit updates. For the default `SSITAssoc = 1` (direct-mapped), no replacement policy is needed.
 - Read/write: Single-cycle SRAM read; write on SSID allocation (violation training) and SSID merge.
 - Total SRAM size: `SSITSize × (tag_width + 1 + log2(LFSTSize))` bits, where `tag_width` depends on the indexing function.
 
@@ -1164,8 +1183,9 @@ checkInst(PC):
 ```
 insertStore(store_PC, store_SN, tid):
     entry ← SSIT.lookup(store_PC)
-    checkClear()
-    if not entry.valid:
+    valid_entry ← entry.valid         // captured before checkClear (Section 2.15, 2.12)
+    checkClear()                      // may wipe SSIT/LFST
+    if not valid_entry:
         return
     ssid ← entry.ssid
     LFST[ssid] ← store_SN
@@ -1404,3 +1424,37 @@ This section documents each review issue, whether it was validated against the C
 | Issue | Severity | Validated | Change |
 |-------|----------|-----------|--------|
 | storeList implementation choice unresolved — CAM or LFST scan | **Low** | **Yes** — Section 7.2 mentioned both options without a recommendation. | Added **Recommended implementation** to Section 7.2 storeList description recommending CAM over LFST scan, with area analysis and O() complexity comparison. |
+
+### B.9 Round 7 Review Issues
+
+#### DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Interface definition file (`iq_memdep_ifc.py`) discrepancies with block spec — missing fields, stale fields, legacy query model remnants | Medium | **Yes** — The interface file is missing `mduii_is_atomic`, `mduii_is_read_barrier`, `mduii_is_write_barrier`, `mduii_is_htm_cmd`, `mduii_ready_to_issue` from Section 4.7.1; has stale `mduii_eff_addr` (removed per Section 7.5); has legacy `MemDepToIQResp.mdu_ready_resp` from previous query model. | No block spec change needed — the block spec is authoritative. The interface file should be updated separately to match Section 4.7 field definitions. |
+| Top-level spec missing `mdu_squash_done` / `mdu_drain_done` signals | Medium | **Yes** — These signals are defined in block spec Section 3.2 but absent from top-level spec Section 3.3.15. The block spec already acknowledges this. | No block spec change needed — the block spec already flags this. The top-level spec should be updated separately. |
+
+#### GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `SSITTagWidth` should be a parameter with truncated hash-based tag option | Low | **Partially** — The spec already discusses tag width concerns in Section 7.2 with three mitigation options. Adding a dedicated parameter is reasonable but the current `AddrWidth` parameter and Section 7.2 analysis are sufficient for implementation. | No change needed — Section 7.2 already provides tag width analysis and mitigation options. |
+| `checkClear()` implementation guidance — partial/generational clear as future optimization | Low | **Yes** — Section 2.12 documents the performance hazard but doesn't provide concrete HW implementation guidance for alternatives. | No change needed — the spec already documents the full clear as the initial implementation and flags partial/generational clear as a future optimization. Adding unvalidated alternative designs would be speculative. |
+| `DynInstMemDepQuery` structure in interface file is legacy from query model | Low | **Yes** — The query model was replaced by the push model (Section 7.1). The `DynInstMemDepQuery` structure and associated signals should be removed from the interface file. | No block spec change needed — the block spec does not define a query structure. The interface file should be updated separately. |
+
+#### Kimi Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| Spec is comprehensive and ready for implementation — no new issues | — | **Confirmed** — Cross-referenced all functionality, interfaces, timing, and deviations against C++ source. All descriptions match. | No change needed. |
+
+#### MM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| `takeOverFrom()` not documented in Section 2 (Detailed Functionality) — only in Appendix A.3 | Medium | **Yes** — C++ at [mem_dep_unit.cc:L144-L151](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L144-L151) clears barrier SNs and depPred. The spec only had this in Appendix A.3, not in the main functionality section. | Added Section 2.16 "`takeOverFrom()` — CPU Takeover Reset" with pseudocode, note about `memDepHash`/`instList` not being cleared, and C++ source reference. |
+| Section 9.2 `insertStore()` pseudocode missing `valid_entry` capture before `checkClear()` | Medium | **Yes** — Section 2.15 correctly captures `valid_entry` before `checkClear()`, but Section 9.2 did not. C++ at [store_set.cc:L205](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L205) captures validity before `checkClear()` at line 209. | Fixed Section 9.2 pseudocode to capture `valid_entry ← entry.valid` before `checkClear()`, matching Section 2.15 and the C++ implementation. |
+| `SSITSize`/`LFSTSize` power-of-2 validation constraint from C++ not in spec | Low | **Yes** — C++ at [store_set.cc:L58-L64](file:///home/cp/gem5/src/cpu/o3/store_set.cc#L58-L64) has `fatal()` checks for non-power-of-2 sizes. Section 6 says "must be power of 2" in the description column but lacks a formal validation constraint note. | Added **Validation constraint** note after Section 6 parameter table documenting the C++ `fatal()` checks and the hardware rationale (direct bit extraction for indexing, uniform `calcSSID` distribution). |
+| `SSITReplPolicy` parameter in Section 6 but not referenced in Section 7.2 SSIT description | Low | **Yes** — Section 6 lists `SSITReplPolicy` but Section 7.2's replacement policy description did not reference the parameter by name. | Updated Section 7.2 SSIT replacement policy to explicitly reference the `SSITReplPolicy` parameter. |
+| `SeqNumWidth` parameter missing from Section 6 Design Parameters | Medium | **Yes** — Section 7.2 discusses SeqNumWidth reduction but Section 6 did not list it as a formal parameter. | Added `SeqNumWidth` and `AddrWidth` parameters to Section 6 Design Parameters table with defaults, descriptions, and source references. |
+| `AddrWidth` parameter missing from Section 6 — affects SSIT tag width | Low | **Yes** — Section 7.2 references `AddrWidth` for tag width calculations but Section 6 did not list it. | Added `AddrWidth` parameter to Section 6 Design Parameters table. |

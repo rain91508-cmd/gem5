@@ -201,7 +201,7 @@ Decode reads the following signals from the backward control bus:
 |--------|-------|--------|-------------|--------|-------|
 | `bc_decode_squash[MaxThreads]` | MaxThreads | Commit | `CommitComm.squash` (*D) | Combinational (same-cycle) | When asserted for `tid`, triggers a full squash of all in-flight instructions for that thread. |
 
-Decode does **not** consume `robSquashing` (only Rename and IEW read it).
+Decode does **not** consume `robSquashing` (only Rename and IEW read it). The gem5 comment at [comm.hh:208](file:///home/cp/gem5/src/cpu/o3/comm.hh#L208) annotates `robSquashing` with `*F, D, R, I` (Fetch, Decode, Rename, IEW), but this is incorrect — Fetch and Decode never read `robSquashing` in the current codebase. Only Rename ([rename.cc:1366](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366)) and IEW ([iew.cc:706](file:///home/cp/gem5/src/cpu/o3/iew.cc#L706), [iew.cc:741](file:///home/cp/gem5/src/cpu/o3/iew.cc#L741)) consume it.
 
 > **Naming note:** `bc_decode_squash` uses consumer-based naming (named after
 > the consumer Decode), consistent with the top-level spec Section 3.2.1
@@ -251,6 +251,17 @@ consumption by Fetch and BAC:
 > output. `DecodeComm.controlMispredict` is also written but only consumed through
 > the `mispredictInst` null-check path; the squash instruction itself carries
 > all necessary information.
+
+> **Naming convention note for `_to_fetch` suffix:** Several Decode-produced
+> backward bus signals use the `_to_fetch` suffix following the backward-bus
+> routing convention (all Decode-to-frontend signals travel on the same bus
+> segment), but not all are consumed by Fetch. Specifically,
+> `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`,
+> and `bc_decode_done_seqnum_to_fetch` are consumed by **BAC only** (not
+> Fetch). The `_to_fetch` suffix reflects the bus routing, not the consumer.
+> This naming is consistent with the top-level spec Section 3.2.1 convention.
+> A hardware implementation may optionally rename these to consumer-based
+> names (e.g., `bc_decode_branch_mispredict_to_bac`) for clarity.
 
 ---
 
@@ -543,6 +554,20 @@ The core decode logic per cycle, for each thread:
    `block(tid)` to backpressure Fetch.
    ([decode.cc:749-751](file:///home/cp/gem5/src/cpu/o3/decode.cc#L749-L751))
 
+> **Mispredict `break` behavior:** When a mispredict is detected (step 2d or
+> 2e), `decodeInsts()` breaks out of the instruction processing loop
+> immediately (`break` at [decode.cc:716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L716)
+> and [decode.cc:742](file:///home/cp/gem5/src/cpu/o3/decode.cc#L742)). The
+> `squash()` function drains both `insts[tid]` and `skidBuffer[tid]`, so the
+> source queue (`insts_to_decode`) is empty by the time the loop-exit check
+> at [decode.cc:749](file:///home/cp/gem5/src/cpu/o3/decode.cc#L749) is
+> evaluated. Therefore, `block(tid)` is **not** called after a
+> decode-initiated squash — the remaining instructions in the current bundle
+> are discarded by the drain, not buffered. A hardware implementation must
+> ensure the same behavior: on mispredict, stop processing the current bundle,
+> drain all per-thread queues, and do not assert backpressure (the squash
+> already redirects the frontend).
+
 ### 5.5 Decode-Initiated Squash
 
 When a mispredict is detected (step 2d or 2e above), `squash(inst, control_miss, tid)`
@@ -793,6 +818,49 @@ In hardware, a `bc_decode_drained[MaxThreads]` output signal should
 assert when both `insts[tid]` and `skidBuffer[tid]` are empty and
 `decodeStatus[tid]` is `Running` or `Idle`. This signal is consumed
 by the CPU's drain logic.
+
+### 5.11 Hardware Resource Estimates
+
+The following ballpark estimates assume `MaxWidth = 8`, `MaxThreads = 4`,
+`decodeWidth = 8`, `SkidBufferMax = 16` (for `FetchToDecodeDelay = 1`),
+and `DynInstWidth ≈ 250–400 bits`. These are order-of-magnitude figures
+for initial hardware planning; actual values depend on the ISA, synthesis
+tool, and target frequency.
+
+**Storage resources:**
+
+| Resource | Entries | Width (bits) | Total (bits) | Notes |
+|----------|---------|-------------|-------------|-------|
+| `decodeStatus[MaxThreads]` | 4 | 3 | 12 | 3-bit encoding (5 active states) |
+| `stalls[tid].rename[MaxThreads]` | 4 | 1 | 4 | Per-thread rename stall flag |
+| `insts[tid]` (per-thread) | ≤ `decodeWidth` | DynInstWidth | ~1,000–1,600 | Transient per-cycle; drained each cycle |
+| `skidBuffer[tid]` | `SkidBufferMax` = 16 | DynInstWidth | ~4,000–6,400 | Per-thread circular buffer |
+| `decodeQueue` (`DecodeQueueDepth` × `MaxWidth`) | 16 | DynInstWidth | ~4,000–6,400 | Forward pipeline register array |
+| Backward bus pipeline registers | `MaxThreads` × 8–10 signals | 1–64 each | ~200–300 | Block/unblock/squash/branch signals |
+| `dr_stall_cause[MaxThreads]` | 4 | 3 | 12 | Optional debug signal |
+| **Total Decode-internal storage** | — | — | **~9,200–14,700** | ≈ 1.1–1.8 KB; dominated by skid buffer and `decodeQueue` |
+
+**Combinational logic resources:**
+
+| Logic Block | Estimated Gate Count | Notes |
+|-------------|----------------------|-------|
+| `sortInsts()` per-thread demux | ~960 | `MaxWidth` × `MaxThreads` tid comparison + per-thread enable |
+| `checkSignalsAndUpdate()` priority chain | 50–100 | 4-priority if/else-if chain |
+| `block()` / `unblock()` mutual exclusion | 20–40 | Block-vs-unblock race resolution |
+| `skidInsert` per-thread routing | ~200 | Source queue → skid buffer routing |
+| `decodeInsts()` zero-source check | ~160 | Per-instruction `numSrcRegs == 0` detect |
+| Direct branch adder array | 1,600–3,200 | PC + sign-extended immediate → adder + comparator (see Section 5.4 step 2e) |
+| Control-miss check | ~240 | `readPredTaken` AND NOT `isControl` |
+| `squash()` backward bus driver | 100–200 | Multiplexed signal bundle to `toFetch` |
+| `bc_rename_block`/`unblock` consumer | 10–20 | 2-bit decode + set/clear flip-flop |
+| `isDrained()` / drain check | ~120 | Per-thread queue empty + status check |
+| **Total Decode-internal combinational** | **~3,500–5,200** | Excludes BPU/BAC/Commit squash signal generation |
+
+> **Note:** The branch target adder array is the dominant combinational block.
+> Gating with `isDirectCtrl` reduces the active adder count to 1–2 per cycle
+> in typical workloads, effectively reducing the critical path to a single
+> adder+comparator (~200–400 gates). See Section 5.4 step 2e for detailed
+> critical path analysis and pipelining options.
 
 ---
 
@@ -1167,6 +1235,7 @@ to the Decode pipeline stage:
 - [ ] Thread migration: use same `clearStates` flush protocol as teardown.
 - [ ] Drain completion: `bc_decode_drained[MaxThreads]` output signal for CPU drain logic.
 - [ ] `fetchInstsValid()` guard: `skidInsert(tid)` in Unblocking path only called when valid Fetch inputs exist.
+- [ ] On decode-initiated mispredict, `decodeInsts()` breaks out of the instruction loop immediately; `squash()` drains both queues so `block(tid)` is NOT called after a mispredict.
 
 ---
 
@@ -1230,3 +1299,7 @@ to the Decode pipeline stage:
 | R3-19 | MM | `drainSanityCheck()` HW equivalent unspecified. | **Yes** — C++ code at [decode.cc:225-231](file:///home/cp/gem5/src/cpu/o3/decode.cc#L225-L231) asserts both queues are empty during drain. | Added drain completion note to Section 5.10: `bc_decode_drained[MaxThreads]` output signal for CPU drain logic. Added checklist item in Section 12. |
 | R3-20 | MM | `takeOverFrom()` HW equivalent unspecified. | **Yes** — C++ code at [decode.hh:133](file:///home/cp/gem5/src/cpu/o3/decode.hh#L133) calls `resetStage()` during thread migration. | Added thread migration note to Section 5.10: uses same `clearStates` flush protocol as teardown. Added checklist item in Section 12. |
 | R3-21 | DS | Missing cross-reference to top-level spec's delay-slot dead-code note. | **Yes** — The top-level spec Section 2.4 has a note about delay-slot infrastructure being dead code; the block spec's Section 10 entries did not reference it. | Added "See also top-level spec Section 2.4 delay-slot dead-code note" to all three delay-slot entries in Section 10. |
+| R4-1 | DS | `robSquashing` gem5 comment at [comm.hh:208](file:///home/cp/gem5/src/cpu/o3/comm.hh#L208) is incorrect — annotates `*F, D, R, I` but Fetch and Decode never read it. | **Yes** — The spec already states Decode does not consume `robSquashing` (Section 4.4), but did not note the incorrect gem5 comment. C++ code confirms only Rename ([rename.cc:1366](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366)) and IEW ([iew.cc:706](file:///home/cp/gem5/src/cpu/o3/iew.cc#L706), [iew.cc:741](file:///home/cp/gem5/src/cpu/o3/iew.cc#L741)) consume it. | Added C++ evidence to Section 4.4 noting the incorrect gem5 comment and providing the actual consumer references. |
+| R4-2 | MM | `decodeInsts()` `break` after mispredict: remaining instructions in the current bundle are discarded, and `block(tid)` is NOT called because `squash()` already drains the queues. | **Yes** — C++ code at [decode.cc:716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L716) and [decode.cc:742](file:///home/cp/gem5/src/cpu/o3/decode.cc#L742) shows `break` after mispredict. `squash()` drains both `insts[tid]` and `skidBuffer[tid]` ([decode.cc:356-362](file:///home/cp/gem5/src/cpu/o3/decode.cc#L356-L362)), so the loop-exit check at [decode.cc:749](file:///home/cp/gem5/src/cpu/o3/decode.cc#L749) finds an empty queue and does not call `block(tid)`. The spec did not document this behavior. | Added "Mispredict `break` behavior" note to Section 5.4 after step 3, explaining that the loop breaks on mispredict, queues are drained by `squash()`, and `block(tid)` is not called. |
+| R4-3 | DS, MM | `_to_fetch` suffix naming convention: several Decode-produced backward bus signals use `_to_fetch` suffix but are consumed by BAC only (not Fetch). | **Yes** — The top-level spec Section 3.2.1 uses `_to_fetch` for all Decode-to-frontend signals following the backward-bus routing convention. `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, and `bc_decode_done_seqnum_to_fetch` are consumed by BAC only ([bac.cc:344-355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344-L355)). The spec did not document this naming convention nuance. | Added "Naming convention note for `_to_fetch` suffix" to Section 4.6, clarifying that the suffix reflects bus routing (not the consumer) and that a hardware implementation may optionally use consumer-based names. |
+| R4-4 | MM | Hardware resource estimates not provided — useful for initial hardware planning. | **Yes** — The spec provides critical path analysis for the branch target adder (Section 5.4 step 2e) but does not provide overall storage or combinational logic estimates. C++ code confirms the structural elements (skid buffer capacity, decodeQueue depth, per-thread state). | Added Section 5.11 "Hardware Resource Estimates" with storage resource table (~9,200–14,700 bits total, ≈1.1–1.8 KB) and combinational logic table (~3,500–5,200 gates total), based on typical parameters (`MaxWidth=8`, `MaxThreads=4`, `decodeWidth=8`). |

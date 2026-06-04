@@ -356,6 +356,8 @@ The function returns the conditional predictor's history checkpoint via the `bp_
 
 **Interaction with `requiresBTBHit=false`:** When predecoding identifies a branch that the BTB missed, `branchPlaceholder()` creates a cPred checkpoint but does not checkpoint RAS or indirect predictor state. If the branch turns out to be a call, return, or indirect branch, the RAS/iPred speculative state will not have been modified at placeholder time (since `branchPlaceholder()` only delegates to cPred), so no RAS/iPred correction is needed at squash time — the corrective squash will apply the correct RAS push/pop or indirect predictor update. This is safe because `branchPlaceholder()` does not modify RAS or iPred state; the only state that needs restoration is the cPred checkpoint, which the normal squash mechanism handles.
 
+**HW constraint — conditional predictor must implement `branchPlaceholder()`:** The C++ base class `ConditionalPredictor::branchPlaceholder()` panics by default ([conditional.cc:58-62](file:///home/cp/gem5/src/cpu/pred/conditional.cc#L58-L62)) — it is not a pure-virtual method but a concrete override that calls `panic()`. Sub-classes that support the decoupled frontend must override this method (e.g., TAGE at [tage.hh:114](file:///home/cp/gem5/src/cpu/pred/tage.hh#L114), LTAGE at [ltage.hh:88](file:///home/cp/gem5/src/cpu/pred/ltage.hh#L88), LocalBP at [2bit_local.hh:76](file:///home/cp/gem5/src/cpu/pred/2bit_local.hh#L76)). A hardware conditional predictor implementation **must** support placeholder allocation if the decoupled frontend is enabled; otherwise, `branchPlaceholder()` calls from BAC/Fetch will cause a runtime error. When the decoupled frontend is not used, this method is never called and the constraint does not apply.
+
 **Source:** [bpred_unit.cc:617-623](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L617-L623).
 
 ### 2.9 `insertPredictorHistory()` — History Insertion
@@ -446,6 +448,8 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 
 **Prediction interface protocol:** The prediction interface uses a valid-driven protocol with back-pressure. BAC asserts `bpu_predict_req_valid` with the request signals; the BPU processes the request combinationally (single-cycle) or registers it (multi-cycle). The BPU asserts `bpu_predict_resp_valid` when the prediction result is available. When the history checkpoint buffer is full, `bpu_hist_full` is asserted and BAC must not assert `bpu_predict_req_valid` — no prediction response is produced until a checkpoint entry becomes available. **Stall propagation chain:** `bpu_hist_full` → BAC stalls prediction → no new `bac_to_ftq` output → FTQ eventually empties → Fetch stalls via its own back-pressure mechanism. There is no separate ready signal from BPU; `bpu_hist_full` is the sole back-pressure mechanism.
 
+> **Multi-cycle BPU configurations:** The `bpu_hist_full` signal is sufficient for single-cycle BPU configurations where the only stall reason is the history buffer being full. For multi-cycle BPU configurations (e.g., large TAGE predictors requiring 2+ cycles, or pipelined BTB with `requiresBTBHit=true`), an additional `bpu_predict_req_ready` signal may be needed to indicate when the BPU can accept a new prediction request. In such configurations, the BPU may be internally busy processing a prior prediction and unable to accept a new request even when the history buffer is not full. The `bpu_predict_req_ready` signal would be deasserted when the BPU's internal pipeline is occupied, and BAC must not assert `bpu_predict_req_valid` when either `bpu_hist_full` or `!bpu_predict_req_ready`. For single-cycle BPU configurations, `bpu_predict_req_ready` can be tied to `1'b1` (always ready).
+
 > **Cross-reference note:** The signal descriptions below reference the algorithmic behavior documented in Section 2. Section 2 describes *what* each sub-predictor does and *how* the prediction/squash/update algorithms work; this section describes *which signals* carry the inputs and outputs of those algorithms. For algorithm-level detail, see: predict() (Section 2.3), update()/commitBranch() (Section 2.4), squash() (Section 2.5), squashHistory() (Section 2.6), branchPlaceholder() (Section 2.8), BTB lookup (Section 2.10).
 
 #### 3.1.1 BAC → BPredUnit (Request)
@@ -456,7 +460,7 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_predict_pc` | AddrWidth | **Yes** | Prediction | PC to predict | `predict()` parameter |
 | `bpu_predict_seqnum` | SeqNumWidth | **Yes** | Prediction | Instruction sequence number for history tracking. **Naming note:** The BAC spec refers to this signal as `bpu_predict_ftnum` (fetch target number) at the BAC→BPU interface; the BPredUnit spec uses `seqnum` to match the C++ `predict()` parameter. These are the same logical signal — the sequence number identifies the prediction for history tracking. | `predict()` parameter |
 | `bpu_predict_tid` | ThreadIdWidth | **Yes** | Prediction | Thread ID | `predict()` parameter |
-| `bpu_predict_req_branch_type` | BranchTypeWidth | **Yes** | Prediction | Branch type from predecoding (used when `requiresBTBHit=false` to identify branches without BTB). This is the **request** direction signal, carrying predecode information **into** the BPU. Distinct from the response signal `bpu_predict_resp_branch_type` (Section 3.1.2) which carries BTB-derived information **out of** the BPU. | `getBranchType(inst)` |
+| `bpu_predict_req_branch_type` | BranchTypeWidth | **Yes** | Prediction | Branch type from predecoding (used when `requiresBTBHit=false` to identify branches without BTB). This is the **request** direction signal, carrying predecode information **into** the BPU. Distinct from the response signal `bpu_predict_resp_branch_type` (Section 3.1.2) which carries BTB-derived information **out of** the BPU. **Priority when both sources disagree:** When `requiresBTBHit=true`, the BTB-derived branch type (response) is authoritative — the predecoded type is ignored. When `requiresBTBHit=false`, the predecoded type (request) is authoritative — it drives sub-predictor activation directly. The two sources are mutually exclusive by the `requiresBTBHit` configuration; a hardware implementation must ensure that only one source controls sub-predictor activation at any time. | `getBranchType(inst)` |
 | `bpu_update_valid` | 1 | No | Update | Commit branches up to this sequence number | `update()` |
 | `bpu_update_done_seqnum` | SeqNumWidth | No | Update | Sequence number up to which all branches are committed | `update()` parameter `done_sn` |
 | `bpu_update_tid` | ThreadIdWidth | No | Update | Thread ID | `update()` parameter |
@@ -518,6 +522,8 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 > **Relationship with prediction response (Section 3.1.2):** This standalone BTB lookup channel is used by BAC's `generateFetchTargets()` scan loop to detect branches before triggering a prediction. The same BTB information (`is_branch`, `branch_type`, `is_call`, `is_return`, `inst_size`) also appears inline in the prediction response bundle (`bpu_predict_is_branch`, `bpu_predict_resp_branch_type` in Section 3.1.2) — those are the BTB hit status and type for the specific PC that triggered the prediction. The standalone channel is used when BAC wants BTB information **without** a full direction prediction (e.g., the inner scan loop in `generateFetchTargets()` at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658)). The two channels serve different phases: the standalone channel is the "detect" phase; the prediction response is the "predict" phase. A hardware implementation may physically share the same BTB read port between the two channels, since the detect phase precedes the predict phase within the same cycle.
 >
 > **Call/return flags and instruction size:** In the C++ code, `BTBGetInst()` returns a `StaticInstPtr` from which callers derive `isCall()`, `isReturn()`, and `size()` via method calls. In hardware, the BTB stores these as explicit flags alongside the branch type in each BTB entry (see Section 6, `btb` parameter). While `is_call` and `is_return` can be derived from the `BranchType` enum (`CallDirect`/`CallIndirect` → call; `Return` → return), explicit 1-bit flags are provided because: (1) the prediction logic checks `isCall()` and `isReturn()` directly for RAS operations, (2) a single-bit comparison is cheaper than 3-bit enum decoding in hardware, and (3) the flags are used independently of the full branch type classification. The `inst_size` field is not derivable from `BranchType` and must be stored explicitly; it is needed for the `buildRetPC` size adjustment during corrective squash.
+>
+> **Signal validity prerequisite:** The response signals `bpu_btb_lookup_inst_type`, `bpu_btb_lookup_is_call`, `bpu_btb_lookup_is_return`, and `bpu_btb_lookup_inst_size` are valid **only when** `bpu_btb_lookup_resp_valid = 1` (i.e., the BTB has an entry for the requested PC). When `bpu_btb_lookup_resp_valid = 0`, these signals carry undefined values and must not be consumed. This matches the C++ contract where `BTBGetInst()` is documented as returning valid information "only for instructions (branches) that hit in the BTB" ([bpred_unit.hh:159](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L159)).
 
 ### 3.3 Squash History Signals
 
@@ -548,7 +554,7 @@ The C++ BPredUnit uses `ppBranches` and `ppMisses` PMU probe points ([bpred_unit
 
 | Signal | Width | Direction | Critical? | Description | C++ Source |
 |--------|-------|-----------|-----------|-------------|------------|
-| `bpu_perf_branches` | 1 | BPU→PMU | No | Pulse on every prediction (increments branch counter) | `ppBranches->notify(1)` at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136) |
+| `bpu_perf_branches` | 1 | BPU→PMU | No | Pulse on every prediction request acceptance (increments branch counter). Fires at the start of `predict()` when the BPU accepts a prediction request, before the prediction result is computed. This means the pulse corresponds to "branches looked up" rather than "branches predicted and response produced." For downstream PMU counters that need "branches predicted" semantics (response produced), the counter should be gated by `bpu_predict_resp_valid` instead. | `ppBranches->notify(1)` at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136) |
 | `bpu_perf_mispredicts` | 1 | BPU→PMU | No | Pulse on every committed misprediction (increments mispredict counter) | `ppMisses->notify(1)` at [bpred_unit.cc:369](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L369) |
 
 These signals are level-pulse outputs that connect to an external PMU unit. They are non-critical and may be registered. A hardware implementation may add additional performance counter signals (e.g., per-branch-type counters, BTB hit/miss counters, target-provider attribution counters) by extending this signal bundle. The existing C++ statistics ([bpred_unit.hh:444-481](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L444-481)) provide a comprehensive list of measurable events. **Note:** The `indirectMispredicted` stat ([bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479)) is declared but never incremented in the BPU code — it is dead code in gem5 and should not be implemented as a HW counter.
@@ -991,6 +997,8 @@ The fixed-width encoding ensures that each checkpoint SRAM entry has a uniform s
 
 The BPU is ready to accept predictions immediately after reset — no warm-up sequence is required. Sub-predictor counters will train naturally as branches are predicted and committed.
 
+**Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This indication may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
+
 ---
 
 ## 8. Review Issue Resolutions
@@ -1388,3 +1396,51 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. C++ code at [bpred_unit.hh:290-295](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L290-L295) implements the assertion.
 
 **Change:** Added "Destructor assertion" note after the `rasHistory` row in Section 2.2, with HW equivalent (validity bit debug check).
+
+### REV3-1: `branchPlaceholder()` HW constraint — conditional predictor must implement it
+
+**Issue:** The C++ base class `ConditionalPredictor::branchPlaceholder()` panics by default ([conditional.cc:58-62](file:///home/cp/gem5/src/cpu/pred/conditional.cc#L58-L62)). A HW cPred implementation must support placeholder allocation if the decoupled frontend is enabled. The spec's Section 2.8 discusses `branchPlaceholder()` but does not flag this as a HW constraint.
+
+**Validation:** ✅ Validated. The C++ `ConditionalPredictor::branchPlaceholder()` at [conditional.cc:58-62](file:///home/cp/gem5/src/cpu/pred/conditional.cc#L58-L62) is a concrete method (not pure-virtual) that calls `panic()`. Sub-classes that support the decoupled frontend must override it (TAGE, LTAGE, LocalBP, TAGE_SC_L all do). The BPredUnit's `branchPlaceholder()` at [bpred_unit.cc:617-623](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L617-L623) delegates directly to `cPred->branchPlaceholder()`, so a cPred that doesn't implement it will cause a runtime panic.
+
+**Change:** Added "HW constraint" note to Section 2.8 documenting that the conditional predictor must implement `branchPlaceholder()` when the decoupled frontend is enabled, with C++ source references.
+
+### REV3-2: BTB lookup response signals valid only on BTB hit
+
+**Issue:** The BTB lookup response signals (`bpu_btb_lookup_inst_type`, `bpu_btb_lookup_is_call`, `bpu_btb_lookup_is_return`, `bpu_btb_lookup_inst_size`) carry undefined values when `bpu_btb_lookup_resp_valid = 0`. The spec does not explicitly state this validity prerequisite.
+
+**Validation:** ✅ Validated. The C++ `BTBGetInst()` comment at [bpred_unit.hh:159](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L159) states "Only for instructions (branches) that hit in the BTB this information is available." The HW equivalent is that these signals are valid only when `bpu_btb_lookup_resp_valid = 1`.
+
+**Change:** Added "Signal validity prerequisite" note to Section 3.2 documenting that BTB lookup response signals are valid only when `bpu_btb_lookup_resp_valid = 1`.
+
+### REV3-3: Branch type priority when request and response disagree
+
+**Issue:** When both `bpu_predict_req_branch_type` (from predecoding) and `bpu_predict_resp_branch_type` (from BTB) are present and disagree, the spec does not define which source is authoritative.
+
+**Validation:** ✅ Validated. In the C++ code, `getBranchType(inst)` at [bpred_unit.cc:132](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L132) derives from the `StaticInstPtr` — in coupled mode, the predecoded `inst` is authoritative; in decoupled mode, the BTB lookup is authoritative. The two sources are mutually exclusive by the `requiresBTBHit` configuration: when `requiresBTBHit=true`, the BTB-derived type is used; when `false`, the predecoded type is used.
+
+**Change:** Added "Priority when both sources disagree" note to `bpu_predict_req_branch_type` signal in Section 3.1.1, documenting that the two sources are mutually exclusive by `requiresBTBHit` configuration.
+
+### REV3-4: `bpu_perf_branches` timing clarification
+
+**Issue:** The `bpu_perf_branches` signal description says "Pulse on every prediction" but the C++ probe point fires at the start of `predict()` (request acceptance), before the prediction result is computed. This distinction may matter for downstream PMU semantics.
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136) fires `ppBranches->notify(1)` at the start of `predict()`, before the prediction algorithm executes. The HW equivalent is a pulse on request acceptance, not response production.
+
+**Change:** Updated `bpu_perf_branches` description in Section 3.5.1 to clarify that the pulse fires on request acceptance (before prediction result is computed), and noted the semantic distinction for downstream PMU counters.
+
+### REV3-5: Multi-cycle BPU may need `bpu_predict_req_ready` signal
+
+**Issue:** The spec defines `bpu_hist_full` as the sole back-pressure mechanism. For multi-cycle BPU configurations, an additional `bpu_predict_req_ready` signal may be needed to indicate when the BPU can accept a new prediction request (internal pipeline busy).
+
+**Validation:** ✅ Validated. The C++ code uses synchronous function calls with no pipeline back-pressure — `predict()` always completes before returning. In hardware, a multi-cycle BPU may have an internal pipeline that is occupied, requiring a ready signal in addition to the history-buffer-full signal. The `bpu_hist_full` signal covers the structural hazard (no checkpoint entries available); `bpu_predict_req_ready` would cover the pipeline hazard (BPU busy processing a prior request).
+
+**Change:** Added "Multi-cycle BPU configurations" note to Section 3.1 prediction interface protocol, documenting the potential need for `bpu_predict_req_ready` and its interaction with `bpu_hist_full`.
+
+### REV3-6: Drain semantics — BPU must provide drain-complete indication
+
+**Issue:** The C++ `drainSanityCheck()` only checks that `predHist` is empty, not that sub-predictor checkpoint SRAMs are empty. A hardware implementation needs a more thorough drain-complete indication.
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92) only asserts `predHist` deques are empty. Sub-predictor checkpoint state is not verified. In hardware, a drain-complete indication must verify all internal queues are empty.
+
+**Change:** Added "Drain semantics" note to Section 7.7, documenting the C++ limitation and the HW requirement for a drain-complete indication that checks all internal queues.

@@ -141,6 +141,13 @@ for each active thread tid:
         bacStatus[tid] = Idle        — always idle in coupled mode
 ```
 
+> **Coupled-mode activity flag:** The `activity` flag is never set in coupled
+> mode — `cpu->activityThisCycle()` is never called from BAC. In gem5, the
+> active forward pipeline (Fetch, Decode, etc.) calls it independently. In
+> hardware, BAC should still drive an `activity` output signal, but in coupled
+> mode the responsibility for preventing CPU descheduling naturally moves to
+> Fetch.
+
 > **Coupled-mode `checkAndUpdateBPUSignals()` behavior:** In coupled mode,
 > this function processes only BPU-relevant signals — it does **not** call
 > `squashBpuHistories()` or `squash()` (both return early when
@@ -189,10 +196,10 @@ evaluated in strict priority order:
 | 1 | Commit squash (`bc_commit_squash`) | `Squashing` | `squashBpuHistories(tid)` + `squash(corrected_pc, tid)`. If mispredicting control instruction: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, pc, taken, tid, true)` with direction and target correction. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)` (history-only rollback). |
 | 2 | Commit `doneSeqNum` (no squash) | (no change) | **Update (training):** `bpu->update(doneSeqNum, tid)` — train BPU with resolved branch. **Non-exclusive:** does not return early; falls through to lower-priority checks. |
 | 3 | Decode squash (`bc_decode_squash_to_fetch`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. If `branchMispredict`: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, next_pc, taken, tid, false)`. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)`. |
-| 4 | Fetch squash (`bc_fetch_squash`, not already squashing) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The BPU main history queue (`predHist`) is NOT modified; only FTQ-anchored speculative histories are rolled back via `squashBpuHistories()`. See Section 2.7.3 for full details. |
+| 4 | Fetch squash (`bc_fetch_squash`, `bacStatus[tid] != Squashing`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The BPU main history queue (`predHist`) is NOT modified; only FTQ-anchored speculative histories are rolled back via `squashBpuHistories()`. The `!= Squashing` guard (`bac.cc:362`) prevents a second Fetch squash from being processed while BAC is already in the one-cycle `Squashing` transient, handling the stale-target window of the time buffer. See Section 2.7.3 for full details. |
 | 5 | Drain stall (`stalls[tid].drain`) | `Idle` | `squashBpuHistories(tid)` + `ftq->squash(tid)`. |
 | 6 | Fetch/BPU stall (`checkStall(tid)`) | `Blocked` | BAC pauses fetch target generation. **Unreachable in current C++** — `stalls[tid].fetch` and `stalls[tid].bpu` are never set to `true` (see Section 7.8). Retained for hardware back-pressure scenarios. |
-| 7 | FTQ not ready (`!ftq->isReady(tid)`) | `Idle` | Wait for a `bacResteer()` call from Fetch to unlock/reset the FTQ. |
+| 7 | FTQ not ready (`!ftq->isReady(tid) && bacStatus[tid] != Idle`) | `Idle` | Wait for a `bacResteer()` call from Fetch to unlock/reset the FTQ. The `!= Idle` guard (`bac.cc:402`) prevents an already-Idle thread from spuriously re-entering `Idle` while the FTQ is invalid. Hardware may omit this guard if a 1-cycle `Idle → Idle` transition is acceptable. |
 | 8 | FTQ locked (`ftq->isLocked(tid)`) while `Running` | `FTQLocked` | Complex instruction detected; BAC halts until FTQ is unlocked via `bacResteer()`. |
 | 9 | FTQ unlocked while `FTQLocked` | `Running` | Resume fetch target generation. |
 | 10 | FTQ not full while `FTQFull` | `Running` | Resume after back-pressure relieved. |
@@ -209,6 +216,19 @@ evaluated in strict priority order:
 > decode squash (priority 3) or fetch squash (priority 4). This is safe: the
 > `doneSeqNum` training updates committed predictor state, while the squash
 > reverts speculative state — they target different parts of the BPU.
+>
+> **Hardware ordering constraint:** When priority 2 co-occurs with a squash,
+> the `bpu_update_*` signals must be latched into the BPU's commit pipeline
+> **before** the squash takes effect on `predHist`. Otherwise, the trained
+> entry could itself be squashed if its `seqNum` were younger than the squash
+> point. In gem5, this ordering is guaranteed naturally: `bpu->update()` looks
+> up by `seqNum` and the squash trims only entries with `seqNum > squash_seqNum`;
+> the trained entry's `seqNum` is the commit `doneSeqNum`, which is always older
+> than the squash point. In hardware, the BPU must ensure the update is
+> committed to the predictor tables before the squash's speculative rollback
+> is applied — either by processing `bpu_update_*` in an earlier pipeline
+> stage than `bpu_squash_*`, or by using the `seqNum` ordering invariant to
+> guarantee the update entry is not affected by the squash.
 
 > **Non-control mispredict handling:** When Commit signals a squash with
 > `mispredictInst != nullptr` but `mispredictInst->isControl() == false`
@@ -359,7 +379,11 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
 2. Maximum fetch target bandwidth (`fetchTargetWidth`) reached — create FT
    ending at the bandwidth boundary (no branch in this FT).
 3. A taken prediction has been made (`num_taken >= maxTakenPredPerCycle`) —
-   stop generating more FTs this cycle.
+   stop generating more FTs this cycle. Note: `num_taken` is only incremented
+   when `predict_taken == true` (`bac.cc:687-690`); non-taken FTs may still be
+   created after the taken limit is reached, up to `maxFTPerCycle`. In the
+   typical case (`maxTakenPredPerCycle = 1`), at most one taken prediction is
+   emitted per cycle, but additional non-taken FTs may be batched around it.
 
 **FTQ full mid-cycle handling:** When `maxFTPerCycle > 1`, BAC may insert
 multiple fetch targets per cycle. After each `ftq->insert()`, BAC checks
@@ -485,7 +509,7 @@ the FTQ is unlocked.
 |------|-----------|--------|
 | **Normal match** | FT's exit branch has `bpuHistory != nullptr` and branch types match | Pop history from FTQ, assign `seqNum`, push to BPU main history via `insertPredictorHistory()`. Update PC from prediction. |
 | **Branch type mismatch** | `hist->type != brType` (complex instruction with multiple branch types) | Push history back to FTQ, call `squashBpuHistories(tid)`, lock FTQ via `ftq->lock(tid)`. |
-| **Multi-branch microcoded** | `inst->isMicroop() && !inst->isLastMicroop() && hist == nullptr` | Squash FTQ histories, lock FTQ, make a fresh prediction via `bpu->predict()`. |
+| **Multi-branch microcoded** | `inst->isMicroop() && !inst->isLastMicroop() && hist == nullptr` | Squash FTQ histories, lock FTQ, make a fresh prediction via `bpu->predict()`. The fresh prediction's taken result sets an internal `target_set` flag (`bac.cc:850`), which causes the PC update at `bac.cc:891-897` to be **skipped** — the prediction's target is used directly instead of the FTQ's stored prediction. The FTQ is locked immediately after, so the actual FTQ consumption is delayed until the complex instruction completes. |
 | **No history (BTB miss)** | `hist == nullptr` (branch was not detected by BAC because BTB had no entry) | Create a "dummy" history assuming not-taken. Call `bpu->branchPlaceholder()` to allocate a placeholder in the BPU. The returned history index (`bpu_placeholder_resp_hist`) is stored in the dummy history's `bpHistory` field. If the branch turns out to be taken or unconditional, Decode/Commit will squash. |
 | **Non-exit branch** | Branch PC does not match FT's exit address | No history pop; branch is within the FT but not the predicted exit branch. Create dummy history as above. |
 
@@ -2774,3 +2798,19 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 **Validation:** **VALID.** The spec's Section 2.7.1 documented the iteration order and the per-entry `bpu->squashHistory()` calls, but did not explicitly cross-reference the BPU spec's definition of `squashHistory()`. This could lead to confusion about whether BAC's `squashBpuHistories()` and the BPU spec's backward iteration are the same operation.
 
 **Change:** Added a "Cross-reference to BPU spec" callout to Section 2.7.1 explicitly stating that BAC's `squashBpuHistories()` is the same operation as the BPU spec's backward iteration, clarifying the division of authority (BPU spec defines per-entry `squashHistory()` behavior; BAC spec defines iteration order and ordering invariant).
+
+### A.33 MM: Priority 2 non-exclusivity hardware ordering constraint not documented
+
+**Issue:** When priority 2 (commit `doneSeqNum` training update) co-occurs with a priority 3/4 squash in the same cycle, the `bpu_update_*` signals must be latched into the BPU's commit pipeline before the squash takes effect on `predHist`. Otherwise, the trained entry could itself be squashed if its `seqNum` were younger than the squash point. The spec noted that training and squash "target different parts of the BPU" but did not document this hardware ordering constraint.
+
+**Validation:** **VALID.** The C++ code at `bac.cc:289-372` processes `bpu->update()` before the squash in the sequential if/else-if chain, and the `seqNum` ordering invariant (commit `doneSeqNum` is always older than the squash point) guarantees safety. In hardware, this invariant must be explicitly preserved — either by processing `bpu_update_*` in an earlier pipeline stage than `bpu_squash_*`, or by relying on the `seqNum` ordering to ensure the update entry is not affected by the squash.
+
+**Change:** Added a "Hardware ordering constraint" paragraph to the priority exclusivity note in Section 2.2, documenting the `bpu_update_*` before `bpu_squash_*` ordering requirement and the `seqNum` ordering invariant that guarantees safety.
+
+### A.34 MM: Coupled-mode activity flag behavior not documented
+
+**Issue:** In coupled mode, the `activity` flag is never set in BAC's `tick()`, so `cpu->activityThisCycle()` is never called from BAC. The spec did not document this behavior, which is relevant for hardware implementations that need to drive an activity signal.
+
+**Validation:** **VALID.** The C++ code at `bac.cc:532-539` shows that in coupled mode, `tick()` only calls `checkAndUpdateBPUSignals(tid)` and forces `bacStatus[tid] = Idle`. The `activity = true` line (`bac.cc:521`) is only reached when `bacStatus[tid] == Running` in the decoupled-mode path, which never occurs in coupled mode. The active forward pipeline (Fetch, Decode, etc.) calls `cpu->activityThisCycle()` independently.
+
+**Change:** Added a "Coupled-mode activity flag" callout to Section 2.1 documenting that the `activity` flag is never set in coupled mode and that hardware implementations should still drive an activity signal but the responsibility moves to Fetch.

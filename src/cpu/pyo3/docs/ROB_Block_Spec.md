@@ -235,7 +235,8 @@ When Commit asserts `rob_retire_req`, up to `commitWidth` instructions are retir
 
 ```
 retired ← 0
-for i in 0 .. commitWidth-1:
+retire_limit ← min(rob_retire_count, commitWidth)
+for i in 0 .. retire_limit-1:
     if count[tid] == 0 || !rob_entry[head_ptr[tid]].can_commit:
         break
     if rob_entry[head_ptr[tid]].status == Squashed:
@@ -386,7 +387,7 @@ The squash invalidation walk (Section 2.7.2) and the ROB walk for rename map rec
 1. **Same cycle:** Both the squash initiation and the recovery walk request are issued in the same cycle that Commit detects the squash condition.
 2. **Recovery walk reads first:** The recovery walk (Section 2.8) reads entries from the first entry after the squash point toward the tail (older→newer). The squash invalidation walk (Section 2.7.2) processes entries from the tail toward the head (newer→older). Since both walks proceed from opposite ends, the recovery walk reads entries before the squash invalidation overwrites them.
 3. **Stall guarantee:** The `bc_rename_rob_squashing` signal stalls Rename until the recovery walk completes. The squash invalidation must not destroy recovery-critical data (`prev_phys_reg`, `flat_dest_reg`, `phys_dest_reg`) before the recovery walk reads it. In the worst case where both walks converge on the same entry, the recovery walk's forward direction ensures it reads the entry before the backward-moving invalidation reaches it, provided `SquashWidth` is equal for both walks.
-4. **If `SquashWidth` differs:** If the invalidation walk bandwidth exceeds the recovery walk bandwidth, the invalidation must be throttled to not overtake the recovery walk. A simple implementation uses a single `SquashWidth` parameter for both walks, guaranteeing forward progress of the recovery walk.
+4. **Mandatory single `SquashWidth`:** The invalidation walk and the recovery walk **must use the same `SquashWidth` parameter**. This is a design constraint, not a recommendation. If the invalidation walk bandwidth exceeded the recovery walk bandwidth, the invalidation could overtake the recovery walk and destroy recovery-critical data (`prev_phys_reg`, `flat_dest_reg`, `phys_dest_reg`) before the recovery walk reads it. A single shared `SquashWidth` guarantees that both walks advance at the same rate, and the recovery walk's forward direction (squash point→tail) ensures it reads each entry before the backward-moving invalidation (tail→head) reaches it. There is no valid use case for independent walk bandwidths — implementations must not parameterize them separately.
 
 > **Independent bandwidth for invalidation and recovery walks:** The squash invalidation walk and the recovery walk use **independent SRAM read/write ports** (Section 2.11). The invalidation walk uses write port 3; the recovery walk uses read port 2. They do not share a bandwidth limit — each operates at up to `SquashWidth` entries per cycle simultaneously using separate ports. The total SRAM throughput during squash is therefore up to `SquashWidth` reads + `SquashWidth` writes per cycle (one read stream + one write stream), not `2 × SquashWidth` of the same type.
 
@@ -771,14 +772,14 @@ When the ROB is full, Rename must not attempt to insert new instructions. The ba
 **Back-pressure protocol:**
 
 1. **Query:** Rename asserts `rob_free_entries_req` (combinational) each cycle before attempting inserts.
-2. **Response:** The ROB returns `rob_free_entries[tid]` (combinational, same cycle) and `rob_is_full` (combinational, same cycle).
-3. **Stall decision:** Rename stalls when `rob_free_entries[tid] < num_instructions_to_insert`. If `rob_is_full = 1`, no inserts are possible.
-4. **Insert guard:** The ROB's insert logic asserts `rob_insert_ack[i] = 0` for any slot where `count[tid] == maxEntries[tid]` (i.e., the ROB would overflow). In gem5, `ROB::insertInst()` contains `assert(numInstsInROB != numEntries)` ([rob.cc:201](file:///home/cp/gem5/src/cpu/o3/rob.cc#L201)) — the caller is responsible for ensuring the ROB is not full. In hardware, this assert becomes a gate: Rename must not assert `rob_insert_req_valid[i]` when `rob_is_full = 1`.
+2. **Response:** The ROB returns `rob_free_entries[tid]` (combinational, same cycle) and `rob_is_full[tid]` (combinational, same cycle).
+3. **Stall decision:** Rename stalls when `rob_free_entries[tid] < num_instructions_to_insert`. If `rob_is_full[tid] = 1`, no inserts are possible for that thread.
+4. **Insert guard:** The ROB's insert logic asserts `rob_insert_ack[i] = 0` for any slot where `count[tid] == maxEntries[tid]` (i.e., the ROB would overflow). In gem5, `ROB::insertInst()` contains `assert(numInstsInROB != numEntries)` ([rob.cc:201](file:///home/cp/gem5/src/cpu/o3/rob.cc#L201)) — the caller is responsible for ensuring the ROB is not full. In hardware, this assert becomes a gate: Rename must not assert `rob_insert_req_valid[i]` when `rob_is_full[tid] = 1`.
 
 **Back-pressure propagation path:**
 
 ```
-ROB full → rob_is_full=1 → Rename stalls → bc_rename_block=1 → Decode stalls
+ROB full → rob_is_full[tid]=1 → Rename stalls → bc_rename_block=1 → Decode stalls
 ```
 
 The `rob_free_entries` signal is also broadcast to IEW via the backward bus (`bc_free_rob_entries`, gated by `bc_used_rob`) after Commit processes ROB entry count changes ([commit.cc:868-870](file:///home/cp/gem5/src/cpu/o3/commit.cc#L868-L870)). This allows IEW to track ROB availability for dispatch decisions.
@@ -826,7 +827,7 @@ and should be added in a future update:
 |--------|-------|-------------|
 | `rob_insert_ack[InsertWidth]` | InsertWidth | Per-instruction insertion acknowledged. **Timing:** Asserted in the same cycle as `rob_insert_req_valid`. De-asserted (0) for slot `i` if ROB is full or `rob_insert_req_valid[i] = 0`. |
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries for the queried thread |
-| `rob_is_full` | 1 | ROB is full. For Partitioned/Threshold policies: per-thread check (`count[tid] == maxEntries[tid]`). For Dynamic policy: global check (`sum(count[tid'] for all active tid') == ROBSize`). Equivalent pointer-based condition: `(tail_ptr[tid] + 1) mod ROBSize == head_ptr[tid]` — **this only applies to Partitioned and Threshold policies** where each thread's head/tail are offsets within a dedicated partition. For Dynamic policy, different threads' head/tail pointers are independent global indices and the pointer-based condition is meaningless; use the count-based condition `sum(count[tid'] for all active tid') == ROBSize` instead. The count-based condition is preferred for hardware because `count[tid]` is already maintained for free-entry queries and avoids the modular comparison. |
+| `rob_is_full` | MaxThreads | Per-thread ROB fullness indicator. `rob_is_full[tid] = 1` when thread `tid` cannot insert more instructions. For Partitioned/Threshold policies: `count[tid] == maxEntries[tid]`. For Dynamic policy: `sum(count[tid'] for all active tid') == ROBSize` — all threads see the same value since they share a single pool. Equivalent pointer-based condition: `(tail_ptr[tid] + 1) mod ROBSize == head_ptr[tid]` — **this only applies to Partitioned and Threshold policies** where each thread's head/tail are offsets within a dedicated partition. For Dynamic policy, different threads' head/tail pointers are independent global indices and the pointer-based condition is meaningless; use the count-based condition instead. The count-based condition is preferred for hardware because `count[tid]` is already maintained for free-entry queries and avoids the modular comparison. |
 | `rob_is_empty` | 1 | ROB is empty for the queried thread. Simple structural check — do not confuse with `bc_rob_empty`. |
 
 > **`rob_free_entries` routing:** The `rob_free_entries` signal is generated by the ROB and routed to both Rename (Section 3.2) and Commit (Section 3.6). Both consumers see the same value. Rename uses it for structural hazard checking before insert; Commit uses it for backward-bus broadcast to IEW (`bc_free_rob_entries`, gated by `bc_used_rob`).
@@ -885,12 +886,12 @@ and should be added in a future update:
 | `rob_retire_ack` | 1 | Retire acknowledged. **Timing:** Asserted in the same cycle as `rob_retire_req`. |
 | `rob_retire_count_actual` | log2(commitWidth+1) | Number of instructions actually retired this cycle. **Timing:** Same cycle as `rob_retire_req`. |
 | `rob_squash_ack` | 1 | Squash completed. **Timing:** Asserted `ceil(num_squashed / SquashWidth)` cycles after `rob_squash_req` (Section 2.7.4). Same-cycle only for empty ROB. |
-| `rob_find_inst` | DynInstWidth | Found instruction. **Timing:** Combinational for direct-index lookup; 1-cycle latency for linear scan (Section 2.12). |
+| `rob_find_inst` | DynInstWidth | Found instruction. **Timing:** Combinational for direct-index lookup (approach 1) or CAM (approach 2); 1-cycle latency for synchronous SRAM index array (approach 3, Section 2.5). |
 | `rob_can_commit` | 1 | Some head is committable across all threads (gem5: `ROB::canCommit()`). **Timing:** Combinational — OR-reduction of per-thread `rob_head_ready[tid]`. Always valid. |
 | `rob_free_entries` | log2(ROBSize+1) | Free ROB entries (per thread) |
 | `rob_youngest_seqnum` | SeqNumWidth | Sequence number of the youngest (most recently inserted) instruction per thread. Updated on each insert (Section 2.2). Used by Commit for squash validation: a squash from IEW is only accepted if `squashedSeqNum <= rob_youngest_seqnum` ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). |
 | `rob_entries_changed` | MaxThreads | Per-thread pulsed signal asserted for one cycle when `count[tid]` changes (insert, retire, squash completion). Used by Commit to gate `checkEmptyROB` and broadcast free-entry counts to IEW (Section 2.10). Replaces gem5's Commit-internal `changedROBNumEntries[tid]`. |
-| `rob_clear_can_commit_ack` | 1 | Acknowledgment that canCommit was cleared on the requested entry. **Recommendation: OMIT this signal.** Since `rob_clear_can_commit` always targets the current head entry (Section 2.6.3), Commit already knows the operation's target via `head_ptr[tid]`. Commit can verify the clear by re-reading `rob_head_ready` in the next cycle (which will show `can_commit = 0`). Omitting this signal saves 1 signal in the ROB→Commit bus and eliminates unnecessary interface complexity. The signal is listed here for completeness but should not be implemented. |
+| `rob_clear_can_commit_ack` | 1 (optional) | Acknowledgment that canCommit was cleared on the requested entry. **Recommendation: OMIT this signal.** Since `rob_clear_can_commit` always targets the current head entry (Section 2.6.3), Commit already knows the operation's target via `head_ptr[tid]`. Commit can verify the clear by re-reading `rob_head_ready` in the next cycle (which will show `can_commit = 0`). Omitting this signal saves 1 signal in the ROB→Commit bus and eliminates unnecessary interface complexity. If implemented, the ROB asserts this signal for one cycle in the same cycle as the clear operation. This row is informational only — implementations should not wire this signal unless interface uniformity is required. |
 
 > **`rob_can_commit` interaction with Commit's thread selection policy:** The `rob_can_commit` signal is an OR-reduction of per-thread `rob_head_ready[tid]` signals. It serves as a **quick check** for Commit: if `rob_can_commit = 0`, no thread has a committable head and Commit can skip its thread selection logic entirely (power optimization). When `rob_can_commit = 1`, Commit must perform thread arbitration to select which thread to commit from. The thread selection policy (round-robin, oldest-first, etc.) is a Commit-internal decision — the ROB does not influence thread priority. The ROB exposes per-thread `rob_head_valid[tid]` and `rob_head_ready[tid]` signals (Section 3.6) that Commit uses for arbitration. In gem5, `ROB::canCommit()` ([rob.cc:275-285](file:///home/cp/gem5/src/cpu/o3/rob.cc#L275-L285)) iterates over all active threads checking `isHeadReady(tid)`, which is equivalent to computing this OR-reduction.
 
@@ -1069,7 +1070,7 @@ With `SquashCheckpointInterval = 32` and `SquashWidth = 8`: `walk_cycles = 4`.
 | `commitWidth` | int | 4–8 | Maximum instructions committed/retired per cycle per thread |
 | `MaxThreads` | int | 1–4 | Maximum number of hardware threads |
 | `MaxDestRegs` | int | 2–4 | Maximum destination registers per instruction |
-| `SquashWidth` | int | 4–8 | Number of entries invalidated or walked per cycle during squash. **Hardware mapping of gem5's `std::optional<unsigned> squashWidth`** ([rob.hh:295](file:///home/cp/gem5/src/cpu/o3/rob.hh#L295)): in gem5, an unspecified `squashWidth` means all instructions are squashed instantly in one cycle (unlimited bandwidth). In hardware, this is mapped to a **fixed parameter** — there is no "unlimited" mode. The thread-exiting override (Section 2.7.2) provides the equivalent of unlimited bandwidth for the special case of thread exit, where all remaining entries are squashed in one cycle regardless of `SquashWidth`. For normal squash operations, `SquashWidth` must be explicitly set. Sizing guideline: `SquashWidth ≥ ROBSize / 32` to bound worst-case squash latency to ≤32 cycles (see Section 5.2). |
+| `SquashWidth` | int | 4–8 | Number of entries invalidated or walked per cycle during squash. **This parameter is shared by both the squash invalidation walk and the recovery walk** (Section 2.7.5, point 4) — implementations must not parameterize them separately. **Hardware mapping of gem5's `std::optional<unsigned> squashWidth`** ([rob.hh:295](file:///home/cp/gem5/src/cpu/o3/rob.hh#L295)): in gem5, an unspecified `squashWidth` means all instructions are squashed instantly in one cycle (unlimited bandwidth). In hardware, this is mapped to a **fixed parameter** — there is no "unlimited" mode. The thread-exiting override (Section 2.7.2) provides the equivalent of unlimited bandwidth for the special case of thread exit, where all remaining entries are squashed in one cycle regardless of `SquashWidth`. For normal squash operations, `SquashWidth` must be explicitly set. Sizing guideline: `SquashWidth ≥ ROBSize / 32` to bound worst-case squash latency to ≤32 cycles (see Section 5.2). |
 | `SquashCheckpointInterval` | int | per-branch | Number of instructions between rename map checkpoints. Default: per-branch (every predicted branch instruction). **Mandatory for `ROBSize > 64`** per top-level spec Section 5.1. Must satisfy: `SquashCheckpointInterval × MaxDestRegs ≤ freeingInProgress_buffer_depth` |
 | `robPolicy` | enum | Dynamic | SMT ROB sharing policy: `Dynamic`, `Partitioned`, or `Threshold` |
 | `smtROBThreshold` | int | — | Per-thread entry cap when `robPolicy = Threshold` |
@@ -1164,7 +1165,7 @@ This spec intentionally deviates from the gem5 C++ implementation in several way
 | `head_ptr[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread head pointer |
 | `tail_ptr[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread tail pointer |
 | `count[tid]` | log2(ROBSize+1) | MaxThreads | — | Per-thread occupied entry count |
-| `youngest_seqnum[tid]` | SeqNumWidth | MaxThreads | — | Per-thread sequence number of the most recently inserted instruction. Updated on each insert. Exposed to Commit via `rob_youngest_seqnum` (Section 3.6) for squash validation. Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). **Implementation note:** A natural hardware implementation is a tag SRAM indexed by `tail_ptr[tid]` — each ROB slot stores its seqnum, and `youngest_seqnum` is simply the seqnum at `(tail_ptr[tid] - 1) mod ROBSize`. This eliminates the need for a separate per-thread register, at the cost of reading the tag SRAM on every `rob_youngest_seqnum` query. Alternatively, a dedicated per-thread register is simpler if the query is infrequent (only on squash). |
+| `youngest_seqnum[tid]` | SeqNumWidth | MaxThreads | — | Per-thread sequence number of the most recently inserted instruction. Updated on each insert. Exposed to Commit via `rob_youngest_seqnum` (Section 3.6) for squash validation. Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). **Implementation note:** A natural hardware implementation is a tag SRAM indexed by `tail_ptr[tid]` — each ROB slot stores its seqnum, and `youngest_seqnum` is simply the seqnum at `(tail_ptr[tid] - 1) mod ROBSize`. This eliminates the need for a separate per-thread register, at the cost of reading the tag SRAM on every `rob_youngest_seqnum` query. Alternatively, a dedicated per-thread register is simpler if the query is infrequent (only on squash). **Query frequency:** `rob_youngest_seqnum` is queried infrequently — only when Commit validates an IEW squash request (`squashedSeqNum <= rob_youngest_seqnum`, [commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). This occurs at most once per squash event, which is a low-frequency operation relative to the pipeline clock. Therefore, a tag SRAM read with 1-cycle pipelined latency is acceptable — the squash validation path is not on the critical commit path. If the implementation requires `rob_youngest_seqnum` to be available combinationally (0-cycle), a dedicated per-thread register updated on every insert is necessary. The register approach is recommended for simplicity and timing, since the update cost (1 write per insert cycle) is negligible. |
 | `maxEntries[tid]` | log2(ROBSize+1) | MaxThreads | — | Per-thread max allocation (SMT policy) |
 | `rob_status[tid]` | 2 bits | MaxThreads | — | Per-thread status: Running / Idle / ROBSquashing |
 | `done_squashing[tid]` | 1 | MaxThreads | — | Per-thread squash completion flag |
@@ -1212,6 +1213,8 @@ For a 256-entry ROB: ~256 × 639 bits = **~20 KiB** SRAM.
 > | `misc_val_read_data[MaxMiscRegs]` | DataWidth × MaxMiscRegs | MiscVal SRAM → Commit | Misc reg values for the head entry |
 >
 > The sparse SRAM is addressed by `(slot, misc_reg_index)` pairs. On WB write, only the `num_misc_dests` entries are written. On Commit read, all `MaxMiscRegs` entries are read (unwritten entries return undefined values, which are gated by `robhi_num_misc_dests`). The SRAM depth is `ROBSize × MaxMiscRegs` with each entry being `DataWidth` bits wide.
+>
+> **Sparse SRAM port independence:** The misc-val sparse SRAM has **dedicated read and write ports** — it does not share ports with the main ROB entry SRAM. The write port (WB → MiscVal SRAM) is driven by the WB→ROB update logic, and the read port (Commit → MiscVal SRAM) is driven by the Commit head-read logic. Sharing ports with the main entry SRAM would require complex address muxing (the main SRAM is indexed by `head_ptr[tid]` or `tail_ptr[tid]`, while the misc-val SRAM is indexed by `(slot, misc_reg_index)` pairs) and would defeat the timing isolation that motivates the split. The dedicated ports also mean the misc-val SRAM accesses do not contend with main entry reads/writes, preserving the main SRAM's port schedule (Section 2.11).
 
 > **Additional entry width minimization strategies:**
 >
@@ -1546,3 +1549,85 @@ The following issues were identified during the second-pass review (GLM, Kimi, M
 **Validated:** No. This is **not a valid concern**. The ROB and Commit are synchronous (same clock domain, same pipeline). The `rob_entries_changed` pulse is a combinational signal within the same clock domain — no metastability risk exists. Cross-clock-domain synchronization would only be needed if the ROB and Commit were in different frequency domains, which is not the case in this architecture.
 
 **Change:** None needed.
+
+### Third-Pass Review Issue Resolutions (MM Section 10)
+
+The following issues were identified in the MM review's Section 10 "Issues Flagged for Spec Author Attention" and validated against the C++ source code.
+
+#### MM-10.2 (MEDIUM): `rob_clear_can_commit_ack` recommendation contradicts interface listing
+
+**Issue:** Section 3.6 recommends omitting `rob_clear_can_commit_ack` ("OMIT this signal") but the signal is still listed in the interface table with a width of 1, creating a contradiction between the recommendation and the table entry.
+
+**C++ Validation:** In gem5, `clearCanCommit()` ([dyn_inst.hh:776](file:///home/cp/gem5/src/cpu/o3/dyn_inst.hh#L776)) is a direct method call with no return value — there is no acknowledgment. The hardware spec added the ack for interface uniformity but then recommended omitting it.
+
+**Validated:** Yes. The contradiction is real — recommending omission while listing the signal with a width is confusing for implementers.
+
+**Change:** Changed the width column from "1" to "1 (optional)" and added a note that the row is informational only and implementations should not wire this signal unless interface uniformity is required.
+
+#### MM-10.3 (MEDIUM): `rob_retire_count` usage ambiguity
+
+**Issue:** Section 3.5 defines `rob_retire_count` as a "hint from Commit indicating the maximum number of instructions it intends to retire this cycle," and the semantics note says "The ROB retire loop (Section 2.6.2) retires up to `min(rob_retire_count, commitWidth)` instructions." However, the actual pseudocode in Section 2.6.2 uses `commitWidth` as the loop bound and does not reference `rob_retire_count` at all.
+
+**C++ Validation:** In gem5, `retireHead()` retires one instruction at a time and the Commit loop iterates externally with `while (num_committed < commitWidth)` ([commit.cc:918](file:///home/cp/gem5/src/cpu/o3/commit.cc#L918)). The hardware spec consolidates this into a single multi-retire operation. The `rob_retire_count` signal allows Commit to limit the retire count below `commitWidth` (e.g., when it knows it only has 2 instructions to process this cycle). The pseudocode should reflect this.
+
+**Validated:** Yes. The pseudocode should use `min(rob_retire_count, commitWidth)` as the loop bound to match the semantics note.
+
+**Change:** Updated Section 2.6.2 pseudocode to use `retire_limit ← min(rob_retire_count, commitWidth)` as the loop bound instead of `commitWidth`.
+
+#### MM-10.6 (LOW): `rob_find_inst` latency wording inconsistency
+
+**Issue:** Section 3.6 timing column for `rob_find_inst` says "1-cycle latency for linear scan." The "linear scan" wording is inconsistent with the spec's three lookup approaches (Section 2.5), all of which are O(1) in hardware — there is no "linear scan" approach. The correct reference is to approach 3 (synchronous SRAM index array).
+
+**C++ Validation:** In gem5, `ROB::findInst()` ([rob.cc:514-523](file:///home/cp/gem5/src/cpu/o3/rob.cc#L514-L523)) does a linear scan of the `std::list`, which is O(n). The hardware spec's three approaches are all hardware elaborations that achieve O(1). The "linear scan" wording incorrectly implies the hardware implementation inherits gem5's O(n) behavior.
+
+**Validated:** Yes. The wording is misleading and inconsistent with the rest of the spec.
+
+**Change:** Replaced "1-cycle latency for linear scan" with "1-cycle latency for synchronous SRAM index array (approach 3, Section 2.5)" in Section 3.6.
+
+#### MM-10.7 (LOW): Sparse misc-val SRAM port sharing unclear
+
+**Issue:** The sparse `dest_misc_reg_val` SRAM (Section 8) needs 1 read port (Commit) and 1 write port (WB). The spec does not specify whether these ports are shared with the main ROB entry SRAM or are dedicated.
+
+**C++ Validation:** N/A — hardware implementation decision. The C++ code uses shared `DynInstPtr` pointers with no port concept.
+
+**Validated:** Yes. The port sharing question is important for implementers — sharing would require complex address muxing and defeat the timing isolation that motivates the SRAM split.
+
+**Change:** Added "Sparse SRAM port independence" note to Section 8 clarifying that the misc-val SRAM has dedicated ports, with justification for why sharing with the main entry SRAM is not recommended.
+
+#### MM-10.8 (LOW): `youngest_seqnum` tag SRAM read timing unspecified
+
+**Issue:** Section 8's implementation note says `youngest_seqnum` can be implemented as "a tag SRAM indexed by `tail_ptr[tid]`," which requires a tag SRAM read on every query. The spec does not specify whether Commit queries this infrequently (squash validation only — could use 1-cycle pipelined read) or every cycle (would need a register-file implementation).
+
+**C++ Validation:** In gem5, `youngestSeqNum[tid]` is compared against `squashedSeqNum` only during squash validation ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)) and updated on insert ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). It is not read every cycle.
+
+**Validated:** Yes. The query is infrequent (squash validation only), so a 1-cycle pipelined tag SRAM read is acceptable. However, a dedicated per-thread register is simpler and recommended.
+
+**Change:** Added "Query frequency" note to Section 8's `youngest_seqnum` state element, specifying that the query is infrequent (squash validation only), a 1-cycle pipelined tag SRAM read is acceptable, and a dedicated per-thread register is recommended for simplicity.
+
+#### MM-10.9 (MEDIUM): Recovery walk bandwidth under bandwidth mismatch
+
+**Issue:** Section 2.7.5 point 4 says "If the invalidation walk bandwidth exceeds the recovery walk bandwidth, the invalidation must be throttled to not overtake the recovery walk" and recommends a single `SquashWidth` parameter. The spec does not mandate this, leaving open the possibility of independent parameters that would require a throttle mechanism.
+
+**C++ Validation:** In gem5, `doSquash()` uses a single `squashWidth` parameter ([rob.cc:320](file:///home/cp/gem5/src/cpu/o3/rob.cc#L320)) for the invalidation walk. The recovery walk is in `Rename::doSquash()` and has no bandwidth parameter — it processes all entries in one function call. The hardware spec introduces a bandwidth-limited recovery walk, and using a single shared `SquashWidth` is the simplest correct approach.
+
+**Validated:** Yes. Independent walk bandwidths would require a throttle mechanism and add complexity with no benefit. A single `SquashWidth` is both simpler and correct.
+
+**Change:** Changed Section 2.7.5 point 4 from a conditional recommendation ("If `SquashWidth` differs") to a mandatory constraint ("Mandatory single `SquashWidth`"). Also updated Section 6 `SquashWidth` parameter description to explicitly state that the parameter is shared by both walks.
+
+#### MM-10.10 (MEDIUM): `rob_is_full` signal width ambiguity
+
+**Issue:** Section 3.2 defines `rob_is_full` as a 1-bit signal, but the description discusses per-thread and global definitions. For Dynamic policy, it's a global signal; for Partitioned/Threshold, it's per-thread. The 1-bit width is ambiguous — which thread does it refer to?
+
+**C++ Validation:** In gem5, `ROB::isFull()` ([rob.hh:187](file:///home/cp/gem5/src/cpu/o3/rob.hh#L187)) checks `numInstsInROB == numEntries` (global), while `ROB::isFull(tid)` ([rob.hh:191](file:///home/cp/gem5/src/cpu/o3/rob.hh#L191)) checks `threadEntries[tid] == numEntries` (per-thread). Both variants exist. The hardware spec needs a per-thread signal because Rename stalls per-thread.
+
+**Validated:** Yes. The 1-bit signal is ambiguous. A per-thread vector `rob_is_full[MaxThreads]` is needed so each thread's Rename can independently determine whether it can insert.
+
+**Change:** Changed `rob_is_full` width from "1" to "MaxThreads" in Section 3.2, with explicit per-thread semantics. Updated Section 2.13 back-pressure protocol references from `rob_is_full` to `rob_is_full[tid]`.
+
+#### Issues from MM Section 10 not requiring block spec changes
+
+| Issue | Description | Resolution |
+|-------|-------------|------------|
+| MM-10.1 | Top-level spec gap table signals still missing | Already documented in Section 3 gap table — this is a top-level spec issue, not a block spec issue |
+| MM-10.4 | `rob_can_commit` thread arbitration not in top-level spec | Already documented in Section 3.6 note — this is a top-level spec issue |
+| MM-10.5 | Squash re-issue constraint not in top-level spec | Already documented in Section 2.7.4 — this is a top-level spec issue |
