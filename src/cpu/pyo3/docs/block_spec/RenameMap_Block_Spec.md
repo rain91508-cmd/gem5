@@ -564,7 +564,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **NumRegClasses vs. NumRegClasses_renameable discrepancy in top-level spec:** The top-level spec uses `NumRegClasses` (= 8, including MiscRegClass) in several checkpoint-related statements where `NumRegClasses_renameable` (= 7) is correct: (1) Section 3.3.14 note: "The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register mappings per checkpoint" — should be `NumRegClasses_renameable` since MiscRegClass is not stored in checkpoints; (2) Section 3.3.22b: "Each checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction; (3) Section 5.1: "one checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction. Similarly, the FreeList interface signal `fl_alloc_empty[NumRegClasses]` (Section 3.3.2) should be `fl_alloc_empty[NumRegClasses_renameable]` since MiscRegClass has no free list. This block spec consistently uses `NumRegClasses_renameable` throughout.
 >
-> **Commit signal width discrepancy across specs:** The `cmt_map_set_req_valid` signal width differs across three specs: top-level §3.3.13 uses width `1`, this block spec §3.2.1 uses `MaxDestRegs`, and the Commit block spec uses `commitWidth × MaxDestRegs`. The authoritative width is `commitWidth × MaxDestRegs` (matching the Commit block spec's vectorized interface), which supports updating all destination registers of all committing instructions in one cycle. This block spec uses `MaxDestRegs` because it describes the per-instruction interface; the `commitWidth` multiplier is applied at the Commit block level. The top-level spec should be updated to use `commitWidth × MaxDestRegs`.
+> **Commit signal width alignment across specs:** The `cmt_map_set_req_valid` signal width is now `commitWidth × MaxDestRegs` in this block spec (Section 3.2.1), matching the Commit block spec's vectorized interface. The top-level spec §3.3.13 still uses width `1` (scalar) — it should be updated to `commitWidth × MaxDestRegs` for consistency. This block spec previously used `MaxDestRegs` (per-instruction vectorization); the width has been updated to the full vectorized width to avoid ambiguity for hardware implementors.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -635,9 +635,9 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_req_valid[MaxDestRegs]` | `MaxDestRegs` | Commit → RenameMap | Combinational | Per-destination set committed mapping valid. One request per dest register of the committing instruction. |
-| `cmt_map_arch_reg[MaxDestRegs]` | `RegIdWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Architectural register per dest slot (flattened index across all register classes) |
-| `cmt_map_phys_reg[MaxDestRegs]` | `PhysRegIdWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Physical register per dest slot (committed mapping) |
+| `cmt_map_set_req_valid[commitWidth × MaxDestRegs]` | `commitWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Per-destination set committed mapping valid. One request per dest register of each committing instruction. Supports up to `commitWidth` instructions committing per cycle, each with up to `MaxDestRegs` destination registers. |
+| `cmt_map_arch_reg[commitWidth × MaxDestRegs]` | `RegIdWidth × commitWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Architectural register per dest slot (flattened index across all register classes) |
+| `cmt_map_phys_reg[commitWidth × MaxDestRegs]` | `PhysRegIdWidth × commitWidth × MaxDestRegs` | Commit → RenameMap | Combinational | Physical register per dest slot (committed mapping) |
 | `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. **HW-only signal:** In gem5, both `commit.cc` and `rename.cc` call the same `setEntry()` function with no distinction — the software model does not need this signal. Hardware requires it to distinguish commit writes (which must update the architectural map) from squash recovery writes (which must update only the speculative map). |
 
 **Preconditions:** `phys_reg.classValue() == arch_reg.classValue()` (register class match invariant) and `arch_reg.index() < NumArchRegs` (index within bounds). The RenameMap asserts these invariants on every `setEntry()` call.
@@ -646,7 +646,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_ack[MaxDestRegs]` | `MaxDestRegs` | RenameMap → Commit | Combinational | Per-destination set mapping acknowledged |
+| `cmt_map_set_ack[commitWidth × MaxDestRegs]` | `commitWidth × MaxDestRegs` | RenameMap → Commit | Combinational | Per-destination set mapping acknowledged |
 
 #### 3.2.3 Rename → Commit (freeingInProgress Population)
 
@@ -669,7 +669,7 @@ for (int i = 0; i < head_inst->numDestRegs(); i++) {
 }
 ```
 
-A hardware implementation must support updating up to `MaxDestRegs` rename map entries per cycle, or pipeline the updates across multiple cycles. The `cmt_map_set_req_valid` / `cmt_map_arch_reg` / `cmt_map_phys_reg` signals are vectorized to `MaxDestRegs` slots as shown in the signal table above.
+A hardware implementation must support updating up to `commitWidth × MaxDestRegs` rename map entries per cycle (one per destination register of each committing instruction), or pipeline the updates across multiple cycles. The `cmt_map_set_req_valid` / `cmt_map_arch_reg` / `cmt_map_phys_reg` signals are vectorized to `commitWidth × MaxDestRegs` slots as shown in the signal table above, matching the Commit block spec's vectorized interface.
 
 When `cmt_map_is_commit` is asserted, a single `setEntry()` call updates **both** the speculative map and the architectural map for the given `arch_reg → phys_reg` mapping. This ensures the two maps remain consistent for committed state. When `cmt_map_is_commit` is deasserted (squash recovery via the `rmap_set_*` interface), only the speculative map is updated.
 
@@ -784,12 +784,12 @@ Port counts below are **per register class**. The total across all `NumRegClasse
 |-----------|------------------------|-------------------------|-------|
 | `rename()` (up to `MaxWidth` instructions) | `MaxWidth × MaxDestRegs` | `MaxWidth × MaxDestRegs` | Each instruction reads prev mapping and writes new mapping for each dest reg. |
 | `lookup()` (source register reads) | `MaxWidth × MaxSrcRegs` | 0 | All source register lookups for the rename bundle. |
-| Commit `setEntry()` | 0 | `MaxDestRegs` | One commit per cycle, up to `MaxDestRegs` destination updates. |
-| Commit `setEntry()` (architectural map) | 0 | `MaxDestRegs` | Same write ports on the architectural map SRAM (independent from speculative map). See Section 2.8 for the architectural map port-count table. |
+| Commit `setEntry()` | 0 | `commitWidth × MaxDestRegs` | Up to `commitWidth` instructions committing per cycle, each with up to `MaxDestRegs` destination updates. |
+| Commit `setEntry()` (architectural map) | 0 | `commitWidth × MaxDestRegs` | Same write ports on the architectural map SRAM (independent from speculative map). See Section 2.8 for the architectural map port-count table. |
 | Squash `setEntry()` (ROB walk) | 0 | `RmapSquashWidth × MaxDestRegs` | ROB walk issues `setEntry` for multiple entries per cycle. |
-| **Total (per class)** | `(MaxWidth × MaxSrcRegs) + (MaxWidth × MaxDestRegs)` | `(MaxWidth × MaxDestRegs) + MaxDestRegs + (RmapSquashWidth × MaxDestRegs)` | Worst case: rename + commit + squash all active. Squash and commit are mutually exclusive, so practical worst case is rename + commit or rename + squash. |
+| **Total (per class)** | `(MaxWidth × MaxSrcRegs) + (MaxWidth × MaxDestRegs)` | `(MaxWidth × MaxDestRegs) + (commitWidth × MaxDestRegs) + (RmapSquashWidth × MaxDestRegs)` | Worst case: rename + commit + squash all active. Squash and commit are mutually exclusive, so practical worst case is rename + commit or rename + squash. |
 
-**N-wide rename port budget:** For `MaxWidth = 8`, `MaxSrcRegs = 4`, `MaxDestRegs = 2`, `RmapSquashWidth = 8`, the per-class read port requirement is `8 × 4 + 8 × 2 = 48` read ports and `8 × 2 + 2 + 8 × 2 = 34` write ports in the worst case. This exceeds typical SRAM port counts (2–4 ports per bank). The following strategies reduce effective port pressure:
+**N-wide rename port budget:** For `MaxWidth = 8`, `commitWidth = 4`, `MaxSrcRegs = 4`, `MaxDestRegs = 2`, `RmapSquashWidth = 8`, the per-class read port requirement is `8 × 4 + 8 × 2 = 48` read ports and `8 × 2 + 4 × 2 + 8 × 2 = 40` write ports in the worst case. This exceeds typical SRAM port counts (2–4 ports per bank). The following strategies reduce effective port pressure:
 
 1. **Per-class banking** — each register class (int, float, vec, etc.) has its own independent SRAM bank, so the 48 read ports are distributed across 7 banks (~7 ports/bank), not concentrated in a single monolithic SRAM.
 2. **Operand caching** — a small register cache (8–16 entries) captures recently-read mappings, reducing map table reads for frequently accessed registers. This can cut read port demand by 30–50% for typical workloads.
@@ -801,12 +801,12 @@ With all mitigations applied (banking + caching + time-multiplex + checkpoint): 
 
 **Concrete port counts by width:**
 
-| Width | MaxSrcRegs | MaxDestRegs | Read Ports (per class) | Write Ports (per class, rename only) | Write Ports (per class, rename + commit) |
-|-------|-----------|-------------|------------------------|--------------------------------------|------------------------------------------|
-| 4 | 4 | 2 | 4×4 + 4×2 = 24 | 4×2 = 8 | 8 + 2 = 10 |
-| 6 | 2 | 2 | 6×2 + 6×2 = 24 | 6×2 = 12 | 12 + 2 = 14 |
-| 6 | 4 | 2 | 6×4 + 6×2 = 36 | 6×2 = 12 | 12 + 2 = 14 |
-| 8 | 4 | 2 | 8×4 + 8×2 = 48 | 8×2 = 16 | 16 + 2 = 18 |
+| Width | commitWidth | MaxSrcRegs | MaxDestRegs | Read Ports (per class) | Write Ports (per class, rename only) | Write Ports (per class, rename + commit) |
+|-------|-------------|-----------|-------------|------------------------|--------------------------------------|------------------------------------------|
+| 4 | 4 | 4 | 2 | 4×4 + 4×2 = 24 | 4×2 = 8 | 8 + 4×2 = 16 |
+| 6 | 4 | 2 | 2 | 6×2 + 6×2 = 24 | 6×2 = 12 | 12 + 4×2 = 20 |
+| 6 | 6 | 4 | 2 | 6×4 + 6×2 = 36 | 6×2 = 12 | 12 + 6×2 = 24 |
+| 8 | 4 | 4 | 2 | 8×4 + 8×2 = 48 | 8×2 = 16 | 16 + 4×2 = 24 |
 
 **Recommended multi-port SRAM approach:** A 4-bank interleaved design with per-class banking is the recommended implementation. Each of the 7 renameable register classes gets its own SRAM bank (64 entries × 9 bits = 576 bits per bank). Within each bank, the required read/write ports are further reduced by splitting the bank into 4 sub-banks (16 entries each), with round-robin or hash-based index assignment. Each sub-bank needs only ~2–3 read ports and ~2–3 write ports, which is within the range of standard multi-port SRAM compilers (e.g., TSMC 7nm SRAM macros support up to 2R/2W or 1R/3W configurations). Alternatively, a multi-pump SRAM approach (2× clock frequency, time-multiplexing the same physical ports) can double effective port count at the cost of tighter timing. For `MaxWidth = 8`, the 4-bank interleaved + multi-pump combination yields ~4 effective read ports and ~4 effective write ports per sub-bank, sufficient for the worst-case rename + commit scenario.
 
@@ -917,6 +917,7 @@ Populated by Rename during squash recovery (via `cmt_fip_write_*` signals). Drai
 | `RegIndexWidth` | Bits for register index field | `ceil(log2(max(NumArchRegs)))` | 6 bits for 64 arch regs. |
 | `MaxThreads` | Hardware threads | 1–4 | Each thread has independent speculative + architectural maps. |
 | `MaxWidth` | Maximum rename width (instructions/cycle) | 4–8 | Determines number of parallel SRAM read/write ports. |
+| `commitWidth` | Maximum commit width (instructions/cycle) | 4–8 | Determines Commit → RenameMap signal vectorization (`commitWidth × MaxDestRegs` slots) and speculative/architectural map write port count for commit updates. Typically equals `MaxWidth` but can differ. |
 | `MaxDestRegs` | Max destination registers per instruction | 2–4 | Determines per-instruction rename bandwidth. |
 | `MaxSrcRegs` | Max source registers per instruction | 4–8 | Determines per-instruction lookup bandwidth. |
 | `SquashWidth` | ROB entries processed per cycle during squash walk | 4–8 | Determines squash recovery throughput. |
@@ -1544,3 +1545,60 @@ The following issues were identified during a cross-review of four independent r
 - `commit_renamemap_ifc.py`: Add `cmt_map_is_commit: bool` to `CommitRenameMapReq`
 - `rename_freelist_ifc.py`: Remove or deprecate `fl_free_req_valid`/`fl_free_phys_reg` from `RenameFreeListReq`
 - `rename_renamemap_ifc.py`: Add checkpoint signals (`rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_tid`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_restore_tid`) to `RenameRenameMapReq`; add checkpoint response signals (`rmap_ckpt_save_done`, `rmap_ckpt_save_done_id`, `rmap_ckpt_restore_done`, `rmap_ckpt_restore_done_id`) and capacity/verification signals (`rmap_can_rename_result`, `rmap_free_entries`, `rmap_bypass_stall`, `rmap_arch_verify_fail`) to `RenameRenameMapResp`
+
+### Round 4 Review Resolutions (DS/GLM/Kimi Cross-Review)
+
+The following issues were identified during a cross-review of three independent reviews (DS, GLM, Kimi) and validated against the C++ source code.
+
+#### I-1 (HIGH): `cmt_map_set_req_valid` width inconsistency across specs
+
+**Issue:** Three specs use different widths for the `cmt_map_set_req_valid` signal:
+- Top-level spec §3.3.13: width `1` (scalar)
+- RenameMap block spec §3.2.1 (prior): width `MaxDestRegs` (per-instruction vectorization)
+- Commit block spec §3.3.1: width `commitWidth × MaxDestRegs` (full vectorization)
+
+**Validation:** **Validated.** The C++ code at [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265) iterates over all destination registers of the committing instruction in a loop. For a `commitWidth`-wide commit that can retire multiple instructions per cycle, the hardware must support `commitWidth × MaxDestRegs` parallel rename map updates per cycle. The per-instruction width `MaxDestRegs` is insufficient for a multi-instruction commit interface — it only describes one committing instruction at a time, while the Commit block spec's `commitWidth × MaxDestRegs` correctly describes the full vectorized interface. The top-level spec's scalar width `1` is a simplification that must also be updated.
+
+**Change:** Updated the following locations:
+- Section 3.2.1: Changed `cmt_map_set_req_valid` width from `MaxDestRegs` to `commitWidth × MaxDestRegs`; changed `cmt_map_arch_reg` width from `RegIdWidth × MaxDestRegs` to `RegIdWidth × commitWidth × MaxDestRegs`; changed `cmt_map_phys_reg` width from `PhysRegIdWidth × MaxDestRegs` to `PhysRegIdWidth × commitWidth × MaxDestRegs`; updated description to reflect multi-instruction commit support
+- Section 3.2.2: Changed `cmt_map_set_ack` width from `MaxDestRegs` to `commitWidth × MaxDestRegs`
+- Section 3.2.4: Updated description to reference `commitWidth × MaxDestRegs` vectorization
+- Section 4.3: Changed Commit `setEntry()` write ports from `MaxDestRegs` to `commitWidth × MaxDestRegs`; changed architectural map commit write ports from `MaxDestRegs` to `commitWidth × MaxDestRegs`; updated total write port formula to use `commitWidth × MaxDestRegs`; updated N-wide port budget example and concrete port counts table to include `commitWidth`
+- Section 6: Added `commitWidth` design parameter
+- Section 3 (cross-reference note): Updated from "Commit signal width discrepancy" to "Commit signal width alignment" reflecting that the block spec now uses the authoritative width
+
+#### I-2 (HIGH): Top-level spec uses `NumRegClasses` (8) where `NumRegClasses_renameable` (7) is correct
+
+**Issue:** The top-level spec's checkpoint sizing statements in §3.3.14, §3.3.22b, and §5.1 use `NumRegClasses` (= 8, including MiscRegClass) where `NumRegClasses_renameable` (= 7) is correct.
+
+**Validation:** **Validated as a top-level spec issue.** The C++ code at [rename_map.hh:171](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L171) uses `std::array<SimpleRenameMap, CCRegClass + 1> renameMaps` — only 7 maps, not 8. MiscRegClass is handled separately. This block spec already correctly uses `NumRegClasses_renameable` throughout and documents the discrepancy in its Section 3 cross-reference note. No change needed in this block spec.
+
+#### I-3 (HIGH): Top-level spec §3.3.1 table omits checkpoint signals
+
+**Issue:** The top-level spec's main Rename ↔ RenameMap interface table (§3.3.1) does not include checkpoint save/restore signals.
+
+**Validation:** **Validated as a top-level spec issue.** This block spec already documents this gap in its Section 3 cross-reference note. No change needed in this block spec.
+
+#### I-4 (MEDIUM): Top-level spec checkpoint ID width formula discrepancy
+
+**Issue:** The top-level spec §3.3.22b uses `log2(MaxCheckpoints+1)` for checkpoint ID width, while this block spec uses `log2(NumCheckpoints)`.
+
+**Validation:** **Validated as a top-level spec issue.** This block spec already documents this discrepancy in the `rmap_ckpt_id` signal description (Section 3.1.1). No change needed in this block spec.
+
+#### I-5 (MEDIUM): PyMTL3 interface definitions missing signals
+
+**Issue:** Several signals defined in this block spec are missing from PyMTL3 interface dataclasses.
+
+**Validation:** **Already addressed.** Documented in R3-4 above. No additional change needed.
+
+#### I-6 (LOW): Rename block spec uses `NumRegClasses` (8) for `rmap_free_entries` signal
+
+**Issue:** The Rename block spec §2.8 defines `rmap_free_entries[C]` with `NumRegClasses` (8 entries), while this block spec uses `NumRegClasses_renameable` (7 entries).
+
+**Validation:** **Validated as a Rename block spec issue.** This block spec correctly uses `NumRegClasses_renameable` (7) for `rmap_free_entries`. No change needed in this block spec.
+
+#### I-7 (LOW): Top-level spec checkpoint signal naming convention
+
+**Issue:** The top-level spec §3.3.22b uses `rmap_checkpoint_*`/`ack`, while this block spec uses `rmap_ckpt_*`/`done`.
+
+**Validation:** **Validated as a top-level spec issue.** This block spec already uses `rmap_ckpt_*`/`done` and documents the discrepancy in its Section 3 cross-reference note. No change needed in this block spec.

@@ -612,7 +612,7 @@ Each dispatched memory instruction gets a `MemDepEntry` that tracks its readines
 |-------|------|-------|-------------|
 | `inst` | DynInstPtr | — | Pointer to the instruction |
 | `listIt` | iterator | — | Position in per-thread `instList` |
-| `dependInsts` | array\[MemDepEntryIdx; MaxMemDependents\] | log2(MDU_EntryPoolSize) × MaxMemDependents | Fixed-size array of dependent entry indices (bounded by MaxMemDependents) |
+| `dependInsts` | array\[MemDepEntryIdx; MaxMemDependents\] | log2(MDU_EntryPoolSize) × MaxMemDependents | Fixed-size array of dependent entry indices (bounded by MaxMemDependents). `MemDepEntryIdx` is an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits). |
 | `regsReady` | bool | 1 | Register operands are available |
 | `memDeps` | int | log2(max_deps+1) | Count of unresolved memory dependencies |
 | `completed` | bool | 1 | Dead code in gem5 — never set to true or read. **Omit in hardware.** |
@@ -669,7 +669,7 @@ Separate sequence number sets for outstanding load and store barriers:
 | `loadBarrierSNs` | unordered_set\<SeqNum\> | Outstanding read barriers / HTM commands |
 | `storeBarrierSNs` | unordered_set\<SeqNum\> | Outstanding write barriers / HTM commands |
 
-**Hardware implementation:** Small CAM or register file per barrier set. Typical barrier depth is shallow (1–4 outstanding barriers). The `hasLoadBarrier()` / `hasStoreBarrier()` checks reduce to a non-empty signal on the CAM. During `insert()`, all SNs in the relevant barrier set are returned as producing stores — this requires reading all valid entries, which is a CAM multi-match operation. For hardware simplicity, the **recommended approach** is to OR-reduce barrier SNs into a single "barrier pending" flag per type and make all memory instructions of the appropriate type dependent on the oldest outstanding barrier SN only. This is conservative (instructions wait for the oldest barrier, not all barriers) but eliminates the multi-match CAM and simplifies the `insert()` path to a single SN lookup. The full multi-SN tracking can be added as an optimization if benchmarking shows the conservative approach causes excessive stall cycles.
+**Hardware implementation:** Small CAM or register file per barrier set. Typical barrier depth is shallow (1–4 outstanding barriers). The `hasLoadBarrier()` / `hasStoreBarrier()` checks reduce to a non-empty signal on the CAM. During `insert()`, all SNs in the relevant barrier set are returned as producing stores — this requires reading all valid entries, which is a CAM multi-match operation. For hardware simplicity, the **recommended approach** is to OR-reduce barrier SNs into a single "barrier pending" flag per type and make all memory instructions of the appropriate type dependent on the oldest outstanding barrier SN only. This is conservative (instructions wait for the oldest barrier, not all barriers) but eliminates the multi-match CAM and simplifies the `insert()` path to a single SN lookup. **Performance impact of the conservative approach:** When multiple barriers of the same type are outstanding, the conservative approach may cause unnecessary stall cycles because a younger barrier's dependents must also wait for the oldest barrier to complete (even though the younger barrier may be sufficient to order them). In practice, multiple outstanding barriers of the same type are rare (most ISAs serialize at barrier boundaries), so the performance impact is expected to be negligible. The full multi-SN tracking can be added as an optimization if benchmarking shows the conservative approach causes excessive stall cycles.
 
 **Source:** [mem_dep_unit.hh:L247-L250](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L247-L250)
 
@@ -824,7 +824,7 @@ All insert operations (`insert`, `insertNonSpec`, `insertBarrier`) complete in a
 - StoreSet SSIT lookup (`checkInst` or `insertStore`) — single SRAM read
 - Dependency chaining (pointer append)
 
-If the insert finds no predicted dependency and the instruction is ready to issue, a wakeup is pushed in the same cycle (available at the IQ in cycle N+1).
+If the insert finds no predicted dependency and the instruction is ready to issue, a wakeup is enqueued in `pendingWakeups` in the same cycle; it appears on `mdu_wakeup_valid` at the IQ in cycle N+1 (registered output — see Section 3.2).
 
 ```
 Cycle N:   mdu_insert_load_req asserted for load L
@@ -1010,7 +1010,7 @@ All wakeup paths have the same 2-cycle end-to-end latency due to the registered 
 | `store_set_clear_period` | unsigned | 250000 | Number of memory ops before predictor clear | [BaseO3CPU.py:L152](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L152) |
 | `MaxThreads` | unsigned | 1–4 | Number of hardware threads (SMT) | Top-level spec Section 5.7 |
 | `MDU_WakeupWidth` | unsigned | 4 | Number of wakeup ports from MDU to IQ per cycle. A wider port reduces wakeup serialization when a single store completion wakes multiple dependents. `MDU_WakeupWidth = 1` creates a bottleneck (e.g., 3 dependents + 1 regs-ready takes 4 cycles to drain). Recommended: `MDU_WakeupWidth ≥ MaxWidth` to avoid wakeup serialization becoming a bottleneck relative to dispatch width. For `MaxWidth = 4–8`, a value of 4 is a practical minimum; 8 eliminates most serialization. For SMT designs, `MDU_WakeupWidth` is shared across all threads (wakeups are not pre-allocated per thread). | — |
-| `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize) | — |
+| `MDU_EntryPoolSize` | unsigned | IQSize | Number of MemDepEntry slots (≥ IQSize). **SMT consideration:** For SMT configurations with per-thread MDU instances, the pool size per thread may need to be smaller than the total IQ size (e.g., `IQSize / MaxThreads` if IQ entries are evenly partitioned). The parameter should be set to the maximum number of memory instructions that can be in-flight per thread. | — |
 | `MaxMemDependents` | unsigned | 8 | Maximum number of dependents per producer entry in `dependInsts` array. Bounds the fixed-size dependInsts array per MemDepEntry. If exceeded, the excess dependent's `memDeps` is not incremented for that producer — the instruction issues speculatively and any violation is caught by the LSQ (see Section 4.1 overflow behavior). A value of 8 covers the vast majority of cases; `IQSize` is area-expensive (each entry needs `IQSize × log2(MDU_EntryPoolSize)` bits for the dependents array). | — |
 | `MDU_SquashWidth` | unsigned | 8 | Maximum number of entries that can be squashed per cycle. Squash operations that exceed this bandwidth complete over multiple cycles, with `mdu_squash_done` asserted upon completion. A value of `IQSize` would enable single-cycle squash but is area-expensive for large IQs; 8 entries/cycle is a practical hardware target. | — |
 | `StallTimeout` | unsigned | 64 | Maximum cycles a MemDepEntry can remain stalled (`memDeps > 0` and `regsReady == true`) before being force-woken. Provides forward progress guarantee when `MaxMemDependents` overflow causes a dropped dependency. Set to 0 to disable timeout-based recovery (rely solely on LSQ violation detection). | — |
@@ -1458,3 +1458,32 @@ This section documents each review issue, whether it was validated against the C
 | `SSITReplPolicy` parameter in Section 6 but not referenced in Section 7.2 SSIT description | Low | **Yes** — Section 6 lists `SSITReplPolicy` but Section 7.2's replacement policy description did not reference the parameter by name. | Updated Section 7.2 SSIT replacement policy to explicitly reference the `SSITReplPolicy` parameter. |
 | `SeqNumWidth` parameter missing from Section 6 Design Parameters | Medium | **Yes** — Section 7.2 discusses SeqNumWidth reduction but Section 6 did not list it as a formal parameter. | Added `SeqNumWidth` and `AddrWidth` parameters to Section 6 Design Parameters table with defaults, descriptions, and source references. |
 | `AddrWidth` parameter missing from Section 6 — affects SSIT tag width | Low | **Yes** — Section 7.2 references `AddrWidth` for tag width calculations but Section 6 did not list it. | Added `AddrWidth` parameter to Section 6 Design Parameters table. |
+
+### B.10 Round 8 Review Issues
+
+#### DS Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| GAP-1: Top-level spec Section 3.3.15 missing `mdu_squash_done` and `mdu_drain_done` signals | Medium | **Yes** — Top-level spec Section 3.3.15 (MemDepUnit → IQ interface) only lists `mdu_wakeup_valid` and `mdu_wakeup_seqnum`. The block spec Section 3.2 already flags this gap. | No block spec change needed — the block spec already documents these signals and flags the top-level spec gap. The top-level spec should be updated separately. |
+| GAP-2: Top-level spec Section 3.4.13 previously out of date | Medium | **Already addressed** — The current top-level spec Section 3.4.13 now includes all fields from the block spec's Section 4.7.1 (`mduii_is_atomic`, `mduii_is_read_barrier`, `mduii_is_write_barrier`, `mduii_is_htm_cmd`, `mduii_ready_to_issue`) and no longer has stale `mduii_eff_addr`. | No change needed. |
+| IMP-1: Section 5.3 "a wakeup is pushed in the same cycle" wording is slightly misleading — the wakeup is enqueued in `pendingWakeups` in the same cycle but appears on `mdu_wakeup_valid` in cycle N+1 (registered output) | Low | **Yes** — The text conflates "enqueued in `pendingWakeups`" (same cycle) with "appears on output" (next cycle). The timing diagram in Section 5.10 clarifies this but the inline text should be more precise. | Updated Section 5.3 to say "a wakeup is enqueued in `pendingWakeups` in the same cycle; it appears on `mdu_wakeup_valid` at the IQ in cycle N+1 (registered output — see Section 3.2)." |
+| IMP-2: Section 4.1 `dependInsts` uses `MemDepEntryIdx` type but this type is not defined | Low | **Yes** — The type width is `log2(MDU_EntryPoolSize)` bits but this is not stated in Section 4.1. | Updated Section 4.1 `dependInsts` description to explicitly define `MemDepEntryIdx` as "an index into the MemDepEntry pool (width = `log2(MDU_EntryPoolSize)` bits)". |
+| IMP-3: `MDU_EntryPoolSize` parameter default is `IQSize` — for SMT configurations with per-thread MDU instances, the pool size per thread may need to be smaller | Low | **Yes** — Each hardware thread has its own MemDepUnit instance (Section 1). The pool size should reflect per-thread capacity, not total IQ size. | Added **SMT consideration** note to Section 6 `MDU_EntryPoolSize` parameter: pool size per thread may need to be `IQSize / MaxThreads` if IQ entries are evenly partitioned. |
+
+#### GLM Review Issues
+
+| Issue | Severity | Validated | Change |
+|-------|----------|-----------|--------|
+| GAP-1: Same as DS GAP-1 | Medium | **Yes** — Same as above. | No block spec change needed. |
+| GAP-2: Top-level spec Section 3.4.13 now matches block spec | Medium | **Already addressed** — Confirmed the top-level spec now matches. | No change needed. |
+| IMP-1: Same as DS IMP-1 | Low | **Yes** — Same as above. | Updated as described in DS IMP-1. |
+| IMP-2: Same as DS IMP-2 | Low | **Yes** — Same as above. | Updated as described in DS IMP-2. |
+| IMP-3: Same as DS IMP-3 | Low | **Yes** — Same as above. | Updated as described in DS IMP-3. |
+| IMP-4: Section 4.4 barrier tracking conservative approach — no performance impact quantification | Low | **Yes** — The spec recommends OR-reducing barrier SNs into a single "barrier pending" flag but does not quantify the performance impact of the conservative approach vs. full multi-SN tracking. In C++, all barrier SNs are tracked individually (`std::unordered_set<InstSeqNum>` at [mem_dep_unit.hh:L247-L250](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L247-L250)). The conservative approach may cause extra stall cycles when multiple barriers are outstanding, but this is rare in practice. | Added **Performance impact of the conservative approach** paragraph to Section 4.4: when multiple barriers of the same type are outstanding, younger barrier dependents must wait for the oldest barrier; in practice this is rare (most ISAs serialize at barrier boundaries), so the performance impact is expected to be negligible. |
+
+#### Kimi Review Issues
+
+| Issue | Validated | Change |
+|-------|-----------|--------|
+| The Kimi review is a task definition/checklist document, not a detailed issue review. No specific issues were identified. | — | No change needed. |

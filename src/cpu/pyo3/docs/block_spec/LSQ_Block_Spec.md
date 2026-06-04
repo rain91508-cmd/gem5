@@ -77,14 +77,16 @@ the cache coherence protocol.
          │ lsq_forwarding_valid/data               │ │ (port arbitration)
          │ lsq_writeback_req_to_dcache             │ │
          │ lsq_writeback_addr/data/size            │ │
-         │ iew_has_stores_to_wb                    │ │
-         └─────────────────────────────────────────┘ │
-         ┌───────────────────────────────────────────┘
+         │ iew_has_stores_to_wb ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘ │
+         │   (routed via IEW to Commit;              │
+         │    per-thread storesToWB > 0)              │
+         └────────────────────────────────────────────┘
+         ┌───────────────────────────────────────────┐
          │  mdu_violation_valid → IEW → IQ → MemDepUnit
          │  (violation training path; IEW forwards
          │   {store, violator} pair to IQ, IQ forwards
          │   to MemDepUnit for StoreSet prediction)
-         └───────────────────────────────────────────
+         └───────────────────────────────────────────┘
 ```
 
 ---
@@ -534,6 +536,16 @@ to the destination register.
 SC stores are dispatched as stores to the SQ via `insertStore()` (same as regular
 stores) but use `insertNonSpec()` for IQ insertion, making them non-speculative
 in the issue queue. They do not participate in squash recovery.
+
+**SC lifecycle table:** The following table shows how SC stores differ from
+regular stores at each pipeline phase:
+
+| Phase | Regular Store | Store Conditional (SC) | C++ Source |
+|-------|--------------|----------------------|------------|
+| **Insert** | `insertStore()` — allocate SQ entry, set `sqIt` | `insertStore()` — **identical** to regular stores. The LSQ does not differentiate SC inserts. `insertNonSpec()` is used for IQ insertion only. | [lsq_unit.cc:317-352](../../../../src/cpu/o3/lsq_unit.cc#L317-L352) |
+| **Execute** | `executeStore()` — compute address, write data to `_data[]`. `canWB` remains `false`. | `executeStore()` — compute address, write data to `_data[]`. **Sets `canWB = true` immediately** (before commit), allowing writeback to begin without waiting for the commit signal. Increments `storesToWB`. | [lsq_unit.cc:727-733](../../../../src/cpu/o3/lsq_unit.cc#L727-L733) |
+| **Commit** | `commitStores()` — walks SQ, sets `canWB = true`, increments `storesToWB`. | `commitStores()` — SCs are **skipped** because `canWB` is already `true` (set at execute time). The `storesToWB` counter was already incremented at execute time. | [lsq_unit.cc:784-800](../../../../src/cpu/o3/lsq_unit.cc#L784-L800) |
+| **Writeback** | `writebackStores()` — build packet, send to D-cache. | `writebackStores()` — **check LL/SC reservation** via `handleLockedWrite()`. On success: proceed to D-cache. On failure: `completeStore()` called immediately, `WritebackEvent` scheduled at `curTick() + 1` with failure result. | [lsq_unit.cc:886-911](../../../../src/cpu/o3/lsq_unit.cc#L886-L911) |
 
 ### 2.8 AMO (Atomic Memory Operation)
 
@@ -2211,3 +2223,15 @@ were made.
 | Missing design parameters (`DTLB_HIT_CYCLES`, `ReqTagWidth`, `WritebackWidth`, `ResponseBufferDepth`) | GLM §8.6, Kimi §12, MM §11.4 | MEDIUM | **Yes** — The timing table in Section 4.1 references `DTLB_HIT_CYCLES` and the DTLB interface uses `ReqTagWidth`, but neither was in the design parameters table (Section 7). `WritebackWidth` and `ResponseBufferDepth` are referenced in Sections 2.17 and 8.7 respectively but were also missing from Section 7. | Added four design parameters to Section 7: `DTLB_HIT_CYCLES` (default 1), `ReqTagWidth` (default 4), `WritebackWidth` (default 1), `ResponseBufferDepth` (default `LoadPorts × DCACHE_HIT_CYCLES`). |
 | Missing squash request signals in IEW → LSQ table | DS §11.6, MM §11.4 | MEDIUM | **Yes** — The C++ `squash()` call at [lsq_unit.cc:944](../../../../src/cpu/o3/lsq_unit.cc#L944) takes `squashed_seq_num` and uses the thread's LSQUnit. The block spec's IEW → LSQ table (Section 3.1) had commit signals but not the squash request signals. | Added `lsq_squash_seqnum` and `lsq_squash_thread` signals to Section 3.1 IEW → LSQ table with C++ source references and squash semantics. |
 | Missing backward bus signals section and `iew_has_stores_to_wb` naming inconsistency | DS §11.6, GLM §8.6, MM §11.2.9 | SIGNIFICANT | **Yes** — The top-level spec defines backward bus signals (`bc_free_lq_entries`, `bc_free_sq_entries`, `bc_used_lsq`, `bc_dispatched_to_lq`, `bc_dispatched_to_sq`, `bc_ldstq_count`, `bc_iew_has_stores_to_wb`) that the block spec did not document. The `iew_has_stores_to_wb` signal was added to Section 3.2 in the third round but the backward bus view and naming convention were missing. | Added Section 3.9 "Backward Control Bus — Signals Produced by LSQ" with all 7 backward bus signals, their destinations, widths, and descriptions. Added naming note for `bc_iew_has_stores_to_wb` vs `iew_has_stores_to_wb` explaining the LSQ-internal vs backward-bus-qualified naming convention. |
+
+### 9.9 Sixth-Round Review Issues (DS, GLM, Kimi)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Block diagram does not show `iew_has_stores_to_wb` per-thread routing to Commit | DS M1, GLM M1 | MEDIUM | **Yes** — The C++ code confirms `iewStage->hasStoresToWB(tid)` is called from Commit at [commit.cc:887,1133,1189](../../../../src/cpu/o3/commit.cc#L887) via a cross-stage direct pointer call. The call chain is `IEW::hasStoresToWB()` → `LSQ::hasStoresToWB()` → `LSQUnit::hasStoresToWB()` → `storesToWB` counter ([lsq_unit.hh:359](../../../../src/cpu/o3/lsq_unit.hh#L359)). The block diagram listed `iew_has_stores_to_wb` among the LSQ→IEW response signals but did not show its routing to Commit or explain the per-thread nature of the signal. | Updated the block diagram in Section 1.2 to show `iew_has_stores_to_wb` with a dashed line and annotation indicating it is routed via IEW to Commit, with per-thread `storesToWB > 0` semantics. |
+| SC lifecycle not consolidated — behavior spread across Sections 2.7, 2.1.2, 3.1 | DS M2, GLM M2 | MEDIUM | **Yes** — The C++ code confirms SC stores are inserted identically to regular stores via `insertStore()` ([lsq_unit.cc:317-352](../../../../src/cpu/o3/lsq_unit.cc#L317-L352)), set `canWB = true` at execute time ([lsq_unit.cc:727-733](../../../../src/cpu/o3/lsq_unit.cc#L727-L733)), are skipped by `commitStores()` (since `canWB` is already true), and check the LL/SC reservation via `handleLockedWrite()` during writeback ([lsq_unit.cc:886-911](../../../../src/cpu/o3/lsq_unit.cc#L886-L911)). The spec documented these behaviors in separate sections (2.7, 2.1.2, 3.1) but lacked a consolidated SC lifecycle table. | Added "SC lifecycle table" to Section 2.7 comparing regular stores vs SC stores at each pipeline phase (Insert, Execute, Commit, Writeback) with C++ source references. |
+| 10 LSQ→IEW signals missing from top-level spec Section 3.3.8 | DS H1, GLM H1 | HIGH | **Yes** — All 10 signals (`mdu_violation_valid`, `lsq_load_retry_valid/seqnum`, `lsq_load_block_valid/seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `iew_has_stores_to_wb`, `lsq_drain_done`, `lsq_squash_complete`) map to verified `iewStage->` calls in the C++ source. The top-level spec's Section 3.3.8 omits them. | **ALREADY_ADDRESSED** — The block spec documents all 10 signals in Section 3.2 with a "⚠ Consistency Gap" note. The top-level spec should be updated separately. |
+| 4 D-Cache interface signals missing from top-level spec Section 3.3.9 | DS H2, GLM H2 | HIGH | **Yes** — `dcache_req_byte_enable`, `dcache_req_tid`, `dcache_req_retry`, and `dcache_resp_stall` are present in the block spec's Section 3.3 but missing from the top-level spec's Section 3.3.9. All map to verified C++ code paths. | **ALREADY_ADDRESSED** — The block spec documents all 4 signals in Section 3.3 with a "⚠ Consistency Gap" note. The top-level spec should be updated separately. |
+| `lsq_execute_resp_valid` timing description incomplete in top-level spec | DS H3, GLM H3 | HIGH | **Yes** — The top-level spec states "asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`" which is only correct for D-cache loads. The block spec's timing classification table (Section 3.2) correctly documents 6 timing classes. | **ALREADY_ADDRESSED** — The block spec's timing classification table in Section 3.2 is the authoritative reference per the authoritativeness note at the start of Section 3. |
+| `mdu_violation_valid` routing diagram could be more prominent | DS M3, GLM M3 | MEDIUM | **Yes** — The signal description in Section 3.2 already includes an ASCII routing diagram and states "This is a side-channel distinct from `lsq_store_violation`". | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |
+| `FORWARDING_LATENCY` default of 0 contradicts `@todo` comment | DS M4, GLM M4 | LOW | **Yes** — The gem5 source schedules forwarding at `curTick()` (0 cycles) but contains a `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) stating "1 cycle load-store forwarding latency". The spec already documents this and recommends `FORWARDING_LATENCY = 1` for `SQSize ≥ 16`. | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |

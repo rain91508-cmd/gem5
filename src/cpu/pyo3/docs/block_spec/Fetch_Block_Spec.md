@@ -281,6 +281,38 @@ outstanding, no other thread can issue a new cache request.
 > ensures that `fetchBufferSize`-aligned segments always fall within cache line
 > boundaries. A hardware implementation targeting high I-cache hit rates should
 > prefer the full cache line buffering option.
+>
+> **Concrete example (RISC-V, 64B cache line, 16B fetch buffer, 4B instSize):**
+>
+> | Parameter | Value | Computation |
+> |-----------|-------|-------------|
+> | `cacheBlkSize` | 64 B | I-cache line size |
+> | `fetchBufferSize` | 16 B | Fetch buffer segment size |
+> | `instSize` | 4 B | `decoder->moreBytesSize()` = 4 for RISC-V |
+> | `numInsts` | 4 | `fetchBufferSize / instSize` = 16/4 |
+> | Segments per cache line | 4 | `cacheBlkSize / fetchBufferSize` = 64/16 |
+> | Instructions per segment | 4 | `numInsts` = 4 |
+> | Instructions per cache line | 16 | Segments × instructions per segment |
+>
+> With segment-by-segment buffering, Fetch issues 4 I-cache requests per cache
+> line (one per 16B segment). With full-cache-line buffering, Fetch issues 1
+> request and serves all 4 segments from the 64B buffer.
+>
+> **Concrete example (x86, 64B cache line, 16B fetch buffer, 1B instSize):**
+>
+> | Parameter | Value | Computation |
+> |-----------|-------|-------------|
+> | `cacheBlkSize` | 64 B | I-cache line size |
+> | `fetchBufferSize` | 16 B | Fetch buffer segment size |
+> | `instSize` | 1 B | `decoder->moreBytesSize()` = 1 for x86 (byte granularity) |
+> | `numInsts` | 16 | `fetchBufferSize / instSize` = 16/1 |
+> | Segments per cache line | 4 | `cacheBlkSize / fetchBufferSize` = 64/16 |
+> | Byte-chunks per segment | 16 | `numInsts` = 16 |
+>
+> For x86, `instSize = 1` means each `moreBytes()` call feeds 1 byte to the
+> decoder. A variable-length x86 instruction (1–15 bytes) may require multiple
+> `moreBytes()` iterations within a single segment before `instReady()` returns
+> true. The `blkOffset` increments by 1 per byte-chunk (not per instruction).
 
 ### 2.3 ITLB Translation
 
@@ -605,6 +637,22 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
   retries in the next cycle when the queue has drained. This ensures the
   fetchQueue size invariant is never violated.
 
+- **SRAM microarchitecture**: For hardware implementation, the fetchQueue is a
+  per-thread FIFO with the following microarchitectural considerations:
+  - **Register file vs. SRAM**: For typical depths of 8–16 entries per thread,
+    a register-file implementation with head/tail pointers is appropriate
+    (low latency, simple addressing). For depths > 32 entries, SRAM with
+    read/write pointers reduces area but adds 1-cycle read latency.
+  - **Port requirements**: The fetchQueue must support simultaneous enqueue
+    (from `buildInst()` during the fetch loop) and dequeue (during the drain
+    phase at the end of `tick()`). This requires a dual-port SRAM or a
+    register file with separate read and write ports. The maximum simultaneous
+    operations per cycle are `numFetchingThreads` enqueues + `decodeWidth`
+    dequeues across all threads. For per-thread FIFOs, each thread's queue
+    needs at most 1 enqueue and 1 dequeue per cycle.
+  - **Squash clear**: The `fetchQueue[tid].clear()` on squash maps to a
+    synchronous reset of the head/tail pointers (combinational, single-cycle).
+
 - **Decode backpressure**: When Decode signals `decodeBlock[tid]` via the
   backward bus, Fetch sets `stalls[tid].decode = true` and stops draining
   that thread's queue. When `decodeUnblock[tid]` arrives, the stall is
@@ -622,7 +670,7 @@ is met:
 
 | Condition | Description |
 |-----------|-------------|
-| `numInst >= fetchWidth` | Fetch bandwidth limit reached for this cycle. **Note:** `numInst` is a global counter shared across all threads fetched in the cycle — `fetchWidth` is a total per-cycle budget, not per-thread. When `numFetchingThreads > 1`, the sum of instructions fetched across all selected threads must not exceed `fetchWidth`. |
+| `numInst >= fetchWidth` | Fetch bandwidth limit reached for this cycle. **Note:** `numInst` is a global counter shared across all threads fetched in the cycle — `fetchWidth` is a total per-cycle budget, not per-thread. When `numFetchingThreads > 1`, the sum of instructions fetched across all selected threads must not exceed `fetchWidth`. **Sequential thread interleaving:** In gem5, threads are fetched sequentially within a cycle — `fetch()` for thread 0 completes its full inner loop (up to `fetchWidth` instructions) before `fetch()` is called for thread 1 ([fetch.cc:850-854](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L850-L854)). The global `numInst` counter accumulates across these sequential calls. This means `fetchWidth` is a total budget — if thread 0 uses up the full `fetchWidth`, thread 1 gets no instructions. A hardware implementation with a single fetch datapath naturally replicates this behavior; a multi-threaded parallel datapath must enforce the global `fetchWidth` budget across all threads. |
 | `fetchQueue[tid].size() >= fetchQueueSize` | Output buffer full. |
 | `predictedBranch = true` | A predicted-taken branch was encountered (from `this_pc.branching()` or `bac->updatePC()`). |
 | `quiesce = true` | A quiesce instruction was detected; thread enters `QuiescePending`. |
@@ -1505,6 +1553,22 @@ Branch prediction interacts with fetch bandwidth in two ways:
 >   `bac->updatePC()` call sequencing within a single cycle
 > - For single-threaded or coupled-mode configurations, these parameters have
 >   no effect and can remain at 1
+>
+> **FTQ read port bandwidth implication for `maxFTPerCycle > 1`:** The current
+> FTQ interface provides a single-entry head read (`readHead()` returns one
+> `FetchTargetPtr` per call). When `maxFTPerCycle > 1`, Fetch must consume
+> multiple FTQ entries per cycle. Two hardware implementation options exist:
+>
+> | Option | Description | Tradeoff |
+> |--------|-------------|----------|
+> | **Multi-cycle FTQ access** | Pipeline `popHead()` and `readHead()` across consecutive cycles within the same `fetch()` call. After consuming the current entry, issue `popHead()` and read the new head in the next cycle. | Increases fetch pipeline depth by 1 cycle per additional FTQ entry consumed. Simpler FTQ SRAM (single read port). |
+> | **Multi-entry FTQ read port** | Provide a wider FTQ read port that returns `maxFTPerCycle` entries in parallel, matching the top-level spec's `ftq_entries[MaxWidth]` model (Section 3.1.2). | Increases FTQ SRAM port count (multi-way read). No additional pipeline depth. Higher SRAM area and power. |
+>
+> For `maxFTPerCycle = 1` (the default), neither option is needed — the
+> single-entry read is sufficient. For `maxFTPerCycle ≥ 2`, option (a) is
+> simpler but adds latency; option (b) matches the top-level spec's parallel
+> model but increases FTQ complexity. A hardware implementation should choose
+> based on the target `maxFTPerCycle` and the FTQ SRAM design.
 
 ### 2.24 Fetch Redirect: Consolidated Timeline
 
@@ -2291,7 +2355,7 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `ItlbWait` | Translation callback fires | `IcacheWaitResponse` or `IcacheWaitRetry` or `TrapPending` or `NoGoodAddr` | Depends on fault/result |
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
-| `IcacheAccessComplete` | `fetch()` called | `Running` | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **Normative requirement:** Hardware implementations MUST use a single-phase FSM update. `IcacheAccessComplete` is a transient state that automatically resolves to `Running` at the next cycle boundary. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but eliminates the two-phase update hazard and ensures a single-phase FSM update per cycle. |
+| `IcacheAccessComplete` | `fetch()` called | `Running`* | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **Normative requirement:** Hardware implementations MUST use a single-phase FSM update. `IcacheAccessComplete` is a transient state that automatically resolves to `Running` at the next cycle boundary. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but eliminates the two-phase update hazard and ensures a single-phase FSM update per cycle. **\*Visual indicator:** The `Running*` notation indicates that `IcacheAccessComplete` is a transient state — it resolves to `Running` within the same cycle (in gem5) or at the next cycle boundary (in the single-phase hardware FSM per FETCH-N1). Implementations using the single-phase FSM update should treat `IcacheAccessComplete` as a registered state that transitions to `Running` in the next cycle. |
 | `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
@@ -3239,3 +3303,138 @@ functional descriptions.
 table) as statistics-only. Updated Section 2.5 (buildInst step 7) to explain
 the `delayedCommit` interrupt-gating role and its conservative setting during
 squash recovery.
+
+### LOW FETCH-R1: `fd_insts` field list gap in top-level spec
+
+**Source:** DS review, GLM review
+
+**Issue:** The top-level spec's §3.4.1 lists only 10 of the 19 fields set by
+Fetch. The block spec correctly identifies this gap in §3.3's cross-reference
+note.
+
+**Validation:** ALREADY_ADDRESSED. The block spec Section 3.3 already documents
+this gap with a cross-reference note identifying the 9 missing fields and
+stating that the block spec is the authoritative source for the complete field
+set. All 19 fields are confirmed present in `buildInst()` at
+[fetch.cc:1005-1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005-L1055).
+This is a top-level spec issue, not a block spec issue — the block spec
+correctly identifies the gap and provides the complete field set.
+
+**Change:** No change to the block spec. The cross-reference note in Section
+3.3 already addresses this. The top-level spec should be updated to include
+all 19 fields.
+
+### LOW FETCH-R2: Fetch buffer sizing example
+
+**Source:** DS review, GLM review
+
+**Issue:** The spec correctly documents the constraint `cacheBlkSize %
+fetchBufferSize == 0` and `fetchBufferSize ≤ cacheBlkSize`, but the
+relationship between these parameters and `instSize` could benefit from a
+concrete numerical example.
+
+**Validation:** VALID. The C++ code confirms:
+- `fetchBufferSize` is set from params at [fetch.cc:130]
+- `cacheBlkSize` is set from `cpu->cacheLineSize()` at [fetch.cc:129]
+- `instSize` is `decoder->moreBytesSize()` at [fetch.cc:183]
+- `numInsts = fetchBufferSize / instSize` at [fetch.cc:1187]
+- The constraint `cacheBlkSize % fetchBufferSize == 0` at [fetch.cc:152-154]
+- No concrete numerical example existed in the spec
+
+**Change:** Added concrete numerical examples in Section 2.2 (after the
+sub-cache-line fetch buffer management HW Design Note) showing parameter
+relationships for two representative ISA configurations: RISC-V (64B cache
+line, 16B fetch buffer, 4B instSize) and x86 (64B cache line, 16B fetch
+buffer, 1B instSize), including computed `numInsts`, segments per cache line,
+and instructions per segment.
+
+### LOW FETCH-R3: FetchQueue SRAM microarchitecture
+
+**Source:** DS review, GLM review
+
+**Issue:** The spec correctly identifies the need for a per-thread FIFO buffer
+but doesn't discuss the microarchitectural implementation (SRAM vs. register
+file, read/write pointer management, multi-port requirements for simultaneous
+enqueue during fetch loop and dequeue during drain).
+
+**Validation:** VALID. The C++ code uses `std::deque<DynInstPtr>` at
+[fetch.cc:1045] with no SRAM-level guidance. The spec's Section 2.7 mentions
+"sized FIFO buffer" and "typical values: 8–16 entries per thread" but provides
+no SRAM vs. register-file guidance, port requirements, or squash-clear
+mechanism.
+
+**Change:** Added "SRAM microarchitecture" paragraph in Section 2.7 with:
+register-file vs. SRAM guidance based on depth, dual-port requirements for
+simultaneous enqueue/dequeue, maximum simultaneous operations per cycle
+(`numFetchingThreads` enqueues + `decodeWidth` dequeues), and squash-clear
+mechanism (synchronous head/tail pointer reset).
+
+### LOW FETCH-R4: Multi-thread interleaving with `numFetchingThreads > 1`
+
+**Source:** DS review, GLM review
+
+**Issue:** The spec correctly documents that `fetch()` is called
+`numFetchingThreads` times per cycle and `numInst` is a global counter, but
+the sequential interleaving of instruction extraction across threads is not
+fully detailed.
+
+**Validation:** VALID. The C++ code at [fetch.cc:850-854] confirms that
+`fetch()` is called in a sequential loop — thread 0's `fetch()` completes its
+full inner loop before thread 1's `fetch()` begins. The global `numInst`
+counter accumulates across sequential calls, making `fetchWidth` a total
+budget. The spec's Section 2.8 mentioned the global counter but did not
+explicitly state the sequential execution order.
+
+**Change:** Updated Section 2.8 (loop termination table, `numInst >=
+fetchWidth` entry) to explicitly document sequential thread interleaving:
+threads are fetched sequentially within a cycle, `fetchWidth` is a total
+budget, and if thread 0 uses the full budget, thread 1 gets no instructions.
+Added hardware implementation note about single vs. parallel datapath
+implications.
+
+### LOW FETCH-R5: FTQ bandwidth parameter interaction
+
+**Source:** DS review, GLM review
+
+**Issue:** The spec correctly documents `maxFTPerCycle` and
+`maxTakenPredPerCycle` as per-cycle limits and the single-entry FTQ read
+interface, but the interaction when `maxFTPerCycle > 1` with a single-entry
+read port is not explored.
+
+**Validation:** VALID. The C++ code confirms:
+- `ftq->readHead(tid)` returns a single `FetchTargetPtr` at [fetch.cc:1097]
+- `ftq->popHead(tid)` advances the head pointer at [fetch.cc:1340]
+- With `maxFTPerCycle > 1`, Fetch would need to `popHead()` → check response
+  → conditionally `readHead()` within the same cycle, or pipeline this across
+  cycles
+- The spec did not discuss the FTQ read port bandwidth implications
+
+**Change:** Added "FTQ read port bandwidth implication for `maxFTPerCycle > 1`"
+note in Section 2.23 documenting two hardware implementation options: (a)
+multi-cycle FTQ access (pipelining popHead and readHead across consecutive
+cycles, simpler SRAM but adds pipeline depth), and (b) multi-entry FTQ read
+port (matching the top-level spec's `ftq_entries[MaxWidth]` model, no
+additional latency but higher SRAM complexity). Noted that `maxFTPerCycle = 1`
+(the default) requires neither.
+
+### LOW FETCH-R6: FSM transition table clarity for `IcacheAccessComplete`
+
+**Source:** DS review, GLM review
+
+**Issue:** The FSM transition table's "Next State" column shows `Running` for
+the `IcacheAccessComplete` transition without indicating the transient nature
+of `IcacheAccessComplete`. The normative requirement FETCH-N1 already covers
+this well, but a visual indicator would aid readability.
+
+**Validation:** VALID. The spec already has the FETCH-N1 normative requirement
+and a thorough text explanation in Section 5.2. However, the "Next State"
+column simply shows `Running` without any visual distinction for this transient
+state, which could mislead implementers into thinking the transition is
+immediate rather than deferred to the next cycle boundary.
+
+**Change:** Updated the `IcacheAccessComplete` transition row in Section 5.2
+to use `Running*` notation (with asterisk) in the "Next State" column, and
+added a visual indicator explanation: `Running*` indicates that
+`IcacheAccessComplete` is a transient state that resolves to `Running` within
+the same cycle (in gem5) or at the next cycle boundary (in the single-phase
+hardware FSM per FETCH-N1).

@@ -732,6 +732,17 @@ register between set and evaluate).
 > does not break this path with a pipeline register. Failure to enforce this
 > constraint will cause `bc_rob_empty` to never assert, since `checkEmptyROB`
 > would be cleared before the four-way conjunction is evaluated.
+>
+> **Explicit timing constraint:** The combinational path from
+> `changedROBNumEntries[tid]` assertion through `checkEmptyROB[tid]` set to
+> `bc_rob_empty[tid]` output must meet the target clock period. Maximum
+> allowed combinational depth: 4 gate delays (2 gates for the set condition
+> AND — `changedROBNumEntries ∧ rob->isEmpty` — plus 2 gates for the four-way
+> conjunction — `checkEmptyROB ∧ rob->isEmpty ∧ ¬hasStoresToWB ∧ ¬committedStores`).
+> An explicit synthesis timing constraint should be applied:
+> `set_max_delay = clock_period / 2` on the `checkEmptyROB` → `bc_rob_empty`
+> path. This ensures the combinational pulse completes within half the clock
+> period, leaving margin for the broadcast phase and registered writes.
 
 The `committedStores[tid]` guard (condition 4) prevents a race where the ROB
 empties on the same cycle a store commits — without this guard, the `emptyROB`
@@ -1308,6 +1319,40 @@ for the `wb_rob_update_*` interface).
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | IEW → Commit | Registered (1 cycle) | Include squash-causing instruction in squash | `IEWStruct.includeSquashInst` |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | IEW → Commit | Registered (1 cycle) | Actual branch direction. Only valid for branch mispredict squash. | `IEWStruct.branchTaken` |
 
+**`iew_to_commit` pipeline register timing diagram:**
+
+```
+Cycle:          N           N+1         N+2
+                ┌───┐   ┌───┐       ┌───┐
+clk             │   │   │   │       │   │
+                └───┘   └───┘       └───┘
+
+                        ┌───┐
+IEW detects     ────────┤ S │  (branch mispredict detected;
+mispredict              └───┘   ic_squash[tid] asserted
+                                combinationally from IEW state)
+
+                        ┌───────────┐
+Forward register ──────┤  capture  ├─────  (rising edge of cycle N
+at IEW→Commit           └───────────┘     latches the ic_squash value)
+
+                                ┌───┐
+Commit samples  ───────────────┤ R │  (Commit reads the registered
+ic_squash[tid]                  └───┘   value at start of commit())
+```
+
+- **Cycle N**: IEW detects a branch mispredict and asserts `ic_squash[tid]`
+  combinationally from its internal state.
+- **Cycle N rising edge**: The forward register at the IEW→Commit boundary
+  captures `ic_squash[tid]` and all associated signals (`ic_mispredict_inst`,
+  `ic_next_pc`, `ic_squash_seqnum`, `ic_include_squash_inst`, `ic_branch_taken`).
+- **Cycle N+1 start**: Commit samples the registered values during the squash
+  check phase (Section 4.1 step 1). The `iewToCommitDelay = 1` cycle latency
+  is modeled by this pipeline register.
+
+This timing applies to all signals in the `iew_to_commit` interface — they are
+all registered at the IEW→Commit boundary with 1-cycle latency.
+
 ### 3.2 Commit ↔ ROB Interface
 
 Section 3.3.12 of the top-level spec.
@@ -1534,7 +1579,7 @@ When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Commit → IEW | Combinational | Non-speculative instruction seqNum. Triggers scheduling of non-spec instructions held in IQ. Two-condition guard: no-commits-yet AND no-stores-pending-WB. | `CommitComm.nonSpecSeqNum` at [commit.cc:1141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1141) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Commit → IEW | Combinational | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` at [commit.cc:1152](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1152) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | Strictly ordered flag | `CommitComm.strictlyOrdered` at [commit.cc:1151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1151) |
-| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. **Recommended mitigation:** Add a `rob_insert_is_serialize_after[InsertWidth]` signal from Rename to IQ (asserted at ROB insert time when the inserted instruction has `IsSerializeAfter`), allowing the IQ to hold younger instructions immediately upon dispatch. This closes the detection window at the cost of one additional signal per insert slot from Rename to IQ. The Commit-produced `bc_serialize_after_active` signal remains as the authoritative deassertion mechanism (when the `SerializeAfter` instruction commits). **Signal ownership note:** The `rob_insert_is_serialize_after` signal is produced by Rename and consumed by IQ — its definition (width, direction, protocol) belongs in the IQ block spec (Section 2.13) and Rename block spec (Section 2.7.2), not in the Commit spec. The Commit spec references it here only to document the detection-window mitigation. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2 for the full deviation rationale). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. **Cross-references:** Signal definition: this section (3.5.4). Deviation rationale: Section 7.2. IQ consumption: IQ block spec Section 2.13. Rename-side handling: Rename block spec Section 2.7.2. Top-level note: top-level spec Section 2.5. | New signal, no gem5 equivalent (see Section 7.2) |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Squash behavior**: If a `SerializeAfter` instruction at the ROB head is squashed before commitment (e.g., by an IEW-originated branch mispredict or memory violation), `bc_serialize_after_active` is deasserted because the instruction is removed from the ROB. The IQ's `rob_insert_is_serialize_after` latch must also be cleared on the same squash that removes the `SerializeAfter` instruction — this is naturally handled because the squash removes all younger instructions from the IQ. If the new ROB head after squash is subsequently another `SerializeAfter` instruction, the signal is re-asserted. This implies `bc_serialize_after_active` is a **function of the current ROB head instruction**, not a sticky latch — it reflects the serialization state of whatever instruction currently occupies the ROB head position. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. **Recommended mitigation:** Add a `rob_insert_is_serialize_after[InsertWidth]` signal from Rename to IQ (asserted at ROB insert time when the inserted instruction has `IsSerializeAfter`), allowing the IQ to hold younger instructions immediately upon dispatch. This closes the detection window at the cost of one additional signal per insert slot from Rename to IQ. The Commit-produced `bc_serialize_after_active` signal remains as the authoritative deassertion mechanism (when the `SerializeAfter` instruction commits). **Signal ownership note:** The `rob_insert_is_serialize_after` signal is produced by Rename and consumed by IQ — its definition (width, direction, protocol) belongs in the IQ block spec (Section 2.13) and Rename block spec (Section 2.7.2), not in the Commit spec. The Commit spec references it here only to document the detection-window mitigation. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2 for the full deviation rationale). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. **Cross-references:** Signal definition: this section (3.5.4). Deviation rationale: Section 7.2. IQ consumption: IQ block spec Section 2.13. Rename-side handling: Rename block spec Section 2.7.2. Top-level note: top-level spec Section 2.5. | New signal, no gem5 equivalent (see Section 7.2) |
 
 ### 3.6 Cross-Stage Input from IEW: `iew_has_stores_to_wb`
 
@@ -1675,6 +1720,53 @@ sequence, with timing phase annotations:
    where the half-cycle split is needed for timing closure. Mitigation 4
    (commit-width throttling) is a fallback for area-constrained designs that
    cannot afford the pre-compute logic or banked SRAM.
+
+   **Worked example for `commitWidth = 16`:** With 16-way commit, the
+   combinational cascade from stage 0 through stage 15 is impractical in a
+   single clock cycle without aggressive mitigation. The recommended
+   configuration uses mitigations 1+2+5+3:
+
+   1. **Eligibility pre-compute (mitigation 1):** In the previous cycle,
+      pre-compute `canCommit` and `isSquashed` for the next 16 ROB entries
+      (head_ptr + 0 through head_ptr + 15). This is a parallel SRAM read
+      with 16 entries — feasible with a 16-bank ROB SRAM (mitigation 5).
+      The eligibility result for each entry is a 2-bit signal
+      (`squashed`/`canCommit`/`neither`).
+
+   2. **Speculative head offset fast path (mitigation 2):** Pre-compute all
+      16 read addresses in parallel using a carry-save adder tree:
+      `addr[i] = head_ptr + i` for i = 0..15. The carry-save adder tree
+      has O(log2(commitWidth)) depth — approximately 4 gate levels for
+      commitWidth = 16. The ROB SRAM read addresses are available within
+      the first ~20% of the clock period.
+
+   3. **Banked ROB SRAM (mitigation 5):** Partition the ROB into 16 banks
+      with interleaved addressing (entry `j` maps to bank `j % 16`). Each
+      bank has a single read port. The 16 parallel reads complete within
+      the SRAM access time (~40% of the clock period for a typical 128-entry
+      bank).
+
+   4. **Two-phase commit (mitigation 3):** Split the commit loop across
+      two half-cycles:
+      - **Phase 1 (first half-cycle):** Read 16 ROB entries, check
+        eligibility, compute commit actions (RenameMap update data,
+        FreeList free data, ROB retire count). All combinational logic
+        resolves within the first half-cycle.
+      - **Phase 2 (second half-cycle):** Write commit results to RenameMap
+        SRAM, FreeList, and ROB head pointer. These are registered writes
+        that take effect at the next rising clock edge.
+
+   **Estimated critical path (commitWidth = 16):**
+   - Carry-save adder tree: ~4 gate delays
+   - 16-bank SRAM read: ~8 gate delays (dominated by SRAM access time)
+   - Eligibility check (parallel): ~3 gate delays
+   - Commit action computation: ~5 gate delays
+   - Total: ~20 gate delays, fitting in a single clock period with
+     two-phase splitting (phase 1: ~12 gate delays, phase 2: ~8 gate delays)
+
+   Without two-phase splitting, the single-cycle critical path (~20 gate
+   delays) may not close timing at high frequencies (>1 GHz). The
+   two-phase approach is the default for `commitWidth ≥ 16`.
 4. **[Combinational] Broadcast**: Update backward bus signals
    (`freeROBEntries`, `emptyROB`, `usedROB`, `doneSeqNum`, squash signals).
    Clear `changedROBNumEntries[tid]` after broadcasting.
@@ -2068,13 +2160,13 @@ regs). The drain proceeds as follows:
 > value depends on the specific trap handler implementation, interrupt
 > controller design, and whether the trap involves a privilege level change.
 | `iewToCommitDelay` | Cycles | 1 | Forward bus pipeline latency (IEW → Commit) | `params.iewToCommitDelay` at [commit.cc:108](file:///home/cp/gem5/src/cpu/o3/commit.cc#L108) |
-| `commitToIEWDelay` | Cycles | — | Backward bus pipeline latency (Commit → IEW) | `params.commitToIEWDelay` at [commit.cc:109](file:///home/cp/gem5/src/cpu/o3/commit.cc#L109) |
+| `commitToIEWDelay` | Cycles | — | Backward bus pipeline latency (Commit → IEW). **Note:** With this spec's combinational backward bus deviation (Section 7.6), this parameter is effectively 0 in hardware — backward bus signals are same-cycle combinational, not registered. The parameter exists only for backward compatibility with gem5 configurations where the backward bus uses a registered `TimeBuffer`. | `params.commitToIEWDelay` at [commit.cc:109](file:///home/cp/gem5/src/cpu/o3/commit.cc#L109) |
 | `renameWidth` | unsigned | — | Rename bandwidth (for getInsts in gem5; superseded in this spec) | `params.renameWidth` at [commit.cc:111](file:///home/cp/gem5/src/cpu/o3/commit.cc#L111) |
 | `renameToROBDelay` | Cycles | — | Pipeline latency for rename → ROB insertion | `params.renameToROBDelay` at [commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110) |
 | `fetchToCommitDelay` | Cycles | — | Pipeline latency for fetch → commit. Note: gem5 parameter name is `commitToFetchDelay`; the class member is `fetchToCommitDelay` ([commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110)). | `params.commitToFetchDelay` |
 | `syscallRetryLatency` | Cycles | 10000 | Latency for `SyscallRetryFault` — overrides `trapLatency` when the fault is a `SyscallRetryFault`. The much larger default reflects the OS retry interval. Checked at [commit.cc:476-477](file:///home/cp/gem5/src/cpu/o3/commit.cc#L476-L477): `std::dynamic_pointer_cast<SyscallRetryFault>(inst_fault) ? cpu->syscallRetryLatency : trapLatency`. Default from [BaseCPU.py:120](file:///home/cp/gem5/src/cpu/BaseCPU.py#L120). | `cpu->syscallRetryLatency` at [commit.cc:477](file:///home/cp/gem5/src/cpu/o3/commit.cc#L477) |
 | `numThreads` | ThreadID | 1 | Number of active hardware threads | `params.numThreads` at [commit.cc:113](file:///home/cp/gem5/src/cpu/o3/commit.cc#L113) |
-| `SquashWidth` | unsigned | 4–8 (recommended) | Number of ROB entries processed per cycle during squash walk recovery. Affects: (1) ROB walk latency after squash — `ceil(ROBSize / SquashWidth)` cycles for full walk without checkpointing; (2) `freeingInProgress` write port count — `SquashWidth × MaxDestRegs` ports; (3) RenameMap recovery bandwidth. Higher values reduce squash recovery time at the cost of wider SRAM read ports and more RenameMap setEntry ports per cycle. Recommended range: 4 for area-constrained designs, 8 for performance-oriented designs with `ROBSize ≥ 128`. Not a gem5 parameter — gem5 processes the entire ROB in one `tick()` call; `SquashWidth` is a hardware-only parameter that models the per-cycle ROB walk bandwidth. | Hardware-only parameter (no gem5 equivalent) |
+| `SquashWidth` | unsigned | `min(MaxWidth, 8)` | Number of ROB entries processed per cycle during squash walk recovery. Affects: (1) ROB walk latency after squash — `ceil(ROBSize / SquashWidth)` cycles for full walk without checkpointing; (2) `freeingInProgress` write port count — `SquashWidth × MaxDestRegs` ports; (3) RenameMap recovery bandwidth. Higher values reduce squash recovery time at the cost of wider SRAM read ports and more RenameMap setEntry ports per cycle. **Default formula:** `SquashWidth = min(MaxWidth, 8)`. This yields 4 for `MaxWidth = 4` (area-constrained) and 8 for `MaxWidth ≥ 8` (performance-oriented with `ROBSize ≥ 128`). All block specs (Commit, ROB, RenameMap, FreeList) must use the same `SquashWidth` value — a build-time parameter consistency check is recommended. Not a gem5 parameter — gem5 processes the entire ROB in one `tick()` call; `SquashWidth` is a hardware-only parameter that models the per-cycle ROB walk bandwidth. | Hardware-only parameter (no gem5 equivalent) |
 
 ---
 
@@ -3400,3 +3492,139 @@ signal path is not documented.
 > extension in Section 2.10 applies the same logic to each thread
 > independently: `bc_interrupt_pending[tid]` is gated by the global
 > `drainImminent` signal.
+
+### Sixth-Round Review Issues
+
+The following issues were identified across the DS, GLM, and Kimi reviews as
+outstanding design questions that lacked concrete resolution. They are validated
+against the C++ source and resolved with specific hardware design decisions below.
+
+#### COMMIT-O1 (MEDIUM): `SquashWidth` default value not parameterized
+
+**Issue (DS, GLM):** `SquashWidth` is listed in Section 6 as "4–8 (recommended)"
+but no single default is mandated. The Commit spec, ROB spec, and RenameMap spec
+could diverge on the assumed value for bandwidth calculations (FIP write ports,
+RenameMap recovery bandwidth).
+
+**C++ Validation:** `SquashWidth` is a hardware-only parameter — gem5 processes
+the entire ROB in one `tick()` call. There is no C++ equivalent. The concern
+about cross-spec consistency is valid — different block specs using different
+`SquashWidth` values would produce inconsistent port counts and bandwidth
+calculations.
+
+**Validated:** Yes. A concrete default formula is needed.
+
+**Resolution:** Updated Section 6 `SquashWidth` parameter to mandate
+`SquashWidth = min(MaxWidth, 8)` as the default, with a configurable override.
+Added a note that all block specs must use the same `SquashWidth` value and a
+build-time parameter consistency check is recommended.
+
+#### COMMIT-O2 (LOW): Commit loop unrolling combinatorics for `commitWidth > 8`
+
+**Issue (DS, GLM):** The five mitigation strategies in Section 4.1 are
+well-specified for `commitWidth ≤ 8`, but for very wide commits (e.g.,
+`commitWidth = 12` or `16`), no concrete worked example or timing budget
+analysis is provided. The carry-save adder tree for head offset computation
+is mentioned but not sized.
+
+**C++ Validation:** The C++ commit loop at
+[commit.cc:899-1108](file:///home/cp/gem5/src/cpu/o3/commit.cc#L899-L1108)
+is a sequential `for` loop with no timing concern (software executes in zero
+simulated time). The combinational cascade is a hardware-only concern.
+
+**Validated:** Yes. A worked example for wide commit widths is needed.
+
+**Resolution:** Added a worked example for `commitWidth = 16` to Section 4.1
+showing: (1) eligibility pre-compute with 16-bank ROB SRAM, (2) carry-save
+adder tree sizing (O(log2(commitWidth)) ≈ 4 gate levels), (3) two-phase commit
+with phase 1 (read + eligibility) and phase 2 (write commit results), and
+(4) estimated critical path of ~20 gate delays with two-phase splitting.
+Recommended two-phase commit as the default for `commitWidth ≥ 16`.
+
+#### COMMIT-O3 (LOW): `checkEmptyROB` set/evaluate path lacks explicit timing constraint
+
+**Issue (DS, GLM):** The spec notes that `checkEmptyROB` is set and evaluated
+combinationally within the same cycle and provides a synthesis constraint
+warning. However, no explicit timing assertion (e.g., `set_max_delay` or
+equivalent) is specified.
+
+**C++ Validation:** The combinational pulse at
+[commit.cc:868-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L868-L893)
+is a software artifact — the `checkEmptyROB` flag is set and cleared within
+the same function call. The timing constraint is a hardware-only concern.
+
+**Validated:** Yes. An explicit timing constraint specification is needed.
+
+**Resolution:** Added explicit timing constraint to Section 2.7 synthesis
+constraint note: maximum allowed combinational depth of 4 gate delays (2 gates
+for the set condition AND plus 2 gates for the four-way conjunction), and an
+explicit `set_max_delay = clock_period / 2` synthesis constraint on the
+`checkEmptyROB` → `bc_rob_empty` path.
+
+#### COMMIT-O4 (LOW): `bc_serialize_after_active` pending vs committed state
+
+**Issue (DS, GLM):** The spec documents the detection window gap and the
+`rob_insert_is_serialize_after` mitigation. However, the behavior when a
+`SerializeAfter` instruction is squashed before commitment is not explicitly
+modeled — the signal could be re-asserted if the next ROB head is also
+`SerializeAfter`.
+
+**C++ Validation:** In gem5, `SerializeAfter` is handled by Rename converting
+to `SerializeBefore` at [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
+The squash scenario does not arise in gem5's model. In this spec's deviation,
+`bc_serialize_after_active` is asserted when a `SerializeAfter` instruction is
+at the ROB head. If the instruction is squashed, it is removed from the ROB
+and the signal is naturally deasserted.
+
+**Validated:** Yes. The squash behavior clarification is needed for hardware
+implementations using the `bc_serialize_after_active` deviation.
+
+**Resolution:** Added "Squash behavior" note to Section 3.5.4
+`bc_serialize_after_active` signal description, clarifying that: (1) if a
+`SerializeAfter` instruction at the ROB head is squashed, the signal is
+deasserted because the instruction is removed from the ROB; (2) the IQ's
+`rob_insert_is_serialize_after` latch is naturally cleared by the same squash;
+(3) if the new ROB head is another `SerializeAfter` instruction, the signal
+is re-asserted; (4) the signal is a function of the current ROB head
+instruction, not a sticky latch.
+
+#### COMMIT-O5 (LOW): `iew_to_commit` delay assumptions vs hardware register placement
+
+**Issue (DS, GLM):** The spec assumes `iewToCommitDelay = 1` cycle (forward
+register). In hardware, this corresponds to a pipeline register placed at the
+IEW→Commit boundary. The register placement determines which cycle the
+`ic_squash` signals are sampled. A timing diagram showing the register position
+would aid hardware implementation.
+
+**C++ Validation:** The `iewToCommitDelay = 1` cycle is modeled by the
+`TimeBuffer<IEWStruct>` at [commit.cc:258-263](file:///home/cp/gem5/src/cpu/o3/commit.cc#L258-L263).
+In hardware, this corresponds to a pipeline register at the IEW→Commit
+boundary.
+
+**Validated:** Yes. A timing diagram showing the pipeline register position
+aids hardware implementation.
+
+**Resolution:** Added `iew_to_commit` pipeline register timing diagram to
+Section 3.1 showing: (1) Cycle N — IEW asserts `ic_squash[tid]` combinationally;
+(2) Cycle N rising edge — forward register captures the value; (3) Cycle N+1
+start — Commit samples the registered value during the squash check phase.
+
+#### COMMIT-M45 (MINOR): `commitToIEWDelay` parameter semantics unclear for hardware
+
+**Issue (DS, GLM observation):** The `commitToIEWDelay` parameter is listed
+without a default. Since this spec recommends combinational backward bus
+signals (Section 7.6), this parameter is effectively 0 in hardware. The spec
+should note that it exists only for backward compatibility with gem5
+configurations.
+
+**C++ Validation:** `commitToIEWDelay` at
+[commit.cc:109](file:///home/cp/gem5/src/cpu/o3/commit.cc#L109) models the
+registered backward bus latency in gem5. With the combinational backward bus
+deviation, this latency is eliminated.
+
+**Validated:** Yes. The parameter's hardware semantics should be clarified.
+
+**Resolution:** Updated Section 6 `commitToIEWDelay` parameter description to
+note that with the combinational backward bus deviation (Section 7.6), this
+parameter is effectively 0 in hardware and exists only for backward
+compatibility with gem5 configurations.

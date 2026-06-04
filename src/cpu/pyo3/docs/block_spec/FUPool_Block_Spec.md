@@ -49,7 +49,7 @@ Additionally, two **pool-level** summary arrays are maintained:
 | Array | Type | Description |
 |-------|------|-------------|
 | `maxOpLatencies[Num_OpClasses]` | `Cycles` | Maximum op latency across all FUs for each op class. Used by IQ to schedule FUCompletion events. |
-| `pipelined[Num_OpClasses]` | `bool` | `true` if **all** FUs for this op class are pipelined; `false` if **any** FU is non-pipelined. Conservative summary used by the C++ IQ to determine `fu_complete_free_fu` semantics (see Section 2.8). **Hardware improvement:** This spec uses per-FU pipelined tracking (see Section 2.4) instead of this pool-level flag for `fu_complete_free_fu` derivation, eliminating the conservative penalty for mixed pipelined/non-pipelined FU pools. The pool-level array is retained as a summary for informational purposes. |
+| `pipelined[Num_OpClasses]` | `bool` | `true` if **all** FUs for this op class are pipelined; `false` if **any** FU is non-pipelined. Conservative summary used by the C++ IQ to determine `fu_complete_free_fu` semantics (see Section 2.8). **Hardware improvement:** This spec uses per-FU pipelined tracking (see Section 2.4) instead of this pool-level flag for `fu_complete_free_fu` derivation, eliminating the conservative penalty for mixed pipelined/non-pipelined FU pools. The pool-level array is retained as a summary for informational purposes. **Note:** For op classes with no supporting FU (`capabilityList[opClass] == 0`), `pipelined[opClass]` retains its initialization value of `true` (from `pipelined.fill(true)` at [fu_pool.cc:93](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L93)). This is a do-not-care value — the `capabilityList` guard in `getUnit()` prevents any query of `pipelined[]` for unsupported op classes. |
 
 A **pool-level capability bitvector** (`capabilityList`) records which op classes have at least one FU:
 
@@ -163,7 +163,7 @@ completionSeqNum[FU_idx]  : SeqNum    // Sequence number of the instruction usin
 | N+2 | — | Counter: 0 → `fu_complete_valid` | Counter: 9 |
 | N+11 | — | — | Counter: 0 → `fu_complete_valid` |
 
-**For 1-cycle operations (`opLatency == 1`):** No completion counter is activated, and `fu_complete_valid` is **not** asserted. This matches gem5's behavior where no `FUCompletion` event is created for 1-cycle ops — the IQ places the instruction directly in `instsToExecute` in the same cycle as issue ([inst_queue.cc:937-944](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L937)). The IQ knows the operation is 1-cycle from `fu_op_latency` and handles it without waiting for a completion signal. The FU is freed via `freeUnitNextCycle()` at end-of-cycle. Although no completion counter is activated, `completionSeqNum[fu_idx]` is still set at allocation time (for squash identification, Section 3.4), and `completionPipelined[fu_idx]` is set (for consistency).
+**For 1-cycle operations (`opLatency == 1`):** No completion counter is activated, and `fu_complete_valid` is **not** asserted. This matches gem5's behavior where no `FUCompletion` event is created for 1-cycle ops — the IQ places the instruction directly in `instsToExecute` in the same cycle as issue ([inst_queue.cc:937-944](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L937)). The IQ knows the operation is 1-cycle from `fu_op_latency` and handles it without waiting for a completion signal. The FU is freed via `freeUnitNextCycle()` at end-of-cycle. Although no completion counter is activated, `completionSeqNum[fu_idx]` is still set at allocation time (for squash identification, Section 3.4), and `completionPipelined[fu_idx]` is set (for consistency). **Note:** For 1-cycle ops, `completionCounter[fu_idx]` and `completionActive[fu_idx]` are do-not-care state — they may hold stale values from prior allocations and are never referenced. The squash pseudocode (Section 3.4) correctly guards counter operations with `completionActive[fu_idx]`, so stale values do not affect correctness.
 
 **Sequence number in completion output:** The `fu_complete_inst_seqnum` signal is sourced from `completionSeqNum[fu_idx]`, which was loaded at allocation time by `getUnit(opClass, seqNum)`. This allows the IQ to identify which instruction completed without maintaining a separate FU-to-instruction mapping.
 
@@ -223,7 +223,7 @@ When `IssueWidth > 1`, multiple FUs may be issuing and completing in the same cy
 - **Multiple simultaneous completions:** Up to `numFU` counters may reach 0 in the same cycle. The completion output interface must be able to convey multiple completions per cycle (see Section 3.5 for the multi-completion output encoding).
 - **Free + re-allocate in same cycle:** A pipelined FU freed via `freeUnitNextCycle()` in cycle N is actually freed in `processFreeUnits()` at the **end** of cycle N. This means the FU is **not** available for re-allocation until cycle N+1.
 
-> **Hardware consideration — multi-issue allocation ports:** For `IssueWidth > 1`, the FUPool must support up to `IssueWidth` parallel `getUnit()` calls per cycle. This has three hardware implications: (1) **`unitBusy` write ports:** Each parallel allocation sets `unitBusy[fu_idx] ← true`, requiring `IssueWidth` write ports on the `unitBusy` register file. Since each allocation targets a different FU index (no double-allocation), there are no write conflicts. (2) **Circular queue pointer arbitration:** Two allocations for the same op class in the same cycle must not return the same FU. The second allocation must see the first's `unitBusy` update. This requires either: (a) serializing same-op-class allocations within the cycle (first allocation completes, then second starts with updated `unitBusy`), or (b) allocating from different positions in the circular queue (e.g., first from head, second from next-free after head). Option (a) adds sequential latency but is simpler; option (b) requires a multi-head circular queue. (3) **`completionSeqNum` / `completionPipelined` write ports:** Each parallel allocation writes to a different `fu_idx`, requiring `IssueWidth` write ports. No conflicts since FU indices are unique per allocation.
+> **Hardware consideration — multi-issue allocation ports:** For `IssueWidth > 1`, the FUPool must support up to `IssueWidth` parallel `getUnit()` calls per cycle. This has three hardware implications: (1) **`unitBusy` write ports:** Each parallel allocation sets `unitBusy[fu_idx] ← true`, requiring `IssueWidth` write ports on the `unitBusy` register file. Since each allocation targets a different FU index (no double-allocation), there are no write conflicts. (2) **Circular queue pointer arbitration:** Two allocations for the same op class in the same cycle must not return the same FU. The second allocation must see the first's `unitBusy` update. This requires either: (a) serializing same-op-class allocations within the cycle (first allocation completes, then second starts with updated `unitBusy`), or (b) allocating from different positions in the circular queue (e.g., first from head, second from next-free after head). Option (a) adds sequential latency but is simpler; option (b) requires a multi-head circular queue. **Timing closure note for option (a):** The serialized path latency is `2 × (circular queue read + busy-bit check + busy-bit set + queue pointer advance)`. If the single-allocation combinational path is already near the cycle limit, doubling it for `IssueWidth = 2` may not close timing. In this case, the free-list bitmap approach (O(log `numFU`) via priority encoder) should be adopted as the default, avoiding the sequential dependency at the cost of area. (3) **`completionSeqNum` / `completionPipelined` write ports:** Each parallel allocation writes to a different `fu_idx`, requiring `IssueWidth` write ports. No conflicts since FU indices are unique per allocation.
 
 ### 2.8 `FUCompletion::freeFU` Flag Semantics
 
@@ -361,7 +361,7 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 | `fu_op_latency` | `LatencyWidth` | FUPool → IQ | Combinational | Operation latency for the allocated FU's op class (`maxOpLatencies[opClass]`). Valid when allocation succeeds. |
 | `fu_alloc_fu_pipelined` | 1 | FUPool → IQ | Combinational | Per-FU pipelined flag for the allocated FU (`capabilityMatrix[fu_idx][opClass].pipelined`). Valid when allocation succeeds. The IQ uses this flag to determine whether to free the FU at issue time (pipelined) or at completion time (non-pipelined) — see Section 2.8. This is a per-FU flag, not the pool-level `pipelined[opClass]` summary, allowing correct treatment of pipelined FUs in mixed pools (see Section 2.4). |
 
-> **Design consideration — per-FU latency reporting:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. An optional `fu_actual_latency` signal could report the per-FU, per-opClass latency from `capabilityMatrix[fu_idx][opClass].opLatency` at allocation time, allowing the IQ to schedule more accurately. This is not included in the current interface because the IQ uses `maxOpLatencies` for its `FUCompletion` event scheduling in gem5, and the FUPool internally uses the per-FU latency for its completion counter (see Section 7.6). Adding this signal would be a low-risk enhancement for implementations that can benefit from tighter scheduling.
+> **Design consideration — per-FU latency reporting:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. An optional `fu_actual_latency` signal could report the per-FU, per-opClass latency from `capabilityMatrix[fu_idx][opClass].opLatency` at allocation time, allowing the IQ to schedule more accurately. This is not included in the current interface because the IQ uses `maxOpLatencies` for its `FUCompletion` event scheduling in gem5, and the FUPool internally uses the per-FU latency for its completion counter (see Section 7.6). **Recommendation:** Adding `fu_actual_latency` is recommended for implementations that can benefit from tighter IQ scheduling (e.g., earlier wakeup of dependent instructions). The signal width is `LatencyWidth` and it is valid when allocation succeeds, replacing or supplementing `fu_op_latency`. For implementations that can tolerate the conservative scheduling (relying on `fu_complete_valid` as the authoritative signal, per Section 2.5), the current approach is sufficient.
 
 **Response encoding (mutually exclusive conditions):**
 
@@ -380,11 +380,10 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `fu_free_req_valid` | 1 | IQ → FUPool | Combinational | Request FU release |
+| `fu_free_req_valid` | 1 | IQ → FUPool | Combinational | Request FU release. All frees are deferred to end-of-cycle via `processFreeUnits()` — the FU remains visible as busy until the next cycle (see Section 2.3 same-cycle visibility rule). Non-pipelined FU frees are handled internally by the FUPool upon completion (indicated by `fu_complete_free_fu = 1`, see Section 2.8 and Section 3.5), not via this signal. |
 | `fu_free_fu_idx` | `FUIdxWidth` | IQ → FUPool | Combinational | Index of FU to free |
-| `fu_free_next_cycle` | 1 | IQ → FUPool | Combinational | Always `1` — frees at end of current cycle. All frees are deferred to end-of-cycle via `processFreeUnits()`. Non-pipelined FU frees are handled internally by the FUPool upon completion (indicated by `fu_complete_free_fu = 1`, see Section 2.8 and Section 3.5), not via this signal. |
 
-> **Design note on `fu_free_next_cycle` — recommended for removal:** This signal is always `1`, making it functionally redundant. The deferred-free behavior should be an implicit design invariant: all IQ-requested FU frees are deferred to end-of-cycle by default. Removing this signal simplifies the interface with no functional change — the FUPool assumes all `fu_free_req_valid` requests are deferred-free, and the `freeUnitNextCycle()` semantics become implicit. It is retained here for consistency with the top-level spec (Section 3.3.7) but should be removed in a future revision.
+> **Design note on `fu_free_next_cycle` removal:** The `fu_free_next_cycle` signal was previously present in this interface but has been removed because it was always `1` — all IQ-requested FU frees are deferred to end-of-cycle by default, matching gem5's `freeUnitNextCycle()` behavior at [fu_pool.cc:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L193). The deferred-free behavior is now an implicit design invariant of this interface: all `fu_free_req_valid` requests are processed at end-of-cycle. The top-level spec (Section 3.3.7) has been updated to remove this signal for consistency.
 
 **When the IQ issues `fu_free_req_valid`:**
 
@@ -540,7 +539,7 @@ The PyMTL3 interface definition file ([`iq_fu_pool_ifc.py`](../../pymtl3/o3/inte
 |-------------|-------------|----------------------------|--------|
 | `fu_alloc_no_need` present in `FUPoolToIQResp` | Line 57 | Removed — `NoNeedFU` is IQ-determined (Section 2.6, Section 7.4) | Stale signal; IQ should not expect this from FUPool |
 | `fu_op_pipelined` naming | Line 61 | Renamed to `fu_alloc_fu_pipelined` (per-FU flag, Section 3.2) | Naming inconsistency; semantics changed from pool-level to per-FU |
-| `fu_free_next_cycle` present in `IQFUPoolReq` | Line 29 | Recommended for removal — always `1` (Section 3.3) | Redundant signal; deferred-free should be implicit |
+| `fu_free_next_cycle` present in `IQFUPoolReq` | Line 29 | Removed from block spec — was always `1`, deferred-free is now an implicit invariant (Section 3.3) | Redundant signal; PyMTL3 model should be updated to remove it |
 | `fu_alloc_inst_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool input (Section 3.1) | FUPool cannot track completion seqnums or perform squash matching |
 | `fu_squash_valid` / `fu_squash_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool inputs (Section 3.4) | FUPool cannot perform eager-free squash |
 | `OpClassWidth = 5` in `params.py` | params.py line 26 | `OpClassWidth = ceil(log2(Num_OpClasses)) = 7` bits for ~80 ARM op classes (Section 6) | 5 bits can only encode 32 op classes; op classes ≥ 32 would cause `NoCapableFU` errors |
@@ -703,9 +702,11 @@ unitsToBeFreed : FIFO of unsigned<FUIdxWidth>, depth numFU
     unitBusy[fu_idx] (Section 2.3), preventing duplicate entries for the
     same FU. Since there are numFU FUs total, the FIFO depth of numFU is
     sufficient for the worst case where all FUs are freed in the same cycle.
-    Hardware implementation: use FIFO order for deterministic freeing (gem5 uses
-    LIFO back()/pop_back() but order is functionally irrelevant since all entries
-    are freed unconditionally; see Section 7.3)
+    Hardware implementation: use FIFO order for deterministic freeing. C++ uses
+    LIFO (back()/pop_back() at [fu_pool.cc:202-204](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L204))
+    for O(1) vector removal simplicity — the order is semantically irrelevant
+    since all entries are freed unconditionally. Hardware uses FIFO for
+    deterministic, predictable freeing order; see Section 7.3)
 ```
 
 ### 5.4 Pool-Level Summary Arrays
@@ -784,6 +785,8 @@ completionPipelined[0..numFU-1] : bool
 | `completionPipelined` | Register file | `numFU` | 1 | `numFU` (completion output for `fu_complete_free_fu`) | `IssueWidth` (set at issue) + `numFU` (clear at completion) + `numFU` (clear on squash) |
 
 > **Write port note:** The write port counts for `unitBusy`, `completionActive`, `completionCounter`, and `completionPipelined` include `numFU` ports for squash and `numFU` ports for end-of-cycle free/completion clears. These are worst-case counts — in practice, squash writes are gated by `fu_squash_valid` (they do not fire unless a squash is asserted), and end-of-cycle free writes only touch FUs whose `unitBusy` is `true`. A real implementation would time-multiplex the squash and free paths rather than providing `IssueWidth + 2 × numFU` independent write ports. The squash and free writes are also idempotent with each other in the same cycle (both clear `unitBusy`), so there is no write conflict.
+
+> **Recommended write port budget:** For a practical implementation, the following port budget is recommended: (1) **1 write port for allocation**, time-multiplexed across `IssueWidth` allocation requests (each allocation targets a different FU index, so no write conflict — the multiplexing adds at most 1 cycle of issue latency for the second same-op-class allocation in a cycle, which can be avoided by the free-list bitmap approach, see Section 2.2). (2) **1 write port for end-of-cycle free and squash**, shared between `processFreeUnits()` and eager-free squash, with squash having priority. Since squash and free both clear `unitBusy` (idempotent), sharing a single port is safe — squash writes take priority, and any free writes for the same FU are redundant. This reduces the total write ports from `IssueWidth + 2 × numFU` to `2` per register file, at the cost of serializing squash and free operations within the end-of-cycle phase.
 
 ---
 
@@ -1406,3 +1409,68 @@ This section documents each review issue, its validation against the C++ O3 sour
 **Changes made:**
 - Section 3.6: Added `fuPool->size()`, `fuPool->dump()`, and `funcUnits[]` vector entries to the gem5 function call mapping.
 - Section 3.7: Added "PyMTL3 Interface Definition Discrepancies" subsection documenting six known discrepancies between the block spec and the PyMTL3 interface/parameter files.
+
+### DS/GLM R1 (LOW): `pipelined[opClass]` do-not-care for unsupported opClasses
+
+**Issue:** `pipelined[opClass]` is initialized to `true` via `pipelined.fill(true)` at [fu_pool.cc:93](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L93) and only set to `false` on first non-pipelined FU at [fu_pool.cc:127-128](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L127). If no FU supports a given opClass, `pipelined[opClass]` remains `true` (its initialization value), which is semantically misleading — an unsupported opClass has no pipelining property. The `capabilityList` guard in `getUnit()` at [fu_pool.cc:169](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L169) prevents any query of `pipelined[]` for unsupported opClasses, so this is functionally benign.
+
+**Validation:** VALIDATED. C++ confirms the initialization and guard behavior.
+
+**Changes made:**
+- Section 2.1: Added note to `pipelined[]` table entry that for unsupported opClasses, `pipelined[opClass]` retains its initialization value of `true` and is a do-not-care value.
+
+### DS/GLM R2 (MEDIUM): Multi-allocation port arbitration timing not quantified
+
+**Issue:** For `IssueWidth > 1`, the spec recommends serializing same-opClass allocations within the cycle (option a in Section 2.7). The timing closure impact of this serialization is not discussed — if the single-allocation combinational path is already near the cycle limit, doubling it may not close timing.
+
+**Validation:** VALIDATED. C++ calls `getUnit()` sequentially in a loop at [inst_queue.cc:920](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L920) with no parallel allocation. In hardware, the serialized path latency is `2 × (circular queue read + busy-bit check + busy-bit set + queue pointer advance)` for `IssueWidth = 2`.
+
+**Changes made:**
+- Section 2.7: Added "Timing closure note for option (a)" to the hardware consideration note, quantifying the serialized path latency and recommending the free-list bitmap approach as the default when serialization does not close timing.
+
+### DS/GLM R3 (LOW): LIFO→FIFO transition rationale for `unitsToBeFreed`
+
+**Issue:** The spec changes C++'s LIFO `unitsToBeFreed` drainage (`back()`/`pop_back()` at [fu_pool.cc:202-204](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L204)) to FIFO in hardware without explaining the rationale.
+
+**Validation:** VALIDATED. C++ uses LIFO for O(1) vector removal simplicity — the order is semantically irrelevant since all entries are freed unconditionally. Hardware uses FIFO for deterministic, predictable freeing order.
+
+**Changes made:**
+- Section 5.3: Expanded the `unitsToBeFreed` FIFO description to include the C++ LIFO rationale (O(1) vector removal) and the hardware FIFO rationale (deterministic, predictable freeing order).
+
+### DS/GLM R4 (LOW): Completion counter state for 1-cycle ops is do-not-care
+
+**Issue:** For 1-cycle ops, `completionCounter[fu_idx]` and `completionActive[fu_idx]` are left in an undefined state (may hold stale values from prior allocations). The squash pseudocode correctly guards with `completionActive[fu_idx]`, so this is functionally safe, but the spec should be explicit.
+
+**Validation:** VALIDATED. C++ confirms no `FUCompletion` event is created for 1-cycle ops at [inst_queue.cc:937-944](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L937). The completion counter and active flag are not set for 1-cycle ops, leaving stale values.
+
+**Changes made:**
+- Section 2.5: Added note that `completionCounter[fu_idx]` and `completionActive[fu_idx]` are do-not-care state for 1-cycle ops, with explanation that stale values are never referenced and the squash pseudocode correctly guards with `completionActive[fu_idx]`.
+
+### DS/GLM R5 (LOW): `fu_op_latency` asymmetry with per-FU completion counter
+
+**Issue:** `fu_op_latency` reports pool-level `maxOpLatencies[opClass]` but the FUPool's internal completion counter uses per-FU latency. The IQ must use `fu_complete_valid` as the authoritative signal. The optional `fu_actual_latency` signal should be elevated to a stronger recommendation.
+
+**Validation:** VALIDATED. C++ `getOpLatency()` returns `maxOpLatencies[capability]` at [fu_pool.hh:193-195](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193). The hardware FUPool uses per-FU latency for its completion counter (Section 7.6). The asymmetry is functionally correct but could confuse implementers.
+
+**Changes made:**
+- Section 3.2: Strengthened the `fu_actual_latency` design consideration from "low-risk enhancement" to an explicit recommendation for implementations that benefit from tighter IQ scheduling, with guidance on when the current approach is sufficient.
+
+### DS/GLM R6 (MEDIUM): `fu_free_next_cycle` signal removed
+
+**Issue:** The `fu_free_next_cycle` signal was always `1`, making it functionally redundant. Both the block spec and top-level spec recommended removal. The deferred-free behavior should be an implicit design invariant.
+
+**Validation:** VALIDATED. C++ `freeUnitNextCycle()` at [fu_pool.cc:193-197](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L193) always defers to end-of-cycle — there is no "free immediately" option.
+
+**Changes made:**
+- Section 3.3: Removed `fu_free_next_cycle` from the interface table. Updated `fu_free_req_valid` description to include the deferred-free invariant. Added design note documenting the removal and rationale.
+- Section 3.7: Updated PyMTL3 discrepancy entry for `fu_free_next_cycle` to reflect removal from block spec.
+- Top-level spec Section 3.3.7: Removed `fu_free_next_cycle` from the IQ→FUPool request signal table. Added note documenting the removal.
+
+### DS/GLM R8 (LOW): `unitBusy` write port budget recommendation
+
+**Issue:** The Section 5.6 state summary table lists `IssueWidth + numFU + numFU` write ports for `unitBusy`, which is infeasible at large `numFU`. The spec notes this is worst-case but does not provide concrete guidance.
+
+**Validation:** VALIDATED. The worst-case write port count is clearly infeasible for practical implementations. A recommended port budget with time-multiplexing strategy would guide implementers.
+
+**Changes made:**
+- Section 5.6: Added "Recommended write port budget" note after the write port note, recommending 1 port for allocation (time-multiplexed across `IssueWidth`) and 1 port for end-of-cycle free/squash (shared with squash priority), reducing total write ports from `IssueWidth + 2 × numFU` to 2 per register file.

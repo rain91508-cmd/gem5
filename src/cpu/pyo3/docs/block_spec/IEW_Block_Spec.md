@@ -662,7 +662,8 @@ worst-case writeback latency for older instructions, but this is not modeled
 in gem5.
 
 > **Minimum writeback arbitration policy for HW:** A hardware implementation
-> must define an explicit writeback arbitration policy. **FIFO (issue-order)**
+> must define an explicit writeback arbitration policy via the
+> `WritebackArbitrationPolicy` design parameter (Section 6). **FIFO (issue-order)**
 > is the minimum requirement, matching gem5's behavior. **Age-based (oldest
 > seqNum first)** is recommended for performance, as it reduces worst-case
 > writeback latency for older instructions that may be on the critical path.
@@ -1783,6 +1784,22 @@ are defined in the LSQ and top-level specs.
 | `wb_sb_set_phys_reg` | PhysRegIdWidth | Writeback cycle (combinational) | Physical register to set ready |
 | `wb_sb_set_pinned_writes_remaining` | log2(MaxPinnedWrites+1) | Writeback cycle (combinational) | Remaining pinned writes for the destination register after this writeback completes. Used by the Scoreboard to track when all pinned writes have completed and the register can be marked as ready. When `wb_sb_set_pinned_writes_remaining > 0`, the Scoreboard keeps the register in the "busy" state and decrements the counter; when it reaches 0, the register is marked ready. This is an alternative to the IEW-internal pinned-writes tracking described in Section 2.4 — the two approaches are functionally equivalent. The interface definition file `wb_scoreboard_ifc.py` uses this signal; the spec's Section 2.4.4 describes the IEW-internal approach where the check `pinnedWritesToComplete == 0` is performed before asserting `wb_sb_set_req_valid`. A hardware implementation may choose either approach. |
 
+> **Recommended approach for hardware:** The **IEW-internal tracking** approach
+> (check `pinnedWritesToComplete == 0` before asserting `wb_sb_set_req_valid`)
+> is recommended for simplicity and consistency with gem5's behavior. The
+> pinned-write counter is decremented in `wakeDependents()`
+> ([inst_queue.cc:1127](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1127)),
+> which is called by the IQ/IEW — not by the Scoreboard. Keeping the counter
+> in the IEW writeback logic avoids the need for the Scoreboard to maintain
+> per-register pinned-write state and simplifies the Scoreboard to a simple
+> ready/busy bit array. If the `wb_sb_set_pinned_writes_remaining` signal is
+> used instead, the Scoreboard must implement per-register counters and
+> decrement logic, adding area and complexity to a structure that is otherwise
+> a simple bit vector. The IEW-internal approach is also more natural for
+> hardware: the writeback stage already has access to the instruction's
+> destination register metadata and can perform the check locally before
+> asserting the Scoreboard write.
+
 **Scoreboard write port arbitration priority** (Section 3.3.10):
 1. **Rename squash recovery `setReg`** (highest) — restores correct architectural state
 2. **Rename `unsetReg`** — marks destination register as busy at allocation
@@ -2084,6 +2101,28 @@ interacts with synchronous IEW state:
    async events, preventing unbounded writeback pipeline register writes
    outside of Phase 4.
 
+6. **Async writeback arbitration mechanism:** When multiple D-cache responses
+   arrive in the same cycle (e.g., two loads completing simultaneously), the
+   `LdWritebackEvent` callbacks fire sequentially within that cycle. Each
+   callback calls `instToCommit()`, which increments `wbNumInst` for each
+   instruction placed into the writeback pipeline register. In gem5, the
+   ordering of these callbacks is determined by the event scheduling order
+   (FIFO by D-cache response arrival). For hardware, the arbitration policy
+   is governed by `WritebackArbitrationPolicy` (Section 6):
+   - **`fifo`**: D-cache responses are processed in arrival order (matches
+     gem5 behavior). Each response port is serviced in a fixed priority
+     order (e.g., port 0 first, then port 1).
+   - **`oldest_first`**: Among D-cache responses arriving in the same cycle,
+     the one with the oldest seqNum is processed first. This requires a
+     seqNum comparator across all active D-cache response ports, adding
+     area but reducing worst-case writeback latency for older instructions.
+   The `instToCommit()` slot allocation must be **atomic** across all async
+   events firing in the same cycle — once an async writeback claims a slot,
+   no other async writeback may claim the same slot. This is naturally
+   guaranteed by the sequential callback model in gem5; a hardware
+   implementation must ensure mutual exclusion on the `wbNumInst` counter
+   (e.g., via a priority arbiter that grants one async writeback at a time).
+
 #### 4.6.6 Interface Handshake Requirements
 
 All request-response interfaces must follow a valid/ack handshake protocol:
@@ -2277,6 +2316,7 @@ stores cannot be written back while another store is in flight.
 | `wbWidth` | runtime | — | Maximum instructions written back per cycle |
 | `StoreWritebackWidth` | design | 1 (minimum under TSO) | Maximum stores written back to D-cache per cycle. In gem5, `writebackStores()` is unbounded; hardware requires a fixed limit. Under TSO, `storeInFlight` constrains this to 1. |
 | `PendingWBQueueDepth` | design | `wbWidth * 2` (recommended) | Depth of the bounded pending writeback queue. When the writeback pipeline register is full (all `wbWidth` slots occupied across `wbCycle` entries), excess instructions are buffered in this queue. If the queue is also full, execute stalls. In gem5, the `TimeBuffer<IEWStruct>` serves this role with depth `iewToCommitDelay + 1` (default 2), but hardware should use a dedicated queue with an explicit depth bound to prevent unbounded `wbCycle` growth (Section 2.4.3). |
+| `WritebackArbitrationPolicy` | design | `oldest_first` | Writeback arbitration policy when multiple instructions compete for writeback bandwidth. `fifo` = FIFO order (matches gem5 behavior — first instruction to call `instToCommit()` gets the first slot); `oldest_first` = age-based arbitration (oldest seqNum first, recommended for hardware — reduces worst-case writeback latency for critical-path instructions). Any policy that can cause indefinite starvation of an instruction is unacceptable. See Section 2.4.3 for the writeback arbitration analysis. |
 | `MaxAsyncWritebacksPerCycle` | design | 1 (or equal to D-cache response ports) | Maximum number of asynchronous load writebacks (`LdWritebackEvent`) that can fire in the same cycle. Bounds the `instToCommit()` slot consumption by async events outside of Phase 4 (Section 4.6.5). Excess D-cache responses are serialized across consecutive cycles. |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
 | `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
@@ -2548,3 +2588,11 @@ This section documents the review issues that were validated against the C++ sou
 | **GLM-7.20**: `sortInsts()` debug-only assertion precondition. | **Validated.** Same as DS-9.7. | Addressed by the same **`sortInsts()` precondition** note added to Section 3.1. |
 | **Missing `RF_READ_LATENCY` parameter**: Referenced in Section 3.10 timing column but not defined in Section 6. | **Validated.** The PhysRegFile interface (Section 3.10) references `RF_READ_LATENCY` but the Design Parameters table (Section 6) did not include it. | Added `RF_READ_LATENCY` parameter to Section 6 with description. |
 | **Missing `MaxMiscRegs` parameter**: Referenced in Section 3.11 `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` but not defined in Section 6. | **Validated.** The WB→ROB interface (Section 3.11) uses `MaxMiscRegs` in signal widths but the Design Parameters table (Section 6) did not include it. | Added `MaxMiscRegs` parameter to Section 6 with description. |
+
+### Round 6 Review Issues (DS/GLM/Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **IEW-M1** (DS/GLM): Writeback arbitration policy not specified for hardware — spec documents FIFO and age-based options but lacks an explicit design parameter. | **Validated.** The C++ code at iew.cc:593-618 (`instToCommit()`) assigns writeback slots in FIFO order with no age-based arbitration. The spec documented the options but did not provide a concrete design parameter for hardware implementers to select a policy. | Added `WritebackArbitrationPolicy` design parameter to Section 6 with `fifo` and `oldest_first` options. Updated Section 2.4.3 to reference the new parameter. |
+| **IEW-M2** (DS/GLM): Async writeback port contention resolution not detailed — spec mentions atomicity but doesn't specify the arbitration mechanism for simultaneous D-cache responses. | **Validated.** In gem5, `LdWritebackEvent` callbacks fire sequentially (FIFO by event scheduling order), naturally providing mutual exclusion on `wbNumInst`. Hardware needs an explicit arbitration mechanism since async events may arrive simultaneously on multiple D-cache response ports. | Added **async writeback arbitration mechanism** (item 6) to Section 4.6.5, specifying `fifo` and `oldest_first` arbitration policies governed by `WritebackArbitrationPolicy`, and the requirement for mutual exclusion on `wbNumInst`. |
+| **IEW-L2** (DS/GLM): `wb_sb_set_pinned_writes_remaining` approach selection — spec documents both IEW-internal and Scoreboard-internal approaches but doesn't recommend one. | **Validated.** The C++ code at iew.cc:1409-1417 shows the IEW writeback logic checks `getNumPinnedWritesToComplete() == 0` before calling `scoreboard->setReg()`. The pinned-write counter is decremented in `wakeDependents()` at inst_queue.cc:1127, which is called by the IQ/IEW — not the Scoreboard. The IEW-internal approach is simpler and more natural for hardware. | Added **recommended approach for hardware** blockquote to Section 3.9, recommending IEW-internal tracking for simplicity and consistency with gem5's behavior, with rationale. |

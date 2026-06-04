@@ -19,7 +19,10 @@ Thread isolation is provided entirely by the per-thread rename maps, which
 ensure that each thread's architected registers map to disjoint physical
 register IDs. In gem5, this is reflected by the single shared `regFile`
 instance ([cpu.hh:436](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L436)) accessed
-by all threads via their respective rename maps.
+by all threads via their respective rename maps. Because the SRAM arrays are
+shared with no thread-ID tagging, a multi-beat transfer initiated by one
+thread locks the sub-file port for **all** threads (see Section 4.5 for SMT
+interaction with multi-beat port locking).
 
 In gem5, the PhysRegFile is implemented in
 [regfile.hh](file:///home/cp/gem5/src/cpu/o3/regfile.hh) and
@@ -210,7 +213,8 @@ For the hardware implementation of misc register data storage, see
 Section 5.3 (CSR Register File) and Section 8.1 (gem5 deviation). For the
 top-level spec's description of the CSR file and its interface, see top-level
 spec Section 2.15 (PhysRegFile overview) and Section 3.3.25 (Commit ↔
-ThreadContext CSR File interface).
+ThreadContext CSR File interface — marked OUT OF SCOPE in the top-level spec
+but defining the CSR write/read signal requirements).
 
 ### 2.5 Register File Initialization
 
@@ -397,6 +401,14 @@ begins. The recommended handshake protocol is:
    the PhysRegFile (data) and the Scoreboard (readiness bits) via the normal
    writeback path.
 
+**Note on `rf_reset_done` / `sb_reset_done`:** These are
+implementation-internal control signals used for cross-block reset
+coordination between the PhysRegFile and the Scoreboard. They are not part
+of the formal block interface (Section 3) — they are consumed by the CPU's
+global reset control logic. An implementation may use these signals, a
+counter-based state machine, or any equivalent mechanism to track reset
+completion.
+
 ---
 
 The PhysRegFile has two external interface groups, as defined in the top-level
@@ -418,6 +430,11 @@ top-level spec Section 5.7 should be updated to reflect the range "0, 1, or 2"
 in a future update. Additionally, the top-level spec Section 5.7 is missing
 `RF_WRITE_LATENCY` (0 or 1; see Section 4.2) and `rf_wide_endian` (default
 `Little`; see Section 2.3) parameters that are defined in this block spec.
+
+**BIST interface:** The PhysRegFile also provides a BIST interface for
+manufacturing test of its SRAM arrays. BIST interface signals are defined in
+Section 9.3 (not repeated here). During BIST mode, all functional interface
+signals are ignored.
 
 ### 3.1 Execute → PhysRegFile (Read Request)
 
@@ -1740,6 +1757,9 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `RF_RESET_BANDWIDTH` | Number of register entries zeroed per cycle during reset sweep | `WritebackWidth` | Default: `WritebackWidth` (one writeback slot's worth of sweep bandwidth per cycle); worst-case reset latency: `ceil(NumPhysRegs / RF_RESET_BANDWIDTH)` cycles (see Section 2.6) |
 | `MaxThreads` | Number of hardware threads sharing the PhysRegFile | 1–8 | Top-level spec; determines `rf_thread_reset_valid[tid]` width (`MaxThreads` bits) |
 | `rf_wide_endian` | Byte ordering for multi-beat wide register transfers | `Little` | Default: `Little`; set to `Big` for big-endian ISAs (see Section 2.3) |
+| `RF_BACKPRESSURE_MODE` | Read backpressure granularity | `SINGLE_BIT` | `SINGLE_BIT` (default) or `PER_CLASS`; see Section 3.1 for trade-offs |
+| `WideReadLatency` | Total read latency for wide registers in `MULTI_BEAT` mode | `RF_READ_LATENCY + WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
+| `WideWriteLatency` | Total write latency for wide registers in `MULTI_BEAT` mode | `WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
 
 ### 7.1 Hardware Resource Usage Estimates
 
@@ -1843,12 +1863,16 @@ demand from `(class, index)` via a small per-class offset lookup table.
 
 **gem5 behavior:** `setReg(PhysRegIdPtr, RegVal)` silently ignores writes
 to `InvalidRegClass`
-([regfile.hh:269-270](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L269-270));
+([regfile.hh:269-270](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L269-L270));
 however, the `setReg(PhysRegIdPtr, const void*)` overload does **not**
-handle `InvalidRegClass` and would panic if called with that class.
-A hardware implementation should gate `rf_write_req_valid` at the source
-(writeback stage) so that invalid-class writes are never asserted, rather
-than relying on a no-op path inside the PhysRegFile.
+handle `InvalidRegClass` and would panic if called with that class
+([regfile.hh:330-331](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L330-L331):
+the `default` case hits `panic("Unrecognized register class type %d.", type)`).
+This asymmetry in gem5 means that both scalar and wide write paths must be
+protected at the source. A hardware implementation should gate
+`rf_write_req_valid` at the source (writeback stage) so that invalid-class
+writes are never asserted, rather than relying on a no-op path inside the
+PhysRegFile.
 
 **Interface-level behavior for InvalidRegClass:**
 
@@ -2024,7 +2048,7 @@ signal interface, providing a direct translation reference for implementers:
 - Top-level spec Section 2.1: Block hierarchy (PhysRegFile position in pipeline)
 - Top-level spec Section 2.15: PhysRegFile overview
 - Top-level spec Section 3.3.11: IEW/Execute → PhysRegFile interface
-- Top-level spec Section 3.3.25: Commit ↔ ThreadContext (CSR File) interface
+- Top-level spec Section 3.3.25: Commit ↔ ThreadContext (CSR File) interface (OUT OF SCOPE)
 - Top-level spec Section 3.4.17: PhysRegIdWidth compound type expansion
 - Top-level spec Section 5.4: Register file port arbitration
 - Top-level spec Section 5.7: Design parameter summary
@@ -2866,3 +2890,122 @@ PhysRegFile's behavior; the hardware signals are derived from them.
 **Change:** Added Section 9.5 (Function-to-Signal Mapping) with a table
 mapping each gem5 C++ method to its corresponding hardware signal
 interface and spec section.
+
+### Round 6 Review Issues (DS / GLM / Kimi)
+
+#### PRF-R6-M1 (MINOR): rf_reset_done / sb_reset_done not in interface tables
+
+**Issue:** (DS PRF-REV-M1, GLM GLM-PRF-M1) Section 2.6 describes a
+cross-block reset coordination handshake using `rf_reset_done` and
+`sb_reset_done` signals, but these signals are not listed in any interface
+signal table.
+
+**C++ Validation:** No reset handshake in gem5 — this is hardware-only.
+The PhysRegFile class has no reset method; initialization is handled by
+the constructor and `initFreeList()`.
+
+**Validated:** Yes. The signals should be clarified as implementation-internal.
+
+**Change:** Added a note in Section 2.6 clarifying that `rf_reset_done` and
+`sb_reset_done` are implementation-internal control signals not part of the
+formal block interface (Section 3), and that implementations may use
+equivalent mechanisms (e.g., counter-based state machines).
+
+#### PRF-R6-M2 (MINOR): RF_BACKPRESSURE_MODE parameter not formalized
+
+**Issue:** (DS PRF-REV-M2, GLM GLM-PRF-M2) Section 3.1 describes both
+single-bit and per-class `rf_read_ready` backpressure models but does not
+parameterize the choice.
+
+**C++ Validation:** No backpressure concept in gem5 — reads are synchronous
+function calls with no port arbitration.
+
+**Validated:** Yes. Formalizing as a parameter improves clarity.
+
+**Change:** Added `RF_BACKPRESSURE_MODE` parameter (`SINGLE_BIT` default or
+`PER_CLASS`) to the Design Parameters table (Section 7).
+
+#### PRF-R6-M3 (MINOR): Wide register latency derived parameters not in Section 7
+
+**Issue:** (DS PRF-REV-M3, GLM GLM-PRF-M3) The total read/write latency for
+wide registers in `MULTI_BEAT` mode is distributed across Sections 4.6–4.8
+but not consolidated in the Design Parameters table (Section 7).
+
+**C++ Validation:** No multi-beat concept in gem5. The derived parameters are
+hardware-only.
+
+**Validated:** Yes. Consolidated derived parameters improve implementer
+productivity.
+
+**Change:** Added `WideReadLatency` (`RF_READ_LATENCY + WideBeats`) and
+`WideWriteLatency` (`WideBeats`) derived parameters to the Design
+Parameters table (Section 7).
+
+#### PRF-R6-M4 (MINOR): BIST interface not cross-referenced from Section 3
+
+**Issue:** (DS PRF-REV-M4, GLM GLM-PRF-M4) BIST interface signals are
+defined in Section 9.3 but not mentioned in the main interface section
+(Section 3).
+
+**C++ Validation:** No BIST concept in gem5. BIST is a hardware-only concern.
+
+**Validated:** Yes. Interface completeness requires a cross-reference.
+
+**Change:** Added a BIST interface cross-reference note in Section 3
+(after the parameter consistency notes, before Section 3.1), pointing to
+Section 9.3 for the full BIST signal definitions.
+
+#### PRF-R6-M5 (MINOR): SMT multi-beat port lock implication easy to miss
+
+**Issue:** (DS PRF-REV-M5, GLM GLM-PRF-M5) The SMT thread-agnostic SRAM
+design and its implication for multi-beat port locking (affects ALL threads)
+is stated in Section 1 and Section 4.5 separately, but the connection is
+easy to miss.
+
+**C++ Validation:** Confirmed — `regFile` is a single shared instance at
+[cpu.hh:436](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L436).
+
+**Validated:** Yes. A cross-reference improves discoverability.
+
+**Change:** Added a cross-reference in Section 1 noting that multi-beat
+transfers lock sub-file ports for all threads, with a pointer to Section 4.5.
+
+#### PRF-R6-M6 (MINOR): setReg(void*) panic on InvalidRegClass not explicit in deviation
+
+**Issue:** (GLM GLM-PRF-M6) Section 8.4 documents the `setReg(RegVal)`
+no-op for `InvalidRegClass` but does not explicitly mention that
+`setReg(PhysRegIdPtr, const void*)` would panic on `InvalidRegClass`
+(hits `default: panic` at [regfile.hh:331](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L331)).
+
+**C++ Validation:** The scalar `setReg` silently ignores `InvalidRegClass`
+(line 269-270), but the wide `setReg` does not handle it and would panic
+(line 330-331). This is a real asymmetry in gem5.
+
+**Validated:** Yes. The spec already mentions this in prose but the C++
+source reference and the implication for both write paths should be more
+explicit.
+
+**Change:** Added explicit C++ source reference
+([regfile.hh:330-331](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L330-L331))
+for the `setReg(void*)` panic on `InvalidRegClass` in Section 8.4, and
+noted that both scalar and wide write paths must be protected at the source.
+
+#### PRF-R6-M7 (MINOR): CSR cross-reference Section 3.3.25 marked OUT OF SCOPE
+
+**Issue:** (DS PRF-REV-S3, GLM GLM-PRF-S3) The block spec §2.4
+cross-references "top-level spec Section 3.3.25" for the Commit ↔
+ThreadContext CSR File interface. The top-level spec Section 3.3.25 exists
+but is marked OUT OF SCOPE. The cross-reference should note this.
+
+**C++ Validation:** The CSR file write at commit time is confirmed by
+`commit.cc:1025` (`updateMiscRegs()`). The read path via
+`ThreadContext::readMiscReg()` is also confirmed. The top-level spec
+Section 3.3.25 does define the CSR write/read signal requirements despite
+being marked OUT OF SCOPE.
+
+**Validated:** Yes. The cross-reference is valid but should note the
+OUT OF SCOPE marking.
+
+**Change:** Updated the cross-reference in Section 2.4 to note that
+Section 3.3.25 is marked OUT OF SCOPE in the top-level spec but defines
+the CSR write/read signal requirements.

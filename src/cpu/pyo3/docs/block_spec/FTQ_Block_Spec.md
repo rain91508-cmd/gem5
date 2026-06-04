@@ -113,6 +113,15 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `bpu_history_idx` | `PredictorHistory*` | HistWidth (see note) | Anchor/index to BPU speculative history. In this spec's HW model (Section 5.3 of parent spec), this is a **checkpoint index** into the BPU's internal history, not the full predictor metadata. On squash, the BPU rewinds to this anchor point. |
 | `bpu_history_valid` | `bool` | 1 | Whether the `bpu_history_idx` anchor/index is still attached (not yet processed by the BPU). In gem5, this is implicit — `bpuHistory != nullptr` means valid. In hardware, the FTQ entry carries an explicit 1-bit flag. This flag is used by `popHead()` to detect Failure Case 1 (residual BPU history requires invalidation). Written by BAC at enqueue (`bpu_history_valid = 1`), cleared by `squashBpuHistories()` (`bpu_history_valid = 0`). |
 
+> **Note on `tid` field redundancy with per-thread SRAM banking:** If per-thread
+> SRAM banking is used (as recommended in Section 7.1), the `tid` field is
+> redundant — the SRAM bank itself identifies the thread, since `tid` is a
+> known constant for each bank. In this case, `tid` can be omitted from the
+> SRAM entry, saving ThreadIdWidth bits per entry. If a shared SRAM design is
+> chosen instead, `tid` must be retained for thread identification. The
+> `ftq_tid` signal on the `bac_to_ftq` interface is still required regardless
+> of the banking strategy, as it identifies which thread's SRAM to write to.
+
 > **Note on `ftq_seqnum` — pass-through only:** The FTQ never uses `ft_seqnum`
 > for internal logic — no comparison, no indexing, no CAM lookup. It is stored
 > at enqueue and forwarded to Fetch (and BAC during `forAllBackward` iteration)
@@ -1004,10 +1013,19 @@ All signals in this interface are **registered** (pipeline register between BAC 
 
 > **Note on `ftq_entry_count` width:** This spec uses `log2(FTQSize+1)` bits,
 > which correctly encodes the range 0..FTQSize. The top-level spec
-> (`HW_Friendly_O3_Architecture_Spec.md`, Section 3.1.2) may reference this
-> signal with a different width (e.g., `log2(MaxWidth+1)` based on fetch width).
-> The FTQ spec's width is authoritative — the entry count reflects FTQ occupancy,
-> not fetch width.
+> (`HW_Friendly_O3_Architecture_Spec.md`, Section 3.1.2) also uses
+> `log2(FTQSize+1)` for this signal. The FTQ spec's width is authoritative —
+> the entry count reflects FTQ occupancy, not fetch width.
+
+> **Note on SMT thread selection:** The `ftq_to_fetch` interface presents one
+> thread's head entry per cycle via `ftq_head_entry`. Fetch's SMT policy
+> (e.g., RoundRobin, IQCount — see top-level spec Section 2.3) selects which
+> thread to fetch from on each cycle. The per-thread `ftq_empty[tid]` and
+> `ftq_head_ready[tid]` signals are inputs to the SMT policy decision: only
+> threads with `ftq_head_ready[tid] == 1` are eligible for selection. The
+> selected thread's head entry is driven onto `ftq_head_entry`, and Fetch
+> issues `pop_head_req_tid` for the selected thread. See the Fetch block spec
+> for the authoritative SMT fetch policy implementation.
 
 > **Python interface definition:** The `ftq_to_fetch` interface is implemented in
 > `src/cpu/pyo3/pymtl3/o3/interfaces/ftq_fetch_ifc.py` as `FtqToFetchReq`
@@ -1189,14 +1207,18 @@ the same cycle. An explicit arbitration rule is required.
 
 **Scenario:** A Commit or Decode squash signal arrives at BAC in the same cycle
 that Fetch detects a `popHead()` failure or PC out-of-range condition. BAC
-asserts `ftq_squash[tid]` while Fetch asserts `ftq_invalidate[tid]`.
+asserts `ftq_squash[tid]` while Fetch asserts `ftq_invalidate[tid]`. Similarly,
+BAC may assert `ftq_lock[tid]` (complex instruction detection) in the same
+cycle that Fetch asserts `ftq_invalidate[tid]`. An explicit arbitration rule
+is required for all concurrent signal combinations.
 
-**Arbitration rule — squash takes priority over invalidate:**
+**Arbitration rule — squash > lock > invalidate:**
 
 | Priority | Signal | Rationale |
 |----------|--------|-----------|
-| 1 (highest) | `ftq_squash[tid]` | Correctness operation: fully clears all entries and restores `Valid` state. Subsumes invalidate's effect (Invalid → Valid is strictly stronger than Valid → Invalid). |
-| 2 | `ftq_invalidate[tid]` | Blocks Fetch consumption but does not clear entries. If squash is also asserted, invalidate is redundant — squash already restores Valid state. |
+| 1 (highest) | `ftq_squash[tid]` | Correctness operation: fully clears all entries and restores `Valid` state. Subsumes both lock and invalidate effects. |
+| 2 | `ftq_lock[tid]` | Complex instruction handling: blocks consumption but head remains accessible. Takes precedence over invalidate since lock is a stronger blocking condition. |
+| 3 | `ftq_invalidate[tid]` | Blocks Fetch consumption but does not clear entries. If squash or lock is also asserted, invalidate is redundant. |
 
 **Implementation:**
 
@@ -1205,8 +1227,11 @@ if (ftq_squash[tid]):
     // Squash takes priority: clear all entries, restore Valid
     head[tid] = 0; tail[tid] = 0; count[tid] = 0
     ftqStatus[tid] = Valid
+elif (ftq_lock[tid]):
+    // Lock takes priority over invalidate: block consumption, head remains accessible
+    ftqStatus[tid] = Locked
 elif (ftq_invalidate[tid] && count[tid] > 0):
-    // Invalidate only if squash is not asserted
+    // Invalidate only if neither squash nor lock is asserted
     ftqStatus[tid] = Invalid
 ```
 
@@ -1575,6 +1600,21 @@ notifications or assert checks.
 >   For high-BPU-latency designs (e.g., 8+ cycle BTB), this formula may yield
 >   16–32 entries; such configurations should implement a bulk BPU checkpoint
 >   reset mechanism to keep recovery latency manageable.
+>
+> **FTQSize tuning methodology:** The FTQ depth must be sized to absorb BPU
+> prediction latency, preventing Fetch from stalling on an empty FTQ. The BAC
+> block spec's sizing formula is `FTQ_depth >= BPU_latency * maxFTPerCycle`,
+> where `BPU_latency` is the number of cycles from BAC initiating a prediction
+> to the resulting fetch target being available in the FTQ. This includes:
+> - BTB lookup latency (tag match and target read)
+> - Direction predictor latency (e.g., 2-bit saturating counter, TAGE)
+> - RAS lookup latency (for call/return prediction)
+> - Any pipeline register stages between BAC sub-stages
+> - The `bac_to_ftq` pipeline register latency (1 cycle, see Section 7.6)
+> For a single-cycle BPU with the `bac_to_ftq` register, `BPU_latency = 2`
+> cycles, yielding `FTQ_depth >= 2 * maxFTPerCycle`. For a 2-cycle BPU,
+> `FTQ_depth >= 3 * maxFTPerCycle`. The default FTQSize=8 accommodates BPU
+> latencies up to 8 cycles with `maxFTPerCycle = 1`.
 | `MaxThreads` | int | Maximum number of hardware threads | 4 ([limits.hh:50](file:///home/cp/gem5/src/cpu/o3/limits.hh#L50)) | Per-thread state arrays (`ftq[MaxThreads]`, `ftqStatus[MaxThreads]`) |
 | `MaxWidth` | int | Maximum fetch width (instructions per cycle). This is an inherited context parameter from the O3 pipeline limits (`limits.hh`), used for array sizing and width validation across pipeline stages (fetch, decode, rename, iew, commit). It is **not** used by the FTQ output interface, which delivers one entry at a time via `ftq_head_entry`. | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Pipeline-wide width parameter; not consumed by FTQ logic or output interface |
 | `PCStateWidth` | int | Fixed-width PC encoding (see Section 5.5 of parent spec) | 64–96 bits | `start_pc`, `end_pc`, `pred_target` fields |
@@ -1895,6 +1935,12 @@ procedure squash(tid):
     ftqStatus[tid] = Valid
 ```
 
+> **HW optimization note:** The forward iteration above matches the gem5 C++
+> behavior, which iterates solely for probe point notification. In hardware,
+> if probe points are omitted (see Section 7.5), the entire loop is replaced
+> by the bulk pointer reset optimization documented in Section 2.4 — squash
+> reduces to a single-cycle `head/tail/count = 0` reset.
+
 ### 8.6 lock(tid)
 
 ```
@@ -1922,7 +1968,7 @@ The following performance counters are maintained (per-thread where applicable):
 | `inserts` | Scalar | [ftq.cc:279](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L279) | Total number of FTQ insertions |
 | `removals` | Scalar | [ftq.cc:281](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L281) | Total number of FTQ removals (does not include squashes) |
 | `squashes` | Scalar | [ftq.cc:283](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L283) | Number of times the FTQ was squashed |
-| `locks` | Scalar | [ftq.cc:285](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L285) | Number of times the FTQ was locked. **Note:** In gem5 C++, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented — the `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) does not update `stats.locks`. This is dead code in the stats group. A hardware implementation should either implement the counter correctly (increment on each `lock(tid)` call) or omit it. |
+| `locks` | Scalar | [ftq.cc:285](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L285) | Number of times the FTQ was locked. **Note:** In gem5 C++, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented — the `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) does not update `stats.locks`. This is dead code in the stats group. A hardware implementation should implement the counter correctly (increment on each `lock(tid)` call) — lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection. |
 | `occupancy` | Distribution | [ftq.cc:287-294](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L287-L294) | PDF distribution of FTQ occupancy (bucket size: 4, range: 0 to FTQSize) |
 
 ---
@@ -2920,3 +2966,73 @@ Section 3.2 (ftq_to_fetch: `FtqToFetchReq` in `ftq_fetch_ifc.py`), flagging
 that Python uses `ftq_entries: List[dict]` while spec defines
 `ftq_head_entry` single struct, and that `ftq_head_ready` should be added
 to `FtqToFetchReq`.
+
+### 10.56 DS/GLM: `ftq_lock` missing from concurrent control signal arbitration pseudocode
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** Section 4.2.1 states the priority order as `ftq_squash > ftq_lock > ftq_invalidate`, but the pseudocode only handles `ftq_squash` and `ftq_invalidate`. The `ftq_lock` case is not explicitly shown in the pseudocode.
+
+**Validation against C++ code:** In gem5, `lock()` at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) sets `ftqStatus[tid] = Locked`. The concurrent scenario where `ftq_lock` and `ftq_invalidate` are both asserted is possible in hardware (BAC locks while Fetch invalidates). The priority rule (lock > invalidate) is stated in the text but was missing from the pseudocode.
+
+**Change:** Added an `elif (ftq_lock[tid])` branch to the pseudocode in Section 4.2.1, explicitly showing the lock case between squash and invalidate, matching the stated priority order.
+
+### 10.57 DS/GLM: `ftq_entry_count` width note references stale top-level spec discrepancy
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** Section 3.2 includes a note saying the top-level spec may use `log2(MaxWidth+1)` for `ftq_entry_count` width. If the top-level spec has been aligned to `log2(FTQSize+1)`, this note is stale and should be updated.
+
+**Validation against C++ code and top-level spec:** The top-level spec (`HW_Friendly_O3_Architecture_Spec.md`, Section 3.1.2) now uses `log2(FTQSize+1)` for `ftq_entry_count`, matching the FTQ block spec. The note about a potential `log2(MaxWidth+1)` discrepancy is no longer accurate.
+
+**Change:** Updated the note in Section 3.2 to state that both specs now use `log2(FTQSize+1)`, removing the stale reference to `log2(MaxWidth+1)`.
+
+### 10.58 DS/GLM: `stats.locks` recommendation should favor implementation over omission
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec says "A hardware implementation should either implement the counter correctly or omit it." Given that lock events are significant for performance analysis (they indicate complex instruction detection), implementing it correctly should be recommended over omission.
+
+**Validation against C++ code:** In gem5, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented in `lock()` at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161). The counter would provide useful diagnostic information if implemented correctly.
+
+**Change:** Updated Section 9 to recommend implementing the counter correctly (increment on each `lock(tid)` call), noting that lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection.
+
+### 10.59 DS/GLM: No explicit discussion of SMT thread selection impact on FTQ output
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec documents per-thread state and independent SRAM banks but does not discuss how Fetch's SMT thread selection interacts with the FTQ's per-thread output. The `ftq_head_entry` signal is a single struct that can only present one thread's head per cycle.
+
+**Validation against C++ code:** In gem5, Fetch uses `fetchPolicy->fetchPriority()` to select a thread ([fetch.cc:1443-1454](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1443-L1454)), then reads that thread's FTQ head. The `ftq_empty[tid]` and `ftq_head_ready[tid]` signals are per-thread inputs to the SMT policy decision.
+
+**Change:** Added a "Note on SMT thread selection" in Section 3.2, clarifying that the `ftq_to_fetch` interface presents one thread's head entry per cycle, that Fetch's SMT policy selects the active thread using `ftq_head_ready[tid]` as an eligibility input, and that the selected thread's head entry is driven onto `ftq_head_entry`. Cross-references the Fetch block spec and top-level spec Section 2.3.
+
+### 10.60 DS/GLM: `ft_tid` field redundancy with per-thread SRAM banking
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The FTQ entry stores `tid` (ThreadIdWidth = 2 bits) per entry. If per-thread SRAM banking is used (as recommended in Section 7.1), the `tid` field is redundant — the SRAM bank itself identifies the thread.
+
+**Validation against C++ code:** In gem5, `FetchTarget::tid` is `const ThreadID` ([ftq.hh:103](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L103)), stored per entry. With per-thread `std::list` instances ([ftq.hh:261](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L261)), the thread is implicitly known from the list. In hardware with per-thread SRAM banking, the same implicit knowledge applies.
+
+**Change:** Added a "Note on `tid` field redundancy with per-thread SRAM banking" in Section 2.1, stating that `tid` can be omitted from the SRAM entry if per-thread banking is used, and must be retained if a shared SRAM design is chosen. The `ftq_tid` signal on the `bac_to_ftq` interface remains required regardless.
+
+### 10.61 DS/GLM: No FTQSize tuning guidelines vs. BPU latency
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec mentions the FTQ depth sizing formula from the BAC spec (`FTQ_depth >= BPU_latency * maxFTPerCycle`) but does not elaborate on the tuning methodology. For a hardware implementer choosing FTQSize, additional guidance on how to measure or estimate BPU latency would be valuable.
+
+**Validation against C++ code:** The BAC block spec provides the sizing formula. BPU latency is not a single C++ parameter — it is the aggregate of BTB lookup, direction prediction, RAS lookup, and pipeline register stages. The FTQ spec should provide concrete guidance on what contributes to BPU latency.
+
+**Change:** Added an "FTQSize tuning methodology" note in Section 6, listing the components of BPU latency (BTB lookup, direction predictor, RAS lookup, pipeline register stages, bac_to_ftq register latency) and providing concrete examples of FTQSize calculation for different BPU latencies.
+
+### 10.62 DS/GLM: Pseudocode `squash()` iteration should reference HW optimization
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The pseudocode for `squash()` in Section 8.5 iterates forward over all entries, matching the C++ code. However, the bulk pointer reset optimization (Section 2.4) eliminates this loop entirely in hardware. A cross-reference note would help implementers understand the optimization applies.
+
+**Validation against C++ code:** In gem5, `squash()` at [ftq.cc:199-208](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L199-L208) iterates over all entries solely for probe point notification (`ppFTQRemove->notify(ft)`). The iteration has no functional effect on FTQ state. If probe points are omitted in hardware, the loop is unnecessary.
+
+**Change:** Added an "HW optimization note" after the squash pseudocode in Section 8.5, cross-referencing Section 2.4's bulk pointer reset optimization and noting that the loop is replaced by a single-cycle pointer reset when probe points are omitted.

@@ -850,9 +850,13 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    >   of renames between checkpoints and has variable restore latency.
    >
    > The RenameMap block spec (Section 2.9) and FreeList block spec must be
-   > updated to reflect this requirement. The current "head pointer only" design
-   > is a correctness bug for any implementation using checkpoint-based squash
-   > recovery.
+> updated to reflect this requirement. The current "head pointer only" design
+> is a correctness bug for any implementation using checkpoint-based squash
+> recovery. **A hardware implementation must verify that the FreeList block
+> spec specifies head/tail/count or undo-log based checkpointing before
+> adopting checkpoint-based recovery. If the FreeList block spec still
+> specifies head-pointer-only checkpointing, checkpoint-based recovery must
+> not be used — fall back to full ROB walk instead.**
 
 > **ROB walk bandwidth:** The walk processes `SquashWidth` entries per cycle.
 > Worst-case walk latency: `ceil(ROBSize / SquashWidth)` cycles. With
@@ -984,7 +988,12 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
 >
 > A hardware implementation should monitor `rmap_ckpt_save_done` assertion
 > frequency and provide a configurable policy for handling save contention
-> (stall, skip, or queue).
+> (stall, skip, or queue). The recommended default policy is `SkipUnconditional`
+> — skip checkpoint saves for unconditional branches (they cannot mispredict)
+> and low-confidence conditional branches. This reduces the effective branch
+> density by ~30–50% for typical code, bringing the save interval well within
+> the 28-cycle save window. The policy is controlled by the `CkptSaveSkipPolicy`
+> design parameter (Section 6).
 >
 > **Checkpoint restore interaction with squash:** When a squash signal arrives,
 > Rename first determines whether a usable checkpoint exists (one whose
@@ -1057,15 +1066,16 @@ drain (it resumes as soon as the ROB walk completes).
 > the buffer is non-empty).
 
 > **Minimum drain bandwidth guarantee (recommended):** To bound the worst-case
-> drain latency, a hardware implementation should reserve at least one FreeList
-> free slot per cycle for `freeingInProgress` drain when the buffer is non-empty.
-> This can be implemented as a dedicated drain port on the FreeList (separate
-> from the commit-time free port) or as an arbitration policy that grants the
-> drain at least one slot per cycle when both commit-time frees and drain
-> requests are pending. Without this guarantee, the drain latency is unbounded
-> under sustained commit throughput. With the guarantee, the worst-case drain
-> latency is `ceil(FreeInProgressBufDepth / 1)` cycles after the squash walk
-> completes, regardless of commit activity.
+> drain latency, a hardware implementation should reserve at least `FreeInProgressDrainWidth`
+> FreeList free slots per cycle for `freeingInProgress` drain when the buffer
+> is non-empty (see Section 6 for the parameter definition). This can be
+> implemented as a dedicated drain port on the FreeList (separate from the
+> commit-time free port) or as an arbitration policy that grants the drain
+> at least `FreeInProgressDrainWidth` slots per cycle when both commit-time
+> frees and drain requests are pending. Without this guarantee, the drain
+> latency is unbounded under sustained commit throughput. With the guarantee,
+> the worst-case drain latency is `ceil(FreeInProgressBufDepth / FreeInProgressDrainWidth)`
+> cycles after the squash walk completes, regardless of commit activity.
 
 **Buffer depth:** `ROBSize × MaxDestRegs` worst case; typically sized to
 `ROBSize × 2`.
@@ -1160,6 +1170,21 @@ in-flight counts, decremented by `bc_dispatched_to_lq[tid]` and
 
 > **HW optimization:** With combinational occupancy readback (see Section 2.6.5),
 > these counters are eliminated.
+
+> **Hardware underflow protection:** In gem5, the decrement loop at
+> [rename.cc:468-475](file:///home/cp/gem5/src/cpu/o3/rename.cc#L468-L475)
+> includes assertions (`loadsInProgress >= 0`, `storesInProgress >= 0`,
+> `instsInProgress >= 0`) that verify the decrement never underflows. A
+> hardware implementation cannot use assertions. Instead, it should either:
+> (a) rely on the design guarantee that the decrement never exceeds the
+> increment (the C++ assertions confirm this guarantee holds in simulation),
+> or (b) use saturating counters that clamp at zero. Option (a) is
+> recommended — the guarantee is structural: `instsInProgress` is incremented
+> by the number of instructions renamed this cycle and decremented by the
+> number dispatched from IQ to execution, and the dispatch count can never
+> exceed the rename count because dispatch follows rename in the pipeline.
+> If these counters are eliminated via combinational readback (Section 2.6.5),
+> the underflow concern is moot.
 
 ### 2.16 SMT Deadlock Considerations
 
@@ -1948,6 +1973,41 @@ The ROB squash walk uses a request/streaming-response protocol:
 > (the new squash point is older than or equal to the first), so all
 > partial updates are eventually overwritten. The cost is additional
 > walk cycles for the redundant portion.
+>
+> **Abort handshake protocol:** When a new squash signal arrives during an
+> in-flight ROB walk, the following sequence must occur:
+>
+> 1. **New squash detection:** Rename receives `bc_rename_squash[tid]` with
+>    a new `bc_rename_squash_seqnum[tid]` while `rob_squash_walk_done` has
+>    not yet been asserted for the current walk.
+>
+> 2. **Walk termination:** Rename signals the ROB to stop streaming entries
+>    for the old walk. The ROB stops asserting `rob_squash_walk_valid[]`
+>    for the old walk and prepares for the new walk. In practice, this is
+>    a single-cycle transition: the ROB simply begins streaming from the
+>    new squash point on the next cycle.
+>
+> 3. **Speculative buffer discard:** Rename discards all entries in the
+>    speculative write buffer (the buffer accumulated during the aborted
+>    walk). Since the main RenameMap SRAM was never updated by the aborted
+>    walk (writes were buffered speculatively), no SRAM rollback is needed.
+>
+> 4. **New walk initiation:** Rename asserts `rob_squash_walk_req` with the
+>    new `rob_squash_walk_start_seqnum`. If a usable checkpoint exists for
+>    the new squash point, Rename initiates checkpoint restore instead
+>    (which is faster than a full walk).
+>
+> 5. **`freeingInProgress` buffer handling:** Physical registers accumulated
+>    in `freeingInProgress[tid]` during the aborted walk are **retained** —
+>    they are correct because the aborted walk's entries were squashed
+>    instructions that are also squashed by the new (more aggressive) squash.
+>    The new walk may add additional entries to the buffer.
+>
+> This handshake ensures that the RenameMap is never corrupted by a partial
+> walk and that the transition between walks is atomic from the RenameMap's
+> perspective. The speculative buffer approach adds one cycle of latency
+> for the discard + re-initiation, but avoids the much higher latency of
+> a corrective second walk.
 
 ### 3.8 `rob_insert_inst` Field Breakdown
 
@@ -2054,7 +2114,7 @@ Cycle N+2: IEW reads ri_insts[MaxWidth] from rename_to_iew
 | Rename ↔ RenameMap | All `rmap_*` signals | **Combinational** | Same-cycle lookup/rename/set |
 | Rename ↔ FreeList | All `fl_*` signals | **Combinational** | Same-cycle allocation (via RenameMap) |
 | Rename ↔ Scoreboard | All `sb_*` signals | **Combinational** | Same-cycle query/unset/set |
-| Rename → ROB insert | `rob_insert_*`, `rob_free_entries_req` | **Combinational** | Must take effect in same cycle (may use half-cycle boundary) |
+| Rename → ROB insert | `rob_insert_*`, `rob_free_entries_req` | **Combinational** (half-cycle boundary per Section 3.7.1) | Must take effect in same cycle; half-cycle boundary resolves RAW hazard with Commit's ROB head read |
 | ROB → Rename (walk response) | `rob_squash_walk_*` | **Combinational** | Squash recovery walk data |
 
 > **† Combinational occupancy prerequisite:** The "Combinational" timing
@@ -2322,6 +2382,8 @@ After ROB walk completes:
 | `commitToRenameDelay` | int | Pipeline register latency (cycles) from Commit to Rename backward bus | 1 | `fromCommit` wire offset |
 | `skidBufferMax` | int | Maximum skid buffer size per thread | `(decodeToRenameDelay + 1) × decodeWidth` | Overflow detection |
 | `FreeInProgressBufDepth` | int | `freeingInProgress` buffer depth per thread | `ROBSize × 2` | Squash recovery |
+| `FreeInProgressDrainWidth` | int | Minimum number of FreeList free slots reserved per cycle for `freeingInProgress` drain when the buffer is non-empty. Defaults to `max(1, MaxWidth × MaxDestRegs / 4)`. A value of 1 is the minimum guarantee; larger values reduce worst-case drain latency for large ROBs (512+ entries) where a full drain could take thousands of cycles at 1 slot/cycle. | `max(1, MaxWidth × MaxDestRegs / 4)` | `freeingInProgress` drain bandwidth (Section 2.12) |
+| `CkptSaveSkipPolicy` | enum | Policy for skipping checkpoint saves to avoid save-bandwidth stalls | `SkipUnconditional` | Checkpoint save trigger (Section 2.11) |
 | `MaxSquashRecoveryBuf` | int | Squash recovery speculative write buffer depth (for walk-abort rollback) | `SquashWidth × MaxDestRegs` | Squash walk abort (Section 3.7.5) |
 | `RenameArbPolicy` | enum | Thread arbitration policy for the rename loop | `RoundRobin` | Rename loop thread selection |
 
@@ -2330,9 +2392,16 @@ After ROB walk completes:
 > - `RoundRobin` — Thread selection rotates each cycle, ensuring fair bandwidth distribution (recommended for hardware implementations).
 > - `CreditBased` — Each thread is allocated a per-cycle rename credit; excess bandwidth is redistributed. Most complex but provides the strongest fairness guarantees.
 
+> **`CkptSaveSkipPolicy` values:**
+> - `SaveAll` — Save a checkpoint for every branch instruction. Simplest policy but may stall under high branch density (see Section 2.11 checkpoint save stall risk analysis).
+> - `SkipUnconditional` — Skip checkpoint saves for unconditional branches (they cannot mispredict). Recommended default — reduces effective branch density by ~30–50% for typical code.
+> - `SkipLowConfidence` — Skip checkpoint saves for unconditional branches and low-confidence conditional branches (prediction confidence below a threshold). Most aggressive skipping — minimizes save bandwidth but risks longer gap walks for mispredicted low-confidence branches.
+
 > **Spec additions with no gem5 equivalent:** The following design parameters
 > are hardware-specific additions not present in gem5's O3 implementation:
 > - `RenameArbPolicy` — gem5 uses `activeThreads` list order with no configurable policy.
+> - `CkptSaveSkipPolicy` — gem5 does not implement checkpoint-based recovery; no save bandwidth management needed.
+> - `FreeInProgressDrainWidth` — gem5 uses `std::vector` with unbounded drain; hardware requires a configurable bandwidth guarantee.
 > - `MaxSquashRecoveryBuf` — gem5 does not implement speculative write buffers for walk-abort rollback.
 > - `FreeInProgressBufDepth` — gem5 uses `std::vector` (unbounded growth); hardware requires a fixed-depth FIFO.
 
@@ -2576,6 +2645,10 @@ procedure renameInsts(tid):
             serializeOnNextInst[tid] = false
         else if queue not empty:
             queue.front().setSerializeBefore()
+    // [HW deviation: When bc_serialize_after_active is adopted, the above block
+    //  is omitted entirely. Commit asserts bc_serialize_after_active when a
+    //  SerializeAfter instruction enters the ROB; IQ gates younger instructions.
+    //  No per-cycle check or per-instruction state is needed in Rename.]
 
     renamed_count = 0
 
@@ -2740,6 +2813,20 @@ subordinate structures (RenameMap, FreeList, Scoreboard). Estimates assume
 | Bypass write buffer CAM (HW deviation) | N × `MaxWidth × MaxDestRegs` × 100 | N per-class partitions |
 | Scoreboard unset/query bypass | 100–200 | Same-cycle visibility for intra-bundle deps |
 | **Total Rename-internal combinational** | **~5,000–7,000** | Dominated by per-instruction logic |
+
+> **Scoreboard read port quantification:** With `MaxWidth = 8` and
+> `MaxSrcRegs = 4`, the Scoreboard requires `8 × 4 = 32` read ports for
+> source readiness queries per register class — exceeding typical SRAM port
+> counts (4–8 ports). However, with class-based banking (7 renameable classes),
+> the effective per-class port count is significantly lower. A typical
+> instruction mix has ~2.5 source registers distributed across 1–2 register
+> classes (e.g., integer ALU uses 2 integer sources; FP multiply uses 2 FP
+> sources). This yields ~8–12 effective read ports per class per cycle — within
+> multi-port SRAM limits. The `MaxWidth × MaxSrcRegs` vectorization is the
+> worst-case upper bound; actual per-class port usage is determined by the
+> instruction mix at runtime. A hardware implementation may further reduce
+> port count by time-multiplexing Scoreboard queries across half-cycles or
+> using a register caching structure for frequently accessed readiness bits.
 
 ### 9.1.3 Critical Path Estimates
 
@@ -3556,3 +3643,187 @@ addition.
   - 9.1.4 Bandwidth Requirements — per-bus width and frequency
   - 9.1.5 Squash Recovery Latency — per-mode latency table
   - 9.1.6 Recommended Configuration — per-parameter value and rationale
+
+### 10.34 MEDIUM DS-C2 / GLM-C2: ROB Walk Abort Handshake Underspecified
+
+**Issue:** The spec's Section 3.7.5 describes a speculative write buffer for
+walk-abort rollback, but the interaction when a new squash arrives mid-walk
+is underspecified. Does the ROB acknowledge the new squash mid-walk? How does
+the speculative buffer discard interact with the new walk initiation?
+
+**Validation against C++:** Valid. In gem5, `doSquash()` at
+[rename.cc:934-988](file:///home/cp/gem5/src/cpu/o3/rename.cc#L934-L988)
+walks the `historyBuffer` atomically within a single function call — there is
+no possibility of a mid-walk abort in gem5 because the walk completes within
+one `tick()` invocation. The abort scenario is unique to hardware
+implementations where the walk spans multiple cycles and a new squash can
+arrive mid-walk.
+
+**Changes made:**
+- Added "Abort handshake protocol" subsection in Section 3.7.5 describing
+  the five-step sequence: (1) new squash detection, (2) walk termination,
+  (3) speculative buffer discard, (4) new walk initiation, (5) `freeingInProgress`
+  buffer handling.
+- Specified that the `freeingInProgress` entries from the aborted walk are
+  retained (they are correct because the new squash is a superset).
+- Noted that the speculative buffer approach adds one cycle of latency for
+  the discard + re-initiation, but avoids the higher latency of a corrective
+  second walk.
+
+### 10.35 MEDIUM DS-S1 / GLM-S1: Checkpoint Save Bandwidth Stall Risk Needs Default Policy
+
+**Issue:** The spec identifies a potential stall scenario when branch density
+exceeds checkpoint save bandwidth (28-cycle save vs. 14-cycle inter-branch
+interval at 2 branches/cycle, 8-wide), but does not specify a default policy.
+A hardware implementation must commit to one of these policies or face
+unbounded stalls in branch-heavy code.
+
+**Validation against C++:** Valid. gem5 does not implement checkpoint-based
+recovery, so this issue does not arise in the C++ code. The checkpoint
+mechanism is a hardware optimization defined by this spec, and the trigger
+conditions and save bandwidth management must be specified for completeness.
+
+**Changes made:**
+- Added `CkptSaveSkipPolicy` design parameter in Section 6 with three values:
+  `SaveAll`, `SkipUnconditional` (recommended default), `SkipLowConfidence`.
+- Added `CkptSaveSkipPolicy` values documentation explaining each policy and
+  its trade-offs.
+- Updated the checkpoint save stall risk note in Section 2.11 to recommend
+  `SkipUnconditional` as the default policy, with quantitative justification
+  (~30–50% reduction in effective branch density).
+- Updated the "Spec additions with no gem5 equivalent" note to include
+  `CkptSaveSkipPolicy`.
+
+### 10.36 LOW DS-S2 / GLM-S2: serializeOnNextInst Pseudocode Shows gem5 Path Only
+
+**Issue:** The block spec pseudocode Section 8.3 includes the
+`serializeOnNextInst` handling block with a `[gem5-only]` annotation, but
+does not show the alternative `bc_serialize_after_active` path. Since the
+spec's primary recommendation is the `bc_serialize_after_active` deviation,
+the pseudocode should show the HW path as the default with the gem5 path as
+a secondary option.
+
+**Validation against C++:** Valid. In gem5, `serializeOnNextInst[tid]` is
+checked at [rename.cc:614-621](file:///home/cp/gem5/src/cpu/o3/rename.cc#L614-L621)
+and `serializeAfter()` at
+[rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)
+sets the flag when the rename queue is empty. The `bc_serialize_after_active`
+HW deviation eliminates this entirely — IQ gates younger instructions while
+the signal is asserted, with no Rename-side state tracking needed.
+
+**Changes made:**
+- Added inline annotation in Section 8.3 pseudocode after the
+  `serializeOnNextInst` block showing the HW deviation path: when
+  `bc_serialize_after_active` is adopted, the entire block is omitted and
+  Commit asserts the signal; IQ gates younger instructions with no per-cycle
+  check or per-instruction state needed in Rename.
+
+### 10.37 LOW DS-M1 / GLM-M1: instsInProgress Decrement Underflow Protection
+
+**Issue:** The `instsInProgress` decrement loop in gem5 includes assertions
+(`loadsInProgress >= 0`, etc.) at
+[rename.cc:472-474](file:///home/cp/gem5/src/cpu/o3/rename.cc#L472-L474)
+that a hardware implementation cannot perform. The spec should recommend
+how to handle this in hardware.
+
+**Validation against C++:** Valid. The assertions at
+[rename.cc:472-474](file:///home/cp/gem5/src/cpu/o3/rename.cc#L472-L474)
+enforce the invariant that the decrement never exceeds the increment. The
+guarantee is structural: dispatch follows rename in the pipeline, so the
+dispatch count can never exceed the rename count.
+
+**Changes made:**
+- Added "Hardware underflow protection" note in Section 2.15 recommending
+  option (a): rely on the design guarantee that the decrement never exceeds
+  the increment. Documented the structural reason (dispatch follows rename)
+  and noted that if counters are eliminated via combinational readback
+  (Section 2.6.5), the underflow concern is moot.
+
+### 10.38 LOW DS-M2 / GLM-M2: Scoreboard Query Port Count Not Quantified
+
+**Issue:** The spec notes that Rename needs `MaxWidth × MaxSrcRegs` read
+ports for source readiness queries (Section 3.5.2). With `MaxWidth = 8,
+MaxSrcRegs = 4`, this is 32 read ports per register class — exceeding typical
+SRAM port counts. The spec mentions banking by register class as a mitigation
+but does not quantify the effective per-class port reduction.
+
+**Validation against C++:** Valid. In gem5, the Scoreboard is a simple
+`std::vector<bool>` with direct indexing — no port constraints exist in
+software. The port count concern is hardware-specific.
+
+**Changes made:**
+- Added "Scoreboard read port quantification" note in Section 9.1.2
+  quantifying the effective per-class port count: with class-based banking
+  and typical instruction mix (~2.5 sources across 1–2 classes), effective
+  ports per class are ~8–12, within multi-port SRAM limits.
+
+### 10.39 LOW DS-M3 / GLM-M3: ROB Insert Timing Classification Inconsistency
+
+**Issue:** The block spec Section 3.7.1 mandates the half-cycle boundary as
+the required default for RAW hazard resolution, but Section 4.2 lists the
+ROB insert interface as "Combinational" (not "Half-cycle"). These two
+descriptions are compatible (combinational within half-cycle, registered at
+cycle boundary) but the timing classification table should note the
+half-cycle boundary explicitly.
+
+**Validation against C++:** Valid. In gem5, Commit inserts into the ROB
+(`commit.cc:1314`), so no RAW hazard exists between Rename and Commit. The
+half-cycle boundary is a hardware-specific requirement arising from this
+spec's deviation (Section 7.1) where Rename inserts instead of Commit.
+
+**Changes made:**
+- Updated the ROB insert timing classification in Section 4.2 from
+  "Combinational" to "Combinational (half-cycle boundary per Section 3.7.1)"
+  with an expanded rationale note explaining the RAW hazard resolution.
+
+### 10.40 LOW DS-M5 / GLM-M5: Drain Bandwidth Reserve Should Be Configurable
+
+**Issue:** The spec recommends reserving 1 slot/cycle for `freeingInProgress`
+drain, but this may be overly conservative for large ROBs (512+ entries)
+where a full drain could take thousands of cycles. A configurable parameter
+would allow implementations to tune the drain bandwidth.
+
+**Validation against C++:** Valid. In gem5, `freeingInProgress` drain occurs
+in `checkSignalsAndUpdate()` at
+[rename.cc:1366-1377](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366-L1377)
+with no bandwidth limit — the entire buffer is drained in one cycle. Hardware
+requires a fixed bandwidth, and the optimal value depends on the ROB size and
+commit throughput.
+
+**Changes made:**
+- Added `FreeInProgressDrainWidth` design parameter in Section 6 with
+  default value `max(1, MaxWidth × MaxDestRegs / 4)` and description of
+  the trade-off between drain latency and FreeList port bandwidth.
+- Updated the minimum drain bandwidth guarantee note in Section 2.12 to
+  reference `FreeInProgressDrainWidth` instead of the hardcoded "1 slot/cycle"
+  value.
+- Updated the "Spec additions with no gem5 equivalent" note to include
+  `FreeInProgressDrainWidth`.
+
+### 10.41 HIGH DS-C1 / GLM-C1: FreeList Checkpoint Cross-Block Consistency Gap
+
+**Issue:** The block spec Section 2.11 (FreeList checkpoint correctness note)
+states "The RenameMap block spec (Section 2.9) and FreeList block spec must
+be updated to reflect this requirement [head/tail/count snapshot vs.
+head-only]." If the FreeList block spec still specifies head-pointer-only
+checkpointing, this is a correctness bug for any implementation using
+checkpoint-based squash recovery.
+
+**Validation against C++:** Valid. The gem5 `SimpleFreeList` at
+[free_list.hh:71-108](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L71-L108)
+uses `std::queue<PhysRegIdPtr>` — a FIFO whose state is defined by head,
+tail, and count. Saving only the head pointer loses the tail position and
+occupancy information, making correct recovery impossible. gem5 itself does
+not implement checkpoint-based recovery (it uses the history buffer walk),
+so this issue only affects hardware implementations that adopt the checkpoint
+optimization.
+
+**Changes made:**
+- Strengthened the cross-block note in Section 2.11 with a mandatory
+  implementation requirement: "A hardware implementation must verify that
+  the FreeList block spec specifies head/tail/count or undo-log based
+  checkpointing before adopting checkpoint-based recovery. If the FreeList
+  block spec still specifies head-pointer-only checkpointing, checkpoint-based
+  recovery must not be used — fall back to full ROB walk instead."
+- This change makes the safety requirement explicit and actionable, preventing
+  a silent correctness bug if the dependent block spec has not been updated.

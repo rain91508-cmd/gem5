@@ -559,6 +559,24 @@ The C++ BPredUnit uses `ppBranches` and `ppMisses` PMU probe points ([bpred_unit
 
 These signals are level-pulse outputs that connect to an external PMU unit. They are non-critical and may be registered. A hardware implementation may add additional performance counter signals (e.g., per-branch-type counters, BTB hit/miss counters, target-provider attribution counters) by extending this signal bundle. The existing C++ statistics ([bpred_unit.hh:444-481](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L444-481)) provide a comprehensive list of measurable events. **Note:** The `indirectMispredicted` stat ([bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479)) is declared but never incremented in the BPU code — it is dead code in gem5 and should not be implemented as a HW counter.
 
+### 3.5.2 Drain-Complete Signal
+
+The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a more thorough drain-complete indication.
+
+| Signal | Width | Direction | Critical? | Description | C++ Source |
+|--------|-------|-----------|-----------|-------------|------------|
+| `bpu_drain_complete` | 1 | BPU→Pipeline Controller | No | Asserted when all BPU internal queues are empty and the BPU is fully drained. Deasserted when any internal structure is non-empty. | `drainSanityCheck()` at [bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86) |
+
+**Assertion conditions** — `bpu_drain_complete` is asserted (`1`) only when **all** of the following hold:
+
+1. Per-thread history circular buffer: `count == 0` for all threads (no in-flight PredictorHistory entries).
+2. Sub-predictor checkpoint SRAMs: `count == 0` for each sub-predictor checkpoint SRAM (no unreleased checkpoints).
+3. No in-flight prediction requests: `bpu_predict_req_valid == 0` or the BPU's internal prediction pipeline is idle.
+
+**Usage:** The pipeline controller may sample `bpu_drain_complete` to confirm that the BPU is fully drained before entering a low-power state, performing a context switch, or acknowledging a drain request. The signal is non-critical and may be registered (sampled one cycle after the actual drain condition becomes true).
+
+**Relationship to C++ `drainSanityCheck()`:** The C++ method only checks condition (1) — that `predHist` deques are empty ([bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92)). Conditions (2) and (3) are hardware-specific extensions that address the C++ limitation where sub-predictor checkpoint state may outlive the `predHist` entries that reference it. In a well-functioning implementation, conditions (1) and (2) are equivalent — if all `PredictorHistory` entries are committed/squashed, all their referenced checkpoints are also released. However, providing the explicit check ensures correctness even in edge cases (e.g., a bug that leaks checkpoint entries).
+
 ### 3.6 Internal Sub-Block Interfaces
 
 The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObject`s in gem5, accessed via virtual method calls through raw pointers (`btb`, `cPred`, `iPred`, `ras`). In a hardware implementation, these become distinct SRAM-based blocks with explicit signal interfaces. The BPredUnit's role is to: (1) orchestrate sub-predictor call ordering during prediction, (2) arbitrate target-provider priority, (3) manage the shared history checkpoint buffer, and (4) route update/squash signals to the correct sub-predictor.
@@ -898,7 +916,7 @@ The following top-level spec updates are required to align with this block spec 
 | **Non-critical (training)** | `bpu_update_*` | `cPred_train_*`, `iPred_commit_*`, `ras_commit_*`, `btb_update_*` | May be registered (multi-cycle); does not affect fetch throughput |
 | **Non-critical (recovery)** | `bpu_squash_*`, `bpu_squash_history_*`, `bpu_insert_history_*`, `bpu_placeholder_*` | `cPred_squash_*`, `cPred_placeholder_*`, `iPred_squash_*`, `iPred_correct_*`, `ras_squash_*` | May be registered (multi-cycle); BAC redirects frontend immediately, BPU cleanup proceeds in parallel |
 | **Non-critical (speculative update)** | (part of prediction response) | `cPred_update_hist_*`, `iPred_spec_update_*` | Combinational register write; on prediction path but not SRAM-access |
-| **Non-critical (observability)** | `bpu_perf_branches`, `bpu_perf_mispredicts` | `btb_mispredict_*` | Registered; performance counter increments |
+| **Non-critical (observability)** | `bpu_perf_branches`, `bpu_perf_mispredicts`, `bpu_drain_complete` | `btb_mispredict_*` | Registered; performance counter increments and drain status |
 
 ---
 
@@ -1249,7 +1267,7 @@ The fixed-width encoding ensures that each checkpoint SRAM entry has a uniform s
 
 The BPU is ready to accept predictions immediately after reset — no warm-up sequence is required. Sub-predictor counters will train naturally as branches are predicted and committed.
 
-**Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This indication may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
+**Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** via the `bpu_drain_complete` signal (Section 3.5.2) that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This signal may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
 
 ---
 
@@ -1696,3 +1714,11 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92) only asserts `predHist` deques are empty. Sub-predictor checkpoint state is not verified. In hardware, a drain-complete indication must verify all internal queues are empty.
 
 **Change:** Added "Drain semantics" note to Section 7.7, documenting the C++ limitation and the HW requirement for a drain-complete indication that checks all internal queues.
+
+### REV4-1: Formal `bpu_drain_complete` signal definition
+
+**Issue:** The drain-complete indication was documented in Section 7.7 as a prose description but lacked a formal signal definition in the interface section (Section 3). Reviews DS-M5 and GLM-M5 identified this gap: "Already minimally documented in Section 7.7 — expand to a full signal definition."
+
+**Validation:** ✅ Validated. The C++ `drainSanityCheck()` at [bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92) only asserts `predHist` deques are empty. Sub-predictor checkpoint state is not verified. The hardware implementation needs a formal output signal that the pipeline controller can sample to confirm drain completion.
+
+**Change:** Added Section 3.5.2 "Drain-Complete Signal" with formal signal definition table (`bpu_drain_complete`, 1-bit, BPU→Pipeline Controller, non-critical), assertion conditions (3 conditions: history buffer empty, checkpoint SRAMs empty, no in-flight requests), usage notes, and relationship to C++ `drainSanityCheck()`. Updated Section 3.8 observability category to include `bpu_drain_complete`. Updated Section 7.7 drain semantics paragraph to reference the formal signal definition in Section 3.5.2.
