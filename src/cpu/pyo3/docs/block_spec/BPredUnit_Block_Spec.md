@@ -144,7 +144,15 @@ This overload is used in the **decoupled frontend** mode. It returns the `Predic
 > **Note:** The pseudocode below omits statistics and PMU calls for clarity. The C++ code increments `stats.lookups[tid][brType]++` and fires `ppBranches->notify(1)` at the start of `predict()` ([bpred_unit.cc:135-136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L135-L136)), and increments various per-branch-type statistics throughout. The HW equivalents are the `bpu_perf_branches`/`bpu_perf_mispredicts` signals (Section 3.5.1) and optional additional counters.
 
 ```
-predict(inst, seqNum, pc, tid):
+// Coupled-mode overload: pushes history into predHist automatically
+predict_coupled(inst, seqNum, pc, tid):
+    hist ← predict_decoupled(inst, seqNum, pc, tid, &bpu_history)
+    predHist[tid].push_front(hist)
+    return hist.predTaken
+
+// Decoupled-mode overload: returns history via output parameter;
+// caller manages lifecycle via insertPredictorHistory() or squashHistory()
+predict_decoupled(inst, seqNum, pc, tid, &bpu_history):
     hist ← new PredictorHistory(tid, seqNum, pc.instAddr(), inst)
 
     // --- Direction Prediction ---
@@ -192,7 +200,7 @@ predict(inst, seqNum, pc, tid):
         hist.target ← advancePC(pc)
         hist.predTaken ← false
 
-    hist.actuallyTaken ← hist.predTaken
+    hist.actuallyTaken ← hist.predTaken  // speculative placeholder; overwritten at corrective squash
     pc ← hist.target
 
     // --- Speculative History Update ---
@@ -204,15 +212,6 @@ predict(inst, seqNum, pc, tid):
     if iPred:
         iPred->update(tid, seqNum, hist.pc, false, hist.predTaken,
                       *hist.target, hist.type, hist.indirectHistory)
-
-    // --- Push into per-thread history queue ---
-    // NOTE: This step applies ONLY to the coupled-mode overload
-    // predict(inst, seqNum, pc, tid) [bpred_unit.cc:95-112].
-    // The decoupled-mode overload predict(inst, seqNum, pc, tid, &bpu_history)
-    // returns the history via the output parameter WITHOUT pushing it to
-    // predHist; the caller (BAC) manages the lifecycle via
-    // insertPredictorHistory() or squashHistory().
-    predHist[tid].push_front(hist)
 
     return hist.predTaken
 ```
@@ -395,7 +394,7 @@ void updateBTB(ThreadID tid, PredictorHistory *&bpu_history);
 
 **Behavior** ([bpred_unit.cc:591-615](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L591-L615)):
 
-1. If `!requiresBTBHit`: skip BTB update for returns (RAS handles them) and for indirect branches when an indirect predictor is available. **Rationale:** When `requiresBTBHit=false`, predecoding identifies branches. Returns are handled by the RAS (no BTB target needed), and indirect branches are handled by the indirect predictor (BTB target is redundant). Installing these in the BTB would waste entries.
+1. If `!requiresBTBHit`: skip BTB update for returns (RAS handles them) and for indirect branches when an indirect predictor is available. **Rationale:** When `requiresBTBHit=false`, predecoding identifies branches. Returns are handled by the RAS (no BTB target needed), and indirect branches are handled by the indirect predictor (BTB target is redundant). Installing these in the BTB would waste entries. **Fallback:** When `!requiresBTBHit` and no indirect predictor is available (`iPred == nullptr`), indirect branches **are** installed in the BTB as a fallback target prediction mechanism — the BTB serves as the only available target source for indirect branches in the absence of a dedicated indirect predictor.
 2. If `!hist->btbHit`: increment `BTBMispredicted` stat; if also `hist->condPred`, increment `predTakenBTBMiss`.
 3. Call `btb->update(tid, pc, target, type, inst)` — note the 5-parameter overload that includes branch type and instruction metadata, unlike the 3-parameter public `BTBUpdate()`.
 4. Call `btb->incorrectTarget(pc, type)` to track target misprediction.
@@ -446,9 +445,9 @@ This interface is defined in Section 3.3.21 of the parent spec. All signals betw
 
 The interface is organized into four distinct groups: **Prediction** (BAC→BPU request, BPU→BAC response), **Update** (commit-time training), **Squash** (speculative state recovery), and **Auxiliary** (placeholder, insert, BTB lookup). Update and squash are separate operations with different semantics: update trains predictor tables with committed ground truth; squash restores speculative state after a misprediction. They must not be conflated.
 
-**Prediction interface protocol:** The prediction interface uses a valid-driven protocol with back-pressure. BAC asserts `bpu_predict_req_valid` with the request signals; the BPU processes the request combinationally (single-cycle) or registers it (multi-cycle). The BPU asserts `bpu_predict_resp_valid` when the prediction result is available. When the history checkpoint buffer is full, `bpu_hist_full` is asserted and BAC must not assert `bpu_predict_req_valid` — no prediction response is produced until a checkpoint entry becomes available. **Stall propagation chain:** `bpu_hist_full` → BAC stalls prediction → no new `bac_to_ftq` output → FTQ eventually empties → Fetch stalls via its own back-pressure mechanism. There is no separate ready signal from BPU; `bpu_hist_full` is the sole back-pressure mechanism.
+**Prediction interface protocol:** The prediction interface uses a valid-driven protocol with back-pressure. BAC asserts `bpu_predict_req_valid` with the request signals; the BPU processes the request combinationally (single-cycle) or registers it (multi-cycle). The BPU asserts `bpu_predict_resp_valid` when the prediction result is available. When the history checkpoint buffer is full, `bpu_hist_full` is asserted and BAC must not assert `bpu_predict_req_valid` — no prediction response is produced until a checkpoint entry becomes available. For multi-cycle BPU configurations, `bpu_predict_req_ready` (Section 3.1.2) provides an additional back-pressure mechanism indicating the BPU's internal pipeline is occupied. **Stall propagation chain:** `bpu_hist_full` or `!bpu_predict_req_ready` → BAC stalls prediction → no new `bac_to_ftq` output → FTQ eventually empties → Fetch stalls via its own back-pressure mechanism.
 
-> **Multi-cycle BPU configurations:** The `bpu_hist_full` signal is sufficient for single-cycle BPU configurations where the only stall reason is the history buffer being full. For multi-cycle BPU configurations (e.g., large TAGE predictors requiring 2+ cycles, or pipelined BTB with `requiresBTBHit=true`), an additional `bpu_predict_req_ready` signal may be needed to indicate when the BPU can accept a new prediction request. In such configurations, the BPU may be internally busy processing a prior prediction and unable to accept a new request even when the history buffer is not full. The `bpu_predict_req_ready` signal would be deasserted when the BPU's internal pipeline is occupied, and BAC must not assert `bpu_predict_req_valid` when either `bpu_hist_full` or `!bpu_predict_req_ready`. For single-cycle BPU configurations, `bpu_predict_req_ready` can be tied to `1'b1` (always ready).
+> **Multi-cycle BPU configurations:** The `bpu_hist_full` signal is sufficient for single-cycle BPU configurations where the only stall reason is the history buffer being full. For multi-cycle BPU configurations (e.g., large TAGE predictors requiring 2+ cycles, or pipelined BTB with `requiresBTBHit=true`), an additional `bpu_predict_req_ready` signal (Section 3.1.2) is needed to indicate when the BPU can accept a new prediction request. In such configurations, the BPU may be internally busy processing a prior prediction and unable to accept a new request even when the history buffer is not full. The `bpu_predict_req_ready` signal would be deasserted when the BPU's internal pipeline is occupied, and BAC must not assert `bpu_predict_req_valid` when either `bpu_hist_full` or `!bpu_predict_req_ready`. For single-cycle BPU configurations, `bpu_predict_req_ready` can be tied to `1'b1` (always ready).
 
 > **Cross-reference note:** The signal descriptions below reference the algorithmic behavior documented in Section 2. Section 2 describes *what* each sub-predictor does and *how* the prediction/squash/update algorithms work; this section describes *which signals* carry the inputs and outputs of those algorithms. For algorithm-level detail, see: predict() (Section 2.3), update()/commitBranch() (Section 2.4), squash() (Section 2.5), squashHistory() (Section 2.6), branchPlaceholder() (Section 2.8), BTB lookup (Section 2.10).
 
@@ -480,14 +479,15 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_predict_taken` | 1 | **Yes** | Prediction | Branch predicted taken | `predict()` return |
 | `bpu_predict_target` | AddrWidth | **Yes** | Prediction | Predicted target PC | `predict()` output via `pc` parameter |
 | `bpu_predict_is_branch` | 1 | **Yes** | Prediction | BTB hit — instruction is a branch. **[Optional for decoupled mode]** In decoupled mode, BAC already knows the BTB hit status from the standalone BTB lookup (Section 3.2); this signal is redundant and may be omitted. Retained for coupled-mode compatibility. | `btbHit` field |
-| `bpu_predict_resp_branch_type` | BranchTypeWidth | **Yes** | Prediction | Type of branch (BTB-derived; also available standalone via Section 3.2). This is the **response** direction signal, carrying BTB-derived information **out of** the BPU. Distinct from the request signal `bpu_predict_req_branch_type` (Section 3.1.1) which carries predecode information **into** the BPU. **[Optional for decoupled mode]** In decoupled mode, BAC already has the BTB-provided type from the standalone lookup; this signal is redundant and may be omitted. | `type` field (3 bits) |
+| `bpu_predict_resp_branch_type` | BranchTypeWidth | **Yes** | Prediction | Type of branch (BTB-derived; also available standalone via Section 3.2). This is the **response** direction signal, carrying BTB-derived information **out of** the BPU. Distinct from the request signal `bpu_predict_req_branch_type` (Section 3.1.1) which carries predecode information **into** the BPU. **Priority when both sources disagree:** See `bpu_predict_req_branch_type` in Section 3.1.1 — the two sources are mutually exclusive by the `requiresBTBHit` configuration. **[Optional for decoupled mode]** In decoupled mode, BAC already has the BTB-provided type from the standalone lookup; this signal is redundant and may be omitted. | `type` field (3 bits) |
 | `bpu_predict_hist` | HistPtrWidth | **Yes** | Prediction | History anchor/index for rollback (see Section 5.2 for HistPtrWidth definition) | History pointer/index |
 | `bpu_hist_full` | 1 | **Yes** | Back-pressure | History checkpoint buffer full; BAC must not assert `bpu_predict_req_valid` until deasserted. See Section 5.2.1 for overflow handling. When `bpu_hist_full` is asserted, the BPU cannot allocate a new checkpoint entry for the prediction. BAC must stall entirely — it cannot consume the prediction response because the BPU does not produce one until a checkpoint entry is available. The prediction pipeline is blocked from request to response: no partial result is buffered. This differs from a credit-based interface where the request could be accepted and the response delayed; here, the full condition prevents the request from being processed at all. | (implicit; gem5 deque is unbounded) |
+| `bpu_predict_req_ready` | 1 | **Yes** | Back-pressure | BPU ready to accept a new prediction request. **[Optional — needed only for multi-cycle BPU]** Deasserted when the BPU's internal prediction pipeline is occupied (e.g., processing a prior multi-cycle prediction). For single-cycle BPU configurations, this signal can be tied to `1'b1` (always ready). This signal covers the **pipeline hazard** (BPU busy); `bpu_hist_full` covers the **structural hazard** (no checkpoint entries available). BAC must not assert `bpu_predict_req_valid` when either `bpu_hist_full` or `!bpu_predict_req_ready`. **Cross-reference:** The BAC_Block_Spec.md (Section 3.4.1) formally defines this signal in the BAC→BPU interface table with handshake protocol description. | (implicit; gem5 uses synchronous calls) |
 
 > **BTB-derived fields in prediction response:** The `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` signals are BTB-derived information returned inline with the prediction result. They are redundant with the standalone BTB lookup path (Section 3.2) when the BTB lookup triggers the prediction (decoupled mode). In coupled mode, these fields may be provided by pre-decode instead. A hardware implementation may choose to omit these from the prediction response bundle and route BTB information exclusively through the standalone BTB lookup channel (Section 3.2), since BAC already knows whether a BTB hit triggered the prediction. The block spec retains them for compatibility with the top-level spec's interface definition.
 >
 > **Recommendation for decoupled mode:** In decoupled mode, BAC performs a standalone BTB lookup (Section 3.2) before triggering prediction. The `bpu_predict_is_branch` signal is therefore redundant — BAC already knows the BTB hit status from the standalone lookup. Hardware implementations targeting decoupled mode should remove `bpu_predict_is_branch` from the prediction response bundle and rely exclusively on the standalone BTB lookup channel for branch detection. The `bpu_predict_resp_branch_type` signal may still be retained if the prediction path produces a refined type (e.g., from the conditional predictor), but in most implementations the BTB-provided type is sufficient and this signal is also redundant.
-| `bpu_placeholder_resp_hist` | HistPtrWidth | No | Placeholder | History index returned by `branchPlaceholder()` | `branchPlaceholder()` output `bp_history` |
+| `bpu_placeholder_resp_hist` | HistPtrWidth | No | Placeholder | History index returned by `branchPlaceholder()`. See Section 3.4 for full signal definition. | `branchPlaceholder()` output `bp_history` |
 
 > **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the three specification documents. This section clarifies their relationship:
 >
@@ -520,6 +520,8 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_btb_lookup_inst_size` | `log2(MaxInstSize+1)` bits | BPU→BAC | No | Instruction size in bytes (from BTB entry's `StaticInstPtr`). Needed for the `buildRetPC` size adjustment during corrective squash ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). In C++, this is obtained via `inst->size()` on the `StaticInstPtr` returned by `BTBGetInst()`. In hardware, the BTB stores this alongside the branch type. For fixed-width ISAs, this is a constant and may be omitted. | `BTBGetInst()->size()` |
 
 > **Relationship with prediction response (Section 3.1.2):** This standalone BTB lookup channel is used by BAC's `generateFetchTargets()` scan loop to detect branches before triggering a prediction. The same BTB information (`is_branch`, `branch_type`, `is_call`, `is_return`, `inst_size`) also appears inline in the prediction response bundle (`bpu_predict_is_branch`, `bpu_predict_resp_branch_type` in Section 3.1.2) — those are the BTB hit status and type for the specific PC that triggered the prediction. The standalone channel is used when BAC wants BTB information **without** a full direction prediction (e.g., the inner scan loop in `generateFetchTargets()` at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658)). The two channels serve different phases: the standalone channel is the "detect" phase; the prediction response is the "predict" phase. A hardware implementation may physically share the same BTB read port between the two channels, since the detect phase precedes the predict phase within the same cycle.
+>
+> **BTB read port arbitration for multi-cycle BPU:** For single-cycle BPU configurations, the detect phase (standalone BTB lookup) and predict phase (BTB access during prediction) occur in the same cycle, with the detect phase completing first — a single shared BTB read port suffices. For multi-cycle BPU configurations, the detect and predict phases may span different cycles, and a BTB read port access from the detect phase may overlap with an access from the predict phase. In this case, the shared BTB read port requires arbitration: the prediction path (critical) should take priority over the detect/scan path (non-critical, can tolerate one-cycle delay). When contention occurs, the detect-phase BTB lookup is deferred to the next cycle.
 >
 > **Call/return flags and instruction size:** In the C++ code, `BTBGetInst()` returns a `StaticInstPtr` from which callers derive `isCall()`, `isReturn()`, and `size()` via method calls. In hardware, the BTB stores these as explicit flags alongside the branch type in each BTB entry (see Section 6, `btb` parameter). While `is_call` and `is_return` can be derived from the `BranchType` enum (`CallDirect`/`CallIndirect` → call; `Return` → return), explicit 1-bit flags are provided because: (1) the prediction logic checks `isCall()` and `isReturn()` directly for RAS operations, (2) a single-bit comparison is cheaper than 3-bit enum decoding in hardware, and (3) the flags are used independently of the full branch type classification. The `inst_size` field is not derivable from `BranchType` and must be stored explicitly; it is needed for the `buildRetPC` size adjustment during corrective squash.
 >
@@ -947,6 +949,31 @@ Cycle N (or N+1): bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
 - **Pipelined implementation:** If sub-predictor lookups cannot close in one cycle, the response is registered (available in cycle N+1). The FTQ absorbs this latency — BAC generates a fetch target one cycle later, but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch.
 - Per Section 4 of the parent spec: "BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU)".
 
+**2-cycle BPU pipeline diagram** (e.g., large TAGE predictor or `requiresBTBHit=true` with pipelined BTB):
+
+```
+Cycle N:     BAC asserts bpu_predict_req_valid, bpu_predict_pc
+             ↓
+Cycle N:     BPredUnit Phase 1:
+               BTB lookup:
+                 Phase 1 — Index compute + set select
+                 Phase 2 — Tag compare → hit/miss result
+               cPred->lookup() phase 1 (e.g., TAGE base table + tagged table index)
+             ↓ registered
+Cycle N+1:   BPredUnit Phase 2:
+               BTB lookup:
+                 Phase 3 — Data read from hit way → target PC + BranchType
+               RAS push/pop (gated by BTB hit when requiresBTBHit=true)
+               iPred->lookup() (gated by BTB hit when requiresBTBHit=true)
+               cPred->lookup() phase 2 (e.g., TAGE provider selection + prediction)
+               Target mux + direction mux
+             ↓
+Cycle N+1:   bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
+             visible to BAC / FTQ
+```
+
+In the 2-cycle case, the FTQ absorbs the one-cycle prediction latency. BAC can issue a new prediction request in cycle N+1 (if `bpu_predict_req_ready` is asserted), enabling a new prediction every cycle once the pipeline is full.
+
 ### 4.2 Update Path (Non-Critical)
 
 The `update()` / `commitBranch()` path operates at commit bandwidth and is fully off the critical path. It can be registered without performance impact:
@@ -1071,6 +1098,8 @@ Checkpoint SRAM (per sub-predictor, per thread):
 | `tail_ptr` | Points to where the next new checkpoint will be allocated; advanced by predict/insert | `log2(N)` bits + wrap bit |
 | `count` | Number of live entries: `(tail_ptr - head_ptr) mod N` | `log2(N+1)` bits |
 
+**Pointer width convention:** The `head_ptr` and `tail_ptr` are specified as `log2(N) + wrap bit` to support the wrap-bit method of full/empty detection (where the MSB toggles on each full traversal). However, since this spec recommends the `count` register approach for full/empty detection (`count == 0` → empty, `count == N` → full), the wrap bit on each pointer is **not needed** — the `count` register alone determines full/empty status. When using the `count` register approach, the pointers need only `log2(N)` bits each (no wrap bit), and the `count` register provides `log2(N+1)` bits. If the wrap-bit approach is used instead (no `count` register), the convention is: the MSB of each pointer toggles on each full traversal of the buffer, and full/empty is determined by comparing the wrap bits and the lower bits of the two pointers.
+
 **Minimum depth constraint:** `MaxBPUHistoryDepth` must be at least `FTQSize + commitWidth × commitLatency` to guarantee that the history buffer never overflows under steady-state operation. This accounts for the maximum number of in-flight branches: those buffered in the FTQ (up to `FTQSize` entries) plus those in the commit pipeline (up to `commitWidth × commitLatency` entries between resolution and retirement). If the buffer is smaller, a predict() call may encounter a full buffer and must stall the prediction pipeline until commit frees entries. The stall propagates back to BAC's `generateFetchTargets()`, reducing fetch throughput.
 
 **Overflow handling:** When `count == N` (buffer full), the predict path must stall — no new history entries can be allocated until commit frees the oldest entries. This is a structural hazard that back-pressures the BAC prediction pipeline. A hardware implementation may choose one of two strategies:
@@ -1170,7 +1199,7 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `numThreads` | `params.numThreads` | `unsigned` | Number of hardware threads. Each thread maintains a separate `predHist` deque and separate predictor state. |
 | `requiresBTBHit` | `params.requiresBTBHit` | `bool` | If `true`, branches are invisible without a BTB hit. RAS and indirect predictor only activate on BTB hit. Set `true` for high-performance decoupled frontends, `false` for low-end CPUs with predecoding. |
 | `updateBTBAtSquash` | `params.updateBTBAtSquash` | `bool` | If `true`, BTB is updated at squash time instead of commit. Enables earlier training but risks BTB pollution from wrong-path branches. |
-| `instShiftAmt` | `params.instShiftAmt` | `unsigned` | Number of bits to shift instruction addresses for predictor indexing. For fixed-width ISAs (Arm, RISC-V), set to `log2(instruction_width_in_bytes)` (e.g., 2 for 4-byte instructions) since the low bits are always zero. For variable-length ISAs (x86), set to 0. This parameter is propagated to all sub-predictors. |
+| `instShiftAmt` | `params.instShiftAmt` | `unsigned` | Number of bits to shift instruction addresses for predictor indexing. For fixed-width ISAs (Arm, RISC-V), set to `log2(instruction_width_in_bytes)` (e.g., 2 for 4-byte instructions) since the low bits are always zero. For variable-length ISAs (x86), set to 0. This parameter is propagated to all sub-predictors. **Note:** The BPredUnit itself does not apply any shift to PC addresses before calling sub-predictors — it passes raw PC values to `btb->lookup()`, `cPred->lookup()`, `iPred->lookup()`, and `ras->push()/pop()`. The shift is applied internally by each sub-predictor when computing SRAM indices. For a hardware implementer, this means the shift logic belongs in the sub-predictor interfaces, not in the BPredUnit orchestration layer. |
 | `speculativeHistUpdate` | `params.speculativeHistUpdate` | `bool` | If `true` (default), conditional predictor history registers are updated speculatively at prediction time. If `false`, history is only updated at commit. Affects prediction accuracy vs. squash complexity trade-off. Propagated to `ConditionalPredictor` and `TAGE` sub-predictors. |
 | `takenOnlyHistory` | `params.takenOnlyHistory` | `bool` | If `true`, the global history register is built only from taken branches (2-bit counters) instead of direction history from all branches. Widely implemented in modern server CPUs. Propagated to `TAGE` sub-predictors. |
 | `MaxBPUHistoryDepth` | (implicit) | `unsigned` | Maximum number of in-flight predictor history entries per thread. Determines `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)`. Bounds the history checkpoint SRAM depth. In gem5 the deque is unbounded; a hardware implementation must define this. **Minimum value:** `FTQSize + commitWidth × commitLatency` (see Section 5.2.1). **Example:** For `FTQSize=32`, `commitWidth=8`, `commitLatency=5`: `MaxBPUHistoryDepth ≥ 32 + 8×5 = 72`; rounding up to a power-of-2 convenience boundary gives 128, yielding `HistPtrWidth = log2(129) = 8 bits`. **Width equivalence:** `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`, where `HistWidth` is the generic top-level spec term and `HistPtrWidth`/`BPUHistIdxWidth` are the concrete widths under the anchor/index encoding (see Section 3.1.2 note). |
@@ -1178,7 +1207,7 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `ras` | `params.ras` | `ReturnAddrStack*` | RAS sub-predictor instance. Stack depth (typically 16–32 entries) is configured separately. **Optional sub-predictor:** May be `nullptr` if return address prediction is not supported. When absent, the C++ code gates all `ras` calls with `if (ras)` checks ([bpred_unit.cc:211](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L211), [bpred_unit.cc:389](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L389), [bpred_unit.cc:437](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L437), [bpred_unit.cc:538](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L538)). In hardware, absence of the RAS eliminates the `rasHistIdx` field from PredictorHistory, the RAS checkpoint SRAM, and all RAS-related interface signals. |
 | `conditionalBranchPred` | `params.conditionalBranchPred` | `ConditionalPredictor*` | Conditional predictor instance (e.g., TAGE, gshare, bimodal). |
 | `indirectBranchPred` | `params.indirectBranchPred` | `IndirectPredictor*` | Indirect predictor instance. **Optional sub-predictor:** May be `nullptr` if indirect prediction is not supported. When absent, the C++ code gates all `iPred` calls with `if (iPred)` checks ([bpred_unit.cc:254](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L254), [bpred_unit.cc:384](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L384), [bpred_unit.cc:447](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L447), [bpred_unit.cc:531](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L531)). In hardware, absence of the indirect predictor eliminates the `indHistIdx` field from PredictorHistory, the indirect predictor checkpoint SRAM, and all `iPred`-related interface signals. The `bpu_btb_lookup_is_call`/`is_return` signals and RAS still function independently. |
-| `CondHistCheckpointWidth` | (derived) | `unsigned` | Bit width of the conditional predictor checkpoint storage per history entry. Determined by the conditional predictor configuration. **Derivation formula:** `CondHistCheckpointWidth = GHR_width + local_history_index_width + path_history_width + Σ(tagged_table_index_widths)`, where: `GHR_width = log2(globalPredictorSize)` for gshare/TAGE, `local_history_index_width = log2(localHistoryTableSize)` for local predictors, `path_history_width` = path history register width, `tagged_table_index_widths = Σ(log2(numSets_i) + tagBits_i)` for TAGE-style tagged components. This parameter sizes the conditional predictor checkpoint SRAM and determines the per-entry storage cost in the circular buffer (Section 5.2.1). Typical values: gshare (GHR=20): ~20 bits; TAGE-8 (maxHist=400): ~500 bits; TAGE-SC-L (maxHist=1000): ~1200 bits; perceptron (maxHist=40): ~40 bits. |
+| `CondHistCheckpointWidth` | (derived) | `unsigned` | Bit width of the conditional predictor checkpoint storage per history entry. Determined by the conditional predictor configuration. **Derivation formula:** `CondHistCheckpointWidth = GHR_width + local_history_index_width + path_history_width + Σ(tagged_table_index_widths)`, where: `GHR_width = log2(globalPredictorSize)` for gshare/TAGE, `local_history_index_width = log2(localHistoryTableSize)` for local predictors, `path_history_width` = path history register width, `tagged_table_index_widths = Σ(log2(numSets_i) + tagBits_i)` for TAGE-style tagged components. This parameter sizes the conditional predictor checkpoint SRAM and determines the per-entry storage cost in the circular buffer (Section 5.2.1). Typical values: gshare (GHR=20): ~20 bits; TAGE-8 (maxHist=400): ~500 bits; TAGE-SC-L (maxHist=1000): ~1200 bits; perceptron (maxHist=40): ~40 bits. **Worked example (TAGE-8 with `maxHist=400`, `numSets=256`, `tagBits=12`):** `GHR_width = 400`, `path_history_width = 32`, `Σ(tagged_table_index_widths) = 8 × (log2(256) + 12) = 8 × 20 = 160`. Total: `CondHistCheckpointWidth = 400 + 32 + 160 = 592 bits`. |
 
 ---
 
@@ -1266,6 +1295,8 @@ The fixed-width encoding ensures that each checkpoint SRAM entry has a uniform s
 4. **Performance counters:** Zeroed.
 
 The BPU is ready to accept predictions immediately after reset — no warm-up sequence is required. Sub-predictor counters will train naturally as branches are predicted and committed.
+
+**Power and clock gating:** When the BPU is in a low-power state (indicated by `bpu_drain_complete` asserted and no prediction requests in flight), the following clock-gating opportunities are available: (1) sub-predictor SRAMs (BTB, cPred counter tables, iPred target cache, RAS stack) can be clock-gated when no prediction, lookup, update, or squash operation is in flight; (2) the conditional predictor's counter tables can be power-gated during long idle periods (e.g., when a thread is halted), since they are only needed for prediction accuracy and will retrain naturally after power-up; (3) the history circular buffer SRAM can be clock-gated when `count == 0` for all threads. Clock gating should not be applied to the prediction request/response registers or the `bpu_hist_full`/`bpu_predict_req_ready` signals, as these must remain active to wake the BPU when a new prediction request arrives.
 
 **Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** via the `bpu_drain_complete` signal (Section 3.5.2) that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This signal may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
 

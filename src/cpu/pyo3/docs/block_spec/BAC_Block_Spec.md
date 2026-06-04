@@ -177,6 +177,22 @@ is called to update the global `Active`/`Inactive` stage status. If any
 activity occurred, `cpu->activityThisCycle()` is called to prevent the
 simulator from descheduling the CPU.
 
+> **Cycle boundary vs. combinational operations:** Within a single `tick()`
+> cycle, all operations are combinational (evaluated within the same clock
+> period). The cycle boundary is crossed only at the registered writes in
+> Phase 3 (FTQ SRAM write, `bacPC` latch, `bacStatus` latch). Specifically:
+> - **Sampled at cycle start:** Backward bus signals (`fromCommit`,
+>   `fromDecode`, `fromFetch`), FTQ status flags (`ftq_is_full`,
+>   `ftq_is_locked`, `ftq_is_ready`), stall flags, and `bacStatus[tid]`
+>   from the previous cycle's latch.
+> - **Combinational within cycle:** `checkSignalsAndUpdate()` priority chain,
+>   `generateFetchTargets()` BTB scan + prediction, `squashBpuHistories()`,
+>   and `squash()` PC redirect — all evaluate combinationally based on the
+>   sampled inputs.
+> - **Registered at cycle end:** FTQ entry insertion, `bacPC[tid]` update,
+>   `bacStatus[tid]` update, `bpu_update_*` / `bpu_squash_*` signals to BPU
+>   (non-critical path, registered outputs).
+
 ### 2.2 Signal Checking and State Update (`checkSignalsAndUpdate`)
 
 [checkSignalsAndUpdate()](file:///home/cp/gem5/src/cpu/o3/bac.cc#L374-L461)
@@ -341,13 +357,6 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
         search_addr += minInstSize
 
     // Set end PC to last searched address
-    // NOTE: This modifies bacPC[tid] in place before the FT is finalized.
-    // In the current single-cycle C++ model, this is safe because
-    // checkSignalsAndUpdate() runs before generateFetchTargets() in tick(),
-    // so no squash can arrive mid-loop. In a pipelined HW implementation
-    // where generateFetchTargets() spans multiple cycles, bacPC must be
-    // buffered (shadow register) so that a mid-loop squash does not
-    // corrupt the PC.
     curPC.set(search_addr)
 
     if branch_found:
@@ -373,6 +382,37 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
         bacStatus[tid] = FTQFull
         break
 ```
+
+> **Hardware Implementation Note — `bacPC` shadow register:** The pseudocode
+> above modifies `bacPC[tid]` in place (`curPC.set(search_addr)` at line
+> `curPC.set(search_addr)`, and `bacPC[tid] = next_pc` at the loop bottom).
+> In the current single-cycle C++ model, this is safe because
+> `checkSignalsAndUpdate()` runs before `generateFetchTargets()` in `tick()`,
+> so no squash can arrive mid-loop. In a pipelined HW implementation where
+> `generateFetchTargets()` spans multiple cycles, `bacPC` must be buffered
+> via a **shadow register** so that a mid-loop squash does not corrupt the
+> PC. The shadow register holds the working copy of `bacPC` during the
+> generation loop; it is committed to the architectural `bacPC` register
+> only when the fetch target is successfully finalized and inserted into the
+> FTQ. On squash, the shadow register is discarded and the architectural
+> `bacPC` (which was set by `squash()`) is used for the next generation
+> attempt.
+
+> **Hardware Implementation Note — `finalize()` parameter-to-signal mapping:**
+> The `curFT->finalize(curPC, branch_found, predict_taken, next_pc)` call
+> populates the FTQ entry fields as follows:
+>
+> | `finalize()` Parameter | FTQ Signal (Section 3.1) | Description |
+> |------------------------|--------------------------|-------------|
+> | `curPC` (end address) | `ftq_end_pc` | Last instruction address in the basic block |
+> | `branch_found` | `ftq_is_branch` | Whether the FT ends with a branch (BTB hit) |
+> | `predict_taken` | `ftq_branch_taken` | Whether the branch was predicted taken |
+> | `next_pc` (predicted target or fallthrough) | `ftq_pred_target` | Predicted next PC (valid only when `ftq_is_branch == 1`) |
+>
+> The remaining FTQ signals are populated from other sources:
+> `ftq_start_pc` from `bacPC[tid]` at loop entry, `ftq_seqnum` from
+> `cpu->getAndIncrementFTSeq()`, `ftq_tid` from the thread ID, and
+> `ftq_bpred_hist` from the BPU prediction response (`bpu_predict_hist_ptr`).
 
 **Termination conditions** for the inner loop (per cycle):
 1. A branch is detected via BTB hit — create FT ending at the branch.
@@ -610,7 +650,10 @@ worst case (non-branch path is trivially `advancePC` + register write):
 > (5–10 ps) + FTQ metadata read (`ft->isExitBranch()`, `ft->bpuHistory`
 > comparison) (10–20 ps) + `inst->setPredTarg()`/`inst->setPredTaken()`
 > (10–20 ps) + FTQ exit check (10–20 ps) = **35–70 ps total**, well within
-> any target frequency budget.
+> any target frequency budget. This timing assumes the FTQ head entry is held
+> in a **head register** (not SRAM), so that `ft->isExitBranch()` and
+> `ft->bpuHistory` are available combinationally. If the FTQ head entry
+> requires an SRAM read, add 1 cycle of latency to the `updatePC()` path.
 
 ### 2.7 Squash Handling
 
@@ -902,6 +945,15 @@ Only the `bpu->squash()` / `bpu->update()` calls have effect.
 This interface carries completed fetch targets from BAC to the FTQ.
 In coupled mode, this interface is inactive.
 
+> **Timing clarification:** All `bac_to_ftq` signals are marked "Registered
+> (1 cycle)" because they are visible to Fetch (the consumer) one cycle after
+> BAC asserts them — the FTQ SRAM write and register stage add 1 cycle of
+> latency. However, BAC's own reads of FTQ status (`ftq_is_full`,
+> `ftq_is_locked`, `ftq_is_ready`, `ftq_is_empty` in Section 3.5) are
+> **combinational** — BAC samples these flags in the same cycle they are
+> updated, because they reflect the FTQ's internal state at the start of the
+> current cycle.
+
 > **Parent spec reference:** Section 3.1.1
 
 | Signal | Width | Direction | Description | Timing |
@@ -998,6 +1050,21 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 > AND the ROB is empty, cleared after evaluation) is a Commit-internal detail
 > that does not affect BAC's operation.
 
+> **Squash type derivation:** The commit-to-BAC interface does not carry an
+> explicit `squash_type` signal. Instead, BAC derives the squash type from
+> existing signals:
+> - **Corrective squash** (`bpu_squash_type = Corrective`): triggered when
+>   `bc_mispredict_inst != 0` (i.e., the squashing instruction is a branch
+>   mispredict). The C++ code checks `mispredictInst && mispredictInst->isControl()`
+>   at [bac.cc:293-329](file:///home/cp/gem5/src/cpu/o3/bac.cc#L293-L329).
+>   In hardware, this is equivalent to `bc_mispredict_inst_valid == 1`.
+> - **Simple squash** (`bpu_squash_type = Simple`): triggered when
+>   `bc_mispredict_inst == 0` (trap, interrupt, or non-control instruction).
+>   The BPU receives only a sequence-number-based squash with no branch
+>   direction correction.
+> The same derivation logic applies to Decode squashes: `bc_decode_branch_mispredict_to_fetch`
+> determines corrective vs. simple.
+
 #### 3.3.2 Decode → BAC (via `fromDecode` wire, delay = `decodeToFetchDelay`)
 
 | Signal | Width | Direction | gem5 Source Field | BAC Usage |
@@ -1013,6 +1080,14 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 > consumed by Fetch for PC redirect logic.
 
 #### 3.3.3 Fetch → BAC (via `fromFetch` wire, delay = `fetchToBacDelay`)
+
+> **Hardware implementation note:** In the C++ model, Fetch communicates
+> redirects to BAC via `fromFetch` signals (`bc_fetch_squash`, `bc_fetch_next_pc`).
+> In hardware, this path is superseded by the dedicated `bac_resteer` interface
+> (Section 3.6), which is the canonical Fetch→BAC redirect mechanism. The
+> `fromFetch` signals are retained here for C++ model compatibility but should
+> be considered **redundant** for hardware implementations — use `bac_resteer`
+> instead. See Section 3.6 for the `bac_resteer` protocol.
 
 | Signal | Width | Direction | gem5 Source Field | BAC Usage |
 |--------|-------|-----------|-------------------|-----------|
@@ -1298,7 +1373,10 @@ storage).
 >    is required (read the entry, modify the `actuallyTaken` bit, write back).
 >    Alternatively, storing `actuallyTaken` in a separate 1-bit-wide SRAM
 >    (indexed by FTQ entry position) eliminates the read-modify-write and
->    reduces the write port to a single bit per entry.
+>    reduces the write port to a single bit per entry. **This is the
+>    recommended default for hardware implementations** — a 1-bit-wide SRAM
+>    is negligible in area and avoids contention on the main metadata SRAM
+>    write port.
 > 4. **Timing:** The write-back occurs on the cycle when Commit's backward
 >    bus signal arrives at BAC (after `commitToFetchDelay` cycles). It is
 >    non-critical — the `actuallyTaken` value is consumed only during
@@ -1428,6 +1506,7 @@ into its constituent wires. The following table maps the naming differences:
 | `bpu_squash_history_anchor` (HistPtrWidth) | `bpu_squash_history_anchor` (HistPtrWidth) | Same signal, same width name. Naming now consistent between block spec and parent spec. |
 | `bpu_insert_history_ptr` (HistPtrWidth) | `bpu_insert_history_ptr` (HistPtrWidth) | Same signal, same width name. Naming now consistent between block spec and parent spec. |
 | `bpu_placeholder_resp_hist` (HistPtrWidth) | Not present in parent spec | Block spec adds the BPU response signal for `branchPlaceholder()`; parent spec only lists request-side signals. |
+| `bpu_predict_req_ready` (1 bit) | Not present in parent spec | Block spec adds the BPU back-pressure signal for prediction requests. When deasserted, BAC must stall `generateFetchTargets()` after the current FT. The parent spec's Section 3.3.21 does not include this signal; it should be added for hardware completeness. |
 | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, `bac_resteer_ack` (5 signals) | `bc_fetch_squash`, `bc_fetch_next_pc` (2 signals on shared backward bus) | Block spec defines a dedicated point-to-point `bac_resteer` bundle; parent spec routes the same logical redirect through the shared backward control bus. See Section 3.6 and M2 resolution. |
 | `ftq_bpred_hist` (HistPtrWidth) | `ftq_bpred_hist` (HistWidth) | Same signal, refined width name for consistency with other `HistPtrWidth` signals. |
 | `bac_to_ftq` (Section 3.1) | `bac_to_ftq` (Section 3.1.1) | Identical interface; block spec adds timing classification and `ftq_is_*` combinational control signals. |
@@ -1589,7 +1668,7 @@ for code organization reasons (see Section 7.2).
 | `updatepc_inst_is_last_microop` | 1 | Fetch → BAC | Microop is the last in its macroop | Combinational |
 | `updatepc_inst_seqnum` | SeqNumWidth | Fetch → BAC | Instruction sequence number | Combinational |
 | `updatepc_inst_branch_type` | BranchTypeWidth | Fetch → BAC | Branch type from pre-decode (valid when `is_control=1`) | Combinational |
-| `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size) | Combinational |
+| `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size). **Redundant with decomposed flags** — in hardware, the decomposed signals `updatepc_inst_branch_type`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, and `updatepc_inst_size` together carry the same information. The C++ code passes the full `StaticInstPtr` which is used for `isControl()`, `isMicroop()`, `isLastMicroop()`, `advancePC()`, and branch type determination. Hardware implementations should omit this signal and use the decomposed flags instead. | Combinational |
 | `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction size in bytes (for `advancePC`) | Combinational |
 | `updatepc_fetch_pc` | PCStateWidth | Fetch ↔ BAC | Current fetch PC (in); updated next PC (out) | Combinational (in/out) |
 | `updatepc_ft_ptr` | FTQEntryPtrWidth | Fetch → BAC | Current fetch target pointer (decoupled mode). `0` = no active FT (coupled mode). | Combinational |
@@ -1832,6 +1911,14 @@ The global stage status is updated by `updateBACStatus()` at the end of each
 cycle. It iterates over active threads; if any thread is `Running` or
 `Squashing`, the stage is `Active`. Otherwise, it is `Inactive`.
 
+> **Power management note:** When the global stage status is `Inactive`,
+> BAC's combinational logic (BTB scan, prediction, FTQ write) is idle.
+> Hardware implementations may clock-gate the BAC pipeline in this state
+> to reduce dynamic power. The `Inactive` → `Active` transition is triggered
+> by any backward bus signal (commit squash, decode squash, or stall
+> release) that sets a thread to `Running` or `Squashing`. The wake-up
+> latency is 1 cycle (the signal is sampled at the next cycle boundary).
+
 ---
 
 ## 5. Timing
@@ -2029,6 +2116,7 @@ Cycle N+1: FTQ entry visible to Fetch (registered output from bac_to_ftq pipelin
 | Source | Detection Latency | BAC Response Latency | Total Redirect Latency |
 |--------|-------------------|----------------------|------------------------|
 | **Commit squash** | 1 cycle (IEW→Commit forward bus) + `commitToFetchDelay` cycles backward bus | 1 cycle (`Squashing` → `Running` transition) | `1 + commitToFetchDelay + 1` cycles (gem5). With combinational backward bus (this spec's recommendation): `2` cycles. |
+| **Commit squash (background drain)** | Same as above | N cycles (`Squashing` persists until FTQ drain completes) | `1 + commitToFetchDelay + N` cycles, where N depends on FTQ depth and drain bandwidth. The `Squashing` state in Section 2.7.1 may last multiple cycles if background drain is used for bulk FTQ invalidation rather than single-cycle squash. |
 | **Decode squash** | `decodeToFetchDelay` cycles backward bus | 1 cycle | `decodeToFetchDelay + 1` cycles (gem5). With combinational backward bus: `1` cycle. |
 | **Fetch squash** | `fetchToBacDelay` cycles backward bus | 1 cycle | `fetchToBacDelay + 1` cycles (gem5). With combinational backward bus: `1` cycle. |
 
@@ -2212,6 +2300,16 @@ BAC thread scheduling logic.
    `bpu_squash_tid`, and `bpu_update_tid` signals already carry thread IDs.
    The BPU's internal structures (RAS, direction predictor, BTB) must
    either be replicated per thread or support thread-tagged access.
+
+5. **Per-thread squash isolation:** Squashes are per-thread — a squash on
+   thread T0 does not affect thread T1's `bacStatus`, `bacPC`, or FTQ
+   entries. The C++ code processes squashes within the per-thread loop in
+   `checkSignalsAndUpdate()`, and each thread has its own `bacStatus[tid]`
+   state. For hardware implementations, this means the FTQ SRAM must
+   support per-thread invalidation without blocking other threads' read/write
+   ports. A static FTQ partition (item 1 above) naturally provides this
+   isolation; a shared FTQ requires per-thread valid-bit clearing that
+   does not stall other threads' accesses.
 
 ### 7.7 `wroteToTimeBuffer` Dead Code
 

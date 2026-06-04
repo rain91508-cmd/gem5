@@ -70,9 +70,14 @@ regClasses.at(VecRegClass)->numRegs()`. Each vector register has
 `elemsPerVec` element lanes, each addressable as a separate scalar register.
 
 The sizing formula assumes a fixed ratio between architectural vector-element
-and vector registers. If the ISA permits variable-length vectors (e.g., SVE
-with runtime VL), `elemsPerVec` must be set to the **maximum** supported
-value so that all possible element lanes have a physical register entry.
+and vector registers. The formula requires `NumArchVecElemRegs % NumArchVecRegs == 0`
+as a precondition — the integer division `NumArchVecElemRegs / NumArchVecRegs`
+must equal `elemsPerVec` (the number of element lanes per vector register). In
+gem5, this is guaranteed by the ISA registration code, but a hardware implementer
+should verify this assumption for their target ISA. If the ISA permits
+variable-length vectors (e.g., SVE with runtime VL), `elemsPerVec` must be set
+to the **maximum** supported value so that all possible element lanes have a
+physical register entry.
 
 ### 2.3 Wide Register Support
 
@@ -82,12 +87,15 @@ Vector, predicate, and matrix registers may exceed `RegVal` width (typically
 - **Scalar classes** (Int, Float, VecElem, CC): `getReg()` returns `RegVal`
   directly ([regfile.hh:173-203](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173-L203)).
   **Note:** The scalar `getReg()` overload panics on wide register classes
-  (Vec, VecPred, Mat) and `InvalidRegClass` — it hits the `default` case
-  in the switch ([regfile.hh:200-201](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L201)).
-  In hardware, this means `rf_read_req_valid` must never be asserted for a
-  wide-class register on the scalar read path; wide reads must use the wide
+  (Vec, VecPred, Mat), `MiscRegClass`, and `InvalidRegClass` — it hits the
+  `default` case in the switch ([regfile.hh:200-201](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L201)).
+  `MiscRegClass` also falls into the `default` case because misc register
+  data does not reside in the PhysRegFile (see Section 2.4). In hardware,
+  this means `rf_read_req_valid` must never be asserted for a wide-class or
+  misc-class register on the scalar read path; wide reads must use the wide
   read interface (Section 3.7 for `MULTI_BEAT`, or `MaxDataWidth`-wide
-  `rf_read_data` for `WIDE_BUS`/`DEDICATED_PORT`).
+  `rf_read_data` for `WIDE_BUS`/`DEDICATED_PORT`), and misc reads must use
+  the CSR file interface (Section 5.3).
 - **Wide classes** (VecReg, VecPredReg, MatReg): `getReg(phys_reg, void*)`
   copies via `memcpy` into a caller-provided buffer
   ([regfile.hh:218-234](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L218-234));
@@ -185,6 +193,27 @@ preserves this model — where the FU receives the full source register and
 produces a full-width result — can use byte-write strobes to mask unmodified
 bytes without a read-modify-write sequence. Approach 2 (RMW via the register
 file) should be used only when the FU cannot retain the full register value.
+
+**Method × register class behavior matrix:** The following table summarizes
+the behavior of each C++ access method for each register class, derived from
+the switch statements in [regfile.hh:172-333](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L172-L333).
+This is the authoritative reference for hardware implementers determining which
+register-class and method combinations are valid, which panic, and which are
+no-ops.
+
+| Method \ Class | Int | Float | Vec | VecElem | VecPred | Mat | CC | Misc | Invalid |
+|----------------|-----|-------|-----|---------|---------|-----|-----|------|---------|
+| `getReg(PhysRegIdPtr)` (scalar) | ✓ | ✓ | **panic** | ✓ | **panic** | **panic** | ✓ | **panic** | **panic** |
+| `getReg(PhysRegIdPtr, void*)` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | **panic** | **panic** |
+| `getWritableReg()` | **panic** | **panic** | ✓ | **panic** | ✓ | ✓ | **panic** | **panic** | **panic** |
+| `setReg(PhysRegIdPtr, RegVal)` (scalar) | ✓ | ✓ | **panic** | ✓ | **panic** | **panic** | ✓ | **panic** | no-op |
+| `setReg(PhysRegIdPtr, const void*)` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | **panic** | **panic** |
+
+**Hardware implications:**
+- **Scalar read path** (`rf_read_req_valid` with scalar class): Valid for Int, Float, VecElem, CC only. Must never be asserted for Vec, VecPred, Mat, Misc, or Invalid classes.
+- **Wide read path** (`rf_read_req_valid` with wide class + multi-beat or wide-bus response): Valid for Vec, VecPred, Mat only. The `void*` overload also handles scalar classes, but in hardware the scalar read path is preferred for scalar classes.
+- **CSR read path** (`csr_read_valid`): Required for Misc class. The PhysRegFile has no data storage for misc registers.
+- **Write path**: InvalidRegClass writes must be prevented at the source (writeback stage gates `rf_write_req_valid`). The scalar `setReg` silently ignores InvalidRegClass (no-op), but the `void*` overload panics — hardware must not rely on the no-op behavior.
 
 ### 2.4 MiscRegClass Special Handling
 
@@ -449,6 +478,15 @@ signals are ignored.
 - `phys_reg_class`: `RegClassWidth` bits (register class selector)
 - `phys_reg_index`: `log2(MaxPhysRegsPerClass)` bits (index within class)
 
+**Note on `phys_reg_flat_index`:** The top-level spec Section 3.4.17 includes
+`phys_reg_flat_index` as a sub-field of `PhysRegIdWidth`, noting it "need not
+be a separate wire." The block spec's `PhysRegIdWidth` decomposition above
+does not include `phys_reg_flat_index` because it is a construction-time-only
+value consumed by the Scoreboard and FreeList, not by the PhysRegFile's
+read/write path (see Section 8.3 for the full explanation). The flat index
+can be derived from `(phys_reg_class, phys_reg_index)` via the offset table
+in Section 5.4.
+
 **`PhysRegIdWidth` does not include a thread-ID field.** In SMT
 configurations, thread isolation is provided entirely by the per-thread
 rename maps, which ensure disjoint physical register ID allocation. SRAM
@@ -554,7 +592,7 @@ with `MaxDataWidth`-wide data.
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
-| `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (used when `RF_READ_LATENCY ≥ 1`) |
+| `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (used when `RF_READ_LATENCY ≥ 1`; **omitted when `RF_READ_LATENCY = 0`**) |
 | `rf_ecc_corrected` | 1 | PhysRegFile → Execute | Pulse: single-bit ECC error was corrected on the current read data (see Section 9.1) |
 | `rf_ecc_uncorrectable` | 1 | PhysRegFile → Execute | Pulse: uncorrectable (double-bit) ECC error detected on the current read data (see Section 9.1) |
 
@@ -791,6 +829,30 @@ buffer is full), the IQ must not issue the wide-register read until the
 buffer is available. The PhysRegFile delivers beats on consecutive cycles
 once the SRAM read completes (see Section 4.7 for SRAM latency interaction).
 
+**Wide-read staging buffer flow control:** Since the execute unit must accept
+all beats without per-beat flow control, the IQ must ensure the execute
+unit's staging buffer (`WideBeats × DataWidth` bits) is available before
+issuing a wide-register read. Two mechanisms are available:
+
+1. **IQ-internal tracking (recommended):** The IQ tracks wide-read buffer
+   occupancy internally. When a wide-register instruction is issued, the IQ
+   marks the execute unit's wide staging buffer as occupied. The buffer is
+   marked available when the execute unit consumes the full wide operand
+   (signaled by the execute unit's internal wide-operand-valid → consumed
+   transition). The IQ must not issue a second wide-register read to the same
+   execute unit until the buffer is available. This approach requires no
+   additional interface signals — the IQ infers buffer state from its own
+   issue/complete tracking.
+
+2. **Explicit buffer-status signal (alternative):** An `rf_read_wide_ready`
+   signal from the execute unit to the IQ indicates whether the execute unit's
+   wide staging buffer is available. The IQ checks this signal before issuing
+   a wide-register read. This approach adds one signal per execute unit with
+   wide-register capability but provides a direct hardware indication of
+   buffer availability, which is useful when the IQ cannot easily track
+   execute-unit-internal state (e.g., in a decoupled front-end/back-end
+   design).
+
 ---
 
 ## 4. Timing
@@ -907,6 +969,18 @@ This rule applies regardless of `RF_READ_LATENCY`:
 Multiple write ports may match the same read; in that case, the **highest-
 priority writeback slot** (determined by a fixed priority encoding, typically
 lowest slot index wins) supplies the bypass data.
+
+**Wide register bypass limitation:** When `WIDE_REGISTER_MODE = MULTI_BEAT`,
+wide register bypass is **not supported** through the scalar forwarding
+network. Back-to-back wide-register dependent instructions must wait for the
+full multi-beat read latency (`RF_READ_LATENCY + WideBeats` cycles) without
+bypass. This is because the scalar forwarding network carries `DataWidth`-wide
+data, which is insufficient for wide registers that span multiple beats. A
+separate wide forwarding path could be added but is typically not
+cost-effective given the low frequency of back-to-back wide-register
+dependencies. When `WIDE_REGISTER_MODE = WIDE_BUS` or `DEDICATED_PORT`, wide
+register bypass is supported via `MaxDataWidth`-wide comparators and MUXes
+(see Section 6.4.1 for the forwarding network structure).
 
 ### 4.5 Multi-Beat Transfer Arbitration
 
@@ -1039,9 +1113,12 @@ for `WideBeats` cycles (cycles N through N+WideBeats-1). A multi-beat read
 locks its sub-file read port for `RF_READ_LATENCY + 1` cycles (1 cycle for
 `RF_READ_LATENCY = 0`, 2 cycles for `RF_READ_LATENCY = 1`, 3 cycles for
 `RF_READ_LATENCY = 2`); the port is released after the SRAM read completes,
-and beat delivery continues after lock release (see Section 4.7). During the
-lock period, no other access (scalar or wide) to the same sub-file port is
-permitted.
+and beat delivery continues after lock release (see Section 4.7). The "+1" in
+the lock duration formula accounts for the SRAM output registration pipeline
+stage: even when `RF_READ_LATENCY = 0` (combinational SRAM read), the output
+must be registered for one cycle before beat delivery begins, so the port
+remains locked for one cycle. During the lock period, no other access (scalar
+or wide) to the same sub-file port is permitted.
 
 **Write buffer sizing:** The writeback stage must provide a staging buffer of
 size `WideBeats × DataWidth` bits to hold the full wide register value while
@@ -1098,6 +1175,35 @@ Key implications of this interaction:
    `RF_WRITE_LATENCY = 1`, add one cycle to the Scoreboard update timing
    (the write data is registered at the SRAM input, so the last beat is
    committed one cycle later; see Section 4.2).
+
+**Beat-delivery pipeline structure for overlapping wide reads:** When the
+read port is released before beat delivery completes (as described in point 2
+above), the PhysRegFile must track in-flight beat deliveries while accepting
+new read requests. The beat-delivery pipeline is structured as follows:
+
+- **Per-sub-file beat-delivery shift register:** Each wide-register sub-file
+  (Vec, VecPred, Mat) maintains a `WideBeats`-entry shift register that holds
+  the SRAM read output. After the SRAM read completes, the full register data
+  is loaded into the shift register. One beat is shifted out per cycle on
+  `rf_read_wide_data`, with `rf_read_wide_beat` incremented each cycle. The
+  shift register operates independently of the SRAM read port — once loaded,
+  it drains without holding the port.
+
+- **Maximum overlapping wide reads:** At most **one** wide read per sub-file
+  can have its beats in delivery at any time. This is because the sub-file
+  read port is locked during the SRAM access phase (`RF_READ_LATENCY + 1`
+  cycles), and the port is released only after the SRAM data has been loaded
+  into the shift register. A second wide read to the same sub-file can be
+  accepted immediately after port release, but its beat delivery cannot begin
+  until the first read's shift register has fully drained (i.e., after
+  `WideBeats` cycles). Therefore, the maximum overlap is: one read in SRAM
+  access + one read in beat delivery = 2 concurrent wide reads per sub-file.
+
+- **Beat ordering guarantee:** Beats from different wide reads to the same
+  sub-file are delivered **sequentially**, not interleaved. The first read's
+  beats complete before the second read's beats begin. This is because there
+  is only one `rf_read_wide_data` output bus per sub-file — it cannot carry
+  beats from two different reads simultaneously.
 
 ### 4.8 Multi-Beat Transfer Timing Diagrams
 
@@ -1378,6 +1484,18 @@ Scoreboard. The PhysRegFile is purely a bank of SRAM arrays keyed by
 For the Scoreboard update gating by pinned-write counters, see Section 3.4
 and the Scoreboard block spec Section 2.4.
 
+**`isAlwaysReady()` cross-reference:** The `PhysRegId` class has an
+`isAlwaysReady()` method ([reg_class.hh:488-491](file:///home/cp/gem5/src/cpu/reg_class.hh#L488-L491))
+that returns `true` for serializing (non-renameable) register classes. This
+method is used by the Scoreboard to short-circuit readiness tracking —
+`isAlwaysReady()` registers are always marked ready and never have their
+Scoreboard bits cleared or set. The PhysRegFile itself does not use
+`isAlwaysReady()` (it is a pure data storage element with no readiness
+logic), but hardware implementers tracing the full data path should be aware
+of this mechanism. See the Scoreboard block spec Section 2.3 for the
+`isAlwaysReady()` short-circuit specification and the IQ block spec for its
+use in dependency tracking.
+
 ---
 
 ## 6. Port Model
@@ -1476,6 +1594,47 @@ two source operands mapping to the same bank cannot be read in the same cycle.
 The IQ must either serialize their issue or provide dual read ports per bank.
 The bank conflict check can be performed by comparing `phys_reg_index[0]` of
 all source operands for the same class.
+
+### 6.3.5 SRAM Compiler Constraints
+
+Practical SRAM compiler constraints affect the register file design. The
+following constraints should be considered when mapping the spec's port and
+sizing requirements to available SRAM compiler configurations:
+
+- **Multi-ported SRAM availability:** Most foundry SRAM compilers support
+  1R1W (single-read, single-write) or 2R1W configurations natively. Higher
+  port counts (e.g., 4R2W) require SRAM replication — duplicating the array
+  for each additional read port. For the PhysRegFile, this means that
+  sub-files requiring more than 2 read ports must use replicated SRAMs, with
+  area scaling linearly with port count. The even/odd banking strategy
+  (Section 6.3) halves the per-bank port requirement at the cost of bank
+  conflict handling.
+
+- **SRAM aspect ratio limits:** Foundry SRAM compilers impose maximum
+  depth-to-width aspect ratio constraints (typically 4:1 to 16:1). A very
+  deep, narrow SRAM (e.g., 1024 entries × 64 bits) may exceed the maximum
+  aspect ratio, requiring the SRAM to be split into multiple smaller arrays
+  with address decoding. Conversely, a very wide, shallow SRAM (e.g., 32
+  entries × 2048 bits) may require column muxing or splitting into byte-slice
+  sub-SRAMs (as in `MULTI_BEAT` mode, Section 6.3.3).
+
+- **Power-of-2 depth requirements:** Most SRAM compilers require depth to be
+  a power of 2. If `NumPhysRegs[class]` is not a power of 2, the SRAM depth
+  must be rounded up to the next power of 2, wasting some entries. This
+  affects the `PhysRegIdWidth` calculation — `phys_reg_index` width is
+  determined by the rounded-up depth, not the logical register count.
+
+- **Column mux requirements:** Some SRAM compilers require a minimum column
+  multiplexing factor (e.g., 2-way or 4-way). This affects the minimum
+  SRAM width — a 64-bit-wide SRAM with 4-way column mux has a 16-bit
+  physical bit-line width, which may impact read latency.
+
+- **Per-byte write strobe support:** Not all SRAM compilers support per-byte
+  write strobes (required for the `rf_write_byte_enable` optimization in
+  Section 3.3). If the target compiler does not support this feature, the
+  writeback stage must perform a read-modify-write sequence (see Section
+  6.3.3) and `rf_write_byte_enable` can be tied to all-1s at the PhysRegFile
+  boundary.
 
 ### 6.3.1 Read Port Arbitration
 
@@ -1859,7 +2018,22 @@ read/write path. In hardware, the `PhysRegIdWidth` signal bundle does not
 need to carry the flat index as a separate wire; it can be computed on
 demand from `(class, index)` via a small per-class offset lookup table.
 
-### 8.4 gem5's `setReg(InvalidRegClass)` No-Op
+### 8.4 `RegFile::clear()` Method
+
+**gem5 behavior:** The base `RegFile` class has a `clear()` method
+([cpu/regfile.hh:104](file:///home/cp/gem5/src/cpu/regfile.hh#L104)) that
+zeros all data in the register file's byte array. This is a software
+convenience method used for simulation state reset.
+
+**HW deviation:** The PhysRegFile does **not** provide a content-clear
+mechanism. After reset, SRAM contents are undefined (Section 2.6). The
+`clear()` method has no hardware equivalent — zeroing all SRAM entries would
+require a full sweep of every sub-file, which is impractical for large
+register files. Instead, the hardware relies on the Scoreboard's all-ready
+reset state and Rename's not-ready marking of destination registers to
+prevent reads of unwritten SRAM entries (see Section 2.6, Phase 2).
+
+### 8.5 gem5's `setReg(InvalidRegClass)` No-Op
 
 **gem5 behavior:** `setReg(PhysRegIdPtr, RegVal)` silently ignores writes
 to `InvalidRegClass`
@@ -1962,6 +2136,33 @@ and high port count. Power optimization strategies include:
   stalled), the SRAM arrays can be placed in retention mode (reduced voltage)
   while preserving data. Full power-down with data loss is not permitted —
   the PhysRegFile holds architecturally visible state.
+
+**Clock gating implementation details:**
+
+- **Insertion point:** Clock gating cells (integrated clock-gating cells,
+  or ICGs) should be inserted **before** the SRAM word-line decoder, not
+  after. This ensures that the entire SRAM periphery (decoder, sense
+  amplifiers, write drivers) is clock-gated when the sub-file is idle,
+  maximizing power savings. The gating enable signal is derived
+  combinationally from `rf_read_reg_class` and `rf_write_reg_class` — if
+  neither signal indicates an access to this sub-file in the current cycle,
+  the ICG disables the clock.
+
+- **Enable latency:** The clock gating enable signal is combinationally
+  derived from the current cycle's request signals, so there is no additional
+  latency for enabling or disabling the clock. The ICG passes the clock
+  through when enabled and blocks it when disabled, with the transition
+  occurring within the same cycle. The SRAM access timing (Section 4.1) is
+  unaffected by clock gating — the enable signal is valid before the clock
+  edge.
+
+- **Per-port gating:** For read port gating, each read port's
+  `rf_read_req_valid[s]` signal serves as the ICG enable for that port's
+  sense-amplifier and output register. For write port gating, each write
+  port's `rf_write_req_valid[w]` signal serves as the ICG enable for that
+  port's write driver. Per-port gating provides finer granularity than
+  per-class gating — a sub-file with 4 read ports but only 2 active reads
+  gates the unused 2 ports, saving sense-amplifier power.
 
 gem5 does not model power gating. A hardware implementation should integrate
 clock gating cells on all SRAM periphery and evaluate retention-mode
@@ -3009,3 +3210,233 @@ OUT OF SCOPE marking.
 **Change:** Updated the cross-reference in Section 2.4 to note that
 Section 3.3.25 is marked OUT OF SCOPE in the top-level spec but defines
 the CSR write/read signal requirements.
+
+### Round 7 Review Issues (DS / GLM / Kimi)
+
+#### PRF-R7-M1 (MINOR): `getReg()` scalar overload also panics on MiscRegClass
+
+**Issue:** (DS PRF-DS-1, GLM PRF-R2) Section 2.3 correctly notes the scalar
+`getReg()` panics on wide register classes (Vec, VecPred, Mat) and
+`InvalidRegClass`, but `MiscRegClass` also hits the `default` case at
+[regfile.hh:200-201](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L200-L201).
+
+**C++ Validation:** The scalar `getReg()` switch statement handles IntRegClass,
+FloatRegClass, VecElemClass, and CCRegClass explicitly. All other classes
+(VecRegClass, VecPredRegClass, MatRegClass, MiscRegClass, InvalidRegClass)
+fall into the `default: panic(...)` case. MiscRegClass is not handled because
+the PhysRegFile has no data storage for misc registers.
+
+**Validated:** Yes. MiscRegClass should be explicitly listed in the panic-class
+set.
+
+**Change:** Updated Section 2.3 to list MiscRegClass alongside wide classes
+and InvalidRegClass in the panic-class list, with explanation that misc
+register reads must use the CSR file interface (Section 5.3).
+
+#### PRF-R7-M2 (MINOR): Full method×class behavior matrix not provided
+
+**Issue:** (DS PRF-DS-2, GLM PRF-R3) The spec documents individual panic/ignore
+behaviors for specific methods and classes but does not provide a comprehensive
+method×class behavior matrix for implementers.
+
+**C++ Validation:** All five access methods (`getReg` scalar, `getReg` void*,
+`getWritableReg`, `setReg` scalar, `setReg` void*) have switch statements at
+[regfile.hh:172-333](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L172-L333).
+Each switch handles a specific set of classes; unhandled classes hit `default:
+panic(...)`. The scalar `setReg` is the only method with a no-op path
+(InvalidRegClass at line 269-270).
+
+**Validated:** Yes. A comprehensive matrix provides a single-table reference
+for all method×class combinations.
+
+**Change:** Added "Method × register class behavior matrix" table in Section
+2.3, covering all five C++ access methods × nine register classes (Int, Float,
+Vec, VecElem, VecPred, Mat, CC, Misc, Invalid), with hardware implications
+for each access path.
+
+#### PRF-R7-M3 (MINOR): VecElem sizing formula precondition not stated
+
+**Issue:** (DS PRF-DS-3, GLM PRF-R1) The formula `NumPhysVecElemRegs =
+NumPhysVecRegs × (NumArchVecElemRegs / NumArchVecRegs)` uses integer division
+that requires `NumArchVecElemRegs % NumArchVecRegs == 0`.
+
+**C++ Validation:** The formula at [regfile.cc:62-65](file:///home/cp/gem5/src/cpu/o3/regfile.cc#L62-L65)
+uses integer division of architectural register counts. In gem5, this is
+guaranteed by the ISA registration code, but a hardware implementer should
+verify this assumption for their target ISA.
+
+**Validated:** Yes. The precondition should be stated explicitly.
+
+**Change:** Added precondition note in Section 2.2 stating that the formula
+requires `NumArchVecElemRegs % NumArchVecRegs == 0`.
+
+#### PRF-R7-M4 (MINOR): `RegFile::clear()` deviation not mentioned
+
+**Issue:** (DS PRF-DS-4, GLM PRF-R8) The base `RegFile` class has a `clear()`
+method at [cpu/regfile.hh:104](file:///home/cp/gem5/src/cpu/regfile.hh#L104)
+that zeros all data. The spec states "SRAM contents are undefined" after reset
+but does not note this deviation from gem5.
+
+**C++ Validation:** `clear()` is a software convenience method with no hardware
+equivalent. The spec's "no content-clear mechanism" statement is correct.
+
+**Validated:** Yes. The deviation should be explicitly documented.
+
+**Change:** Added Section 8.4 documenting the `RegFile::clear()` deviation,
+explaining that it is a software convenience with no hardware equivalent, and
+that hardware relies on the Scoreboard/Rename mechanism to prevent reads of
+unwritten SRAM entries.
+
+#### PRF-R7-M5 (MINOR): `PhysRegId::isAlwaysReady()` not cross-referenced
+
+**Issue:** (DS PRF-DS-5, GLM PRF-R9) The `isAlwaysReady()` method on
+`PhysRegId`/`RegClass` is relevant to the Scoreboard interaction but not
+mentioned in the PhysRegFile spec.
+
+**C++ Validation:** The PhysRegFile itself does not use `isAlwaysReady()` — it
+is a pure data storage element. The method is used by the Scoreboard for
+readiness short-circuiting. A cross-reference helps implementers trace the
+full data path.
+
+**Validated:** Yes. A cross-reference improves traceability.
+
+**Change:** Added `isAlwaysReady()` cross-reference paragraph in Section 5.5,
+noting that the PhysRegFile does not use it but implementers should be aware
+of the Scoreboard's short-circuit mechanism.
+
+#### PRF-R7-S1 (SIGNIFICANT): No flow control for multi-beat read staging buffer
+
+**Issue:** (DS PRF-DS-6, GLM PRF-R5) Section 3.7 states the IQ must not issue
+a wide-register read until the execute unit's staging buffer is available, but
+no mechanism is defined for the IQ to know buffer availability.
+
+**C++ Validation:** No multi-beat or staging buffer concept in gem5 — wide
+register reads are atomic `memcpy` operations. Flow control is a hardware-only
+concern.
+
+**Validated:** Yes. The spec should define at least one mechanism for staging
+buffer flow control.
+
+**Change:** Added "Wide-read staging buffer flow control" paragraph in Section
+3.7, documenting two mechanisms: (1) IQ-internal tracking (recommended) — the
+IQ infers buffer state from its own issue/complete tracking, requiring no
+additional interface signals; (2) explicit `rf_read_wide_ready` signal
+(alternative) — a direct hardware indication from the execute unit, useful
+for decoupled designs.
+
+#### PRF-R7-M6 (MINOR): `rf_read_data_valid` conditional omission not in table
+
+**Issue:** (DS PRF-DS-8, GLM PRF-R4) Section 3.2 states `rf_read_data_valid`
+"may be physically omitted" when `RF_READ_LATENCY = 0`, but the signal is
+listed in the interface table without conditional notation.
+
+**C++ Validation:** No valid signal concept in gem5 — `getReg()` returns a
+value directly. The conditional omission is a hardware interface design choice.
+
+**Validated:** Yes. Adding the conditional notation directly in the table
+prevents confusion.
+
+**Change:** Updated the `rf_read_data_valid` description in the Section 3.2
+signal table to include "**omitted when `RF_READ_LATENCY = 0`**".
+
+#### PRF-R7-M7 (MINOR): `phys_reg_flat_index` not cross-referenced in Section 3.1
+
+**Issue:** (DS PRF-DS-11, GLM PRF-R18) The top-level spec Section 3.4.17
+includes `phys_reg_flat_index` as a sub-field of `PhysRegIdWidth`, but the
+block spec's `PhysRegIdWidth` decomposition does not include it.
+
+**C++ Validation:** The flat index is construction-time only and consumed by
+the Scoreboard and FreeList, not by the PhysRegFile read/write path
+(Section 8.3). The top-level spec notes it "need not be a separate wire."
+
+**Validated:** Yes. A cross-reference note prevents confusion for readers
+referencing both documents.
+
+**Change:** Added "Note on `phys_reg_flat_index`" paragraph in Section 3.1,
+explaining that the flat index is not included in the wire interface and
+cross-referencing Section 8.3 and Section 5.4.
+
+#### PRF-R7-S2 (SIGNIFICANT): Multi-beat read port overlap mechanism not specified
+
+**Issue:** (DS PRF-DS-12, GLM PRF-R10) Section 4.7 states the read port is
+released before beat delivery completes, allowing a new read to be accepted
+while beats are still being delivered, but the hardware mechanism for tracking
+overlapping deliveries is not defined.
+
+**C++ Validation:** No port locking or beat delivery concept in gem5. The
+overlap mechanism is a hardware-only concern.
+
+**Validated:** Yes. The spec should define the beat-delivery pipeline
+structure.
+
+**Change:** Added "Beat-delivery pipeline structure for overlapping wide reads"
+paragraph in Section 4.7, describing: (1) per-sub-file beat-delivery shift
+register that holds SRAM read output and drains independently of the read
+port, (2) maximum overlap of 2 concurrent wide reads per sub-file (one in
+SRAM access, one in beat delivery), (3) sequential beat ordering guarantee
+(no interleaving between reads).
+
+#### PRF-R7-M8 (MINOR): Wide register bypass limitation not in canonical bypass section
+
+**Issue:** (DS PRF-DS-13, GLM PRF-R7) Section 6.4.1 states that wide register
+bypass is not supported in `MULTI_BEAT` mode, but this limitation is not
+mentioned in Section 4.4 (the canonical bypass specification).
+
+**C++ Validation:** No bypass concept in gem5 — same-cycle write-then-read
+happens naturally in software. The limitation is a hardware-only concern.
+
+**Validated:** Yes. The limitation should be prominently noted in the
+canonical bypass section.
+
+**Change:** Added "Wide register bypass limitation" paragraph in Section 4.4,
+noting that `MULTI_BEAT` mode does not support wide bypass through the scalar
+forwarding network, and cross-referencing Section 6.4.1 for the forwarding
+network structure.
+
+#### PRF-R7-M9 (MINOR): Sub-file read port lock "+1" formula not clearly explained
+
+**Issue:** (DS PRF-DS-15, GLM PRF-R13) Section 4.6 states the lock duration
+is `RF_READ_LATENCY + 1` cycles, but the "+1" is not clearly explained,
+especially for `RF_READ_LATENCY = 0` where the SRAM access is combinational.
+
+**C++ Validation:** No port locking concept in gem5. The "+1" accounts for
+the SRAM output registration pipeline stage.
+
+**Validated:** Yes. The explanation should be explicit.
+
+**Change:** Added explicit explanation in Section 4.6 that the "+1" accounts
+for the SRAM output registration pipeline stage, which is present even when
+`RF_READ_LATENCY = 0`.
+
+#### PRF-R7-M10 (MODERATE): SRAM compiler constraints not discussed
+
+**Issue:** (DS PRF-DS-16, GLM PRF-R11) The spec discusses SRAM addressing and
+banking but does not address practical SRAM compiler constraints.
+
+**C++ Validation:** No SRAM compiler concept in gem5 — register files are
+software arrays. SRAM compiler constraints are hardware-only.
+
+**Validated:** Yes. Practical guidance on SRAM compiler constraints is
+valuable for implementers.
+
+**Change:** Added Section 6.3.5 (SRAM Compiler Constraints) covering:
+multi-ported SRAM availability and replication, aspect ratio limits, power-of-2
+depth requirements, column mux requirements, and per-byte write strobe
+support.
+
+#### PRF-R7-M11 (MODERATE): Clock gating implementation details not specified
+
+**Issue:** (DS PRF-DS-17, GLM PRF-R12) Section 9.2 describes per-class and
+per-port clock gating but does not specify the gating cell insertion point,
+enable latency, or per-port gating logic.
+
+**C++ Validation:** No clock gating concept in gem5. Clock gating is a
+hardware-only concern.
+
+**Validated:** Yes. Implementation details help hardware designers.
+
+**Change:** Added "Clock gating implementation details" paragraph in Section
+9.2, specifying: (1) ICG insertion point before the SRAM word-line decoder,
+(2) zero-latency enable derived combinationally from request signals,
+(3) per-port gating using `rf_read_req_valid`/`rf_write_req_valid` as ICG
+enables.

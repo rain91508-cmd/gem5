@@ -276,6 +276,16 @@ outstanding, no other thread can issue a new cache request.
 > | **Segment-by-segment (gem5-consistent)** | Request `fetchBufferSize` bytes per segment; re-request for each new segment | Simpler Fetch buffer (only `fetchBufferSize` bytes per thread); may re-hit the I-cache for same-line segments |
 > | **Full cache line buffering** | Request full `cacheBlkSize` bytes; buffer the entire line; serve multiple segments from the buffer | Larger per-thread buffer (`cacheBlkSize` bytes); eliminates redundant I-cache requests for same-line segments; requires a `cacheLineValid` flag and `cacheLinePC` register per thread |
 >
+> **Recommendation:** Full cache line buffering is the **preferred HW approach**.
+> It eliminates redundant I-cache requests for same-line segments (up to 4×
+> reduction in requests for a 64B line / 16B segment), which reduces I-cache
+> port contention and MSHR occupancy. The area cost is modest: a 64B per-thread
+> buffer vs. 16B (4× larger, but still small relative to the fetchQueue and
+> other per-thread state). The `cacheLineValid`/`cacheLinePC` registers add
+> ~1 register per thread. The segment-by-segment approach is retained for
+> compatibility with gem5's behavior but is not recommended for new hardware
+> implementations.
+>
 > The constraint `cacheBlkSize % fetchBufferSize == 0` (enforced at
 > [fetch.cc:152-154](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L152-L154))
 > ensures that `fetchBufferSize`-aligned segments always fall within cache line
@@ -653,6 +663,28 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
   - **Squash clear**: The `fetchQueue[tid].clear()` on squash maps to a
     synchronous reset of the head/tail pointers (combinational, single-cycle).
 
+- **`fetchBuffer[tid]` SRAM port requirements**: The per-thread fetch buffer
+  (`fetchBuffer[tid]`, size = `fetchBufferSize` bytes) has simpler port
+  requirements than the fetchQueue:
+  - **Write port**: 1 write per thread per cycle (from `processCacheCompletion()`
+    when the I-cache response arrives). Only one thread's buffer is written
+    per cycle since I-cache responses are processed sequentially.
+  - **Read port**: 1 read per thread per cycle (from the instruction extraction
+    loop, feeding bytes to the decoder via `moreBytes()`). The read is
+    byte-addressable within the buffer using `blkOffset`.
+  - **Implementation**: For `fetchBufferSize ≤ 64 B` (typical), a register
+    file is appropriate — the buffer is small enough that a multi-port register
+    file has negligible area overhead. For `fetchBufferSize = cacheBlkSize`
+    (full-line buffering, see Section 2.2), an SRAM with 1 read + 1 write port
+    per thread is recommended. The read port must support non-aligned byte
+    extraction (mux-based for register files, bit-line masking for SRAMs).
+  - **No simultaneous read/write hazard**: `processCacheCompletion()` writes
+    the buffer in Phase 2 of `tick()` (before the extraction loop), and the
+    extraction loop reads it in the same phase. Since the write completes before
+    the read begins within the same cycle, there is no read/write hazard. In
+    hardware, this maps to a write-through register file or a forwarded SRAM
+    read.
+
 - **Decode backpressure**: When Decode signals `decodeBlock[tid]` via the
   backward bus, Fetch sets `stalls[tid].decode = true` and stops draining
   that thread's queue. When `decodeUnblock[tid]` arrives, the stall is
@@ -668,9 +700,22 @@ The per-thread `fetchQueue[MaxThreads]` is a FIFO buffer (gem5:
 The instruction extraction loop terminates when any of the following conditions
 is met:
 
+> **`numInst` global counter semantics:** `numInst` is a single global counter
+> shared across all threads fetched in the cycle — `fetchWidth` is a total
+> per-cycle budget, not per-thread. When `numFetchingThreads > 1`, the sum of
+> instructions fetched across all selected threads must not exceed `fetchWidth`.
+> In gem5, threads are fetched sequentially within a cycle — `fetch()` for
+> thread 0 completes its full inner loop (up to `fetchWidth` instructions)
+> before `fetch()` is called for thread 1 ([fetch.cc:850-854](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L850-L854)).
+> The global `numInst` counter accumulates across these sequential calls. This
+> means if thread 0 uses up the full `fetchWidth`, thread 1 gets no instructions.
+> A hardware implementation with a single fetch datapath naturally replicates
+> this behavior; a multi-threaded parallel datapath must enforce the global
+> `fetchWidth` budget across all threads.
+
 | Condition | Description |
 |-----------|-------------|
-| `numInst >= fetchWidth` | Fetch bandwidth limit reached for this cycle. **Note:** `numInst` is a global counter shared across all threads fetched in the cycle — `fetchWidth` is a total per-cycle budget, not per-thread. When `numFetchingThreads > 1`, the sum of instructions fetched across all selected threads must not exceed `fetchWidth`. **Sequential thread interleaving:** In gem5, threads are fetched sequentially within a cycle — `fetch()` for thread 0 completes its full inner loop (up to `fetchWidth` instructions) before `fetch()` is called for thread 1 ([fetch.cc:850-854](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L850-L854)). The global `numInst` counter accumulates across these sequential calls. This means `fetchWidth` is a total budget — if thread 0 uses up the full `fetchWidth`, thread 1 gets no instructions. A hardware implementation with a single fetch datapath naturally replicates this behavior; a multi-threaded parallel datapath must enforce the global `fetchWidth` budget across all threads. |
+| `numInst >= fetchWidth` | Fetch bandwidth limit reached for this cycle. |
 | `fetchQueue[tid].size() >= fetchQueueSize` | Output buffer full. |
 | `predictedBranch = true` | A predicted-taken branch was encountered (from `this_pc.branching()` or `bac->updatePC()`). |
 | `quiesce = true` | A quiesce instruction was detected; thread enters `QuiescePending`. |
@@ -785,6 +830,15 @@ or `Idle`.
 The `priorityList` is maintained as a doubly-linked list (`std::list<ThreadID>`).
 Threads are added at initialization and removed via `deactivateThread()`.
 
+> **Normative requirement: thread activation must update the priority arbiter.**
+> In gem5, `priorityList.push_back(tid)` in `clearStates()` is commented out
+> ([fetch.cc:310-311](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L310-L311)),
+> which can cause an activated thread to be skipped by `getFetchingThread()`.
+> A hardware implementation **must** always add the activated thread to the
+> priority arbiter (round-robin pointer or equivalent) when `clearStates(tid)`
+> is called. Failure to do so results in the thread being starved indefinitely
+> until it is added by other means (e.g., the next `resetStage()` call).
+
 > **HW Design Note:** A hardware implementation should support at least
 > `RoundRobin` and make the fetch policy configurable. `IQCount` and
 > `LSQCount` require the backward bus to carry per-thread resource counts
@@ -854,6 +908,8 @@ Fetch handles squashes from two sources:
    remains set until `recvReqRetry()` fires and finds `retryPkt == NULL`
    (at which point it clears `cacheBlocked`). This ensures the I-cache
    port remains quiescent until the retry callback arrives.
+   (For the full `cacheBlocked` semantics and per-thread deviation, see
+   Section 2.2.)
    **Per-thread deviation:** With per-thread `cacheBlocked[tid]`, the
    global serialization concern no longer applies. A hardware
    implementation using per-thread miss tracking **should clear
@@ -1295,7 +1351,12 @@ that has reached a safe drain point. Key properties:
   ([fetch.cc:475](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L475)); a hardware
   implementation must accept a `tid` parameter: `wakeFromQuiesce(tid)` sets
   `fetchStatus[tid] = Running` (see Section 5.2, `QuiescePending` row, and
-  Section 7.2).
+  Section 7.2). **SMT interaction:** When one thread is in `QuiescePending`,
+  other threads can still fetch normally — the quiesce state is per-thread and
+  does not affect other threads' fetch operation. A hardware implementation
+  **must** support per-thread quiesce wake: `wakeFromQuiesce(tid)` must set
+  `fetchStatus[tid] = Running` for the specified thread only, without affecting
+  other threads' states.
 
 ### 2.20 `tick()` Orchestration and Output Structure Management
 
@@ -1377,6 +1438,32 @@ datapath where F2–F5 are replicated `fetchWidth` times (or time-multiplexed
 over `fetchWidth` cycles for a narrower implementation). The `do` loop (micro-op
 extraction) maps to a micro-op sequencer that can emit multiple micro-ops per
 cycle from a single macro-op decode.
+
+> **Concrete iteration model recommendations:**
+>
+> | `fetchWidth` | Recommended HW approach | Rationale |
+> |--------------|------------------------|-----------|
+> | 1 | Single-issue, no replication | Simplest; F2–F5 are a single datapath |
+> | 2–4 | Replicate F2–F5 `fetchWidth` times | Area-efficient for small widths; each lane processes one instruction per cycle |
+> | 6–8 | Replicate F2–F4 `fetchWidth` times; share F5 (BAC) across pairs | BAC lookup is expensive; sharing reduces area with 1-cycle penalty for paired instructions |
+>
+> **Micro-op sequencer:** The `do` loop for macro-op expansion maps to a
+> dedicated micro-op sequencer state machine:
+> - **Input:** `staticInst` (macro-op), `microPC` counter
+> - **Output:** one micro-op per cycle (or per F3–F4 pipeline stage)
+> - **State:** `curMacroop`, `curMicroop`, `microPC` — these are the C++
+>   variables at [fetch.hh:580-583](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L580-L583)
+> - **Termination:** `staticInst->isLastMicroop(microPC)` returns true
+> - **HW cost:** 1 small ROM (micro-op dispatch table) + `microPC` counter +
+>   `curMacroop` register per thread. For a `fetchWidth`-wide implementation,
+>   one sequencer per lane is needed if multiple macro-ops can be in flight
+>   simultaneously; otherwise, a single sequencer with output buffering suffices.
+>
+> **Time-multiplexed alternative:** For area-constrained designs, F2–F5 can
+> be time-multiplexed over `fetchWidth` sub-cycles within a single clock cycle.
+> This requires a clock frequency of `fetchWidth × base_frequency` and is only
+> practical for `fetchWidth ≤ 4`. The micro-op sequencer must be able to
+> complete one micro-op per sub-cycle.
 
 **Key timing constraint:** Stages F0–F1 must complete before F2 can proceed.
 If the buffer check in F1 detects a miss, the pipeline flushes and the thread
@@ -1639,7 +1726,8 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled) or new PC (coupled)
 6. **Outstanding I-cache request on squash**: `memReq[tid]` is set to NULL.
    The stale response is silently discarded when it arrives
    (Section 2.22). `cacheBlocked` is NOT cleared until `recvReqRetry()`
-   fires (Section 2.2 step 6).
+   fires (Section 2.2 step 6; for full `cacheBlocked` semantics and
+   per-thread deviation, see Section 2.2).
 
 ---
 
@@ -1712,7 +1800,7 @@ end of cycle N, Decode reads from it at the start of cycle N+1.
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (seqNum, PC, staticInst, fault, etc.) |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions this cycle. **Optional** — derivable from the popcount of `fd_valid[]`. A hardware implementation may omit this signal and derive it from `fd_valid[]`. Retained for interface consistency with the top-level spec (Section 3.1.3) and the Decode block spec (Section 4.1). |
+| `fd_size` | log2(MaxWidth+1) | Number of valid instructions this cycle. **Optional** — derivable from the popcount of `fd_valid[]`. A hardware implementation may omit this signal and derive it from `fd_valid[]`. **Recommendation:** include `fd_size` if the `fd_valid[]` popcount computation is on the critical path of the Decode stage's input processing; otherwise, omit it and let Decode derive the count locally. Retained for interface consistency with the top-level spec (Section 3.1.3) and the Decode block spec (Section 4.1). |
 | `fd_fetch_fault` | FaultWidth | **Optional** sideband fault signal. Fault encountered during fetch. Valid when any instruction in `fd_insts` carries a fault. In gem5, faults are carried inside instruction objects; this sideband signal is an optional alternative for hardware implementations that prefer sideband fault communication (see Section 2.13). The embedded-fault approach (via `fd_inst_fault`) is the primary mechanism. |
 | `fd_fault_seqnum` | SeqNumWidth | **Optional** sideband fault signal. Sequence number of the faulting instruction. Valid only when `fd_fetch_fault` is asserted. Only used with the sideband fault convention (see Section 2.13). |
 
@@ -1859,7 +1947,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > | Phase | `icache_req_valid` | `icache_req_ready` | Action |
 > |-------|-------------------|-------------------|--------|
 > | Request | 1 | 1 | Request accepted. Fetch transitions to `IcacheWaitResponse`. |
-> | Request | 1 | 0 | Request NACK'd (MSHR full). Fetch saves `retryPkt`, sets `cacheBlocked`, transitions to `IcacheWaitRetry`. |
+> | Request | 1 | 0 | Request NACK'd (MSHR full). Fetch saves `retryPkt`, sets `cacheBlocked`, transitions to `IcacheWaitRetry`. (For full `cacheBlocked` semantics, see Section 2.2.) |
 > | Request | 0 | X | No request this cycle. |
 >
 > | Phase | `icache_resp_valid` | `icache_resp_ready` | Action |
@@ -1899,7 +1987,7 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |
-| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem mode, this signal is ignored). **C++ limitation:** gem5 hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841), reading only thread 0's interrupt status. The per-thread array `[MaxThreads]` in this spec is a **deliberate SMT improvement** — a hardware implementation should read `bc_interrupt_pending[tid]` for each thread independently, matching the per-thread semantics of all other Commit→Fetch signals. |
+| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem (syscall emulation) mode, this signal is ignored and can be tied to 0). **C++ limitation:** gem5 hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841), reading only thread 0's interrupt status. The per-thread array `[MaxThreads]` in this spec is a **deliberate SMT improvement** — a hardware implementation should read `bc_interrupt_pending[tid]` for each thread independently, matching the per-thread semantics of all other Commit→Fetch signals. **Per-thread `delayedCommit` interaction:** The per-thread `bc_interrupt_pending[tid]` signal must be gated by the per-thread `delayedCommit[tid]` flag — when `delayedCommit[tid]` is true, the interrupt for that thread must be suppressed (see Section 2.5, step 7). This ensures that interrupts are not taken in the middle of a micro-op sequence. |
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt (**FullSystem only**). **C++ limitation:** same thread-0 hardcoding as `bc_interrupt_pending` at [fetch.cc:845](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L845). The per-thread array is a deliberate SMT improvement. |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Commit (*C) | Trap is pending; sets `fetchStatus[tid] = TrapPending` |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected squash (redirects Fetch) |
@@ -1915,11 +2003,13 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 > from Commit — there are no Rename→Fetch back-pressure signals
 > ([fetch.cc:922-962](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L962)).
 > The `fromRename` wire exists in the C++ code ([fetch.hh:405](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405))
-> but Fetch never reads any signals from it. Rename back-pressure is handled
-> indirectly: when Rename stalls, Decode stalls, which eventually propagates
-> `decodeBlock` to Fetch via the backward bus. This indirect path is the
-> intended mechanism — a hardware implementation should not add a direct
-> Rename→Fetch stall signal.
+> but Fetch never reads any signals from it — it is **dead code** that should
+> be omitted in hardware. Rename back-pressure is handled indirectly: when
+> Rename stalls, Decode stalls, which eventually propagates `decodeBlock` to
+> Fetch via the backward bus. This indirect path is the intended mechanism —
+> a hardware implementation should not add a direct Rename→Fetch stall signal.
+> Set `renameToFetchDelay = 0` and omit the `fromRename` wire entirely
+> (see Section 7.1, Section 7.2).
 
 > **IEW→Fetch signals (SMT policy only):** The `bc_iew_block`/`bc_iew_unblock`
 > signals are **not consumed by Fetch** for stall control. Fetch only reads
@@ -1943,7 +2033,7 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 > | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch mispredict flag. Consumed by BAC at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347) to determine whether to call `bpu->squash()` with branch direction info. Not read by Fetch. |
 > | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected branch taken flag. Consumed by BAC at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351) as the `branchTaken` argument to `bpu->squash()`. Not read by Fetch. |
 
-### 3.6a Fetch → BAC: `fetch_to_bac` Backward Bus Signals
+### 3.7 Fetch → BAC: `fetch_to_bac` Backward Bus Signals
 
 Fetch writes the following signals to the backward time buffer for BAC
 consumption. These are produced by `bacResteer()` (Section 2.9) and traverse
@@ -2011,7 +2101,7 @@ acknowledgment and avoids contention on the shared backward control bus.
    to `Running` (or `FtqWait` if FTQ is empty in decoupled mode).
 7. **FtqWait → Running** — if FTQ becomes non-empty.
 
-### 3.7 BPU Placeholder Signals (BAC → BPU)
+### 3.8 BPU Placeholder Signals (BAC → BPU)
 
 > **Note:** These signals are produced by **BAC** (not Fetch) and consumed by
 > the BPU. They are listed here because they are triggered indirectly by
@@ -2039,7 +2129,7 @@ management when a branch instruction was **not detected by the BTB**
 > A hardware implementation should model the placeholder as a signal from
 > BAC to the BPU only on BTB-miss branches.
 
-### 3.8 Internal Interface: Fetch → BAC (`bac->updatePC()`)
+### 3.9 Internal Interface: Fetch → BAC (`bac->updatePC()`)
 
 This is a **same-cycle combinational call** within the Fetch stage boundary —
 not a registered inter-stage signal bundle. It is called per instruction
@@ -2061,6 +2151,16 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > may need to be pipelined into a separate cycle, which would add 1 cycle of
 > latency to the `predictedBranch` detection and increase the branch
 > misprediction penalty by 1 cycle.
+>
+> **Critical path budget:** The `bac->updatePC()` combinational path includes:
+> (1) instruction classification (branch/non-branch), (2) BTB tag match and
+> way selection, (3) target PC generation. For a typical high-frequency design
+> (e.g., 1 GHz, 1 ns cycle time), this path should be budgeted at no more
+> than 300–400 ps to leave margin for the decode and `buildInst()` logic in
+> the same cycle. If the BTB has more than 4 ways or uses a large tag array,
+> consider pipelining `bac->updatePC()` into a separate cycle (adding 1 cycle
+> to the branch misprediction penalty). A 2-way set-associative BTB with
+> ≤ 256 entries typically fits within this budget.
 
 ---
 
@@ -2113,6 +2213,17 @@ I-Cache Access Pipeline (multi-cycle):
 | I-cache miss (MSHR available) | Variable | Fetch transitions to `IcacheWaitResponse` and stalls until `processCacheCompletion()` is called. Typical: 10–40 cycles depending on L2/L3 latency. |
 | I-cache NACK (MSHR full) | 0 cycles (same cycle NACK) | `sendTimingReq()` returns false. Thread enters `IcacheWaitRetry`, `cacheBlocked` set. Retry occurs when `recvReqRetry()` fires. |
 | I-cache miss (pipelined prefetch) | Same as above | Prefetched on the cycle the current buffer is exhausted; hidden if the next buffer access hits. |
+
+> **Concrete I-cache hit latency example (L1I hit latency = 2 cycles):**
+> - Cycle N: Fetch issues I-cache request (PC sent to I-cache/ITLB)
+> - Cycle N+1: ITLB hit (1 cycle) + I-cache tag check
+> - Cycle N+2: I-cache data array read → `processCacheCompletion()` fires → `fetchBuffer` populated
+> - Cycle N+3: `IcacheAccessComplete` → Fetch transitions to `Running` → instruction extraction begins
+>
+> Total: **3 cycles** from request to first instruction extraction (N → N+3).
+> With L1I hit latency = 1 cycle, total is 2 cycles; with L1I hit latency = 3, total is 4 cycles.
+> The +1 cycle between buffer population and extraction is due to the state machine transition
+> (`IcacheWaitResponse` → `Running`), which occurs one cycle after `processCacheCompletion()`.
 
 ### 4.2 ITLB Latency
 
@@ -2396,10 +2507,10 @@ On CPU reset or thread activation, the following state must be initialized:
 | `retryTid` | `InvalidThreadID` | `resetStage()` | [fetch.cc:451](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L451) |
 | `stalls[tid].drain` | `false` | `resetStage()` | [fetch.cc:449](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L449) |
 | `interruptPending` | `false` | `resetStage()` | [fetch.cc:449](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L449) |
-| `pipelineIcacheAddr[tid]` | 0 | `clearStates()` | [fetch.cc:457](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L457) |
+| `issuePipelinedIfetch[tid]` | `false` | `clearStates()` | [fetch.hh:540](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L540) |
 
 **Thread activation sequence** (called by the CPU when a thread starts):
-1. `clearStates(tid)` resets per-thread state (fetchBufferPC, fetchBufferValid, fetchOffset, memReq, pipelineIcacheAddr).
+1. `clearStates(tid)` resets per-thread state (fetchBufferPC, fetchBufferValid, fetchOffset, memReq, issuePipelinedIfetch).
 2. Set `fetchStatus[tid] = Running`.
 3. The thread begins fetching from PC = 0 (or the reset vector, depending on the ISA).
 
@@ -3001,7 +3112,7 @@ target range fields and the FTQ block spec section that defines them.
 
 **Source:** Kimi review
 
-**Issue:** The block spec Section 3.6a uses `bc_fetch_squash`/`bc_fetch_next_pc`
+**Issue:** The block spec Section 3.7 uses `bc_fetch_squash`/`bc_fetch_next_pc`
 naming (backward bus convention), while the top-level spec Section 3.3.22a
 uses `bac_resteer_req_valid`/`bac_resteer_req_pc` (dedicated bundle convention).
 No mapping between the two naming schemes is provided, creating confusion for
@@ -3012,7 +3123,7 @@ implementers.
 - BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120)
 - The top-level spec's dedicated bundle adds `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, and `bac_resteer_ack` signals not present in the backward bus model
 
-**Change:** Added a signal mapping table in Section 3.6a showing the
+**Change:** Added a signal mapping table in Section 3.7 showing the
 correspondence between block spec backward bus signals and top-level spec
 dedicated bundle signals, with notes on the additional signals in the
 dedicated bundle model.
@@ -3030,7 +3141,7 @@ listed as a formal signal interface in Section 3 (Interfaces).
 - It is a same-cycle combinational call within the Fetch stage boundary
 - The call encapsulates BPU lookup and PC advancement, returning a taken/not-taken prediction
 
-**Change:** Added Section 3.8 "Internal Interface: Fetch → BAC (`bac->updatePC()`)"
+**Change:** Added Section 3.9 "Internal Interface: Fetch → BAC (`bac->updatePC()`)"
 with a signal table documenting the combinational interface signals
 (`updatepc_inst`, `updatepc_pred_taken`, `updatepc_next_pc`), timing
 classification, and a HW Design Note on the combinational path and
@@ -3438,3 +3549,233 @@ added a visual indicator explanation: `Running*` indicates that
 `IcacheAccessComplete` is a transient state that resolves to `Running` within
 the same cycle (in gem5) or at the next cycle boundary (in the single-phase
 hardware FSM per FETCH-N1).
+
+### MINOR FETCH-M28: `pipelineIcacheAddr` variable name error
+
+**Source:** DS review (DS-FCH-1), GLM review (S1, S2)
+
+**Issue:** Section 5.4 uses `pipelineIcacheAddr[tid]` with reference
+`fetch.cc:457`. The correct variable name is `issuePipelinedIfetch[tid]`
+at [fetch.hh:540](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L540), and the
+reference `fetch.cc:457` does not correspond to any relevant line.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `issuePipelinedIfetch[MaxThreads]` is declared at [fetch.hh:540]
+- `pipelineIcacheAddr` does not exist in the codebase
+- The variable is reset in `clearStates()` at [fetch.cc:325]
+
+**Change:** Fixed variable name from `pipelineIcacheAddr[tid]` to
+`issuePipelinedIfetch[tid]` in Section 5.4 (reset state table) and
+Section 5.2 (clearStates description). Updated reference to `fetch.hh:540`.
+
+### MINOR FETCH-M29: `numInst` global counter semantics buried in table cell
+
+**Source:** DS review (DS-FCH-2)
+
+**Issue:** The `numInst >= fetchWidth` table cell in Section 2.8 contained a
+long explanation of `numInst` as a global budget across all threads. This
+important semantic detail was buried in a table cell and hard to find.
+
+**Validation:** **VALIDATED.** The content was accurate but poorly structured.
+
+**Change:** Extracted the `numInst` global counter semantics into a standalone
+blockquote paragraph before the loop termination table in Section 2.8, with
+the table cell simplified to "Fetch bandwidth limit reached for this cycle."
+
+### MINOR FETCH-M30: Per-thread quiesce wake SMT interaction not explicit
+
+**Source:** DS review (DS-FCH-3)
+
+**Issue:** Section 2.19 documents the C++ limitation of `wakeFromQuiesce()`
+hardcoding thread 0, but does not explicitly state that other threads can
+still fetch when one thread is in `QuiescePending`, or that a hardware
+implementation must support per-thread quiesce wake.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `wakeFromQuiesce()` at [fetch.cc:475] only handles thread 0
+- `fetchStatus[tid]` is per-thread, so `QuiescePending` on one thread does
+  not affect other threads' fetch operation
+- A hardware implementation must support `wakeFromQuiesce(tid)` for any thread
+
+**Change:** Added explicit SMT interaction note in Section 2.19: when one
+thread is in `QuiescePending`, other threads can still fetch normally. Added
+normative requirement that hardware must support per-thread quiesce wake.
+
+### MINOR FETCH-M31: Per-thread `interruptPending`/`delayedCommit` interaction not explicit
+
+**Source:** DS review (DS-FCH-4)
+
+**Issue:** The spec documents `bc_interrupt_pending` and `delayedCommit[tid]`
+separately but does not explicitly state that the per-thread interrupt signal
+must be gated by the per-thread `delayedCommit` flag.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `delayedCommit[tid]` gates `checkInterrupt()` at [fetch.cc:1146]
+- Both signals are per-thread in the spec's SMT improvement
+- The interaction must be explicitly stated for hardware implementers
+
+**Change:** Added per-thread `delayedCommit` interaction note to the
+`bc_interrupt_pending` signal description in Section 3.6.
+
+### MINOR FETCH-M32: `fromRename` dead code not explicitly stated in Section 3.6
+
+**Source:** DS review (DS-FCH-5)
+
+**Issue:** Section 3.6 mentions the `fromRename` wire exists but does not
+explicitly label it as dead code that should be omitted in hardware. The
+dead code identification is in Section 7.1/7.2 but not cross-referenced from
+Section 3.6.
+
+**Validation:** **VALIDATED.** The C++ code confirms `fromRename` is never
+read by Fetch ([fetch.hh:405-406]).
+
+**Change:** Added explicit "dead code" label and cross-reference to
+Section 7.1/7.2 in the "No Rename→Fetch stall" note in Section 3.6.
+
+### MINOR FETCH-M33: Section 3.6a non-standard numbering
+
+**Source:** DS review (DS-FCH-9), GLM review (M8)
+
+**Issue:** Section 3.6a uses non-standard numbering. Should be renumbered
+to 3.7, with subsequent sections shifted (3.7→3.8, 3.8→3.9).
+
+**Validation:** **VALIDATED.** Non-standard numbering can confuse readers.
+
+**Change:** Renumbered Section 3.6a → 3.7, 3.7 → 3.8, 3.8 → 3.9. Updated
+cross-references in Section 8.
+
+### MINOR FETCH-M34: `fd_size` optionality needs stronger recommendation
+
+**Source:** DS review (DS-FCH-10)
+
+**Issue:** `fd_size` is marked as optional but the spec does not provide
+guidance on when to include vs. omit it.
+
+**Validation:** **VALIDATED.** The `fd_valid[]` popcount is the alternative,
+and its critical path impact depends on the Decode stage's input processing.
+
+**Change:** Added recommendation in Section 3.2: include `fd_size` if the
+`fd_valid[]` popcount computation is on the critical path of Decode's input
+processing; otherwise, omit it.
+
+### MINOR FETCH-M35: Concrete I-cache hit latency example missing
+
+**Source:** DS review (DS-FCH-11), GLM review (M7)
+
+**Issue:** Section 4.1 says "1–3 cycles" but does not provide a concrete
+example with total latency from request to instruction extraction.
+
+**Validation:** **VALIDATED.** The pipeline diagram in Section 4.1a shows
+the multi-cycle access pipeline but does not provide a concrete numerical
+example with cycle-by-cycle breakdown.
+
+**Change:** Added concrete I-cache hit latency example in Section 4.1 with
+cycle-by-cycle breakdown for L1I hit latency = 2 cycles, showing total
+3-cycle latency from request to first instruction extraction.
+
+### MINOR FETCH-M36: `bac->updatePC()` critical path budget not analyzed
+
+**Source:** DS review (DS-FCH-12), GLM review (S3)
+
+**Issue:** Section 3.9 identifies `bac->updatePC()` as combinational but
+does not provide a critical path budget or concrete recommendation for
+when to pipeline it.
+
+**Validation:** **VALIDATED.** The combinational path includes BPU tag match
+and way selection, which can be a critical path bottleneck for large BTBs.
+
+**Change:** Added critical path budget recommendation in Section 3.9:
+300–400 ps budget for 1 GHz design, with guidance on when to pipeline
+(BTB > 4 ways or large tag array).
+
+### MINOR FETCH-M37: `fetchBuffer[tid]` SRAM port requirements not discussed
+
+**Source:** DS review (DS-FCH-13), GLM review (S4)
+
+**Issue:** Section 2.7 discusses fetchQueue SRAM but not `fetchBuffer[tid]`
+SRAM port requirements.
+
+**Validation:** **VALIDATED.** The `fetchBuffer[tid]` has different port
+requirements than the fetchQueue (simpler: 1 read + 1 write per thread per
+cycle, no simultaneous read/write hazard).
+
+**Change:** Added `fetchBuffer[tid]` SRAM port requirements paragraph in
+Section 2.7 after the fetchQueue SRAM section, covering write/read ports,
+register file vs. SRAM guidance, and no simultaneous read/write hazard.
+
+### MEDIUM FETCH-M38: Fetch loop iteration model underspecified
+
+**Source:** DS review (DS-FCH-14)
+
+**Issue:** Section 2.21 mentions the iteration model but does not provide
+concrete recommendations for different `fetchWidth` values or model the
+micro-op sequencer as a separate HW component.
+
+**Validation:** **VALIDATED.** The C++ code has a `do` loop for micro-op
+extraction and a `while` loop for instruction extraction, but the HW mapping
+is only described at a high level.
+
+**Change:** Added concrete iteration model recommendations table in
+Section 2.21 for `fetchWidth` = 1, 2–4, 6–8. Added micro-op sequencer
+specification (input, output, state, termination, HW cost). Added
+time-multiplexed alternative description.
+
+### MINOR FETCH-M39: I-cache request size optimization lacks clear recommendation
+
+**Source:** DS review (DS-FCH-15), GLM review (M5, S7)
+
+**Issue:** Section 2.2 presents segment-by-segment and full cache line
+buffering as equal trade-offs without a normative recommendation.
+
+**Validation:** **VALIDATED.** Full cache line buffering is clearly superior
+for hardware implementations (eliminates redundant I-cache requests, modest
+area cost).
+
+**Change:** Added normative recommendation in Section 2.2: full cache line
+buffering is the preferred HW approach, with area cost justification.
+
+### MINOR FETCH-M40: Interrupt handling in non-FullSystem mode not specified
+
+**Source:** DS review (DS-FCH-16), GLM review (M6, S5)
+
+**Issue:** The spec notes `interruptPending` is only read in FullSystem mode
+but does not specify what happens in SE (non-FullSystem) mode.
+
+**Validation:** **VALIDATED.** In gem5, `interruptPending` is only checked
+when `FullSystem` is true ([fetch.cc:841]). In SE mode, the signal is
+irrelevant.
+
+**Change:** Added note in Section 3.6 (`bc_interrupt_pending` signal
+description): in non-FullSystem (syscall emulation) mode, this signal is
+ignored and can be tied to 0.
+
+### MINOR FETCH-M41: `priorityList` thread activation gap needs normative requirement
+
+**Source:** DS review (DS-FCH-17), GLM review (M4, S6)
+
+**Issue:** Section 7.1 notes the commented-out `push_back` but does not
+provide a normative requirement in the main functional description.
+
+**Validation:** **VALIDATED.** The C++ code confirms `priorityList.push_back(tid)`
+is commented out at [fetch.cc:310-311], which can cause thread starvation.
+
+**Change:** Added normative requirement in Section 2.10 (SMT Fetch Policy):
+thread activation must update the priority arbiter. Added explicit statement
+that failure to do so results in thread starvation.
+
+### MINOR FETCH-M42: Excessive `cacheBlocked` redundancy across sections
+
+**Source:** GLM review (M1)
+
+**Issue:** The `cacheBlocked` topic is discussed in 6+ sections with
+significant overlap, making it hard to identify the primary reference.
+
+**Validation:** **PARTIALLY VALIDATED.** Each section provides
+context-specific details relevant to its topic (squash handling, I-cache
+interface, FSM transitions, etc.). Complete elimination of redundancy would
+lose context. However, cross-references to the primary section (2.2) would
+improve navigability.
+
+**Change:** Added cross-references to Section 2.2 in secondary sections
+(2.5 step 6, 2.20 step 6, 3.6 I-cache interface table) pointing readers
+to the primary `cacheBlocked` semantics and per-thread deviation discussion.

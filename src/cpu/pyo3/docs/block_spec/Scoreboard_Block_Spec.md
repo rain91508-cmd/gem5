@@ -51,7 +51,7 @@ NumPhysRegs = Σ(NumPhysRegs_class)  for class ∈ {IntReg, FloatReg, VecReg,
 
 Where `NumPhysRegs_class` for renameable classes equals the per-class physical register count, and `NumPhysRegs_MiscReg` equals the number of misc registers. See parent spec Section 2.12 for the full register class breakdown.
 
-**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). This is the authoritative reset state — see Section 2.7 for the hardware reset protocol and consistency requirements with PhysRegFile.
+**Initialization:** All entries are set to `true` (ready) at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). This is the authoritative reset state — see Section 2.7 for the hardware reset protocol and consistency requirements with PhysRegFile. **Implication for free (unallocated) registers:** Because the array initializes to all-`true` and only `unsetReg` (called at allocation time by Rename) can set an entry to `false`, a free physical register that has never been allocated will always return `true` (ready) from `getReg()`. This is correct behavior — free registers are not referenced by any instruction until allocated by Rename, at which point `unsetReg` marks them busy. A hardware implementation must initialize all entries to `true` (not `false`) to preserve this invariant.
 
 **C++ storage class:** The C++ implementation uses `std::vector<bool>` ([scoreboard.hh:75](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L75)), which is a packed bit-vector specialization in libstdc++/libc++ (proxy references, bit-packed storage). A hardware implementation should **not** replicate this packing — use a flat bit array or a dedicated register file, not word-oriented storage. The C++ packing is an implementation detail of the simulation model.
 
@@ -105,10 +105,10 @@ return regScoreBoard[phys_reg.flatIndex()]
 | Caller | Signal Pair | Context |
 |--------|-------------|---------|
 | Rename (source readiness) | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Source operand readiness check at rename time. Populates `_readySrcIdx` in the DynInst bundle — see [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113). |
-| Rename (WAW hazard) | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Destination register WAW hazard detection for non-serializing misc registers. If the previous physical mapping for a destination misc register is still busy, the instruction is serialized before rename — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201). Shares the same query port as source readiness checks. |
-| IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` | One-time readiness initialization at dispatch time. The IQ uses this to initialize its internal dependency graph — see parent spec Section 3.3.6. |
+| Rename (WAW hazard) | `sb_rename_query_valid[MaxRenameWidth × MaxSrcRegs]` / `sb_rename_query_ready[MaxRenameWidth × MaxSrcRegs]` | Destination register WAW hazard detection for non-serializing misc registers. If the previous physical mapping for a destination misc register is still busy, the instruction is serialized before rename — see [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201). **WAW queries are multiplexed onto the same read ports as source readiness checks** — the `sb_rename_query_*` signals carry both source readiness and WAW hazard queries in the same cycle. For ISAs with non-serializing misc registers (e.g., ARM), this adds up to `MaxRenameWidth × MaxDestRegs` additional Scoreboard reads per cycle on top of the `MaxRenameWidth × MaxSrcRegs` source readiness reads. See Section 2.6.2 for the impact on read port requirements. |
+| IQ | `sb_query_valid[MaxDispatchWidth × MaxSrcRegs]` / `sb_query_ready[MaxDispatchWidth × MaxSrcRegs]` | One-time readiness initialization at dispatch time (subsequent readiness tracking uses the IQ's internal shadow — see Section 3.6). The IQ uses this to initialize its internal dependency graph — see parent spec Section 3.3.6. |
 
-**Source:** [scoreboard.hh:L95-L108](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L108).
+**Source:** [scoreboard.hh:L95-L108](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L108). Note: `getReg()` is declared `const` in C++ ([scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95)), confirming it is a read-only operation with no side effects. A hardware implementation need not worry about read side-effects on the Scoreboard storage.
 
 ### 2.2.4 Register Readiness Lifecycle
 
@@ -194,11 +194,15 @@ The default `serializing()` returns `!id.isRenameable()`, so all misc registers 
 
 **Hardware implication:** For `isAlwaysReady() == true` registers, the Scoreboard storage entry exists but is never read or written. A hardware implementation may either (a) include the entry and gate access with the `isAlwaysReady` check (gem5's approach), or (b) exclude these registers from the storage entirely and resolve readiness in the combinational `isAlwaysReady` bypass path. Option (b) saves storage bits but requires the flat-index mapping to account for the gap.
 
+**Note on `isAlwaysReady` visibility:** The `isAlwaysReady` check is entirely internal to the Scoreboard. Consumers (Rename, IQ) only see the final `ready`/`not-ready` result via `sb_rename_query_ready` or `sb_query_ready` — they do not need to know whether the result came from the `isAlwaysReady` bypass or the storage array. The internal `is_always_ready` LUT signal (Section 7.4) is not exposed as an interface signal.
+
 **SRAM savings estimate (option b) — Not Recommended for typical configurations:** For x86/RISC-V, all misc registers are always-ready — option (b) eliminates the entire MiscReg Scoreboard range (64–256 bits typical). For ARM, only the non-serializing subset of misc registers needs storage; the serializing majority can be omitted. However, the savings are modest in absolute terms (tens to hundreds of bits out of ~1 Kb total) and are outweighed by the cost of a remapping table from flat index to compressed Scoreboard index, which adds decode logic on both the read and write paths (see remapping table analysis below). For configurations where `NumPhysRegs` ≤ 1024, option (a) is simpler and the area savings of option (b) are unlikely to justify the added index translation complexity.
 
 **Remapping table structure (option b):** If option (b) is chosen, the remapping table is a read-only lookup structure that maps each flat physical register index to a compressed Scoreboard index (or a special "always-ready" sentinel). The table has `NumPhysRegs` entries, each `ceil(log2(NumActiveRegs + 1))` bits wide (where `NumActiveRegs` is the number of non-always-ready registers, and the +1 accounts for the sentinel value). For a 4-wide ARM configuration: `NumPhysRegs = 672`, `NumActiveRegs ≈ 608`, so each entry is `ceil(log2(609)) = 10` bits, and the table is `672 × 10 = 6720 bits` — approximately 8× larger than the Scoreboard bits saved (64 bits for MiscReg). This confirms that option (b) is not area-efficient for typical configurations; it is only justified when the always-ready register count is large relative to the total, or when the per-bank port reduction is critical. The table is static (fused at synthesis time based on the target ISA) and can be implemented as a ROM.
 
 ### 2.4 Pinned-Writes Gating and Writeback Preconditions (Writeback Path)
+
+> **Boundary note:** The following describes IEW-internal logic that determines when `wb_sb_set_req_valid` is asserted. The Scoreboard only receives the gated valid signal — it has no knowledge of the pinned-writes counter or writeback preconditions. This context is provided to explain the conditions under which the Scoreboard's write port is exercised.
 
 The Scoreboard's `setReg()` is **not** called directly by the writeback stage for every completing instruction. The writeback path gates the `wb_sb_set_req_valid` signal on two sets of conditions:
 
@@ -298,7 +302,7 @@ The Scoreboard is queried by two consumers with different timing requirements:
 
 2. **Separate read ports:** If Rename and IQ may query in the same cycle (e.g., Rename is processing instruction N while IEW dispatches instruction N-k), the Scoreboard needs two independent read ports. This adds minimal area cost (the storage is a simple register file, not a dense SRAM).
 
-3. **Rename-initiated propagation:** Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxRenameWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width.
+3. **Rename-initiated propagation:** Rename's readiness result can be forwarded to the IQ along with the renamed instruction bundle (via `ri_insts[MaxRenameWidth]`), eliminating the IQ's separate Scoreboard read entirely. The IQ initializes its dependency graph from the forwarded `_readySrcIdx` bits rather than querying the Scoreboard. This removes the IQ read port but increases the Rename→IEW bundle width by `MaxDispatchWidth × MaxSrcRegs` bits (e.g., 12 bits for 4-wide ARM with `MaxSrcRegs=3`, 24 bits for 8-wide RISC-V).
 
 **Recommendation:** **Separate read ports (option 2) is the recommended approach.** Rename requires combinational same-cycle response on the critical rename path — any arbitration delay from port sharing would directly impact rename throughput. The IQ dispatch-time query is less latency-sensitive but can occur in the same cycle as Rename queries. Providing separate read ports avoids contention, eliminates the need for time-division multiplexing, and adds negligible area cost (the storage is a simple register file, not a dense SRAM). Option 3 (Rename-initiated propagation) is a viable optimization that can be applied later to reduce the IQ read port, at the cost of increased Rename→IEW bundle width.
 
@@ -324,15 +328,17 @@ For configurations with `NumPhysRegs` ≥ 256, banking the Scoreboard by registe
 
 **ISA variation impact:** The five-bank grouping is based on typical ARM/RISC-V configurations. For ISAs with significantly different register class distributions (e.g., x86 with fewer vector register classes, or a future ISA with additional matrix register classes), the grouping may need adjustment. The key principle is: high-frequency classes (IntReg, FloatReg) get dedicated banks; small/infrequent classes are grouped; MiscReg is isolated for bypassability.
 
+**Clock gating / power management:** For a structure read every cycle on the Rename critical path, clock gating of unused banks provides significant power savings. The MiscReg bank (Bank 4) is the primary candidate: for ISAs where all misc registers are serializing (x86, RISC-V), the bank is never read or written and can be entirely clock-gated or omitted. For ARM, only the non-serializing subset of misc registers requires active tracking; the serializing entries within the bank can be gated individually using the `is_always_ready` LUT (Section 7.4). Banking by register class (Section 2.6.1) naturally enables per-bank clock gating — each bank's read/write enable signals can be derived from the bank decode of the incoming query/write addresses, preventing unnecessary toggling of unused banks.
+
 ### 2.6.2 Read Port Requirements and Multi-Cycle Query Options
 
-The Rename query requires `MaxRenameWidth × MaxSrcRegs` simultaneous read ports on the Scoreboard. For typical configurations:
+The Rename query requires `MaxRenameWidth × MaxSrcRegs` simultaneous read ports on the Scoreboard for source readiness checks. For ISAs with non-serializing misc registers (e.g., ARM), WAW hazard detection adds up to `MaxRenameWidth × MaxDestRegs` additional read ports (multiplexed onto the same physical ports as source readiness — see Section 2.2.3). For ISAs where all misc registers are serializing (x86, RISC-V), WAW queries are not needed and the source readiness ports are sufficient. For typical configurations:
 
-| Configuration | MaxRenameWidth | MaxSrcRegs | Rename Read Ports | IQ Read Ports | Total Read Ports |
-|---------------|---------------|------------|-------------------|---------------|-----------------|
-| 4-wide ARM    | 4             | 3          | 12                | 12            | 24              |
-| 6-wide ARM    | 6             | 3          | 18                | 18            | 36              |
-| 8-wide RISC-V | 8             | 3          | 24                | 24            | 48              |
+| Configuration | MaxRenameWidth | MaxSrcRegs | MaxDestRegs | Source Readiness Ports | WAW Query Ports (ARM only) | Total Rename Ports | IQ Read Ports | Total Read Ports |
+|---------------|---------------|------------|-------------|----------------------|---------------------------|-------------------|---------------|-----------------|
+| 4-wide ARM    | 4             | 3          | 2           | 12                   | 8                         | 20                | 12            | 32              |
+| 6-wide ARM    | 6             | 3          | 2           | 18                   | 12                        | 30                | 18            | 48              |
+| 8-wide RISC-V | 8             | 3          | 2           | 24                   | 0                         | 24                | 24            | 48              |
 
 Combined with the 3 write sources (Section 2.5), the total port count exceeds typical single-ported SRAM capabilities. However, the Scoreboard storage is a register file of ~1 Kb (Section 5), not a dense SRAM — multi-ported register file implementations are feasible up to ~8–16 read ports with moderate area overhead (technology-node dependent; this range assumes a 7nm-class process and may vary significantly by technology node and register file implementation style). Beyond that, the following options reduce port count:
 
@@ -380,6 +386,8 @@ if sb_reset_valid:
 
 **Timing:** Reset takes one cycle. All Scoreboard queries and writes are ignored during the reset cycle. Normal operation resumes the cycle after `sb_reset_valid` is deasserted.
 
+**In-flight query responses:** Before asserting `sb_reset_valid`, the pipeline must be fully drained, which guarantees that all in-flight Scoreboard query responses have been consumed by their respective consumers (Rename, IQ). No query responses are "in flight" at the time of reset because the drain requirement ensures no instructions are in the Rename or IQ dispatch stages. The Scoreboard does not need to separately track or flush in-flight responses.
+
 **Drain requirement:** Before asserting `sb_reset_valid`, the pipeline must be fully drained — all in-flight instructions must have completed writeback or been squashed. This ensures that no pending `setReg` or `unsetReg` writes are lost during the reset. In gem5, the Scoreboard is only initialized at construction (before any instructions issue), so there is no runtime reset path; the hardware reset protocol must enforce the drain requirement explicitly. The drain handshake protocol is defined in the CPU control block spec — the commit stage signals `pipeline_drained` when all in-flight instructions have retired or been squashed, and only then may `sb_reset_valid` be asserted. The Scoreboard does not generate its own drain acknowledgment; it relies on the CPU-wide drain coordination.
 
 **Source:** gem5 initializes the Scoreboard to all-`true` at construction ([scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40)). The hardware reset protocol replicates this behavior.
@@ -424,6 +432,8 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 ## 3. Interface Signal Bundles
 
 > **Signal width convention:** All signal widths in this section are vectorized per pipeline width (e.g., `MaxRenameWidth × MaxSrcRegs`). The top-level architecture spec shows per-slot scalar widths (e.g., Width=1 for valid signals, `PhysRegIdWidth` for index signals) to describe per-signal semantics; the vectorized widths here represent the full bundle. Each vector element corresponds to one instruction×operand slot.
+
+> **Signal naming convention:** Interface signals use prefixes to disambiguate write sources: `sb_unset_*` (Rename allocation), `sq_sb_set_*` (squash recovery), `wb_sb_set_*` (writeback). Query signals use `sb_rename_query_*` for Rename queries and `sb_query_*` for IQ queries — the Rename prefix distinguishes the two query consumers. All signals share the `sb_` root prefix indicating Scoreboard as the target block.
 
 > **Cross-block observations:** See [cross_block_observations.md](reviews/review_ds/cross_block_observations.md) for inter-block issues. Scoreboard-relevant items: X-12 (signal width convention — block specs use vectorized, top-level should adopt or note), X-13 (top-level spec missing signals including `sb_reset_valid`), X-14 (ROB-Scoreboard interaction during squash recovery — see Rename block spec Section 3.5.4), X-15 (IQ wakeup vs. Scoreboard update ordering — see Section 3.6 of this spec). Additional cross-block consistency issues documented inline: Section 3.5 (IQ `sb_query_*` scalar-vs-vectorized width note), Section 3.7 (IEW `wb_sb_set_*` scalar-vs-vectorized width note and `wb_sb_set_pinned_writes_remaining` signal conflict).
 
@@ -480,6 +490,8 @@ During squash recovery, gem5 delays the freelist update for squashed physical re
 |--------|-------|-----------|--------|-------------------|-------------|
 | `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | IQ → Scoreboard | Combinational (same-cycle) | — | Assert per-instruction per-source at dispatch time |
 | `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | IQ → Scoreboard | Combinational (same-cycle index) | — | Physical register ID to check |
+
+> **Timing note — one-cycle delay from Rename `unsetReg`:** The IQ dispatch-time query is combinational (reads current Scoreboard state), but Rename's `unsetReg` is registered (Section 3.1). This means the IQ's dispatch-time query in cycle N+1 observes the Scoreboard state as of the **previous** cycle's writes (cycle N). A register marked busy by `unsetReg` in cycle N will appear busy to the IQ in cycle N+1 but would have appeared ready in cycle N (before the registered write took effect). This one-cycle delay is architecturally correct — the instruction whose destination was allocated in cycle N is dispatched in cycle N+1, at which point the busy state is visible.
 
 > **Cross-block width note:** The IQ block spec (Section 3.3) defines the `sb_query_*` signals as **scalar** (width 1 / PhysRegIdWidth), matching the IQ's sequential `addToDependents()` usage pattern where one register is queried at a time. This Scoreboard block spec defines the same signals as **vectorized** (width `MaxDispatchWidth × MaxSrcRegs`), matching the physical interface where all source registers of all dispatched instructions are presented simultaneously. The two conventions are compatible — the scalar convention describes per-slot semantics, while the vectorized convention describes the full physical bundle. A hardware implementation that uses the recommended approach (receiving ready bits from Rename at dispatch time, Section 2.6 option 3) does not need the `sb_query_*` interface at all, eliminating this width discrepancy. See IQ Block Spec, Section 3.3 for the IQ-side width note.
 
@@ -618,7 +630,7 @@ All `setReg` / `unsetReg` operations take effect at the end of the cycle. The st
 
 ### 4.3 Write-Port Arbitration Timing
 
-The three write sources operate in the following relative timing:
+The three write sources operate in the following relative timing (see Section 2.5 for the full arbitration specification and conflict resolution rules):
 
 | Source | Pipeline Stage | Cycle Relative to Writeback |
 |--------|---------------|----------------------------|
@@ -655,6 +667,12 @@ The bypass is only needed on the Rename read path — the IQ read path does not 
 | 8-wide RISC-V | 16 | 24 | 384 | 10 bits | 3840 |
 
 This is a non-trivial amount of combinational logic on the critical Rename→Scoreboard path. However, in practice, squash recovery and normal rename rarely target the same register in the same cycle — the bypass hit rate is very low. A timing-optimized implementation may use a smaller associative structure (e.g., a `SquashWidth × MaxDestRegs`-entry CAM that broadcasts hits to all query slots) rather than a full cross-product comparator array.
+
+**Critical path impact:** The bypass CAM logic sits on the combinational path from `sb_rename_query_phys_reg` to `sb_rename_query_ready`, which is on the Rename critical path. For an 8-wide RISC-V configuration, this adds 384 × 10-bit comparators feeding a 24-wide OR tree — potentially significant delay. **Timing optimization strategies for wide configurations (≥8-wide):**
+
+1. **Early squash address broadcast:** Broadcast the squash recovery write addresses in an earlier phase of the cycle (e.g., at clock edge rather than after CAM decode), allowing the bypass comparison to begin before the Rename query addresses are available.
+2. **Partitioned CAM:** Partition the bypass comparators by register class bank (Section 2.6.1), so each bank's bypass logic only compares addresses within its flat-index range. This reduces the OR tree width from `SquashWidth × MaxDestRegs` to the per-bank squash slot count.
+3. **Speculative bypass with late correction:** Assume no bypass hit (the common case) and speculatively output the storage array value. If a bypass hit is detected later in the cycle, correct the output with a late-select mux. This removes the bypass CAM from the critical path at the cost of a late-correction mux on the uncommon path.
 
 ### 4.5 Complete Write→Read Timing Example
 
@@ -739,6 +757,8 @@ In the squash case, the Scoreboard entry for p12 is restored to `ready` in the s
 | `NumIQReadPorts` | integer | Number of simultaneous Scoreboard read ports for IQ queries | 1 (minimum) to `MaxDispatchWidth` |
 | `NumWritePorts` | integer | Number of write ports after arbitration (typically 1 with priority mux, or 2–3 if banked) | 1–3 |
 
+> **Note on read port parameters:** Per the recommendation in Section 2.6, Rename and IQ should always have separate read ports (not shared). `NumRenameReadPorts` should be set to `MaxRenameWidth × MaxSrcRegs` (plus `MaxRenameWidth × MaxDestRegs` for ISAs with WAW hazard queries — see Section 2.2.3) and `NumIQReadPorts` should be set to `MaxDispatchWidth × MaxSrcRegs`. These parameters are not independently configurable — they are derived from the pipeline width and ISA-specific register counts.
+
 **Storage size:** `NumPhysRegs` bits ≈ 32–64 bytes for typical configurations. Negligible area cost — the Scoreboard is one of the smallest structures in the O3 pipeline. For per-class sizing details including `isAlwaysReady()` status and active bit counts, see the concrete numerical example below and the per-class behavior table in Section 2.3.
 
 **Concrete numerical example (4-wide ARM configuration):**
@@ -786,11 +806,13 @@ For ISAs where all misc registers are serializing (x86, RISC-V), the MiscReg Sco
 
 **Bit-vector hardware implementation options:** The Scoreboard storage can be implemented in hardware as:
 
-1. **Flip-flop array:** `NumPhysRegs` DFFs with per-entry write-enable. Simple, but consumes area for configurations with many physical registers. Suitable for small configurations (`NumPhysRegs` ≤ 256).
+1. **Flip-flop array:** `NumPhysRegs` DFFs with per-entry write-enable. Simple, but consumes area for configurations with many physical registers. Suitable for small configurations (`NumPhysRegs` ≤ 256). For `NumPhysRegs` > 256, the flip-flop array area becomes comparable to a register file implementation, and the register file's denser layout is preferred.
 
-2. **Multi-ported register file:** A register file with 1 write port (after arbitration, Section 2.5) and `MaxRenameWidth × MaxSrcRegs + MaxDispatchWidth × MaxSrcRegs` read ports. Recommended for most configurations — the storage is small enough (~1 Kb) that multi-ported register file implementations are feasible.
+2. **Multi-ported register file:** A register file with 1 write port (after arbitration, Section 2.5) and `MaxRenameWidth × MaxSrcRegs + MaxDispatchWidth × MaxSrcRegs` read ports. Recommended for most configurations (256 < `NumPhysRegs` ≤ 1024) — the storage is small enough (~1 Kb) that multi-ported register file implementations are feasible.
 
-3. **Banked register file:** As described in Section 2.6.1, banking by register class reduces per-bank port count and improves timing. Recommended for configurations with `NumPhysRegs` ≥ 256 or wide pipelines (≥6-wide).
+3. **Banked register file:** As described in Section 2.6.1, banking by register class reduces per-bank port count and improves timing. Recommended for configurations with `NumPhysRegs` ≥ 256 or wide pipelines (≥6-wide). For `NumPhysRegs` > 1024 or pipelines ≥8-wide, banking is strongly recommended to keep per-bank read port counts within practical limits.
+
+**Error detection consideration:** The Scoreboard is a small structure (~1 Kb) where a single bit flip could cause a readiness misprediction, leading to an instruction reading stale data from the PhysRegFile or unnecessarily stalling. Given the small size, a single parity bit per bank (5 bits total for the five-bank scheme) adds negligible area overhead and can detect single-bit errors. For configurations requiring higher reliability, per-entry parity (adding `NumPhysRegs` bits, roughly doubling the storage) can detect and localize errors. A parity error can be reported as a debug interrupt or used to trigger a pipeline flush and Scoreboard reset.
 
 ---
 
@@ -985,3 +1007,29 @@ This section documents the resolution of review issues raised during the DS, GLM
 | SB-R4/SB-G4: IQ block spec Scoreboard query interface width mismatch — `sb_query_*` signals defined as scalar (width 1) in IQ block spec §3.3 vs. vectorized (width `MaxDispatchWidth × MaxSrcRegs`) in Scoreboard block spec §3.5–3.6 | DS, GLM | MEDIUM | **Yes** | Added cross-block width note in Section 3.5 documenting the scalar-vs-vectorized convention difference. The IQ block spec already has a "Width note — scalar vs. vectorized Scoreboard query" paragraph (IQ Block Spec, Section 3.3) explaining the difference. The two conventions are compatible — scalar describes per-slot semantics, vectorized describes the full physical bundle. A hardware implementation using the recommended approach (receiving ready bits from Rename, Section 2.6 option 3) does not need the `sb_query_*` interface, eliminating the width discrepancy. |
 | SB-R5/SB-G5: `sb_reset_valid` missing from top-level spec interface tables | DS, GLM | LOW | **Already flagged** | The block spec already flags this gap in Section 3.8 with a "Top-level spec gap note." The top-level spec's Section 7 (Summary of Interfaces) lists three Scoreboard interfaces (Rename↔Scoreboard, IEW→Scoreboard, IQ↔Scoreboard) but does not include a CPU control→Scoreboard reset interface. This is a top-level spec issue — the block spec is correct. |
 | SB-R6/SB-G6: `_numMiscRegs` parameter in C++ Doxygen comment but not in constructor signature | DS, GLM | INFO | **No** | The C++ constructor at [scoreboard.hh:83](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L83) documents `_numMiscRegs` in the Doxygen comment, but the actual signature at [scoreboard.cc:38-39](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L38-L39) only takes `_name` and `_numPhysicalRegs`. The block spec correctly does not mention `_numMiscRegs`. This is a minor C++ documentation inconsistency, not a spec issue. No change needed. |
+
+### 8.11 Eighth-Round Review Issues (DS, GLM, Kimi)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| SB-F-1 / F-1: Free (unallocated) physical registers always appear ready — not explicitly documented | DS, GLM | Medium | **Yes** | Added "Implication for free (unallocated) registers" paragraph in Section 2.1 after the initialization statement. The C++ code at [scoreboard.cc:40](file:///home/cp/gem5/src/cpu/o3/scoreboard.cc#L40) confirms `regScoreBoard(_numPhysicalRegs, true)` — all entries initialize to `true` and only `unsetReg` (called at allocation) can set them to `false`. Free registers are never `unsetReg`'d, so they always return `true` from `getReg()`. |
+| SB-F-2 / F-2: `getReg()` is `const` in C++ — read-only nature not noted | DS, GLM | Low | **Yes** | Added note after Section 2.2.3 source reference that `getReg()` is declared `const` at [scoreboard.hh:95](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95), confirming it is a read-only operation with no side effects. |
+| SB-F-3 / F-3: WAW hazard query port sharing not quantified | DS, GLM | Low | **Yes** | Updated Section 2.6.2 read port table to include WAW query port demand (`MaxRenameWidth × MaxDestRegs` for ARM). Updated WAW hazard entry in Section 2.2.3 to explicitly state multiplexing and quantify additional port demand. The C++ code at [rename.cc:1195-1201](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1195-L1201) confirms `handleMiscRegWaW()` calls `scoreboard->getReg()` on destination registers. |
+| SB-I-1 / I-1: WAW hazard query interface not separately defined | DS, GLM | Medium | **Yes** | Updated Section 2.2.3 WAW hazard entry to explicitly state that WAW queries are multiplexed onto the same read ports as source readiness checks, with quantified additional port demand. Did not add separate `sb_rename_waw_query_*` signals because the C++ code uses the same `scoreboard->getReg()` call for both, and multiplexing is the natural hardware mapping. |
+| SB-I-3 / I-3: No explicit signal for `isAlwaysReady` check result | DS, GLM | Info | **Yes** | Added "Note on `isAlwaysReady` visibility" paragraph in Section 2.3 clarifying that the check is entirely internal to the Scoreboard and consumers only see the final ready/not-ready result. |
+| SB-T-1 / T-1: Same-cycle bypass CAM cost on critical path not fully analyzed | DS, GLM | Medium | **Yes** | Added "Critical path impact" paragraph in Section 4.4 analyzing the timing impact of the bypass CAM on the Rename critical path, with three optimization strategies: early squash address broadcast, partitioned CAM, and speculative bypass with late correction. |
+| SB-T-2 / T-2: IQ dispatch query timing relative to Rename `unsetReg` not explicitly stated | DS, GLM | Low | **Yes** | Added timing note in Section 3.5 clarifying that the IQ's dispatch-time query observes the Scoreboard state as of the previous cycle's writes, due to the registered nature of `unsetReg`. |
+| SB-T-3 / T-3: Reset timing — in-flight query responses during active pipeline | DS, GLM | Info | **Yes** | Added "In-flight query responses" paragraph in Section 2.7.2 clarifying that the drain requirement guarantees all in-flight responses are consumed before reset. |
+| SB-H-1 / H-1: No discussion of clock gating / power management | DS, GLM | Medium | **Yes** | Added "Clock gating / power management" paragraph in Section 2.6.1 noting that the MiscReg bank can be entirely clock-gated for ISAs where all misc registers are serializing, and that banking naturally enables per-bank clock gating. |
+| SB-H-2 / H-2: No discussion of error detection / parity | DS, GLM | Low | **Yes** | Added "Error detection consideration" paragraph in Section 5 noting that a single parity bit per bank adds negligible area and can detect single-bit errors. |
+| SB-H-3 / H-3: Multi-ported register file implementation guidance insufficient | DS, GLM | Low | **Yes** | Updated Section 5 implementation options with transition thresholds: flip-flop array for `NumPhysRegs` ≤ 256, multi-ported register file for 256 < `NumPhysRegs` ≤ 1024, banked register file for `NumPhysRegs` > 1024 or ≥8-wide. |
+| SB-H-4 / H-4: Rename-initiated propagation (Option C) bundle width not quantified | DS, GLM | Info | **Yes** | Updated Section 2.6 Option 3 to quantify the Rename→IEW bundle width increase: `MaxDispatchWidth × MaxSrcRegs` bits (e.g., 12 bits for 4-wide ARM, 24 bits for 8-wide RISC-V). |
+| SB-TL-1: `sb_reset_valid` missing from top-level spec | DS, GLM | Medium | **Already flagged** | Already flagged in Section 3.8. This is a top-level spec issue — the block spec is correct. |
+| SB-TL-2: Signal width convention difference | DS, GLM | Low | **Already addressed** | Already documented in Section 3 header note. |
+| SB-TL-3: Top-level spec mentions `sb_set_pinned_count` | DS, GLM | Low | **Already addressed** | Already addressed in Section 3.7 — the block spec correctly states the pinned-writes counter is not part of the Scoreboard interface. |
+| C-1: Section 2.2.3 IQ query vs Section 3.6 "Scoreboard does NOT directly wake up the IQ" juxtaposition | GLM | Low | **Yes** | Added parenthetical in Section 2.2.3 IQ entry clarifying that the IQ query is "one-time initialization only; subsequent readiness tracking uses the IQ's internal shadow — see Section 3.6." |
+| C-2: `NumRenameReadPorts` and `NumIQReadPorts` as configurable parameters vs recommendation of separate read ports | GLM | Info | **Yes** | Added note in Section 5 after the parameter table clarifying that these parameters are derived from pipeline width and ISA-specific register counts, not independently configurable. |
+| CL-1: Section 2.4 mixes Scoreboard and IEW concerns | GLM | Low | **Yes** | Added boundary note at the beginning of Section 2.4 clarifying that the section describes IEW-internal logic that determines when `wb_sb_set_req_valid` is asserted; the Scoreboard only receives the gated signal. |
+| CL-3: Signal naming convention could be more consistent | GLM | Info | **Yes** | Added "Signal naming convention" note in Section 3 header explaining the prefix conventions (`sb_unset_*`, `sq_sb_set_*`, `wb_sb_set_*`, `sb_rename_query_*`, `sb_query_*`) and their rationale. |
+| R-2: Write-port arbitration described in Section 2.5 and again in Section 4.3 | GLM | Low | **Yes** | Added cross-reference in Section 4.3 pointing to Section 2.5 for the full arbitration specification and conflict resolution rules. |
+| SB-X-2: Scoreboard query vs. IQ internal shadow — dispatch-time query clarification | DS | Info | **Yes** | Addressed via C-1 change — the IQ entry in Section 2.2.3 now clarifies that the dispatch-time query is one-time initialization and subsequent tracking uses the IQ shadow. |

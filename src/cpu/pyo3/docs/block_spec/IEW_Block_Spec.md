@@ -186,6 +186,20 @@ buffer (Section 2.7). When the stall clears, dispatch transitions to
 `Unblocking` and drains the skid buffer before accepting new instructions from
 Rename.
 
+**SMT dispatch arbitration:** In gem5, `IEW::tick()` iterates over
+`activeThreads` in list order ([iew.cc:1448](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1448)),
+processing each thread's dispatch independently. Dispatch bandwidth
+(`dispatchWidth`) is **per-thread**, not shared — each thread can dispatch up
+to `dispatchWidth` instructions per cycle. There is no explicit round-robin or
+age-based arbitration between threads at dispatch time. A hardware
+implementation should define an explicit SMT dispatch arbitration policy as a
+design-time parameter. The default policy is **iteration-order** (matching
+gem5's `activeThreads` list order, which is effectively FIFO). Alternative
+policies include **round-robin** (rotating priority each cycle) and
+**oldest-first** (dispatching the thread with the oldest pending instruction
+first). If a shared dispatch bandwidth model is used (total bandwidth across
+all threads ≤ `dispatchWidth`), an explicit arbiter is required.
+
 **Dispatch atomicity:** When an instruction requires insertion into both the IQ
 and the LSQ (loads, stores, atomics), both insertions must succeed in the same
 cycle or neither proceeds. In gem5, the stall checks (IQ full, LQ/SQ full) are
@@ -680,6 +694,25 @@ arbitration instead of the time-buffer-indexed approach, which would provide
 more flexible writeback scheduling at the cost of additional comparator
 logic.
 
+> **Recommended hardware structure for the pending writeback queue:** The
+> `wbCycle`/`wbNumInst` mechanism in gem5 maps to a circular buffer in
+> hardware with the following structure:
+>
+> | Element | Description |
+> |---------|-------------|
+> | **Storage** | `PendingWBQueueDepth` entries, each `wbWidth × DynInstWidth` wide |
+> | **Write pointer** | `wbCycle * wbWidth + wbNumInst` — advanced by `instToCommit()` |
+> | **Read pointer** | Advances by `wbWidth` each cycle — `writebackInsts()` reads the head entry |
+> | **Full condition** | Write pointer + 1 == Read pointer (mod `PendingWBQueueDepth` × `wbWidth`) |
+> | **Empty condition** | Write pointer == Read pointer |
+>
+> When the queue is full, execute stalls — no new `instToCommit()` calls are
+> accepted until `writebackInsts()` drains entries. The read pointer advances
+> once per cycle (at Phase 4), consuming up to `wbWidth` entries. The write
+> pointer advances per `instToCommit()` call. This structure replaces the
+> gem5 `TimeBuffer<IEWStruct>` indexed by `wbCycle`/`wbNumInst` with an
+> explicit bounded queue that has clear full/empty semantics.
+
 The `wbNumInst` counter is reset to 0 at three points each cycle: at the
 start of `tick()` ([iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)),
 at the start of `executeInsts()`
@@ -699,7 +732,12 @@ register outside of Phase 4.
 > rates), `instToCommit()` would loop indefinitely — this is a gem5
 > simplification. A hardware implementation should define a bounded pending
 > writeback queue (e.g., `PendingWBQueueDepth` entries) and stall execute if
-> the queue is full, preventing unbounded `wbCycle` growth.
+> the queue is full, preventing unbounded `wbCycle` growth. **Hardware must
+> assert (raise a fatal error) if `wbCycle` exceeds `PendingWBQueueDepth`**,
+> as this indicates a structural hazard that the stall mechanism failed to
+> prevent. In gem5, the `TimeBuffer` provides implicit bounds-checking via
+> `assert(size() >= 0)` in the wire accessor; hardware requires an explicit
+> bound check.
 
 Instructions are marked ready for commit when they are placed into the
 writeback pipeline register by `instToCommit()`. The `writebackInsts()` function processes them
@@ -1445,7 +1483,7 @@ Read via `fromRename` wire at time buffer offset `-renameToIEWDelay`.
 |--------|-------|--------|-------------|
 | `ri_valid[MaxWidth]` | MaxWidth | Registered (arrives `renameToIEWDelay` cycles after Rename output) | Per-instruction valid signals |
 | `ri_insts[MaxWidth]` | DynInstWidth each | Registered | Renamed instructions (with physical regs resolved) |
-| `ri_size` | log2(MaxWidth+1) | Registered | Number of valid instructions this cycle |
+| `ri_size` | log2(MaxWidth+1) | Registered | Number of valid instructions this cycle. **Optional** — derivable as `popcount(ri_valid[])`. Retained for interface consistency with the top-level spec (Section 3.1.5); a hardware implementation may derive this from the valid bit vector instead of carrying it as a separate signal, analogous to `iq_insert_size` (Section 3.5). |
 
 > **`ri_insts` DynInstWidth decomposition:** The `ri_insts` bundle carries
 > 14 sub-fields per instruction, including `ri_inst_seqnum`, `ri_inst_tid`,
@@ -1501,6 +1539,32 @@ Execute in cycle N+1 (or after `issueToExecuteDelay` cycles).
 > IQ must account for this additional latency when scheduling back-to-back
 > dependent instructions — the `FUCompletion` event scheduling already
 > incorporates `issueToExecuteDelay` into its timing calculation.
+>
+> **Pipeline register timing for `issueToExecuteDelay > 1`:**
+>
+> ```
+> issueToExecuteDelay = 1 (default):
+>   Cycle N:   IQ issues inst → writes to issueToExecQueue[0]
+>   Cycle N+1: Execute reads from fromIssue (= issueToExecQueue[-1])
+>
+> issueToExecuteDelay = 2:
+>   Cycle N:   IQ issues inst → writes to issueToExecQueue[0]
+>   Cycle N+1: inst in issueToExecQueue[1] (shifted by advance)
+>   Cycle N+2: Execute reads from fromIssue (= issueToExecQueue[-2])
+>
+> issueToExecuteDelay = 3:
+>   Cycle N:   IQ issues inst → writes to issueToExecQueue[0]
+>   Cycle N+1: inst in issueToExecQueue[1]
+>   Cycle N+2: inst in issueToExecQueue[2]
+>   Cycle N+3: Execute reads from fromIssue (= issueToExecQueue[-3])
+> ```
+>
+> The `fromIssue` wire reads at offset `-issueToExecuteDelay`
+> ([iew.cc:110-111](file:///home/cp/gem5/src/cpu/o3/iew.cc#L110-L111)),
+> so increasing the delay adds pipeline register stages between IQ output and
+> Execute input. Each additional stage adds 1 cycle of issue-to-execute
+> latency but decouples IQ scheduling from Execute timing, relaxing the
+> critical path.
 
 ### 3.3 Forward Interface: IEW → Commit (`iew_to_commit`)
 
@@ -2071,6 +2135,12 @@ interacts with synchronous IEW state:
    [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432));
    after the end-of-`executeInsts()` reset, the write targets slot 0.
    This is safe because same-cycle writebacks were already processed in Phase 4.
+   The end-of-`executeInsts()` reset (L1375) serves as a **"prepare for async"
+   reset**: it ensures the writeback pending queue is drained of synchronous
+   entries before any async load writeback event fires, so that async events
+   can correctly place instructions starting at slot 0. Hardware must ensure
+   that the writeback pending queue is fully drained before the next `tick()`
+   begins — any remaining entries indicate a writeback bandwidth hazard.
 
 2. **`checkMisprediction()` guard:** The async call uses the same `fetchRedirect[tid]`
    and `toCommit->squash[tid]` guards as the synchronous path (Section 2.5).
@@ -2596,3 +2666,18 @@ This section documents the review issues that were validated against the C++ sou
 | **IEW-M1** (DS/GLM): Writeback arbitration policy not specified for hardware — spec documents FIFO and age-based options but lacks an explicit design parameter. | **Validated.** The C++ code at iew.cc:593-618 (`instToCommit()`) assigns writeback slots in FIFO order with no age-based arbitration. The spec documented the options but did not provide a concrete design parameter for hardware implementers to select a policy. | Added `WritebackArbitrationPolicy` design parameter to Section 6 with `fifo` and `oldest_first` options. Updated Section 2.4.3 to reference the new parameter. |
 | **IEW-M2** (DS/GLM): Async writeback port contention resolution not detailed — spec mentions atomicity but doesn't specify the arbitration mechanism for simultaneous D-cache responses. | **Validated.** In gem5, `LdWritebackEvent` callbacks fire sequentially (FIFO by event scheduling order), naturally providing mutual exclusion on `wbNumInst`. Hardware needs an explicit arbitration mechanism since async events may arrive simultaneously on multiple D-cache response ports. | Added **async writeback arbitration mechanism** (item 6) to Section 4.6.5, specifying `fifo` and `oldest_first` arbitration policies governed by `WritebackArbitrationPolicy`, and the requirement for mutual exclusion on `wbNumInst`. |
 | **IEW-L2** (DS/GLM): `wb_sb_set_pinned_writes_remaining` approach selection — spec documents both IEW-internal and Scoreboard-internal approaches but doesn't recommend one. | **Validated.** The C++ code at iew.cc:1409-1417 shows the IEW writeback logic checks `getNumPinnedWritesToComplete() == 0` before calling `scoreboard->setReg()`. The pinned-write counter is decremented in `wakeDependents()` at inst_queue.cc:1127, which is called by the IQ/IEW — not the Scoreboard. The IEW-internal approach is simpler and more natural for hardware. | Added **recommended approach for hardware** blockquote to Section 3.9, recommending IEW-internal tracking for simplicity and consistency with gem5's behavior, with rationale. |
+
+### Round 7 Review Issues (DS/GLM/Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **IEW-DS1**: `instToCommit()` overflow bound — hardware must assert if `wbCycle` exceeds `PendingWBQueueDepth`. The C++ `while` loop at iew.cc:605 has no bound check; the TimeBuffer provides implicit bounds. | **Validated.** The C++ code at iew.cc:605-611 shows `instToCommit()` loops until a free slot is found with no explicit bound check. The `TimeBuffer` depth provides an implicit bound via `assert(size() >= 0)` in the wire accessor. Hardware requires an explicit bound check and assertion. | Added **hardware assertion requirement** to the `wbCycle` overflow bound note in Section 2.4.3: hardware must assert if `wbCycle` exceeds `PendingWBQueueDepth`, and the gem5 TimeBuffer provides implicit bounds-checking that hardware must replicate explicitly. |
+| **IEW-DS2**: `ri_size` field is derivable from `ri_valid[]` as `popcount`, analogous to `iq_insert_size`. The top-level spec Section 3.1.5 already notes this, but the block spec does not. | **Validated.** The top-level spec Section 3.1.5 states `ri_size` is "Optional — derivable as `popcount(ri_valid[])`." The C++ code at iew.cc:783 uses `fromRename->size` to bound the `sortInsts()` loop, but hardware can derive this from the valid bit vector. The block spec Section 3.1 did not include this note. | Updated `ri_size` description in Section 3.1 signal table to note that it is optional and derivable as `popcount(ri_valid[])`, with cross-reference to `iq_insert_size` (Section 3.5) and top-level spec Section 3.1.5. |
+| **IEW-DS3**: End-of-`executeInsts()` `wbNumInst` reset should be explicitly identified as a "prepare for async" reset. Hardware must ensure the writeback pending queue is drained before the next `tick()` begins. | **Validated.** The C++ code at iew.cc:1372-1375 resets `wbNumInst = 0` with the comment "Need to reset this in case a writeback event needs to write into the iew queue." The spec documents the three reset points but does not explicitly identify the L1375 reset's purpose as preparing for async writeback events. | Added **"prepare for async" reset** clarification to Section 4.6.5 item 1, explicitly identifying the end-of-`executeInsts()` reset as preparing the writeback pipeline register for async load writeback events, and adding the hardware requirement that the pending queue must be drained before the next tick. |
+| **IEW-DS4**: `issueToExecuteDelay > 1` pipeline register behavior described in prose but lacks a timing diagram for the multi-cycle case. | **Validated.** The C++ code at iew.cc:110-111 wires `fromIssue` at offset `-issueToExecuteDelay`. The spec Section 3.2 describes the multi-entry shift register behavior but does not provide a timing diagram showing how instructions flow through the pipeline registers when `issueToExecuteDelay > 1`. | Added **pipeline register timing diagram** to Section 3.2 showing the instruction flow for `issueToExecuteDelay = 1, 2, 3`, with code reference to iew.cc:110-111. |
+| **IEW-DS5**: SMT dispatch arbitration policy not specified. The C++ code iterates `activeThreads` in list order with per-thread `dispatchWidth`. | **Validated.** The C++ code at iew.cc:1448 iterates `activeThreads` in list order, processing each thread independently with per-thread `dispatchWidth`. There is no explicit round-robin or age-based arbitration. The spec did not document the SMT dispatch arbitration policy or note it as a design-time parameter. | Added **SMT dispatch arbitration** paragraph to Section 2.1.1, documenting the gem5 iteration-order policy, noting that `dispatchWidth` is per-thread, and specifying alternative policies (round-robin, oldest-first) as design-time parameters. |
+| **IEW-DS6**: Writeback pending queue hardware structure not concretely specified. The `wbCycle`/`wbNumInst` mechanism maps to a circular buffer in hardware. | **Validated.** The C++ code at iew.cc:605-611 uses `wbCycle`/`wbNumInst` to index into a `TimeBuffer<IEWStruct>`, which maps to a circular buffer in hardware. The spec recommended a `PendingWBQueueDepth` parameter but did not describe the concrete hardware structure (write/read pointers, full/empty conditions). | Added **recommended hardware structure** blockquote to Section 2.4.3, describing the circular buffer with write pointer (`wbCycle * wbWidth + wbNumInst`), read pointer (advances by `wbWidth` per cycle), full/empty conditions, and stall semantics. |
+| **GLM-M1**: Execute stage datapath decomposition could be more explicit about hardware sub-blocks. | **Not validated as a spec gap.** Section 2.3.3 already explicitly states that Execute is a "controller/orchestrator, not a datapath block" and lists the three actual computation targets. The IQ and FUPool block specs cover FU internals. No additional decomposition is needed in the IEW spec. | No change. |
+| **GLM-M4**: Dispatch routing table could add descriptive names next to qualifier codes. | **Already addressed.** The dispatch routing table (Section 2.1) already includes descriptive names next to each qualifier code: `00 (normal)`, `01 (non-speculative)`, `10 (barrier)`. | No change. |
+| **Kimi-M3**: SMT dispatch arbitration policy not specified. | **Validated.** Same as IEW-DS5. | Same change as IEW-DS5. |
+| **Kimi-M2**: Writeback pending queue hardware structure not concretely specified. | **Validated.** Same as IEW-DS6. | Same change as IEW-DS6. |

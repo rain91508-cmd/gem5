@@ -171,6 +171,18 @@ and when Rename reads.
   a single shared `TimeBuffer<DecodeStruct>` with per-thread cleanup in
   `clearStates()`.
 
+- **Write port strategy for shared FIFO:** With a shared FIFO, multiple
+  threads may attempt to write in the same cycle. The C++ code uses a single
+  global `toRenameIndex` counter at [decode.cc:696-700](file:///home/cp/gem5/src/cpu/o3/decode.cc#L696-L700)
+  that serializes writes from all threads — each instruction is placed at
+  `toRename->insts[toRenameIndex]` and the index is incremented. This maps
+  directly to a single write port on the shared FIFO in hardware, with
+  per-thread arbitration determining write order. The recommended approach is:
+  (a) a single write port with round-robin thread arbitration (consistent
+  with the SMT thread arbitration in Section 9), writing instructions
+  sequentially within a cycle; or (b) multiple write ports (one per thread)
+  if timing permits. Option (a) is simpler and matches the C++ behavior.
+
 **Decode-to-Rename skid buffer:** No separate skid buffer is required on the
 Decode-to-Rename path under the combinational backpressure model (Section 8.2).
 When Rename asserts `bc_rename_block[tid]`, Decode sees the stall in the same
@@ -536,7 +548,16 @@ The core decode logic per cycle, for each thread:
 > mispredict is detected. The `bc_decode_done_seqnum_to_fetch[tid]` signal
 > must still correctly identify the mispredicted instruction boundary — all
 > instructions with `seqNum > squash_seq_num` for `tid` in the `decodeQueue`
-> and downstream stages are squashed. The total mispredict penalty increases
+> and downstream stages are squashed. **Note:** With a pipelined adder, the
+> mispredicted instruction itself may have already been written to the
+> `decodeQueue` and forwarded to Rename before the mispredict is detected.
+> In this case, the mispredicted instruction must be included in the squash
+> (i.e., the squash boundary is the mispredicted instruction's own `seqNum`,
+> and all instructions with `seqNum >= squash_seq_num` for `tid` in the
+> `decodeQueue` and downstream are squashed). This differs from the
+> combinational case where the mispredicted instruction is still in
+> `insts[tid]` at detection time and is discarded by the `squash()` drain
+> before reaching the `decodeQueue`. The total mispredict penalty increases
 > by one cycle (2 cycles of Squashing instead of 1), plus the additional
 > wrong-path instructions in the pipeline that must be discarded.
 >
@@ -581,6 +602,15 @@ The core decode logic per cycle, for each thread:
 
 When a mispredict is detected (step 2d or 2e above), `squash(inst, control_miss, tid)`
 at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) executes:
+
+> **`control_miss` parameter semantics:** The `control_miss` parameter in
+> `squash(inst, control_miss, tid)` distinguishes two mispredict scenarios:
+> - `control_miss = true` — the instruction was predicted as a branch but is
+>   not actually a control instruction (the control-miss case from step 2d).
+>   The frontend is redirected to the fallthrough PC (`inst.pc + inst.size`).
+> - `control_miss = false` — the instruction is a direct branch whose target
+>   was mispredicted (the direct branch mispredict case from step 2e). The
+>   frontend is redirected to the computed branch target.
 
 1. **Signal to frontend** via backward bus:
    - `bc_decode_squash_to_fetch[tid] = true`
@@ -662,6 +692,16 @@ The assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436)
 verifies this limit is not exceeded. A hardware implementation must size the
 skid buffer to at least this capacity.
 
+**Overflow detection:** In the C++ code, a skid buffer overflow triggers a
+fatal assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436).
+In hardware, an overflow indicates a design error (the skid buffer should
+always be sized to accommodate the worst case). A hardware implementation
+should include an overflow detection signal (e.g., `skid_overflow[tid]`)
+that asserts when `skidBuffer[tid].size() > SkidBufferMax`, connected to
+an error interrupt or debug scan chain. This signal should never assert in
+correct operation; if it does, it indicates a misconfiguration or a bug in
+the back-pressure protocol.
+
 **Implementation guidance:** For typical `SkidBufferMax` values (8–16 entries),
 a register-based circular buffer is recommended. Each entry is `DynInstWidth`
 bits, with a head pointer, tail pointer, and occupancy counter
@@ -728,6 +768,19 @@ the general case.
 > Fetch's output buffer and are forwarded in subsequent cycles — Decode
 > handles this through its normal back-pressure mechanism (skid buffer
 > and `bc_decode_block_to_fetch`).
+
+> **Impact on skid buffer sizing:** The skid buffer capacity
+> `SkidBufferMax = (fetchToDecodeDelay + 1) * decodeWidth` already
+> accounts for the worst case where all pipeline slots are full, regardless
+> of how the instructions were generated. However, for ISAs where
+> `MaxUopsPerMacroOp > decodeWidth`, a single macro-op's micro-ops can
+> span multiple cycles, potentially filling the skid buffer faster than
+> expected if multiple macro-ops are in flight simultaneously. The existing
+> `SkidBufferMax` formula remains correct because it is derived from the
+> pipeline depth, not the micro-op expansion factor. Implementers should
+> verify that the `decodeWidth` parameter is sufficient to drain micro-ops
+> at the rate they are produced, especially for ISAs with large
+> `MaxUopsPerMacroOp` values.
 
 ### 5.8 Serialization Flag Pass-Through
 
@@ -842,7 +895,7 @@ tool, and target frequency.
 |----------|---------|-------------|-------------|-------|
 | `decodeStatus[MaxThreads]` | 4 | 3 | 12 | 3-bit encoding (5 active states) |
 | `stalls[tid].rename[MaxThreads]` | 4 | 1 | 4 | Per-thread rename stall flag |
-| `insts[tid]` (per-thread) | ≤ `decodeWidth` | DynInstWidth | ~1,000–1,600 | Transient per-cycle; drained each cycle |
+| `insts[tid]` (per-thread) | ≤ `MaxWidth` | DynInstWidth | ~1,000–1,600 | Transient per-cycle; drained each cycle. Sized for `MaxWidth` (not `decodeWidth`) because Fetch may deliver up to `MaxWidth` instructions for a single thread in one cycle. |
 | `skidBuffer[tid]` | `SkidBufferMax` = 16 | DynInstWidth | ~4,000–6,400 | Per-thread circular buffer |
 | `decodeQueue` (`DecodeQueueDepth` × `MaxWidth`) | 16 | DynInstWidth | ~4,000–6,400 | Forward pipeline register array |
 | Backward bus pipeline registers | `MaxThreads` × 8–10 signals | 1–64 each | ~200–300 | Block/unblock/squash/branch signals |
@@ -853,7 +906,7 @@ tool, and target frequency.
 
 | Logic Block | Estimated Gate Count | Notes |
 |-------------|----------------------|-------|
-| `sortInsts()` per-thread demux | ~960 | `MaxWidth` × `MaxThreads` tid comparison + per-thread enable |
+| `sortInsts()` per-thread demux | ~960 | `MaxWidth` × `MaxThreads` tid comparison + per-thread enable. **Note:** This estimate covers the comparison and enable logic only. The data routing cost (moving `DynInstWidth` bits from the input bus to the correct per-thread queue) is a wiring/mux cost not captured in gate counts — for `MaxWidth = 8` and `DynInstWidth ≈ 250–400 bits`, this is up to 8 × 400 = 3,200 bits of mux routing per thread, which is a significant interconnect but not a combinational logic bottleneck. |
 | `checkSignalsAndUpdate()` priority chain | 50–100 | 4-priority if/else-if chain |
 | `block()` / `unblock()` mutual exclusion | 20–40 | Block-vs-unblock race resolution |
 | `skidInsert` per-thread routing | ~200 | Source queue → skid buffer routing |
@@ -884,24 +937,27 @@ Each thread maintains an independent state machine with the following states:
    ┌─────────┐  stall from     ┌─────────┐  skid drained  │
    │ Running  │───Rename──────►│ Blocked  │────────────────┤
    └─────────┘                 └─────────┘                │
-        │ ▲                        │                       │
-        │ │  squash from           │ stall cleared         │
-        │ │  Commit                ▼                       │
-        │ │                   ┌───────────┐                │
-        │ │◄──────────────────│Unblocking │                │
-        │ │   skid drained    └───────────┘                │
-        │ │                    (drains skid)               │
-        │ │                                                │
-        │ │   squash from    ┌───────────┐                 │
-        │ └────Commit────────│ Squashing │                 │
-        │   (or decode       └───────────┘                 │
-        │    mispredict)          │                        │
-        │                         │ next cycle             │
-        │                         ▼                        │
-        │                    ┌─────────┐                   │
-        └────────────────────│ Running │───────────────────┘
+        │ ▲                        │ ▲                    │
+        │ │  squash from           │ │ stall cleared      │
+        │ │  Commit                ▼ │                    │
+        │ │                   ┌───────────┐               │
+        │ │◄──────────────────│Unblocking │               │
+        │ │   skid drained    └───────────┘               │
+        │ │                    (drains skid)              │
+        │ │                                               │
+        │ │   squash from    ┌───────────┐                │
+        │ └────Commit────────│ Squashing │                │
+        │   (or decode       └───────────┘                │
+        │    mispredict)          │                       │
+        │                         │ next cycle            │
+        │                         ▼                       │
+        │                    ┌─────────┐                  │
+        └────────────────────│ Running │──────────────────┘
                              └─────────┘
                               (resume normal)
+
+        Note: Squashing may also transition directly to Blocked
+        if a rename stall persists (see transition table below).
 ```
 
 | State | Encoding | Description | Per-Cycle Behavior |
@@ -927,7 +983,8 @@ Each thread maintains an independent state machine with the following states:
 | Unblocking | `bc_decode_squash[tid]` | Squashing | Assert `bc_decode_unblock_to_fetch[tid]`, drain queues |
 | Unblocking | Skid buffer empty | Running | Assert `bc_decode_unblock_to_fetch[tid]` |
 | Unblocking | Skid buffer not empty | Unblocking | Drain from skid (up to `decodeWidth`), buffer new Fetch arrivals via `skidInsert(tid)`, attempt `unblock(tid)` |
-| Squashing | `bc_decode_squash[tid]` deasserted | Running | Resume normal operation |
+| Squashing | `bc_decode_squash[tid]` deasserted, `!stalls[tid].rename` | Running | Resume normal operation |
+| Squashing | `bc_decode_squash[tid]` deasserted, `stalls[tid].rename` still set | Blocked | Direct transition — `checkStall(tid)` returns true before `Squashing→Running` check is reached, so `block(tid)` transitions directly to `Blocked` without a `Running` window. `decodeInsts()` never executes with an active rename stall. |
 | Squashing | `bc_decode_squash[tid]` still set | Squashing | Stay squashing |
 
 > **Transition priority:** Within `checkSignalsAndUpdate()`, conditions are
@@ -974,6 +1031,16 @@ return false                               // no change
 > [decode.cc:450-481](file:///home/cp/gem5/src/cpu/o3/decode.cc#L450-L481));
 > resuming from a squash does not change whether any thread is `Unblocking`,
 > so `updateStatus()` does not need to be triggered.
+
+> **Stats quirk note:** The pseudocode above focuses on state transitions
+> and does not show per-state cycle counting. In the C++ implementation,
+> `stats.status[Idle]` is incremented whenever `insts_available == 0` at
+> [decode.cc:647](file:///home/cp/gem5/src/cpu/o3/decode.cc#L647),
+> regardless of whether `decodeStatus[tid]` is `Running` or `Idle`. This
+> means a `Running` thread with no available instructions increments the
+> `Idle` stat counter, not the `Running` counter. A hardware implementation
+> that requires accurate per-state cycle counting should track the actual
+> `decodeStatus[tid]` value rather than relying on instruction availability.
 
 ---
 
@@ -1022,7 +1089,12 @@ via `activityThisCycle()` for power management scheduling.
 > CPU activity. A hardware implementation **should** set `wroteToTimeBuffer`
 > on squash to ensure the CPU does not deschedule the Decode stage during
 > squash recovery. The C++ behavior may be unintentional — the squash writes
-> to the backward bus, which constitutes pipeline activity.
+> to the backward bus, which constitutes pipeline activity. If the CPU
+> deschedules Decode during squash recovery, the `checkSignalsAndUpdate()`
+> transition from `Squashing → Running` may be delayed by one or more
+> cycles, extending the squash penalty. In practice, other stages typically
+> generate activity during squash recovery, so the deschedule is usually
+> brief, but a hardware implementation should not rely on this.
 
 Within `decode(status_change, tid)`:
 
@@ -1246,6 +1318,11 @@ to the Decode pipeline stage:
 - [ ] Drain completion: `bc_decode_drained[MaxThreads]` output signal for CPU drain logic.
 - [ ] `fetchInstsValid()` guard: `skidInsert(tid)` in Unblocking path only called when valid Fetch inputs exist.
 - [ ] On decode-initiated mispredict, `decodeInsts()` breaks out of the instruction loop immediately; `squash()` drains both queues so `block(tid)` is NOT called after a mispredict.
+- [ ] `decodeQueue` shared FIFO write port: use single write port with round-robin thread arbitration (matches C++ `toRenameIndex` serialization), or multi-port if timing permits.
+- [ ] Skid buffer overflow detection: include `skid_overflow[tid]` error signal connected to debug scan chain or error interrupt. Should never assert in correct operation.
+- [ ] `insts[tid]` per-thread input queues must be sized for `MaxWidth` entries (not `decodeWidth`), since Fetch may deliver up to `MaxWidth` instructions for a single thread in one cycle.
+- [ ] Branch target adder pipelining: if used, the mispredicted instruction itself must be included in the squash (squash boundary is the mispredicted instruction's `seqNum`, and instructions with `seqNum >= squash_seq_num` are squashed in the `decodeQueue` and downstream). This differs from the combinational case where the mispredicted instruction is still in `insts[tid]` and is discarded by the drain.
+- [ ] `control_miss` parameter in `squash()`: `true` means the instruction was predicted as a branch but is not actually a control instruction (redirect to fallthrough PC); `false` means the instruction is a direct branch whose target was mispredicted (redirect to computed branch target).
 
 ---
 
