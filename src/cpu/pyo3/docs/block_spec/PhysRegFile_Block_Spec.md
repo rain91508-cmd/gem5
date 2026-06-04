@@ -472,7 +472,7 @@ signals are ignored.
 | `rf_read_req_valid[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × 1 | Execute → PhysRegFile | Per-source-operand read request valid |
 | `rf_read_phys_reg[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × PhysRegIdWidth | Execute → PhysRegFile | Physical register to read per source operand |
 | `rf_read_reg_class[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × RegClassWidth | Execute → PhysRegFile | Register class per source operand (for sub-file dispatch) |
-| `rf_read_ready` | 1 | PhysRegFile → Execute | Read port ready (backpressure) |
+| `rf_read_ready` | 1 | PhysRegFile → Execute | Read port ready (backpressure, combinational) |
 
 `PhysRegIdWidth` decomposes as:
 - `phys_reg_class`: `RegClassWidth` bits (register class selector)
@@ -1595,47 +1595,6 @@ The IQ must either serialize their issue or provide dual read ports per bank.
 The bank conflict check can be performed by comparing `phys_reg_index[0]` of
 all source operands for the same class.
 
-### 6.3.5 SRAM Compiler Constraints
-
-Practical SRAM compiler constraints affect the register file design. The
-following constraints should be considered when mapping the spec's port and
-sizing requirements to available SRAM compiler configurations:
-
-- **Multi-ported SRAM availability:** Most foundry SRAM compilers support
-  1R1W (single-read, single-write) or 2R1W configurations natively. Higher
-  port counts (e.g., 4R2W) require SRAM replication — duplicating the array
-  for each additional read port. For the PhysRegFile, this means that
-  sub-files requiring more than 2 read ports must use replicated SRAMs, with
-  area scaling linearly with port count. The even/odd banking strategy
-  (Section 6.3) halves the per-bank port requirement at the cost of bank
-  conflict handling.
-
-- **SRAM aspect ratio limits:** Foundry SRAM compilers impose maximum
-  depth-to-width aspect ratio constraints (typically 4:1 to 16:1). A very
-  deep, narrow SRAM (e.g., 1024 entries × 64 bits) may exceed the maximum
-  aspect ratio, requiring the SRAM to be split into multiple smaller arrays
-  with address decoding. Conversely, a very wide, shallow SRAM (e.g., 32
-  entries × 2048 bits) may require column muxing or splitting into byte-slice
-  sub-SRAMs (as in `MULTI_BEAT` mode, Section 6.3.3).
-
-- **Power-of-2 depth requirements:** Most SRAM compilers require depth to be
-  a power of 2. If `NumPhysRegs[class]` is not a power of 2, the SRAM depth
-  must be rounded up to the next power of 2, wasting some entries. This
-  affects the `PhysRegIdWidth` calculation — `phys_reg_index` width is
-  determined by the rounded-up depth, not the logical register count.
-
-- **Column mux requirements:** Some SRAM compilers require a minimum column
-  multiplexing factor (e.g., 2-way or 4-way). This affects the minimum
-  SRAM width — a 64-bit-wide SRAM with 4-way column mux has a 16-bit
-  physical bit-line width, which may impact read latency.
-
-- **Per-byte write strobe support:** Not all SRAM compilers support per-byte
-  write strobes (required for the `rf_write_byte_enable` optimization in
-  Section 3.3). If the target compiler does not support this feature, the
-  writeback stage must perform a read-modify-write sequence (see Section
-  6.3.3) and `rf_write_byte_enable` can be tied to all-1s at the PhysRegFile
-  boundary.
-
 ### 6.3.1 Read Port Arbitration
 
 When the number of simultaneous read requests for a class sub-file exceeds
@@ -1664,54 +1623,6 @@ limits are never exceeded. This eliminates the need for runtime arbitration
 entirely. The IQ's select logic must track per-class source-operand counts
 for the selected issue group and ensure the sum does not exceed
 `ReadPorts[class]` for any class.
-
-### 6.3.4 Wide-Issue Port Scaling
-
-For wide-issue machines (IssueWidth ≥ 6), the total read port count can
-exceed practical SRAM capabilities. The following table illustrates the
-scaling challenge:
-
-| IssueWidth | MaxSrcRegs | Total Read Ports | Int Read Ports (2 src/inst) | Writeback Ports | Total Ports (Int sub-file) |
-|------------|------------|------------------|-----------------------------|-----------------|---------------------------|
-| 4 | 2 | 8 | 8 | 4 | 12 |
-| 6 | 2 | 12 | 12 | 4 | 16 |
-| 8 | 2 | 16 | 16 | 4 | 20 |
-
-A 6-wide machine with 2 source registers per instruction requires 12 read
-ports for the integer sub-file alone. Combined with 4 writeback write ports,
-the integer sub-file needs 16 total ports — well beyond the 2–4 read + 1–2
-write ports typical of single-ported SRAM compilers. Strategies to manage
-this scaling:
-
-1. **Multi-ported SRAM via replication:** Duplicate the SRAM array for each
-   read port. Area scales linearly with port count. For 8 read ports, the
-   integer sub-file requires 8× SRAM replication. This is area-expensive but
-   provides single-cycle read latency.
-
-2. **Banking by even/odd index (Section 6.3):** Halves the per-bank port
-   count. For a 6-wide machine, each even/odd bank needs 6 read ports
-   instead of 12. Further banking (4-way by `phys_reg_index[1:0]`) reduces
-   to 3 read ports per bank. Bank conflicts reduce effective throughput.
-
-3. **Multi-cycle read (time-division multiplexing):** Spread register file
-   reads across 2 cycles, reading half the source operands each cycle. This
-   halves the required read ports but adds 1 cycle of issue-to-execute
-   latency for all instructions. The IQ must schedule reads accordingly.
-   For a 6-wide machine: 6 read ports per cycle over 2 cycles instead of
-   12 ports in 1 cycle.
-
-4. **Operand forwarding (bypass):** Eliminate read port demand for
-   back-to-back dependent instructions by forwarding writeback data directly
-   to the execute stage (see Section 4.4). This does not reduce the worst-
-   case port requirement but reduces average port utilization.
-
-5. **Mixed strategy (recommended for IssueWidth ≥ 6):** Combine banking
-   (even/odd) with multi-cycle read for the high-pressure integer and float
-   sub-files. Use single-cycle read for low-pressure sub-files (Vec, CC,
-   Mat). This provides a balanced area/latency trade-off:
-   - Int/Float: 2-bank even/odd, 2-cycle read → 3 read ports per bank
-   - Vec/VecElem: single-cycle read, 2–4 read ports
-   - CC/Mat: single-cycle read, 1–2 read ports
 
 ### 6.3.2 Write Port Arbitration
 
@@ -1809,6 +1720,95 @@ FU modifies only a subset of bytes and the writeback stage does not have the
 full register value, the read phase of the RMW is still required to obtain
 the unmodified bytes. In this case, the writeback stage must perform the
 full RMW sequence regardless of byte-write strobe availability.
+
+### 6.3.4 Wide-Issue Port Scaling
+
+For wide-issue machines (IssueWidth ≥ 6), the total read port count can
+exceed practical SRAM capabilities. The following table illustrates the
+scaling challenge:
+
+| IssueWidth | MaxSrcRegs | Total Read Ports | Int Read Ports (2 src/inst) | Writeback Ports | Total Ports (Int sub-file) |
+|------------|------------|------------------|-----------------------------|-----------------|---------------------------|
+| 4 | 2 | 8 | 8 | 4 | 12 |
+| 6 | 2 | 12 | 12 | 4 | 16 |
+| 8 | 2 | 16 | 16 | 4 | 20 |
+
+A 6-wide machine with 2 source registers per instruction requires 12 read
+ports for the integer sub-file alone. Combined with 4 writeback write ports,
+the integer sub-file needs 16 total ports — well beyond the 2–4 read + 1–2
+write ports typical of single-ported SRAM compilers. Strategies to manage
+this scaling:
+
+1. **Multi-ported SRAM via replication:** Duplicate the SRAM array for each
+   read port. Area scales linearly with port count. For 8 read ports, the
+   integer sub-file requires 8× SRAM replication. This is area-expensive but
+   provides single-cycle read latency.
+
+2. **Banking by even/odd index (Section 6.3):** Halves the per-bank port
+   count. For a 6-wide machine, each even/odd bank needs 6 read ports
+   instead of 12. Further banking (4-way by `phys_reg_index[1:0]`) reduces
+   to 3 read ports per bank. Bank conflicts reduce effective throughput.
+
+3. **Multi-cycle read (time-division multiplexing):** Spread register file
+   reads across 2 cycles, reading half the source operands each cycle. This
+   halves the required read ports but adds 1 cycle of issue-to-execute
+   latency for all instructions. The IQ must schedule reads accordingly.
+   For a 6-wide machine: 6 read ports per cycle over 2 cycles instead of
+   12 ports in 1 cycle.
+
+4. **Operand forwarding (bypass):** Eliminate read port demand for
+   back-to-back dependent instructions by forwarding writeback data directly
+   to the execute stage (see Section 4.4). This does not reduce the worst-
+   case port requirement but reduces average port utilization.
+
+5. **Mixed strategy (recommended for IssueWidth ≥ 6):** Combine banking
+   (even/odd) with multi-cycle read for the high-pressure integer and float
+   sub-files. Use single-cycle read for low-pressure sub-files (Vec, CC,
+   Mat). This provides a balanced area/latency trade-off:
+   - Int/Float: 2-bank even/odd, 2-cycle read → 3 read ports per bank
+   - Vec/VecElem: single-cycle read, 2–4 read ports
+   - CC/Mat: single-cycle read, 1–2 read ports
+
+### 6.3.5 SRAM Compiler Constraints
+
+Practical SRAM compiler constraints affect the register file design. The
+following constraints should be considered when mapping the spec's port and
+sizing requirements to available SRAM compiler configurations:
+
+- **Multi-ported SRAM availability:** Most foundry SRAM compilers support
+  1R1W (single-read, single-write) or 2R1W configurations natively. Higher
+  port counts (e.g., 4R2W) require SRAM replication — duplicating the array
+  for each additional read port. For the PhysRegFile, this means that
+  sub-files requiring more than 2 read ports must use replicated SRAMs, with
+  area scaling linearly with port count. The even/odd banking strategy
+  (Section 6.3) halves the per-bank port requirement at the cost of bank
+  conflict handling.
+
+- **SRAM aspect ratio limits:** Foundry SRAM compilers impose maximum
+  depth-to-width aspect ratio constraints (typically 4:1 to 16:1). A very
+  deep, narrow SRAM (e.g., 1024 entries × 64 bits) may exceed the maximum
+  aspect ratio, requiring the SRAM to be split into multiple smaller arrays
+  with address decoding. Conversely, a very wide, shallow SRAM (e.g., 32
+  entries × 2048 bits) may require column muxing or splitting into byte-slice
+  sub-SRAMs (as in `MULTI_BEAT` mode, Section 6.3.3).
+
+- **Power-of-2 depth requirements:** Most SRAM compilers require depth to be
+  a power of 2. If `NumPhysRegs[class]` is not a power of 2, the SRAM depth
+  must be rounded up to the next power of 2, wasting some entries. This
+  affects the `PhysRegIdWidth` calculation — `phys_reg_index` width is
+  determined by the rounded-up depth, not the logical register count.
+
+- **Column mux requirements:** Some SRAM compilers require a minimum column
+  multiplexing factor (e.g., 2-way or 4-way). This affects the minimum
+  SRAM width — a 64-bit-wide SRAM with 4-way column mux has a 16-bit
+  physical bit-line width, which may impact read latency.
+
+- **Per-byte write strobe support:** Not all SRAM compilers support per-byte
+  write strobes (required for the `rf_write_byte_enable` optimization in
+  Section 3.3). If the target compiler does not support this feature, the
+  writeback stage must perform a read-modify-write sequence (see Section
+  6.3.3) and `rf_write_byte_enable` can be tied to all-1s at the PhysRegFile
+  boundary.
 
 ### 6.4 Forwarding Bypass Paths
 
@@ -1920,7 +1920,27 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `WideReadLatency` | Total read latency for wide registers in `MULTI_BEAT` mode | `RF_READ_LATENCY + WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
 | `WideWriteLatency` | Total write latency for wide registers in `MULTI_BEAT` mode | `WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
 
-### 7.1 Hardware Resource Usage Estimates
+### 7.1 Design Defaults Summary
+
+The following table consolidates all default design recommendations referenced
+throughout this spec, providing a single-point reference for hardware
+implementers:
+
+| Design Choice | Default Recommendation | Rationale Reference |
+|---------------|----------------------|---------------------|
+| `RF_READ_LATENCY` | 1 (registered) | Eases SRAM access timing; `RF_READ_LATENCY = 2` only if single-cycle SRAM read cannot meet target frequency (Section 4.1) |
+| `RF_WRITE_LATENCY` | 0 (same-cycle commit) | Default unless write path timing is critical (Section 4.2) |
+| `WIDE_REGISTER_MODE` | `WIDE_BUS` when `MaxDataWidth ≤ 256b`; `MULTI_BEAT` otherwise | Decision table in Section 2.3 |
+| `RF_BACKPRESSURE_MODE` | `SINGLE_BIT` | IQ must structurally prevent port overflow, making backpressure a rare safety net (Section 3.1) |
+| Same-register double-write enforcement | IQ-level prevention (primary) + writeback-level detection (safety net) | Defense-in-depth without significant overhead (Section 3.5) |
+| `getWritableReg()` hardware equivalent | Full-width writeback with byte-write strobes (Approach 1) | Matches gem5's pointer-based model where FU operates on full register value (Section 2.3) |
+| Read port arbitration | Structural prevention via IQ issue logic | Eliminates runtime arbitration entirely (Section 6.3.1) |
+| Banking strategy | Per-class sub-files (mandatory) + even/odd banking for Int/Float on IssueWidth ≥ 6 | Section 6.3 and Section 6.3.4 |
+| Partial wide-register updates | Byte-write strobes preferred over RMW | Avoids `1 + RF_READ_LATENCY + 2×WideBeats` cycle penalty (Section 6.3.3) |
+| `rf_wide_endian` | `Little` | Matches gem5's `memcpy`-based ascending address order (Section 2.3) |
+| `rf_read_data_valid` when `RF_READ_LATENCY = 0` | Physically omit (tie to 1 internally) | Reduces wire count; combinational relationship between request and data (Section 3.2) |
+
+### 7.2 Hardware Resource Usage Estimates
 
 The following estimates are for a 4-wide machine with SVE 512b vectors and
 default configuration parameters (`NumPhysIntRegs=256`, `NumPhysFloatRegs=256`,
@@ -2059,6 +2079,22 @@ PhysRegFile.
 If a defensive hardware implementation chooses to handle InvalidRegClass
 requests gracefully rather than preventing them structurally, the behavior
 should be: writes are silently ignored (no SRAM access), reads return zero.
+
+### 8.6 `totalNumRegs` as Design-Time Constant
+
+**gem5 behavior:** The `totalNumRegs` member
+([regfile.hh:141](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L141)) is
+computed at construction and exposed via `totalNumPhysRegs()`
+([regfile.hh:165](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L165)). It is
+used to size the Scoreboard bit-vector and to report the total register count.
+
+**HW deviation:** `totalNumRegs` is a **design-time constant**, not a runtime
+register. It is derived entirely from the per-class physical register count
+parameters (Section 7) and the `NumMiscRegs` ISA constant. Hardware does not
+need to store or compute this value at runtime — it determines the Scoreboard
+bit-vector width at design time. The flat index offset table (Section 5.4)
+encodes the same information in a form more useful for hardware
+implementation.
 
 ---
 
@@ -2220,7 +2256,7 @@ controllers and scan insertion per the foundry's SRAM compiler guidelines.
 
 ---
 
-### 9.5 Function-to-Signal Mapping
+### 9.4 Function-to-Signal Mapping
 
 The following table maps each gem5 C++ method to its corresponding hardware
 signal interface, providing a direct translation reference for implementers:

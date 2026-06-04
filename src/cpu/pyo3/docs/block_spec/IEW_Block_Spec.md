@@ -200,6 +200,15 @@ policies include **round-robin** (rotating priority each cycle) and
 first). If a shared dispatch bandwidth model is used (total bandwidth across
 all threads ≤ `dispatchWidth`), an explicit arbiter is required.
 
+> **SMT dispatch arbitration recommendation:** **Iteration-order** is the
+> simplest match to gem5's behavior and is recommended for initial
+> implementations. **Oldest-first** is recommended for fairness in
+> production hardware — it prevents a single thread from monopolizing
+> dispatch bandwidth when multiple threads have pending instructions, and
+> it naturally prioritizes the thread with the most critical-path
+> instructions. **Round-robin** provides fairness without age-tracking
+> overhead but may not prioritize critical-path instructions.
+
 **Dispatch atomicity:** When an instruction requires insertion into both the IQ
 and the LSQ (loads, stores, atomics), both insertions must succeed in the same
 cycle or neither proceeds. In gem5, the stall checks (IQ full, LQ/SQ full) are
@@ -679,10 +688,14 @@ in gem5.
 > must define an explicit writeback arbitration policy via the
 > `WritebackArbitrationPolicy` design parameter (Section 6). **FIFO (issue-order)**
 > is the minimum requirement, matching gem5's behavior. **Age-based (oldest
-> seqNum first)** is recommended for performance, as it reduces worst-case
+> seqNum first)** is recommended for hardware, as it reduces worst-case
 > writeback latency for older instructions that may be on the critical path.
 > Any policy that can cause indefinite starvation of an instruction is
-> unacceptable.
+> unacceptable. The `oldest_first` policy is the recommended default for
+> production hardware because it provides bounded worst-case writeback
+> latency proportional to the number of in-flight instructions, whereas
+> FIFO can cause unbounded latency for an older instruction when younger
+> instructions continuously complete ahead of it.
 
 **Pending writeback queue:** When writeback bandwidth is exceeded, excess
 instructions occupy future slots in the writeback pipeline register (via the
@@ -923,6 +936,17 @@ the outcome of a dependent branch.
 > synchronous checks. However, the async path's `instToCommit()` write is not
 > undone — the instruction is still placed in the writeback pipeline register.
 > See Section 4.6.5 for the full squash-async-writeback priority analysis.
+>
+> **HW implementation note on async-synchronous priority:** The synchronous
+> squash priority over async writeback is enforced by the phase ordering
+> within `IEW::tick()` — async events fire before Phase 4, but
+> `executeInsts()` resets `fetchRedirect[tid]` at its start, effectively
+> giving synchronous checks a clean slate. No explicit arbitration logic
+> beyond the guard condition and the phase-ordered clear is needed in
+> hardware. The guard condition (`!fetchRedirect[tid] || !toCommit->squash[tid]
+> || toCommit->squashedSeqNum[tid] > inst->seqNum`) handles the case where
+> the synchronous path has already set the flag, allowing only older
+> squashes to override.
 
 **Two call sites — synchronous vs. asynchronous:**
 
@@ -1889,6 +1913,8 @@ Section 2.5 for the full arbitration pseudocode.
 |--------|-------|-----------|--------|-------------|
 | `rf_read_req_valid[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × 1 | Exec→RF | Execute cycle (registered via `iq_to_exec`) | Read request per source operand |
 | `rf_read_phys_reg[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × PhysRegIdWidth | Exec→RF | Execute cycle | Physical register to read per source operand |
+| `rf_read_reg_class[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × RegClassWidth | Exec→RF | Execute cycle | Register class per source operand (e.g., IntReg, FloatReg, VecReg). Used by the PhysRegFile to dispatch the read to the correct sub-file's read port, enabling class-level port banking. See top-level spec Section 3.3.11 and PhysRegFile block spec Section 3 for the per-operand decomposition. |
+| `rf_read_ready` | 1 | RF→Exec | Combinational | Read port ready (backpressure). When deasserted, the Execute stage must stall register read requests. See top-level spec Section 3.3.11. |
 | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | RF→Exec | `RF_READ_LATENCY` cycles after request | Register data values |
 | `rf_write_req_valid[WritebackWidth]` | WritebackWidth × 1 | WB→RF | Writeback cycle | Per-writeback-slot write request valid |
 | `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | WB→RF | Writeback cycle | Destination physical register per slot |
@@ -1898,6 +1924,18 @@ Section 2.5 for the full arbitration pseudocode.
 > **Register file port banking:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
 > array represents logical requests that must be arbitrated by the register
 > file's physical port structure (typically 2–4 read ports per bank).
+
+> **Wide register multi-beat signals:** The top-level spec Section 3.3.11
+> defines additional signals for wide register (vector, predicate, matrix)
+> support: `rf_write_wide_*` (Writeback → PhysRegFile) and `rf_read_wide_*`
+> (PhysRegFile → Execute). These signals are used when
+> `WIDE_REGISTER_MODE = MULTI_BEAT`, carrying wide register data over
+> multiple beats on the `DataWidth` bus. The PhysRegFile block spec
+> Sections 2.3, 3.4, and 3.5 define the multi-beat protocol, and Section 7
+> defines the `WIDE_REGISTER_MODE`/`WideBeats` parameters. A hardware
+> implementation supporting wide registers must include these signals; they
+> are omitted from the table above for brevity since scalar-only
+> implementations do not require them.
 
 ### 3.11 WB → ROB Interface
 
@@ -2681,3 +2719,18 @@ This section documents the review issues that were validated against the C++ sou
 | **GLM-M4**: Dispatch routing table could add descriptive names next to qualifier codes. | **Already addressed.** The dispatch routing table (Section 2.1) already includes descriptive names next to each qualifier code: `00 (normal)`, `01 (non-speculative)`, `10 (barrier)`. | No change. |
 | **Kimi-M3**: SMT dispatch arbitration policy not specified. | **Validated.** Same as IEW-DS5. | Same change as IEW-DS5. |
 | **Kimi-M2**: Writeback pending queue hardware structure not concretely specified. | **Validated.** Same as IEW-DS6. | Same change as IEW-DS6. |
+
+### Round 8 Review Issues (DS/GLM/Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **GLM-7.3-3**: `rf_read_reg_class` and `rf_read_ready` not in block spec Section 3.10. Top-level spec Section 3.3.11 defines these signals. | **Already addressed.** Both signals are present in the current block spec Section 3.10 table (added in a prior round). | No change. |
+| **GLM-7.3-4**: Wide register multi-beat signals (`rf_write_wide_*`, `rf_read_wide_*`) not in block spec Section 3.10. Top-level spec Section 3.3.11 defines these for `WIDE_REGISTER_MODE = MULTI_BEAT`. | **Validated.** The top-level spec Section 3.3.11 defines `rf_write_wide_valid/beat/data/last` (Writeback → PhysRegFile) and `rf_read_wide_valid/beat/data/last` (PhysRegFile → Execute) for wide register multi-beat transfers. The block spec Section 3.10 did not reference these signals. | Added **wide register multi-beat signals** blockquote to Section 3.10, referencing the top-level spec Section 3.3.11 definitions and PhysRegFile block spec for the multi-beat protocol. Noted that these are omitted from the table for brevity since scalar-only implementations do not require them. |
+| **Kimi-8.2-1**: SMT dispatch arbitration — spec documents options but doesn't recommend one. | **Validated.** The spec documented iteration-order, round-robin, and oldest-first policies but did not provide a hardware recommendation. | Added **SMT dispatch arbitration recommendation** blockquote to Section 2.1.1, recommending iteration-order for initial implementations and oldest-first for production hardware with rationale. |
+| **Kimi-8.2-2**: Writeback arbitration policy — spec documents `WritebackArbitrationPolicy` parameter but doesn't explicitly recommend `oldest_first` for hardware. | **Validated.** The spec noted `oldest_first` as "recommended for performance" but did not provide a concrete rationale for why it should be the default for production hardware. | Enhanced the **minimum writeback arbitration policy** note in Section 2.4.3 to explicitly recommend `oldest_first` as the default for production hardware, with rationale: bounded worst-case writeback latency vs. FIFO's potential for unbounded latency. |
+| **Kimi-8.2-3**: `fetchRedirect[tid]` async-synchronous priority — spec documents the priority but doesn't note that it's enforced by phase ordering, requiring no explicit arbitration logic. | **Validated.** The spec correctly documents that `fetchRedirect[tid]` is cleared at the start of `executeInsts()` and that the synchronous path takes precedence, but does not note the hardware implementation implication: no explicit arbitration logic is needed beyond the guard condition and the phase-ordered clear. | Added **HW implementation note on async-synchronous priority** to Section 2.5, explaining that the priority is enforced by phase ordering and no explicit arbitration logic is needed beyond the guard condition. |
+| **GLM-7.3-1**: `ic_squash_is_mispredict` not in top-level spec Section 3.1.7. | **Validated.** The block spec Section 3.3 defines `ic_squash_is_mispredict` as a required hardware encoding, but the top-level spec Section 3.1.7 still uses the null-pointer convention on `ic_mispredict_inst`. This is a top-level spec inconsistency, not a block spec issue. | No block spec change needed. The top-level spec Section 3.1.7 should be updated to include `ic_squash_is_mispredict`. |
+| **GLM-7.3-2**: `wb_rob_update_misc_reg_idx` not in top-level spec Section 3.3.22. | **Validated.** The block spec Section 3.11 includes `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` for identifying which misc register each value corresponds to. The C++ code at `dyn_inst.hh:218` confirms `_destMiscRegIdx` exists. The top-level spec Section 3.3.22 only has `wb_rob_update_misc_reg_val`. This is a top-level spec gap — the block spec is more complete. | No block spec change needed. The top-level spec Section 3.3.22 should be updated to include `wb_rob_update_misc_reg_idx`. |
+| **Kimi-8.1**: Python interface definition files inconsistent with block spec. | **Validated.** The following interface definition files are inconsistent: `iq_fu_pool_ifc.py` (missing `fu_alloc_inst_seqnum`, `fu_squash_valid`, `fu_squash_seqnum`; has stale `fu_alloc_no_need`), `iew_commit_ifc.py` (missing `ic_squash_is_mispredict`), `iew_lsq_ifc.py` (missing `lsq_store_violator_seqnum`). These are interface definition file issues, not spec issues. The spec is the source of truth. | No spec change needed. The interface definition files should be updated to match the spec. |
+| **GLM-8.1**: Redundancy — `wbNumInst` reset described in four sections, squash signal flow in multiple places, `*_size` optionality notes repeated. | **Not a functional gap.** Each description serves a different context. Consolidation would reduce context-specific clarity and force cross-referencing. | No change. |
+| **GLM-8.2**: Clarity improvements — quick-reference signal summary table, consolidated timing reference, signal naming convention section, DynInstWidth inline summaries. | **Not a functional gap.** These are usability improvements that would add significant length to an already comprehensive spec. The existing cross-references to the top-level spec's DynInstWidth breakdowns (Sections 3.4.3, 3.4.5, 3.4.7–3.4.12) are sufficient for hardware implementers who have the top-level spec available. | No change. |

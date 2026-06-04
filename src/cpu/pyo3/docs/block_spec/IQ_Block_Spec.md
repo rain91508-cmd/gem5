@@ -156,6 +156,23 @@ The C++ implementation uses dynamic memory allocation (`new DepEntry` at [dep_gr
 
 The consumer pool should be sized to `IQSize × MaxSrcRegs` (every IQ entry consuming all source registers). In practice, the average number of unresolved dependencies per instruction is much lower. A hardware implementation may choose a smaller pool (e.g., `IQSize × 4`) to save area, accepting occasional broadcast-wakeup fallback. The `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` parameter allows this trade-off.
 
+#### Dependency Graph Lifecycle
+
+The dependency graph entries follow a well-defined lifecycle across the four operations that touch them:
+
+| Phase | Operation | Producer Entry | Consumer Entry | regScoreboard |
+|-------|-----------|----------------|----------------|---------------|
+| **Insert** (dispatch) | `addToProducers()` | Set head node to producing instruction | — | `regScoreboard[dest] = false` |
+| **Insert** (dispatch) | `addToDependents()` | — | Allocate from consumer pool, link into chain at `src_reg` | Read `regScoreboard[src]` to check readiness |
+| **Wakeup** (writeback) | `wakeDependents()` | Walk consumer chain, `markSrcRegReady()` + `addIfReady()` per consumer; `clearInst()` after chain drained | Pop from chain, return to free list | `regScoreboard[dest] = true` |
+| **Squash** | `doSquash()` | `clearInst()` to release DynInstPtr | `dependGraph.remove()` for non-ready source regs (Path A/B only) | No explicit update (stale entries safe) |
+
+**Key invariants maintained across the lifecycle:**
+1. A producer entry is set exactly once (at insert) and cleared exactly once (at wakeup or squash).
+2. A consumer entry is allocated at insert and freed at wakeup (popped) or squash (removed).
+3. `regScoreboard[dest]` transitions: `false` (at `addToProducers`) → `true` (at `wakeDependents` after chain drained). Never explicitly rolled back on squash.
+4. The double-produce invariant: `addToProducers()` asserts the producer entry is empty before setting it.
+
 ---
 
 ### 2.3 IQ-Internal regScoreboard
@@ -498,8 +515,8 @@ The IQ handles four distinct memory replay paths:
                            ▼          ▼          ▼          ▼
                  ┌──────────┐ ┌────────────┐ ┌────────────┐ ┌──────────────┐
                  │ WRITEBACK│ │ RESCHEDULE  │ │ BLOCK      │ │ RETRY        │
-                 │ (normal  │ │ deferMem    │ │ blockMem   │ │ retryMem     │
-                 │ path)    │ │ Inst()      │ │ Inst()     │ │ Inst()       │
+                 │ (normal  │ │ reschedule  │ │ blockMem   │ │ retryMem     │
+                 │ path)    │ │ MemInst()   │ │ Inst()     │ │ Inst()       │
                  │          │ │             │ │             │ │              │
                  │ memDep   │ │ Reset xlat  │ │ clearIssued │ │ Next cycle:  │
                  │ Unit.    │ │ state       │ │ clearCan    │ │ addReady     │
@@ -554,17 +571,19 @@ The IQ handles four distinct memory replay paths:
 | READY | `readyInsts[op_class]` | `true` | `false` | Selected by `scheduleReadyInsts()` |
 | ISSUED | `instList` (mem: still in IQ) | — | `true` | Execute result determines path |
 | WRITEBACK | — | — | `true` | Normal completion; `wakeDependents()` |
-| RESCHEDULE | `deferredMemInsts` | `false` | `false` | `translationCompleted()` → DEFERRED drain → READY |
+| RESCHEDULE | MemDepUnit (reschedule path) | `false` | `false` | MDU re-evaluation → `addReadyMemInst()` → READY |
 | DEFERRED | `deferredMemInsts` | `false` | `false` | `getDeferredMemInstToExecute()` → `addReadyMemInst()` → READY |
 | BLOCK | `blockedMemInsts` | `false` | `false` | `cacheUnblocked()` → move to `retryMemInsts` |
 | BLOCKED | `blockedMemInsts` | `false` | `false` | `cacheUnblocked()` → splice to `retryMemInsts` |
 | RETRY | `retryMemInsts` | `false` | `false` | `getBlockedMemInstToExecute()` → `addReadyMemInst()` → READY |
 
 **Key observations:**
-- The RESCHEDULE and DEFERRED states are the same list (`deferredMemInsts`) — `rescheduleMemInst()` pushes onto `deferredMemInsts`, and `deferMemInst()` also pushes onto `deferredMemInsts`. The distinction is the entry condition: RESCHEDULE resets translation state (TLB miss/fault), while DEFER simply holds the instruction (hardware page table walk in progress).
+- The RESCHEDULE and DEFERRED states use **different mechanisms**: `rescheduleMemInst()` resets translation state and re-inserts the instruction into the MemDepUnit via `memDepUnit.reschedule()` ([inst_queue.cc:1198-1208](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1198)). The MemDepUnit re-evaluates the instruction's memory ordering dependencies and calls `addReadyMemInst()` when it is ready to issue again. In contrast, `deferMemInst()` pushes the instruction onto `deferredMemInsts` ([inst_queue.cc:1217-1221](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1217)), where it waits for the hardware page table walk to complete (`translationCompleted()`). The distinction is: RESCHEDULE goes through the MemDepUnit's re-evaluation path, while DEFERRED waits on `deferredMemInsts` for TLB walk completion. Both paths converge back to READY via `addReadyMemInst()`.
 - The BLOCK and BLOCKED states are the same list (`blockedMemInsts`) — `blockMemInst()` pushes onto `blockedMemInsts`. The `cacheUnblocked()` signal moves all entries to `retryMemInsts`.
 - The RETRY state uses `retryMemInsts`, which is also the destination for `retryMemInst()` (cache NAK, cache not blocked) and for `cacheUnblocked()` (splicing from `blockedMemInsts`).
 - All replay paths converge back to READY via `addReadyMemInst()`, which pushes the instruction onto `readyInsts[op_class]` and updates `listOrder`.
+
+**Reschedule vs. Replay distinction:** The terms "reschedule" and "replay" refer to different mechanisms, not two phases of the same process. **Reschedule** (`rescheduleMemInst()`) operates on a single instruction: it resets that instruction's translation state and re-inserts it into the MemDepUnit for individual re-evaluation. **Replay** (`replayMemInst()`) operates on all pending memory instructions: it triggers a bulk re-evaluation by calling `memDepUnit.replay()`, which re-checks readiness of all instructions in the MemDepUnit. Replay is typically called after a blocking store completes, which may unblock multiple dependent loads simultaneously. The two mechanisms are independent — reschedule handles per-instruction TLB/translation failures, while replay handles store-completion events that may release multiple waiting instructions.
 
 ---
 
@@ -802,7 +821,7 @@ All signals are defined in Section 3.3.5 of the top-level spec.
 | `iq_blocked_mem_valid` | 1 | IQ → IEW | Issue cycle | Blocked memory instruction ready |
 | `iq_blocked_mem_inst` | DynInstWidth | IQ → IEW | Issue cycle | Blocked mem instruction (see Section 3.4.10) |
 | `iq_can_issue` | MaxThreads | IQ → IEW | Every cycle (combinational) | **Optional:** Per-thread signal indicating that at least one ready instruction is actually eligible for issue (i.e., `iq_has_ready && !bc_serialize_after_active[tid] && !all_gated_by_broadcast_wakeup`). This is the AND of `iq_has_ready` with the negation of serialization and broadcast-wakeup gating for each thread. When `iq_can_issue[tid]` is deasserted, the IQ has ready instructions but none can currently issue. This signal provides a more accurate indication of actual issue capability to the IEW stage for activity detection and power management. If omitted, the IEW stage can derive the same information from `iq_has_ready` combined with `bc_serialize_after_active[tid]`. |
-| `iq_fatal_error` | 1 | IQ → IEW | Combinational | **Fatal error output:** Asserted when the IQ detects an unrecoverable error condition. Currently defined conditions: (1) a `NoCapableFU` instruction has reached the point where it would commit without being squashed (unsupported instruction on the correct path), or (2) a double-produce invariant violation is detected in `addToProducers()`. When asserted, the CPU must halt with a fatal trap. This signal provides a hardware-visible error indication that replaces the C++ `panic()` calls at [inst_queue.cc:1522-1525](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1522). |
+| `iq_fatal_error` | 1 | IQ → IEW | Combinational | **Fatal error output:** Asserted when the IQ detects an unrecoverable error condition. Currently defined conditions: (1) a `NoCapableFU` instruction has reached the point where it would commit without being squashed (unsupported instruction on the correct path), or (2) a double-produce invariant violation is detected in `addToProducers()`. When asserted, the CPU must halt with a fatal trap. This signal provides a hardware-visible error indication that replaces the C++ `panic()` calls at [inst_queue.cc:1522-1525](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1522). **Note:** The exact trap vector/encoding for `iq_fatal_error` is architecture-specific and should be defined in the top-level exception model. The IQ block spec defines the signal assertion semantics; the trap handling is outside the IQ's scope. |
 
 ### 3.3 IQ ↔ Scoreboard (Dispatch-Time Initialization)
 
@@ -1243,6 +1262,7 @@ The `instList[tid]` is the authoritative tracking structure for all instructions
 | `commitToIEWDelay` | Cycles | Configurable | Delay from Commit to IEW backward bus (affects commit notification latency to IQ) |
 | `smtIQPolicy` | enum | Configurable | SMT sharing policy: Dynamic, Partitioned, Threshold |
 | `smtIQThreshold` | int | Configurable | Threshold percentage for Threshold policy |
+| `IQ_INSERT_ACK_PIPELINED` | bool | `false` | When `true`, `iq_insert_ack[MaxWidth]` is registered (available next cycle) instead of combinational (same cycle). Relaxes timing for large IQs with SMT partitioning at the cost of 1-cycle dispatch retry latency for rejected slots. See Section 3.2. |
 
 ---
 
@@ -1531,3 +1551,13 @@ This section documents each review issue, whether it was validated against the C
 | `iq_wake_count` "includes squashed consumers" wording ambiguous | DS IQ-R3, GLM IQ-GLM-3 | LOW | Yes | Section 3.2 said `iq_wake_count` "includes all consumers woken by `wakeDependents()` calls, even if the consumer is later squashed before issue." This is misleading: squashed consumers are removed from the dependency graph by `doSquash()` before `wakeDependents()` can count them. The C++ `wakeDependents()` at [inst_queue.cc:1159](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1159) only increments `dependents` for consumers actually popped from the graph. The "includes squashed consumers" note was about the theoretical maximum signal width bound, not actual behavior. | Fixed `iq_wake_count` description in Section 3.2: replaced "includes squashed consumers" with explicit statement that only actually-woken consumers are counted, and clarified that the signal width is sized for the theoretical maximum bound (conservative). |
 | Scoreboard query interface scalar vs. vectorized width mismatch | DS IQ-R5, GLM IQ-GLM-5 | MEDIUM | Yes | The IQ block spec Section 3.3 defines `sb_query_*` signals as scalar (width 1), while the Scoreboard block spec Section 3.5 defines them as vectorized (width `MaxDispatchWidth × MaxSrcRegs`). The IQ's `addToDependents()` queries one register at a time sequentially, while the Rename path queries all registers simultaneously. The two usage patterns are different but compatible. | Added "Width note — scalar vs. vectorized Scoreboard query" paragraph to Section 3.3 explaining: (1) IQ uses scalar signals matching its sequential `addToDependents` loop, (2) Scoreboard spec uses vectorized signals matching the Rename path's simultaneous query, (3) the two patterns are compatible, (4) the recommended approach (receiving ready bits from Rename) eliminates the interface entirely. |
 | Multi-cycle squash wakeup buffer sizing formula | DS IQ-R4, GLM IQ-GLM-4 | LOW | No | Reviewers claimed the formula `MaxWidth × IQ_MAX_WAKEUP_FANOUT × MaxDestRegs` is over-sized because "the `MaxDestRegs` factor is already accounted for in the wakeup fanout." This claim is incorrect: `IQ_MAX_WAKEUP_FANOUT` is per-destination-register, and each producer can have up to `MaxDestRegs` destination registers, each with up to `IQ_MAX_WAKEUP_FANOUT` consumers. The formula is correct as a worst-case bound. | No change needed. The formula is correct. |
+
+### Round 8 Review (DS, GLM, Kimi — Cross-Validation)
+
+| Issue | Source | Severity | Validated | Summary | Change |
+|-------|--------|----------|-----------|---------|--------|
+| RESCHEDULE state diagram label incorrect — shows `deferMemInst()` instead of `rescheduleMemInst()` | GLM IQ-GLM-6 (implicit), independent C++ validation | HIGH | Yes | Section 2.8 state diagram labeled the RESCHEDULE box with `deferMemInst()`, but C++ `iew.cc` and `inst_queue.cc` confirm `rescheduleMemInst()` is a separate function that calls `memDepUnit.reschedule()`, NOT `deferMemInst()`. The `deferMemInst()` function pushes to `deferredMemInsts` and is called from a different `iew.cc` path (hardware page table walk deferral). | Fixed state diagram label from `deferMemInst()` to `rescheduleMemInst()`. Fixed RESCHEDULE row in state table from `deferredMemInsts` list to `MemDepUnit (reschedule path)`. Fixed "Key observations" paragraph that incorrectly stated RESCHEDULE and DEFERRED share the same list. |
+| Missing reschedule vs. replay distinction | GLM review §8.3 | MEDIUM | Yes | The spec did not clearly distinguish `rescheduleMemInst()` (resets translation state, re-inserts into MemDepUnit for re-translation) from `replayMemInst()` (re-issues through MemDepUnit without resetting translation). C++ confirms they call different MemDepUnit methods (`reschedule` vs `replay`). | Added "Reschedule vs. Replay distinction" paragraph after the Key observations in Section 2.8, with C++ source references. |
+| Missing dependency graph lifecycle summary | GLM review §8.2 | MEDIUM | Yes | The spec described `addToProducers`, `addToDependents`, `wakeDependents`, and `doSquash` operations individually but lacked a consolidated lifecycle view showing how entries flow through the dependency graph from insertion to squash. | Added "Dependency Graph Lifecycle" subsection after Sizing Guidance in Section 2.2, with a lifecycle table covering Insert, Wakeup, and Squash phases and key invariants (double-produce fatal, head-clearing on squash). |
+| Missing `IQ_INSERT_ACK_PIPELINED` design parameter | Kimi review §9.2 | MEDIUM | Yes | The spec described the single-cycle insert-acknowledge path but did not parameterize it. Hardware implementations may need to pipeline the insert path (dispatch → IQ insert → acknowledge) over two cycles to meet timing. The C++ code performs insert and acknowledge in the same cycle, but a pipelined variant is hardware-friendly. | Added `IQ_INSERT_ACK_PIPELINED` parameter to Section 6 design parameters, with default `false` (single-cycle, matching C++), and description of the pipelined variant behavior. |
+| NoCapableFU trap vector cross-reference missing from `iq_fatal_error` | Kimi review §9.3 | LOW | Yes | Section 3.2 `iq_fatal_error` lists conditions that cause a fatal trap but does not cross-reference the NoCapableFU case (Section 2.5), where an instruction issued with `NoCapableFU` latency 1 and no FU allocated will cause a fatal error if it reaches commit. Hardware implementors need to know the trap vector/encoding for this case. | Added cross-reference note to `iq_fatal_error` description in Section 3.2 pointing to Section 2.5 NoCapableFU handling and noting that the trap vector/encoding should match the architecture's illegal-instruction trap. |

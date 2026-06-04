@@ -340,6 +340,19 @@ The instruction will have `can_commit` re-asserted by the subsequent WB→ROB up
 
 > **Note on walk direction:** The recovery walk direction (squash-point→tail, older→newer) was corrected from an earlier version of this spec that had the walk going in the opposite direction. The correction ensures consistency with gem5's `Rename::doSquash()` which processes entries from newest to oldest — the ROB walk goes older→newer but produces the same final rename map state since no agent reads the map during the walk (Section 2.8.3).
 
+**Squash operation summary:** The two parallel operations that constitute squash recovery:
+
+| Aspect | Squash Invalidation Walk | ROB Walk for RenameMap Recovery |
+|--------|--------------------------|--------------------------------|
+| **Purpose** | Mark entries as `Squashed` + `can_commit = true` so they drain through commit | Read `prev_phys_reg[]`/`phys_dest_reg[]`/`flat_dest_reg[]` to restore rename map |
+| **Operation type** | Write (SRAM write port 3) | Read (SRAM read port 2) |
+| **Walk direction** | Tail → Head (younger → older) | Squash point → Tail (older → newer) |
+| **Bandwidth** | `SquashWidth` entries/cycle | `SquashWidth` entries/cycle |
+| **Initiation** | `rob_squash_req` from Commit (Section 2.7.1) | `rob_squash_walk_req` from Rename (Section 2.8.1) |
+| **Completion signal** | `rob_squash_ack` (Section 2.7.3) | `rob_squash_walk_done` (Section 2.8.1) |
+| **Data preserved** | Register mapping fields (`prev_phys_reg`, `phys_dest_reg`, `flat_dest_reg`) are NOT overwritten | Reads register mapping fields before invalidation overwrites them |
+| **Correctness guarantee** | Opposite-direction walks + equal `SquashWidth` ensures recovery reads entries before invalidation overwrites them (Section 2.7.5) | Same |
+
 Squash recovery consists of **two distinct operations** that proceed in parallel:
 
 1. **Squash invalidation walk** (Section 2.7.2): Marks ROB entries as `Squashed` and sets `can_commit = true` so they can drain through commit. This is a **write operation** on the ROB SRAM (write port 3). It walks from the youngest valid entry toward the head, processing up to `SquashWidth` entries per cycle.
@@ -621,6 +634,8 @@ for offset in 0 .. numThreads-1:
 winning_tid ← INVALID
 ```
 
+> **Round-robin pointer rotation requirement:** The `rr_ptr` must rotate every cycle regardless of whether any insert occurs. This prevents priority starvation: if `rr_ptr` only advanced on insert cycles, a thread that is consistently blocked (e.g., waiting for a squash to complete) could be starved by another thread that always inserts when `rr_ptr` happens to favor it. By rotating unconditionally, each thread gets a fair turn at the highest round-robin priority over a `numThreads`-cycle window, even during cycles when no inserts are possible.
+
 **Dynamic policy worst-case write-port stall:** With `B` banks and `T` active threads, up to `T - 1` inserts may be deferred per cycle due to bank conflicts. Under the round-robin arbitration, each deferred insert is retried in the next cycle with rotated priority, guaranteeing that no thread is starved for more than `T - 1` consecutive cycles. The worst-case per-thread minimum bandwidth guarantee is `InsertWidth / T` instructions per cycle averaged over `T` cycles. For `T = 2` and `B = 4`, the expected stall is ≤1 cycle per conflict (25% conflict rate), yielding ≥75% of peak insert throughput per thread.
 
 - **Threshold:** Similar to Dynamic — all threads share the full SRAM address range, but each thread's `count[tid]` is capped at `smtROBThreshold`. Addressing is identical to the Dynamic scheme.
@@ -655,9 +670,9 @@ The choice between per-thread banks and unified banks depends on the sharing pol
 | **Unified banks** | All threads share all banks. Access interleaved by `slot_index mod B`. | Dynamic / Threshold policies | Full capacity utilization. Inter-thread bank conflicts possible, resolved by priority arbitration (Section 2.11). No reassignment needed on thread changes. |
 | **Hybrid** | Partitioned base with overflow into shared banks. | Threshold policy | Balances conflict avoidance with capacity flexibility. Complex bank management. |
 
-For **Partitioned** policy, per-thread banks aligned to partition boundaries are recommended: thread `tid` uses banks `[tid × (B/numThreads) .. (tid+1) × (B/numThreads) - 1]`. This guarantees that concurrent access from different threads targets different banks, eliminating inter-thread arbitration for the common case.
+For **Partitioned** policy, per-thread banks aligned to partition boundaries are **recommended**: thread `tid` uses banks `[tid × (B/numThreads) .. (tid+1) × (B/numThreads) - 1]`. This guarantees that concurrent access from different threads targets different banks, eliminating inter-thread arbitration for the common case.
 
-For **Dynamic** and **Threshold** policies, unified banks with priority arbitration (Section 2.11) are recommended since threads share the full SRAM address range and partition-aligned banking is not possible.
+For **Dynamic** and **Threshold** policies, unified banks with priority arbitration (Section 2.11) are **recommended** since threads share the full SRAM address range and partition-aligned banking is not possible.
 
 **Bank conflict probability under Dynamic policy:** With `B` banks and `T` active threads, the probability of a bank conflict when two threads access the same bank simultaneously is `1/B`. For `B = 4` and `T = 2`, the expected conflict rate is 25% per concurrent access pair. The impact is mitigated by the priority arbitration (Section 2.11): the lower-priority access is deferred by one cycle. In the worst case (all `T` threads inserting simultaneously), up to `T - 1` inserts may be deferred per cycle. The round-robin priority rotation (Section 2.9.1) ensures fairness over multi-cycle windows. For `T = 2` and `B ≥ 4`, the expected throughput loss from bank conflicts is ≤6% (1 conflict every 4 cycles on average, with 1-cycle deferral). Increasing `B` to 8 reduces the conflict rate to 12.5% for `T = 2`.
 
@@ -1229,7 +1244,7 @@ This spec intentionally deviates from the gem5 C++ implementation in several way
 | `count[tid]` | log2(ROBSize+1) | MaxThreads | — | Per-thread occupied entry count |
 | `youngest_seqnum[tid]` | SeqNumWidth | MaxThreads | — | Per-thread sequence number of the most recently inserted instruction. Updated on each insert. Exposed to Commit via `rob_youngest_seqnum` (Section 3.6) for squash validation. Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). **Implementation note:** A natural hardware implementation is a tag SRAM indexed by `tail_ptr[tid]` — each ROB slot stores its seqnum, and `youngest_seqnum` is simply the seqnum at `(tail_ptr[tid] - 1) mod ROBSize`. This eliminates the need for a separate per-thread register, at the cost of reading the tag SRAM on every `rob_youngest_seqnum` query. Alternatively, a dedicated per-thread register is simpler if the query is infrequent (only on squash). **Query frequency:** `rob_youngest_seqnum` is queried infrequently — only when Commit validates an IEW squash request (`squashedSeqNum <= rob_youngest_seqnum`, [commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). This occurs at most once per squash event, which is a low-frequency operation relative to the pipeline clock. Therefore, a tag SRAM read with 1-cycle pipelined latency is acceptable — the squash validation path is not on the critical commit path. If the implementation requires `rob_youngest_seqnum` to be available combinationally (0-cycle), a dedicated per-thread register updated on every insert is necessary. The register approach is recommended for simplicity and timing, since the update cost (1 write per insert cycle) is negligible. |
 | `maxEntries[tid]` | log2(ROBSize+1) | MaxThreads | — | Per-thread max allocation (SMT policy) |
-| `rob_status[tid]` | 2 bits | MaxThreads | — | Per-thread status: Running / Idle / ROBSquashing |
+| `rob_status[tid]` | 2 bits | MaxThreads | — | Per-thread status: Running / Idle / ROBSquashing. **State transitions:** `Idle → Running` on first insert for an active thread; `Running → ROBSquashing` on squash initiation (Section 2.7.1); `ROBSquashing → Running` on squash completion (Section 2.7.3); `Running → Idle` when the thread is deactivated (exit syscall or context switch) or when `resetState()` is called. **C++ validation:** In gem5, `robStatus[tid]` is only ever explicitly set to `ROBSquashing` ([rob.cc:466](file:///home/cp/gem5/src/cpu/o3/rob.cc#L466)). It is never set to `Idle` or `Running` — the initial state after `resetState()` ([rob.cc:104-119](file:///home/cp/gem5/src/cpu/o3/rob.cc#L104-L119)) is implicitly `Running` (enum value 0). The `Idle` state is a hardware addition that represents a thread with no active ROB entries and no pending operations. In gem5, this condition is equivalent to `threadEntries[tid] == 0 && doneSquashing[tid] == true`, which is the post-reset state. The hardware spec makes this explicit with the `Idle` status to support clean thread deactivation without requiring the ROB to remain in `Running` state for inactive threads. |
 | `done_squashing[tid]` | 1 | MaxThreads | — | Per-thread squash completion flag |
 | `squashed_seqnum[tid]` | SeqNumWidth | MaxThreads | — | Per-thread squash target sequence number |
 | `squash_it[tid]` | log2(ROBSize) | MaxThreads | — | Per-thread squash walk iterator; initialized to `(tail_ptr[tid] - 1) mod ROBSize` |
@@ -1925,3 +1940,62 @@ The following issues were identified in the fifth-pass comprehensive reviews and
 | ROB-F12 | GLM | Add squash operation summary flowchart | Addressed by "ROB at a Glance" summary (ROB-DS-5) |
 | ROB-F13 | GLM | Consolidate `youngest_seqnum` documentation | The consolidated update scenarios table (MM-5) already addresses this |
 | ROB-F14 | GLM | Add quick-reference signal summary table | Addressed by "ROB at a Glance" summary (ROB-DS-5) |
+
+### Sixth-Pass Review Issue Resolutions (DS, GLM, Kimi Reviews)
+
+The following issues were identified in the sixth-pass comprehensive reviews and validated against the C++ source code.
+
+#### ROB-R-F5-1 (MEDIUM): `rob_status[tid] = Idle` transition not documented
+
+**Issue:** The spec defines three ROB statuses (`Running`, `Idle`, `ROBSquashing`) but does not document the transition into `Idle`. Section 2.7.1 documents `Running → ROBSquashing`, Section 2.7.3 documents `ROBSquashing → Running`, but no section documents when `Idle` is entered or exited.
+
+**C++ Validation:** In gem5, `robStatus[tid]` is only ever explicitly set to `ROBSquashing` ([rob.cc:466](file:///home/cp/gem5/src/cpu/o3/rob.cc#L466)). It is never set to `Idle` or `Running` — the initial state after `resetState()` ([rob.cc:104-119](file:///home/cp/gem5/src/cpu/o3/rob.cc#L104-L119)) is implicitly `Running` (enum value 0). The `Idle` state is a hardware addition not present in gem5's runtime behavior — gem5's ROB is always in `Running` or `ROBSquashing` for active threads.
+
+**Validated:** Yes. The `Idle` state is a hardware-specific addition for thread deactivation. The transition should be documented.
+
+**Change:** Added explicit state transition documentation to the `rob_status[tid]` entry in Section 8's state table, including all four transitions (`Idle → Running`, `Running → ROBSquashing`, `ROBSquashing → Running`, `Running → Idle`) with triggers and C++ validation notes.
+
+#### ROB-R-F5-2 (LOW): Squash operation summary table missing from Section 2.7
+
+**Issue:** The squash walk description is spread across Sections 2.7, 2.7.2, 2.7.5, 2.8, and 5.2. A consolidated summary table at the beginning of Section 2.7 would improve navigability.
+
+**C++ Validation:** N/A — documentation structure issue.
+
+**Validated:** Yes. A side-by-side comparison table of the two parallel squash operations would help readers quickly understand the distinction.
+
+**Change:** Added "Squash operation summary" table at the beginning of Section 2.7 (after the walk direction note), comparing the invalidation walk and recovery walk across 8 aspects: purpose, operation type, walk direction, bandwidth, initiation, completion signal, data preservation, and correctness guarantee.
+
+#### ROB-R-F5-3 (LOW): SMT bank organization lacks definitive "recommended" tags
+
+**Issue:** Section 2.9.2 discusses bank organization options but the recommendations for each policy are stated in plain text without prominent markers.
+
+**C++ Validation:** N/A — hardware implementation recommendation.
+
+**Validated:** Yes. Prominent "recommended" markers help implementers quickly identify the preferred approach.
+
+**Change:** Changed "are recommended" to "are **recommended**" (bold) for both the Partitioned per-thread banks and Dynamic/Threshold unified banks recommendations in Section 2.9.2.
+
+#### ROB-R-F5-4 (LOW): Round-robin pointer rotation not explicitly required to be unconditional
+
+**Issue:** Section 2.9.1's Dynamic policy arbitration pseudocode shows `rr_ptr ← (rr_ptr + 1) mod numThreads` with the comment "rotates each cycle," but does not explicitly state that the rotation must occur unconditionally — even when no insert occurs. If `rr_ptr` only advanced on insert cycles, a thread could be starved.
+
+**C++ Validation:** In gem5, there is no round-robin arbitration for Dynamic SMT — the software scheduler handles fairness. The hardware spec introduces round-robin arbitration as a new mechanism.
+
+**Validated:** Yes. The unconditional rotation requirement should be explicit to prevent a subtle starvation bug.
+
+**Change:** Added "Round-robin pointer rotation requirement" note after the Dynamic policy insert arbitration pseudocode in Section 2.9.1, explicitly stating that `rr_ptr` must rotate every cycle regardless of whether any insert occurs, with a starvation-prevention rationale.
+
+#### Issues from sixth-pass reviews not requiring block spec changes
+
+| Issue | Source | Description | Resolution |
+|-------|--------|-------------|------------|
+| GLM-R1 | GLM | 6 signals missing from top-level Commit↔ROB table | Already documented in Section 3 gap table — top-level spec issue |
+| GLM-R2 | GLM | `rob_squash_walk_abort` missing from top-level Rename↔ROB table | Already documented in Section 3 gap table — top-level spec issue |
+| GLM-R3 | GLM | `rob_is_full` width mismatch (1 vs. MaxThreads) | Already resolved (MM-10.10) — block spec is authoritative |
+| GLM-R4 | GLM | `robhi_can_commit` source incomplete in top-level Section 3.4.15 | Top-level spec issue — block spec Section 4.1 already documents all three writers |
+| GLM-R6 | GLM | `rob_can_commit` name collision with per-entry `can_commit` | Already addressed with ⚠️ warning callout in Section 2.4 — renaming deferred to future revision |
+| GLM-R7 | GLM | `rob_squash_walk_arch_reg` naming vs. `flat_dest_reg` field | Already addressed with naming note in Section 3.4 — renaming deferred to future revision |
+| GLM-R8 | GLM | `rob_clear_can_commit_ack` with width 0 in interface table | Already addressed (ROB-DS-9) — row retained for documentation only |
+| Kimi-1 | Kimi | Top-level spec missing signals | Already documented in Section 3 gap table — top-level spec issue |
+| Kimi-4 | Kimi | Checkpointing for large ROBs | Already documented in Section 2.8.3 and Section 5.2 |
+| Kimi-5 | Kimi | Sparse SRAM for `dest_misc_reg_val` | Already documented in Section 8 with trade-off quantification |

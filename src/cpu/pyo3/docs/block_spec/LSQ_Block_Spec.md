@@ -2387,3 +2387,91 @@ were made.
 | `lsq_execute_resp_valid` timing description incomplete in top-level spec | DS H3, GLM H3 | HIGH | **Yes** — The top-level spec states "asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`" which is only correct for D-cache loads. The block spec's timing classification table (Section 3.2) correctly documents 6 timing classes. | **ALREADY_ADDRESSED** — The block spec's timing classification table in Section 3.2 is the authoritative reference per the authoritativeness note at the start of Section 3. |
 | `mdu_violation_valid` routing diagram could be more prominent | DS M3, GLM M3 | MEDIUM | **Yes** — The signal description in Section 3.2 already includes an ASCII routing diagram and states "This is a side-channel distinct from `lsq_store_violation`". | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |
 | `FORWARDING_LATENCY` default of 0 contradicts `@todo` comment | DS M4, GLM M4 | LOW | **Yes** — The gem5 source schedules forwarding at `curTick()` (0 cycles) but contains a `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) stating "1 cycle load-store forwarding latency". The spec already documents this and recommends `FORWARDING_LATENCY = 1` for `SQSize ≥ 16`. | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |
+
+### 9.10 Seventh-Round Review Issues (DS, GLM, Kimi Cross-Validation)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| No explicit verification test plan | Kimi LSQ-K5 | LOW | **Yes** — A verification checklist improves hardware implementation confidence by enumerating the critical functional scenarios that must be tested. The C++ code provides the ground truth for expected behavior in each scenario. | Added Section 10 "Verification Checklist" covering store-to-load forwarding, TSO serialization, snoop handling, multi-cycle squash, LL/SC, and AMO scenarios. |
+| `snoop_inv_is_exclusive` signal in DS review | DS §2.5 | N/A | **Invalid** — The `snoop_inv_is_exclusive` signal proposed in the DS review's D-Cache Snoop Interface table does not exist in the C++ source code. The `checkSnoop()` function at [lsq_unit.cc:443-522](../../../../src/cpu/o3/lsq_unit.cc#L443-L522) only checks `pkt->isInvalidate()` and processes the address — there is no distinction between exclusive and non-exclusive invalidations in the LSQ. The current spec correctly omits this signal. | No change needed — the spec is correct as-is. |
+
+---
+
+## 10. Verification Checklist
+
+This section provides a brief verification checklist for hardware implementers
+to validate the LSQ block against the critical functional scenarios documented
+in this spec. Each test case references the spec section and C++ source that
+defines the expected behavior.
+
+### 10.1 Store-to-Load Forwarding
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| FWD-1 | Normal store fully covers load's address range | Full forwarding: `lsq_forwarding_valid = 1`, data from SQ `_data[]` | §2.2 point 9 | [lsq_unit.cc:1474-1490](../../../../src/cpu/o3/lsq_unit.cc#L1474-L1490) |
+| FWD-2 | Store partially overlaps load's address range | Stall + replay: `stalled = true`, `rescheduleMemInst()` | §2.2 point 9 | [lsq_unit.cc:1563-1588](../../../../src/cpu/o3/lsq_unit.cc#L1563-L1588) |
+| FWD-3 | No overlapping store in SQ | D-cache access: `dcache_req_valid = 1` | §2.2 point 9 | [lsq_unit.cc:1593-1628](../../../../src/cpu/o3/lsq_unit.cc#L1593-L1628) |
+| FWD-4 | Atomic store overlaps load | Stall + replay (no valid data in `_data[]`) | §2.2 point 9 | [lsq_unit.cc:1445](../../../../src/cpu/o3/lsq_unit.cc#L1445), [lsq_unit.cc:1467-1469](../../../../src/cpu/o3/lsq_unit.cc#L1467-L1469) |
+| FWD-5 | LLSC load overlaps any store | Stall + replay (LLSC never accepts forwarded data) | §2.2 point 9 | [lsq_unit.cc:1447](../../../../src/cpu/o3/lsq_unit.cc#L1447) |
+| FWD-6 | Masked store fully covers load | Stall + replay (downgraded from full) | §2.2 point 9 | [lsq_unit.cc:1450-1452](../../../../src/cpu/o3/lsq_unit.cc#L1450-L1452) |
+| FWD-7 | `STORE_NO_DATA`/`isAllZeros` store fully covers load | Zero-fill forward | §2.2 point 9 | [lsq_unit.cc:1484-1486](../../../../src/cpu/o3/lsq_unit.cc#L1484-L1486) |
+| FWD-8 | `CACHE_BLOCK_ZERO` store overlaps load | Prohibit forwarding; stall until writeback completes | §2.2 point 9, §8.12 | [lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653) |
+| FWD-9 | Multiple overlapping stores; youngest has full coverage | Youngest store wins; single-store forwarding | §2.2 point 7, point 8 | [lsq_unit.cc:1409-1416](../../../../src/cpu/o3/lsq_unit.cc#L1409-L1416) |
+| FWD-10 | Physical address forwarding vs. virtual address | Hardware MUST use physical addresses for comparison | §2.2 point 2, §8.10 | [lsq_unit.cc:1429-1431](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1431) |
+
+### 10.2 TSO Store Serialization
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| TSO-1 | Store packet sent to D-cache | `storeInFlight = true`; no new store can be sent | §2.9 | [lsq_unit.cc:1093](../../../../src/cpu/o3/lsq_unit.cc#L1093) |
+| TSO-2 | Store response received from D-cache | `storeInFlight = false`; next store eligible | §2.9 | [lsq_unit.cc:1207](../../../../src/cpu/o3/lsq_unit.cc#L1207) |
+| TSO-3 | Store squashed after packet sent | `storeInFlight` remains true until response completes | §2.9 | [lsq_unit.cc:1207](../../../../src/cpu/o3/lsq_unit.cc#L1207) |
+| TSO-4 | Relaxed memory model (`needsTSO = false`) | Multiple stores in flight up to `cacheStorePorts` | §2.9 | [lsq_unit.cc:823](../../../../src/cpu/o3/lsq_unit.cc#L823) |
+| TSO-5 | Cache maintenance store under TSO | Blocks all subsequent stores for full D-cache round-trip | §2.11 | [lsq_unit.cc:812-870](../../../../src/cpu/o3/lsq_unit.cc#L812-L870) |
+
+### 10.3 Snoop Handling
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| SNP-1 | Snoop invalidation under TSO | All loads from matching load onward are marked `ReExec` | §2.10 | [lsq_unit.cc:490-494](../../../../src/cpu/o3/lsq_unit.cc#L490-L494) |
+| SNP-2 | Snoop invalidation under relaxed model | Only matching load + loads with `possibleLoadViolation` are marked `ReExec` | §2.10 | [lsq_unit.cc:496](../../../../src/cpu/o3/lsq_unit.cc#L496) |
+| SNP-3 | Snoop embedded in D-cache response (`snoop_inv_is_resp = 1`) | `completeDataAccess()` called before `checkSnoop()` to prevent `ReExec` overwrite | §2.10, §8.11 | [lsq.cc:460-467](../../../../src/cpu/o3/lsq.cc#L460-L467) |
+| SNP-4 | LL/SC reservation cleared by snoop | `handleLockedSnoop()` clears reservation on matching address | §2.7, §3.7 | [lsq_unit.cc:454](../../../../src/cpu/o3/lsq_unit.cc#L454), [lsq_unit.cc:473](../../../../src/cpu/o3/lsq_unit.cc#L473) |
+
+### 10.4 Multi-Cycle Squash
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| SQS-1 | LQ squash walk | Entries with `seqNum > squashed_num` invalidated from tail to head | §2.16 | [lsq_unit.cc:950-983](../../../../src/cpu/o3/lsq_unit.cc#L950-L983) |
+| SQS-2 | SQ squash walk stops at `canWB = true` | Committed stores survive squash | §2.16 | [lsq_unit.cc:1029-1031](../../../../src/cpu/o3/lsq_unit.cc#L1029-L1031) |
+| SQS-3 | Stalling load squashed | `stalled` flag cleared, stall tracking reset | §2.16 | [lsq_unit.cc:957-961](../../../../src/cpu/o3/lsq_unit.cc#L957-L961) |
+| SQS-4 | `memDepViolator` younger than squash point | `memDepViolator` cleared | §2.16 | [lsq_unit.cc:1022-1024](../../../../src/cpu/o3/lsq_unit.cc#L1022-L1024) |
+| SQS-5 | Multi-cycle squash handshake | `lsq_squash_complete` asserted when walk finishes; IQ must wait | §3.2 | HW-only (gem5 squash is synchronous) |
+
+### 10.5 LL/SC Protocol
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| LLSC-1 | LL execution | Reservation set at load's physical address | §2.7, §3.7 | [lsq_unit.cc:1387-1389](../../../../src/cpu/o3/lsq_unit.cc#L1387-L1389) |
+| LLSC-2 | SC writeback with valid reservation | SC proceeds to D-cache | §2.7, §3.7 | [lsq_unit.cc:891-892](../../../../src/cpu/o3/lsq_unit.cc#L891-L892) |
+| LLSC-3 | SC writeback with invalid reservation | SC fails; `completeStore()` called immediately; `WritebackEvent` at `curTick() + 1` | §2.7, §3.7 | [lsq_unit.cc:896-911](../../../../src/cpu/o3/lsq_unit.cc#L896-L911) |
+| LLSC-4 | Snoop clears LL reservation | `handleLockedSnoop()` called for all CPU contexts | §2.7, §3.7 | [lsq_unit.cc:450-456](../../../../src/cpu/o3/lsq_unit.cc#L450-L456) |
+
+### 10.6 AMO Handling
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| AMO-1 | AMO execute | `canWB = true` set immediately; `storesToWB` incremented | §2.8 | [lsq_unit.cc:727-733](../../../../src/cpu/o3/lsq_unit.cc#L727-L733) |
+| AMO-2 | AMO data write | `memcpy` skipped; no data in `_data[]` | §2.8 | [lsq_unit.cc:1655](../../../../src/cpu/o3/lsq_unit.cc#L1655) |
+| AMO-3 | AMO forwarding | Prohibited; load stalled if overlapping | §2.8 | [lsq_unit.cc:1445](../../../../src/cpu/o3/lsq_unit.cc#L1445) |
+| AMO-4 | AMO dual response | First: combinational `resp_is_load=0`; second: async `resp_is_load=1` with old value | §3.2 | [lsq_unit.cc:166](../../../../src/cpu/o3/lsq_unit.cc#L166) |
+| AMO-5 | AMO under TSO | Serialized with regular stores via `storeInFlight` | §2.8 | [lsq_unit.cc:1093](../../../../src/cpu/o3/lsq_unit.cc#L1093) |
+
+### 10.7 Memory Ordering Violations
+
+| Test ID | Scenario | Expected Behavior | Spec Ref | C++ Ref |
+|---------|----------|-------------------|----------|---------|
+| VIO-1 | Store executes, younger load overlaps | `memDepViolator` set to oldest overlapping load; `lsq_store_violation` asserted | §2.6 | [lsq_unit.cc:526-599](../../../../src/cpu/o3/lsq_unit.cc#L526-L599) |
+| VIO-2 | Load executes, younger load has `hitExternalSnoop` | Violation detected; `memDepViolator` set | §2.6 | [lsq_unit.cc:549-567](../../../../src/cpu/o3/lsq_unit.cc#L549-L567) |
+| VIO-3 | `checkLoads = false` | `checkViolations()` not called for loads; snoop-driven re-execution still active | §2.6 | [lsq_unit.cc:669](../../../../src/cpu/o3/lsq_unit.cc#L669) |
+| VIO-4 | Violation-to-squash latency | 2 cycles: detection in cycle N, squash processed in cycle N+1 | §2.6 | [iew.cc:1334-1337](../../../../src/cpu/o3/iew.cc#L1334-L1337) |

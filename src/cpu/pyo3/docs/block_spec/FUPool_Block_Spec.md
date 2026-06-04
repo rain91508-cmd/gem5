@@ -945,6 +945,29 @@ completionPipelined[0..numFU-1] : bool
 | Semantics | Part of gem5's `SimObject::drain()` protocol. Called during `drain()` to ensure all in-flight operations have completed before taking a checkpoint or handing off to a different CPU model. | The hardware FUPool's `unitBusy` vector is always accessible internally; an external "are all FUs free?" query could be implemented as a NOR reduction of `unitBusy[]` if needed for debug, but this is not a functional requirement |
 | Hardware alternative | N/A | If a "drain" signal is needed for power gating or clock gating (all FUs idle → safe to gate), it maps to `~(|unitBusy)` — a simple NOR reduction of the busy vector. This is an implementation detail, not a spec interface. |
 
+### 7.10 `seqNum` Parameter Added to `getUnit()`
+
+| Aspect | gem5 | This Spec |
+|--------|------|-----------|
+| `getUnit()` signature | `getUnit(OpClass capability)` at [fu_pool.hh:178](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L178) — takes only `OpClass`, returns `fu_idx` | `getUnit(opClass, seqNum)` — takes both `OpClass` and `seqNum`, returns `fu_idx` |
+| FU-to-instruction mapping | Managed externally by the IQ via `FUCompletion` event objects ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)), which carry the instruction pointer, FU index, and FUPool pointer | Managed internally by the FUPool via `completionSeqNum[fu_idx]` register (Section 5.5), stored at allocation time from `fu_alloc_inst_seqnum` input (Section 3.1) |
+| Completion identification | `FUCompletion::process()` calls `processFUCompletion(inst, fuPool, fuIdx)` with the instruction pointer — no seqnum needed in the FUPool | `fu_complete_valid` + `fu_complete_inst_seqnum` output signals (Section 3.5) — the FUPool identifies the completed instruction by its seqnum |
+| Squash matching | No FUPool squash interface; the IQ handles squash internally by ignoring completions for squashed instructions | `completionSeqNum[fu_idx] > fu_squash_seqnum` comparison in squash pseudocode (Section 3.4) — the FUPool uses the stored seqnum to identify which FUs to eagerly free |
+
+**Rationale:** In gem5's event-driven model, the `FUCompletion` event object carries the instruction pointer directly, so the FUPool does not need to know which instruction owns each FU. In hardware, passing the instruction pointer through the FUPool is impractical — instead, the sequence number is stored in a per-FU register at allocation time. This enables the FUPool to: (1) identify the completed instruction via `fu_complete_inst_seqnum` without the IQ maintaining a separate FU-to-instruction mapping, and (2) match FUs against the squash seqnum for eager-free squash (Section 3.4). The `fu_alloc_inst_seqnum` input signal (Section 3.1) carries the seqnum from the IQ to the FUPool at allocation time.
+
+### 7.11 Per-FU Completion State Registers
+
+| Aspect | gem5 | This Spec |
+|--------|------|-----------|
+| Completion tracking | `FUCompletion` event objects ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)) — heap-allocated `Event` objects scheduled via `cpu->schedule()` at `clockEdge(opLatency - 1)`. Each event carries `inst`, `fuPool`, `fuIdx`, and `freeFU` fields. | Per-FU register file: `completionCounter[numFU]`, `completionActive[numFU]`, `completionSeqNum[numFU]`, `completionPipelined[numFU]` (Section 5.5) |
+| Storage type | Variable-count heap allocations — `O(outstanding_ops)` event objects, auto-deleted after firing | Fixed register file — `O(numFU)` registers with deterministic area. Area estimate: `numFU × (LatencyWidth + 1 + SeqNumWidth + 1)` bits (Section 5.5) |
+| Multi-completion | Multiple events may fire in the same tick; processed sequentially by the event queue | Multiple counters may reach 0 simultaneously; serialized via single-completion output or fixed-width completion bus with `CompletionWidth` slots (Section 3.5) |
+| `freeFU` flag | `FUCompletion::freeFU` bool field ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)), set via `setFreeFU()` when the pool-level `isPipelined(opClass)` returns `false` | `completionPipelined[fu_idx]` register, loaded from per-FU `capabilityMatrix[fu_idx][opClass].pipelined` at allocation time. Derives `fu_complete_free_fu` output signal (Section 2.8) |
+| Instruction identification | `FUCompletion::inst` DynInstPtr field — direct pointer to the executing instruction | `completionSeqNum[fu_idx]` register — sequence number of the owning instruction, output via `fu_complete_inst_seqnum` on completion (Section 3.5) |
+
+**Rationale:** gem5's event-driven completion model does not translate directly to hardware — heap-allocated event objects with instruction pointers have no hardware equivalent. The per-FU register file approach provides: (1) deterministic area (fixed `numFU` entries regardless of outstanding operations), (2) cycle-accurate timing (counter decrement each cycle, zero-detect for completion), (3) self-contained completion identification (seqnum register eliminates the need for the IQ to maintain a separate FU-to-instruction mapping), and (4) per-FU pipelined tracking (Section 7.7) via the `completionPipelined` register. This is a fundamental architectural change from event-driven simulation to cycle-accurate hardware counters, and is the most significant hardware addition in the FUPool spec.
+
 ---
 
 ## 8. Functional Correctness Constraints
@@ -1523,3 +1546,30 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Changes made:**
 - Section 5.6: Added "Recommended write port budget" note after the write port note, recommending 1 port for allocation (time-multiplexed across `IssueWidth`) and 1 port for end-of-cycle free/squash (shared with squash priority), reducing total write ports from `IssueWidth + 2 × numFU` to 2 per register file.
+
+### GLM/Kimi R7 (LOW): Top-level spec squash cross-reference error (7.7 → 7.8)
+
+**Issue:** The top-level spec Section 3.3.7 note on squash references "FUPool block spec Sections 3.4 and 7.7" for the eager-free vs lazy-free comparison. The actual content is in Section 7.8 (Eager-Free Squash vs gem5 Lazy Free), not Section 7.7 (Per-FU Pipelined Tracking vs Pool-Level Flag).
+
+**Validation:** VALIDATED. Section 7.7 documents per-FU pipelined tracking vs pool-level flag. Section 7.8 documents eager-free squash vs gem5 lazy free. The cross-reference in the top-level spec is incorrect.
+
+**Changes made:**
+- Top-level spec Section 3.3.7: Fixed squash note cross-reference from "Sections 3.4 and 7.7" to "Sections 3.4 and 7.8".
+
+### GLM 5.4 / Kimi 5.4 (MEDIUM): Missing Section 7 deviation entry for `seqNum` parameter addition to `getUnit()`
+
+**Issue:** The GLM and Kimi reviews identify the `seqNum` parameter addition to `getUnit()` as a medium-significance hardware deviation (Section 5.4 in both reviews). The block spec documents this in Section 3.6 (gem5 function call mapping) but does not have a dedicated deviation entry in Section 7, unlike all other significant deviations.
+
+**Validation:** VALIDATED. C++ `getUnit()` at [fu_pool.hh:178](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L178) takes only `OpClass` — no `seqNum` parameter. The IQ manages the FU-to-instruction mapping externally via `FUCompletion` event objects ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)). In hardware, `getUnit(opClass, seqNum)` stores the seqnum in `completionSeqNum[fu_idx]` at allocation time, enabling completion identification and squash matching. This is a medium-significance deviation that should be documented in Section 7 for completeness and consistency with other deviation entries.
+
+**Changes made:**
+- Section 7.10: Added new deviation entry documenting the `seqNum` parameter addition, comparing gem5's external FU-to-instruction mapping via `FUCompletion` events with hardware's internal `completionSeqNum` register approach.
+
+### GLM 5.5 / Kimi 5.5 (MEDIUM): Missing Section 7 deviation entry for per-FU completion state registers
+
+**Issue:** The GLM and Kimi reviews identify the per-FU completion state registers as a medium-significance hardware deviation (Section 5.5 in both reviews). The block spec describes these registers in Section 5.5 (data structures) but does not have a dedicated deviation entry in Section 7, unlike all other significant deviations.
+
+**Validation:** VALIDATED. C++ uses heap-allocated `FUCompletion` event objects ([inst_queue.hh:185-213](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L185-L213)) with variable count and instruction pointers — no per-FU registers exist in the C++ FUPool. The hardware spec adds `completionCounter[numFU]`, `completionActive[numFU]`, `completionSeqNum[numFU]`, and `completionPipelined[numFU]` registers (Section 5.5), replacing the event-driven model with fixed-area cycle-accurate counters. This is the most significant hardware addition and should be documented in Section 7 for completeness.
+
+**Changes made:**
+- Section 7.11: Added new deviation entry documenting the per-FU completion state registers, comparing gem5's `FUCompletion` event objects with hardware's fixed register file approach, including storage type, multi-completion handling, `freeFU` flag mapping, and instruction identification.

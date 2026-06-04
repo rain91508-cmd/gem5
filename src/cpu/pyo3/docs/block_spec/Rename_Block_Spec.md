@@ -311,6 +311,30 @@ instruction where `inst->canCommit()` returns true at rename time. In gem5,
 this spec shifts that determination to Rename-time, eliminating the latency
 of the Commit-mediated path (see Section 7.1).
 
+**`rob_insert_set_can_commit` assertion logic (pseudocode):**
+
+```
+rob_insert_set_can_commit[i] =
+    inst.isNop()
+    || inst.isStoreConditional()
+    || inst.isBarrier()
+    || inst.isNonSpeculative()
+    || inst.canCommit()     // ISA-specific: e.g., serializing writes
+```
+
+For NOPs, `rob_insert_set_can_commit` must be accompanied by
+`rob_insert_set_executed` (NOPs bypass IQ insertion entirely — see
+Section 3.7.1). In gem5, `setCanCommit()` is called by IEW after execution
+completes (e.g., at [iew.cc:1002](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1002)
+for AMOs, [iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035) for
+store conditionals) and by Commit at
+[commit.cc:1342](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1342). This spec
+consolidates the determination to rename time for instructions whose
+commit-readiness is known statically (NOPs, barriers) or at rename-time
+(non-speculative, store conditionals). Instructions whose commit-readiness
+depends on execution results (e.g., AMOs that may fail) are handled by IEW
+setting `canCommit` after writeback, as in gem5.
+
 ### 2.6 Structural Hazard Checking
 
 Before renaming an instruction, Rename checks that downstream structures have
@@ -1007,29 +1031,18 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
 > points during rename execution to enable fast squash recovery. The trigger
 > conditions are:
 >
-> 1. **At every branch instruction:** When Rename processes a branch (or any
->    instruction that may cause a misprediction), it saves a checkpoint of the
->    RenameMap and FreeList state. This is the most common trigger. The
->    checkpoint captures the architectural state **before** the branch's
->    destination registers are renamed (i.e., the checkpoint reflects the
->    pre-branch rename map). In practice, the checkpoint is saved at the start
->    of the rename cycle before any instructions in the bundle are processed,
->    or the branch's own destination renames are excluded from the checkpoint
->    by saving before `renameDestRegs()` for the branch instruction.
+> | Trigger | When | Rationale | Skip Policy Effect |
+> |---------|------|-----------|-------------------|
+> | Every branch instruction | When Rename processes a branch (or any instruction that may cause a misprediction) | Most common trigger; captures pre-branch rename map state | `SkipUnconditional` skips unconditional branches; `SkipLowConfidence` also skips low-confidence predictions |
+> | `SquashCheckpointInterval` boundaries | Every N instructions (for designs with limited checkpoint slots) | Bounds worst-case gap walk distance to `SquashCheckpointInterval` entries | Not affected by skip policy |
+> | Serialization points | When Rename enters `SerializeStall` | ROB will drain completely; checkpoint captures known-good state | Not affected by skip policy |
 >
-> 2. **At `SquashCheckpointInterval` boundaries:** For designs with limited
->    checkpoint slots, checkpoints are saved at regular intervals (every N
->    instructions) rather than at every branch. The `SquashCheckpointInterval`
->    parameter (defined in the parent spec Section 5.1) determines the maximum
->    number of instructions between checkpoints. The ROB enforces this interval
->    by tracking the distance since the last checkpoint and signaling Rename
->    when a new checkpoint is needed. This bounds the worst-case gap walk
->    distance to `SquashCheckpointInterval` entries.
->
-> 3. **At serialization points:** When Rename enters `SerializeStall`, the ROB
->    will drain completely. A checkpoint saved at this point captures the
->    architectural state at a known-good boundary, enabling instant recovery
->    if a squash occurs while the serializing instruction is in flight.
+> The checkpoint captures the architectural state **before** the trigger instruction's
+> destination registers are renamed (i.e., the checkpoint reflects the
+> pre-trigger rename map). In practice, the checkpoint is saved at the start
+> of the rename cycle before any instructions in the bundle are processed,
+> or the trigger instruction's own destination renames are excluded from the checkpoint
+> by saving before `renameDestRegs()` for the trigger instruction.
 >
 > **Checkpoint slot allocation policy:** Checkpoint slots are managed as a
 > circular buffer. When all slots are occupied, the oldest checkpoint is
@@ -1166,15 +1179,17 @@ drain (it resumes as soon as the ROB walk completes).
 > guarantee (e.g., reserve one FreeList free slot per cycle for the drain when
 > the buffer is non-empty).
 
-> **Minimum drain bandwidth guarantee (recommended):** To bound the worst-case
-> drain latency, a hardware implementation should reserve at least `FreeInProgressDrainWidth`
+> **Minimum drain bandwidth guarantee (required):** To bound the worst-case
+> drain latency, a hardware implementation **must** reserve at least `FreeInProgressDrainWidth`
 > FreeList free slots per cycle for `freeingInProgress` drain when the buffer
 > is non-empty (see Section 6 for the parameter definition). This can be
 > implemented as a dedicated drain port on the FreeList (separate from the
 > commit-time free port) or as an arbitration policy that grants the drain
 > at least `FreeInProgressDrainWidth` slots per cycle when both commit-time
 > frees and drain requests are pending. Without this guarantee, the drain
-> latency is unbounded under sustained commit throughput. With the guarantee,
+> latency is unbounded under sustained commit throughput, which is a
+> correctness concern for hardware implementations (unlike gem5 where the
+> `std::vector` drain is unbounded but completes in a single tick). With the guarantee,
 > the worst-case drain latency is `ceil(FreeInProgressBufDepth / FreeInProgressDrainWidth)`
 > cycles after the squash walk completes, regardless of commit activity.
 
@@ -1203,12 +1218,15 @@ drain (it resumes as soon as the ROB walk completes).
 >   The FIFO is drained concurrently by Commit, so it never accumulates beyond
 >   one gap walk's worth of entries.
 >
-> - **Streaming drain with back-pressure:** Implement the buffer as a small FIFO
+> - **Streaming drain with back-pressure (recommended default):** Implement the buffer as a small FIFO
 >   (e.g., `2 × SquashWidth × MaxDestRegs` entries) with back-pressure to the
 >   ROB walk. When the FIFO is full, the walk stalls until Commit drains entries.
 >   This trades walk latency for buffer area. The worst-case stall occurs when
 >   Commit is simultaneously draining commit-time frees, but the minimum drain
->   bandwidth guarantee (see below) bounds the stall duration.
+>   bandwidth guarantee (see below) bounds the stall duration. **This is the
+>   recommended default** because it provides the smallest area footprint with
+>   bounded latency (guaranteed by `FreeInProgressDrainWidth`), and the
+>   back-pressure mechanism is simple to implement (walk stall on FIFO full).
 >
 > - **Per-class partitioning:** Partition the buffer by register class, with
 >   each partition sized to the worst-case per-class allocation rate. This
@@ -1472,6 +1490,9 @@ referenced sections. A hardware implementation must handle each case correctly.
 | SMT FreeList starvation | 2.16 | One thread can exhaust a register class, blocking other threads. No per-thread quotas in gem5. | Consider per-thread quotas |
 | SMT rename loop fairness | 2.16 | `activeThreads` list order determines priority. Later-listed threads may starve. | Consider round-robin arbitration |
 | ROB insert RAW hazard | 3.7.1, 4.3 | When Rename inserts and Commit reads the ROB head in the same cycle, a RAW hazard arises (specific to this spec's deviation from gem5 where Commit owns insertion). Resolved via half-cycle boundary (required default) or registered insertion (opt-in exception). | Must resolve — half-cycle boundary (required default) or registered insertion (opt-in exception) |
+| `Running → Idle` implicit transition | 5.1, 5.2 | When `renameInsts()` returns early because both `insts[tid]` and `skidBuffer[tid]` are empty, the thread effectively transitions to `Idle` without an explicit state change. The transition is not latched — the thread is considered `Idle` when no instructions are available and no stall condition is active. | Must handle — same as gem5 (implicit transition) |
+| Checkpoint save bandwidth contention | 2.11, 5.3.1 | When a branch instruction requires a checkpoint save but the previous save has not yet completed (`rmap_ckpt_save_done` not asserted), Rename must stall. This is a structural hazard on the checkpoint save port. | Must handle — stall until save completes; use `SkipUnconditional` policy to reduce stall frequency |
+| Consecutive `SerializeBefore` instructions | 2.7.1, 8.3 | If a `SerializeBefore` instruction is encountered while the thread is already in `SerializeStall`, the second instruction remains in the queue and is processed after the first `SerializeStall` resolves. The pseudocode handles this correctly (the `break` on `SerializeBefore` detection leaves the instruction at the front of the queue). | Must handle — same as gem5 |
 
 ### 2.19 Physical Register Lifecycle
 
@@ -1663,7 +1684,7 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 | `bc_rename_squash_seqnum[MaxThreads]` | SeqNumWidth | Commit → Rename | Combinational | Squash point seqNum — used for `squash()` rollback. Valid only when `bc_rename_squash` **is** asserted. | `CommitComm.doneSeqNum` |
 | `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is in squash mode. Produced by Commit (derived from the ROB's squash state). Rename consumes this to gate processing of new instructions during the squash walk. The `freeingInProgress` drain is triggered by a Commit-internal `squash_in_progress[tid]` flag, not by Rename observing this signal — see Section 2.12. | `CommitComm.robSquashing` |
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Commit → Rename | Combinational | Available ROB entries (only valid when `bc_used_rob` is asserted) | `CommitComm.freeROBEntries` |
-| `bc_rob_empty[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is empty (four-way conjunction — see Section 2.7 of the parent spec). Used for `SerializeStall` exit. Only valid when `bc_used_rob` is asserted. | `CommitComm.emptyROB` |
+| `bc_rob_empty[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB is empty (four-way conjunction — see Section 2.7 of the parent spec). Used for `SerializeStall` exit. Only valid when `bc_used_rob` is asserted. **Four-way conjunction definition:** `checkEmptyROB AND rob->isEmpty AND !hasStoresToWB AND !committedStores` — this is stricter than the simple structural `rob_is_empty` (Section 3.7.2) because it also requires all stores to have completed writeback. A hardware implementer must understand this distinction: `rob_is_empty` is a direct structural query (ROB head == tail), while `bc_rob_empty` additionally gates on store-writeback completion. | `CommitComm.emptyROB` |
 | `bc_used_rob[MaxThreads]` | MaxThreads | Commit → Rename | Combinational | ROB entries consumed this cycle — gates update of `bc_free_rob_entries` and `bc_rob_empty` | `CommitComm.usedROB` |
 
 #### 3.2.3 Block/Unblock Signals Produced by Rename
@@ -2425,35 +2446,41 @@ When Rename blocks:
     ┌───────┐  insts  ┌─────────┐  stall   ┌──────────┐          │
     │ Idle  │ ──────→ │ Running │ ───────→ │ Blocked  │ ─┐       │
     └───────┘         └─────────┘          └──────────┘  │       │
-                    ▲      │                      │       │       │
-                    │      │ stall cleared        │ skid  │       │
-                    │      │                      │ empty │       │
-                    │      ▼                      ▼       │       │
-                    │  ┌──────────────────────┐  ┌────────────┐   │
-                    │  │   SerializeStall     │  │ Unblocking │   │
-                    │  │  (ROB drain wait)    │  └────────────┘   │
-                    │  └──────────────────────┘        ▲    ▲    │
-                    │           │                      │    │    │
-                    │           │ squash               │    │    │
-                    │           ▼                      │    │    │
-                    │  ┌──────────┐  squash done       │    │    │
-                    │  │Squashing │ ───────────────────┘    │    │
-                    │  └──────────┘  (Running; or →         │    │
-                    │       │        SerializeStall         │    │
-                    │       │        if resumeSerialize)    │    │
-                    │       │ squash done (resumeUnblocking)│    │
-                    │       └──────────────────────────────┘    │
-                    │       squash done (no resume)              │
-                    │       └────────────────────────────────────┘
-                    │
-                    └── (Squashing → Running → Idle on empty queue)
+        ▲            ▲      │                      │       │       │
+        │            │      │ stall cleared        │ skid  │       │
+        │            │      │                      │ empty │       │
+        │            │      ▼                      ▼       │       │
+        │            │  ┌──────────────────────┐  ┌────────────┐   │
+        │            │  │   SerializeStall     │  │ Unblocking │   │
+        │  no insts  │  │  (ROB drain wait)    │  └────────────┘   │
+        │ ───────────│  └──────────────────────┘        ▲    ▲    │
+        │            │           │                      │    │    │
+        │            │           │ squash               │    │    │
+        │            │           ▼                      │    │    │
+        │            │  ┌──────────┐  squash done       │    │    │
+        │            │  │Squashing │ ───────────────────┘    │    │
+        │            │  └──────────┘  (Running; or →         │    │
+        │            │       │        SerializeStall          │    │
+        │            │       │        if resumeSerialize)     │    │
+        │            │       │ squash done (resumeUnblocking) │    │
+        │            │       └──────────────────────────────┘    │
+        │            │       squash done (no resume)              │
+        │            │       └────────────────────────────────────┘
+        │            │
+        │            └── (Squashing → Running → Idle on empty queue)
+
+    Note: Running → Idle is implicit — when renameInsts() returns early
+    because both insts[tid] and skidBuffer[tid] are empty, the thread
+    effectively transitions to Idle without an explicit state change.
+    The transition is not latched; the thread is considered Idle when
+    no instructions are available and no stall condition is active.
 ```
 
 ### 5.2 State Descriptions
 
 | State | Description | Entry Condition | Exit Condition |
 |-------|-------------|-----------------|----------------|
-| **Running** | Actively renaming instructions from `insts[tid]` | Default after squash recovery; transition from Idle when instructions arrive | Stall detected → Blocked; `SerializeBefore` → SerializeStall; `canRenameBundle()` failure → Blocked (immediate, without entering rename loop — see Section 2.8) |
+| **Running** | Actively renaming instructions from `insts[tid]` | Default after squash recovery; transition from Idle when instructions arrive | Stall detected → Blocked; `SerializeBefore` → SerializeStall; `canRenameBundle()` failure → Blocked (immediate, without entering rename loop — see Section 2.8); **no instructions available → Idle** (implicit — `renameInsts()` returns early when both `insts[tid]` and `skidBuffer[tid]` are empty; not a latched state change) |
 | **Idle** | No instructions to rename (both `insts[tid]` and `skidBuffer[tid]` are empty). Distinct from the stage-level `Inactive` status: a thread in `Idle` is ready to process instructions but has none available; the stage is `Inactive` only when **all** threads are idle and none are unblocking. | No instructions in `insts[tid]` or `skidBuffer[tid]` | Instructions arrive from Decode |
 | **Blocked** | Structural hazard — waiting for downstream resources | `checkStall()` returns true (IEW blocked, ROB/IQ/LQ/SQ full) | Stall conditions clear → Unblocking |
 | **Unblocking** | Draining skid buffer after block resolved | Transition from Blocked when stall clears | Skid buffer empty → Running |
@@ -2464,6 +2491,17 @@ When Rename blocks:
 > this state is never assigned in the gem5 implementation (its stat definition
 > reads "Not Used"). It is intentionally omitted from this spec. The squash
 > transition goes directly to `Squashing` without an intermediate state.
+
+> **Effective single-cycle path `SerializeStall → Running`:** The
+> `SerializeStall → Unblocking → Running` path often collapses to
+> `SerializeStall → Running` in a single cycle when the skid buffer is empty
+> (the common case during `SerializeStall` since Decode is blocked and no new
+> instructions arrive). When the ROB drains and `bc_rob_empty[tid]` is asserted,
+> `unblock(tid)` is called immediately; if the skid buffer is empty,
+> `bc_rename_unblock[tid]` is asserted in the same cycle and the thread
+> transitions directly to `Running`. The `Unblocking` intermediate state is
+> only sustained if the skid buffer is non-empty (e.g., after a squash that
+> occurred during `SerializeStall`). See Section 5.3.5 for details.
 
 > **Per-stage `Active`/`Inactive` semantics:** The stage-level status
 > (`updateStatus()`, [rename.cc:847-878](file:///home/cp/gem5/src/cpu/o3/rename.cc#L847-L878))
@@ -2494,6 +2532,11 @@ Triggered by `checkStall(tid)`:
 - `calcFreeROBEntries(tid) ≤ 0`
 - `calcFreeIQEntries(tid) ≤ 0`
 - `calcFreeLQEntries(tid) ≤ 0 && calcFreeSQEntries(tid) ≤ 0`
+
+Additional blocking conditions outside `checkStall()`:
+- `canRename()` / `canRenameBundle()` failure (no free physical registers — see Section 2.8)
+- `SerializeBefore` instruction encountered (enters `SerializeStall` — see Section 5.3.4)
+- Checkpoint save bandwidth contention: when a branch instruction requires a checkpoint save but the previous save has not yet completed (`rmap_ckpt_save_done` not asserted), Rename must stall until the save completes. This is a structural hazard on the checkpoint save port (see Section 2.11 "Checkpoint save stall risk"). With the recommended `SkipUnconditional` policy, this stall is rare but not eliminated.
 
 On transition: `skidInsert(tid)` captures remaining instructions; `bc_rename_block[tid]` asserted.
 
@@ -4078,3 +4121,191 @@ optimization.
   recovery must not be used — fall back to full ROB walk instead."
 - This change makes the safety requirement explicit and actionable, preventing
   a silent correctness bug if the dependent block spec has not been updated.
+
+### 10.42 MINOR GLM-K1: Running → Idle Transition Not Shown in State Machine
+
+**Issue:** The `Running → Idle` transition is implicit (when `renameInsts()`
+returns early due to empty queue) but not shown in the state machine diagram
+(Section 5.1) or explicitly listed in the state descriptions table (Section 5.2).
+This is a minor gap — the behavior is correctly described in the pseudocode.
+
+**Validation against C++:** Valid. In gem5, the `Running → Idle` transition
+occurs implicitly when `renameInsts()` returns without processing any
+instructions. There is no explicit state change — the thread is simply
+considered Idle when no work is available. The gem5 `rename()` function at
+[rename.cc:439](file:///home/cp/gem5/src/cpu/o3/rename.cc#L439) checks
+`renameStatus[tid] == Running || renameStatus[tid] == Idle` together,
+treating them as functionally equivalent for the rename attempt.
+
+**Changes made:**
+- Added `Running → Idle` transition arrow and note to the state machine
+  diagram in Section 5.1.
+- Added `no instructions available → Idle` to the Running state's exit
+  conditions in Section 5.2.
+- Added `Running → Idle` implicit transition to the Known Edge Cases table
+  in Section 2.18.
+
+### 10.43 MEDIUM K2: rob_insert_set_can_commit Assertion Logic Not Shown in Pseudocode
+
+**Issue:** The `rob_insert_set_can_commit` signal is listed in the interface
+table (Section 3.7.1) and described in prose (Section 2.5), but the exact
+conditions under which it is asserted are not provided as pseudocode. A
+hardware implementor needs to know precisely when to assert this signal.
+
+**Validation against C++:** Valid. In gem5, `setCanCommit()` is called by
+IEW after execution completes (e.g., at [iew.cc:1002](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1002)
+for AMOs, [iew.cc:1035](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1035) for
+store conditionals) and by Commit at
+[commit.cc:1342](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1342). This
+spec's deviation moves the determination to rename time for instructions
+whose commit-readiness is known statically or at rename-time. The conditions
+are: NOPs, store conditionals, barriers, non-speculative ops, and
+ISA-specific `canCommit()` instructions. A pseudocode fragment makes these
+conditions unambiguous.
+
+**Changes made:**
+- Added `rob_insert_set_can_commit` assertion logic pseudocode in Section 2.5
+  showing the exact conditions.
+- Added C++ source references for `setCanCommit()` calls in IEW and Commit.
+- Clarified that instructions whose commit-readiness depends on execution
+  results (e.g., AMOs that may fail) are still handled by IEW setting
+  `canCommit` after writeback, as in gem5.
+
+### 10.44 MEDIUM K3: Checkpoint Save Stall Not Classified as Structural Hazard
+
+**Issue:** When a branch instruction requires a checkpoint save but the
+previous save has not yet completed, Rename must stall. This is a structural
+hazard on the checkpoint save port/bandwidth, but it is not listed in the
+state machine (Section 5.2) or the stall conditions (Section 5.3.1). The
+spec mentions it in Section 2.11 but does not classify it as a structural
+hazard.
+
+**Validation against C++:** Valid. gem5 does not implement checkpoint-based
+recovery, so this hazard does not exist in the C++ code. It is a
+hardware-specific structural hazard arising from the checkpoint optimization.
+With the recommended `SkipUnconditional` policy, the stall is rare but not
+eliminated. Classifying it as a structural hazard ensures hardware
+implementors account for it in their stall logic.
+
+**Changes made:**
+- Added checkpoint save bandwidth contention as an additional blocking
+  condition in Section 5.3.1 (Running → Blocked transition).
+- Added checkpoint save bandwidth contention to the Known Edge Cases table
+  in Section 2.18.
+
+### 10.45 MINOR K4: freeingInProgress Buffer Depth Should Recommend a Single Default
+
+**Issue:** The spec presents three buffer depth alternatives in Section 2.12
+(circular FIFO, streaming drain with back-pressure, per-class partitioning)
+but does not recommend a single default. For hardware implementors, a
+concrete recommended default is helpful.
+
+**Validation against C++:** Valid. In gem5, `freeingInProgress` is a
+`std::vector<PhysRegIdPtr>` with unbounded growth — no depth choice is
+needed. Hardware requires a fixed-depth FIFO, and the choice affects area
+and latency. The streaming drain with back-pressure provides the smallest
+area with bounded latency (guaranteed by `FreeInProgressDrainWidth`).
+
+**Changes made:**
+- Marked "Streaming drain with back-pressure" as the **recommended default**
+  in Section 2.12 buffer depth alternatives, with rationale (smallest area,
+  bounded latency, simple back-pressure mechanism).
+
+### 10.46 MINOR GLM-K2: emptyROB Four-Way Conjunction Not Inline in Block Spec
+
+**Issue:** The `bc_rob_empty` signal is a four-way conjunction defined in the
+top-level spec Section 2.7. The block spec references this definition but
+does not repeat it. A hardware implementer reading only the block spec may
+miss this important semantic detail (the signal is stricter than a simple
+ROB head == tail check because it also requires store-writeback completion).
+
+**Validation against C++:** Valid. In gem5, `emptyROB` at
+[rename.cc:1320](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1320) is read
+from `fromCommit->commitInfo[tid].emptyROB`, which is computed by Commit's
+`checkEmptyROB()` function. The four-way conjunction includes store-writeback
+guards that are not present in the simple `rob->isEmpty()` check. A hardware
+implementer who uses `rob_is_empty` (structural) instead of `bc_rob_empty`
+(four-way conjunction) for `SerializeStall` exit would incorrectly exit
+serialization while stores are still being written back.
+
+**Changes made:**
+- Added inline four-way conjunction definition in Section 3.2.2
+  (`bc_rob_empty` signal description), including the full formula and a
+  clarification of the distinction from `rob_is_empty`.
+
+### 10.47 MINOR GLM-K3: SerializeStall → Running Effective Single-Cycle Path Not Prominent
+
+**Issue:** The spec notes that `SerializeStall → Unblocking → Running` often
+collapses to `SerializeStall → Running` in a single cycle when the skid
+buffer is empty. This is described in a note in Section 5.3.5 but could be
+shown more prominently in the state machine diagram or state descriptions.
+
+**Validation against C++:** Valid. In gem5, `unblock()` at
+[rename.cc:910-940](file:///home/cp/gem5/src/cpu/o3/rename.cc#L910-L940)
+immediately transitions to `Running` when the skid buffer is empty, making
+the effective path `SerializeStall → Running` in a single cycle. This is
+the common case since Decode is blocked during `SerializeStall`.
+
+**Changes made:**
+- Added "Effective single-cycle path `SerializeStall → Running`" note in
+  Section 5.2 after the omitted state note, explaining when the
+  `Unblocking` intermediate state is skipped.
+
+### 10.48 MINOR GLM-K4: Checkpoint Save Trigger Conditions Could Use Summary Table
+
+**Issue:** The checkpoint save trigger conditions in Section 2.11 are
+described in a lengthy numbered list. A summary table would improve
+scannability for hardware implementors.
+
+**Validation against C++:** Valid. gem5 does not implement checkpoint-based
+recovery, so there are no C++ trigger conditions. The table format makes
+the three triggers and their interaction with the skip policy more accessible.
+
+**Changes made:**
+- Replaced the numbered list of checkpoint save trigger conditions in
+  Section 2.11 with a summary table showing trigger, when, rationale, and
+  skip policy effect columns.
+
+### 10.49 MINOR GLM-K5: freeingInProgress Drain Bandwidth Guarantee Should Be Required, Not Recommended
+
+**Issue:** The minimum drain bandwidth guarantee in Section 2.12 is
+classified as "recommended" but should be "required" for hardware
+correctness. Without it, the drain latency is unbounded under sustained
+commit throughput, which is a correctness concern (unlike gem5 where the
+`std::vector` drain completes in a single tick).
+
+**Validation against C++:** Valid. In gem5, the `freeingInProgress` drain
+at [rename.cc:1366-1377](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1366-L1377)
+iterates the entire buffer and calls `freeList->addReg()` for each entry in
+a single function call — there is no bandwidth limit. Hardware requires a
+fixed bandwidth, and without a minimum guarantee, the drain can be starved
+indefinitely by commit-time frees.
+
+**Changes made:**
+- Changed "recommended" to "required" in the drain bandwidth guarantee note
+  in Section 2.12.
+- Changed "should reserve" to "**must** reserve" in the requirement text.
+- Added rationale for why this is a correctness concern (unbounded latency
+  under sustained commit throughput).
+
+### 10.50 MINOR K5: Consecutive SerializeBefore Instructions Edge Case Not Documented
+
+**Issue:** The spec does not explicitly address what happens if a
+`SerializeBefore` instruction is encountered while the thread is already in
+`SerializeStall` (e.g., two consecutive SerializeBefore instructions). The
+pseudocode handles this correctly (the `break` on SerializeBefore detection
+leaves the instruction at the front of the queue), but an explicit note
+would improve clarity.
+
+**Validation against C++:** Valid. In gem5, when a `SerializeBefore`
+instruction is encountered in the rename loop at
+[rename.cc:691-730](file:///home/cp/gem5/src/cpu/o3/rename.cc#L691-L730),
+the loop breaks and `blockThisCycle` is set. If the thread is already in
+`SerializeStall`, `block()` at [rename.cc:891-908](file:///home/cp/gem5/src/cpu/o3/rename.cc#L891-L908)
+preserves the `SerializeStall` state. The second `SerializeBefore`
+instruction remains at the front of the queue and is processed after the
+first `SerializeStall` resolves.
+
+**Changes made:**
+- Added "Consecutive `SerializeBefore` instructions" to the Known Edge
+  Cases table in Section 2.18.

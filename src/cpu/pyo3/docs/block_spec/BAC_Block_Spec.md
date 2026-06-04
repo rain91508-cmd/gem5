@@ -205,7 +205,9 @@ evaluated in strict priority order:
 > coupled mode — they return early when `!decoupledFrontEnd`. Only the
 > `bpu->squash()` / `bpu->update()` calls have effect. After
 > `checkAndUpdateBPUSignals()`, `tick()` forces `bacStatus[tid] = Idle`.
-> See Section 2.11 for the complete coupled-mode specification.
+> See Section 2.11 for the complete coupled-mode specification; the
+> coupled-mode signal priority ordering is a subset of the full
+> 13-priority chain documented here.
 
 | Priority | Condition | New Status | Action |
 |----------|-----------|------------|--------|
@@ -424,6 +426,14 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
    created after the taken limit is reached, up to `maxFTPerCycle`. In the
    typical case (`maxTakenPredPerCycle = 1`), at most one taken prediction is
    emitted per cycle, but additional non-taken FTs may be batched around it.
+
+> **Per-FT branch constraint:** Each individual fetch target contains **at
+> most one branch** — the first BTB hit within the `fetchTargetWidth`-byte
+> window terminates the FT. This is a per-FT constraint, not a per-cycle
+> constraint. When `maxFTPerCycle > 1`, multiple FTs (each with at most one
+> branch) can be created per cycle. Non-taken branches do not redirect the
+> PC, so the next FT starts at the fallthrough address and may contain another
+> branch.
 
 **FTQ full mid-cycle handling:** When `maxFTPerCycle > 1`, BAC may insert
 multiple fetch targets per cycle. After each `ftq->insert()`, BAC checks
@@ -708,6 +718,23 @@ is reverted in the correct order (youngest first).
 > This optimization reduces squash latency from O(FTQSize) to O(1) cycles,
 > which is critical for deep pipelines with large FTQs.
 >
+> **Committed tail pointer maintenance protocol:** The BPU checkpoint SRAM
+> maintains a "committed tail" pointer that tracks the boundary between
+> committed and speculative checkpoints. The protocol is:
+> - **Advanced on `bpu->update()` (commit):** When a branch is committed,
+>   the committed tail pointer advances to the checkpoint entry with
+>   `seqNum == bpu_update_seqnum`, effectively marking all entries up to
+>   that point as committed.
+> - **Reset on bulk squash:** On squash, the BPU's speculative tail pointer
+>   is reset to the committed tail pointer value, discarding all speculative
+>   entries younger than the committed tail in a single operation.
+> - **Width:** `log2(MaxBPUHistoryDepth+1)` bits, matching `HistPtrWidth`.
+> - **Storage:** A single register in the BPU checkpoint SRAM controller.
+>
+> This protocol ensures that the BPU can always determine which checkpoint
+> entries are committed (and should not be reverted) vs. speculative (and
+> should be discarded on squash).
+>
 > **Alternative — background drain:** If bulk squash is infeasible (e.g.,
 > BPU checkpoint SRAM does not support pointer-based reset), the squash
 > can be performed as a background drain over multiple cycles. BAC
@@ -797,6 +824,20 @@ for each active thread tid:
 `bacStatus[tid] == Running`, which is never the case when a squash signal
 has been detected in the same cycle. This ensures BAC never generates fetch
 targets that conflict with a pending redirect.
+
+> **In-flight BPU prediction handling:** In a pipelined BPU implementation
+> where a prediction request may already be in flight when a `bac_resteer`
+> redirect arrives, the BPU must discard any pending prediction response
+> from a stale PC. When `bpu_squash_valid` is asserted (as part of the
+> Commit/Decode squash processing), the BPU cancels any in-flight prediction
+> and invalidates the corresponding response. For Fetch-initiated redirects
+> (priority 4), no `bpu_squash_valid` is asserted — the FTQ-anchored
+> histories are reverted via `squashBpuHistories()`, and the FTQ is flushed
+> by `squash()`, so any in-flight prediction result is simply discarded when
+> BAC transitions to `Squashing` and `generateFetchTargets()` is skipped.
+> Hardware implementations must ensure the BPU prediction pipeline is
+> properly flushed on squash to prevent stale predictions from being written
+> to the FTQ.
 
 #### 2.7.4 RAS Correction During Corrective Squash
 
@@ -907,6 +948,12 @@ in coupled mode — they return early when `!decoupledFrontEnd`
 Only the `bpu->squash()` / `bpu->update()` calls have effect.
 
 **Signal processing order (same as decoupled mode priorities 1–4):**
+
+> **Cross-reference:** This table is a subset of the full 13-priority chain
+> in Section 2.2. In coupled mode, only priorities 1–4 (BPU signal
+> processing) are relevant; priorities 5–13 (FTQ status, drain, stall) do
+> not apply because the FTQ is unused and `bacStatus[tid]` is always forced
+> to `Idle`.
 
 | Priority | Condition | BPU Action | Return |
 |----------|-----------|------------|--------|
@@ -1086,8 +1133,10 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 > In hardware, this path is superseded by the dedicated `bac_resteer` interface
 > (Section 3.6), which is the canonical Fetch→BAC redirect mechanism. The
 > `fromFetch` signals are retained here for C++ model compatibility but should
-> be considered **redundant** for hardware implementations — use `bac_resteer`
-> instead. See Section 3.6 for the `bac_resteer` protocol.
+> be considered **redundant** for hardware implementations — hardware
+> implementations should use `bac_resteer` **exclusively** for Fetch→BAC
+> redirects and **omit** the Fetch→BAC backward bus wires (`bc_fetch_squash`,
+> `bc_fetch_next_pc`) entirely. See Section 3.6 for the `bac_resteer` protocol.
 
 | Signal | Width | Direction | gem5 Source Field | BAC Usage |
 |--------|-------|-----------|-------------------|-----------|
@@ -1547,14 +1596,15 @@ must be formalized as a distinct point-to-point signal bundle between Fetch
 and BAC, separate from the generic backward bus:
 
 > **Top-level spec cross-reference:** The `bac_resteer` signal bundle is
-> **not listed** in the top-level spec's interface signal bundle section
-> (Section 3.2.1 `backward_control`). The top-level spec routes Fetch-initiated
-> redirects through the generic `bc_fetch_squash` / `bc_fetch_next_pc` signals
-> on the shared backward bus. This block spec defines `bac_resteer_*` as a
+> defined in the top-level spec at Section 3.3.22a (Fetch → BAC: `bac_resteer`).
+> It is **not listed** in the top-level spec's `backward_control` signal
+> bundle section (Section 3.2.1), which routes Fetch-initiated redirects
+> through the generic `bc_fetch_squash` / `bc_fetch_next_pc` signals on the
+> shared backward bus. This block spec defines `bac_resteer_*` as a
 > **dedicated point-to-point signal bundle** (Section 3.6) to avoid the
 > round-trip latency of the shared backward control bus. A hardware
-> implementation should use the dedicated bundle; the top-level spec should
-> be updated to include this interface in its signal bundle section.
+> implementation should use the dedicated bundle; the top-level spec's
+> Section 3.3.22a already documents this interface for top-level completeness.
 
 > **Canonical mechanism:** For hardware implementations, `bac_resteer` is the
 > **canonical** Fetch→BAC redirect mechanism. The `bc_fetch_squash` /
@@ -1775,6 +1825,16 @@ The per-thread state machine governs BAC's fetch target generation behavior.
 | `Squashing` | `Running` | (automatic, next cycle after squash) | 7 |
 | `*` (any) | `FTQFull` | `ftq->isFull(tid)` (checked last among status-setting conditions) | 8 |
 | `Idle` / `Blocked` | `Running` | `ftq->isReady(tid)` | 9 |
+
+> **Note on priority count vs. FSM transition count:** The 13-priority chain
+> in `checkSignalsAndUpdate()` (Section 2.2) maps to 9 distinct FSM transitions
+> in this table because some priorities are sub-conditions of the same transition.
+> For example, priorities 8 (FTQ locked while Running) and 9 (FTQ unlocked while
+> FTQLocked) both govern the Running ↔ FTQLocked transition. Similarly,
+> priorities 7 (FTQ not ready, not Idle) and 13 (FTQ ready, was Idle/Blocked)
+> govern transitions into and out of Idle. The priority chain provides the
+> complete evaluation order; the FSM transition table provides the state-machine
+> view.
 
 > **Note:** The `Squashing` state is a one-cycle transient. After the squash
 > completes (FTQ flushed, `bacPC` redirected), BAC automatically transitions
@@ -2004,7 +2064,7 @@ next cycle.
 | Stage | Operation | Typical Budget (ps) | Notes |
 |-------|-----------|---------------------|-------|
 | 1 | BTB tag compare (N ways × tag width) | 150–250 | N-way associative CAM match. For N=8, AddrWidth=64: 8 × 64-bit comparators |
-| 2 | BTB data RAM read (compact descriptor) | 100–150 | 1-cycle SRAM read: branch type + call/return/uncond flags + inst size |
+| 2 | BTB data RAM read (compact descriptor) + priority encoder | 150–250 | 1-cycle SRAM read: branch type + call/return/uncond flags + inst size. Includes priority encoder (~50–100 ps) that selects the first BTB hit from the N-way parallel CAM output. The priority encoder is a one-hot-to-binary converter with N inputs; its latency scales logarithmically with N. |
 | 3 | RAS read/write | 80–120 | Stack SRAM: push (call) or pop (return). Single-port SRAM with top-of-stack pointer |
 | 4 | Direction predictor lookup | 100–150 | PHT or TAGE tag compare + counter read. May be concurrent with RAS when `requiresBTBHit=false` |
 | 5 | Target mux | 30–50 | Select between BTB target, RAS target, fallthrough PC |
@@ -2246,6 +2306,17 @@ contains simulation-only counters. These have no hardware equivalent:
 - `branches` — Total branches detected
 - `predTakenBranches` — Taken predictions
 - `branchesNotLastuOp` — Non-last-microop branches (x86 complex instructions)
+
+> **Performance implication of `branchesNotLastuOp`:** This counter
+> indicates the frequency of x86 complex instruction encounters that cause
+> FTQ locks and BAC stalls. Each occurrence triggers the multi-branch
+> microcoded path in `updatePreDecode()` (Section 2.5), which locks the FTQ
+> and halts BAC for a minimum of 3 cycles (Section 4.1, FTQLocked timing
+> diagram). A high `branchesNotLastuOp` rate suggests the workload contains
+> many string operations or other complex microcoded instructions, which
+> degrade frontend throughput. Hardware performance monitors should track
+> this event to identify workloads where the decoupled frontend's advantage
+> is diminished by complex instruction handling.
 - `branchMisspredict` / `noBranchMisspredict` — Mispredict counts by type
 - `squashBranchDecode` / `squashBranchCommit` — Squash counts by source
 - `preDecUpdate` / `noHistByType` — Pre-decode reconciliation stats by branch type
@@ -2406,7 +2477,7 @@ of BAC, assuming a 64-bit fixed-length ISA (ARM/RISC-V) with
 
 | Resource | Size | Width (bits) | Total (bits) | Notes |
 |----------|------|-------------|-------------|-------|
-| `bacPC[MaxThreads]` | MaxThreads | PCStateWidth (64) | 256 | Per-thread PC register. 4 threads × 64 bits. |
+| `bacPC[MaxThreads]` | MaxThreads | PCStateWidth (64) | 256 | Per-thread PC register. 4 threads × 64 bits. Add 1 shadow register (64 bits) for pipelined `generateFetchTargets()` (see Section 2.3 "bacPC shadow register" note). |
 | `bacStatus[MaxThreads]` | MaxThreads | 3 | 12 | Per-thread status enum (6 states → 3 bits). |
 | `stalls[MaxThreads]` | MaxThreads | 3 | 12 | Per-thread stall flags (fetch, drain, bpu). |
 | `wroteToTimeBuffer` | 1 | 1 | 1 | Dead code — omit in hardware (Section 7.7). |
@@ -3044,7 +3115,87 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Change:** Added explicit note to priority 4 in Section 2.2 that this is a behavioral difference from priorities 1 and 3, and that hardware implementers should note Fetch squash only reverts FTQ-anchored speculative histories.
 
-### A.44 DS/GLM-R10: Bulk squash achieves tail-to-head ordering naturally
+### A.44 GLM-T3: Priority encoder timing for BTB scan not documented
+
+**Issue:** The `generateFetchTargets()` BTB scan is specified as a parallel multi-way CAM lookup in hardware, but no timing budget is given for the priority encoder that selects the first BTB hit.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658) uses a sequential scan. The hardware replacement uses a parallel CAM with a priority encoder to select the first hit. The priority encoder adds ~50–100 ps to the BTB data read path, which must be accounted for in the timing budget. The spec's Section 5.2 timing budget listed "BTB data RAM read" at 100–150 ps without including the priority encoder.
+
+**Change:** Updated the BTB data RAM read timing budget in Section 5.2 to include the priority encoder, increasing the budget from 100–150 ps to 150–250 ps. Added a note explaining the priority encoder's contribution and its logarithmic scaling with N.
+
+### A.45 GLM-D11: In-flight BPU predictions on `bac_resteer` redirect
+
+**Issue:** The spec does not specify what happens to in-flight BPU predictions when a `bac_resteer` redirect arrives. In a pipelined BPU implementation, a prediction request may already be in flight.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:514-524](file:///home/cp/gem5/src/cpu/o3/bac.cc#L514-L524) shows `checkSignalsAndUpdate()` runs before `generateFetchTargets()`, so the redirect is processed first. But in a pipelined BPU, a prediction request may already be in flight when the squash arrives. The BPU's squash mechanism must cancel any pending prediction response when `bpu_squash_valid` is asserted. For Fetch-initiated redirects (priority 4), no `bpu_squash_valid` is asserted — the FTQ-anchored histories are reverted and the FTQ is flushed, so any in-flight prediction is simply discarded.
+
+**Change:** Added an "In-flight BPU prediction handling" note to Section 2.7.3.1 documenting the BPU pipeline flush requirement on squash and the different handling for Commit/Decode vs. Fetch-initiated redirects.
+
+### A.46 GLM-IC1: 13 priorities vs. 9 FSM transitions discrepancy
+
+**Issue:** Section 2.2 priority table lists 13 priorities, but Section 4.1 FSM transition table lists only 9 transitions. The discrepancy is because the priority table includes sub-conditions that map to the same FSM transitions.
+
+**Validation:** **VALID.** The 13-priority chain in `checkSignalsAndUpdate()` ([bac.cc:374-461](file:///home/cp/gem5/src/cpu/o3/bac.cc#L374-L461)) includes sub-conditions (e.g., priorities 8 and 9 both govern Running ↔ FTQLocked) that collapse into fewer distinct FSM transitions. The spec did not explain this mapping.
+
+**Change:** Added a "Note on priority count vs. FSM transition count" to Section 4.1 explaining that the 13-priority chain maps to 9 distinct FSM transitions because some priorities are sub-conditions of the same transition.
+
+### A.47 GLM-IC2: "at max one branch" per-FT vs. per-cycle clarification
+
+**Issue:** Section 2.3 states "each fetch target contains at max one branch" but also describes creating multiple FTs per cycle when `maxFTPerCycle > 1`. The "at max one branch" constraint applies per-FT, not per-cycle, but this could be misread.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:603-604](file:///home/cp/gem5/src/cpu/o3/bac.cc#L603-L604) says "For simplicity each fetch target contains at max one branch." This is a per-FT constraint — the inner BTB scan loop terminates on the first BTB hit. When `maxFTPerCycle > 1`, the outer loop creates multiple FTs, each with at most one branch.
+
+**Change:** Added a "Per-FT branch constraint" note to Section 2.3 clarifying that the "at most one branch" constraint is per-FT, not per-cycle, and explaining how multiple FTs with one branch each can be created per cycle.
+
+### A.48 GLM-T2: Bulk squash committed tail pointer maintenance protocol
+
+**Issue:** The bulk squash optimization mandates a "committed tail" pointer but does not specify the pointer's maintenance protocol (when advanced, when reset, width, storage).
+
+**Validation:** **VALID.** The spec's Section 2.7.1 mentions the committed tail pointer conceptually but does not specify its maintenance protocol. The BPU's `update()` method (which processes `bpu_update_seqnum`) is the natural point to advance the committed tail, and squash is the point to reset the speculative tail to the committed tail.
+
+**Change:** Added a "Committed tail pointer maintenance protocol" subsection to the bulk squash note in Section 2.7.1 specifying: (a) advanced on `bpu->update()` (commit), (b) reset on bulk squash, (c) width = `log2(MaxBPUHistoryDepth+1)` bits, (d) storage = single register in BPU checkpoint SRAM controller.
+
+### A.49 GLM-R1: Cross-reference between Sections 2.2 and 2.11
+
+**Issue:** The signal priority ordering is described in both Section 2.2 (decoupled mode, full 13-priority chain) and Section 2.11 (coupled mode, subset). No explicit cross-reference exists between the two sections.
+
+**Validation:** **VALID.** Section 2.2's coupled-mode note references Section 2.11, but Section 2.11 does not reference back to Section 2.2 to indicate it is a subset.
+
+**Change:** Added explicit cross-references: (1) Updated the coupled-mode note in Section 2.2 to state that the coupled-mode ordering is a subset of the full 13-priority chain; (2) Added a cross-reference note to Section 2.11 stating it is a subset of Section 2.2's priority chain.
+
+### A.50 GLM-R4: Stronger statement about using `bac_resteer` exclusively
+
+**Issue:** Sections 3.3.3 and 3.6 both note that `bac_resteer` supersedes the backward bus signals, but the recommendation to use `bac_resteer` exclusively could be stronger.
+
+**Validation:** **VALID.** The spec says the backward bus signals are "redundant" but does not explicitly recommend omitting them. Hardware designers may implement both paths, adding unnecessary complexity.
+
+**Change:** Updated Section 3.3.3's hardware implementation note to explicitly state that hardware implementations should use `bac_resteer` **exclusively** and **omit** the Fetch→BAC backward bus wires (`bc_fetch_squash`, `bc_fetch_next_pc`) entirely.
+
+### A.51 GLM-C6: `branchesNotLastuOp` performance implication not documented
+
+**Issue:** The `stats.branchesNotLastuOp` counter tracks non-last-microop branches but the spec does not explain the performance implication of this statistic.
+
+**Validation:** **VALID.** The C++ code at [bac.cc:716](file:///home/cp/gem5/src/cpu/o3/bac.cc#L716) increments this counter when a branch is detected that is not the last microop. Each such occurrence triggers the FTQLocked path (minimum 3-cycle penalty). The spec lists the counter in Section 7.5 but does not explain its impact.
+
+**Change:** Added a "Performance implication of `branchesNotLastuOp`" note to Section 7.5 documenting that this counter indicates FTQ lock frequency and the associated 3-cycle minimum penalty per occurrence.
+
+### A.52 DS/GLM-TL1: `bac_resteer` top-level spec cross-reference update
+
+**Issue:** The block spec's Section 3.6 states that `bac_resteer` is "not listed in the top-level spec's interface signal bundle section" and recommends the top-level spec be updated. However, the top-level spec already includes `bac_resteer` at Section 3.3.22a.
+
+**Validation:** **PARTIALLY VALID.** The top-level spec does include `bac_resteer` at Section 3.3.22a (Fetch → BAC: `bac_resteer`), but it is not in Section 3.2.1 (`backward_control`). The block spec's cross-reference note was misleading by implying the top-level spec lacked this interface entirely.
+
+**Change:** Updated the top-level spec cross-reference note in Section 3.6 to acknowledge that `bac_resteer` is already defined in the top-level spec at Section 3.3.22a, while noting it is not in the `backward_control` section (3.2.1). Removed the recommendation to "update the top-level spec" since it already documents this interface.
+
+### A.53 GLM-CL4: `bacPC` shadow register visibility in resource section
+
+**Issue:** The `bacPC` shadow register recommendation (Section 2.3 note) is critical for pipelined HW implementations but is only in a note block. The hardware resource usage section (Section 8.1) does not mention it.
+
+**Validation:** **VALID.** The shadow register is documented in Section 2.3's "Hardware Implementation Note" but is not reflected in the storage resource table in Section 8.1. Hardware designers using Section 8.1 for area planning would miss this register.
+
+**Change:** Updated the `bacPC[MaxThreads]` row in Section 8.1's storage resource table to include a note about the shadow register and a cross-reference to Section 2.3.
+
+### A.54 DS/GLM-R10: Bulk squash achieves tail-to-head ordering naturally
 
 **Issue:** The bulk squash mechanism bypasses the tail-to-head iteration order. The spec should clarify that bulk squash achieves the same ordering naturally.
 
@@ -3052,7 +3203,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Change:** Updated the bulk squash description in Section 2.7.1 to clarify that the bulk reset achieves the same tail-to-head ordering naturally by discarding all entries younger than the committed tail.
 
-### A.45 DS/GLM-R11: `bpu_predict_is_branch` and `bpu_predict_branch_type` response signal omission rationale
+### A.55 DS/GLM-R11: `bpu_predict_is_branch` and `bpu_predict_branch_type` response signal omission rationale
 
 **Issue:** The parent spec includes `bpu_predict_is_branch` and `bpu_predict_branch_type` in the BPU→BAC response, but the block spec omits them. The rationale should be documented in the response signal table, not just in the cross-reference table.
 
@@ -3060,7 +3211,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Change:** Added a "Note on omitted `bpu_predict_is_branch` and `bpu_predict_branch_type` response signals" callout to Section 3.4.1, explaining the rationale for both decoupled and coupled modes.
 
-### A.46 DS/GLM-R12: `maxFTPerCycle > 1` validation note
+### A.56 DS/GLM-R12: `maxFTPerCycle > 1` validation note
 
 **Issue:** The spec notes that `maxFTPerCycle > 1` requires multi-port FTQ SRAM, but does not include a validation note that hardware designers must confirm FTQ write port bandwidth before configuring `maxFTPerCycle > 1`.
 

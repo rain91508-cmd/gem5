@@ -285,7 +285,7 @@ for each entry e in 0..NumPhysRegs-1:
     // else: no write, retain current value
 ```
 
-In practice, the three sources rarely target the same entry simultaneously. The arbitration can be implemented as a simple priority mux on the write data, gated by the write-valid signals.
+In practice, the three sources rarely target the same entry simultaneously. The arbitration can be implemented as a simple priority mux on the write data, gated by the write-valid signals. **The priority decision is combinational and occurs before the registered write** — the winning value is selected combinationally from the write sources in the same cycle, and only the winning value is latched into the storage at the end of the cycle. Suppressed writes are never applied to storage; they are eliminated at the priority mux input.
 
 ### 2.6 Read Port Sharing
 
@@ -674,6 +674,14 @@ This is a non-trivial amount of combinational logic on the critical Rename→Sco
 2. **Partitioned CAM:** Partition the bypass comparators by register class bank (Section 2.6.1), so each bank's bypass logic only compares addresses within its flat-index range. This reduces the OR tree width from `SquashWidth × MaxDestRegs` to the per-bank squash slot count.
 3. **Speculative bypass with late correction:** Assume no bypass hit (the common case) and speculatively output the storage array value. If a bypass hit is detected later in the cycle, correct the output with a late-select mux. This removes the bypass CAM from the critical path at the cost of a late-correction mux on the uncommon path.
 
+**Width-dependent recommendation:**
+
+| Pipeline Width | Recommended Strategy | Rationale |
+|---------------|---------------------|-----------|
+| ≤4-wide | Full cross-product CAM | 96 comparators (4-wide ARM) is manageable on the critical path; simplicity outweighs optimization complexity |
+| 6-wide | Partitioned CAM by register-class bank | 216 comparators (6-wide ARM) begins to stress critical-path timing; partitioning by bank reduces OR tree width per partition |
+| ≥8-wide | Speculative bypass with late correction | 384+ comparators (8-wide RISC-V) is prohibitive on the critical path; speculative approach removes CAM from critical path entirely, with late correction on the rare bypass-hit path |
+
 ### 4.5 Complete Write→Read Timing Example
 
 The following diagram shows the end-to-end lifecycle of a register's Scoreboard entry for a typical renameable register (e.g., integer register `r5` mapped to physical register `p12`):
@@ -1033,3 +1041,10 @@ This section documents the resolution of review issues raised during the DS, GLM
 | CL-3: Signal naming convention could be more consistent | GLM | Info | **Yes** | Added "Signal naming convention" note in Section 3 header explaining the prefix conventions (`sb_unset_*`, `sq_sb_set_*`, `wb_sb_set_*`, `sb_rename_query_*`, `sb_query_*`) and their rationale. |
 | R-2: Write-port arbitration described in Section 2.5 and again in Section 4.3 | GLM | Low | **Yes** | Added cross-reference in Section 4.3 pointing to Section 2.5 for the full arbitration specification and conflict resolution rules. |
 | SB-X-2: Scoreboard query vs. IQ internal shadow — dispatch-time query clarification | DS | Info | **Yes** | Addressed via C-1 change — the IQ entry in Section 2.2.3 now clarifies that the dispatch-time query is one-time initialization and subsequent tracking uses the IQ shadow. |
+
+### 8.12 Ninth-Round Review Issues (DS, GLM, Kimi)
+
+| Issue | Source | Severity | Validated | Change |
+|-------|--------|----------|-----------|--------|
+| Bypass CAM width-dependent recommendation missing — spec lists three optimization strategies but does not give concrete width-dependent guidance | GLM §6.2.1, Kimi §5.2.1 | Medium | **Yes** | Added width-dependent recommendation table in Section 4.4: ≤4-wide → full cross-product CAM; 6-wide → partitioned CAM by register-class bank; ≥8-wide → speculative bypass with late correction. The C++ code has no bypass CAM (sequential execution provides natural same-cycle visibility), so this is purely a hardware implementation concern. The recommendation is based on the comparator counts quantified in the existing bypass CAM cost table. |
+| Write-port arbitration priority decision timing not explicitly stated as combinational | GLM §6.2.2, Kimi §5.2.2 | Medium | **Yes** | Added explicit statement in Section 2.5.3 that the priority decision is combinational and occurs before the registered write — the winning value is selected combinationally from the write sources, and only the winning value is latched into storage at the end of the cycle. Suppressed writes are never applied to storage. The C++ code uses sequential execution within the same tick (squash → rename → writeback), which naturally provides this ordering; hardware must make it explicit. |

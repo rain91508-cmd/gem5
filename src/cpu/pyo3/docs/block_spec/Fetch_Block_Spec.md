@@ -17,6 +17,7 @@
    - 2.1 [FTQ Consumption and Fetch Target Processing](#21-ftq-consumption-and-fetch-target-processing)
    - 2.2 [I-Cache Access Flow](#22-i-cache-access-flow)
    - 2.3 [ITLB Translation](#23-itlb-translation)
+   - 2.3a [ITLB Miss: Consolidated Timeline](#23a-itlb-miss-consolidated-timeline)
    - 2.4 [Pre-Decode and Instruction Extraction](#24-pre-decode-and-instruction-extraction)
    - 2.5 [DynInst Creation (`buildInst`)](#25-dyninst-creation-buildinst)
    - 2.6 [Sequence Number Assignment](#26-sequence-number-assignment)
@@ -218,6 +219,21 @@ the global flag must be replaced with per-thread miss tracking (see Section 7.2)
      `pkt->req == memReq[tid]`. If either check fails, the response is stale
      (e.g., from a squashed request) and is silently discarded
      (stat: `icacheSquashes`), and the packet is deleted.
+
+     > **Edge case — response arrives after squash:** This is the most common
+     > stale-response scenario. When a squash occurs while a thread is in
+     > `IcacheWaitResponse`, `doSquash()` sets `memReq[tid] = NULL` and
+     > transitions the thread to `Squashing`. When the I-cache response later
+     > arrives, `processCacheCompletion()` detects the stale response because
+     > `fetchStatus[tid] != IcacheWaitResponse` (it is now `Squashing`,
+     > `Running`, or another state) **and** `pkt->req != memReq[tid]` (because
+     > `memReq[tid]` is now NULL). The response is silently discarded and the
+     > packet is deleted. This mechanism is critical for hardware correctness —
+     > without it, a stale I-cache response could overwrite the fetch buffer
+     > with data from a squashed PC, corrupting subsequent instruction
+     > extraction. The C++ code confirms this at
+     > [fetch.cc:365-368](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L365-L368).
+
    - The response packet is copied into `fetchBuffer[tid]` (size =
      `fetchBufferSize` bytes). `fetchBuffer[tid]` is a per-thread buffer;
      each thread has its own independent fetch buffer.
@@ -425,6 +441,104 @@ asynchronously in `finishTranslation()`:
 > Fetch is a simple stall — no special logic is needed beyond the stale
 > translation discard mechanism. The page table walker is an external
 > component that returns the translation asynchronously.
+
+### 2.3a ITLB Miss: Consolidated Timeline
+
+This section consolidates the ITLB miss handling flow from Section 2.3
+and Section 4.2 into a single timeline for hardware implementation
+reference, complementing the I-cache miss timeline (Section 2.22) and
+the fetch redirect timeline (Section 2.24).
+
+**ITLB hit path (1 cycle):**
+
+```
+Cycle N:     Fetch detects buffer miss → fetchCacheLine() → ITLB translate
+             fetchStatus = ItlbWait
+Cycle N:     ITLB hit (combinational/same-cycle callback)
+             finishTranslation() fires → three-way stale check passes
+             → sendTimingReq() to I-cache
+             fetchStatus = IcacheWaitResponse (or IcacheWaitRetry if NACK)
+Cycle N+1:   processCacheCompletion() → fetchBuffer populated
+             fetchStatus = IcacheAccessComplete
+Cycle N+2:   fetch() → IcacheAccessComplete → Running → instruction extraction
+```
+
+> **Note:** When the ITLB hit is combinational (same-cycle), the
+> `finishTranslation()` callback fires within the same `tick()` cycle as
+> the `fetchCacheLine()` call. The fetch loop sees the updated state
+> immediately if the callback fires before `fetch()` is called.
+
+**ITLB miss path (page table walk, variable latency):**
+
+```
+Cycle N:     Fetch detects buffer miss → fetchCacheLine() → ITLB translate
+             fetchStatus = ItlbWait
+Cycle N..N+K: Page table walk in progress (K = walk latency)
+             Thread stalled in ItlbWait; no instruction extraction
+             Other threads may continue fetching (subject to cacheBlocked)
+Cycle N+K:   MMU completes walk → finishTranslation() callback fires
+             Three-way stale check: fetchStatus[tid] == ItlbWait?
+                                    mem_req == memReq[tid]?
+                                    mem_req->getVaddr() == memReq[tid]->getVaddr()?
+             If stale (squash occurred during walk): discard (stat: tlbSquashes)
+             If valid and NoFault: sendTimingReq() → IcacheWaitResponse
+             If valid and Fault: create NOP DynInst → TrapPending
+             If valid and bad physical address: NoGoodAddr
+Cycle N+K+1: (I-cache hit path resumes from here; see Section 2.22)
+```
+
+**ITLB miss with squash during walk:**
+
+```
+Cycle N:     Fetch issues ITLB translate → fetchStatus = ItlbWait
+Cycle N+M:   checkSignalsAndUpdate() processes squash
+             doSquash(): memReq[tid] = NULL, fetchQueue[tid].clear()
+             fetchStatus = Squashing
+Cycle N+K:   ITLB callback fires (K > M, walk completed after squash)
+             finishTranslation() three-way stale check:
+               fetchStatus[tid] != ItlbWait → DISCARD (stat: tlbSquashes)
+             No state change; squash recovery continues normally
+```
+
+**ITLB miss with fault and full fetchQueue:**
+
+```
+Cycle N:     Fetch issues ITLB translate → fetchStatus = ItlbWait
+Cycle N+K:   ITLB callback fires → fault != NoFault
+             fetchQueue[tid].size() >= fetchQueueSize OR numInst >= fetchWidth
+             Cannot create NOP DynInst → defer via finishTranslationEvent
+             fault_pending_valid[tid] = true (HW equivalent)
+             fetchStatus = ItlbWait (remains; fault injection retried next cycle)
+Cycle N+K+1: fetchQueue has room → fault injection retried
+             NOP DynInst created → fetchStatus = TrapPending
+             fault_pending_valid[tid] = false
+```
+
+**Key hardware constraints during ITLB miss:**
+
+1. **Thread stall**: The thread with the outstanding ITLB request is stalled
+   in `ItlbWait`. No instruction extraction or I-cache access occurs for this
+   thread.
+
+2. **Other-thread independence**: Other threads without outstanding ITLB
+   requests can continue fetching and draining their fetchQueues (subject to
+   `cacheBlocked` in gem5, or independently in the per-thread deviation —
+   see Section 2.2).
+
+3. **Stale translation discard**: The three-way stale check in
+   `finishTranslation()` ([fetch.cc:588-593](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L588-L593))
+   must be implemented as a combinational comparison. It prevents stale
+   translations (from squashed or superseded requests) from corrupting the
+   fetch buffer or triggering incorrect I-cache requests.
+
+4. **Fault deferral**: When the fetchQueue is full at translation completion
+   with a fault, the fault must be deferred (not dropped). The hardware
+   `fault_pending_valid[tid]` mechanism ensures the fault is injected on the
+   next cycle when the queue has room. The `isDrained()` check must verify
+   `fault_pending_valid[tid] == 0` for all threads (see Section 2.19).
+
+5. **Pipelined prefetch suppression**: Threads in `ItlbWait` suppress
+   pipelined I-cache prefetches (Section 2.12).
 
 ### 2.4 Pre-Decode and Instruction Extraction
 
@@ -1922,6 +2036,13 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > within a bounded number of cycles (typically 1 for a TLB hit, 10+ for a
 > page table walk).
 
+> **Cross-reference with top-level spec:** The top-level spec's Fetch ↔ ITLB
+> interface (Section 3.3.16) does not include the `itlb_resp_ready` signal.
+> This block spec adds it as an optional signal for clock gating — a hardware
+> implementation may omit it without affecting functional correctness (gem5
+> always accepts ITLB responses, discarding stale ones via the three-way check).
+> The top-level spec's table should be updated to include this signal.
+
 ### 3.5 Fetch ↔ I-Cache
 
 #### Fetch → I-Cache (request)
@@ -1974,6 +2095,15 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > implementation should use a same-cycle retry path: the retry signal
 > arrives, the request is re-driven on the same cycle, and the I-cache
 > accepts or NACKs in the same cycle.
+
+> **Cross-reference with top-level spec:** The top-level spec's Fetch ↔ I-Cache
+> interface (Section 3.3.17) does not include `icache_req_ready` in the
+> request table or `icache_resp_ready` in the response table. This block spec
+> adds `icache_req_ready` to model the valid/ready handshake protocol (maps to
+> `sendTimingReq()` returning true/false) and `icache_resp_ready` for Fetch-side
+> back-pressure on responses. The top-level spec's tables should be updated to
+> include these signals. The valid/ready handshake protocol documented in this
+> section (Section 3.5) is the authoritative protocol specification.
 
 ### 3.6 Backward Bus Signals Consumed by Fetch
 

@@ -711,9 +711,11 @@ Cycle N+2+: ROB walk continues until `rob->isDoneSquashing(tid)`.
 
 ### 2.7 emptyROB Four-Way Conjunction
 
-The `emptyROB` signal on the backward bus (`bc_rob_empty[tid]`) is a four-way
-conjunction that prevents premature pipeline drain. It is asserted **only**
-when all four conditions hold:
+The `emptyROB` signal on the backward bus (`bc_rob_empty[tid]`) is a **single-cycle
+pulse** (not a level signal) that asserts for exactly one cycle when a four-way
+conjunction evaluates true. It prevents premature pipeline drain by requiring
+that the ROB is empty, no stores are pending writeback, and no stores were
+committed this cycle.
 
 This signal is defined in the top-level spec Section 2.7 (Note on `emptyROB`
 condition) and Section 3.2.1 (backward control bus). The description below
@@ -1092,6 +1094,17 @@ Implementations may optionally support option 2 (opportunistic drain only) as a
 configurable override for area-constrained designs, but option 1 must be the
 default.
 
+**Drain starvation decision tree for hardware designers:**
+
+```
+Is area budget sufficient for MaxDestRegs reserved ports?
+  ├── Yes → Use option 1 (minimum drain reservation). Deterministic
+  │         forward progress, minimal logic. This is the default.
+  └── No  → Use option 2 (starvation counter). Adds per-thread counter
+            + comparator, but avoids permanent port reservation.
+            Configure threshold to ROBSize / MaxWidth cycles.
+```
+
 **Map-write-before-free ordering constraint:** When Commit retires an
 instruction, the RenameMap `setEntry` write (architectural register
 mapping update) must be visible to Rename before the FreeList `free` write
@@ -1393,6 +1406,16 @@ bus clear for the removed thread's slot.
 ---
 
 ## 3. Interfaces
+
+**Key interface design note — `cmt_map_is_commit` global qualifier:** The
+`cmt_map_is_commit` signal (Section 3.3.1) is a 1-bit **global cycle
+qualifier**, not a per-slot signal. In any given cycle, either all
+`setEntry` operations on the RenameMap are commit updates (Commit driving
+`cmt_map_set_req_valid`) or all are squash-recovery updates (Rename driving
+`rmap_set_*`), never both simultaneously for the same thread. This
+distinction is critical for RenameMap port arbitration — the single bit
+selects whether both speculative and architectural maps are updated
+(commit) or only the speculative map (squash recovery).
 
 **Top-level spec signal consistency note:** The following signals defined in
 this block spec are missing or have incorrect dimensions in the top-level spec
@@ -1796,6 +1819,13 @@ sequence, with timing phase annotations:
    iteration's ROB head read, eligibility check, and commit actions are
    resolved combinationally before the next iteration begins. There is no
    multi-cycle commit for a single group of instructions.
+
+   **Default sequential head-read model:** By default (without the
+   mitigations below), the commit loop reads the ROB head sequentially:
+   stage `i` reads the entry at `head_ptr + i` after stage `i-1` has
+   advanced the pointer, creating a linear combinational chain. The
+   mitigations below convert this sequential dependency into parallel
+   operations.
 
    **Hardware loop unrolling:** The commit loop must be explicitly unrolled
    in hardware to `commitWidth` pipeline stages within the Commit block.
@@ -2270,6 +2300,20 @@ window that affects IQ scheduling:
 | **FetchTrapPending** | **Dead code in gem5.** This state is declared in the `ThreadStatus` enum at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) and appears in eligibility checks (`== FetchTrapPending` at [commit.cc:433,1442,1465,1484,1511](file:///home/cp/gem5/src/cpu/o3/commit.cc#L433)), but **no code ever transitions a thread to this state** — there is no `commitStatus[tid] = FetchTrapPending` assignment anywhere in the gem5 codebase. It was likely intended for fetch-originated traps on exiting threads but was never implemented. A hardware implementation should **omit** this state entirely. Threads that are exiting use the `TrapPending` → `ROBSquashing` → `Running` path instead (with `cpu->isThreadExiting(tid)` checked during trap squash processing at [commit.cc:771-772](file:///home/cp/gem5/src/cpu/o3/commit.cc#L771-L772)). | `FetchTrapPending` at [commit.hh:110](file:///home/cp/gem5/src/cpu/o3/commit.hh#L110) |
 | **SquashAfterPending** | Phase 1 of squashAfter. The squash-triggering instruction has committed but younger instructions have not been squashed yet. Transitions to `ROBSquashing` on the next cycle when `squashFromSquashAfter()` is called. | `SquashAfterPending` at [commit.hh:111](file:///home/cp/gem5/src/cpu/o3/commit.hh#L111) |
 
+**Thread deactivation:** When `deactivateThread(tid)` is called
+([commit.cc:394-402](file:///home/cp/gem5/src/cpu/o3/commit.cc#L394-L402)),
+the thread is removed from the SMT arbitration `priority_list` but its
+`commitStatus[tid]` is **not** explicitly reset — the thread remains in
+whatever state it was in (e.g., `Running`, `ROBSquashing`). Since the
+thread is no longer in the active list, it will not be selected for commit
+by `getCommittingThread()`. On reactivation, the thread is added back to
+the `priority_list`; its `commitStatus[tid]` should be `Running` (or
+`Idle` if the thread was never initialized — see Section 2.14). If a
+deactivated thread needs full state reset, `clearStates(tid)` at
+[commit.cc:307-325](file:///home/cp/gem5/src/cpu/o3/commit.cc#L307-L325)
+should be called instead, which resets `commitStatus[tid] = Idle` and all
+other per-thread state.
+
 #### Transition Rules
 
 | From | To | Condition |
@@ -2346,7 +2390,7 @@ window that affects IQ scheduling:
 | `commitToIEWDelay` | Cycles | — | Backward bus pipeline latency (Commit → IEW). **Note:** With this spec's combinational backward bus deviation (Section 7.6), this parameter is effectively 0 in hardware — backward bus signals are same-cycle combinational, not registered. The parameter exists only for backward compatibility with gem5 configurations where the backward bus uses a registered `TimeBuffer`. | `params.commitToIEWDelay` at [commit.cc:109](file:///home/cp/gem5/src/cpu/o3/commit.cc#L109) |
 | `renameWidth` | unsigned | — | Rename bandwidth (for getInsts in gem5; superseded in this spec) | `params.renameWidth` at [commit.cc:111](file:///home/cp/gem5/src/cpu/o3/commit.cc#L111) |
 | `renameToROBDelay` | Cycles | — | Pipeline latency for rename → ROB insertion | `params.renameToROBDelay` at [commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110) |
-| `fetchToCommitDelay` | Cycles | — | Pipeline latency for fetch → commit. Note: gem5 parameter name is `commitToFetchDelay`; the class member is `fetchToCommitDelay` ([commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110)). | `params.commitToFetchDelay` |
+| `fetchToCommitDelay` | Cycles | — | Pipeline latency for fetch → commit. **Unused in this spec.** In gem5, it configures the `fetchQueue` TimeBuffer latency for Commit-side ROB insertion via `getInsts()` at [commit.cc:244](file:///home/cp/gem5/src/cpu/o3/commit.cc#L244) (`fromFetch = fetchQueue->getWire(-fetchToCommitDelay)`). Since `getInsts()` is superseded — Rename inserts directly into the ROB (Section 7.5) — there is no Commit→Fetch forward path and this parameter is not needed. Note: gem5 parameter name is `commitToFetchDelay`; the class member is `fetchToCommitDelay` ([commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110)). | `params.commitToFetchDelay` |
 | `syscallRetryLatency` | Cycles | 10000 | Latency for `SyscallRetryFault` — overrides `trapLatency` when the fault is a `SyscallRetryFault`. The much larger default reflects the OS retry interval. Checked at [commit.cc:476-477](file:///home/cp/gem5/src/cpu/o3/commit.cc#L476-L477): `std::dynamic_pointer_cast<SyscallRetryFault>(inst_fault) ? cpu->syscallRetryLatency : trapLatency`. Default from [BaseCPU.py:120](file:///home/cp/gem5/src/cpu/BaseCPU.py#L120). | `cpu->syscallRetryLatency` at [commit.cc:477](file:///home/cp/gem5/src/cpu/o3/commit.cc#L477) |
 | `numThreads` | ThreadID | 1 | Number of active hardware threads | `params.numThreads` at [commit.cc:113](file:///home/cp/gem5/src/cpu/o3/commit.cc#L113) |
 | `SquashWidth` | unsigned | `min(MaxWidth, 8)` | Number of ROB entries processed per cycle during squash walk recovery. Affects: (1) ROB walk latency after squash — `ceil(ROBSize / SquashWidth)` cycles for full walk without checkpointing; (2) `freeingInProgress` write port count — `SquashWidth × MaxDestRegs` ports; (3) RenameMap recovery bandwidth. Higher values reduce squash recovery time at the cost of wider SRAM read ports and more RenameMap setEntry ports per cycle. **Default formula:** `SquashWidth = min(MaxWidth, 8)`. This yields 4 for `MaxWidth = 4` (area-constrained) and 8 for `MaxWidth ≥ 8` (performance-oriented with `ROBSize ≥ 128`). All block specs (Commit, ROB, RenameMap, FreeList) must use the same `SquashWidth` value — a build-time parameter consistency check is recommended. Not a gem5 parameter — gem5 processes the entire ROB in one `tick()` call; `SquashWidth` is a hardware-only parameter that models the per-cycle ROB walk bandwidth. | Hardware-only parameter (no gem5 equivalent) |
@@ -2540,6 +2584,13 @@ Reference: Section 3.1.7 HW Design Note on squash signal flow.
 ---
 
 ## 8. Review Issue Resolutions
+
+> **Note to implementers:** This section documents the review history — each
+> issue, its validation against the C++ source, and the change made to the
+> spec. It is primarily of historical interest and can be skipped when
+> implementing from the spec. The current design is fully captured in
+> Sections 1–7; this section provides the audit trail for how the design
+> reached its current state.
 
 This section documents each review issue, whether it was validated against the
 C++ source code, and what change was made to the spec.
@@ -4090,3 +4141,155 @@ spec section.
 | GLM COMMIT-NEW-5 | GLM | Top-level spec Section 2.7 reclamation description outdated | Already documented in Section 3 consistency table — this is a top-level spec issue |
 | GLM COMMIT-NEW-13 | GLM | Section 2.3.3 step numbering confusing | The current numbering follows the C++ commit loop order; renumbering would break cross-references throughout the spec |
 | GLM COMMIT-NEW-14 | GLM | Section 2.9 too dense | The section is already well-structured with labeled subsections; further splitting would fragment the FIP drain logic description |
+
+### Eighth-Round Review Issues
+
+#### COMMIT-R8-1 (MINOR): Default commit loop head-read assumption not stated
+
+**Issue (Kimi K1):** Section 4.1 documents the unrolled commit pipeline and
+speculative head offset, but does not explicitly state that the default
+(without mitigation) is sequential head-pointer advancement creating a linear
+combinational chain.
+
+**C++ Validation:** The C++ commit loop at
+[commit.cc:899-1108](file:///home/cp/gem5/src/cpu/o3/commit.cc#L899-L1108)
+is a sequential `for` loop — each iteration reads the next ROB head after
+the previous retire. The linear dependency chain is a hardware-only concern
+arising from loop unrolling.
+
+**Validated:** Yes. The default assumption should be stated explicitly.
+
+**Resolution:** Added "Default sequential head-read model" paragraph to
+Section 4.1 before the "Hardware loop unrolling" paragraph, clarifying that
+by default the commit loop reads the ROB head sequentially and the
+mitigations convert this to parallel operations.
+
+#### COMMIT-R8-2 (MINOR): Thread deactivation behavior unspecified
+
+**Issue (Kimi K2):** The spec does not document what happens to
+`commitStatus[tid]` when a thread is deactivated. The C++ `deactivateThread()`
+removes the thread from the `priority_list` but does not change
+`commitStatus[tid]`.
+
+**C++ Validation:** `deactivateThread()` at
+[commit.cc:394-402](file:///home/cp/gem5/src/cpu/o3/commit.cc#L394-L402)
+only removes the thread from `priority_list`. `clearStates()` at
+[commit.cc:307-325](file:///home/cp/gem5/src/cpu/o3/commit.cc#L307-L325)
+resets `commitStatus[tid] = Idle` and all per-thread state, but is called
+separately.
+
+**Validated:** Yes. The deactivation behavior should be documented.
+
+**Resolution:** Added "Thread deactivation" note to Section 5.1 after the
+state descriptions, documenting that `deactivateThread()` removes the thread
+from the priority list without resetting `commitStatus[tid]`, and that
+`clearStates()` should be called for full state reset.
+
+#### COMMIT-R8-3 (MINOR): `fetchToCommitDelay` parameter unused but not explicitly marked
+
+**Issue (Kimi K3):** The `fetchToCommitDelay` parameter is listed in Section 6
+without noting that it is unused in the hardware-friendly design. In gem5,
+it configures the `fetchQueue` TimeBuffer latency for Commit-side ROB
+insertion via `getInsts()`, which is superseded in this spec.
+
+**C++ Validation:** `fetchToCommitDelay` at
+[commit.cc:110](file:///home/cp/gem5/src/cpu/o3/commit.cc#L110) is used at
+[commit.cc:244](file:///home/cp/gem5/src/cpu/o3/commit.cc#L244) for
+`fromFetch = fetchQueue->getWire(-fetchToCommitDelay)`, which is part of the
+superseded `getInsts()` path.
+
+**Validated:** Yes. The parameter should be explicitly marked as unused.
+
+**Resolution:** Updated Section 6 `fetchToCommitDelay` parameter description
+to note "Unused in this spec" with explanation that `getInsts()` is
+superseded and there is no Commit→Fetch forward path.
+
+#### COMMIT-R8-4 (MINOR): `bc_rob_empty` pulse behavior not summarized at Section 2.7 top
+
+**Issue (GLM C1):** The `checkEmptyROB` combinational pulse and `bc_rob_empty`
+single-cycle pulse behavior are described in detail within Section 2.7, but
+the section introduction does not summarize this key characteristic for
+quick reference.
+
+**C++ Validation:** The pulse behavior is confirmed by the combinational
+set-and-evaluate path at
+[commit.cc:868-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L868-L893).
+
+**Validated:** Yes. A one-line summary at the section top improves
+quick-reference readability.
+
+**Resolution:** Updated Section 2.7 introduction to state that
+`bc_rob_empty[tid]` is a single-cycle pulse (not a level signal) that
+asserts for exactly one cycle when the four-way conjunction evaluates true.
+
+#### COMMIT-R8-5 (MINOR): `cmt_map_is_commit` global qualifier not noted in interface overview
+
+**Issue (GLM C3):** The `cmt_map_is_commit` signal is a global cycle qualifier
+(1 bit for all slots), not per-slot. This key design decision affects
+RenameMap port arbitration but is only documented in the detailed signal
+description (Section 3.3.1), not in the Section 3 interface overview.
+
+**C++ Validation:** In gem5, Commit and Rename use separate code paths and
+never call `setEntry()` in the same cycle for the same thread. A global
+qualifier is sufficient.
+
+**Validated:** Yes. A brief note in the interface overview helps hardware
+designers understand the port arbitration early.
+
+**Resolution:** Added "Key interface design note — `cmt_map_is_commit` global
+qualifier" paragraph at the start of Section 3, before the consistency
+table.
+
+#### COMMIT-R8-6 (MINOR): `freeingInProgress` drain starvation resolution lacks decision tree
+
+**Issue (GLM C6):** Three drain starvation resolution mechanisms are provided
+with option 1 mandated as default, but no quick-reference decision tree
+helps hardware designers choose between options for their area/performance
+constraints.
+
+**C++ Validation:** Not applicable — drain starvation is a hardware-only
+concern.
+
+**Validated:** Yes. A brief decision tree improves usability.
+
+**Resolution:** Added "Drain starvation decision tree for hardware designers"
+to Section 2.9 after the requirement statement, with a simple area-budget
+decision point.
+
+#### COMMIT-R8-7 (MINOR): Section 8 review history is very long
+
+**Issue (GLM C7):** Section 8 (Review Issue Resolutions) is over 1500 lines
+and primarily of historical interest. It should be marked as skippable for
+implementers.
+
+**C++ Validation:** Not applicable — this is a documentation organization
+concern.
+
+**Validated:** Yes. A note at the top helps readers focus on the design
+sections.
+
+**Resolution:** Added "Note to implementers" at the top of Section 8 stating
+that the section is primarily of historical interest and can be skipped;
+the current design is fully captured in Sections 1–7.
+
+#### Issues Found to Be Already Addressed
+
+| Issue | Reviewer | Status | Location |
+|-------|----------|--------|----------|
+| `commitToIEWDelay` effectively 0 in hardware | Kimi K4 | Already addressed in COMMIT-M45 | Section 6 parameter description |
+| `youngestSeqNum` dual-writer needs cross-reference in ROB spec | GLM C4 | Out of scope for Commit block spec — ROB spec change needed | — |
+| SMT drain behavior needs timing diagram | GLM C5 | Already documented with text description | Section 2.4.4 |
+| Top-level spec signal gaps (11 signals) | GLM, Kimi | Already documented in Section 3 consistency table | Section 3 |
+| `bc_squash_inst` semantic mismatch with top-level spec | GLM | Already documented in Section 3 consistency table and Section 3.5.1 | Section 3, 3.5.1 |
+| Top-level spec Section 2.7 reclamation description outdated | GLM | Already documented in Section 3 consistency table — top-level spec issue | Section 3 |
+| Top-level spec Section 3.3.14 FIP buffer location ambiguous | GLM | Already documented in Section 3 consistency table — top-level spec issue | Section 3 |
+
+#### Issues Found to Be Invalid
+
+| Issue | Reviewer | Assessment |
+|-------|----------|------------|
+| Redundancy in `emptyROB` description across sections | GLM | **Invalid** — Cross-references are already adequate; the partial descriptions in Sections 2.5 and 3.6 serve different contexts (store signaling and cross-stage input respectively) and correctly reference Section 2.7 as the authoritative source |
+| Redundancy in `freeingInProgress` description across sections | GLM | **Invalid** — Section 3.4.1's "Two reclamation paths" paragraph is a brief summary needed for interface context; removing it would leave the interface section incomplete |
+| Redundancy in `squashAfter` description across sections | GLM | **Invalid** — Steps 13–14 in Section 2.3.3 correctly reference Section 2.6; Section 7.4 is appropriately brief; no actual duplication |
+| Redundancy in `bc_serialize_after_active` description across sections | GLM | **Invalid** — Section 3.5.4 is the authoritative definition; Sections 7.2 and 4.7 correctly cross-reference it with different perspectives (deviation rationale and timing) |
+| `commitHead` return value table should be moved earlier | GLM C2 | **Invalid** — The summary table is most useful after the detailed sub-sections (2.3.1–2.3.3) because it synthesizes information from all three; moving it before would require forward references that reduce readability |

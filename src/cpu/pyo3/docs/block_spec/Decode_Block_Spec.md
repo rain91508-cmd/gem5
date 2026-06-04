@@ -81,7 +81,7 @@ Decode maintains independent state for each hardware thread `tid` in
 |---------------|------|---------------|-------------|
 | `decodeStatus[tid]` | ThreadStatus enum | `Idle` | Current decode state for this thread (see Section 6). |
 | `stalls[tid].rename` | bool | `false` | Rename is backpressuring this thread. |
-| `insts[tid]` | FIFO queue of `DynInstPtr` | empty | Incoming instructions from Fetch this cycle, sorted by thread. |
+| `insts[tid]` | FIFO queue of `DynInstPtr` | empty | Incoming instructions from Fetch this cycle, sorted by thread. Must be sized for `MaxWidth` entries (not `decodeWidth`), since Fetch may deliver up to `MaxWidth` instructions for a single thread in one cycle. |
 | `skidBuffer[tid]` | FIFO queue of `DynInstPtr` | empty | Overflow buffer holding instructions that could not be forwarded due to downstream stall. Drained during unblocking. |
 
 **Drained condition:** A thread is fully drained when `insts[tid]` and
@@ -180,7 +180,9 @@ and when Rename reads.
   per-thread arbitration determining write order. The recommended approach is:
   (a) a single write port with round-robin thread arbitration (consistent
   with the SMT thread arbitration in Section 9), writing instructions
-  sequentially within a cycle; or (b) multiple write ports (one per thread)
+  sequentially within a cycle — arbitration is **per-instruction** (matching
+  the C++ `toRenameIndex` behavior where each instruction increments the
+  global index); or (b) multiple write ports (one per thread)
   if timing permits. Option (a) is simpler and matches the C++ behavior.
 
 **Decode-to-Rename skid buffer:** No separate skid buffer is required on the
@@ -597,6 +599,15 @@ The core decode logic per cycle, for each thread:
 > ensure the same behavior: on mispredict, stop processing the current bundle,
 > drain all per-thread queues, and do not assert backpressure (the squash
 > already redirects the frontend).
+>
+> **Single mispredict per cycle per thread:** Because the `break` statement
+> exits the instruction processing loop after the first mispredict, only one
+> mispredict is detected per thread per cycle. If two direct branches in the
+> same fetch bundle are both mispredicted, only the first (lowest `seqNum`)
+> triggers a squash — the second is discarded along with all other younger
+> instructions when `squash()` drains the queues. This is correct behavior:
+> the first mispredict renders all younger instructions invalid, so detecting
+> a second mispredict in the same cycle would be redundant.
 
 ### 5.5 Decode-Initiated Squash
 
@@ -928,6 +939,12 @@ tool, and target frequency.
 
 ## 6. State Machine: Per-Thread Decode States
 
+> **Authoritative reference:** The state transition table (Section 6.1) is the
+> authoritative reference for all state transitions. The ASCII diagram below
+> and the pseudocode in Section 6.2 are supplementary — the diagram provides
+> a visual overview and the pseudocode provides the exact evaluation order,
+> but in case of any inconsistency, the transition table takes precedence.
+
 Each thread maintains an independent state machine with the following states:
 
 ```
@@ -1145,6 +1162,15 @@ to the Decode pipeline stage:
   `bc_decode_next_pc`, etc.) are driven at phase 4 and are combinational
   — Fetch and BAC see them in the same cycle.
 
+> **`wroteToTimeBuffer` on squash:** The C++ `squash(inst, control_miss, tid)`
+> function writes to `toFetch->decodeInfo[tid]` (backward bus) but does
+> **not** set `wroteToTimeBuffer = true`. A hardware implementation
+> **should** set the activity flag on decode-initiated squash to ensure
+> the CPU does not deschedule the Decode stage during squash recovery
+> (see Section 7 for full discussion). This recommendation is not
+> reflected in the phase table above because the C++ code does not
+> implement it — it is a hardware deviation from the C++ behavior.
+
 ### 8.2 Pipeline Latency Summary
 
 | Path | Latency | Notes |
@@ -1205,6 +1231,15 @@ to the Decode pipeline stage:
   per cycle (or use a rotating priority scheme where the first-granted
   thread rotates each cycle), rather than the sequential first-come-first-
   served behavior of the C++ implementation.
+
+- **Thread activation mid-cycle:** The C++ code iterates over
+  `activeThreads` once per cycle at [decode.cc:573-578](file:///home/cp/gem5/src/cpu/o3/decode.cc#L573-L578).
+  If a thread is added to `activeThreads` while Decode is mid-cycle
+  (e.g., by `cpu->updateThreadPriority()` called from another stage),
+  it will not be processed until the next cycle. A hardware
+  implementation should sample the thread-active vector once at the
+  start of the cycle (phase 1) and use that snapshot for the entire
+  cycle, ensuring deterministic behavior.
 
 - **Unblocking thread priority:** When multiple threads are in `Unblocking`
   state, they should receive priority in the round-robin arbitration (or a
@@ -1323,6 +1358,9 @@ to the Decode pipeline stage:
 - [ ] `insts[tid]` per-thread input queues must be sized for `MaxWidth` entries (not `decodeWidth`), since Fetch may deliver up to `MaxWidth` instructions for a single thread in one cycle.
 - [ ] Branch target adder pipelining: if used, the mispredicted instruction itself must be included in the squash (squash boundary is the mispredicted instruction's `seqNum`, and instructions with `seqNum >= squash_seq_num` are squashed in the `decodeQueue` and downstream). This differs from the combinational case where the mispredicted instruction is still in `insts[tid]` and is discarded by the drain.
 - [ ] `control_miss` parameter in `squash()`: `true` means the instruction was predicted as a branch but is not actually a control instruction (redirect to fallthrough PC); `false` means the instruction is a direct branch whose target was mispredicted (redirect to computed branch target).
+- [ ] Only one mispredict is detected per thread per cycle — the `break` after the first mispredict discards all younger instructions, making a second detection redundant.
+- [ ] Thread-active vector should be sampled once at the start of the cycle (phase 1) and used as a snapshot for the entire cycle; threads added mid-cycle are processed starting the next cycle.
+- [ ] `decodeQueue` shared FIFO write port arbitration is per-instruction (matching C++ `toRenameIndex` behavior), not per-bundle.
 
 ---
 
@@ -1393,3 +1431,9 @@ to the Decode pipeline stage:
 | R5-D1 | DS, GLM | `bc_decode_squash_inst_to_fetch` width: block spec uses `SquashInfoWidth`, top-level spec uses `DynInstWidth`. The block spec's width note claimed consistency with the top-level spec's `SquashInfoWidth` convention, but the top-level spec row for this signal explicitly shows `DynInstWidth`. | **Yes** — C++ code at [decode.cc:334](file:///home/cp/gem5/src/cpu/o3/decode.cc#L334) writes a full `DynInstPtr` to `DecodeComm.squashInst`, but BAC and Fetch only need `seqNum`, `pc`, and `tid` for redirect. The top-level spec Section 3.2.1 line 763 assigns `DynInstWidth`, while the `bc_squash_inst` signal in the same section (line 756) uses `SquashInfoWidth` with the note "Only minimal identification fields are needed." The narrower `SquashInfoWidth` is correct for hardware. | Updated the width note in Section 4.6 to acknowledge the top-level spec discrepancy and recommend the top-level spec be updated to `SquashInfoWidth` for consistency with the `bc_squash_inst` convention. Updated the Section 12 checklist item to note the top-level spec discrepancy. |
 | R5-I1 | DS, GLM | No hardware behavior specified for spurious `bc_rename_unblock` — C++ asserts `stalls[tid].rename` is true before clearing on unblock (`decode.cc:500`), but the spec does not specify hardware behavior for a spurious unblock (asserted when no stall is active). | **Yes** — C++ code at [decode.cc:499-501](file:///home/cp/gem5/src/cpu/o3/decode.cc#L499-L501) asserts `stalls[tid].rename` before clearing it on unblock. A spurious unblock is fatal in gem5 but should be a no-op in hardware. | Added "HW behavior for spurious unblock" note to Section 5.2 recommending that hardware treat a spurious unblock as a no-op. Added checklist item in Section 12. |
 | R5-I3 | DS, GLM | `dr_stall_cause` placement in top-level spec is confusing — it appears in the "Decode section (consumed by Decode)" table but is actually produced by Decode. | **Yes** — The top-level spec Section 3.2.1 line 794 places `dr_stall_cause` in the "Decode section (consumed by Decode)" table, but the description correctly identifies it as "produced by Decode, not consumed for pipeline control." The table placement is misleading about signal direction. This is a top-level spec issue, but the block spec should note it to prevent confusion. | Added "Top-level spec placement note" to Section 4.6 `dr_stall_cause` description clarifying that the top-level spec places it in the "consumed by Decode" table but it is actually produced by Decode. |
+| R6-1 | GLM | Section 6 has three representations of the state machine (diagram, transition table, pseudocode) but does not state which is authoritative. | **Yes** — All three representations cover the same logic but serve different purposes. Without an authoritative reference, any inconsistency between them would be ambiguous. | Added authoritative reference note at the top of Section 6 stating that the transition table (Section 6.1) is the authoritative reference; the diagram and pseudocode are supplementary. |
+| R6-2 | GLM | `insts[tid]` per-thread input queue sizing not specified in Section 3 (Per-Thread State). Only mentioned in Section 5.11 resource estimates. | **Yes** — C++ code at [decode.cc:484-490](file:///home/cp/gem5/src/cpu/o3/decode.cc#L484-L490) shows `sortInsts()` pushes all fetched instructions into per-thread queues. Fetch can deliver up to `MaxWidth` instructions for a single thread, so `insts[tid]` must hold `MaxWidth` entries. | Added sizing note to the `insts[tid]` row in Section 3: "Must be sized for `MaxWidth` entries (not `decodeWidth`), since Fetch may deliver up to `MaxWidth` instructions for a single thread in one cycle." |
+| R6-3 | GLM | `decodeQueue` write port arbitration granularity not explicitly stated — spec discusses strategy but does not clarify per-instruction vs. per-bundle. | **Yes** — C++ code at [decode.cc:696-700](file:///home/cp/gem5/src/cpu/o3/decode.cc#L696-L700) increments `toRenameIndex` per-instruction, making arbitration per-instruction. The spec's write port strategy discussion did not state this explicitly. | Added "per-instruction" clarification to Section 4.3 write port strategy: arbitration is per-instruction (matching C++ `toRenameIndex` behavior), not per-bundle. Added checklist item in Section 12. |
+| R6-4 | GLM | Only one mispredict detected per thread per cycle — the `break` after first mispredict makes second detection impossible, but this is not explicitly stated. | **Yes** — C++ code at [decode.cc:716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L716) and [decode.cc:742](file:///home/cp/gem5/src/cpu/o3/decode.cc#L742) shows `break` after first mispredict. `squash()` drains all younger instructions, making a second detection redundant. The spec documented the `break` behavior but did not explicitly state the single-mispredict-per-cycle implication. | Added "Single mispredict per cycle per thread" note to Section 5.4 after the mispredict break behavior note, explaining that only the first (lowest `seqNum`) mispredict triggers a squash. Added checklist item in Section 12. |
+| R6-5 | GLM | Thread activation/deactivation during operation not specified — what happens if a thread is added to `activeThreads` while Decode is mid-cycle? | **Yes** — C++ code at [decode.cc:573-578](file:///home/cp/gem5/src/cpu/o3/decode.cc#L573-L578) iterates over `activeThreads` once per cycle. A thread added mid-cycle would not be processed until the next cycle. The spec did not document this. | Added "Thread activation mid-cycle" note to Section 9: threads added mid-cycle are processed starting the next cycle; hardware should sample the thread-active vector once at phase 1 and use that snapshot for the entire cycle. Added checklist item in Section 12. |
+| R6-6 | GLM | `wroteToTimeBuffer` not set on decode-initiated squash — the recommendation to set it in hardware appears in Section 7 but not in the Section 8.1 timing table. | **Yes** — C++ code at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) confirms `wroteToTimeBuffer` is not set in the squash path. The spec Section 7 documents this as a recommendation, but the timing table in Section 8.1 does not mention it, making the recommendation less visible. | Added `wroteToTimeBuffer` on squash note to Section 8.1 after the timing constraints, noting that hardware should set the activity flag on decode-initiated squash and that this is a deviation from the C++ behavior. |
