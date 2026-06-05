@@ -1364,7 +1364,98 @@ The BPU is ready to accept predictions immediately after reset — no warm-up se
 
 ---
 
-## 8. Review Issue Resolutions
+## 8. PyMTL3 CL Implementation Design Choices
+
+This section documents the design decisions made for the PyMTL3 cycle-level (CL) implementation of the BPredUnit. These choices constrain the parameter space described in Section 6 and guide the CL model structure.
+
+### 8.1 Target Configuration
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| **ISA** | RISC-V 64-bit | Fixed 4-byte instructions; `instShiftAmt=2`; `instSize` is a compile-time constant (4) and may be omitted from `PredictorHistory` and BTB entries |
+| **Frontend mode** | Decoupled | FTQ absorbs multi-cycle BPU latency; required for configurable pipeline depth |
+| **BPU pipeline latency** | Configurable (1 or 2 cycles) | Single-cycle for simple cPred (gshare/bimodal); 2-cycle pipelined for TAGE. `bpu_predict_req_ready` signal included; tied to `1` for single-cycle configs |
+| **Conditional predictor** | Parameterized (pluggable) | Abstract `ConditionalPredictorCL` interface; concrete implementations: `GshareCL`, `TAGECL`, `BimodalCL`. Selected at elaboration time via `construct(s, cpred_type=...)` parameter |
+| **requiresBTBHit** | `true` | RAS and indirect predictor only activate on BTB hit; avoids wrong-path RAS pollution. Predecode-derived branch type not used |
+| **updateBTBAtSquash** | `false` | Commit-time BTB updates; avoids wrong-path BTB pollution. Matches HW recommendation from Section 6 |
+| **speculativeHistUpdate** | `true` | Conditional predictor history updated speculatively; checkpoint restore on squash. Default in gem5; better prediction accuracy |
+| **MaxBPUHistoryDepth** | Auto-sized | Derived from `FTQSize + commitWidth × commitLatency` at elaboration time. `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)` |
+
+### 8.2 Sub-Predictor Selection
+
+| Sub-Predictor | Included? | Configuration |
+|---------------|-----------|---------------|
+| **BTB** | Yes (required) | `numEntries=4096`, `associativity` parameterized (default 4-way), LRU replacement, `tagBits=16` |
+| **RAS** | Yes | `depth=32` entries, full checkpoint (TOS index + address snapshot) |
+| **Indirect Predictor** | Yes | Parameterized; may be `None` at elaboration time. When absent, indirect branches fall back to BTB |
+| **Conditional Predictor** | Yes (required) | Pluggable: `gshare` (GHR=20), `TAGE-8` (maxHist=400), or `bimodal`. Checkpoint width varies: ~20 bits (gshare) to ~500 bits (TAGE-8) |
+
+### 8.3 SRAM and Checkpoint Implementation
+
+| Design Choice | Selection | Rationale |
+|---------------|-----------|-----------|
+| **Multi-threaded SRAM sharing** | Dynamic sharing | Single circular buffer with thread-ID tags per entry. Maximizes utilization across threads. Thread-ID comparison during squash/update walks |
+| **Squash checkpoint restore** | Parallel (1-cycle) | Snap tail pointer to checkpoint index using N parallel `SeqNumWidth`-bit comparators. Area cost: ~4096 bits for N=64, SeqNumWidth=64. Acceptable for CL model |
+| **RAS checkpoint content** | Full (TOS index + address snapshot) | Avoids SRAM read on restore; faster squash path. Cost: `log2(RASDepth) + 2 + AddrWidth` bits per checkpoint |
+| **History buffer overflow** | Stall-on-full | Block prediction requests via `bpu_hist_full` until commit frees entries. Preserves correctness |
+| **seqNum matching** | Parallel comparator array | All entries compared simultaneously; single-cycle match. Sequential scan alternative available for area-constrained implementations |
+
+### 8.4 Signal Simplifications for Decoupled Mode
+
+Since the implementation uses decoupled mode with `requiresBTBHit=true`, the following signals may be omitted or simplified:
+
+| Signal | Status | Rationale |
+|--------|--------|-----------|
+| `bpu_predict_is_branch` | **Omit** | Redundant in decoupled mode; BAC already knows BTB hit status from standalone BTB lookup |
+| `bpu_predict_resp_branch_type` | **Omit** | Redundant in decoupled mode; BAC has BTB-provided type from standalone lookup |
+| `bpu_predict_req_branch_type` | **Omit** | Not needed when `requiresBTBHit=true`; branch type always derived from BTB |
+| `bpu_predict_req_ready` | **Include** | Needed for 2-cycle pipelined configuration; tied to `1` for single-cycle |
+| `bpu_squash_from_commit` | **Omit** | Statistics-only signal; no functional effect. Per-source squash stats tracked externally by BAC |
+| `instSize` field in PredictorHistory | **Omit** | Compile-time constant (4) for RISC-V; replaced by `pc + 4` in return address computation |
+
+### 8.5 CL Model Structure
+
+```
+BPredUnitCL
+├── construct(s, cpred_type="gshare", num_threads=1, ftq_size=32,
+│              commit_width=8, commit_latency=5, btb_entries=4096,
+│              btb_ways=4, ras_depth=32, ipred_type=None,
+│              bpu_latency=1)
+├── CalleeIfcCL: predict(tid, pc, seqnum) -> (taken, target, hist_ptr)
+├── CalleeIfcCL: update(done_seqnum, tid)
+├── CalleeIfcCL: squash_simple(seqnum, tid)
+├── CalleeIfcCL: squash_corrective(seqnum, tid, target, taken)
+├── CalleeIfcCL: branchPlaceholder(tid, pc) -> hist_ptr
+├── CalleeIfcCL: drainComplete() -> bool
+├── Sub-components:
+│   ├── BTBCL(num_entries, ways, tag_bits)
+│   ├── ConditionalPredictorCL (pluggable)
+│   │   ├── GshareCL(ghr_width)
+│   │   ├── TAGECL(num_tables, max_hist)
+│   │   └── BimodalCL(num_entries)
+│   ├── RASCL(depth, checkpoint_with_addr=True)
+│   └── IndirectPredictorCL (optional, pluggable)
+├── Internal state:
+│   ├── predHist: circular buffer [MaxBPUHistoryDepth] of PredictorHistory
+│   │   (thread_id tag per entry for dynamic sharing)
+│   ├── hist_head/tail pointers [numThreads]
+│   └── Parallel seqNum comparator array
+└── @update_once: interface method dispatch
+    @update_ff: state updates (predHist, sub-predictor checkpoints)
+```
+
+### 8.6 Key CL Modeling Rules
+
+1. **Interface methods** use `@update_once` (instant response to caller)
+2. **State updates** (predHist buffer, sub-predictor SRAMs) use `@update_ff` (next-cycle visible)
+3. **Python objects** (predHist deque) use `=` assignment in `@update_ff`
+4. **Bits signals** (hist_ptr, seqnum) use `mk_bits(n)` for parameterized widths
+5. **Pluggable cPred**: `CalleeIfcCL` interface on BPredUnitCL; concrete cPred provides matching `CalleeIfcCL`
+6. **No cross-level bridging needed**: All components are CL; use `//=` for interface connections
+
+---
+
+## 9. Review Issue Resolutions
 
 This section documents each review issue, whether it was validated against the C++ source code, and what change was made to the spec.
 
