@@ -183,7 +183,10 @@ and when Rename reads.
   sequentially within a cycle — arbitration is **per-instruction** (matching
   the C++ `toRenameIndex` behavior where each instruction increments the
   global index); or (b) multiple write ports (one per thread)
-  if timing permits. Option (a) is simpler and matches the C++ behavior.
+  if timing permits. **Recommendation: use option (a) — a single write port
+  with round-robin per-instruction arbitration.** This is simpler, matches
+  the C++ behavior, and avoids the area overhead of multi-ported register
+  files.
 
 **Decode-to-Rename skid buffer:** No separate skid buffer is required on the
 Decode-to-Rename path under the combinational backpressure model (Section 8.2).
@@ -251,7 +254,7 @@ consumption by Fetch and BAC:
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchMispredict` | Combinational (same-cycle) | Decode-detected branch mispredict flag. BAC uses for branch predictor recovery at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347). |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Output | BAC | `DecodeComm.branchTaken` | Combinational (same-cycle) | Branch actually taken flag. BAC uses for branch predictor update at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351). |
 | `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Output | BAC | `DecodeComm.doneSeqNum` | Combinational (same-cycle) | SeqNum of the decode-squashed instruction. BAC uses to squash BP state at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349). |
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Combinational (same-cycle) | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). **Width note:** `PCStateWidth = AddrWidth` for hardware implementations (gem5's polymorphic `PCStateBase` collapses to a fixed-width address). |
+| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Output | BAC, Fetch | `DecodeComm.nextPC` | Combinational (same-cycle) | Corrected PC from mispredict. A single wire fanned to BAC (redirect) and Fetch (PC update). **Width note:** `PCStateWidth = AddrWidth` for hardware implementations (gem5's polymorphic `PCStateBase` collapses to a fixed-width address). **Consumer note:** Decode does **not** consume its own `bc_decode_next_pc` output — it writes to `toFetch->decodeInfo[tid].nextPC` at [decode.cc:322](file:///home/cp/gem5/src/cpu/o3/decode.cc#L322) but never reads it back. The `setPredTarg()` update at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741) writes to the instruction object (SW-only bookkeeping), not to the backward bus. The top-level spec Section 3.2.1 lists "BAC, Fetch, and Decode itself" as consumers; the "Decode itself" entry is incorrect and should be removed. |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeBlock` | Combinational (same-cycle) | Backpressure: tells Fetch to stop sending instructions for `tid`. |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Output | Fetch | `TimeStruct.decodeUnblock` | Combinational (same-cycle) | Resume: tells Fetch to resume sending instructions for `tid`. |
 | `dr_stall_cause[MaxThreads]` | 3 bits | Output | Debug / Perf | *(new)* | Registered (next-cycle) | Encoded reason Decode is stalled for `tid`. Values: `0` = not stalled, `1` = rename stall, `2` = squashing, `3` = blocked (rename stall persistent), `4` = unblocking (draining skid). Values `5`–`7` are reserved for future use. **Optional** — for debug and performance monitoring only; does not affect pipeline control. Connects to an external performance monitoring unit (PMU) or debug scan chain. May be omitted in production hardware. **Timing note:** "Registered (next-cycle)" means the signal is captured from the stall reason determined in phase 3 (`checkSignalsAndUpdate`) into a flop at the end of the cycle — the value driven in cycle N reflects the stall reason determined during cycle N, and is visible to consumers starting in cycle N+1. This is not on the critical path. **Top-level spec placement note:** The top-level spec (Section 3.2.1) places `dr_stall_cause` in the "Decode section (consumed by Decode)" table, but this signal is **produced** by Decode (not consumed). The description in the top-level spec correctly identifies it as "produced by Decode, not consumed for pipeline control," but the table placement may cause confusion about signal direction. |
@@ -563,6 +566,18 @@ The core decode logic per cycle, for each thread:
 > by one cycle (2 cycles of Squashing instead of 1), plus the additional
 > wrong-path instructions in the pipeline that must be discarded.
 >
+> **Summary: combinational vs. pipelined branch target adder:**
+>
+> | Aspect | Combinational (single-cycle) | Pipelined (1-cycle detection latency) |
+> |--------|------------------------------|---------------------------------------|
+> | Mispredict detection | Same cycle as instruction processing | 1 cycle after instruction processing |
+> | Mispredicted instruction location | Still in `insts[tid]` — discarded by `squash()` drain | May have been written to `decodeQueue` and forwarded to Rename |
+> | Squash boundary | `seqNum > squash_seq_num` (mispredicted instruction survives) | `seqNum >= squash_seq_num` (mispredicted instruction must be included in squash) |
+> | Total mispredict penalty | 1 cycle Squashing + FetchToDecodeDelay fetch bubble | 2 cycles Squashing + FetchToDecodeDelay fetch bubble + additional wrong-path instructions |
+> | Critical path concern | Adder+comparator array on critical path for `decodeWidth >= 6` | Adder+comparator off critical path; fits higher frequency targets |
+> | Gate count (active) | 1,600–3,200 gates at `decodeWidth = 8` (reduced to 200–400 with `isDirectCtrl` gating) | Same, but spread across 2 pipeline stages |
+> | Recommendation | Preferred for `decodeWidth <= 4`; acceptable for `decodeWidth <= 6` with `isDirectCtrl` gating | Consider for `decodeWidth >= 8` at high frequency (>2 GHz) |
+>
 > **Branch target adder input widths by ISA:** The adder width equals
 > `AddrWidth` (the virtual address width). The sign-extended immediate width
 > varies by ISA and instruction encoding:
@@ -697,6 +712,20 @@ from `insts[tid]` (populated by `sortInsts()` at cycle start) into
 `skidBuffer[tid]`. This ensures no instructions are lost while Blocked —
 every cycle, new arrivals are absorbed into the skid buffer
 ([decode.cc:264-290](file:///home/cp/gem5/src/cpu/o3/decode.cc#L264-L290)).
+
+**Per-phase timing for skid buffer fill while Blocked:**
+
+| Phase | Action | Data Flow |
+|-------|--------|-----------|
+| 1. Reset | — | — |
+| 2. Input sort | `sortInsts()`: partition `fd_insts[]` into `insts[tid]` | `fd_insts[]` → `insts[tid]` |
+| 3. Signal check | `checkSignalsAndUpdate(tid)`: `checkStall(tid)` returns true → `block(tid)` called → `skidInsert(tid)` moves `insts[tid]` into `skidBuffer[tid]` | `insts[tid]` → `skidBuffer[tid]` |
+| 4. Decode | `decode(status_change, tid)`: `decodeStatus[tid] == Blocked` → no instruction processing | — |
+| 5–6 | Status update, activity check | — |
+
+This per-phase flow ensures that instructions arriving from Fetch in phase 2
+are captured into the skid buffer in phase 3, before the decode logic
+inspects the thread state in phase 4. No instructions are lost.
 
 **Capacity:** `SkidBufferMax = (fetchToDecodeDelay + 1) * decodeWidth`.
 The assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436)
@@ -1101,17 +1130,10 @@ via `activityThisCycle()` for power management scheduling.
 > **`wroteToTimeBuffer` in the squash path:** The decode-initiated
 > `squash(inst, control_miss, tid)` function at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366)
 > writes to `toFetch->decodeInfo[tid]` (backward bus) but does **not** set
-> `wroteToTimeBuffer = true`. This means a cycle where Decode only squashes
-> (and does not also block/unblock or forward instructions) will not signal
-> CPU activity. A hardware implementation **should** set `wroteToTimeBuffer`
-> on squash to ensure the CPU does not deschedule the Decode stage during
-> squash recovery. The C++ behavior may be unintentional — the squash writes
-> to the backward bus, which constitutes pipeline activity. If the CPU
-> deschedules Decode during squash recovery, the `checkSignalsAndUpdate()`
-> transition from `Squashing → Running` may be delayed by one or more
-> cycles, extending the squash penalty. In practice, other stages typically
-> generate activity during squash recovery, so the deschedule is usually
-> brief, but a hardware implementation should not rely on this.
+> `wroteToTimeBuffer = true`. A hardware implementation **should** set
+> `wroteToTimeBuffer` on squash to prevent CPU descheduling during squash
+> recovery. See Section 12 (checklist) for the full rationale and
+> recommendation.
 
 Within `decode(status_change, tid)`:
 
@@ -1165,11 +1187,8 @@ to the Decode pipeline stage:
 > **`wroteToTimeBuffer` on squash:** The C++ `squash(inst, control_miss, tid)`
 > function writes to `toFetch->decodeInfo[tid]` (backward bus) but does
 > **not** set `wroteToTimeBuffer = true`. A hardware implementation
-> **should** set the activity flag on decode-initiated squash to ensure
-> the CPU does not deschedule the Decode stage during squash recovery
-> (see Section 7 for full discussion). This recommendation is not
-> reflected in the phase table above because the C++ code does not
-> implement it — it is a hardware deviation from the C++ behavior.
+> **should** set the activity flag on decode-initiated squash — see
+> Section 12 (checklist) for the full rationale.
 
 ### 8.2 Pipeline Latency Summary
 
@@ -1339,7 +1358,7 @@ to the Decode pipeline stage:
 - [ ] Micro-op expansion is a Fetch-stage responsibility — Decode treats micro-ops identically to regular instructions. No special Decode logic needed.
 - [ ] Define ISA-specific `MaxUopsPerMacroOp` parameter for hardware resource sizing (skid buffer, rename bandwidth, ROB). This is not a Decode parameter but affects Decode's skid buffer sizing when `MaxUopsPerMacroOp > decodeWidth`.
 - [ ] `decodeWidth` and `renameWidth` are independent; back-pressure via `bc_rename_block` handles the mismatch. Recommend `decodeWidth == renameWidth` for balanced pipeline.
-- [ ] `wroteToTimeBuffer` should be set on decode-initiated squash (C++ does not set it; HW should).
+- [ ] `wroteToTimeBuffer` should be set on decode-initiated squash (C++ does not set it; HW should). **Rationale:** The C++ `squash(inst, control_miss, tid)` at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) writes to `toFetch->decodeInfo[tid]` (backward bus) but does not set `wroteToTimeBuffer = true`. This means a cycle where Decode only squashes (and does not also block/unblock or forward instructions) will not signal CPU activity. If the CPU deschedules Decode during squash recovery, the `checkSignalsAndUpdate()` transition from `Squashing → Running` may be delayed by one or more cycles, extending the squash penalty. In practice, other stages typically generate activity during squash recovery, so the deschedule is usually brief, but a hardware implementation should not rely on this. The C++ behavior may be unintentional — the squash writes to the backward bus, which constitutes pipeline activity.
 - [ ] `bc_rename_block`/`bc_rename_unblock` should use a single 2-bit encoded signal (`00`=no change, `01`=block, `10`=unblock, `11`=reserved).
 - [ ] A spurious `bc_rename_unblock[tid]` (asserted when `stalls[tid].rename == false`) should be treated as a no-op — silently ignore the unblock signal when no stall is active.
 - [ ] Skid buffer: register-based circular buffer with `SkidBufferMax` entries, head/tail pointers, and occupancy counter.
@@ -1437,3 +1456,8 @@ to the Decode pipeline stage:
 | R6-4 | GLM | Only one mispredict detected per thread per cycle — the `break` after first mispredict makes second detection impossible, but this is not explicitly stated. | **Yes** — C++ code at [decode.cc:716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L716) and [decode.cc:742](file:///home/cp/gem5/src/cpu/o3/decode.cc#L742) shows `break` after first mispredict. `squash()` drains all younger instructions, making a second detection redundant. The spec documented the `break` behavior but did not explicitly state the single-mispredict-per-cycle implication. | Added "Single mispredict per cycle per thread" note to Section 5.4 after the mispredict break behavior note, explaining that only the first (lowest `seqNum`) mispredict triggers a squash. Added checklist item in Section 12. |
 | R6-5 | GLM | Thread activation/deactivation during operation not specified — what happens if a thread is added to `activeThreads` while Decode is mid-cycle? | **Yes** — C++ code at [decode.cc:573-578](file:///home/cp/gem5/src/cpu/o3/decode.cc#L573-L578) iterates over `activeThreads` once per cycle. A thread added mid-cycle would not be processed until the next cycle. The spec did not document this. | Added "Thread activation mid-cycle" note to Section 9: threads added mid-cycle are processed starting the next cycle; hardware should sample the thread-active vector once at phase 1 and use that snapshot for the entire cycle. Added checklist item in Section 12. |
 | R6-6 | GLM | `wroteToTimeBuffer` not set on decode-initiated squash — the recommendation to set it in hardware appears in Section 7 but not in the Section 8.1 timing table. | **Yes** — C++ code at [decode.cc:310-366](file:///home/cp/gem5/src/cpu/o3/decode.cc#L310-L366) confirms `wroteToTimeBuffer` is not set in the squash path. The spec Section 7 documents this as a recommendation, but the timing table in Section 8.1 does not mention it, making the recommendation less visible. | Added `wroteToTimeBuffer` on squash note to Section 8.1 after the timing constraints, noting that hardware should set the activity flag on decode-initiated squash and that this is a deviation from the C++ behavior. |
+| R7-1 | DS, GLM, Kimi | `bc_decode_next_pc` consumer list: top-level spec Section 3.2.1 lists "BAC, Fetch, and Decode itself" as consumers, but Decode does not consume its own output. | **Yes** — C++ code at [decode.cc:322](file:///home/cp/gem5/src/cpu/o3/decode.cc#L322) writes `toFetch->decodeInfo[tid].nextPC` but Decode never reads it back. The `setPredTarg()` at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741) writes to the instruction object (SW-only), not the backward bus. The block spec already correctly lists "BAC, Fetch" as consumers. | Added consumer note to Section 4.6 `bc_decode_next_pc` row clarifying that Decode does not consume its own output and that the top-level spec's "Decode itself" entry is incorrect. |
+| R7-2 | DS, GLM, Kimi | `wroteToTimeBuffer` squash recommendation appears in three places (Section 7, Section 8.1, Section 12) with full rationale repeated each time. | **Yes** — The same recommendation with full rationale is repeated in Section 7, Section 8.1, and Section 12. This creates maintenance risk if one is updated without the others. | Consolidated: Section 12 (checklist) is now the authoritative location with full rationale. Section 7 and Section 8.1 now contain brief notes with references to Section 12. |
+| R7-3 | DS, GLM, Kimi | Branch target adder pipelining discussion is thorough but dense — a summary table comparing combinational vs. pipelined behavior would improve clarity. | **Yes** — The spec discusses combinational and pipelined adder behavior in Section 5.4 step 2e, including critical path analysis, pipelining impact on squash, and ISA-specific adder widths. A summary table would make the trade-offs clearer for hardware implementers. | Added "Summary: combinational vs. pipelined branch target adder" comparison table in Section 5.4 step 2e, covering detection timing, squash boundary, mispredict penalty, critical path concern, gate count, and recommendation. |
+| R7-4 | DS | `decodeQueue` write port strategy recommendation is buried in text — option (a) is recommended but not prominently highlighted. | **Yes** — Section 4.3 discusses options (a) and (b) for the shared FIFO write port, with option (a) recommended at the end of the paragraph. The recommendation is not visually prominent. | Added bold "**Recommendation: use option (a)**" statement at the end of the write port strategy paragraph in Section 4.3. |
+| R7-5 | DS, Kimi | Skid buffer interaction across phases (sortInsts → block → skidInsert) is explained in text but could benefit from a per-phase timing table. | **Yes** — The "Skid buffer while Blocked" paragraph in Section 5.6 explains the data flow in text, but a per-phase timing table (similar to Section 8.1) would make the phase ordering and data flow clearer for hardware implementers. | Added "Per-phase timing for skid buffer fill while Blocked" table in Section 5.6, showing the data flow from `fd_insts[]` → `insts[tid]` → `skidBuffer[tid]` across phases 2–4. |

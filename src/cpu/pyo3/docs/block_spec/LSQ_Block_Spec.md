@@ -220,7 +220,7 @@ non-zero size:
    | Zero-size stores | `store_size == 0` | No data to forward |
    | Strictly-ordered stores | `strictlyOrdered()` | Bypass forwarding; must access memory |
    | Cache maintenance | `isCacheMaintenance()` | Carries no data; side-effect only |
-   | Cache block zero | `Request::CACHE_BLOCK_ZERO` | No data stored in SQ `_data[]`; zeroing occurs at D-cache level. Hardware must prohibit forwarding from these stores (see Section 8.12). In gem5, these stores skip `memcpy` into `_data[]` ([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) but do not set `_isAllZeros`, so the constructor-initialized zeros in `_data[]` could produce a coincidentally correct result — this is not a reliable forwarding source. |
+   | Cache block zero | `Request::CACHE_BLOCK_ZERO` | No data stored in SQ `_data[]`; zeroing occurs at D-cache level. Hardware must prohibit forwarding from these stores (see Section 8.12 for the deviation rationale; see point 9 below for the forwarding decision matrix entry). In gem5, these stores skip `memcpy` into `_data[]` ([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) but do not set `_isAllZeros`, so the constructor-initialized zeros in `_data[]` could produce a coincidentally correct result — this is not a reliable forwarding source. |
    | Data prefetch loads | `isDataPrefetch()` on load | Prefetch loads skip the entire SQ scan |
 
 2. **Address range comparison** ([lsq_unit.cc:1429-1437](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1437)):
@@ -303,7 +303,8 @@ The per-load stall design increases area (LQSize × (1 + SeqNumWidth) bits of ad
    ([lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545)).
    **The "zero-cycle" latency is a gem5 simulation convenience; for hardware,
    `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16`** (see
-   Section 2.23.5 for the full parameterization and rationale).
+   Section 2.24.5 for the full parameterization and rationale; see Section 8.6
+   for the gem5 deviation; see Section 7 for the design parameter definition).
 
 5. **LLSC exclusion:** Loads with `isLLSC()` flag do not accept forwarded data
    — they may partially overlap but never fully forward
@@ -1052,9 +1053,50 @@ instruction's `initiateAcc()` reuses the saved `LSQRequest` if
 ([lsq.cc:781-783](../../../../src/cpu/o3/lsq.cc#L781-L783)), avoiding
 redundant translation.
 
-### 2.19 Internal State Elements
+### 2.19 Barrier Instruction Handling
 
-#### 2.19.1 `storeWBIt` — Store Writeback Iterator
+The LSQ has a **limited and indirect** role in barrier instruction handling.
+Read barriers and write barriers are primarily managed by the MemDepUnit
+within the IQ, not by the LSQ. This section consolidates all barrier-LSQ
+interactions for clarity.
+
+**Barrier dispatch path** ([iew.cc:1045](../../../../src/cpu/o3/iew.cc#L1045)):
+Read barriers and write barriers are dispatched via `instQueue.insertBarrier(inst)`,
+which calls `MemDepUnit::insertBarrierSN()` ([mem_dep_unit.cc:160](../../../../src/cpu/o3/mem_dep_unit.cc#L160)).
+Barriers are **not** inserted into the LQ or SQ — they occupy only the IQ and ROB.
+The MemDepUnit enforces that:
+- **Read barriers** block subsequent loads from issuing until the barrier completes
+  (`loadBarrierSNs` set at [mem_dep_unit.cc:165](../../../../src/cpu/o3/mem_dep_unit.cc#L165)).
+- **Write barriers** block subsequent stores from issuing until the barrier completes
+  (`storeBarrierSNs` set at [mem_dep_unit.cc:167](../../../../src/cpu/o3/mem_dep_unit.cc#L167)).
+
+**Barrier commit gate** ([commit.cc:1119-1145](../../../../src/cpu/o3/commit.cc#L1119-L1145)):
+When a barrier reaches the ROB head, Commit treats it as non-speculative
+(similar to AMOs and SCs). Before allowing the barrier to execute, Commit
+checks `iew_has_stores_to_wb(tid)` — if any stores are pending writeback,
+the barrier must wait ([commit.cc:1133](../../../../src/cpu/o3/commit.cc#L1133)).
+This is the LSQ's primary contribution to barrier correctness: ensuring all
+prior stores have been observed before a barrier executes.
+
+**Summary of barrier-LSQ interactions:**
+
+| Barrier Type | LSQ Interaction | Mechanism | Spec Section |
+|-------------|----------------|-----------|-------------|
+| Read barrier | Indirect — Commit gates barrier execution on `iew_has_stores_to_wb` | `hasStoresToWB()` at [commit.cc:1133](../../../../src/cpu/o3/commit.cc#L1133) | §3.2, §3.9 |
+| Write barrier | Indirect — same as read barrier | Same as above | §3.2, §3.9 |
+| Strictly-ordered load | Direct — LSQ reschedules until load reaches commit head | `effAddrValid(false)` + `rescheduleMemInst()` at [lsq_unit.cc:1355-1374](../../../../src/cpu/o3/lsq_unit.cc#L1355-L1374) | §2.2, §3.8 |
+| Release store | Direct — LSQ defers writeback until store is at SQ head | `isRelease()` check at [lsq_unit.cc:855-865](../../../../src/cpu/o3/lsq_unit.cc#L855-L865) | §2.9 |
+| Acquire load | Indirect — treated as strictly-ordered by some ISAs; otherwise no LSQ interaction | ISA-dependent | — |
+
+**Key point:** A hardware implementation of the LSQ does not need special
+barrier detection logic. The LSQ's existing mechanisms — `iew_has_stores_to_wb`
+for Commit's barrier gate, strictly-ordered load rescheduling, and release
+store SQ-head enforcement — are sufficient. The MemDepUnit in the IQ handles
+the primary barrier scheduling constraints.
+
+### 2.20 Internal State Elements
+
+#### 2.20.1 `storeWBIt` — Store Writeback Iterator
 
 A `StoreQueue::iterator` pointing to the first SQ entry that may be ready
 for writeback ([lsq_unit.hh:490](../../../../src/cpu/o3/lsq_unit.hh#L490)).
@@ -1068,7 +1110,7 @@ for writeback ([lsq_unit.hh:490](../../../../src/cpu/o3/lsq_unit.hh#L490)).
 | Data prefetch skip | `storeWBIt++` ([lsq_unit.cc:843](../../../../src/cpu/o3/lsq_unit.cc#L843)) |
 | Local access store | `storeWBIt++` ([lsq_unit.cc:925](../../../../src/cpu/o3/lsq_unit.cc#L925)) |
 
-#### 2.19.2 `storesToWB` — Store Writeback Counter
+#### 2.20.2 `storesToWB` — Store Writeback Counter
 
 Tracks the number of SQ entries eligible for writeback
 ([lsq_unit.hh:478](../../../../src/cpu/o3/lsq_unit.hh#L478)).
@@ -1080,7 +1122,7 @@ Tracks the number of SQ entries eligible for writeback
 | Store complete | `--storesToWB` in `completeStore()` ([lsq_unit.cc:1166](../../../../src/cpu/o3/lsq_unit.cc#L1166)) |
 | Reset | `storesToWB = 0` in `resetState()` ([lsq_unit.cc:227](../../../../src/cpu/o3/lsq_unit.cc#L227)) |
 
-#### 2.19.3 `isStoreBlocked` — Store Blocked Flag
+#### 2.20.3 `isStoreBlocked` — Store Blocked Flag
 
 Indicates that a store packet failed to send to D-cache and needs retry
 ([lsq_unit.hh:511](../../../../src/cpu/o3/lsq_unit.hh#L511)).
@@ -1091,7 +1133,7 @@ Indicates that a store packet failed to send to D-cache and needs retry
 | Store send succeeds | `isStoreBlocked = false` in `trySendPacket()` ([lsq_unit.cc:1241](../../../../src/cpu/o3/lsq_unit.cc#L1241)) |
 | Blocked store retry succeeds | Cleared implicitly when `sendPacketToCache()` → `trySendPacket()` succeeds |
 
-#### 2.19.4 `cacheBlockMask`
+#### 2.20.4 `cacheBlockMask`
 
 Address mask for a cache block, computed as `~(cacheLineSize - 1)`
 ([lsq_unit.cc:240](../../../../src/cpu/o3/lsq_unit.cc#L240)). Used for:
@@ -1100,7 +1142,7 @@ Address mask for a cache block, computed as `~(cacheLineSize - 1)`
 - `isCacheBlockHit()` comparisons
 - `handleLockedWrite()` / `handleLockedSnoop()` address matching
 
-#### 2.19.5 `sqIt` / `lqIt` — Queue Iterator Fields
+#### 2.20.5 `sqIt` / `lqIt` — Queue Iterator Fields
 
 Each DynInst carries iterator fields for its position in the LQ/SQ:
 
@@ -1109,15 +1151,58 @@ Each DynInst carries iterator fields for its position in the LQ/SQ:
 | `sqIt` | `insertLoad()` (set to `storeQueue.end()`) and `insertStore()` (set to `storeQueue.getIterator(sqIdx)`) | Marks the SQ position at dispatch time; used as the starting point for the forwarding scan in `read()` |
 | `lqIt` | `insertLoad()` (set to `loadQueue.getIterator(lqIdx)`) and `insertStore()` (set to `loadQueue.end()`) | Marks the LQ position; used as the starting point for violation scanning in `checkViolations()` |
 
-#### 2.19.6 `updateLSQNextCycle` Flag
+#### 2.20.6 `updateLSQNextCycle` Flag
 
 Set to `true` in `completeStore()` when the SQ head is popped
 ([lsq_unit.cc:1183](../../../../src/cpu/o3/lsq_unit.cc#L1183)). Signals
 IEW to update LSQ-related state on the next cycle.
 
-### 2.20 Hardware Structures
+#### 2.20.7 Per-Thread State Summary
 
-#### 2.20.1 Result Queue (Load Retry Queue)
+The following table consolidates all per-thread state elements in the LSQ
+with estimated bit widths for hardware area estimation. Each `LSQUnit`
+([lsq_unit.hh:460-520](../../../../src/cpu/o3/lsq_unit.hh#L460-L520))
+maintains one instance of these elements per thread.
+
+| State Element | Type | Estimated Bit Width | C++ Source | Description |
+|--------------|------|---------------------|-----------|-------------|
+| `loadQueue` | SRAM array | `LQSize × LQEntryWidth` | [lsq_unit.hh:466](../../../../src/cpu/o3/lsq_unit.hh#L466) | Load queue circular buffer |
+| `storeQueue` | SRAM array | `SQSize × SQEntryWidth` | [lsq_unit.hh:463](../../../../src/cpu/o3/lsq_unit.hh#L463) | Store queue circular buffer |
+| LQ head/tail pointers | Registers | `2 × log2(LQSize)` | CircularQueue internals | LQ head and tail indices |
+| SQ head/tail pointers | Registers | `2 × log2(SQSize)` | CircularQueue internals | SQ head and tail indices |
+| `storesToWB` | int | `log2(SQSize+1)` | [lsq_unit.hh:478](../../../../src/cpu/o3/lsq_unit.hh#L478) | Store writeback counter |
+| `storeWBIt` | Index register | `log2(SQSize)` | [lsq_unit.hh:490](../../../../src/cpu/o3/lsq_unit.hh#L490) | Store writeback iterator |
+| `storeInFlight` | bool | 1 | [lsq_unit.hh:514](../../../../src/cpu/o3/lsq_unit.hh#L514) | TSO single-store-in-flight flag |
+| `stalled` | bool | 1 | [lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499) | Partial forwarding stall flag |
+| `stallingStoreIsn` | InstSeqNum | SeqNumWidth | [lsq_unit.hh:503](../../../../src/cpu/o3/lsq_unit.hh#L503) | Stalling store sequence number |
+| `stallingLoadIdx` | ssize_t | `log2(LQSize)` | [lsq_unit.hh:505](../../../../src/cpu/o3/lsq_unit.hh#L505) | Stalling load LQ index |
+| `isStoreBlocked` | bool | 1 | [lsq_unit.hh:511](../../../../src/cpu/o3/lsq_unit.hh#L511) | Store D-cache NAK blocked flag |
+| `memDepViolator` | DynInstPtr | SeqNumWidth | [lsq_unit.hh:517](../../../../src/cpu/o3/lsq_unit.hh#L517) | Violating load sequence number |
+| `needsTSO` | bool | 1 | [lsq_unit.hh:520](../../../../src/cpu/o3/lsq_unit.hh#L520) | TSO memory model flag |
+| `depCheckShift` | unsigned | `log2(AddrWidth)` | [lsq_unit.hh:472](../../../../src/cpu/o3/lsq_unit.hh#L472) | Address shift for violation check |
+| `checkLoads` | bool | 1 | [lsq_unit.hh:475](../../../../src/cpu/o3/lsq_unit.hh#L475) | Load-on-load violation check enable |
+| `cacheBlockMask` | Addr | AddrWidth | [lsq_unit.hh:493](../../../../src/cpu/o3/lsq_unit.hh#L493) | Cache block address mask |
+| `htmStarts` | int | `log2(LQSize+1)` | [lsq_unit.hh:482](../../../../src/cpu/o3/lsq_unit.hh#L482) | In-flight HtmStart count |
+| `htmStops` | int | `log2(LQSize+1)` | [lsq_unit.hh:483](../../../../src/cpu/o3/lsq_unit.hh#L483) | In-flight HtmStop count |
+| `lastRetiredHtmUid` | uint64_t | 64 | [lsq_unit.hh:485](../../../../src/cpu/o3/lsq_unit.hh#L485) | Last committed transaction UID |
+| LL/SC reservation_valid | bool | 1 | ISA-level state | Per-thread reservation flag |
+| LL/SC reservation_addr | Addr | AddrWidth | ISA-level state | Per-thread reservation address |
+| LL/SC reservation_tid | ThreadId | ThreadIdWidth | ISA-level state | Per-thread reservation owner |
+
+**Per-thread scalar state total** (excluding SRAM arrays):
+Approximately `3 × SeqNumWidth + 2 × AddrWidth + 3 × log2(SQSize) + 2 × log2(LQSize) + 8` bits.
+For typical parameters (SeqNumWidth=64, AddrWidth=48, LQSize=SQSize=32):
+≈ 192 + 96 + 15 + 10 + 8 = **321 bits** per thread.
+
+**SRAM array area** dominates: `LQSize × LQEntryWidth + SQSize × SQEntryWidth`.
+For LQSize=SQSize=32 with DataWidth=64 and MaxDataBytes=32:
+LQEntry ≈ 64 + 64 + 5 + 1 = 134 bits → 32 × 134 = 4,288 bits.
+SQEntry ≈ 134 + 256 + 3 + 1 = 394 bits → 32 × 394 = 12,608 bits.
+Total SRAM ≈ **16,896 bits** (2.1 KB) per thread.
+
+### 2.21 Hardware Structures
+
+#### 2.21.1 Result Queue (Load Retry Queue)
 
 The LSQ maintains a **Result Queue** of load instructions whose D-cache responses
 have been received but whose results have not yet been written back to the
@@ -1137,7 +1222,7 @@ entries per cycle, populated by D-cache responses and SQ forwarding results.
 The queue feeds into the writeback stage which writes results to the PhysRegFile
 and notifies the IQ.
 
-#### 2.20.2 Zombie Request Table (Self-Owned LSQRequest Tracking)
+#### 2.21.2 Zombie Request Table (Self-Owned LSQRequest Tracking)
 
 When an LSQ entry is freed (squashed or committed) while an in-flight D-cache
 request or translation is still outstanding, the `LSQRequest` becomes **self-owned**
@@ -1176,7 +1261,7 @@ not the total LQ/SQ size. Specifically:
   smaller than `LQSize + SQSize = 64`. If the table overflows, the LSQ must
   stall the squash/commit path until zombie entries are freed (back-pressure).
 
-#### 2.20.3 Load Retry State Machine
+#### 2.21.3 Load Retry State Machine
 
 The LSQ implements a **Load Retry State Machine** that handles D-cache NAKs
 and blocked load requests. The state machine has three states per in-flight load:
@@ -1201,7 +1286,7 @@ the following signals to the IQ:
 - `lsq_load_block_req` / `lsq_load_block_inst` — load is blocked on cache
 - `lsq_load_retry_ready` — cache is unblocked, move blocked→retry
 
-### 2.21 Circular Queue Hardware Mapping
+### 2.22 Circular Queue Hardware Mapping
 
 The LQ and SQ are implemented as `CircularQueue<>` templates in gem5
 ([lsq_unit.hh:447-448](../../../../src/cpu/o3/lsq_unit.hh#L447-L448)).
@@ -1229,7 +1314,7 @@ In hardware, these map to:
 | Snoop scan | Read (all entries) | — |
 | Squash | Read/write (tail→head walk) | Read/write (tail→head walk, skip committed) |
 
-### 2.22 CAM-Based SQ Forwarding Search
+### 2.23 CAM-Based SQ Forwarding Search
 
 The SQ forwarding scan (`read()` at
 [lsq_unit.cc:1408-1471](../../../../src/cpu/o3/lsq_unit.cc#L1408-L1471))
@@ -1277,7 +1362,7 @@ and `AddrWidth`. For `SQSize = 64`, the count doubles to 12,288. For 64-bit
 physical addresses (e.g., ARMv8 with LPA), the count increases by 33% to
 8,192 per load port at `SQSize = 32`. The general formula is:
 `SQSize × 4 × AddrWidth` bit-comparisons per load port. This directly impacts
-the forwarding latency recommendation (see Section 2.23.5) — larger SQ sizes
+the forwarding latency recommendation (see Section 2.24.5) — larger SQ sizes
 or wider addresses make 0-cycle forwarding increasingly difficult to achieve.
 This is large and power-hungry — every load execution activates all SQ entries
 for address comparison. A hardware implementation may consider the following
@@ -1308,9 +1393,9 @@ port decision must both complete within the same cycle, which may constrain
 timing. With `FORWARDING_LATENCY = 1`, the D-cache port is held for one cycle
 while the CAM result is registered, then released if forwarding succeeds.
 
-### 2.23 Timing Specifications
+### 2.24 Timing Specifications
 
-#### 2.23.1 DTLB Access Latency
+#### 2.24.1 DTLB Access Latency
 
 | Scenario | Latency | Description |
 |----------|---------|-------------|
@@ -1322,7 +1407,7 @@ while the CAM result is registered, then released if forwarding succeeds.
 (registered). The DTLB response includes the physical address, fault status,
 and miss indication.
 
-#### 2.23.2 D-Cache NAK/Retry Timing
+#### 2.24.2 D-Cache NAK/Retry Timing
 
 | Scenario | Latency | Description |
 |----------|---------|-------------|
@@ -1339,7 +1424,7 @@ and miss indication.
 | `dcache_req_retry` | D-Cache → LSQ | Per-request-port NAK: D-cache cannot accept new requests on this port |
 | `cacheUnblocked` | D-Cache → LSQ | D-cache is ready to accept requests again |
 
-#### 2.23.3 Snoop Handling Timing
+#### 2.24.3 Snoop Handling Timing
 
 | Scenario | Timing | Description |
 |----------|--------|-------------|
@@ -1354,7 +1439,7 @@ than normal D-cache responses to ensure memory ordering correctness. The LSQ
 must process snoops in the same cycle they arrive, before any new load execution
 begins, to prevent loads from observing stale data.
 
-#### 2.23.4 Insert/Commit Handshake Latency
+#### 2.24.4 Insert/Commit Handshake Latency
 
 | Operation | Latency | Description |
 |-----------|---------|-------------|
@@ -1367,7 +1452,7 @@ begins, to prevent loads from observing stale data.
 to D-cache in cycle N+1 at the earliest, because `writebackStores()` is called
 before `commitStores()` in the same IEW tick (see Section 2.17).
 
-#### 2.23.5 Zero-Cycle Forwarding Clarification
+#### 2.24.5 Zero-Cycle Forwarding Clarification
 
 Store-to-load forwarding in gem5 is scheduled at `curTick()`
 ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)), which is
@@ -1485,7 +1570,7 @@ Source: Section 3.3.8 of the parent spec.
 
 | Path | `resp_is_load` | `forwarding_valid` | Timing class | Latency from `lsq_execute_req_valid` |
 |------|---------------|-------------------|--------------|--------------------------------------|
-| Store-to-load forwarding (SQ hit) | 1 | 1 | Combinational | `FORWARDING_LATENCY` cycles (0 or 1, see Section 2.23.5) |
+| Store-to-load forwarding (SQ hit) | 1 | 1 | Combinational | `FORWARDING_LATENCY` cycles (0 or 1, see Section 2.24.5) |
 | D-cache load (no SQ hit) | 1 | 0 | Asynchronous | `DCACHE_HIT_CYCLES` cycles (D-cache hit) or variable (miss) |
 | Store execute (address compute only) | 0 | 0 | Combinational | 0 cycles (same cycle) |
 | AMO execute (address compute) | 0 | 0 | Combinational | 0 cycles (same cycle); AMO *result* arrives asynchronously via `recvTimingResp()` — a separate `lsq_execute_resp_valid` assertion with `resp_is_load = 1` and `forwarding_valid = 0` |
@@ -1806,7 +1891,7 @@ cycle N instead of N+1, reducing total latency by 1 cycle.
 | **D-cache hit** | `DCACHE_HIT_CYCLES` (configurable) | `lsq_execute_resp_valid` asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`. In gem5, D-cache uses asynchronous callback via `recvTimingResp()`. In hardware, `DCACHE_HIT_CYCLES` is a fixed design parameter — the D-cache guarantees a response within this latency for hits. |
 | **D-cache miss** | Variable | Depends on L2/LLC/memory latency. Load is held in LQ until response. |
 | **DTLB miss** | Variable | Page table walk latency. Load returns early from execute; re-issues after walk. |
-| **Store-to-load forwarding** | `FORWARDING_LATENCY` (0 or 1 cycle, design parameter) | 0 cycles: `WritebackEvent` scheduled at `curTick()` ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)). 1 cycle: SQ CAM lookup result registered before driving result bus. See Section 2.23.5 for parameterization details. |
+| **Store-to-load forwarding** | `FORWARDING_LATENCY` (0 or 1 cycle, design parameter) | 0 cycles: `WritebackEvent` scheduled at `curTick()` ([lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546)). 1 cycle: SQ CAM lookup result registered before driving result bus. See Section 2.24.5 for parameterization details. |
 | **Local access (IPR)** | Variable | Determined by `localAccessor()` return value; scheduled at `cpu->clockEdge(delay)` |
 
 ### 4.3 Store Writeback Latency
@@ -2049,7 +2134,7 @@ the LSQ execute interface.
 | `LQSize` | int | 32 | Number of load queue entries per thread |
 | `SQSize` | int | 32 | Number of store queue entries per thread |
 | `DCACHE_HIT_CYCLES` | int | 1 | **Minimum** cycles from `dcache_req_valid` to `dcache_resp_valid` for a hit. `1` enables single-cycle load-to-use. Higher values are valid but increase load-to-use latency and the number of in-flight load entries occupying the LQ. The C++ code has no fixed D-cache hit latency — it uses asynchronous callbacks — so this parameter is a hardware design choice. |
-| `FORWARDING_LATENCY` | int | 0 | Store-to-load forwarding latency in cycles. 0 = combinational (same cycle as request); 1 = registered (1 cycle after request). **HW recommendation:** Use 1 as the default for `SQSize ≥ 16` (see Section 2.23.5). The gem5 default of 0 matches the C++ `curTick()` scheduling but is unlikely to close timing for realistic SQ sizes. |
+| `FORWARDING_LATENCY` | int | 0 | Store-to-load forwarding latency in cycles. 0 = combinational (same cycle as request); 1 = registered (1 cycle after request). **HW recommendation:** Use 1 as the default for `SQSize ≥ 16` (see Section 2.24.5). The gem5 default of 0 matches the C++ `curTick()` scheduling but is unlikely to close timing for realistic SQ sizes. |
 | `LoadPorts` | int | 2 | Number of D-cache load ports per cycle |
 | `StorePorts` | int | 2 | Number of D-cache store ports per cycle |
 | `needsTSO` | bool | true | Enforce Total Store Order (single-store-in-flight) |
@@ -2059,7 +2144,7 @@ the LSQ execute interface.
 | `LSQCheckLoads` | bool | true | Enable load-on-load violation checking via snoop tracking. When false, `checkViolations()` is not called for loads. |
 | `SquashWidth` | int | 4 | Entries walked per cycle during squash (from parent spec Section 5.1). Recommended default: 4 for `LQSize/SQSize ≤ 32`, 8 for `LQSize/SQSize ≤ 64`. Total squash latency is `⌈LQ_entries / SquashWidth⌉ + ⌈SQ_entries / SquashWidth⌉` cycles for serialized walks, or `max(⌈LQ_entries / SquashWidth⌉, ⌈SQ_entries / SquashWidth⌉)` for parallel walks (see Section 2.16). |
 | `MaxDataBytes` | int | MaxVecRegLenInBytes | Maximum store data width (matches vector register width) |
-| `DTLB_HIT_CYCLES` | int | 1 | Cycles from `dtlb_req_valid` to `dtlb_resp_valid` for a TLB hit. Must be at least 1 (registered output). See Section 2.23.1. |
+| `DTLB_HIT_CYCLES` | int | 1 | Cycles from `dtlb_req_valid` to `dtlb_resp_valid` for a TLB hit. Must be at least 1 (registered output). See Section 2.24.1. |
 | `ReqTagWidth` | int | log2(LQSize + SQSize) | Width of DTLB request/response tag for matching translations to LQ/SQ entries. See Section 8.9. |
 | `WritebackWidth` | int | 2–4 | Number of store writeback completions the LSQ can process per cycle. Affects the Result Queue depth and the `completeStore()` batch-pop throughput. See Section 2.20.1. |
 | `ResponseBufferDepth` | int | `LoadPorts × DCACHE_HIT_CYCLES` | Depth of the D-cache response buffer (hardware replacement for gem5's `recvRespThrottling`). See Section 8.7. |
@@ -2163,7 +2248,9 @@ path from the SQ data array to the load result bus, gated by the address
 comparator and size/offset logic. Note that the gem5 source contains a
 `@todo` comment suggesting this may become a parameter in the future
 ([lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545)).
-The spec treats forwarding latency as parameterizable.
+The spec treats forwarding latency as parameterizable. See Section 2.24.5
+for the full parameterization and `FORWARDING_LATENCY = 1` recommendation,
+and Section 7 for the design parameter definition.
 
 ### 8.7 Response Throttling
 
@@ -2268,7 +2355,7 @@ were made.
 
 | Issue | Severity | Validated | Change |
 |-------|----------|-----------|--------|
-| LSQ-S1: SQ CAM depth and power | SIGNIFICANT | **Yes** — The C++ `read()` function scans all SQ entries between `load_inst->sqIt` and `storeWBIt` ([lsq_unit.cc:1408-1590](../../../../src/cpu/o3/lsq_unit.cc#L1408-L1590)), confirming full-depth CAM search. | Added CAM power/area optimization table to Section 2.22 with four strategies: SQ partitioning, Bloom filter pre-check, age-filtered search, and sub-line address comparison. |
+| LSQ-S1: SQ CAM depth and power | SIGNIFICANT | **Yes** — The C++ `read()` function scans all SQ entries between `load_inst->sqIt` and `storeWBIt` ([lsq_unit.cc:1408-1590](../../../../src/cpu/o3/lsq_unit.cc#L1408-L1590)), confirming full-depth CAM search. | Added CAM power/area optimization table to Section 2.23 with four strategies: SQ partitioning, Bloom filter pre-check, age-filtered search, and sub-line address comparison. |
 | LSQ-S2: Partial forwarding stall semantics | SIGNIFICANT | **Yes** — The C++ code uses a single global `stalled` flag per LSQUnit ([lsq_unit.hh:499](../../../../src/cpu/o3/lsq_unit.hh#L499)), blocking all younger loads. Wakeup occurs in `storePostSend()` and `completeStore()`. No max stall duration exists. | Added detailed "Partial forwarding stall semantics" table to Section 2.2 covering stall scope, single stalling load, wakeup condition, wakeup action, max stall duration, and squash interaction. Added hardware implementation note about per-load stall alternative. |
 | LSQ-M1: Writeback arbitration policy | MINOR | **Yes** — The `writebackStores()` loop processes stores in strict SQ program order from `storeWBIt` forward ([lsq_unit.cc:819-824](../../../../src/cpu/o3/lsq_unit.cc#L819-L824)). | Added "Store writeback arbitration policy" to Section 2.9 with eligibility condition table and description of TSO vs. relaxed behavior. |
 | LSQ-M2: `lsq_insert_is_atomic` and `lsq_insert_is_store_cond` missing from top-level spec | MINOR | **No** — Both signals ARE present in the top-level spec at lines 1498-1499 of [HW_Friendly_O3_Architecture_Spec.md](./HW_Friendly_O3_Architecture_Spec.md). | No change needed. |
@@ -2313,7 +2400,7 @@ were made.
 
 | Issue | Source | Severity | Validated | Change |
 |-------|--------|----------|-----------|--------|
-| SQ CAM critical path for 0-cycle forwarding (~6144 bit-comparisons) | DS §11.5, MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` function performs a linear scan with 4 address comparisons per entry ([lsq_unit.cc:1434-1437](../../../../src/cpu/o3/lsq_unit.cc#L1434-L1437)). For SQSize=32 and AddrWidth=48, this requires 32 × 4 × 48 = 6,144 bit-comparisons per load port. The spec previously stated only 3,072 bits of "comparator state" (stored address bits) without clarifying the total comparison count. | Updated Section 2.22 CAM power/area considerations to explicitly state the 6,144 bit-comparison count, breaking down the 4 × 48-bit comparators per entry and the 2 × 48-bit adders for range endpoint computation. |
+| SQ CAM critical path for 0-cycle forwarding (~6144 bit-comparisons) | DS §11.5, MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` function performs a linear scan with 4 address comparisons per entry ([lsq_unit.cc:1434-1437](../../../../src/cpu/o3/lsq_unit.cc#L1434-L1437)). For SQSize=32 and AddrWidth=48, this requires 32 × 4 × 48 = 6,144 bit-comparisons per load port. The spec previously stated only 3,072 bits of "comparator state" (stored address bits) without clarifying the total comparison count. | Updated Section 2.23 CAM power/area considerations to explicitly state the 6,144 bit-comparison count, breaking down the 4 × 48-bit comparators per entry and the 2 × 48-bit adders for range endpoint computation. |
 | Same-cycle snoop processing scalability for LQSize > 32 | DS §11.5 | MEDIUM | **Yes** — The C++ `checkSnoop()` iterates all LQ entries in a single call ([lsq_unit.cc:478-521](../../../../src/cpu/o3/lsq_unit.cc#L478-L521)). For large LQ sizes, this requires parallel address comparison across all entries. | Already addressed in Section 2.10 "Hardware cost of same-cycle snoop processing" paragraph with 2-cycle pipelined alternative. No additional change needed. |
 | Partial forwarding stall unbounded duration | DS §11.5, GLM §8.6 | MEDIUM | **Yes** — The C++ code has no timeout mechanism. The `stalled` flag remains true until `storePostSend()` or `completeStore()` detects the stalling store ([lsq_unit.cc:1071-1078](../../../../src/cpu/o3/lsq_unit.cc#L1071-L1078), [lsq_unit.cc:1194-1201](../../../../src/cpu/o3/lsq_unit.cc#L1194-L1201)). Under TSO, the stall may be further extended by `storeInFlight` blocking the stalling store's writeback. | Already addressed in Section 2.2 "Partial forwarding stall semantics" table with "Unbounded" max stall duration and hardware implementation note about per-load stall alternative. No additional change needed. |
 | Multi-beat store writeback vs. TSO `storeInFlight` interaction | DS §11.5 | SIGNIFICANT | **Yes** — The C++ model sends each store as a single packet; `storeInFlight` is held for one D-cache round-trip. A hardware implementation with multi-beat transfers must hold `storeInFlight` for the entire burst, serializing all subsequent stores. This is not modeled in gem5 but is a valid hardware concern. | Added "HW Design Note — Multi-beat store writeback under TSO" to Section 2.9 with three mitigation strategies: wide single-beat interface, per-beat `storeInFlight` tracking, and store buffer merging. |
@@ -2322,8 +2409,8 @@ were made.
 | 2 D-Cache interface signals missing from top-level spec | DS §11.6, GLM §8.6 | MEDIUM | **Yes** — `dcache_req_byte_enable` and `dcache_req_tid` are present in block spec but missing from top-level spec. | Already addressed with "⚠ Consistency Gap" note in Section 3.3. No additional change needed. |
 | `lsq_execute_resp_valid` timing description inconsistency | GLM §8.6 | MEDIUM | **Yes** — The top-level spec states only `DCACHE_HIT_CYCLES` for loads, but the block spec's timing classification table correctly documents six timing classes. | Already addressed by the authoritativeness note at the start of Section 3 and the timing classification table in Section 3.2. No additional change needed. |
 | Data prefetch section empty | GLM §8.6 | LOW | **Yes** — Section 2.14 heading existed but content was misplaced after Section 2.15 (HTM). The data prefetch content was present in the document but under the wrong section. | Moved data prefetch content from after Section 2.15 to under Section 2.14. Replaced the orphaned content with a cross-reference to Section 2.14. |
-| `FORWARDING_LATENCY` default ambiguity | GLM §8.6 | LOW | **Yes** — gem5 schedules forwarding at `curTick()` (0 cycles) but the `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) states "1 cycle load-store forwarding latency". The spec documented the parameter but did not make a recommendation. | Added recommendation to Section 2.23.5: `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` due to the 6,144 bit-comparison critical path. Cited the gem5 `@todo` comment as supporting evidence. |
-| Store-to-load forwarding comparator timing analysis | MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` scan is O(SQSize) with 4 address comparisons per entry. The spec already has detailed CAM parameters in Section 2.22 but the total bit-comparison count was understated. | Updated Section 2.22 to clarify the 6,144 bit-comparison count (same as DS SQ CAM issue above). |
+| `FORWARDING_LATENCY` default ambiguity | GLM §8.6 | LOW | **Yes** — gem5 schedules forwarding at `curTick()` (0 cycles) but the `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) states "1 cycle load-store forwarding latency". The spec documented the parameter but did not make a recommendation. | Added recommendation to Section 2.24.5: `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` due to the 6,144 bit-comparison critical path. Cited the gem5 `@todo` comment as supporting evidence. |
+| Store-to-load forwarding comparator timing analysis | MM §11.5 | SIGNIFICANT | **Yes** — The C++ `read()` scan is O(SQSize) with 4 address comparisons per entry. The spec already has detailed CAM parameters in Section 2.23 but the total bit-comparison count was understated. | Updated Section 2.23 to clarify the 6,144 bit-comparison count (same as DS SQ CAM issue above). |
 | TSO store-writeback pipeline diagram | MM §11.5 | MEDIUM | **Yes** — The spec documents the 1-cycle delay in Section 2.17 and Section 4.3 but does not provide a cycle-by-cycle pipeline diagram showing the commit→writeback interaction under TSO. | Added "HW Design Note — Writeback bypass path" to Section 2.17 which describes the commit→writeback timing and the bypass optimization. A full pipeline diagram was not added as the timing tables in Section 4 already capture the information; the bypass note provides the key design insight. |
 | HTM coverage partially out of scope | MM §11.5 | MEDIUM | **Yes** — The spec had substantial HTM content in Section 2.15 but no explicit scope delineation. The C++ code has full HTM abort handling in the LSQ (`completeDataAccess()` at [lsq_unit.cc:111-160](../../../../src/cpu/o3/lsq_unit.cc#L111-L160), squash recovery at [lsq_unit.cc:964-1020](../../../../src/cpu/o3/lsq_unit.cc#L964-L1020)), but some aspects (cache conflict detection, checkpoint rollback) are outside the LSQ's responsibility. | Added explicit scope statement to Section 2.15 listing seven in-scope aspects and four out-of-scope aspects with rationale. |
 | `lsq_store_violation` one-shot semantics | MM §11.5 | MEDIUM | **Yes** — The C++ `getMemDepViolator()` at [lsq_unit.cc:416-423](../../../../src/cpu/o3/lsq_unit.cc#L416-L423) atomically reads and clears `memDepViolator`. The spec documented this as "one-shot" but did not discuss hardware alternatives. | Added "Hardware alternative" paragraph to `lsq_store_violator_seqnum` signal description in Section 3.2, describing the sticky-bit design with explicit acknowledgment signal (`lsq_store_violation_ack`) as an alternative to the one-shot design. |
@@ -2350,10 +2437,10 @@ were made.
 | SQ `pop_front` batch behavior during squash | DS LSQ-L2, Kimi LSQ-L2 | MINOR | **Yes** — If squash walks the SQ while `pop_front` is batch-popping completed entries, the head pointer may advance underneath the squash walk. The C++ code does not explicitly snapshot the tail pointer, but the squash walk proceeds from tail to head and entries already popped are no longer in the queue. | Added "Squash + `pop_front` interaction" note to Section 2.16 documenting that squash walk bounds are determined atomically at start and concurrent `pop_front` operations do not affect the walk. |
 | Per-load stall should be default for hardware | GLM High #1 | HIGH | **Yes** — The per-load stall alternative provides a clear throughput win at modest area cost. The gem5 C++ model uses global stall for implementation convenience, but hardware should prefer per-load stall. | Updated the hardware implementation note in Section 2.2 to recommend per-load stall as the **default** design, with global stall as the simplified alternative for area-constrained implementations. |
 | `mdu_violation_valid` per-hop routing diagram | GLM High #2 | HIGH | **Yes** — The signal is described in text but lacks a visual routing diagram showing the LSQ→IEW→IQ→MemDepUnit path. | Added ASCII routing diagram to `mdu_violation_valid` signal description in Section 3.2. |
-| CAM analysis parameterization for 64-bit addresses | GLM Medium #3 | MEDIUM | **Yes** — The CAM analysis was sized for `AddrWidth=48`. For 64-bit physical addresses (e.g., ARMv8 with LPA), the comparator count increases by 33%. The general formula `SQSize × 4 × AddrWidth` was not provided. | Added "Scaling note" to Section 2.22 with general formula and scaling examples for `SQSize=64` and `AddrWidth=64`. Added cross-reference to Section 2.23.5. |
+| CAM analysis parameterization for 64-bit addresses | GLM Medium #3 | MEDIUM | **Yes** — The CAM analysis was sized for `AddrWidth=48`. For 64-bit physical addresses (e.g., ARMv8 with LPA), the comparator count increases by 33%. The general formula `SQSize × 4 × AddrWidth` was not provided. | Added "Scaling note" to Section 2.23 with general formula and scaling examples for `SQSize=64` and `AddrWidth=64`. Added cross-reference to Section 2.24.5. |
 | D-cache port arbitration SMT per-thread budgets | GLM Medium #4 | MEDIUM | **Yes** — The C++ `cachePortBusy()` at [lsq.hh:918-920](../../../../src/cpu/o3/lsq.hh#L918-L920) takes only `is_load`, not `tid`. Per-thread port accounting for fairness is not modeled in gem5. | Added "SMT port arbitration fairness" note to Section 3.6 describing the limitation and the `dcache_req_tid` signal's role in enabling per-thread tracking. |
 | D-cache port arbitration priority (load vs store) | GLM Info #19, MM Medium #6 | MEDIUM | **Yes** — The C++ code processes stores first (`writebackStores()` before load execution). The spec did not document this as a priority rule. | Added "D-cache port arbitration priority" note to Section 3.6 recommending store priority as the default, with rationale. |
-| Section 2.22 / Section 2.23.5 cross-reference | GLM Medium #5 | MINOR | **Yes** — The CAM-based SQ (Section 2.22) and the forwarding latency (Section 2.23.5) are related but not cross-referenced. | Added cross-reference in the scaling note added to Section 2.22, and the FORWARDING_LATENCY parameter in Section 7. |
+| Section 2.23 / Section 2.24.5 cross-reference | GLM Medium #5 | MINOR | **Yes** — The CAM-based SQ (Section 2.23) and the forwarding latency (Section 2.24.5) are related but not cross-referenced. | Added cross-reference in the scaling note added to Section 2.23, and the FORWARDING_LATENCY parameter in Section 7. |
 | `WritebackDone` flag semantics clarification | GLM Low #6 | MINOR | **Yes** — `WritebackDone` is set on the LSQRequest object, distinct from the SQEntry's `_completed` flag. The batch-pop in `completeStore()` checks `_completed`, not `WritebackDone`. This distinction was not documented. | Updated `WritebackDone` flag description in Section 5.2 with source references and the distinction from `_completed`. |
 | `Retry` flag reset condition | Kimi LSQ-L3 | MINOR | **Yes** — The `Retry` flag is set by `packetNotSent()` and never auto-cleared. `packetSent()` sets `Sent` but does not clear `Retry`. The flag persists as a historical marker. This was not documented. | Updated `Retry` flag description in Section 5.2 with `packetNotSent()`/`packetSent()` interaction and the historical marker semantics. |
 | SMT forwarding scope explicit statement | GLM Low #7 | MINOR | **Yes** — Section 1.1 documents cross-thread ordering but Section 2.2 did not explicitly state that forwarding is per-thread only. | Added "SMT forwarding scope" paragraph to Section 2.2 stating that cross-thread forwarding is forbidden. |
@@ -2361,10 +2448,10 @@ were made.
 | `recvRespThrottling` is gem5 simulation artifact | Kimi LSQ-L1 | MEDIUM | **Yes** — The `recvRespThrottling` mechanism at [lsq.cc:1391-1477](../../../../src/cpu/o3/lsq.cc#L1391-L1477) is a simulation framework artifact for modeling bandwidth limitations. Hardware should not implement it. | Updated Section 8.7 to explicitly state that `recvRespThrottling` is not required in hardware, and provided concrete replacement design with response buffer depth, back-pressure signal, and parameter mapping. |
 | Split access hardware design not specified | MM Medium #7 | MEDIUM | **Yes** — Section 8.4 mentioned simplification but provided no concrete hardware design for unaligned accesses. | Added "Recommended hardware design for unaligned accesses" to Section 8.4 with four-step design: detect, translate two fragments, issue two D-cache requests, merge results. |
 | Response throttling hardware replacement underspecified | MM Medium #8 | MEDIUM | **Yes** — Section 8.7 mentioned replacing with a fixed-size response buffer but did not specify buffer depth or back-pressure protocol. | Added concrete hardware replacement table to Section 8.7 with recommended buffer depth (`LoadPorts × DCACHE_HIT_CYCLES`), back-pressure signal (`dcache_resp_stall`), and parameter mapping. |
-| FORWARDING_LATENCY default vs recommendation mismatch | MM Low #9 | LOW | **Yes** — Design parameters table (Section 7) lists default 0 (matching gem5), but Section 2.23.5 recommends 1 for `SQSize ≥ 16`. | Updated `FORWARDING_LATENCY` description in Section 7 to include the HW recommendation inline. |
+| FORWARDING_LATENCY default vs recommendation mismatch | MM Low #9 | LOW | **Yes** — Design parameters table (Section 7) lists default 0 (matching gem5), but Section 2.24.5 recommends 1 for `SQSize ≥ 16`. | Updated `FORWARDING_LATENCY` description in Section 7 to include the HW recommendation inline. |
 | DynInst field cross-reference to parent spec | Kimi LSQ-L4 | LOW | **Yes** — Section 6.1 says "Source: Section 3.4.11 of the parent spec" but does not explicitly state that the parent spec has the authoritative field breakdown. | Added explicit statement to Section 6.1 that the parent spec's Section 3.4.11 is the authoritative reference for the complete DynInst field breakdown. |
 | `storeInFlight` cleanup on squash | GLM Info #18 | INFO | **Yes** — If a store is squashed after its packet has been sent, `storeInFlight` remains true until the D-cache response completes the store. The C++ code at [lsq_unit.cc:1207](../../../../src/cpu/o3/lsq_unit.cc#L1207) clears it in `completeStore()`. This was not documented. | Added "`storeInFlight` cleanup on squash" note to Section 2.9 documenting the cleanup path and hardware considerations for request cancellation. |
-| CAM comparator count scaling for different SQ sizes | GLM Info #10 | INFO | **Yes** — The 6,144 comparator count assumes SQSize=32; for larger SQ the count scales linearly. | Addressed by the scaling note added to Section 2.22 (same change as GLM Medium #3). |
+| CAM comparator count scaling for different SQ sizes | GLM Info #10 | INFO | **Yes** — The 6,144 comparator count assumes SQSize=32; for larger SQ the count scales linearly. | Addressed by the scaling note added to Section 2.23 (same change as GLM Medium #3). |
 
 ### 9.8 Fifth-Round Review Issues (Cross-Review Validation)
 

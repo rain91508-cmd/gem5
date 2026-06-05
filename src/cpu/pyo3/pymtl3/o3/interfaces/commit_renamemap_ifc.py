@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -34,15 +20,11 @@ class CommitRenameMapReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "CommitRenameMapReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'CommitRenameMapReq':
         return cls(
             cmt_map_set_req_valid=d.get("cmt_map_set_req_valid", False),
-            cmt_map_arch_reg=RegId.from_dict(
-                d.get("cmt_map_arch_reg", RegId().to_dict())
-            ),
-            cmt_map_phys_reg=PhysRegId.from_dict(
-                d.get("cmt_map_phys_reg", PhysRegId().to_dict())
-            ),
+            cmt_map_arch_reg=RegId.from_dict(d.get("cmt_map_arch_reg", RegId().to_dict())),
+            cmt_map_phys_reg=PhysRegId.from_dict(d.get("cmt_map_phys_reg", PhysRegId().to_dict())),
         )
 
 
@@ -58,7 +40,7 @@ class CommitRenameMapResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "CommitRenameMapResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'CommitRenameMapResp':
         return cls(
             cmt_map_set_ack=d.get("cmt_map_set_ack", False),
         )

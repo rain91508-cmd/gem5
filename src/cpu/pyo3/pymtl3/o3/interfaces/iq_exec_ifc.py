@@ -1,22 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
 
 
 @dataclass
@@ -27,12 +12,8 @@ class DynInstIQExec:
     iqis_tid: int = 0
     iqis_op_class: int = 0
     iqis_fu_idx: int = 0
-    iqis_phys_src_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxSrcRegs
-    )
-    iqis_phys_dest_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
-    )
+    iqis_phys_src_reg: List[PhysRegId] = field(default_factory=lambda: [PhysRegId()] * P.MaxSrcRegs)
+    iqis_phys_dest_reg: List[PhysRegId] = field(default_factory=lambda: [PhysRegId()] * P.MaxDestRegs)
     iqis_is_mem_ref: bool = False
     iqis_is_load: bool = False
     iqis_is_store: bool = False
@@ -47,9 +28,7 @@ class DynInstIQExec:
             "iqis_op_class": self.iqis_op_class,
             "iqis_fu_idx": self.iqis_fu_idx,
             "iqis_phys_src_reg": [r.to_dict() for r in self.iqis_phys_src_reg],
-            "iqis_phys_dest_reg": [
-                r.to_dict() for r in self.iqis_phys_dest_reg
-            ],
+            "iqis_phys_dest_reg": [r.to_dict() for r in self.iqis_phys_dest_reg],
             "iqis_is_mem_ref": bool(self.iqis_is_mem_ref),
             "iqis_is_load": bool(self.iqis_is_load),
             "iqis_is_store": bool(self.iqis_is_store),
@@ -59,25 +38,14 @@ class DynInstIQExec:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstIQExec":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstIQExec':
         return cls(
             iqis_seqnum=d.get("iqis_seqnum", 0),
             iqis_tid=d.get("iqis_tid", 0),
             iqis_op_class=d.get("iqis_op_class", 0),
             iqis_fu_idx=d.get("iqis_fu_idx", 0),
-            iqis_phys_src_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "iqis_phys_src_reg", [PhysRegId().to_dict()] * P.MaxSrcRegs
-                )
-            ],
-            iqis_phys_dest_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "iqis_phys_dest_reg",
-                    [PhysRegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
+            iqis_phys_src_reg=[PhysRegId.from_dict(r) for r in d.get("iqis_phys_src_reg", [PhysRegId().to_dict()] * P.MaxSrcRegs)],
+            iqis_phys_dest_reg=[PhysRegId.from_dict(r) for r in d.get("iqis_phys_dest_reg", [PhysRegId().to_dict()] * P.MaxDestRegs)],
             iqis_is_mem_ref=d.get("iqis_is_mem_ref", False),
             iqis_is_load=d.get("iqis_is_load", False),
             iqis_is_store=d.get("iqis_is_store", False),
@@ -103,11 +71,9 @@ class IQToExecReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IQToExecReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'IQToExecReq':
         return cls(
             ie_valid=d.get("ie_valid", [False] * P.MaxWidth),
-            ie_insts=[
-                DynInstIQExec.from_dict(i) for i in d.get("ie_insts", [])
-            ],
+            ie_insts=[DynInstIQExec.from_dict(i) for i in d.get("ie_insts", [])],
             ie_size=d.get("ie_size", 0),
         )

@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -38,7 +24,7 @@ class DynInstMemDepInsert:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstMemDepInsert":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstMemDepInsert':
         return cls(
             mduii_seqnum=d.get("mduii_seqnum", 0),
             mduii_tid=d.get("mduii_tid", 0),
@@ -64,7 +50,7 @@ class DynInstMemDepQuery:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstMemDepQuery":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstMemDepQuery':
         return cls(
             mduqi_seqnum=d.get("mduqi_seqnum", 0),
             mduqi_tid=d.get("mduqi_tid", 0),
@@ -77,44 +63,24 @@ class IQMemDepReq:
     """IQ → MemDepUnit request (Section 3.3.15)"""
 
     mdu_insert_load_req: bool = False
-    mdu_insert_load_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_insert_load_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_insert_store_req: bool = False
-    mdu_insert_store_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_insert_store_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_insert_non_spec_req: bool = False
-    mdu_insert_non_spec_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_insert_non_spec_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_insert_barrier_req: bool = False
-    mdu_insert_barrier_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_insert_barrier_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_ready_query_req: bool = False
-    mdu_ready_query_inst: DynInstMemDepQuery = field(
-        default_factory=DynInstMemDepQuery
-    )
+    mdu_ready_query_inst: DynInstMemDepQuery = field(default_factory=DynInstMemDepQuery)
     mdu_violation_valid: bool = False
-    mdu_violation_store_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
-    mdu_violation_load_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_violation_store_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
+    mdu_violation_load_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_issue_notify: bool = False
-    mdu_issue_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_issue_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_complete_notify: bool = False
-    mdu_complete_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_complete_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
     mdu_non_spec_ready_notify: bool = False
-    mdu_non_spec_inst: DynInstMemDepInsert = field(
-        default_factory=DynInstMemDepInsert
-    )
+    mdu_non_spec_inst: DynInstMemDepInsert = field(default_factory=DynInstMemDepInsert)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -140,49 +106,27 @@ class IQMemDepReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IQMemDepReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'IQMemDepReq':
         return cls(
             mdu_insert_load_req=d.get("mdu_insert_load_req", False),
-            mdu_insert_load_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_insert_load_inst", {})
-            ),
+            mdu_insert_load_inst=DynInstMemDepInsert.from_dict(d.get("mdu_insert_load_inst", {})),
             mdu_insert_store_req=d.get("mdu_insert_store_req", False),
-            mdu_insert_store_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_insert_store_inst", {})
-            ),
+            mdu_insert_store_inst=DynInstMemDepInsert.from_dict(d.get("mdu_insert_store_inst", {})),
             mdu_insert_non_spec_req=d.get("mdu_insert_non_spec_req", False),
-            mdu_insert_non_spec_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_insert_non_spec_inst", {})
-            ),
+            mdu_insert_non_spec_inst=DynInstMemDepInsert.from_dict(d.get("mdu_insert_non_spec_inst", {})),
             mdu_insert_barrier_req=d.get("mdu_insert_barrier_req", False),
-            mdu_insert_barrier_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_insert_barrier_inst", {})
-            ),
+            mdu_insert_barrier_inst=DynInstMemDepInsert.from_dict(d.get("mdu_insert_barrier_inst", {})),
             mdu_ready_query_req=d.get("mdu_ready_query_req", False),
-            mdu_ready_query_inst=DynInstMemDepQuery.from_dict(
-                d.get("mdu_ready_query_inst", {})
-            ),
+            mdu_ready_query_inst=DynInstMemDepQuery.from_dict(d.get("mdu_ready_query_inst", {})),
             mdu_violation_valid=d.get("mdu_violation_valid", False),
-            mdu_violation_store_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_violation_store_inst", {})
-            ),
-            mdu_violation_load_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_violation_load_inst", {})
-            ),
+            mdu_violation_store_inst=DynInstMemDepInsert.from_dict(d.get("mdu_violation_store_inst", {})),
+            mdu_violation_load_inst=DynInstMemDepInsert.from_dict(d.get("mdu_violation_load_inst", {})),
             mdu_issue_notify=d.get("mdu_issue_notify", False),
-            mdu_issue_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_issue_inst", {})
-            ),
+            mdu_issue_inst=DynInstMemDepInsert.from_dict(d.get("mdu_issue_inst", {})),
             mdu_complete_notify=d.get("mdu_complete_notify", False),
-            mdu_complete_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_complete_inst", {})
-            ),
-            mdu_non_spec_ready_notify=d.get(
-                "mdu_non_spec_ready_notify", False
-            ),
-            mdu_non_spec_inst=DynInstMemDepInsert.from_dict(
-                d.get("mdu_non_spec_inst", {})
-            ),
+            mdu_complete_inst=DynInstMemDepInsert.from_dict(d.get("mdu_complete_inst", {})),
+            mdu_non_spec_ready_notify=d.get("mdu_non_spec_ready_notify", False),
+            mdu_non_spec_inst=DynInstMemDepInsert.from_dict(d.get("mdu_non_spec_inst", {})),
         )
 
 
@@ -198,7 +142,7 @@ class MemDepToIQResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "MemDepToIQResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'MemDepToIQResp':
         return cls(
             mdu_ready_resp=d.get("mdu_ready_resp", False),
         )

@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -38,7 +24,7 @@ class IQFUPoolReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IQFUPoolReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'IQFUPoolReq':
         return cls(
             fu_alloc_req_valid=d.get("fu_alloc_req_valid", False),
             fu_alloc_op_class=d.get("fu_alloc_op_class", 0),
@@ -80,7 +66,7 @@ class FUPoolToIQResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "FUPoolToIQResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'FUPoolToIQResp':
         return cls(
             fu_alloc_resp_valid=d.get("fu_alloc_resp_valid", False),
             fu_alloc_fu_idx=d.get("fu_alloc_fu_idx", 0),

@@ -1,15 +1,13 @@
 import os
 import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
-
-from .fu_pool_cl import FUPoolCL
-from .mem_dep_unit_cl import MemDepUnitCL
 from .params import O3Params as P
+from .mem_dep_unit_cl import MemDepUnitCL
+from .fu_pool_cl import FUPoolCL
 
 
 class IQCL(Component):
@@ -33,9 +31,7 @@ class IQCL(Component):
         def iq_dispatch_rdy():
             return True
 
-        s.iq_dispatch = CalleeIfcCL(
-            method=iq_dispatch_method, rdy=iq_dispatch_rdy
-        )
+        s.iq_dispatch = CalleeIfcCL(method=iq_dispatch_method, rdy=iq_dispatch_rdy)
 
         def iq_sb_query_resp_method(req):
             pass
@@ -43,9 +39,7 @@ class IQCL(Component):
         def iq_sb_query_resp_rdy():
             return True
 
-        s.iq_sb_query_resp = CalleeIfcCL(
-            method=iq_sb_query_resp_method, rdy=iq_sb_query_resp_rdy
-        )
+        s.iq_sb_query_resp = CalleeIfcCL(method=iq_sb_query_resp_method, rdy=iq_sb_query_resp_rdy)
 
         def iq_fu_resp_method(req):
             pass
@@ -53,9 +47,7 @@ class IQCL(Component):
         def iq_fu_resp_rdy():
             return True
 
-        s.iq_fu_resp = CalleeIfcCL(
-            method=iq_fu_resp_method, rdy=iq_fu_resp_rdy
-        )
+        s.iq_fu_resp = CalleeIfcCL(method=iq_fu_resp_method, rdy=iq_fu_resp_rdy)
 
         def iq_mdu_resp_method(req):
             pass
@@ -63,9 +55,7 @@ class IQCL(Component):
         def iq_mdu_resp_rdy():
             return True
 
-        s.iq_mdu_resp = CalleeIfcCL(
-            method=iq_mdu_resp_method, rdy=iq_mdu_resp_rdy
-        )
+        s.iq_mdu_resp = CalleeIfcCL(method=iq_mdu_resp_method, rdy=iq_mdu_resp_rdy)
 
         s.iq_issue = CallerIfcCL(Type=None)
         s.iq_sb_query_req = CallerIfcCL(Type=None)

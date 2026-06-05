@@ -7,19 +7,20 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
+from .params import O3Params as P
+
 from .bac_cl import BACCL
-from .commit_cl import CommitCL
 from .decode_cl import DecodeCL
 from .fetch_cl import FetchCL
 from .free_list_cl import FreeListCL
 from .ftq_cl import FTQCL
 from .iew_cl import IEWCL
-from .params import O3Params as P
 from .phys_reg_file_cl import PhysRegFileCL
 from .rename_cl import RenameCL
 from .rename_map_cl import RenameMapCL
 from .rob_cl import ROBCL
 from .scoreboard_cl import ScoreboardCL
+from .commit_cl import CommitCL
 
 
 class O3CoreCL(Component):

@@ -1,12 +1,10 @@
 import os
 import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
-
 from .params import O3Params as P
 
 

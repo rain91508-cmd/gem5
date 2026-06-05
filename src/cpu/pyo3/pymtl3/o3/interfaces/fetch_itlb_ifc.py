@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -36,7 +22,7 @@ class FetchToITLBReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "FetchToITLBReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'FetchToITLBReq':
         return cls(
             itlb_req_valid=d.get("itlb_req_valid", False),
             itlb_req_vaddr=d.get("itlb_req_vaddr", 0),
@@ -61,11 +47,9 @@ class ITLBToFetchResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "ITLBToFetchResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'ITLBToFetchResp':
         return cls(
             itlb_resp_valid=d.get("itlb_resp_valid", False),
             itlb_resp_paddr=d.get("itlb_resp_paddr", 0),
-            itlb_resp_fault=FaultInfo.from_dict(
-                d.get("itlb_resp_fault", FaultInfo().to_dict())
-            ),
+            itlb_resp_fault=FaultInfo.from_dict(d.get("itlb_resp_fault", FaultInfo().to_dict())),
         )

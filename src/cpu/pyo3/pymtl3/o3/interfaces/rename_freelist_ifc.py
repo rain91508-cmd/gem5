@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -36,14 +22,12 @@ class RenameFreeListReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RenameFreeListReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'RenameFreeListReq':
         return cls(
             fl_alloc_req_valid=d.get("fl_alloc_req_valid", False),
             fl_alloc_reg_class=d.get("fl_alloc_reg_class", 0),
             fl_free_req_valid=d.get("fl_free_req_valid", False),
-            fl_free_phys_reg=PhysRegId.from_dict(
-                d.get("fl_free_phys_reg", PhysRegId().to_dict())
-            ),
+            fl_free_phys_reg=PhysRegId.from_dict(d.get("fl_free_phys_reg", PhysRegId().to_dict())),
         )
 
 
@@ -63,11 +47,9 @@ class RenameFreeListResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RenameFreeListResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'RenameFreeListResp':
         return cls(
             fl_alloc_resp_valid=d.get("fl_alloc_resp_valid", False),
-            fl_alloc_phys_reg=PhysRegId.from_dict(
-                d.get("fl_alloc_phys_reg", PhysRegId().to_dict())
-            ),
+            fl_alloc_phys_reg=PhysRegId.from_dict(d.get("fl_alloc_phys_reg", PhysRegId().to_dict())),
             fl_alloc_empty=d.get("fl_alloc_empty", False),
         )

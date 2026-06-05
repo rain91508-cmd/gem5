@@ -173,6 +173,27 @@ targets sequentially:
 In **coupled front-end** mode, the FTQ is bypassed entirely. BAC drives the PC
 directly and handles prediction.
 
+> **HW Design Note — Coupled-mode FTQ signal tie-off:** In coupled mode
+> (`decoupledFrontEnd = false`), the FTQ is effectively unused. The following
+> FTQ interface signals can be tied to inactive values in a hardware
+> implementation, simplifying the design:
+>
+> | Signal | Coupled-Mode Value | Rationale |
+> |--------|--------------------|-----------|
+> | `ftq_head_valid` | 0 (invalid) | FTQ head is never consumed |
+> | `ftq_head_entry` | Don't-care | No FTQ entry is read |
+> | `ftq_empty` | 1 (empty) | FTQ is always logically empty |
+> | `ftq_head_ready` | 1 (ready) | `ftqReady()` unconditionally returns true ([fetch.cc:515-517](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L515-L517)) |
+> | `pop_head_req_valid` | 0 (no pop) | No FTQ entries are consumed |
+> | `ftq_invalidate` | 0 (no invalidate) | FTQ is not used |
+>
+> The `curFT` pointer is still initialized via `ftq->readHead(tid)` in coupled
+> mode at [fetch.cc:1097](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1097) but
+> is effectively unused — the `curFT->inRange()` check is guarded by
+> `if (decoupledFrontEnd)` at [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108).
+> A hardware implementation in coupled mode can omit the FTQ range-check logic
+> entirely and treat `curFT` as a don't-care.
+
 > **HW Design Note:** A hardware implementation should model the FTQ as a
 > small circular buffer (typical depth: 8–16 entries per thread). The
 > `isHeadReady()` check corresponds to a single-cycle valid-bit read; the
@@ -240,6 +261,18 @@ the global flag must be replaced with per-thread miss tracking (see Section 7.2)
    - `fetchBufferValid[tid]` is set true.
    - If `checkStall(tid)` is true (drain stall), the thread enters `Blocked`;
      otherwise it enters `IcacheAccessComplete`.
+
+   > **Edge case — response arrives while in `IcacheWaitRetry`:** If
+   > `processCacheCompletion()` fires for a thread that is in
+   > `IcacheWaitRetry` (rather than `IcacheWaitResponse`), the stale check
+   > at [fetch.cc:365-366](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L365-L366)
+   > will discard the response because `fetchStatus[tid] != IcacheWaitResponse`.
+   > This is correct behavior — the retry packet is a different request from
+   > the original I-cache request, and the response to the original request
+   > should not be applied after a NACK has been received. In hardware, this
+   > means the I-cache response valid signal should be gated by the
+   > `fetchStatus[tid] == IcacheWaitResponse` check; responses arriving in
+   > any other state are silently discarded.
 
 5. **Retry** (`recvReqRetry()`):
    - When the I-cache port signals a retry, the saved `retryPkt` is
@@ -700,6 +733,25 @@ counter (`cpu->getAndIncrementInstSeq()`). Each call returns a unique 64-bit
   non-squashed.
 - **Width**: 64 bits in gem5 (`uint64_t`). A hardware implementation should
   size this to at least 48 bits to avoid wrapping in reasonable time.
+
+> **Interaction with fault deferral:** When a translation fault occurs and the
+> fetchQueue is full, fault injection is deferred via `finishTranslationEvent`
+> (Section 2.3 HW Mechanism). The deferred fault is retried on the next cycle
+> by calling `finishTranslation()` again, which then calls `buildInst()` to
+> create the fault-carrying NOP. At that point, `buildInst()` allocates a
+> **new** sequence number via `cpu->getAndIncrementInstSeq()` at
+> [fetch.cc:1010](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1010) — this
+> sequence number is assigned at injection time, not at fault detection time.
+> Consequently, the fault-carrying instruction's sequence number may not be
+> contiguous with the previously fetched instructions (other instructions may
+> have been fetched between fault detection and injection). For hardware
+> implementation, the `fault_pending_data[tid]` register should capture the
+> sequence number at the time of fault detection (before deferral) if
+> sequential ordering of fault instructions relative to other fetched
+> instructions is required. Alternatively, the hardware can accept the
+> non-contiguous numbering since the `doneSeqNum` mechanism from Commit
+> correctly identifies the latest non-squashed instruction regardless of
+> sequence number gaps.
 
 ### 2.7 Fetch Queue Buffering
 
@@ -1585,6 +1637,29 @@ enters the I-cache wait state. The pipelined I-cache prefetch (Section 2.12)
 hides this latency by issuing F0–F1 for the next buffer segment in parallel
 with F2–F5 for the current segment.
 
+> **Consolidated critical path budget (1 GHz target, 1 ns cycle):**
+>
+> | Phase | Operation | Combinational Depth | Budget (ps) | Notes |
+> |-------|-----------|---------------------|-------------|-------|
+> | Phase 1 | Signal processing (`checkSignalsAndUpdate`) | Mux tree + priority encoder | 100–150 | 7-level priority chain; registered inputs from backward bus |
+> | Phase 2 (F0) | PC select + FTQ head read | Adder + comparator | 100–150 | `fetchAddr` computation + FTQ range check |
+> | Phase 2 (F1) | Buffer check | Comparator + valid-bit | 50–100 | `fetchBufferPC` match + `fetchBufferValid` check |
+> | Phase 2 (F2) | Decoder byte feed | SRAM read + byte mux | 100–150 | `fetchBuffer` read at `blkOffset` offset |
+> | Phase 2 (F3) | Instruction decode | ISA-specific | 150–300 | Fixed-width: 150 ps; variable-width: up to 300 ps |
+> | Phase 2 (F4) | `buildInst` | Free-list alloc + register write | 100–150 | Sequence number increment + field population |
+> | Phase 2 (F5) | `bac->updatePC()` | BTB tag match + way select | 300–400 | BPU lookup + target PC generation; potential critical path |
+> | Phase 3 | Pipelined prefetch | Guard checks + request construction | 100–150 | Only if `issuePipelinedIfetch` is set |
+> | Phase 4 | FetchQueue drain | FIFO read + TimeBuffer write | 100–150 | Up to `decodeWidth` instructions per cycle |
+>
+> **Total combinational budget per cycle:** The F0–F5 path is the dominant
+> critical path. For a single-issue iteration, the total combinational depth
+> is approximately 800–1250 ps. For a superscalar implementation with
+> `fetchWidth > 1`, the F2–F5 stages are replicated per lane, but F5
+> (`bac->updatePC()`) is typically shared or time-multiplexed. The
+> `bac->updatePC()` path at 300–400 ps is the single most timing-critical
+> component — if it cannot fit within the budget, it should be pipelined into
+> a separate cycle (see Section 3.9 for the pipelining impact analysis).
+
 ### 2.22 I-Cache Miss and Back-Pressure: Consolidated Timeline
 
 This section consolidates the I-cache miss handling flow from Sections 2.2,
@@ -2214,6 +2289,12 @@ acknowledgment and avoids contention on the shared backward control bus.
 > but prevents BAC from receiving conflicting resteers in consecutive cycles.
 > A hardware implementation using the dedicated bundle **must** implement the
 > ack protocol; one using the backward bus model does not need it.
+>
+> **Note:** The `resteering[tid]` flag is a hardware-specific addition not
+> present in the gem5 C++ code. In gem5, `bacResteer()` writes to the
+> backward TimeBuffer without tracking outstanding resteers — the 1-cycle
+> pipeline delay provides implicit serialization. The `resteering[tid]`
+> flag is only needed when using the dedicated bundle with the ack protocol.
 
 **Fetch's processing priority in `checkSignalsAndUpdate()`:**
 
@@ -2291,6 +2372,20 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > consider pipelining `bac->updatePC()` into a separate cycle (adding 1 cycle
 > to the branch misprediction penalty). A 2-way set-associative BTB with
 > ≤ 256 entries typically fits within this budget.
+>
+> **Impact of pipelining `updatePC()` on the fetch loop:** If `updatePC()` is
+> pipelined to 2 cycles, the `predictedBranch` detection is delayed by 1 cycle.
+> This means up to `fetchWidth` additional instructions may be fetched on a
+> mispredicted path before the redirect takes effect, increasing the branch
+> misprediction penalty by 1 cycle. The `maxTakenPredPerCycle` parameter would
+> need to be adjusted to account for the pipeline depth. In the C++ code,
+> `predictedBranch |= bac->updatePC(instruction, *next_pc, curFT)` at
+> [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291) is evaluated
+> within the same iteration — pipelining this call requires buffering the
+> prediction result and applying it one cycle later, which modifies the fetch
+> loop control flow. A hardware implementation choosing this approach should
+> add a prediction-valid pipeline register between the `updatePC()` call and
+> the `predictedBranch` evaluation.
 
 ---
 
@@ -3909,3 +4004,127 @@ improve navigability.
 **Change:** Added cross-references to Section 2.2 in secondary sections
 (2.5 step 6, 2.20 step 6, 3.6 I-cache interface table) pointing readers
 to the primary `cacheBlocked` semantics and per-thread deviation discussion.
+
+### MINOR FETCH-M43: `updatePC()` pipelining impact on fetch loop not analyzed
+
+**Source:** DS review (Recommendation 3), GLM review (Section 1.9 MEDIUM finding)
+
+**Issue:** Section 3.9 mentions the critical path budget and pipelining
+consideration for `bac->updatePC()`, but does not explicitly discuss the
+impact of pipelining `updatePC()` to 2 cycles on the fetch loop behavior —
+specifically, the delayed `predictedBranch` detection and increased branch
+misprediction penalty.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `predictedBranch |= bac->updatePC(instruction, *next_pc, curFT)` at
+  [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291) is
+  evaluated within the same iteration
+- If `updatePC()` is pipelined to 2 cycles, the `predictedBranch` flag
+  would be delayed by 1 cycle, allowing up to `fetchWidth` additional
+  instructions to be fetched on a mispredicted path
+- The branch misprediction penalty increases by 1 cycle
+
+**Change:** Added "Impact of pipelining `updatePC()` on the fetch loop"
+paragraph in Section 3.9 (HW Design Note) documenting the delayed
+`predictedBranch` detection, increased misprediction penalty, and the
+need for a prediction-valid pipeline register.
+
+### MINOR FETCH-M44: `processCacheCompletion()` behavior for `IcacheWaitRetry` not explicit
+
+**Source:** DS review (Recommendation 4), GLM review (Section 6.3 MINOR GAP)
+
+**Issue:** Section 2.2 does not explicitly state what happens when
+`processCacheCompletion()` fires for a thread in `IcacheWaitRetry` state
+(rather than `IcacheWaitResponse`). The C++ code discards such responses,
+but this behavior should be stated explicitly for hardware implementers.
+
+**Validation:** **VALIDATED.** The C++ code at
+[fetch.cc:365-366](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L365-L366)
+confirms that `processCacheCompletion()` only checks for
+`IcacheWaitResponse`, so a response arriving while in `IcacheWaitRetry`
+is discarded (stat: `icacheSquashes`). This is correct behavior — the
+retry packet is a different request.
+
+**Change:** Added "Edge case — response arrives while in `IcacheWaitRetry`"
+note in Section 2.2 (step 4) documenting the discard behavior with C++
+reference and hardware implementation guidance.
+
+### MINOR FETCH-M45: Coupled-mode FTQ signal tie-off not documented
+
+**Source:** DS review (Recommendation 6)
+
+**Issue:** Section 2.1 mentions that the FTQ is bypassed in coupled mode
+but does not explicitly list which FTQ interface signals can be tied to
+inactive values, leaving hardware implementers to infer this.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `ftqReady()` unconditionally returns true in coupled mode at
+  [fetch.cc:515-517](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L515-L517)
+- `curFT->inRange()` is guarded by `if (decoupledFrontEnd)` at
+  [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108)
+- FTQ pop/reload logic is guarded by `if (decoupledFrontEnd)` at
+  [fetch.cc:1333-1351](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1333-L1351)
+
+**Change:** Added "HW Design Note — Coupled-mode FTQ signal tie-off" in
+Section 2.1 with a table listing each FTQ signal and its coupled-mode
+tie-off value, plus a note about `curFT` being a don't-care.
+
+### MINOR FETCH-M46: Sequence number and fault deferral interaction not documented
+
+**Source:** DS review (Recommendation 7, Section 1.4 MEDIUM finding)
+
+**Issue:** Section 2.6 documents sequence number assignment but does not
+discuss the interaction with the `finishTranslationEvent` fault deferral
+mechanism. When a fault is deferred, the fault-carrying NOP receives a
+new sequence number at injection time, not at fault detection time.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `finishTranslationEvent` defers fault injection by scheduling
+  `finishTranslation()` for the next cycle at [fetch.cc:647-648]
+- When the event fires, `buildInst()` is called at [fetch.cc:664-665],
+  which allocates a new sequence number at [fetch.cc:1010]
+- The sequence number is assigned at injection time, not fault detection
+  time, potentially creating a gap in sequence number ordering
+
+**Change:** Added "Interaction with fault deferral" note in Section 2.6
+documenting the non-contiguous sequence number behavior and providing
+hardware implementation guidance for the `fault_pending_data[tid]`
+register.
+
+### MINOR FETCH-M47: Consolidated critical path budget table missing
+
+**Source:** DS review (Recommendation 5, Section 4.6 MINOR finding)
+
+**Issue:** The spec identifies potential critical paths in multiple sections
+(Section 2.10 for SMT policy, Section 3.9 for `updatePC()`, Section 2.4
+for decoder) but does not provide a consolidated table showing the
+combinational depth budget for each phase of the Fetch stage.
+
+**Validation:** **VALIDATED.** The critical path information is scattered
+across sections. A consolidated table helps hardware implementers identify
+and optimize critical paths. The budget estimates are based on typical
+high-frequency design targets (1 GHz, 1 ns cycle).
+
+**Change:** Added "Consolidated critical path budget" table in Section 2.21
+after the key timing constraint paragraph, showing combinational depth and
+budget for each phase (signal processing, F0–F5 pipeline stages, prefetch,
+drain), with total budget analysis and identification of `bac->updatePC()`
+as the most timing-critical component.
+
+### MINOR FETCH-M48: `resteering[tid]` flag is hardware-specific, not in C++
+
+**Source:** DS review (Section 1.8 MINOR finding)
+
+**Issue:** Section 3.7 documents the `resteering[tid]` flag for the
+`bac_resteer_ack` protocol but does not note that this flag is a
+hardware-specific addition not present in the gem5 C++ code.
+
+**Validation:** **VALIDATED.** The gem5 C++ code at
+[fetch.cc:762-770](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L762-L770)
+shows `bacResteer()` writes to the backward TimeBuffer without tracking
+outstanding resteers. The `resteering[tid]` flag is only needed for the
+dedicated bundle ack protocol, which is a hardware-specific addition.
+
+**Change:** Added note in Section 3.7 after the `bac_resteer_ack`
+protocol documentation clarifying that `resteering[tid]` is a
+hardware-specific addition not present in gem5's C++ code.

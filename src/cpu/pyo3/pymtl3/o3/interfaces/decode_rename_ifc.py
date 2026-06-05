@@ -1,22 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
 
 
 @dataclass
@@ -31,9 +16,7 @@ class DynInstDecodeRename:
     dr_inst_static_opcode: int = 0
     dr_inst_num_srcs: int = 0
     dr_inst_num_dests: int = 0
-    dr_inst_flat_dest_reg: List[RegId] = field(
-        default_factory=lambda: [RegId()] * P.MaxDestRegs
-    )
+    dr_inst_flat_dest_reg: List[RegId] = field(default_factory=lambda: [RegId()] * P.MaxDestRegs)
     dr_inst_is_nop: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -46,14 +29,12 @@ class DynInstDecodeRename:
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
             "dr_inst_num_srcs": self.dr_inst_num_srcs,
             "dr_inst_num_dests": self.dr_inst_num_dests,
-            "dr_inst_flat_dest_reg": [
-                r.to_dict() for r in self.dr_inst_flat_dest_reg
-            ],
+            "dr_inst_flat_dest_reg": [r.to_dict() for r in self.dr_inst_flat_dest_reg],
             "dr_inst_is_nop": bool(self.dr_inst_is_nop),
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstDecodeRename":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstDecodeRename':
         return cls(
             dr_inst_seqnum=d.get("dr_inst_seqnum", 0),
             dr_inst_tid=d.get("dr_inst_tid", 0),
@@ -63,13 +44,7 @@ class DynInstDecodeRename:
             dr_inst_static_opcode=d.get("dr_inst_static_opcode", 0),
             dr_inst_num_srcs=d.get("dr_inst_num_srcs", 0),
             dr_inst_num_dests=d.get("dr_inst_num_dests", 0),
-            dr_inst_flat_dest_reg=[
-                RegId.from_dict(r)
-                for r in d.get(
-                    "dr_inst_flat_dest_reg",
-                    [RegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
+            dr_inst_flat_dest_reg=[RegId.from_dict(r) for r in d.get("dr_inst_flat_dest_reg", [RegId().to_dict()] * P.MaxDestRegs)],
             dr_inst_is_nop=d.get("dr_inst_is_nop", False),
         )
 
@@ -90,11 +65,9 @@ class DecodeToRenameReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DecodeToRenameReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DecodeToRenameReq':
         return cls(
             dr_valid=d.get("dr_valid", [False] * P.MaxWidth),
-            dr_insts=[
-                DynInstDecodeRename.from_dict(i) for i in d.get("dr_insts", [])
-            ],
+            dr_insts=[DynInstDecodeRename.from_dict(i) for i in d.get("dr_insts", [])],
             dr_size=d.get("dr_size", 0),
         )

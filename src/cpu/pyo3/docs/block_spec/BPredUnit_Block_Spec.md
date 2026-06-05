@@ -41,6 +41,8 @@ Target:     BTB lookup    → base target for all branches
             Fallthrough   → no target found → advancePC, predTaken = false
 ```
 
+For the signal-level interaction diagram showing how these sub-predictors are orchestrated during prediction (including parallelism and gating conditions), see Section 3.6.5.
+
 **Key rule:** The BTB is always consulted regardless of which sub-predictor provides the final target. In high-performance mode (`requiresBTBHit = true`), a BTB miss means the branch is invisible to the frontend — no RAS or indirect predictor operations occur. In low-end mode (`requiresBTBHit = false`), predecoding identifies branches, and RAS/indirect predictors operate independently of BTB hit status.
 
 **TargetProvider priority** (highest to lowest):
@@ -53,6 +55,8 @@ Target:     BTB lookup    → base target for all branches
 | 4 | NoTarget (fallthrough) | None of the above; `predTaken` forced to `false` |
 
 **Source:** [bpred_unit.cc:120-332](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L120-L332) (`predict()` internal).
+
+> **Important — predTaken demotion by fallthrough:** When no target provider supplies a target (BTB miss + no RAS/iPred hit, i.e., `targetProvider == NoTarget`), the prediction is forced to not-taken **regardless of the conditional predictor's output**. This means `predTaken` can be demoted from `true` (the value set by `condPred` at line 159) to `false` by the fallthrough logic (lines 289–293). A reader scanning only the direction prediction prose ("Direction: conditional → cPred->lookup()") should not assume `predTaken` always equals `condPred` — the target resolution phase can override it.
 
 ### 2.2 PredictorHistory Struct
 
@@ -68,14 +72,14 @@ Each predicted branch allocates a `PredictorHistory` object that captures the co
 | `call` | `bool` (const) | 1 bit | Instruction is a call |
 | `uncond` | `bool` (const) | 1 bit | Instruction is unconditional control flow |
 | `predTaken` | `bool` | 1 bit | Final prediction: taken or not-taken |
-| `actuallyTaken` | `bool` | 1 bit | Actual direction (set at squash/commit). Used by RAS correction logic to determine whether to push (call) or pop (return). |
+| `actuallyTaken` | `bool` | 1 bit | Actual direction. Initialized to `predTaken` at prediction time as a speculative placeholder ([bpred_unit.cc:301](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L301)). Overwritten with the correct value at corrective squash ([bpred_unit.cc:522](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L522)). For simple squash (no correction), retains its speculative placeholder value and is never corrected — this is acceptable because simple squash entries are deleted without being committed. At commit time, `actuallyTaken` is read but not modified. |
 | `condPred` | `bool` | 1 bit | Raw conditional predictor output (before target-provider override) |
 | `btbHit` | `bool` | 1 bit | BTB hit at prediction time |
 | `targetProvider` | `TargetProvider` | 2-bit enum | Which sub-predictor provided the target |
 | ~~`resteered`~~ | ~~`bool`~~ | ~~1 bit~~ | **Omitted in HW.** The C++ `PredictorHistory` declares `bool resteered` ([bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343)), initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. It carries no functional information and must not appear in any hardware implementation. **Cross-spec action required:** The top-level spec (Section 3.1.1, PredictorHistory field table) still lists `resteered` as a valid field — it must be removed. The BAC_Block_Spec.md also references `bpu_update_resteered` (Section 3.4.2) which must be removed in coordination. |
 | `mispredict` | `bool` | 1 bit | Branch was mispredicted (set at squash, read at commit) |
 | `target` | `unique_ptr<PCStateBase>` | PC register | Predicted target PC |
-| `instSize` | `unsigned` | `log2(MaxInstSize+1)` bits | Instruction size in bytes. **Hardware deviation from C++:** This field does not exist in the C++ `PredictorHistory` struct ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363)). In C++, the instruction size is accessed via `hist->inst->size()` through the `StaticInstPtr` stored in the `inst` field ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). Since hardware cannot store a full `StaticInstPtr`, the size is extracted at prediction time and stored as a dedicated field. Used during corrective squash for the `buildRetPC` size adjustment: when `inst->size()` is non-zero, the return address is set to `pc + inst->size()` rather than the `buildRetPC` result ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). **Variable-width ISA handling:** For variable-length ISAs (x86), `buildRetPC` may produce an incorrect return address because it assumes a fixed instruction size. The `inst->size()` override corrects this by computing `pc + actual_instruction_size`. For fixed-width ISAs (Arm, RISC-V), `buildRetPC` already produces the correct address and `inst->size()` is a constant (e.g., 4); the override is redundant and the field may be omitted in HW, replaced by a compile-time constant. |
+| `instSize` | `unsigned` | `log2(MaxInstSize+1)` bits | Instruction size in bytes. **Hardware deviation from C++:** This field does not exist in the C++ `PredictorHistory` struct ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363)). In C++, the instruction size is accessed via `hist->inst->size()` through the `StaticInstPtr` stored in the `inst` field ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). Since hardware cannot store a full `StaticInstPtr`, the size is extracted at prediction time and stored as a dedicated field. Used during corrective squash for computing the return address: `pc + instSize` (see Section 2.13 for full `buildRetPC` definition). **Variable-width ISA handling:** For variable-length ISAs (x86), the ISA-specific `buildRetPC` may produce an incorrect return address because it assumes a fixed instruction size. The `inst->size()` override at [bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559) corrects this by computing `pc + actual_instruction_size`. For fixed-width ISAs (Arm, RISC-V), `buildRetPC` already produces the correct address and `inst->size()` is a constant (e.g., 4); the override is redundant and the field may be omitted in HW, replaced by a compile-time constant. |
 | `bpHistory` | `void*` | History pointer/index | Opaque pointer to conditional predictor checkpoint state |
 | `indirectHistory` | `void*` | History pointer/index | Opaque pointer to indirect predictor checkpoint state |
 | `rasHistory` | `void*` | History pointer/index | Opaque pointer to RAS checkpoint state |
@@ -207,6 +211,10 @@ predict_decoupled(inst, seqNum, pc, tid, &bpu_history):
     // speculativeHistUpdate gates ONLY the conditional predictor's
     // updateHistories(); RAS and indirect predictor are ALWAYS updated
     // speculatively. See Section 2.12 for full rationale.
+    // Note: cPred->updateHistories() is called unconditionally here;
+    // the speculativeHistUpdate parameter is checked INSIDE the
+    // conditional predictor implementation (e.g., TAGE returns early
+    // when speculative=true but speculativeHistUpdate=false).
     cPred->updateHistories(tid, hist.pc, hist.uncond, hist.predTaken,
                            hist.target.instAddr(), hist.inst, hist.bpHistory)
     if iPred:
@@ -302,7 +310,7 @@ This is the primary squash entry point for branch mispredictions. It:
 
 | # | `actuallyTaken` | `rasHistory` | Condition | RAS Correction | C++ Source |
 |---|-----------------|--------------|-----------|----------------|------------|
-| 1 | `true` | `nullptr` | Branch was taken but RAS was not modified at prediction time (e.g., BTB miss gated RAS when `requiresBTBHit=true`, or branch was predicted not-taken so RAS was skipped) | **Return:** `ras->pop()` — the return should have consumed a RAS entry. **Call:** `ras->push(return_addr)` — the call should have pushed the return address. Return address computed via `buildRetPC(corr_target, corr_target)` with optional size adjustment: if `inst->size()` is non-zero, the return address is set to `pc + inst->size()`, overriding the `buildRetPC` result. This size adjustment accounts for variable-length ISAs where `buildRetPC` may not produce the correct next-instruction address. | [bpred_unit.cc:541-569](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L541-L569) |
+| 1 | `true` | `nullptr` | Branch was taken but RAS was not modified at prediction time (e.g., BTB miss gated RAS when `requiresBTBHit=true`, or branch was predicted not-taken so RAS was skipped) | **Return:** `ras->pop()` — the return should have consumed a RAS entry. **Call:** `ras->push(return_addr)` — the call should have pushed the return address. Return address computed as `pc + instSize` (see Section 2.13 for `buildRetPC` definition and the `inst->size()` override at [bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). | [bpred_unit.cc:541-569](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L541-L569) |
 | 2 | `true` | non-null | Branch was taken and RAS was already correctly modified at prediction time | **No correction needed** — the RAS push (call) or pop (return) that occurred at prediction time was correct. | (implicit: no code path) |
 | 3 | `false` | `nullptr` | Branch was not taken and RAS was not modified | **No correction needed** — the RAS was correctly left untouched. | (implicit: no code path) |
 | 4 | `false` | non-null | Branch was not taken but RAS was speculatively modified at prediction time (prediction said taken, so RAS push/pop occurred, but actual direction was not-taken) | `ras->squash()` — undo the incorrect push/pop by restoring from the checkpoint. | [bpred_unit.cc:572-575](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L572-L575) |
@@ -435,6 +443,40 @@ update():  commitBranch() → cPred->update() + iPred->commit() + ras->commit() 
 
 The destructor of `PredictorHistory` asserts that all three history pointers (`bpHistory`, `indirectHistory`, `rasHistory`) are `nullptr`, ensuring sub-predictor state is properly cleaned up before deallocation. In hardware, this assertion becomes a debug check that the checkpoint indices (`condHistIdx`, `indHistIdx`, `rasHistIdx`) have been released (marked invalid) before the circular buffer entry is freed. A hardware implementation should include a validity bit per checkpoint index; the debug check verifies that all validity bits are clear when the entry is deallocated.
 
+### 2.13 `buildRetPC()` — Return Address Computation
+
+The `buildRetPC` function computes the return address for call instructions. It is called in two contexts:
+
+1. **Prediction path** ([bpred_unit.cc:215](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L215)): `inst->buildRetPC(pc, pc)` — computes the return address when a call is predicted. The return address is pushed onto the RAS.
+2. **Corrective squash path** ([bpred_unit.cc:556-561](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L556-L561)): `inst->buildRetPC(corr_target, corr_target)` — computes the return address for a mispredicted call that should have been taken. The result may be overridden by `pc + inst->size()` (see below).
+
+**C++ definition** ([static_inst.hh:313-317](file:///home/cp/gem5/src/cpu/static_inst.hh#L313-L317)):
+```cpp
+virtual std::unique_ptr<PCStateBase>
+buildRetPC(const PCStateBase &cur_pc, const PCStateBase &call_pc) const
+{
+    panic("buildRetPC not defined!");
+}
+```
+
+The base class panics — each ISA must override this method. The ISA-specific implementations are:
+
+| ISA | Implementation | `buildRetPC(cur_pc, call_pc)` returns | Source |
+|-----|---------------|--------------------------------------|--------|
+| RISC-V | Clone `call_pc`, then `advance()` | `call_pc + instSize` (next sequential instruction) | [riscv/static_inst.hh:92-99](file:///home/cp/gem5/src/arch/riscv/insts/static_inst.hh#L92-L99) |
+| ARM | Clone `call_pc`, then `uEnd()` | End of macro-op sequence starting at `call_pc` | [arm/static_inst.hh:219-225](file:///home/cp/gem5/src/arch/arm/insts/static_inst.hh#L219-L225) |
+| x86 | Clone `call_pc`, then `uEnd()` | End of macro-op sequence starting at `call_pc` | [x86/static_inst.hh:222-228](file:///home/cp/gem5/src/arch/x86/insts/static_inst.hh#L222-L228) |
+
+**Hardware implementation:** For fixed-width ISAs (RISC-V, ARM Thumb), `buildRetPC(pc, pc)` returns `pc + instSize` where `instSize` is a compile-time constant (e.g., 4 for RISC-V, 2 or 4 for ARM Thumb). The hardware implementation is a simple addition: `return_addr = call_pc + instSize`.
+
+For variable-width ISAs (x86, ARM A64 with variable-length extensions), `buildRetPC` may not produce the correct return address when called with `(corr_target, corr_target)` in the corrective squash path, because `corr_target` is the target of the call (not the call instruction itself), and `uEnd()` operates on the wrong starting PC. The C++ code corrects this with an explicit override at [bpred_unit.cc:559-561](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559-L561):
+```cpp
+if (hist->inst->size()) {
+    return_addr->set(hist->pc + hist->inst->size());
+}
+```
+This override replaces the `buildRetPC` result with `pc + inst->size()`, which is always correct regardless of ISA. In hardware, the `instSize` field stored in PredictorHistory (Section 2.2) provides this value. **HW recommendation:** For simplicity and correctness across all ISAs, the hardware implementation should always compute the return address as `pc + instSize` rather than implementing the ISA-specific `buildRetPC` logic. The `instSize` field is already stored in the PredictorHistory entry and in the BTB entry (Section 3.2), making this computation straightforward.
+
 ---
 
 ## 3. Interfaces
@@ -517,13 +559,13 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_btb_lookup_inst_type` | BranchTypeWidth | BPU→BAC | **Yes** | Branch instruction type from BTB | `BTBGetInst(tid, pc)` ([bpred_unit.hh:166](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L166)) |
 | `bpu_btb_lookup_is_call` | 1 | BPU→BAC | **Yes** | Instruction is a call (from BTB entry's `StaticInstPtr`). Used by BAC to determine RAS push. In C++, this is obtained via `inst->isCall()` on the `StaticInstPtr` returned by `BTBGetInst()`. In hardware, the BTB stores this flag alongside the branch type. | `BTBGetInst()->isCall()` |
 | `bpu_btb_lookup_is_return` | 1 | BPU→BAC | **Yes** | Instruction is a return (from BTB entry's `StaticInstPtr`). Used by BAC to determine RAS pop. In C++, this is obtained via `inst->isReturn()` on the `StaticInstPtr` returned by `BTBGetInst()`. In hardware, the BTB stores this flag alongside the branch type. | `BTBGetInst()->isReturn()` |
-| `bpu_btb_lookup_inst_size` | `log2(MaxInstSize+1)` bits | BPU→BAC | No | Instruction size in bytes (from BTB entry's `StaticInstPtr`). Needed for the `buildRetPC` size adjustment during corrective squash ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). In C++, this is obtained via `inst->size()` on the `StaticInstPtr` returned by `BTBGetInst()`. In hardware, the BTB stores this alongside the branch type. For fixed-width ISAs, this is a constant and may be omitted. | `BTBGetInst()->size()` |
+| `bpu_btb_lookup_inst_size` | `log2(MaxInstSize+1)` bits | BPU→BAC | No | Instruction size in bytes (from BTB entry's `StaticInstPtr`). Needed for return address computation (`pc + instSize`) during corrective squash (see Section 2.13). In C++, this is obtained via `inst->size()` on the `StaticInstPtr` returned by `BTBGetInst()`. In hardware, the BTB stores this alongside the branch type. For fixed-width ISAs, this is a constant and may be omitted. | `BTBGetInst()->size()` |
 
 > **Relationship with prediction response (Section 3.1.2):** This standalone BTB lookup channel is used by BAC's `generateFetchTargets()` scan loop to detect branches before triggering a prediction. The same BTB information (`is_branch`, `branch_type`, `is_call`, `is_return`, `inst_size`) also appears inline in the prediction response bundle (`bpu_predict_is_branch`, `bpu_predict_resp_branch_type` in Section 3.1.2) — those are the BTB hit status and type for the specific PC that triggered the prediction. The standalone channel is used when BAC wants BTB information **without** a full direction prediction (e.g., the inner scan loop in `generateFetchTargets()` at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658)). The two channels serve different phases: the standalone channel is the "detect" phase; the prediction response is the "predict" phase. A hardware implementation may physically share the same BTB read port between the two channels, since the detect phase precedes the predict phase within the same cycle.
 >
 > **BTB read port arbitration for multi-cycle BPU:** For single-cycle BPU configurations, the detect phase (standalone BTB lookup) and predict phase (BTB access during prediction) occur in the same cycle, with the detect phase completing first — a single shared BTB read port suffices. For multi-cycle BPU configurations, the detect and predict phases may span different cycles, and a BTB read port access from the detect phase may overlap with an access from the predict phase. In this case, the shared BTB read port requires arbitration: the prediction path (critical) should take priority over the detect/scan path (non-critical, can tolerate one-cycle delay). When contention occurs, the detect-phase BTB lookup is deferred to the next cycle.
 >
-> **Call/return flags and instruction size:** In the C++ code, `BTBGetInst()` returns a `StaticInstPtr` from which callers derive `isCall()`, `isReturn()`, and `size()` via method calls. In hardware, the BTB stores these as explicit flags alongside the branch type in each BTB entry (see Section 6, `btb` parameter). While `is_call` and `is_return` can be derived from the `BranchType` enum (`CallDirect`/`CallIndirect` → call; `Return` → return), explicit 1-bit flags are provided because: (1) the prediction logic checks `isCall()` and `isReturn()` directly for RAS operations, (2) a single-bit comparison is cheaper than 3-bit enum decoding in hardware, and (3) the flags are used independently of the full branch type classification. The `inst_size` field is not derivable from `BranchType` and must be stored explicitly; it is needed for the `buildRetPC` size adjustment during corrective squash.
+> **Call/return flags and instruction size:** In the C++ code, `BTBGetInst()` returns a `StaticInstPtr` from which callers derive `isCall()`, `isReturn()`, and `size()` via method calls. In hardware, the BTB stores these as explicit flags alongside the branch type in each BTB entry (see Section 6, `btb` parameter). While `is_call` and `is_return` can be derived from the `BranchType` enum (`CallDirect`/`CallIndirect` → call; `Return` → return), explicit 1-bit flags are provided because: (1) the prediction logic checks `isCall()` and `isReturn()` directly for RAS operations, (2) a single-bit comparison is cheaper than 3-bit enum decoding in hardware, and (3) the flags are used independently of the full branch type classification. The `inst_size` field is not derivable from `BranchType` and must be stored explicitly; it is needed for return address computation during corrective squash (see Section 2.13).
 >
 > **Signal validity prerequisite:** The response signals `bpu_btb_lookup_inst_type`, `bpu_btb_lookup_is_call`, `bpu_btb_lookup_is_return`, and `bpu_btb_lookup_inst_size` are valid **only when** `bpu_btb_lookup_resp_valid = 1` (i.e., the BTB has an entry for the requested PC). When `bpu_btb_lookup_resp_valid = 0`, these signals carry undefined values and must not be consumed. This matches the C++ contract where `BTBGetInst()` is documented as returning valid information "only for instructions (branches) that hit in the BTB" ([bpred_unit.hh:159](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L159)).
 
@@ -687,7 +729,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **`cPred_placeholder_*` constraint:** The `branchPlaceholder()` method must **not** modify any internal predictor state (no counter table writes, no history register updates). It only allocates a checkpoint index. This is used by the decoupled frontend when a branch is pre-decoded but was not detected by the BTB. The default C++ implementation panics; concrete predictors that support the decoupled frontend (e.g., TAGE, LTAGE, LocalBP) must override this method. A hardware conditional predictor **must** implement placeholder allocation if the decoupled frontend is enabled.
 
-> **Checkpoint index width:** `log2(CondHistDepth)` where `CondHistDepth` equals `MaxBPUHistoryDepth` (the shared history buffer depth, Section 5.2.1). The conditional predictor maintains its own checkpoint SRAM of this depth, storing `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation).
+> **Checkpoint index width:** `log2(CondHistDepth)` where `CondHistDepth` equals `MaxBPUHistoryDepth` (the shared history buffer depth, Section 5.2.1). The conditional predictor maintains its own checkpoint SRAM of this depth, storing `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth == MaxBPUHistoryDepth` — the conditional predictor's checkpoint SRAM has the same depth as the BPU's per-thread history circular buffer because each prediction allocates exactly one entry in both structures. The index width `log2(CondHistDepth)` is therefore identical to `log2(MaxBPUHistoryDepth)`, which equals `HistPtrWidth - 1` (since `HistPtrWidth = log2(MaxBPUHistoryDepth + 1)` includes the +1 for the count register encoding).
 
 > **Timing:** `lookup` is on the critical path (single-cycle SRAM read). `updateHistories` is combinational (register write, no SRAM access). `train`, `squash`, and `placeholder` are non-critical and may be registered. See Section 4.1 for the prediction path timing.
 
@@ -948,6 +990,8 @@ Cycle N (or N+1): bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
 - **Conditions for single-cycle (cycle N) response:** The prediction response is available in the same cycle as the request when: (a) the BTB is small enough that tag compare + data read completes in one cycle (typically ≤256 entries, 2–4 ways), (b) the conditional predictor lookup is single-cycle (gshare, bimodal; TAGE may require 2 cycles for large tag tables), and (c) `requiresBTBHit=false` (eliminating the BTB→RAS/indirect serial dependency). When any of these conditions is not met, the response is registered and available in cycle N+1.
 - **Pipelined implementation:** If sub-predictor lookups cannot close in one cycle, the response is registered (available in cycle N+1). The FTQ absorbs this latency — BAC generates a fetch target one cycle later, but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch.
 - Per Section 4 of the parent spec: "BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU)".
+
+> **Decoupled vs. coupled mode latency absorption:** The FTQ absorbs multi-cycle BPU latency in **decoupled mode** only. In decoupled mode, BAC generates a fetch target one cycle later but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch. In **coupled mode**, `updatePC()` calls `bpu->predict()` on Fetch's combinational critical path — a multi-cycle BPU directly stalls Fetch and cannot be hidden behind the FTQ. A hardware implementation using coupled mode must ensure the BPU closes timing in a single cycle; multi-cycle BPU configurations require the decoupled frontend.
 
 **2-cycle BPU pipeline diagram** (e.g., large TAGE predictor or `requiresBTBHit=true` with pipelined BTB):
 
@@ -1251,7 +1295,7 @@ The fixed-width encoding ensures that each checkpoint SRAM entry has a uniform s
 | ~~`resteered`~~ | ~~Omitted~~ | ~~Dead code in C++ — never set to `true`. Omitted from HW implementation.~~ |
 | `mispredict` | 1 bit | Was mispredicted |
 | `target` | `AddrWidth` bits | Predicted target PC |
-| `instSize` | `log2(MaxInstSize + 1)` bits | Instruction size in bytes, needed for `buildRetPC` size adjustment during corrective squash ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). For fixed-width ISAs (Arm, RISC-V), this is a constant (e.g., 4) and may be omitted; for variable-length ISAs (x86), this field is required. Typical width: 3–8 bits. |
+| `instSize` | `log2(MaxInstSize + 1)` bits | Instruction size in bytes, needed for return address computation (`pc + instSize`) during corrective squash (see Section 2.13). For fixed-width ISAs (Arm, RISC-V), this is a constant (e.g., 4) and may be omitted; for variable-length ISAs (x86), this field is required. Typical width: 3–8 bits. |
 | `condHistIdx` | `log2(CondHistDepth)` bits | Conditional predictor checkpoint index |
 | `indHistIdx` | `log2(IndHistDepth)` bits | Indirect predictor checkpoint index |
 | `rasHistIdx` | `log2(RASHistDepth)` bits | RAS checkpoint index |
@@ -1785,3 +1829,59 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. The C++ code processes `updateBTB()` calls sequentially ([bpred_unit.cc:397](file:///home/cp5/src/cpu/pred/bpred_unit.cc#L397) and [bpred_unit.cc:581](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L581)), so no conflict exists in software. In hardware, the conflict is real and the resolution must be unambiguous for implementers.
 
 **Change:** Renamed "BTB write port conflict resolution" to "BTB write port conflict resolution (formal rule)" and changed the resolution language from descriptive ("Resolution: ...") to normative ("**Rule:** The corrective squash BTB write takes priority over the commit BTB write; the commit BTB write must be buffered for the next cycle.").
+
+### REV6-1: predTaken demotion by fallthrough not explicit in prose
+
+**Issue:** The spec does not explicitly state in prose that `predTaken` can be demoted from `true` to `false` by the fallthrough logic. The pseudocode shows this correctly, but a reader scanning only the direction prediction prose ("Direction: conditional → cPred->lookup()") could be misled into thinking `predTaken` always equals `condPred`. (Identified by DS review Section 1.1 and GLM review Section 1.1.)
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:289-293](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L289-L293) shows `if (hist->targetProvider == TargetProvider::NoTarget) { ... hist->predTaken = false; }`, which can demote `predTaken` from `true` (set at line 159) to `false`. The pseudocode in Section 2.3 correctly shows this (lines 199-201), and the TargetProvider priority table lists NoTarget with `predTaken` forced to `false`, but the prose description in Section 2.1 could be misread.
+
+**Change:** Added an "Important — predTaken demotion by fallthrough" note after the TargetProvider priority table in Section 2.1, explicitly stating that the prediction is forced to not-taken regardless of the conditional predictor's output when no target is found.
+
+### REV6-2: actuallyTaken field semantics imprecise
+
+**Issue:** The `actuallyTaken` field description says "Actual direction (set at squash/commit)" but this is imprecise. The field is initialized to `predTaken` at prediction time as a speculative placeholder and overwritten at corrective squash. For simple squash, it retains its speculative value and is never corrected. (Identified by DS review Section 1.2 and GLM review Section 1.3.)
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:301](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L301) shows `hist->actuallyTaken = hist->predTaken` (speculative placeholder). At corrective squash ([bpred_unit.cc:522](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L522)), it is overwritten with `actually_taken`. For simple squash, no correction is applied. At commit, `actuallyTaken` is read but not modified.
+
+**Change:** Updated the `actuallyTaken` field description in Section 2.2 to precisely document the initialization, overwrite, and commit-time read semantics with C++ source references.
+
+### REV6-3: buildRetPC function not defined
+
+**Issue:** The spec references `buildRetPC` in Section 2.5.2 step 6 and Section 2.2 `instSize` field but does not define what the function computes. HW implementers need to know what this function does. (Identified by DS review Section 4.2 item 1 and GLM review Section 5.2 item 4, both rated HIGH priority.)
+
+**Validation:** ✅ Validated. The C++ `buildRetPC` is a virtual method on `StaticInst` ([static_inst.hh:313-317](file:///home/cp/gem5/src/cpu/static_inst.hh#L313-L317)) that panics in the base class and is overridden per-ISA. RISC-V returns `call_pc + instSize` via `advance()` ([riscv/static_inst.hh:92-99](file:///home/cp/gem5/src/arch/riscv/insts/static_inst.hh#L92-L99)). ARM and x86 return the end of the macro-op sequence via `uEnd()` ([arm/static_inst.hh:219-225](file:///home/cp/gem5/src/arch/arm/insts/static_inst.hh#L219-L225), [x86/static_inst.hh:222-228](file:///home/cp/gem5/src/arch/x86/insts/static_inst.hh#L222-L228)). The corrective squash path at [bpred_unit.cc:559-561](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559-L561) overrides the result with `pc + inst->size()` when `inst->size()` is non-zero.
+
+**Change:** Added Section 2.13 "`buildRetPC()` — Return Address Computation" documenting: (1) the two call contexts (prediction path and corrective squash path), (2) the C++ base class definition, (3) ISA-specific implementations (RISC-V, ARM, x86), (4) the `inst->size()` override in the corrective squash path, and (5) a HW recommendation to always compute `pc + instSize` for simplicity. Updated cross-references in Sections 2.2 (`instSize` field), 2.5.2 (RAS correction table), 3.2 (BTB lookup signals), and 7.2 (fixed-width encoding table) to point to Section 2.13.
+
+### REV6-4: Multi-cycle BPU latency only absorbable in decoupled mode
+
+**Issue:** The spec states that the FTQ absorbs multi-cycle prediction latency, but this is only true for decoupled mode. In coupled mode, a multi-cycle BPU directly stalls Fetch. (Identified by Kimi review Section 4.1, action item B1.)
+
+**Validation:** ✅ Validated. In the C++ coupled-mode `predict()` overload ([bpred_unit.cc:95-112](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L95-L112)), the call is synchronous and blocks the caller (Fetch's `updatePC()`). In decoupled mode, the BAC manages the prediction asynchronously via the FTQ. The FTQ only exists in the decoupled frontend.
+
+**Change:** Added a "Decoupled vs. coupled mode latency absorption" note in Section 4.1 after the parent spec reference, explicitly stating that multi-cycle BPU latency is only absorbable in decoupled mode and that coupled mode requires single-cycle BPU timing.
+
+### REV6-5: CondHistDepth == MaxBPUHistoryDepth relationship not explicit
+
+**Issue:** The conditional predictor interface table (Section 3.6.2) lists `cPred_lookup_hist_idx` as `log2(CondHistDepth)` bits, but the relationship between `CondHistDepth` and `MaxBPUHistoryDepth` is not stated explicitly. (Identified by Kimi review Section 3.6, action item B2.)
+
+**Validation:** ✅ Validated. The C++ code uses a shared `predHist` deque ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)) that holds entries for all sub-predictors. Each prediction allocates one entry in both the BPU's history buffer and the conditional predictor's checkpoint SRAM, so their depths must match. The spec's Section 3.6.2 already states `CondHistDepth == MaxBPUHistoryDepth` but the relationship and its implications for index width were not fully explained.
+
+**Change:** Expanded the "Checkpoint index width" note in Section 3.6.2 to explicitly state `CondHistDepth == MaxBPUHistoryDepth`, explain why (each prediction allocates one entry in both structures), and derive the relationship between `log2(CondHistDepth)` and `HistPtrWidth`.
+
+### REV6-6: Forward reference from Section 2.1 to Section 3.6.5
+
+**Issue:** Section 2.1 describes the prediction pipeline at a high level, and Section 3.6.5 provides the signal-level interaction diagram. A forward reference would help readers navigate. (Identified by Kimi review Section 10.2, action item B3.)
+
+**Validation:** ✅ Validated. The two sections serve different purposes (algorithm vs. signals) and some redundancy is intentional, but a cross-reference aids navigation.
+
+**Change:** Added a forward reference sentence after the priority chain description in Section 2.1, directing readers to Section 3.6.5 for the signal-level interaction diagram.
+
+### REV6-7: Clarify cPred->updateHistories() gate is internal to conditional predictor
+
+**Issue:** The pseudocode in Section 2.3 calls `cPred->updateHistories()` unconditionally, but the comment says `speculativeHistUpdate` gates it. A reader might expect the gate to appear in the pseudocode. The C++ code calls it unconditionally from BPredUnit, and the `speculativeHistUpdate` parameter is checked inside the conditional predictor implementation. (Identified by Kimi review Section 2.3, action item C1.)
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:320-322](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L320-L322) calls `cPred->updateHistories()` unconditionally. The `speculativeHistUpdate` parameter is checked inside the conditional predictor (e.g., TAGE at [tage_base.cc:635](file:///home/cp/gem5/src/cpu/pred/tage_base.cc#L635): `if (speculative != speculativeHistUpdate) { return; }`). The pseudocode correctly reflects the C++ behavior but the comment could be clearer.
+
+**Change:** Added a clarifying note in the Section 2.3 pseudocode comment explaining that `cPred->updateHistories()` is called unconditionally and the `speculativeHistUpdate` gate is internal to the conditional predictor implementation.

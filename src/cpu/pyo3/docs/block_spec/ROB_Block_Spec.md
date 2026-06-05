@@ -59,6 +59,16 @@ Rename ←─recovery walk─ ROB ←─squash walk req── Rename
 
 **Minimum SRAM ports:** 2R/3W (or 2R/2W with half-cycle time-multiplexing). Half-cycle schedule: writes in first half-cycle, reads in second half-cycle.
 
+**ROB entry lifecycle:** An instruction's ROB entry progresses through the following stages:
+
+| Stage | Event | Entry state | Pointer movement |
+|-------|-------|-------------|------------------|
+| 1. Insert | Rename writes at `tail_ptr` | `status=InROB`, `can_commit=0/1`, `executed=0/1` | `tail_ptr` advances, `count` increments |
+| 2. WB update | Writeback marks entry complete | `status=CanCommit`, `can_commit=1`, `executed=1` | No pointer movement |
+| 3. Commit | Commit reads head, retires | Entry deallocated | `head_ptr` advances, `count` decrements |
+
+Alternative paths: (a) NOPs skip stage 2 (flags set at insert); (b) non-speculative instructions may have `can_commit` cleared and re-asserted between stages 2 and 3; (c) squashed entries have `status=Squashed`, `can_commit=1` set during squash walk and are drained at stage 3 without architectural effect.
+
 ### 2.1 Circular Buffer Organization
 
 Each thread owns a logically independent circular buffer with the following pointers:
@@ -76,7 +86,7 @@ The buffer wraps naturally: after writing to slot `ROBSize-1`, `tail_ptr` return
 
 > **Degenerate case:** When `head_ptr[tid] == tail_ptr[tid]`, the buffer could be either empty or full. The `count[tid]` register disambiguates: `count == 0` means empty, `count == maxEntries[tid]` means full. This is the standard circular buffer resolution — the `count` register is required precisely because the pointer equality alone is ambiguous.
 
-> **Reset behavior:** On reset (e.g., thread takeover or drain), only the per-thread pointers and counts are reset — `head_ptr[tid]`, `tail_ptr[tid]`, `count[tid]`, `rob_status[tid]`, `done_squashing[tid]`, and `squash_it[tid]` are cleared. The SRAM entry contents are **not** zeroed — the head/tail/count bounds are sufficient to prevent stale data from being read, since entries outside `[head_ptr .. tail_ptr-1]` are implicitly free. This matches gem5's `resetState()` ([rob.cc:104-119](file:///home/cp/gem5/src/cpu/o3/rob.cc#L104-L119)) which resets `threadEntries`, `squashIt`, `squashedSeqNum`, `doneSquashing`, and `numInstsInROB` but does not modify `instList[]` contents. A hardware implementation may optionally add a per-entry valid bit for debug, but it is not required for functional correctness.
+> **Reset behavior:** On reset (e.g., power-on, thread takeover, or drain), only the per-thread pointers and counts are reset — `head_ptr[tid]`, `tail_ptr[tid]`, `count[tid]`, `rob_status[tid]`, `done_squashing[tid]`, and `squash_it[tid]` are cleared (set to 0). In particular, `count[tid] ← 0` on power-on reset and thread takeover ensures the empty-buffer state is correctly established — the `count` register must be explicitly initialized to 0 by the reset logic, not left undefined. The SRAM entry contents are **not** zeroed — the head/tail/count bounds are sufficient to prevent stale data from being read, since entries outside `[head_ptr .. tail_ptr-1]` are implicitly free. This matches gem5's `resetState()` ([rob.cc:104-119](file:///home/cp/gem5/src/cpu/o3/rob.cc#L104-L119)) which resets `threadEntries[tid] = 0`, `squashIt`, `squashedSeqNum`, `doneSquashing`, and `numInstsInROB = 0` but does not modify `instList[]` contents. A hardware implementation may optionally add a per-entry valid bit for debug, but it is not required for functional correctness.
 
 > **SMT partitioning:** In multi-threaded mode, the total ROB capacity (`ROBSize`) is divided among threads according to `robPolicy`. Each thread's `maxEntries[tid]` caps its occupancy. The pointers and counts are per-thread, but the underlying SRAM is shared. See Section 2.9 for policy details and SRAM addressing.
 
@@ -136,6 +146,19 @@ Scenarios 2 and 3 both use the `rob_squash_req` interface — the ROB cannot dis
 > This feedback path is combinational (same-cycle) and must close within the write phase of the half-cycle access schedule (Section 2.11.2). The critical path is: IEW instruction type decode → flag assertion → Rename insert valid assertion → ROB entry write. An alternative implementation that avoids the same-cycle feedback is to have IEW write these flags via a dispatch-time ROB update (using the WB port) in the cycle after insert, but this adds 1 cycle of latency for NOP commit eligibility and requires an additional SRAM write port access. The same-cycle combinational feedback approach is preferred for minimum latency.
 >
 > **`INSERT_FLAG_LATENCY` design parameter:** The critical path length of the IEW→Rename combinational feedback is captured by the `INSERT_FLAG_LATENCY` design parameter (Section 6). When `INSERT_FLAG_LATENCY = 0` (default), the combinational feedback path is used. When `INSERT_FLAG_LATENCY = 1`, the flags are pipelined: IEW writes them via the WB→ROB update port in the cycle after insert, adding 1 cycle of latency for NOP commit eligibility. For high-frequency designs (>2 GHz) where the combinational path cannot close timing, `INSERT_FLAG_LATENCY = 1` should be used. The estimated IPC impact is ~1% due to the 1-cycle delay for NOP commit eligibility.
+>
+> **`INSERT_FLAG_LATENCY = 1` pipelined fallback protocol:** When `INSERT_FLAG_LATENCY = 1`, the IEW→Rename combinational feedback path is replaced with a 1-cycle pipelined update. The cycle-by-cycle protocol is:
+>
+> | Cycle | IEW | Rename | ROB |
+> |-------|-----|--------|-----|
+> | N | Decode instruction type; determine `set_can_commit` / `set_executed` flags | Insert instruction with `can_commit = 0`, `executed = 0` (flags not yet available) | Entry written at `tail_ptr`; `status ← InROB`; `can_commit ← 0`; `executed ← 0` |
+> | N+1 | — | — | IEW drives `wb_rob_update_set_can_commit = 1` and/or `wb_rob_update_set_completed = 1` via WB→ROB update port (Section 2.5); ROB performs associative lookup by seqnum; entry updated: `can_commit ← 1`, `executed ← 1` (for NOPs), `status ← CanCommit` |
+>
+> Key implications of `INSERT_FLAG_LATENCY = 1`:
+> - **NOPs cannot commit in the same cycle as insertion.** A NOP inserted in cycle N is not commit-eligible until cycle N+1 when the WB port update arrives. This adds 1 cycle of latency to NOP commit eligibility. Since NOPs are infrequent (typically <5% of dynamic instructions), the IPC impact is estimated at ~1%.
+> - **Non-speculative instructions are unaffected.** These already go through writeback, so the 1-cycle delay for the insert-time flag is transparent — the WB update that sets `executed = 1` and re-asserts `can_commit = 1` arrives at the normal WB latency anyway.
+> - **The WB→ROB update port is used for the pipelined flag write.** This consumes one WB update slot per NOP/non-speculative instruction in cycle N+1. The WB port bandwidth must account for this additional traffic. In the worst case, if all `InsertWidth` instructions in a cycle are NOPs, `InsertWidth` WB update slots are consumed in the next cycle, reducing available WB bandwidth for completing instructions.
+> - **Rename does not stall.** The insert proceeds normally in cycle N with `can_commit = 0` and `executed = 0`. The flags are corrected in cycle N+1 without Rename involvement.
 
 > **gem5 deviation:** In gem5, `rob->insertInst(inst)` is called by **Commit** inside `Commit::getInsts()` ([commit.cc:1314](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1314)), not by Rename. This spec consolidates both the free-entry query and insertion into a single Rename→ROB interface, eliminating one cycle of pipeline latency and the indirection through Commit. **Commit is never a producer of insert signals** — the `rob_insert_req_valid`, `rob_insert_set_can_commit`, and `rob_insert_set_executed` signals are driven exclusively by Rename (with IEW determining the instruction type at dispatch time). This is a deliberate architectural boundary: Commit consumes ROB state (head read, retire) and issues control operations (squash, clear canCommit), but never writes ROB entries.
 
@@ -244,6 +267,8 @@ The ROB performs an **associative lookup by sequence number** to find the target
 | SRAM index array | 0–1 cycles (0 if register-file index, 1 if SRAM read) | Medium (`SeqNumRange × log2(ROBSize)` SRAM) | Requires seqNum-to-index map maintenance on insert/squash; index must be updated on every insert and cleared on squash |
 
 The recommended approach for hardware is (1) when the sequence number space and ROB size have a known relationship, or (3) otherwise. Approach (1) is preferred for single-thread or Partitioned SMT configurations where seqNums are contiguous within each thread's ROB region. For Dynamic SMT where entries from different threads interleave, approach (3) with per-thread index arrays is recommended. Approach (2) is not recommended for large ROBs due to area cost but **may be the best choice for small ROBs (≤64 entries)** where: (a) the `ROBSize × SeqNumWidth` tag CAM area is acceptable (e.g., 64 × 48 bits ≈ 384 bytes), (b) the O(1) parallel lookup provides the best timing with no dependency on seqNum contiguity, and (c) the CAM eliminates the need for index maintenance on insert/squash. For ROBs in the 65–128 entry range, approach (3) with a per-thread SRAM index array is preferred as a compromise between area and lookup latency.
+
+> **Lookup hardware sharing:** The same associative lookup hardware (CAM tag array, direct-index subtractor, or SRAM index array) should be shared between all three operations that require seqnum-to-slot resolution: (1) WB→ROB update (Section 2.5), (2) `rob_find_req` (Section 2.12), and (3) `rob_clear_can_commit` (Section 2.6.3, when the head_ptr short-circuit does not apply). These operations never occur simultaneously in the same half-cycle — WB updates and clear canCommit share write port 2 (time-multiplexed), and `rob_find_req` is infrequent and can be arbitrated on the same port. Sharing the lookup hardware reduces area by eliminating redundant tag storage or index arrays. The `rob_clear_can_commit` head_ptr short-circuit (Section 2.6.3) bypasses the shared lookup entirely, so it does not consume lookup bandwidth.
 
 > **Lookup approach and WB→Commit same-cycle timing:** The WB→Commit same-cycle commit path (Section 2.11.2) requires the WB→ROB associative lookup to complete within the first half-cycle. Approach (1) direct-index computation and approach (2) CAM both achieve 0-cycle (combinational) lookup latency and are compatible with same-cycle commit. Approach (3) SRAM index array may require 1-cycle lookup latency (if the index array is a synchronous SRAM rather than a register file), which adds 1 cycle to the WB→Commit path — Commit sees WB updates in cycle N+1 instead of cycle N. When approach (3) is used with 1-cycle lookup latency, same-cycle commit of newly-completing instructions is not supported. The design parameter `WB_ROB_LOOKUP_LATENCY` (Section 6) captures this constraint: 0 for approaches (1)/(2), 1 for approach (3) with synchronous SRAM.
 
@@ -359,8 +384,10 @@ Squash recovery consists of **two distinct operations** that proceed in parallel
 
 2. **ROB walk for RenameMap recovery** (Section 2.8): Reads `prev_phys_reg[]`, `phys_dest_reg[]`, and `flat_dest_reg[]` from ROB entries to restore the rename map and populate `freeingInProgress`. This is a **read operation** on the ROB SRAM (read port 2). It walks from the first entry after the squash point toward the tail, reading up to `SquashWidth` entries per cycle.
 
+> **Cross-reference:** The invalidation walk is detailed in Section 2.7.2 (per-cycle walk pseudocode) and Section 2.7.4 (handshake protocol). The recovery walk is detailed in Section 2.8.1 (walk protocol), Section 2.8.2 (walk iterator), and Section 2.8.3 (rename map restoration and physical register freeing). The ordering protocol that ensures both walks proceed correctly in parallel is in Section 2.7.5.
+
 These two operations are **not the same thing** and must not be conflated:
-- The invalidation walk **modifies** ROB entry status fields (`status ← Squashed`, `can_commit ← true`) but **preserves** the register mapping fields (`prev_phys_reg[]`, `phys_dest_reg[]`, `flat_dest_reg[]`).
+- The invalidation walk **modifies** only the `status` and `can_commit` fields of each ROB entry (`status ← Squashed`, `can_commit ← true`). All other fields — including `tid`, `seqnum`, `pc`, `executed`, `fault`, `num_dests`, `flat_dest_reg[]`, `phys_dest_reg[]`, `prev_phys_reg[]`, `is_store`, `num_misc_dests`, `dest_misc_reg_idx[]`, and `dest_misc_reg_val[]` — are **preserved** (not overwritten). This matches gem5's `doSquash()` which calls only `setSquashed()` and `setCanCommit()` ([rob.cc:343-345](file:///home/cp/gem5/src/cpu/o3/rob.cc#L343-L345)) and does not modify any other `DynInst` fields.
 - The recovery walk **reads** the register mapping fields (which survive invalidation) to restore architectural state.
 - The invalidation walk proceeds from tail→head (younger→older). The recovery walk proceeds from squash point→tail (older→younger). They walk in opposite directions, which guarantees the recovery walk reads entries before the invalidation walk overwrites them (Section 2.7.5).
 - The pipeline stall (`bc_rename_rob_squashing`) is held until **both** operations complete: the invalidation walk must finish so the ROB is consistent, and the recovery walk must finish so the rename map is restored before Rename can resume.
@@ -549,6 +576,8 @@ for d in 0 .. entry.num_dests-1:
 
 **Why `freeingInProgress` instead of immediate free:** Squashed physical registers cannot be freed immediately because other in-flight instructions may still read them. The `freeingInProgress` buffer holds them until Commit confirms the squash is complete and all references are drained. Commit drains the buffer when `squash_in_progress[tid]` transitions from true to false (see FreeList block spec Section 2.5 for the three-phase protocol).
 
+> **Cross-reference to Commit block spec drain protocol:** The `freeingInProgress` buffer populated by the ROB walk is drained by Commit using a three-phase protocol documented in the FreeList block spec (Section 2.5): (1) squash in progress — registers added to `freeingInProgress`, (2) squash complete — Commit moves registers from `freeingInProgress` to the `canFree` list, (3) all references drained — registers moved from `canFree` to the free list. The ROB's responsibility ends at populating the buffer; Commit and the FreeList manage the drain lifecycle.
+
 **Commit-time register reclamation (non-squash path):** For instructions that commit normally (not squashed), the ROB entry's `prev_phys_reg[d]` identifies the old physical register that can be freed via `cmt_fl_free_req(prevPhysReg)`. This is separate from the squash recovery path — at commit, `phys_dest_reg[d]` becomes the committed architectural mapping, and `prev_phys_reg[d]` is the register being replaced. The commit path does not use the ROB walk interface; it reads `prev_phys_reg[d]` directly from the head instruction via `rob_head_inst`.
 
 > **Critical latency concern:** Without rename map checkpointing, a full ROB walk takes `ceil(num_squashed / SquashWidth)` cycles. For a 256-entry ROB with `SquashWidth=8`, this is 32 cycles. Per the top-level spec (Section 5.1), **rename map checkpointing is mandatory for `ROBSize > 64`** (Option 3 hybrid approach: per-branch checkpoint + ROB walk for entries between checkpoint and squash point). With per-branch checkpointing, only the entries between the checkpoint and the squash point need walking, bounded by `SquashCheckpointInterval` entries. The `SquashCheckpointInterval` parameter in Section 6 defines this bound.
@@ -637,6 +666,10 @@ winning_tid ← INVALID
 > **Round-robin pointer rotation requirement:** The `rr_ptr` must rotate every cycle regardless of whether any insert occurs. This prevents priority starvation: if `rr_ptr` only advanced on insert cycles, a thread that is consistently blocked (e.g., waiting for a squash to complete) could be starved by another thread that always inserts when `rr_ptr` happens to favor it. By rotating unconditionally, each thread gets a fair turn at the highest round-robin priority over a `numThreads`-cycle window, even during cycles when no inserts are possible.
 
 **Dynamic policy worst-case write-port stall:** With `B` banks and `T` active threads, up to `T - 1` inserts may be deferred per cycle due to bank conflicts. Under the round-robin arbitration, each deferred insert is retried in the next cycle with rotated priority, guaranteeing that no thread is starved for more than `T - 1` consecutive cycles. The worst-case per-thread minimum bandwidth guarantee is `InsertWidth / T` instructions per cycle averaged over `T` cycles. For `T = 2` and `B = 4`, the expected stall is ≤1 cycle per conflict (25% conflict rate), yielding ≥75% of peak insert throughput per thread.
+
+> **`rob_is_full` vs. arbitration-induced stall under Dynamic policy:** The `rob_is_full[tid]` signal (Section 3.2) reflects **capacity** — it is de-asserted when `sum(count[tid']) < ROBSize`, meaning there is physical space in the ROB. However, a thread may still be unable to insert in a given cycle even when `rob_is_full[tid] = 0`, because the round-robin arbitration (above) may favor another thread. This is an **arbitration-induced stall**, not a capacity stall. The `rob_is_full` signal does not account for arbitration — it only indicates whether the ROB has free entries. Rename must treat arbitration-induced stalls as transient: the deferred thread will win arbitration in a subsequent cycle. No separate `rob_insert_stall[tid]` signal is needed; Rename simply retries the insert in the next cycle when it has `rob_insert_req_valid[tid] = 1` and `rob_is_full[tid] = 0` but did not receive `rob_insert_ack[i] = 1`.
+
+> **No per-thread boundary check needed under Dynamic policy:** Under the Dynamic policy, different threads' entries are interleaved in the shared SRAM — a thread's `head_ptr` and `tail_ptr` are independent global indices that do not bound a contiguous region. The only correctness constraint is the global capacity invariant `sum(count[tid']) ≤ ROBSize`, which guarantees that no thread's tail pointer can overtake another thread's head pointer. No per-thread head/tail boundary check is needed — the global capacity check is sufficient. This is because the SRAM slots are allocated on a first-come-first-served basis, and the `count[tid]` values bound each thread's reach within the shared space.
 
 - **Threshold:** Similar to Dynamic — all threads share the full SRAM address range, but each thread's `count[tid]` is capped at `smtROBThreshold`. Addressing is identical to the Dynamic scheme.
 
@@ -745,7 +778,7 @@ The following same-cycle read-after-write (RAW) hazards exist and must be resolv
 |--------|--------|--------|------------|
 | **WB→Commit RAW** | Commit reads ROB head for commit eligibility check | WB writes `can_commit`, `executed`, `fault` to same entry | **Two-phase access:** WB writes in first half-cycle, Commit reads in second half-cycle. The commit decision sees the updated state in the same cycle N. This is the critical timing path for same-cycle commit of completing instructions. |
 | **Squash→Recovery RAW** | Recovery walk reads `prev_phys_reg`, `phys_dest_reg` from entries | Squash invalidation writes `status=Squashed` to same entries | **Opposite-direction walks** (Section 2.7.5): recovery walks squash-point→tail (older→newer), invalidation walks tail→head (newer→older). Recovery reads entries before invalidation overwrites them, provided both use equal `SquashWidth`. |
-| **Rename→Commit RAW** | Commit reads newly-inserted head entry | Rename writes entry at tail | **Harmless by construction:** Rename inserts at tail; Commit reads at head. These only alias when ROB has exactly 1 entry, in which case head == tail. On the insert cycle, the entry is not yet commit-eligible (`can_commit = 0` unless NOP with both flags set). For NOPs inserted with `can_commit = executed = 1`, the two-phase access (insert in first half-cycle, read in second) resolves the hazard. |
+| **Rename→Commit RAW** | Commit reads newly-inserted head entry | Rename writes entry at tail | **Harmless by construction:** Rename inserts at tail; Commit reads at head. These only alias when ROB has exactly 1 entry, in which case head == tail. On the insert cycle, the entry is not yet commit-eligible (`can_commit = 0` unless NOP with both flags set). For NOPs inserted with `can_commit = executed = 1`, the two-phase access resolves the hazard: the NOP's `can_commit` flag is written in the write phase (Rename insert) and read in the read phase (Commit head read) of the same cycle, so Commit observes the updated `can_commit = 1`. |
 | **Commit retire→Commit read RAW** | Commit reads next head after retiring | Commit retires current head, advancing head pointer | **Within-Commit sequencing:** Retire first, then re-read head for the next iteration of the commit loop. The retire operation writes the updated head pointer; the subsequent head read uses the new pointer. This is internal Commit sequencing, not an SRAM hazard. |
 | **Commit clear canCommit→WB update RAW** | WB update writes `can_commit = 1` to entry | Commit clears `can_commit = 0` on same entry | **Priority ordering:** WB update (priority 3) has higher priority than Commit clear canCommit (priority 4). If both occur in the same cycle, the WB update takes effect. However, this scenario is unlikely by construction: Commit only clears canCommit on non-speculative instructions that have not yet executed, and WB update only writes to instructions that have completed execution. A non-speculative instruction cannot have both a pending clear and a WB update in the same cycle. |
 
@@ -925,6 +958,8 @@ and should be added in a future update:
 | `rob_squash_walk_abort` | 1 | Walk aborted due to a new squash request (Section 2.7.5). Rename must discard any partially-processed walk data. **Timing:** Asserted for one cycle when a new squash supersedes the active walk. De-asserted when the new walk begins. |
 
 > **Recovery walk response bus bandwidth:** The walk response bus carries 6 signal groups × `SquashWidth × MaxDestRegs` entries per cycle. For typical parameters (`SquashWidth=8, MaxDestRegs=4, RegIdWidth=16, PhysRegIdWidth=10`): `rob_squash_walk_arch_reg` = 8 × 4 × 16 = 512 bits, `rob_squash_walk_prev_phys_reg` = 8 × 4 × 10 = 320 bits, `rob_squash_walk_new_phys_reg` = 8 × 4 × 10 = 320 bits, `rob_squash_walk_seqnum` = 8 × 48 = 384 bits, `rob_squash_walk_num_dests` = 8 × 2 = 16 bits, `rob_squash_walk_valid` = 8 bits. Total ≈ 1.6 Kbits/cycle sustained for the walk duration. For a 256-entry ROB at `SquashWidth=8`, this is 32 cycles × 1.6 Kbits ≈ 51 Kbits total. This is a significant wiring burden — the `arch_reg` and `phys_reg` arrays dominate. Implementations may choose to serialize the `MaxDestRegs` dimension (1 dest reg per cycle per entry) to reduce bus width at the cost of longer walk latency. The `WALK_DEST_SERIALIZATION` design parameter (Section 6) captures this trade-off: when set to 1, each walk entry takes `MaxDestRegs` cycles to transmit all destination registers, increasing walk latency by `MaxDestRegs×` but reducing bus width by ~75%.
+>
+> **`flat_dest_reg` compression for recovery walk bus:** The `rob_squash_walk_arch_reg` signal group accounts for ~32% of the total walk bus bandwidth (512 of ~1600 bits). The `RegIdWidth = 16` bits per register carries a register class (3–4 bits) and an index (5–7 bits). For ISAs with ≤32 registers per class, a compressed encoding of 9–10 bits per register (3 bits class + 6–7 bits index) would reduce `rob_squash_walk_arch_reg` from 512 to ~288–320 bits, saving ~192–224 bits/cycle (~12–14% total bus reduction). **This compression is recommended for area-constrained designs** where the ~1.6 Kbits/cycle bus width is prohibitive — it reduces wiring area with no latency penalty. The Rename consumer must decompress the encoding back to the full `RegId` format for `rmap_set_req` dispatch. The compression is compatible with both `WALK_DEST_SERIALIZATION = 0` and `WALK_DEST_SERIALIZATION = 1` modes.
 
 ### 3.5 Commit → ROB (Read / Retire / Squash / Find / Clear CanCommit)
 
@@ -961,6 +996,8 @@ and should be added in a future update:
 | `rob_can_commit` | 1 | Some head is committable across all threads (gem5: `ROB::canCommit()`). **Timing:** Combinational — OR-reduction of per-thread `rob_head_ready_per_thread[tid]`. Always valid. |
 | `rob_free_entries` | log2(ROBSize+1) | Free ROB entries (per thread) |
 | `rob_youngest_seqnum` | SeqNumWidth | Sequence number of the youngest (most recently inserted) instruction per thread. Updated on each insert (Section 2.2). Used by Commit for squash validation: a squash from IEW is only accepted if `squashedSeqNum <= rob_youngest_seqnum` ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). Replaces gem5's Commit-internal `youngestSeqNum[tid]` ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)). |
+
+> **`rob_youngest_seqnum` vs. `doneSeqNum`:** Do not conflate `rob_youngest_seqnum` with `doneSeqNum`. In gem5, `doneSeqNum` is set to `head_inst->seqNum` at commit time ([commit.cc:1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013)) and broadcast to IEW for store writeback initiation (`commitStores()`, `commitLoads()` at [iew.cc:1494-1496](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494-L1496)) and to Rename for history buffer cleanup ([rename.cc:458-462](file:///home/cp/gem5/src/cpu/o3/rename.cc#L458-L462)). `rob_youngest_seqnum` is a different value — it tracks the most recently *inserted* instruction, while `doneSeqNum` tracks the most recently *committed* instruction. `doneSeqNum` is a Commit-internal signal broadcast via the `commitInfo` inter-stage bus; it is not an ROB signal. The ROB does not generate or consume `doneSeqNum`.
 | `rob_entries_changed` | MaxThreads | Per-thread pulsed signal asserted for one cycle when `count[tid]` changes (insert, retire, squash completion). Used by Commit to gate `checkEmptyROB` and broadcast free-entry counts to IEW (Section 2.10). Replaces gem5's Commit-internal `changedROBNumEntries[tid]`. |
 | `rob_clear_can_commit_ack` | 0 (not implemented) | Acknowledgment that canCommit was cleared on the requested entry. **This signal is not implemented.** Since `rob_clear_can_commit` always targets the current head entry (Section 2.6.3), Commit already knows the operation's target via `head_ptr[tid]`. Commit can verify the clear by re-reading `rob_head_ready` in the next cycle (which will show `can_commit = 0`). Omitting this signal saves 1 signal in the ROB→Commit bus and eliminates unnecessary interface complexity. This row is retained for documentation purposes only — implementations must not wire this signal. |
 
@@ -986,6 +1023,8 @@ and should be added in a future update:
 ---
 
 ## 4. ROB Entry Format
+
+> **Authoritative reference:** Section 4.0 (Unified SRAM Entry Storage Format) is the single authoritative reference for ROB entry field widths, write agents, and timing. Sections 4.1 and 4.2 are interface projections of the same physical entry from the Commit (read) and Rename (write) perspectives respectively — they use different signal names (e.g., `robhi_seqnum` vs. `robii_seqnum`) but refer to the same SRAM fields defined in Section 4.0. In case of any discrepancy, Section 4.0 takes precedence.
 
 The ROB entry is a single physical structure. Fields are written at two distinct times: **Rename insert** (allocation) and **WB→ROB update** (execution completion). Both sections 4.1 and 4.2 describe the same entry from different access perspectives (read vs write).
 
@@ -1155,7 +1194,7 @@ With `SquashCheckpointInterval = 32` and `SquashWidth = 8`: `walk_cycles = 4`.
 | `PhysRegIdWidth` | int | varies | Physical register ID width |
 | `FaultWidth` | int | varies | Fault status encoding width |
 | `WB_ROB_LOOKUP_LATENCY` | int | 0 | Latency of WB→ROB associative lookup in cycles. 0 = combinational (requires direct-index computation, approach 1, or CAM, approach 2). 1 = 1-cycle latency (allows SRAM index array, approach 3, with synchronous SRAM). When set to 1, WB→Commit same-cycle commit is not supported — Commit sees WB updates in the next cycle. When set to 0, the half-cycle access schedule (Section 2.11.2) enables same-cycle commit of completing instructions. |
-| `INSERT_FLAG_LATENCY` | int | 0 | Latency of the IEW→Rename combinational feedback path for `rob_insert_set_can_commit` / `rob_insert_set_executed` (Section 2.2). 0 = combinational feedback (same-cycle): IEW evaluates instruction type during dispatch and drives flags back to Rename within the same cycle. The critical path is: IEW instruction type decode → flag assertion → Rename insert valid assertion → ROB entry write. This path traverses three pipeline stages (IEW decode, Rename insert, ROB SRAM write) combinationally and must close within the write phase of the half-cycle access schedule (Section 2.11.2). 1 = pipelined dispatch-time update: IEW writes the flags via the WB→ROB update port in the cycle after insert, adding 1 cycle of latency for NOP commit eligibility. When set to 1, NOPs are inserted with `can_commit = 0` and `executed = 0`, and the flags are updated in the next cycle via a dispatch-time WB port access. Estimated IPC impact of `INSERT_FLAG_LATENCY = 1`: ~1% (NOPs delayed by 1 cycle for commit eligibility). For high-frequency designs (>2 GHz), `INSERT_FLAG_LATENCY = 1` should be the default. |
+| `INSERT_FLAG_LATENCY` | int | 0 | Latency of the IEW→Rename combinational feedback path for `rob_insert_set_can_commit` / `rob_insert_set_executed` (Section 2.2). 0 = combinational feedback (same-cycle): IEW evaluates instruction type during dispatch and drives flags back to Rename within the same cycle. The critical path is: IEW instruction type decode → flag assertion → Rename insert valid assertion → ROB entry write. This path traverses three pipeline stages (IEW decode, Rename insert, ROB SRAM write) combinationally and must close within the write phase of the half-cycle access schedule (Section 2.11.2). 1 = pipelined dispatch-time update: IEW writes the flags via the WB→ROB update port in the cycle after insert, adding 1 cycle of latency for NOP commit eligibility. When set to 1, NOPs are inserted with `can_commit = 0` and `executed = 0`, and the flags are updated in the next cycle via a dispatch-time WB port access (see Section 2.2 for the cycle-by-cycle protocol). **NOP commit latency impact:** When `INSERT_FLAG_LATENCY = 1`, a NOP inserted in cycle N is not commit-eligible until cycle N+1 — the 1-cycle delay is unavoidable because the flags arrive via the WB port rather than at insert time. Estimated IPC impact of `INSERT_FLAG_LATENCY = 1`: ~1% (NOPs delayed by 1 cycle for commit eligibility). For high-frequency designs (>2 GHz), `INSERT_FLAG_LATENCY = 1` should be the default. |
 | `WALK_DEST_SERIALIZATION` | int | 0 | Controls serialization of destination register arrays on the recovery walk response bus (Section 3.4). 0 = all `MaxDestRegs` destination registers are driven in parallel per walk entry (full bus width, ~1.6 Kbits/cycle sustained for `SquashWidth=8, MaxDestRegs=4`). 1 = one destination register per cycle per walk entry (serialized). When set to 1, each walk entry takes `MaxDestRegs` cycles to transmit all destination registers instead of 1 cycle, increasing walk latency by `MaxDestRegs×` but reducing bus width by ~75% (the `rob_squash_walk_arch_reg`, `rob_squash_walk_prev_phys_reg`, and `rob_squash_walk_new_phys_reg` arrays are reduced from `[SquashWidth][MaxDestRegs]` to `[SquashWidth]`). Walk latency with serialization: `MaxDestRegs × ceil(num_squashed / SquashWidth)` cycles instead of `ceil(num_squashed / SquashWidth)`. For `MaxDestRegs=4`, this is a 4× increase in walk latency. Recommended for area-constrained designs where the ~1.6 Kbits/cycle bus width is prohibitive. |
 
 ---
@@ -1299,11 +1338,11 @@ For a 256-entry ROB: ~256 × 639 bits = **~20 KiB** SRAM (baseline), or ~256 × 
 >
 > These strategies are **implementation-specific optimizations**, not requirements. An implementation may choose any subset; the baseline ~639-bit entry is functionally correct. The estimated savings assume typical parameter values (MaxDestRegs=4, MaxMiscRegs=4, PhysRegIdWidth=10, RegIdWidth=16).
 >
-> 1. **`pc` field compression (save ~56 bits/entry):** Most instructions are 4-byte aligned. Store `pc[63:2]` (62 bits) instead of the full 64-bit PC, reconstructing `pc[1:0] = 0` on read. For ISAs with variable-length instructions (e.g., x86), store a compressed PC offset from a per-thread base register, reducing width to `log2(MaxPCRange)` bits.
+> 1. **`pc` field compression (save ~56 bits/entry):** Most instructions are 4-byte aligned. Store `pc[63:2]` (62 bits) instead of the full 64-bit PC, reconstructing `pc[1:0] = 0` on read. For ISAs with variable-length instructions (e.g., x86), store a compressed PC offset from a per-thread base register, reducing width to `log2(MaxPCRange)` bits. **ISA-specific recommendations:** RISC-V: store `pc[63:2]` (62 bits), saving 2 bits/entry — all instructions are 16- or 32-bit aligned, so `pc[1:0]` can be reconstructed from the instruction length. ARM AArch64: store `pc[63:2]` (62 bits) — all A64 instructions are 4-byte aligned. x86-64: use a per-thread PC base register + 16-bit offset (total 16 + 64 = 80 bits for the base, shared across all entries, plus 16 bits/entry), saving ~48 bits/entry for typical code spans <64 KiB within a base window.
 >
-> 2. **`seqnum` field width reduction (save ~16–32 bits/entry):** The full 48–64 bit sequence number is only needed for associative lookup and squash point identification. Within the ROB, a `log2(ROBSize)`-bit local index suffices for SRAM addressing. If the seqnum-to-index mapping is maintained externally (Section 2.5, approach 3), the ROB entry can store a truncated `seqnum` (e.g., 16 bits for wrap-around detection) instead of the full width. The full `seqnum` is still carried on the `rob_head_inst` and `rob_squash_walk_*` interfaces for Commit and Rename consumption.
+> 2. **`seqnum` field width reduction (save ~16–32 bits/entry):** The full 48–64 bit sequence number is only needed for associative lookup and squash point identification. Within the ROB, a `log2(ROBSize)`-bit local index suffices for SRAM addressing. If the seqnum-to-index mapping is maintained externally (Section 2.5, approach 3), the ROB entry can store a truncated `seqnum` (e.g., 16 bits for wrap-around detection) instead of the full width. The full `seqnum` is still carried on the `rob_head_inst` and `rob_squash_walk_*` interfaces for Commit and Rename consumption. **ISA-specific recommendations:** For RISC-V and ARM with typical `ROBSize ≤ 256`, a 16-bit truncated seqnum with a per-thread wrap counter (8 bits, shared) provides sufficient range — the full 48-bit seqnum is reconstructed on the output interface by concatenating the wrap counter with the truncated value. This saves ~32 bits/entry.
 >
-> 3. **`flat_dest_reg[]` field compression (save ~32–48 bits/entry):** Architectural register IDs carry a register class (3–4 bits) and an index (5–7 bits). For ISAs with ≤32 registers per class, `RegIdWidth` can be reduced to 8–10 bits per register instead of 16 bits. A packed encoding `(class, index)` where `class` uses 3 bits and `index` uses 6 bits yields 9 bits per register, or 36 bits for `MaxDestRegs=4` (vs. 64 bits).
+> 3. **`flat_dest_reg[]` field compression (save ~32–48 bits/entry):** Architectural register IDs carry a register class (3–4 bits) and an index (5–7 bits). For ISAs with ≤32 registers per class, `RegIdWidth` can be reduced to 8–10 bits per register instead of 16 bits. A packed encoding `(class, index)` where `class` uses 3 bits and `index` uses 6 bits yields 9 bits per register, or 36 bits for `MaxDestRegs=4` (vs. 64 bits). **ISA-specific recommendations:** RISC-V: 3-bit class (Int=0, Float=1, Misc=2, Vec=3) + 5-bit index (x0–x31) = 8 bits/reg → 32 bits for 4 dests (save 32 bits/entry). ARM AArch64: 3-bit class + 5-bit index = 8 bits/reg → same savings. x86-64: 3-bit class + 6-bit index (up to 32 vector registers with AVX-512, plus headroom) = 9 bits/reg → 36 bits for 4 dests (save 28 bits/entry).
 >
 > 4. **`prev_phys_reg[]` / `phys_dest_reg[]` sharing (save ~40 bits/entry):** If `MaxDestRegs = 1` for the common case (most instructions have 1 destination), the arrays can be allocated dynamically: store 1 entry inline and use a pointer to a side SRAM for additional destinations. This reduces the common-case entry width by `3 × PhysRegIdWidth` (30 bits) at the cost of a 1-bit "has_extra_dests" flag and a side SRAM access for rare multi-dest instructions.
 >
@@ -1999,3 +2038,214 @@ The following issues were identified in the sixth-pass comprehensive reviews and
 | Kimi-1 | Kimi | Top-level spec missing signals | Already documented in Section 3 gap table — top-level spec issue |
 | Kimi-4 | Kimi | Checkpointing for large ROBs | Already documented in Section 2.8.3 and Section 5.2 |
 | Kimi-5 | Kimi | Sparse SRAM for `dest_misc_reg_val` | Already documented in Section 8 with trade-off quantification |
+
+### Seventh-Pass Review Issue Resolutions (DS, GLM, Kimi Reviews)
+
+The following issues were identified in the seventh-pass comprehensive reviews and validated against the C++ source code.
+
+#### ROB-7P-1 (MEDIUM): WB→ROB lookup hardware sharing not explicitly recommended
+
+**Issue:** The spec describes three lookup approaches (direct-index, CAM, SRAM index array) in Section 2.5 but does not explicitly state that the same lookup hardware should be shared between WB→ROB updates, `rob_find_req`, and `rob_clear_can_commit` (when the head_ptr short-circuit doesn't apply).
+
+**C++ Validation:** In gem5, `ROB::findInst()` ([rob.cc:514-523](file:///home/cp/gem5/src/cpu/o3/rob.cc#L514-L523)) does a linear scan, and WB→ROB uses shared `DynInstPtr` pointers — there is no separate lookup hardware. The hardware spec introduces associative lookup as a new mechanism; sharing it reduces area.
+
+**Validated:** Yes. Sharing the lookup hardware is a valid area optimization.
+
+**Change:** Added "Lookup hardware sharing" note to Section 2.5 recommending that the same associative lookup hardware be shared between all three seqnum-to-slot resolution operations, with justification that they never occur simultaneously in the same half-cycle.
+
+#### ROB-7P-2 (MEDIUM): Dynamic policy `rob_is_full` does not account for arbitration-induced stalls
+
+**Issue:** Under the Dynamic policy, a thread may be unable to insert even when `rob_is_full[tid] = 0` because the round-robin arbitration favors another thread. The spec does not clarify this distinction.
+
+**C++ Validation:** In gem5, `ROB::isFull(tid)` ([rob.hh:191](file:///home/cp/gem5/src/cpu/o3/rob.hh#L191)) checks `threadEntries[tid] == numEntries` — a pure capacity check. There is no arbitration concept in the software model. The hardware spec's round-robin arbitration (Section 2.9.1) introduces a new stall mechanism not reflected in `rob_is_full`.
+
+**Validated:** Yes. The distinction between capacity stall and arbitration-induced stall should be explicit.
+
+**Change:** Added "`rob_is_full` vs. arbitration-induced stall under Dynamic policy" note to Section 2.9.1 clarifying that `rob_is_full` reflects capacity only, and that arbitration-induced stalls are transient.
+
+#### ROB-7P-3 (MEDIUM): `INSERT_FLAG_LATENCY = 1` protocol not fully specified
+
+**Issue:** The spec mentions the `INSERT_FLAG_LATENCY = 1` fallback but does not provide a concrete cycle-by-cycle protocol showing how IEW, Rename, and ROB interact when the combinational feedback path is pipelined.
+
+**C++ Validation:** In gem5, `setCanCommit()` and `setExecuted()` are called during IEW dispatch ([iew.cc:991+](file:///home/cp/gem5/src/cpu/o3/iew.cc#L991)) on the shared `DynInstPtr` — there is no pipelining concept. The hardware spec needs an explicit protocol for the pipelined fallback.
+
+**Validated:** Yes. A concrete protocol is needed for implementers.
+
+**Change:** Added "`INSERT_FLAG_LATENCY = 1` pipelined fallback protocol" note to Section 2.2 with a cycle-by-cycle table (Cycle N: insert with flags=0; Cycle N+1: IEW drives flags via WB port) and key implications including NOP commit delay, WB port bandwidth consumption, and non-stall of Rename.
+
+#### ROB-7P-4 (MEDIUM): NOP commit delay under `INSERT_FLAG_LATENCY = 1` not explicitly quantified
+
+**Issue:** The spec mentions that `INSERT_FLAG_LATENCY = 1` adds "1 cycle of latency for NOP commit eligibility" but does not explicitly state that a NOP inserted in cycle N cannot be committed until cycle N+1.
+
+**C++ Validation:** In gem5, NOPs call `setExecuted()` and `setCanCommit()` at dispatch time ([iew.cc:1050-1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1056)) and are immediately commit-eligible. The hardware pipelined fallback introduces a 1-cycle delay.
+
+**Validated:** Yes. The explicit NOP delay should be stated.
+
+**Change:** Added "NOP commit latency impact" bold note to the `INSERT_FLAG_LATENCY` parameter description in Section 6, and included the NOP delay as a key implication in the Section 2.2 pipelined fallback protocol.
+
+#### ROB-7P-5 (MEDIUM): `youngest_seqnum` vs. `doneSeqNum` distinction not documented
+
+**Issue:** The spec defines `rob_youngest_seqnum` for squash validation but does not clarify its relationship to `doneSeqNum`, which is used for store writeback initiation. A reader might conflate the two.
+
+**C++ Validation:** In gem5, `youngestSeqNum[tid]` is updated on insert ([commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)) and used for squash validation ([commit.cc:788](file:///home/cp/gem5/src/cpu/o3/commit.cc#L788)). `doneSeqNum` is set to `head_inst->seqNum` at commit time ([commit.cc:1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013)) and broadcast to IEW for `commitStores()`/`commitLoads()` ([iew.cc:1494-1496](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494-L1496)). These are different values with different purposes.
+
+**Validated:** Yes. The distinction should be documented to prevent confusion.
+
+**Change:** Added "`rob_youngest_seqnum` vs. `doneSeqNum`" note to Section 3.6 clarifying that they track different values (most recently inserted vs. most recently committed) and that `doneSeqNum` is a Commit-internal signal not generated by the ROB.
+
+#### ROB-7P-6 (MEDIUM): Dynamic policy does not explicitly state that no per-thread boundary check is needed
+
+**Issue:** The spec states that Dynamic policy entries are interleaved in the shared SRAM but does not explicitly confirm that only the global capacity check (`sum(count[tid']) ≤ ROBSize`) is needed — no per-thread head/tail boundary check is required.
+
+**C++ Validation:** In gem5, `numFreeEntries()` returns `numEntries - numInstsInROB` (global, [rob.cc:288-291](file:///home/cp/gem5/src/cpu/o3/rob.cc#L288-L291)). The global capacity invariant ensures correctness — no per-thread boundary check exists or is needed.
+
+**Validated:** Yes. An explicit statement would help implementers.
+
+**Change:** Added "No per-thread boundary check needed under Dynamic policy" note to Section 2.9.1 explicitly stating that the global capacity invariant is sufficient and no per-thread head/tail boundary check is needed.
+
+#### ROB-7P-7 (LOW): Entry format triple description lacks prominent authoritative reference note
+
+**Issue:** Sections 4.0, 4.1, and 4.2 describe the same entry from different perspectives. While cross-reference notes exist in Sections 4.1 and 4.2, Section 4 lacks a prominent note at the top stating that Section 4.0 is the single authoritative reference.
+
+**C++ Validation:** N/A — documentation structure issue.
+
+**Validated:** Yes. A prominent note would prevent confusion.
+
+**Change:** Added "Authoritative reference" note at the top of Section 4 stating that Section 4.0 is the single authoritative reference, with Sections 4.1 and 4.2 being interface projections.
+
+#### ROB-7P-8 (LOW): Recovery walk bus `flat_dest_reg` compression not discussed
+
+**Issue:** The recovery walk response bus carries ~1.6 Kbits/cycle. The `rob_squash_walk_arch_reg` signal group (512 bits) accounts for ~32% of the total. A compressed encoding for `flat_dest_reg` could reduce bus width without increasing latency.
+
+**C++ Validation:** N/A — hardware bus width optimization. The C++ code has no bus width concept.
+
+**Validated:** Yes. A compression note would help area-constrained implementations.
+
+**Change:** Added "`flat_dest_reg` compression for recovery walk bus" note to Section 3.4 describing the compressed encoding approach (9–10 bits per register instead of 16 bits) with estimated savings (~12–14% total bus reduction).
+
+#### ROB-7P-9 (LOW): Squash walk cross-reference between Sections 2.7 and 2.8
+
+**Issue:** The squash invalidation walk (Section 2.7) and recovery walk (Section 2.8) are described in separate sections. A cross-reference linking the two would help readers navigate the parallel operations.
+
+**C++ Validation:** N/A — documentation structure issue.
+
+**Validated:** Yes. Cross-references would improve navigability.
+
+**Change:** Added "Cross-reference" note after the two-operation description in Section 2.7, linking to the detailed subsections for both walks and the ordering protocol.
+
+#### ROB-7P-10 (LOW): `freeingInProgress` drain protocol not cross-referenced
+
+**Issue:** Section 2.8.3 mentions `freeingInProgress` and references the FreeList block spec for the three-phase protocol, but does not cross-reference the Commit block spec's drain logic.
+
+**C++ Validation:** In gem5, `freeList->addReg()` is called during `Rename::doSquash()` and the drain is managed by Commit. The hardware spec's three-phase protocol is documented in the FreeList block spec.
+
+**Validated:** Yes. A brief cross-reference would help.
+
+**Change:** Added "Cross-reference to Commit block spec drain protocol" note to Section 2.8.3 summarizing the three-phase protocol and clarifying that the ROB's responsibility ends at populating the buffer.
+
+#### ROB-7P-11 (LOW): ROB entry lifecycle not explicitly documented
+
+**Issue:** The spec describes individual operations (insert, WB update, commit) but does not provide a consolidated view of an instruction's progression through the ROB from insert to retire.
+
+**C++ Validation:** In gem5, `insertInst()` → `setExecuted()`/`setCanCommit()` → `retireHead()` traces the lifecycle. The hardware spec has the same progression but it is spread across multiple sections.
+
+**Validated:** Yes. A lifecycle summary would complement the existing timing tables.
+
+**Change:** Added "ROB entry lifecycle" table to the "ROB at a Glance" section (beginning of Section 2) showing the three stages (Insert → WB update → Commit) with entry state and pointer movements, plus alternative paths for NOPs, non-speculative instructions, and squashed entries.
+
+#### Issues from seventh-pass reviews not requiring block spec changes
+
+| Issue | Source | Description | Resolution |
+|-------|--------|-------------|------------|
+| DS-R-C1 | DS | 10 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
+| DS-R-C2 | DS | `rob_is_full` width mismatch with top-level spec | Already resolved (MM-10.10) — block spec is authoritative |
+| DS-R-M1 | DS | `can_commit` naming collision | Already addressed with ⚠️ warning callout in Section 2.4 |
+| DS-R-M2 | DS | `rob_clear_can_commit_ack` in signal table | Already addressed (ROB-DS-9) — width "0 (not implemented)" |
+| GLM-R-M4 | GLM | Squash walk description duplication | The duplication is intentional — Section 2.7 covers invalidation, Section 2.8 covers recovery; cross-reference added (ROB-7P-9) |
+| GLM-R-I1 | GLM | `seqnum`/`pc` compression not prescriptive | Already documented as implementation-specific optimizations in Section 8 — appropriate level of specification |
+| Kimi-C1 | Kimi | Update top-level spec interface tables | Top-level spec issue — not a block spec change |
+| Kimi-C2 | Kimi | Resolve `rob_is_full` width mismatch | Already resolved — block spec is authoritative |
+| Kimi-M6 | Kimi | Consolidate `rob_clear_can_commit_ack` | Already addressed (ROB-DS-9) |
+
+### Eighth-Pass Review Issue Resolutions (DS, GLM, Kimi Reviews)
+
+The following issues were identified in the eighth-pass comprehensive reviews and validated against the C++ source code.
+
+#### ROB-8P-1 (MINOR): `count` register power-on initialization not explicit
+
+**Issue:** Section 2.1 documents reset behavior but does not explicitly state that `count[tid]` must be initialized to 0 on power-on reset and thread takeover. The phrase "are cleared" is ambiguous — a hardware implementer might assume the count register is undefined on power-on.
+
+**C++ Validation:** In gem5, `resetState()` explicitly sets `threadEntries[tid] = 0` ([rob.cc:108](file:///home/cp/gem5/src/cpu/o3/rob.cc#L108)) and `numInstsInROB = 0` ([rob.cc:113](file:///home/cp/gem5/src/cpu/o3/rob.cc#L113)). The hardware `count[tid]` register must be similarly initialized to 0 by the reset logic.
+
+**Validated:** Yes. The `count` register must be explicitly initialized to 0 on power-on reset.
+
+**Change:** Updated Section 2.1 reset behavior note to explicitly state "cleared (set to 0)" and added a sentence emphasizing that `count[tid] ← 0` on power-on reset ensures the empty-buffer state is correctly established.
+
+#### ROB-8P-2 (MINOR): Invalidation walk field modifications not explicitly enumerated
+
+**Issue:** Section 2.7 states that the invalidation walk "modifies ROB entry status fields (`status ← Squashed`, `can_commit ← true`)" and "preserves the register mapping fields." However, it does not explicitly enumerate ALL fields that are preserved, leaving open the question of whether other fields (e.g., `executed`, `fault`, `pc`) might also be modified.
+
+**C++ Validation:** In gem5, `doSquash()` calls only `setSquashed()` and `setCanCommit()` on each entry ([rob.cc:343-345](file:///home/cp/gem5/src/cpu/o3/rob.cc#L343-L345)). No other `DynInst` fields are modified during the squash walk. The hardware invalidation walk must similarly modify only `status` and `can_commit`.
+
+**Validated:** Yes. An explicit enumeration of preserved fields prevents implementer confusion.
+
+**Change:** Updated Section 2.7 invalidation walk description to explicitly state that ONLY `status` and `can_commit` are modified, with a complete list of all preserved fields and a C++ source reference confirming this.
+
+#### ROB-8P-3 (MINOR): Rename→Commit RAW hazard resolution for NOPs not explicit about write/read phase
+
+**Issue:** Section 2.11.1 states that for NOPs inserted with `can_commit = executed = 1`, "the two-phase access (insert in first half-cycle, read in second) resolves the hazard." However, it does not explicitly state that the NOP's `can_commit` flag is written in the write phase and read in the read phase of the same cycle.
+
+**C++ Validation:** In gem5, NOPs call `setCanCommit()` at dispatch time ([iew.cc:1050-1056](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1056)) on the shared `DynInstPtr`, which is immediately visible. In hardware, the two-phase access schedule ensures the same-cycle visibility: the write occurs in the first half-cycle (Rename insert) and the read occurs in the second half-cycle (Commit head read).
+
+**Validated:** Yes. The explicit write-phase/read-phase timing should be stated for clarity.
+
+**Change:** Updated Section 2.11.1 Rename→Commit RAW hazard resolution to explicitly state that the NOP's `can_commit` flag is written in the write phase (Rename insert) and read in the read phase (Commit head read) of the same cycle.
+
+#### ROB-8P-4 (MINOR): Recovery walk bus `flat_dest_reg` compression not recommended strongly enough
+
+**Issue:** Section 3.4 describes `flat_dest_reg` compression as "an implementation-specific optimization" but does not recommend it for area-constrained designs. Given the ~1.6 Kbits/cycle bus width, the compression should be recommended as a default for area-constrained implementations.
+
+**C++ Validation:** N/A — hardware bus width optimization. The C++ code has no bus width concept.
+
+**Validated:** Yes. The compression saves ~12–14% of total bus width with no latency penalty and should be recommended for area-constrained designs.
+
+**Change:** Updated Section 3.4 `flat_dest_reg` compression note to state "This compression is recommended for area-constrained designs" with explicit rationale (reduces wiring area with no latency penalty).
+
+#### ROB-8P-5 (MINOR): Entry width optimization strategies lack ISA-specific recommendations
+
+**Issue:** Section 8 lists four entry width minimization strategies but does not provide concrete ISA-specific encoding recommendations. Implementers targeting RISC-V, ARM, or x86 would benefit from specific guidance.
+
+**C++ Validation:** N/A — hardware implementation optimization. The C++ code uses full-width fields.
+
+**Validated:** Yes. ISA-specific recommendations would help implementers make concrete design decisions.
+
+**Change:** Added ISA-specific recommendations to strategies 1 (pc compression), 2 (seqnum reduction), and 3 (flat_dest_reg compression) in Section 8, covering RISC-V, ARM AArch64, and x86-64 with concrete bit-width savings per ISA.
+
+#### Issues from eighth-pass reviews not requiring block spec changes
+
+| Issue | Source | Description | Resolution |
+|-------|--------|-------------|------------|
+| DS-R-C1 | DS | 10 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
+| DS-R-C2 | DS | `rob_is_full` width mismatch with top-level spec | Already resolved (MM-10.10) — block spec is authoritative |
+| DS-R-M1 | DS | `can_commit` naming collision between per-entry field and global signal | Already addressed with ⚠️ warning callout in Section 2.4 — renaming deferred |
+| DS-R-M2 | DS | `rob_clear_can_commit_ack` in signal table | Already addressed (ROB-DS-9) — width "0 (not implemented)" |
+| DS-R-M3 | DS | Entry format triple description could be more hierarchical | Already addressed (ROB-7P-7) — authoritative reference note at Section 4 top |
+| DS-R-M5 | DS | WB→ROB lookup hardware sharing is implicit | Already addressed (ROB-7P-1) — sharing note in Section 2.5 |
+| DS-R-M6 | DS | Dynamic policy arbitration's interaction with `rob_is_full` | Already addressed (ROB-7P-2) — arbitration-induced stall note |
+| DS-R-M7 | DS | `INSERT_FLAG_LATENCY` impact on NOP commit latency | Already addressed (ROB-7P-4) — NOP delay note |
+| DS-R-S3 | DS | Squash walk priority inversion concern | Already addressed in Section 2.11.0 note |
+| DS-R-S5 | DS | `rob_entries_changed` as pulse signal | Already addressed with capture requirement in Section 2.10 |
+| GLM-R-C1 | GLM | 10 signals missing from top-level spec interface tables | Same as DS-R-C1 — top-level spec issue |
+| GLM-R-S1 | GLM | `rob_is_full` width mismatch | Same as DS-R-C2 — already resolved |
+| GLM-R-M1 | GLM | `can_commit` naming collision | Same as DS-R-M1 — already addressed |
+| GLM-R-M2 | GLM | `rob_clear_can_commit_ack` in signal table | Same as DS-R-M2 — already addressed |
+| GLM-R-M3 | GLM | Entry format triple description | Same as DS-R-M3 — already addressed |
+| GLM-R-M4 | GLM | Squash walk description duplication | Intentional — cross-reference added (ROB-7P-9) |
+| Kimi-C1 | Kimi | Update top-level spec interface tables | Top-level spec issue |
+| Kimi-C2 | Kimi | Resolve `rob_is_full` width mismatch | Already resolved — block spec is authoritative |
+| Kimi-S3 | Kimi | `INSERT_FLAG_LATENCY=1` protocol diagram | Already addressed (ROB-7P-3) — cycle-by-cycle table |
+| Kimi-S4 | Kimi | `youngest_seqnum` vs. `doneSeqNum` | Already addressed (ROB-7P-5) — distinction note |
+| Kimi-S5 | Kimi | Dynamic policy no per-thread boundary check | Already addressed (ROB-7P-6) — explicit note |
+| Kimi-M6 | Kimi | Consolidate `rob_clear_can_commit_ack` | Already addressed (ROB-DS-9) |
+| Kimi-M7 | Kimi | ROB entry lifetime diagram | Already addressed (ROB-7P-11) — lifecycle table |
+| Kimi-M8 | Kimi | `freeingInProgress` drain protocol cross-reference | Already addressed (ROB-7P-10) |

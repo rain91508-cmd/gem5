@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -32,7 +18,7 @@ class DCachePortStatus:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DCachePortStatus":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DCachePortStatus':
         return cls(
             dcache_load_ports_free=d.get("dcache_load_ports_free", 0),
             dcache_store_ports_free=d.get("dcache_store_ports_free", 0),

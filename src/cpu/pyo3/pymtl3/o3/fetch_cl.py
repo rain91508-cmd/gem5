@@ -29,9 +29,7 @@ class FetchCL(Component):
         def icache_resp_rdy():
             return True
 
-        s.icache_resp = CalleeIfcCL(
-            method=icache_resp_method, rdy=icache_resp_rdy
-        )
+        s.icache_resp = CalleeIfcCL(method=icache_resp_method, rdy=icache_resp_rdy)
 
         def itlb_resp_method(req):
             pass
@@ -47,9 +45,7 @@ class FetchCL(Component):
         def backward_ctrl_rdy():
             return True
 
-        s.backward_ctrl = CalleeIfcCL(
-            method=backward_ctrl_method, rdy=backward_ctrl_rdy
-        )
+        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
 
         s.fetch_to_decode = CallerIfcCL(Type=None)
         s.icache_req = CallerIfcCL(Type=None)

@@ -21,9 +21,7 @@ class FTQCL(Component):
         def bac_to_ftq_rdy():
             return True
 
-        s.bac_to_ftq = CalleeIfcCL(
-            method=bac_to_ftq_method, rdy=bac_to_ftq_rdy
-        )
+        s.bac_to_ftq = CalleeIfcCL(method=bac_to_ftq_method, rdy=bac_to_ftq_rdy)
 
         s.ftq_to_fetch = CallerIfcCL(Type=None)
         s.ftq_full = CallerIfcCL(Type=None)

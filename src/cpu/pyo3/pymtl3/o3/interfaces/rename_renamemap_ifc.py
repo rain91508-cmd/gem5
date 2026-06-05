@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -42,23 +28,15 @@ class RenameRenameMapReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RenameRenameMapReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'RenameRenameMapReq':
         return cls(
             rmap_rename_req_valid=d.get("rmap_rename_req_valid", False),
-            rmap_rename_arch_reg=RegId.from_dict(
-                d.get("rmap_rename_arch_reg", RegId().to_dict())
-            ),
+            rmap_rename_arch_reg=RegId.from_dict(d.get("rmap_rename_arch_reg", RegId().to_dict())),
             rmap_lookup_req_valid=d.get("rmap_lookup_req_valid", False),
-            rmap_lookup_arch_reg=RegId.from_dict(
-                d.get("rmap_lookup_arch_reg", RegId().to_dict())
-            ),
+            rmap_lookup_arch_reg=RegId.from_dict(d.get("rmap_lookup_arch_reg", RegId().to_dict())),
             rmap_set_req_valid=d.get("rmap_set_req_valid", False),
-            rmap_set_arch_reg=RegId.from_dict(
-                d.get("rmap_set_arch_reg", RegId().to_dict())
-            ),
-            rmap_set_phys_reg=PhysRegId.from_dict(
-                d.get("rmap_set_phys_reg", PhysRegId().to_dict())
-            ),
+            rmap_set_arch_reg=RegId.from_dict(d.get("rmap_set_arch_reg", RegId().to_dict())),
+            rmap_set_phys_reg=PhysRegId.from_dict(d.get("rmap_set_phys_reg", PhysRegId().to_dict())),
         )
 
 
@@ -84,18 +62,12 @@ class RenameRenameMapResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RenameRenameMapResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'RenameRenameMapResp':
         return cls(
             rmap_rename_resp_valid=d.get("rmap_rename_resp_valid", False),
-            rmap_rename_new_phys_reg=PhysRegId.from_dict(
-                d.get("rmap_rename_new_phys_reg", PhysRegId().to_dict())
-            ),
-            rmap_rename_prev_phys_reg=PhysRegId.from_dict(
-                d.get("rmap_rename_prev_phys_reg", PhysRegId().to_dict())
-            ),
+            rmap_rename_new_phys_reg=PhysRegId.from_dict(d.get("rmap_rename_new_phys_reg", PhysRegId().to_dict())),
+            rmap_rename_prev_phys_reg=PhysRegId.from_dict(d.get("rmap_rename_prev_phys_reg", PhysRegId().to_dict())),
             rmap_lookup_resp_valid=d.get("rmap_lookup_resp_valid", False),
-            rmap_lookup_phys_reg=PhysRegId.from_dict(
-                d.get("rmap_lookup_phys_reg", PhysRegId().to_dict())
-            ),
+            rmap_lookup_phys_reg=PhysRegId.from_dict(d.get("rmap_lookup_phys_reg", PhysRegId().to_dict())),
             rmap_set_resp_done=d.get("rmap_set_resp_done", False),
         )

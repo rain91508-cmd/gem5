@@ -37,9 +37,7 @@ class CommitCL(Component):
         def backward_ctrl_in_rdy():
             return True
 
-        s.backward_ctrl_in = CalleeIfcCL(
-            method=backward_ctrl_in_method, rdy=backward_ctrl_in_rdy
-        )
+        s.backward_ctrl_in = CalleeIfcCL(method=backward_ctrl_in_method, rdy=backward_ctrl_in_rdy)
 
         s.rob_req = CallerIfcCL(Type=None)
         s.cmt_rmap_req = CallerIfcCL(Type=None)

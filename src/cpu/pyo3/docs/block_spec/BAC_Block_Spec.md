@@ -93,6 +93,25 @@ The following definitions disambiguate each usage:
 
 ## 2. Detailed Functionality
 
+> **Mode applicability summary:** The following table indicates which
+> subsections apply to each frontend mode. Sections marked "Both" contain
+> mode-specific branches within them.
+>
+> | Section | Decoupled | Coupled | Notes |
+> |---------|-----------|---------|-------|
+> | 2.1 `tick()` | ✓ | ✓ | Different dispatch paths |
+> | 2.2 `checkSignalsAndUpdate` | ✓ | — | Coupled uses `checkAndUpdateBPUSignals()` (Section 2.11) |
+> | 2.3 `generateFetchTargets` | ✓ | — | FTQ unused in coupled mode |
+> | 2.4 `predict` | ✓ | — | Coupled uses `bpu->predict()` inline (Section 2.6) |
+> | 2.4.1 Two-Phase RAS Access | ✓ | — | Coupled has branch type from pre-decode |
+> | 2.5 `updatePreDecode` | ✓ | — | Coupled mode: no FTQ to reconcile |
+> | 2.6 `updatePC` | ✓ | ✓ | Different prediction paths |
+> | 2.7 Squash Handling | ✓ | — | Coupled: only `bpu->squash()`/`bpu->update()` |
+> | 2.8 Thread Status | ✓ | — | Coupled: always `Idle` |
+> | 2.9 Stall Sources | ✓ | — | Coupled: no FTQ back-pressure |
+> | 2.10 `clearStates` | ✓ | — | Coupled: no FTQ to reset |
+> | 2.11 Coupled-Mode BPU Signals | — | ✓ | Dedicated section |
+
 ### 2.1 Per-Cycle Tick Behavior (`tick()`)
 
 The top-level `tick()` function ([bac.cc:503-551](file:///home/cp/gem5/src/cpu/o3/bac.cc#L503-L551))
@@ -611,7 +630,9 @@ updatePC(inst, fetch_pc, ft):
     if decoupledFrontEnd:
         // Check if instruction is the exit of the current fetch target,
         // or if the FTQ became invalid (e.g., due to an external squash).
-        if (ft->isExitInst(pc) && (!inst->isMicroop() || inst->isLastMicroop()))
+        // Note: isExitInst uses the instruction's PC address
+        // (inst->pcState().instAddr()), not the fetch_pc variable.
+        if (ft->isExitInst(inst->pcState().instAddr()) && (!inst->isMicroop() || inst->isLastMicroop()))
             || !ftq->isReady(tid):
             ft = nullptr      // Signal to Fetch: get next FT from FTQ
 
@@ -1394,7 +1415,10 @@ storage).
 > **`actuallyTaken` write-back:** The `actuallyTaken` field is not known at
 > FTQ insertion time (prediction occurs before branch resolution). It must be
 > written back into the FTQ metadata when Commit broadcasts the resolved
-> branch outcome via `bc_branch_taken`. The FTQ metadata SRAM must support a
+> branch outcome via `bc_branch_taken`. **The write-back is performed by BAC**
+> — BAC receives the backward bus signal from Commit, identifies the matching
+> FTQ entry by `bc_done_seqnum`, and writes the `actuallyTaken` value into
+> the FTQ metadata SRAM. The FTQ metadata SRAM must support a
 > single-field write port for this update, or the field can be stored in a
 > separate small SRAM indexed by FTQ entry position.
 >
@@ -1718,7 +1742,7 @@ for code organization reasons (see Section 7.2).
 | `updatepc_inst_is_last_microop` | 1 | Fetch → BAC | Microop is the last in its macroop | Combinational |
 | `updatepc_inst_seqnum` | SeqNumWidth | Fetch → BAC | Instruction sequence number | Combinational |
 | `updatepc_inst_branch_type` | BranchTypeWidth | Fetch → BAC | Branch type from pre-decode (valid when `is_control=1`) | Combinational |
-| `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size). **Redundant with decomposed flags** — in hardware, the decomposed signals `updatepc_inst_branch_type`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, and `updatepc_inst_size` together carry the same information. The C++ code passes the full `StaticInstPtr` which is used for `isControl()`, `isMicroop()`, `isLastMicroop()`, `advancePC()`, and branch type determination. Hardware implementations should omit this signal and use the decomposed flags instead. | Combinational |
+| `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size). **OMIT IN HARDWARE** — the decomposed signals `updatepc_inst_branch_type`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, and `updatepc_inst_size` together carry the same information. The C++ code passes the full `StaticInstPtr` which is used for `isControl()`, `isMicroop()`, `isLastMicroop()`, `advancePC()`, and branch type determination. Hardware implementations must use the decomposed flags instead; the monolithic `StaticInstPtr` cannot be represented in hardware. | Combinational |
 | `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction size in bytes (for `advancePC`) | Combinational |
 | `updatepc_fetch_pc` | PCStateWidth | Fetch ↔ BAC | Current fetch PC (in); updated next PC (out) | Combinational (in/out) |
 | `updatepc_ft_ptr` | FTQEntryPtrWidth | Fetch → BAC | Current fetch target pointer (decoupled mode). `0` = no active FT (coupled mode). | Combinational |
@@ -2171,6 +2195,14 @@ Cycle N+1: FTQ entry visible to Fetch (registered output from bac_to_ftq pipelin
 | Coupled, non-branch (`updatePC`) | `isControl` → `advancePC` → `setPredTarg` | 25–50 | Trivial | None needed |
 | Decoupled, `updatePC` (non-critical) | `isControl` → FTQ metadata read → `setPredTarg` → FTQ exit check | 35–70 | FTQ metadata comparison | None needed |
 
+> **Cross-reference:** The coupled-mode `updatePC()` timing budget
+> (405–600 ps for the branch path) is documented in detail in Section 2.6,
+> including the per-stage decomposition. The decoupled-mode `updatePC()`
+> timing (35–70 ps) is also detailed there. The coupled-mode branch path
+> is a key timing concern because it places the BPU prediction directly on
+> Fetch's combinational critical path — this is a primary motivation for
+> the decoupled frontend architecture.
+
 ### 5.3 Squash Redirect Latency
 
 | Source | Detection Latency | BAC Response Latency | Total Redirect Latency |
@@ -2237,6 +2269,9 @@ do not modify the global history).
 | `TargetProviderWidth` | Width of target provider encoding. 2 bits for 4 providers (NoTarget, BTB, RAS, Indirect). | 2 | `BranchPredictor.py` |
 | `SquashTypeWidth` | Width of squash type encoding. 1 bit (0=Simple, 1=Corrective). | 1 | N/A |
 | `InstSizeWidth` | Width of instruction size field in BTB compact descriptor. | 8 | N/A |
+| `StaticInstWidth` | Width of a compact static instruction descriptor encoding (branch type, call/return/uncond flags, instruction size, microop flags). Used only for the `bpu_predict_inst` and `updatepc_inst_static_inst` signals. In hardware, this is replaced by the decomposed flag signals (see Section 3.4.4 for BTB compact descriptor and Section 3.7 for `updatePC` request signals). Defined in the parent spec (Section 5.5). | Variable (see parent spec) | Parent spec Section 5.5 |
+| `BranchInfoWidth` | Width of branch mispredict instruction metadata carried on the backward bus (`bc_mispredict_inst`). Encodes sufficient information to identify the mispredicted branch (PC, branch type, etc.). Defined in the parent spec (Section 3.2.1). | Variable (see parent spec) | Parent spec Section 3.2.1 |
+| `SquashInfoWidth` | Width of squash-causing instruction metadata carried on the backward bus (`bc_squash_inst`). BAC does not directly consume this signal. Defined in the parent spec (Section 3.2.1). | Variable (see parent spec) | Parent spec Section 3.2.1 |
 | `requiresBTBHit` | Requires BTB hit for RAS and indirect predictor operations. When `true` (decoupled mode), the BPU only accesses RAS/indirect predictor after BTB confirms branch type. When `false` (coupled mode with pre-decode), branch type is available from pre-decode. **This is a BPredUnit parameter** (`BranchPredictor.py:requiresBTBHit`, default=`false`), not a BAC-internal parameter. BAC's behavior is affected by this parameter because it determines whether the RAS access is serial (after BTB hit) or parallel (with direction predictor). | `true` (decoupled), `false` (coupled) | `params.requiresBTBHit` |
 | `updateBTBAtSquash` | Update the BTB at squash time instead of commit. Updates the BTB earlier to avoid misses on subsequent branches, but may pollute the BTB with wrong-path entries. | `true` | `params.updateBTBAtSquash` |
 | `instShiftAmt` | Number of bits to shift the PC by for predictor indexing. For fixed-size ISAs (Arm, RISC-V), the lower bits are always zero and add no entropy; set to 2 for 4-byte instructions. For variable-size ISAs (x86), set to 0. | ISA-dependent (0–2) | `params.instShiftAmt` |
@@ -2247,6 +2282,15 @@ do not modify the global history).
 > - `fetchTargetWidth >= fetchBufferSize` (when decoupled mode enabled)
 > - `numThreads <= 1` (when decoupled mode enabled — multi-thread decoupled
 >   is untested in gem5)
+> - `fetchTargetWidth` must be a multiple of `minInstSize`. This is an
+>   implicit design constraint: the BTB scan loop increments by `minInstSize`
+>   and the width boundary check uses `(search_addr - start_addr) >=
+>   fetchTargetWidth` ([bac.cc:653](file:///home/cp/gem5/src/cpu/o3/bac.cc#L653)).
+>   If `fetchTargetWidth` is not a multiple of `minInstSize`, the last
+>   address before the width boundary may be skipped or the scan may
+>   overshoot, producing incorrect fetch target boundaries. For fixed-length
+>   ISAs with `minInstSize=4`, valid `fetchTargetWidth` values are 4, 8, 12,
+>   16, 20, 24, 28, 32, etc.
 
 ---
 
@@ -2336,6 +2380,14 @@ performance monitoring and should be implemented as programmable PMU events:
 | `bac_type_mismatch` | `typeMissmatch` | Branch type mismatch rate — indicates BTB metadata staleness |
 | `bac_ftq_full_cycles` | `status[FTQFull]` | Cycles stalled on FTQ back-pressure — indicates FTQ depth sufficiency |
 | `bac_ftq_locked_cycles` | `status[FTQLocked]` | Cycles in FTQLocked state — indicates complex instruction frequency |
+
+> **Implementation priority:** These PMU events are **optional for first
+> silicon** and can be added in later revisions via scan-chain taps or
+> programmable counter resources. The critical-path and area-sensitive
+> logic (BTB scan, prediction, FTQ write) should be validated first;
+> performance counters can be retrofitted without affecting functional
+> correctness. A minimal implementation may include only `bac_mispredict`
+> and `bac_ftq_full_cycles` as the most actionable metrics.
 
 ### 7.6 Decoupled Frontend Multi-Thread Limitation
 

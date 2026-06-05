@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -46,7 +32,7 @@ class DynInstLSQInsert:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstLSQInsert":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstLSQInsert':
         return cls(
             lsqii_seqnum=d.get("lsqii_seqnum", 0),
             lsqii_tid=d.get("lsqii_tid", 0),
@@ -92,7 +78,7 @@ class DynInstLSQExecute:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstLSQExecute":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstLSQExecute':
         return cls(
             lsqei_seqnum=d.get("lsqei_seqnum", 0),
             lsqei_tid=d.get("lsqei_tid", 0),
@@ -113,20 +99,14 @@ class IEWToLSQReq:
     """IEW → LSQ request (Section 3.3.8)"""
 
     lsq_insert_load_valid: bool = False
-    lsq_insert_load_inst: DynInstLSQInsert = field(
-        default_factory=DynInstLSQInsert
-    )
+    lsq_insert_load_inst: DynInstLSQInsert = field(default_factory=DynInstLSQInsert)
     lsq_insert_store_valid: bool = False
-    lsq_insert_store_inst: DynInstLSQInsert = field(
-        default_factory=DynInstLSQInsert
-    )
+    lsq_insert_store_inst: DynInstLSQInsert = field(default_factory=DynInstLSQInsert)
     lsq_insert_is_atomic: bool = False
     lsq_insert_is_store_cond: bool = False
     lsq_execute_req_valid: bool = False
     lsq_execute_is_load: bool = False
-    lsq_execute_inst: DynInstLSQExecute = field(
-        default_factory=DynInstLSQExecute
-    )
+    lsq_execute_inst: DynInstLSQExecute = field(default_factory=DynInstLSQExecute)
     lsq_commit_load_seqnum: int = 0
     lsq_commit_store_seqnum: int = 0
     lsq_writeback_req: bool = False
@@ -148,23 +128,17 @@ class IEWToLSQReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IEWToLSQReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'IEWToLSQReq':
         return cls(
             lsq_insert_load_valid=d.get("lsq_insert_load_valid", False),
-            lsq_insert_load_inst=DynInstLSQInsert.from_dict(
-                d.get("lsq_insert_load_inst", DynInstLSQInsert().to_dict())
-            ),
+            lsq_insert_load_inst=DynInstLSQInsert.from_dict(d.get("lsq_insert_load_inst", DynInstLSQInsert().to_dict())),
             lsq_insert_store_valid=d.get("lsq_insert_store_valid", False),
-            lsq_insert_store_inst=DynInstLSQInsert.from_dict(
-                d.get("lsq_insert_store_inst", DynInstLSQInsert().to_dict())
-            ),
+            lsq_insert_store_inst=DynInstLSQInsert.from_dict(d.get("lsq_insert_store_inst", DynInstLSQInsert().to_dict())),
             lsq_insert_is_atomic=d.get("lsq_insert_is_atomic", False),
             lsq_insert_is_store_cond=d.get("lsq_insert_is_store_cond", False),
             lsq_execute_req_valid=d.get("lsq_execute_req_valid", False),
             lsq_execute_is_load=d.get("lsq_execute_is_load", False),
-            lsq_execute_inst=DynInstLSQExecute.from_dict(
-                d.get("lsq_execute_inst", DynInstLSQExecute().to_dict())
-            ),
+            lsq_execute_inst=DynInstLSQExecute.from_dict(d.get("lsq_execute_inst", DynInstLSQExecute().to_dict())),
             lsq_commit_load_seqnum=d.get("lsq_commit_load_seqnum", 0),
             lsq_commit_store_seqnum=d.get("lsq_commit_store_seqnum", 0),
             lsq_writeback_req=d.get("lsq_writeback_req", False),
@@ -204,33 +178,27 @@ class LSQToIEWResp:
             "lsq_store_violation": bool(self.lsq_store_violation),
             "lsq_forwarding_data": _u64(self.lsq_forwarding_data),
             "lsq_forwarding_valid": bool(self.lsq_forwarding_valid),
-            "lsq_writeback_req_to_dcache": bool(
-                self.lsq_writeback_req_to_dcache
-            ),
+            "lsq_writeback_req_to_dcache": bool(self.lsq_writeback_req_to_dcache),
             "lsq_writeback_addr": _u64(self.lsq_writeback_addr),
             "lsq_writeback_data": _u64(self.lsq_writeback_data),
             "lsq_writeback_size": self.lsq_writeback_size,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "LSQToIEWResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'LSQToIEWResp':
         return cls(
             lsq_insert_ack=d.get("lsq_insert_ack", False),
             lsq_insert_full=d.get("lsq_insert_full", False),
             lsq_execute_resp_valid=d.get("lsq_execute_resp_valid", False),
             lsq_execute_resp_is_load=d.get("lsq_execute_resp_is_load", False),
-            lsq_execute_fault=FaultInfo.from_dict(
-                d.get("lsq_execute_fault", FaultInfo().to_dict())
-            ),
+            lsq_execute_fault=FaultInfo.from_dict(d.get("lsq_execute_fault", FaultInfo().to_dict())),
             lsq_execute_result=d.get("lsq_execute_result", 0),
             lsq_free_lq_entries=d.get("lsq_free_lq_entries", 0),
             lsq_free_sq_entries=d.get("lsq_free_sq_entries", 0),
             lsq_store_violation=d.get("lsq_store_violation", False),
             lsq_forwarding_data=d.get("lsq_forwarding_data", 0),
             lsq_forwarding_valid=d.get("lsq_forwarding_valid", False),
-            lsq_writeback_req_to_dcache=d.get(
-                "lsq_writeback_req_to_dcache", False
-            ),
+            lsq_writeback_req_to_dcache=d.get("lsq_writeback_req_to_dcache", False),
             lsq_writeback_addr=d.get("lsq_writeback_addr", 0),
             lsq_writeback_data=d.get("lsq_writeback_data", 0),
             lsq_writeback_size=d.get("lsq_writeback_size", 0),

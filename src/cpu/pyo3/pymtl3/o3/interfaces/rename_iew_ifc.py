@@ -1,22 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
 
 
 @dataclass
@@ -31,21 +16,11 @@ class DynInstRenameIEW:
     ri_inst_static_opcode: int = 0
     ri_inst_num_srcs: int = 0
     ri_inst_num_dests: int = 0
-    ri_inst_flat_dest_reg: List[RegId] = field(
-        default_factory=lambda: [RegId()] * P.MaxDestRegs
-    )
-    ri_inst_phys_dest_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
-    )
-    ri_inst_prev_phys_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
-    )
-    ri_inst_phys_src_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxSrcRegs
-    )
-    ri_inst_src_ready: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxSrcRegs
-    )
+    ri_inst_flat_dest_reg: List[RegId] = field(default_factory=lambda: [RegId()] * P.MaxDestRegs)
+    ri_inst_phys_dest_reg: List[PhysRegId] = field(default_factory=lambda: [PhysRegId()] * P.MaxDestRegs)
+    ri_inst_prev_phys_reg: List[PhysRegId] = field(default_factory=lambda: [PhysRegId()] * P.MaxDestRegs)
+    ri_inst_phys_src_reg: List[PhysRegId] = field(default_factory=lambda: [PhysRegId()] * P.MaxSrcRegs)
+    ri_inst_src_ready: List[bool] = field(default_factory=lambda: [False] * P.MaxSrcRegs)
     ri_inst_is_nop: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -58,24 +33,16 @@ class DynInstRenameIEW:
             "ri_inst_static_opcode": _u32(self.ri_inst_static_opcode),
             "ri_inst_num_srcs": self.ri_inst_num_srcs,
             "ri_inst_num_dests": self.ri_inst_num_dests,
-            "ri_inst_flat_dest_reg": [
-                r.to_dict() for r in self.ri_inst_flat_dest_reg
-            ],
-            "ri_inst_phys_dest_reg": [
-                r.to_dict() for r in self.ri_inst_phys_dest_reg
-            ],
-            "ri_inst_prev_phys_reg": [
-                r.to_dict() for r in self.ri_inst_prev_phys_reg
-            ],
-            "ri_inst_phys_src_reg": [
-                r.to_dict() for r in self.ri_inst_phys_src_reg
-            ],
+            "ri_inst_flat_dest_reg": [r.to_dict() for r in self.ri_inst_flat_dest_reg],
+            "ri_inst_phys_dest_reg": [r.to_dict() for r in self.ri_inst_phys_dest_reg],
+            "ri_inst_prev_phys_reg": [r.to_dict() for r in self.ri_inst_prev_phys_reg],
+            "ri_inst_phys_src_reg": [r.to_dict() for r in self.ri_inst_phys_src_reg],
             "ri_inst_src_ready": [bool(v) for v in self.ri_inst_src_ready],
             "ri_inst_is_nop": bool(self.ri_inst_is_nop),
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DynInstRenameIEW":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstRenameIEW':
         return cls(
             ri_inst_seqnum=d.get("ri_inst_seqnum", 0),
             ri_inst_tid=d.get("ri_inst_tid", 0),
@@ -85,37 +52,11 @@ class DynInstRenameIEW:
             ri_inst_static_opcode=d.get("ri_inst_static_opcode", 0),
             ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
             ri_inst_num_dests=d.get("ri_inst_num_dests", 0),
-            ri_inst_flat_dest_reg=[
-                RegId.from_dict(r)
-                for r in d.get(
-                    "ri_inst_flat_dest_reg",
-                    [RegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
-            ri_inst_phys_dest_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "ri_inst_phys_dest_reg",
-                    [PhysRegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
-            ri_inst_prev_phys_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "ri_inst_prev_phys_reg",
-                    [PhysRegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
-            ri_inst_phys_src_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "ri_inst_phys_src_reg",
-                    [PhysRegId().to_dict()] * P.MaxSrcRegs,
-                )
-            ],
-            ri_inst_src_ready=d.get(
-                "ri_inst_src_ready", [False] * P.MaxSrcRegs
-            ),
+            ri_inst_flat_dest_reg=[RegId.from_dict(r) for r in d.get("ri_inst_flat_dest_reg", [RegId().to_dict()] * P.MaxDestRegs)],
+            ri_inst_phys_dest_reg=[PhysRegId.from_dict(r) for r in d.get("ri_inst_phys_dest_reg", [PhysRegId().to_dict()] * P.MaxDestRegs)],
+            ri_inst_prev_phys_reg=[PhysRegId.from_dict(r) for r in d.get("ri_inst_prev_phys_reg", [PhysRegId().to_dict()] * P.MaxDestRegs)],
+            ri_inst_phys_src_reg=[PhysRegId.from_dict(r) for r in d.get("ri_inst_phys_src_reg", [PhysRegId().to_dict()] * P.MaxSrcRegs)],
+            ri_inst_src_ready=d.get("ri_inst_src_ready", [False] * P.MaxSrcRegs),
             ri_inst_is_nop=d.get("ri_inst_is_nop", False),
         )
 
@@ -136,11 +77,9 @@ class RenameToIEWReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RenameToIEWReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'RenameToIEWReq':
         return cls(
             ri_valid=d.get("ri_valid", [False] * P.MaxWidth),
-            ri_insts=[
-                DynInstRenameIEW.from_dict(i) for i in d.get("ri_insts", [])
-            ],
+            ri_insts=[DynInstRenameIEW.from_dict(i) for i in d.get("ri_insts", [])],
             ri_size=d.get("ri_size", 0),
         )

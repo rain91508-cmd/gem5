@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -34,13 +20,9 @@ class WBToScoreboardReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "WBToScoreboardReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'WBToScoreboardReq':
         return cls(
             wb_sb_set_req_valid=d.get("wb_sb_set_req_valid", False),
-            wb_sb_set_phys_reg=PhysRegId.from_dict(
-                d.get("wb_sb_set_phys_reg", {})
-            ),
-            wb_sb_set_pinned_writes_remaining=d.get(
-                "wb_sb_set_pinned_writes_remaining", 0
-            ),
+            wb_sb_set_phys_reg=PhysRegId.from_dict(d.get("wb_sb_set_phys_reg", {})),
+            wb_sb_set_pinned_writes_remaining=d.get("wb_sb_set_pinned_writes_remaining", 0),
         )

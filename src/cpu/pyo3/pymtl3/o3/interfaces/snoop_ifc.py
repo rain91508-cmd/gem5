@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -32,7 +18,7 @@ class SnoopInvReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "SnoopInvReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'SnoopInvReq':
         return cls(
             snoop_inv_valid=d.get("snoop_inv_valid", False),
             snoop_inv_addr=d.get("snoop_inv_addr", 0),
@@ -53,7 +39,7 @@ class SnoopResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "SnoopResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'SnoopResp':
         return cls(
             snoop_resp_valid=d.get("snoop_resp_valid", False),
             snoop_violation=d.get("snoop_violation", False),

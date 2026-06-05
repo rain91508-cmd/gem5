@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -72,7 +58,7 @@ class BACToBPUReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BACToBPUReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'BACToBPUReq':
         return cls(
             bpu_predict_req_valid=d.get("bpu_predict_req_valid", False),
             bpu_predict_pc=d.get("bpu_predict_pc", 0),
@@ -93,9 +79,7 @@ class BACToBPUReq:
             bpu_squash_history_anchor=d.get("bpu_squash_history_anchor", 0),
             bpu_placeholder_valid=d.get("bpu_placeholder_valid", False),
             bpu_placeholder_pc=d.get("bpu_placeholder_pc", 0),
-            bpu_placeholder_is_uncond=d.get(
-                "bpu_placeholder_is_uncond", False
-            ),
+            bpu_placeholder_is_uncond=d.get("bpu_placeholder_is_uncond", False),
             bpu_insert_history_valid=d.get("bpu_insert_history_valid", False),
             bpu_insert_history_ptr=d.get("bpu_insert_history_ptr", 0),
         )
@@ -127,7 +111,7 @@ class BPUToBACResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BPUToBACResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'BPUToBACResp':
         return cls(
             bpu_predict_resp_valid=d.get("bpu_predict_resp_valid", False),
             bpu_predict_taken=d.get("bpu_predict_taken", False),
@@ -135,8 +119,6 @@ class BPUToBACResp:
             bpu_predict_is_branch=d.get("bpu_predict_is_branch", False),
             bpu_predict_branch_type=d.get("bpu_predict_branch_type", 0),
             bpu_predict_hist=d.get("bpu_predict_hist", 0),
-            bpu_btb_lookup_resp_valid=d.get(
-                "bpu_btb_lookup_resp_valid", False
-            ),
+            bpu_btb_lookup_resp_valid=d.get("bpu_btb_lookup_resp_valid", False),
             bpu_btb_lookup_inst_type=d.get("bpu_btb_lookup_inst_type", 0),
         )

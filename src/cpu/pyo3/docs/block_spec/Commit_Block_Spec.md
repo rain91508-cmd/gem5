@@ -271,9 +271,12 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
    [commit.cc:1181-1183](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1181-L1183).
 
 2. **RenameMap update**: For each destination register `i` (0 to
-   `numDestRegs()`), call `renameMap[tid]->setEntry(flattenedDestIdx(i),
+   `numDestRegs()` — the per-instruction destination register count, which
+   varies by instruction but is bounded by the global `MaxDestRegs`
+   parameter), call `renameMap[tid]->setEntry(flattenedDestIdx(i),
    renamedDestIdx(i))` — updates the committed architectural rename map.
-   Hardware must support up to `MaxDestRegs` setEntry operations per cycle.
+   Hardware must support up to `MaxDestRegs` setEntry operations per
+   instruction per cycle.
 
    gem5 source: [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265).
 
@@ -402,7 +405,7 @@ instructions are committed this cycle
 
 | Condition | Return | Effect |
 |-----------|--------|--------|
-| Head is squashed | `true` (implicit) | Silently retire; continue loop |
+| Head is squashed | `true` (implicit) | Silently retire; continue loop (no `break` — the commit loop proceeds to the next ROB head entry) |
 | Head is non-speculative (not yet executed) | `false` | Schedule for execution; **break loop** |
 | Head has a fault (and stores pending or `inst_num > 0`) | `false` | Wait for stores; **break loop** |
 | Head has a fault (and conditions met) | `false` | Process trap; **break loop** |
@@ -578,6 +581,14 @@ the global drain-complete signal.
 
 ### 2.5 Store Commit Signaling
 
+**Commit → Scoreboard interaction:** Commit does **not** directly interact with
+the Scoreboard. In gem5, the Scoreboard is updated by IEW at writeback time
+(`scoreboard->setReg(phys_reg)`), not by Commit. A hardware implementation
+should follow the same model — Scoreboard updates occur via the WB→Scoreboard
+path, not at commit time. This avoids a combinational path from Commit back to
+IEW/Rename for Scoreboard writes and preserves the Scoreboard's role as a
+writeback-time readiness tracker.
+
 The `committedStores[tid]` flag is a per-thread **register** (not a wire):
 it holds state across the cycle boundary — set during the commit loop and
 cleared at the start of the next tick. In hardware, this is a flip-flop
@@ -750,7 +761,10 @@ It deasserts on the next cycle regardless of whether the ROB
 remains empty. **Consumer requirement:** All consumers of `bc_rob_empty`
 must latch the signal on the cycle it is asserted. A level-detecting
 consumer that polls the signal on a subsequent cycle will observe it as
-deasserted even if the ROB is still empty. Recommended latching convention:
+deasserted even if the ROB is still empty. **This is a correctness
+requirement, not a recommendation** — the single-cycle pulse behavior means
+consumers that fail to latch will miss the signal entirely. Required latching
+convention:
 
 | Consumer | Latch Register | Set On | Clear On |
 |----------|----------------|--------|----------|
@@ -870,12 +884,28 @@ Cycle N: Last instruction (a store) commits. `rob->isEmpty` becomes true,
 Cycle N+1: `committedStores` cleared at tick start. `checkEmptyROB` was
 cleared at end of cycle N, so `bc_rob_empty` remains 0. The store writeback
 is still in progress (`hasStoresToWB=1`).
-Cycle N+2: `checkEmptyROB` is re-asserted (triggered by `changedROBNumEntries=1`
-from the prior cycle's commit — the commit of the last instruction changed the
-ROB entry count, and the `changedROBNumEntries` flag is registered, so it is
-visible in cycle N+1 and triggers `checkEmptyROB` in cycle N+2; the ROB is
-still empty). `hasStoresToWB` is now false.
+Cycle N+2: `checkEmptyROB` is re-asserted only if a new ROB entry change
+occurs in this cycle (e.g., a new instruction is inserted into the ROB by
+Rename and then retired, or a squash walk sets `changedROBNumEntries` at
+[commit.cc:518](file:///home/cp/gem5/src/cpu/o3/commit.cc#L518)). The
+re-assertion requires `changedROBNumEntries[tid]=1` AND `rob->isEmpty(tid)`
+— the flag is not held from a prior cycle. In the illustrated scenario, a
+new ROB entry change triggers `checkEmptyROB` while the ROB is still empty.
+`hasStoresToWB` is now false.
 All four conditions hold: `bc_rob_empty=1`.
+
+> **Note on `checkEmptyROB` re-assertion source:** The `changedROBNumEntries`
+> flag is cleared at [commit.cc:873](file:///home/cp/gem5/src/cpu/o3/commit.cc#L873)
+> in the same cycle it is evaluated, so it never carries across cycles. The
+> re-assertion of `checkEmptyROB` in cycle N+2 requires a **new** ROB entry
+> change in that cycle (or in a prior cycle whose `changedROBNumEntries` has
+> not yet been evaluated). Possible sources include: new instruction insertion
+> by Rename ([commit.cc:1309](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1309)),
+> squash walk processing ([commit.cc:518](file:///home/cp/gem5/src/cpu/o3/commit.cc#L518)),
+> or squashed-instruction retirement
+> ([commit.cc:968](file:///home/cp/gem5/src/cpu/o3/commit.cc#L968)). If no
+> ROB entry change occurs while the ROB remains empty, `checkEmptyROB` is not
+> re-asserted and `bc_rob_empty` will not fire until a new change occurs.
 
 gem5 source: [commit.cc:886-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L886-L893).
 
@@ -1064,6 +1094,15 @@ following mechanisms:
    for `MaxWidth ≥ 4`. The reservation is only active when the FIP buffer
    has entries — when the buffer is empty, all ports are available for
    commit-time frees.
+
+   > **Throughput impact:** The reservation reduces the maximum commit-time
+   > free bandwidth from `MaxWidth × MaxDestRegs` to `MaxWidth × MaxDestRegs
+   > - MaxDestRegs` ports when the FIP buffer is non-empty. For `MaxWidth = 8`
+   > and `MaxDestRegs = 2`, this is a reduction from 16 to 14 ports — a
+   > 12.5% reduction in peak commit-time free throughput. In practice, the
+   > impact is negligible because most instructions have fewer than
+   > `MaxDestRegs` destination registers, and the FIP buffer is typically
+   > empty during steady-state execution.
 
 2. **Starvation counter:** Maintain a per-thread counter that increments
    each cycle the FIP buffer is non-empty and no drain occurs. When the
@@ -1567,6 +1606,17 @@ whether time-multiplexing the setEntry ports (e.g., two half-cycle writes per
 port) can reduce the physical port count at the cost of reduced per-cycle
 bandwidth.
 
+> **Time-multiplexing threshold guideline:** Consider time-multiplexing the
+> RenameMap setEntry ports when `commitWidth × MaxDestRegs > 8`. Below this
+> threshold, the SRAM write port overhead is typically manageable with a
+> standard multi-port SRAM. Above it, the area and timing impact of
+> `commitWidth × MaxDestRegs` write ports (e.g., 16 ports for 8-wide/2-dest)
+> justifies the half-cycle time-multiplexing overhead. The time-multiplexed
+> implementation splits each cycle into two phases: phase 1 writes the first
+> `ceil(commitWidth × MaxDestRegs / 2)` entries, phase 2 writes the remainder.
+> This halves the physical port count at the cost of a tighter half-cycle
+> timing constraint on the SRAM write path.
+
 ### 3.4 Commit ↔ FreeList Interface
 
 Section 3.3.14 of the top-level spec.
@@ -1754,7 +1804,7 @@ Section 6.3 of the top-level spec.
 |--------|-------|-----------|--------|-------------|
 | `cmt_thread_select[MaxThreads]` | MaxThreads | Commit (internal) | Combinational | One-hot thread selection for commit this cycle |
 | `cmt_thread_ready[MaxThreads]` | MaxThreads | Commit (internal) | Combinational | Per-thread ROB head is ready to commit |
-| `cmt_thread_rob_empty[MaxThreads]` | MaxThreads | Commit (internal) | Combinational | Per-thread ROB is empty |
+| `cmt_thread_rob_empty[MaxThreads]` | MaxThreads | Commit (internal) | Combinational | Per-thread ROB is empty. Defined as `rob->isEmpty(tid)` — a simple structural query on the ROB's head/tail pointer equality, **not** the four-way conjunction used for `bc_rob_empty` (Section 2.7). Used for thread eligibility checks in `getCommittingThread()` at [commit.cc:1439,1508](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1439). |
 
 ### 3.8 CPU Control Interface: Drain / DrainResume
 
@@ -1871,6 +1921,22 @@ sequence, with timing phase annotations:
       read phase). This converts the eligibility check from a sequential
       dependency to a parallel operation, reducing the cascade to just the
       head-pointer advancement chain.
+
+      > **ROB SRAM read port requirement:** Eligibility pre-compute requires
+      > reading the next `commitWidth` ROB entries in the previous cycle while
+      > the current cycle's commit is in progress. The ROB SRAM must support
+      > `commitWidth` parallel read addresses for the pre-compute plus the
+      > current cycle's head read. With a banked ROB SRAM (mitigation 5),
+      > each bank provides one read port, so `commitWidth` banks can serve the
+      > pre-compute reads. The current cycle's commit retire writes and the
+      > pre-compute reads target different ROB entries (retire writes advance
+      > the head, pre-compute reads ahead of the current head), so there is
+      > no read-after-write hazard within a single cycle. However, the
+      > pre-compute must use the **speculative** head pointer (current head +
+      > expected retire count) to read the correct entries — if the current
+      > cycle's commit breaks early (fewer than expected retires), the
+      > pre-computed eligibility results are partially invalid and must be
+      > discarded or re-evaluated.
    2. **Speculative head offset fast path:** The effective head address for
       stage `i` is `head_ptr + i`. This addition can be pre-computed in
       parallel for all stages using a carry-save adder tree, rather than
@@ -2047,6 +2113,10 @@ redirect                                                             └──�
 > pipeline remains stalled during this walk:
 > - **With per-branch checkpointing:** `ceil(SquashCheckpointInterval / SquashWidth)` cycles
 >   (typical: 4 cycles for `SquashCheckpointInterval=32, SquashWidth=8`).
+>   `SquashCheckpointInterval` defines the number of instructions between
+>   RenameMap checkpoints; a typical value is 16–32 instructions, with 32
+>   being the recommended default for `ROBSize ≥ 128`. See RenameMap block
+>   spec Section 2.9 for the checkpoint interval parameter definition.
 > - **Without checkpointing (full ROB walk for ROBs ≤ 64):** `ceil(ROBSize / SquashWidth)` cycles
 >   (typical: 32 cycles for `ROBSize=256, SquashWidth=8` — not recommended
 >   for production designs; checkpointing is mandatory for ROBs > 64).
@@ -2540,6 +2610,59 @@ normal insert cycles and overridden during squash processing.
 > arbitration priority (squash over insert) is a hardware design choice that
 > cannot be validated against gem5 because gem5 never has concurrent writers.
 
+**`youngestSeqNum` dual-writer arbitration timing diagram:**
+
+```
+Scenario: Normal insert cycle (no squash)
+
+Cycle:          N           N+1
+                ┌───┐   ┌───┐
+clk             │   │   │   │
+                └───┘   └───┘
+
+                        ┌───┐
+ROB inserts     ────────┤ I │  (Rename inserts inst with seqNum=S
+inst with seqNum=S      └───┘   into ROB for thread tid)
+
+                        ┌───┐
+rob_youngest_   ────────┤ S │  (ROB updates youngestSeqNum[tid]=S
+seqnum[tid]             └───┘   at end of cycle N)
+
+                                ┌───┐
+Commit reads    ───────────────┤ S │  (Commit reads youngestSeqNum[tid]
+youngestSeqNum                  └───┘   = S for IEW squash age guard)
+
+
+Scenario: Squash cycle (Commit overrides ROB insert)
+
+Cycle:          N           N+1
+                ┌───┐   ┌───┐
+clk             │   │   │   │
+                └───┘   └───┘
+
+                        ┌───┐
+IEW squash      ────────┤ X │  (IEW-originated squash detected;
+detected                └───┘   squashed_inst = Q)
+
+                        ┌───┐
+Commit writes   ────────┤ Q │  (Commit sets youngestSeqNum[tid]=Q
+youngestSeqNum          └───┘   — squash over insert priority)
+
+                        ┌───┐
+ROB insert      ────────┤ S │  (ROB attempts to update youngestSeqNum
+attempt                 └───┘   = S, but Commit's write takes priority)
+
+                                ┌───┐
+youngestSeqNum  ───────────────┤ Q │  (Final value = Q, from Commit
+[tid]                           └───┘   squash write)
+```
+
+**Arbitration rule:** When both Commit (squash) and ROB (insert) attempt to
+write `youngestSeqNum[tid]` in the same cycle, Commit's squash-time write
+takes priority. In practice, this conflict cannot occur because a squash
+stalls the pipeline and prevents new ROB inserts for the same thread. The
+arbitration is a defensive hardware design measure.
+
 **This section
 (Section 7.5) is the canonical reference for the `youngestSeqNum` dual-writer
 design; the ROB block spec Section 2.7.3 provides the ROB-side perspective but
@@ -2578,6 +2701,18 @@ two cycles (one forward + one backward register).
 reducing IEW→Fetch squash latency to one cycle. A hardware implementation may
 optionally add a direct IEW→BAC bypass path to further reduce latency to zero
 cycles, at the cost of additional wiring.
+
+> **Physical design note — combinational backward bus fan-out:** The
+> combinational backward bus means Commit drives 17+ signals to up to 5
+> consumer stages (Fetch/BAC, Decode, Rename, IEW, and indirectly IQ). The
+> fan-out and wire delay for these signals must be accounted for in physical
+> design, particularly for the `bc_squash` signal which is on the critical
+> squash-recovery path. For large designs with significant physical distance
+> between Commit and the frontend, a hardware implementation may need to buffer
+> or pipeline these signals (adding 1 cycle of latency to the buffered subset)
+> to meet timing. If pipelining is applied, the `bc_squash` and
+> `bc_commit_pc` signals should be exempt (kept combinational) to preserve the
+> squash-latency benefit of this deviation.
 
 Reference: Section 3.1.7 HW Design Note on squash signal flow.
 
@@ -4293,3 +4428,223 @@ the current design is fully captured in Sections 1–7.
 | Redundancy in `squashAfter` description across sections | GLM | **Invalid** — Steps 13–14 in Section 2.3.3 correctly reference Section 2.6; Section 7.4 is appropriately brief; no actual duplication |
 | Redundancy in `bc_serialize_after_active` description across sections | GLM | **Invalid** — Section 3.5.4 is the authoritative definition; Sections 7.2 and 4.7 correctly cross-reference it with different perspectives (deviation rationale and timing) |
 | `commitHead` return value table should be moved earlier | GLM C2 | **Invalid** — The summary table is most useful after the detailed sub-sections (2.3.1–2.3.3) because it synthesizes information from all three; moving it before would require forward references that reduce readability |
+
+### Ninth-Round Review Issues
+
+#### COMMIT-R9-1 (MINOR): Commit → Scoreboard interaction not documented
+
+**Issue (DS COMMIT-DS5, GLM COMMIT-R5):** The spec does not document whether
+Commit interacts with the Scoreboard. This is a natural question for hardware
+implementers who may expect commit-time Scoreboard updates.
+
+**C++ Validation:** No references to "scoreboard" exist in `commit.cc` or
+`commit.hh`. The Scoreboard is updated by IEW at writeback time
+(`scoreboard->setReg(phys_reg)`), not by Commit.
+
+**Validated:** Yes. An explicit statement prevents implementer confusion.
+
+**Change:** Added "Commit → Scoreboard interaction" paragraph to Section 2.5
+stating that Commit does not interact with the Scoreboard and that Scoreboard
+updates occur via the WB→Scoreboard path.
+
+#### COMMIT-R9-2 (MINOR): `bc_rob_empty` consumer latching should be required, not recommended
+
+**Issue (DS COMMIT-DS6, GLM COMMIT-R6):** The `bc_rob_empty` consumer latching
+convention is labeled "Recommended" but the single-cycle pulse behavior means
+consumers that fail to latch will miss the signal entirely — this is a
+correctness requirement.
+
+**C++ Validation:** The single-cycle pulse behavior is confirmed by the
+combinational set-and-evaluate path at
+[commit.cc:868-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L868-L893).
+
+**Validated:** Yes. The latching convention should be normative.
+
+**Change:** Changed "Recommended latching convention" to "Required latching
+convention" in Section 2.7 and added emphasis that this is a correctness
+requirement, not a recommendation.
+
+#### COMMIT-R9-3 (MINOR): `checkEmptyROB` re-assertion timing in waveform is ambiguous
+
+**Issue (DS COMMIT-DS4, GLM COMMIT-R4):** The timing waveform in Section 2.7
+shows `checkEmptyROB` re-asserted in cycle N+2, but the explanation references
+`changedROBNumEntries=1` from the prior cycle's commit. Since
+`changedROBNumEntries` is cleared at [commit.cc:873](file:///home/cp/gem5/src/cpu/o3/commit.cc#L873)
+in the same cycle, the re-assertion source is unclear.
+
+**C++ Validation:** `changedROBNumEntries[tid]` is set at multiple points:
+[commit.cc:518](file:///home/cp/gem5/src/cpu/o3/commit.cc#L518) (squashAll),
+[commit.cc:821](file:///home/cp/gem5/src/cpu/o3/commit.cc#L821) (IEW squash),
+[commit.cc:968](file:///home/cp/gem5/src/cpu/o3/commit.cc#L968) (squashed inst
+retire), [commit.cc:1010](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1010)
+(normal commit), [commit.cc:1309](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1309)
+(ROB insert). It is cleared at [commit.cc:873](file:///home/cp/gem5/src/cpu/o3/commit.cc#L873)
+after evaluation. The flag never carries across cycles.
+
+**Validated:** Yes. The waveform annotation was incorrect about the
+re-assertion source.
+
+**Change:** Updated the cycle N+2 explanation in Section 2.7 to clarify that
+`checkEmptyROB` re-assertion requires a **new** ROB entry change in that
+cycle, and added a note enumerating all possible sources of
+`changedROBNumEntries` that could trigger re-assertion.
+
+#### COMMIT-R9-4 (MINOR): `cmt_thread_rob_empty` not formally defined in Section 3.7
+
+**Issue (DS COMMIT-DS8):** The `cmt_thread_rob_empty[MaxThreads]` signal is
+listed in Section 3.7 but not defined in terms of `rob->isEmpty(tid)`. This
+could be confused with the four-way conjunction used for `bc_rob_empty`.
+
+**C++ Validation:** `getCommittingThread()` uses `rob->isEmpty(tid)` at
+[commit.cc:1439,1508](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1439) for
+thread eligibility — a simple structural query, not the four-way conjunction.
+
+**Validated:** Yes. The definition should be explicit.
+
+**Change:** Updated Section 3.7 `cmt_thread_rob_empty` signal description to
+define it as `rob->isEmpty(tid)` — a simple structural query distinct from
+the `bc_rob_empty` four-way conjunction.
+
+#### COMMIT-R9-5 (MINOR): Combinational backward bus fan-out physical design implications not discussed
+
+**Issue (DS COMMIT-DS9):** The combinational backward bus drives 17+ signals
+to up to 5 consumer stages. The fan-out and wire delay implications for
+physical design are not discussed.
+
+**C++ Validation:** Not applicable — physical design is a hardware-only concern.
+The combinational backward bus is a spec deviation from gem5's registered
+TimeBuffer.
+
+**Validated:** Yes. A physical design note is needed for large designs.
+
+**Change:** Added "Physical design note — combinational backward bus fan-out"
+to Section 7.6, noting the fan-out concern, recommending buffering/pipelining
+for large designs, and specifying that `bc_squash` and `bc_commit_pc` should
+be exempt from any pipelining to preserve squash-latency benefits.
+
+#### COMMIT-R9-6 (MINOR): `freeingInProgress` drain reservation throughput impact not noted
+
+**Issue (DS COMMIT-DS10, GLM COMMIT-R8):** The minimum drain reservation
+reduces effective commit-time free bandwidth from `MaxWidth × MaxDestRegs` to
+`MaxWidth × MaxDestRegs - MaxDestRegs`. The throughput impact is not quantified.
+
+**C++ Validation:** Not applicable — FIP drain is a spec-only deviation.
+
+**Validated:** Yes. A quantitative throughput impact note is helpful.
+
+**Change:** Added "Throughput impact" note to Section 2.9 drain reservation
+option 1, quantifying the reduction (e.g., 12.5% for MaxWidth=8, MaxDestRegs=2)
+and noting the practical impact is negligible.
+
+#### COMMIT-R9-7 (MINOR): Eligibility pre-compute ROB SRAM read port analysis not provided
+
+**Issue (DS COMMIT-DS11):** Mitigation 1 (eligibility pre-compute) requires
+reading the next `commitWidth` ROB entries in the previous cycle. The ROB SRAM
+read port requirements for speculative pre-compute reads are not analyzed.
+
+**C++ Validation:** Not applicable — the combinational cascade is a
+hardware-only concern.
+
+**Validated:** Yes. Port budgeting and speculative head pointer handling need
+explicit analysis.
+
+**Change:** Added "ROB SRAM read port requirement" note to Section 4.1
+mitigation 1, analyzing the read port requirements, the absence of
+read-after-write hazards, and the speculative head pointer invalidation
+concern.
+
+#### COMMIT-R9-8 (MINOR): `youngestSeqNum` dual-writer arbitration lacks timing diagram
+
+**Issue (DS COMMIT-DS7, GLM COMMIT-R7):** The dual-writer arbitration for
+`youngestSeqNum[tid]` is documented with priority rules but lacks a timing
+diagram showing the arbitration behavior.
+
+**C++ Validation:** In gem5, there is only one writer for `youngestSeqNum`
+(Commit in `getInsts()` at [commit.cc:1318](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1318)).
+The dual-writer design is a spec-only deviation.
+
+**Validated:** Yes. A timing diagram prevents implementation errors for this
+hardware-only concern.
+
+**Change:** Added "`youngestSeqNum` dual-writer arbitration timing diagram" to
+Section 7.5 with two scenarios: normal insert cycle and squash override cycle,
+plus an arbitration rule summary.
+
+#### COMMIT-R9-9 (INFO): `numDestRegs()` per-instruction count not explicitly clarified
+
+**Issue (Kimi):** Section 2.3.3 step 2 says "for each destination register `i`
+(0 to `numDestRegs()`)" but does not clarify that `numDestRegs()` is the
+per-instruction count, not a global parameter.
+
+**C++ Validation:** `head_inst->numDestRegs()` at
+[commit.cc:1263](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263) is a
+per-instruction method call returning the number of destination registers for
+that specific instruction.
+
+**Validated:** Yes. The clarification prevents confusion with `MaxDestRegs`.
+
+**Change:** Updated Section 2.3.3 step 2 to clarify that `numDestRegs()` is
+the per-instruction destination register count, bounded by `MaxDestRegs`.
+
+#### COMMIT-R9-10 (INFO): RenameMap time-multiplexing threshold guideline missing
+
+**Issue (Kimi):** The area budget note in Section 3.3.1 mentions
+time-multiplexing but does not provide a concrete threshold for when it
+becomes necessary.
+
+**C++ Validation:** Not applicable — area estimation is a hardware-only concern.
+
+**Validated:** Yes. A concrete guideline helps hardware designers.
+
+**Change:** Added "Time-multiplexing threshold guideline" note to Section 3.3.1
+recommending time-multiplexing when `commitWidth × MaxDestRegs > 8`, with
+implementation details for the two-phase write approach.
+
+#### COMMIT-R9-11 (INFO): `SquashCheckpointInterval` typical value not cross-referenced
+
+**Issue (Kimi):** Section 4.2.1 references `SquashCheckpointInterval` but
+does not define a typical value or cross-reference the RenameMap block spec
+parameter definition.
+
+**C++ Validation:** `SquashCheckpointInterval` is a hardware-only parameter
+defined in the RenameMap block spec.
+
+**Validated:** Yes. A cross-reference with typical value improves
+self-containment.
+
+**Change:** Updated Section 4.2.1 ROB walk recovery time note to include the
+typical `SquashCheckpointInterval` value (16–32, default 32 for
+`ROBSize ≥ 128`) and a cross-reference to the RenameMap block spec.
+
+#### COMMIT-R9-12 (INFO): Squashed-instruction loop continuation not explicit in return value table
+
+**Issue (DS, GLM):** The `commitHead` return value table lists squashed head
+as returning `true` with "continue loop," but does not explicitly state that
+the commit loop continues to the next iteration without breaking.
+
+**C++ Validation:** At [commit.cc:956-968](file:///home/cp/gem5/src/cpu/o3/commit.cc#L956-L968),
+the squashed-instruction path has no `break` or `return false` — the loop
+continues to the next iteration.
+
+**Validated:** Yes. A brief clarification improves readability.
+
+**Change:** Updated the `commitHead` return value table to add "(no `break` —
+the commit loop proceeds to the next ROB head entry)" for the squashed head
+row.
+
+#### Issues Found to Be Already Addressed
+
+| Issue | Reviewer | Status | Location |
+|-------|----------|--------|----------|
+| `bc_squash_inst` semantic mismatch with top-level spec | DS COMMIT-DS1, GLM COMMIT-R1 | Already documented in Section 3 consistency table and Section 3.5.1 — fix needed in top-level spec, not block spec | Section 3, 3.5.1 |
+| 11 signals missing/incorrect in top-level spec | DS COMMIT-DS2, GLM COMMIT-R2 | Already documented in Section 3 consistency table — fix needed in top-level spec | Section 3 |
+| Top-level spec §2.7 reclamation description outdated | DS COMMIT-DS3, GLM COMMIT-R3 | Already documented in Section 3 consistency table — fix needed in top-level spec | Section 3 |
+| Top-level spec §3.3.14 FIP buffer location ambiguous | DS, GLM | Already documented in Section 3 consistency table — fix needed in top-level spec | Section 3 |
+
+#### Issues Found to Be Invalid
+
+| Issue | Reviewer | Assessment |
+|-------|----------|------------|
+| Interrupt SMT extension should be default, not optional | DS, GLM | **Invalid** — The thread-0-only limitation is a gem5 artifact, but making per-thread interrupts the default would impose area cost on single-thread designs. The current approach (optional extension with concrete specification) is appropriate. |
+| `bc_serialize_after_active` section should be split into sub-sections | Kimi | **Invalid** — The current length is justified by the signal's complexity (detection window, mitigation, squash interaction). Splitting would fragment the authoritative definition. |
+| Critical path mitigation default recommendation should be moved to start of subsection | Kimi | **Partially invalid** — The current placement (after all strategies) allows the reader to understand each strategy before seeing the recommendation. The default is already prominently stated. |

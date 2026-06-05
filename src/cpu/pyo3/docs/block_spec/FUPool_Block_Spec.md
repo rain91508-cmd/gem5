@@ -53,6 +53,8 @@ Additionally, two **pool-level** summary arrays are maintained:
 | `maxOpLatencies[Num_OpClasses]` | `Cycles` | Maximum op latency across all FUs for each op class. Used by IQ to schedule FUCompletion events. |
 | `pipelined[Num_OpClasses]` | `bool` | `true` if **all** FUs for this op class are pipelined; `false` if **any** FU is non-pipelined. Conservative summary used by the C++ IQ to determine `fu_complete_free_fu` semantics (see Section 2.8). **Hardware improvement:** This spec uses per-FU pipelined tracking (see Section 2.4) instead of this pool-level flag for `fu_complete_free_fu` derivation, eliminating the conservative penalty for mixed pipelined/non-pipelined FU pools. The pool-level array is retained as a summary for informational purposes. **Note:** For op classes with no supporting FU (`capabilityList[opClass] == 0`), `pipelined[opClass]` retains its initialization value of `true` (from `pipelined.fill(true)` at [fu_pool.cc:93](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L93)). This is a do-not-care value — the `capabilityList` guard in `getUnit()` prevents any query of `pipelined[]` for unsupported op classes. |
 
+**Multiple FUDesc entries with the same op class:** When two or more `FUDesc` entries provide the same op class with different latencies or pipelined properties, the pool-level arrays use conservative aggregation: `maxOpLatencies[opClass]` takes the **maximum** latency across all FUs ([fu_pool.cc:124-125](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L124)), and `pipelined[opClass]` takes the logical **AND** (i.e., `false` if any FU is non-pipelined, [fu_pool.cc:127-128](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L127)). This means the pool-level summaries may not reflect any individual FU's actual properties. The per-FU `capabilityMatrix[fu_idx][opClass]` entries always store the exact per-FU values, which the hardware FUPool uses for completion counter loading (Section 2.5) and `fu_alloc_fu_pipelined` derivation (Section 3.2).
+
 A **pool-level capability bitvector** (`capabilityList`) records which op classes have at least one FU:
 
 ```
@@ -185,7 +187,7 @@ completionSeqNum[FU_idx]  : SeqNum    // Sequence number of the instruction usin
 
 > **gem5 scheduling note:** In gem5, the FUCompletion event is scheduled at `cpu->clockEdge(Cycles(op_latency - 1))` ([inst_queue.cc:962-963](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L962)), which is `(op_latency - 1)` cycles after the current edge. This means the event fires at the **beginning** of cycle `N + op_latency - 1`, effectively `op_latency - 1` cycles after issue. In hardware, the counter starts at `op_latency - 1` and fires when it reaches 0, matching this timing.
 
-> **Completion timing guarantee:** For multi-cycle operations (`opLatency > 1`), the FUPool asserts `fu_complete_valid` at cycle N + `capabilityMatrix[fu_idx][opClass].opLatency` - 1, where N is the issue cycle. This may be earlier than the pool-level `maxOpLatencies[opClass]` reported via `fu_op_latency` (Section 3.2) if the allocated FU has a shorter per-FU latency than the pool maximum. The IQ must use `fu_complete_valid` as the authoritative completion signal, not `fu_op_latency`. The `fu_op_latency` signal provides a worst-case upper bound for informational purposes; the actual completion is always signaled by `fu_complete_valid` (for multi-cycle ops) or handled directly by the IQ (for 1-cycle ops, see above).
+> **Completion timing guarantee:** For multi-cycle operations (`opLatency > 1`), the FUPool asserts `fu_complete_valid` at cycle N + `capabilityMatrix[fu_idx][opClass].opLatency` - 1, where N is the issue cycle. This may be earlier than the pool-level `maxOpLatencies[opClass]` reported via `fu_op_latency` (Section 3.2) if the allocated FU has a shorter per-FU latency than the pool maximum. The IQ must use `fu_complete_valid` as the authoritative completion signal, not `fu_op_latency`. The `fu_op_latency` signal provides a worst-case upper bound for informational purposes; the actual completion is always signaled by `fu_complete_valid` (for multi-cycle ops) or handled directly by the IQ (for 1-cycle ops, see above). This is formalized as constraint 12 in Section 8.
 
 **Completion counter timing examples:**
 
@@ -287,6 +289,8 @@ The FUPool is globally shared across all hardware threads with no per-thread par
 **Squash isolation:** The `fu_squash_valid` / `fu_squash_seqnum` interface frees ALL FUs with `completionSeqNum > fu_squash_seqnum`, regardless of which thread the FU belongs to. In gem5's O3 CPU, sequence numbers are globally unique across all threads (`globalSeqNum` at [cpu.hh:546](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L546)), so a per-thread squash at seqnum S would free FUs from ALL threads with seqnum > S, not just the squashed thread's FUs. This means `fu_squash_valid` is safe for **full pipeline flushes** (where all threads are squashed) but must not be used for **per-thread squashes** in SMT systems — it would incorrectly free FUs belonging to non-squashed threads and cancel their in-flight operations. For per-thread squashes, the IQ should not assert `fu_squash_valid` and should instead handle FU freeing by ignoring completions for squashed instructions: the FUPool's completion counters fire at their scheduled time, and the IQ discards the completion for squashed instructions (matching gem5's C++ behavior where `FUCompletion` events for squashed instructions still fire but are ignored via `isSquashedInIQ()` checks). This preserves per-thread isolation at the cost of delayed FU freeing for squashed instructions. An optional extension adds a `fu_squash_tid` signal and per-FU `completionTid[fu_idx]` register to enable correct eager-free for per-thread squashes, at the cost of `ThreadIdWidth` bits per FU.
 
 **No thread tagging:** The FUPool does not store a thread ID per FU. As noted above, this means `fu_squash_valid` can only be safely used for full pipeline flushes, not per-thread squashes. Per-thread squash isolation is enforced by the IQ, which ignores completions for squashed instructions rather than using `fu_squash_valid`.
+
+**Per-thread squash extension (recommended for SMT designs):** For SMT implementations that require per-thread squash, an optional `fu_squash_tid` signal and per-FU `completionTid[fu_idx]` register (width `ThreadIdWidth` bits per FU) can be added. This enables correct eager-free for per-thread squashes: the squash comparison becomes `completionSeqNum[fu_idx] > fu_squash_seqnum && completionTid[fu_idx] == fu_squash_tid`, freeing only the squashed thread's FUs. The cost is `ThreadIdWidth` bits per FU (e.g., 2 bits for 4-thread SMT) plus 1 input signal. **Recommendation:** For SMT designs, this extension should be adopted rather than relying on the lazy-free approach for per-thread squashes, since the lazy-free approach wastes FU cycles for the entire duration of the squashed instructions' completion counters.
 
 **Fairness:** In an SMT configuration with aggressive single-thread workloads, FU starvation is possible. Mitigation strategies (outside the FUPool's scope) include IQ-level thread arbitration policies (e.g., round-robin issue, ICOUNT) and per-thread FU allocation caps.
 
@@ -438,6 +442,7 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 When `fu_squash_valid` is asserted:
 
 ```
+// Step 1: Eager-free all squashed FUs
 for fu_idx in 0..numFU-1:
     if completionActive[fu_idx] && completionSeqNum[fu_idx] > fu_squash_seqnum:
         completionActive[fu_idx] ← false
@@ -453,9 +458,11 @@ for fu_idx in 0..numFU-1:
         completionPipelined[fu_idx] ← false
         unitBusy[fu_idx] ← false               // Eager free
 
-// Remove entries from unitsToBeFreed for FUs that were eagerly freed
-// (unitBusy already cleared). Preserve entries for non-squashed FUs
-// that still need end-of-cycle freeing via processFreeUnits().
+// Step 2: Filter unitsToBeFreed AFTER Step 1 has completed
+// (must be sequenced after all unitBusy updates from Step 1)
+// Remove entries for FUs that were eagerly freed (unitBusy already cleared).
+// Preserve entries for non-squashed FUs that still need end-of-cycle
+// freeing via processFreeUnits().
 unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 ```
 
@@ -463,7 +470,7 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 
 **Filter evaluation ordering:** The `filter` operation on `unitsToBeFreed` must be evaluated **after** the squash loop has completed all `unitBusy` flag updates. This ensures that eagerly-freed FUs (whose `unitBusy` flags have been cleared to `false` by the squash loop) are correctly removed from the pending-free list. If the filter were evaluated concurrently or before the squash loop, it would preserve entries for FUs that are about to be eagerly freed, causing `processFreeUnits()` to assert on already-free FUs at end-of-cycle.
 
-**Full squash:** For a full pipeline squash (e.g., branch mispredict where all younger instructions are squashed), `fu_squash_seqnum` is set to the squashing instruction's sequence number, and all FUs with `completionSeqNum > fu_squash_seqnum` are freed. For a complete pipeline flush, `fu_squash_seqnum` can be set to 0 to free all active FUs.
+**Full squash:** For a full pipeline squash (e.g., branch mispredict where all younger instructions are squashed), `fu_squash_seqnum` is set to the squashing instruction's sequence number, and all FUs with `completionSeqNum > fu_squash_seqnum` are freed. For a complete pipeline flush, `fu_squash_seqnum` can be set to 0 to free all active FUs — this works because the squash comparison uses strict greater-than (`completionSeqNum[fu_idx] > fu_squash_seqnum`), and all active FUs have `completionSeqNum[fu_idx] > 0` (a seqnum of 0 is the initial/reset value indicating the FU is not in use, so FUs with seqnum 0 are correctly excluded from the squash).
 
 **SMT limitation — per-thread squash:** Because sequence numbers are globally unique across all threads ([cpu.hh:546](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L546)), `fu_squash_valid` with `fu_squash_seqnum` frees ALL FUs with seqnum above the squash point, regardless of thread. For per-thread squashes in SMT systems, the IQ must **not** assert `fu_squash_valid` — doing so would incorrectly free FUs and cancel operations belonging to non-squashed threads. Instead, the IQ should let the FUPool's completion counters fire normally and ignore completions for squashed instructions (matching gem5's C++ behavior). The `fu_squash_valid` interface is safe only for full pipeline flushes where all threads are squashed. See Section 2.9 for the full analysis and an optional thread-ID extension.
 
@@ -484,7 +491,7 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 | `fu_complete_valid` | 1 | FUPool → IQ | Combinational | FU operation completed (latency counter reached 0) |
 | `fu_complete_fu_idx` | `FUIdxWidth` | FUPool → IQ | Combinational | Index of completed FU |
 | `fu_complete_inst_seqnum` | `SeqNumWidth` | FUPool → IQ | Combinational | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]` loaded at allocation) |
-| `fu_complete_free_fu` | 1 | FUPool → IQ | Combinational | **Indicative signal** (not a command): `1` = this FU is non-pipelined (per-FU flag), and the FUPool is freeing it now as part of the completion process — the IQ must **not** issue a separate `fu_free_req_valid`; `0` = this FU is pipelined (per-FU flag), and was already freed at issue time via `fu_free_req_valid` (Section 3.3) — no additional free action is needed. Derived from `completionPipelined[fu_idx]` (stored at allocation time from `fu_alloc_fu_pipelined`), which reflects the per-FU pipelined property — see Section 2.8. |
+| `fu_complete_free_fu` | 1 | FUPool → IQ | Combinational | **Indicative signal** (not a command): `1` = this FU is non-pipelined (per-FU flag), and the FUPool is freeing it now as part of the completion process — the IQ must **not** issue a separate `fu_free_req_valid`; `0` = this FU is pipelined (per-FU flag), and was already freed at issue time via `fu_free_req_valid` (Section 3.3) — no additional free action is needed. Derived from `completionPipelined[fu_idx]` (stored at allocation time from `fu_alloc_fu_pipelined`), which reflects the per-FU pipelined property — primary definition in Section 2.8. |
 
 **Multi-completion:** When `IssueWidth > 1` or multiple FUs complete in the same cycle, the completion output must support multiple completions. Options:
 
@@ -500,7 +507,7 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 
 **Worst-case drain time for single-completion serialization:** If all `numFU` completion counters reach 0 in the same cycle, the FUPool must serialize `numFU` completions across `numFU` cycles (one per cycle). For a pool with 32 FUs, this worst-case drain time is **32 cycles**. During this drain period, all 32 FUs remain in the `completionActive` state (their counters have reached 0 but the completion output has not yet been asserted for each). The FUs are freed as each completion is serialized out: non-pipelined FUs are freed when their serialized `fu_complete_valid` fires (with `fu_complete_free_fu = 1`), and pipelined FUs were already freed at issue. The IQ must have buffer space for `numFU` pending completions. This worst case is extremely rare in practice — it requires all FUs to have been issued with the same latency in the same cycle. A more practical bound is `IssueWidth × max(opLatency)` completions per cycle, since at most `IssueWidth` FUs are issued per cycle and they complete in groups by latency.
 
-> **Completion buffer depth:** For a fixed-width completion bus with `CompletionWidth` slots, the internal completion buffer must be deep enough to hold completions that exceed the bus width in a single cycle. The worst-case buffer depth is `numFU - CompletionWidth` (all counters reach 0 simultaneously, but only `CompletionWidth` can be output per cycle). In practice, the buffer depth is bounded by `IssueWidth × max(opLatency) - CompletionWidth` since at most `IssueWidth` FUs are issued per cycle. A buffer depth of `2 × IssueWidth` is sufficient for typical configurations.
+> **Completion buffer depth:** For a fixed-width completion bus with `CompletionWidth` slots, the internal completion buffer must be deep enough to hold completions that exceed the bus width in a single cycle. The worst-case buffer depth is `numFU - CompletionWidth` (all counters reach 0 simultaneously, but only `CompletionWidth` can be output per cycle). In practice, the buffer depth is bounded by `IssueWidth × max(opLatency) - CompletionWidth` since at most `IssueWidth` FUs are issued per cycle. A buffer depth of `2 × IssueWidth` is sufficient for typical configurations where `CompletionWidth = Min(IssueWidth, numFU)`, since at most `IssueWidth` completions can be generated per issue group per cycle, and the buffer needs to absorb at most one cycle's worth of overflow.
 
 ### 3.6 gem5 Function Call Mapping
 
@@ -717,6 +724,8 @@ FUQueueDepth = numFU   // (uniform approach)
 
 **Key property:** `getFU()` does **not** check `unitBusy`. The caller (`getUnit()`) is responsible for iterating until a free FU is found or the queue wraps around. The circular advance is modulo `size` (valid entries), not `FUQueueDepth` (array capacity), ensuring the pointer never indexes into don't-care entries.
 
+**Unused entries:** For op classes with fewer FUs than `FUQueueDepth`, the entries `funcUnitsIdx[size..FUQueueDepth-1]` are **don't-care** — they are never accessed by `getFU()` (which wraps modulo `size`) and need not be initialized. Only the `size` field and the first `size` entries of `funcUnitsIdx` are functionally meaningful.
+
 ### 5.3 Per-FU State
 
 ```
@@ -814,6 +823,8 @@ completionPipelined[0..numFU-1] : bool
 > **Area estimate:** The per-FU completion state registers consume `numFU × (LatencyWidth + 1 + SeqNumWidth + 1)` bits. For a typical configuration with `numFU = 8`, `LatencyWidth = 5`, and `SeqNumWidth = 48`, this is `8 × (5 + 1 + 48 + 1) = 440` bits. For a larger pool with `numFU = 32` and `SeqNumWidth = 64`, this is `32 × (5 + 1 + 64 + 1) = 2272` bits (~284 bytes). The `SeqNumWidth` dominates the area; if sequence number comparison can be truncated (e.g., using only the lower 16 bits for squash comparison within a reasonable pipeline depth window), the area can be significantly reduced.
 
 > **SeqNum width optimization:** The `completionSeqNum` registers dominate the per-FU completion state area. For squash comparison, only a window of in-flight sequence numbers is relevant — the difference between the youngest and oldest in-flight instruction is bounded by `IssueWidth × max_pipeline_depth`. Truncating `completionSeqNum` to the lower 16–20 bits for squash comparison (with wrap-around handling) would reduce area from `numFU × 48` bits to `numFU × 16` bits, a ~3× reduction in `completionSeqNum` storage. The full-width `SeqNumWidth` is only needed for the `fu_complete_inst_seqnum` output, which could use a separate full-width register indexed by FU (or the IQ could maintain its own FU-to-seqNum mapping).
+
+**Concrete truncation scheme:** Use a 16-bit truncated `completionSeqNumTrunc[fu_idx]` register for squash comparison alongside the full-width `completionSeqNum[fu_idx]` register for completion output. At allocation, both are written: `completionSeqNum[fu_idx] ← seqNum` and `completionSeqNumTrunc[fu_idx] ← seqNum[15:0]`. The squash comparison uses the truncated value with wrap-around: `completionSeqNumTrunc[fu_idx] - fu_squash_seqnum_trunc` (unsigned subtraction) is compared against a threshold `MaxInFlightSeqNum` (e.g., 2^15 = 32768). If the difference is less than the threshold, the FU belongs to a younger instruction and should be squashed. This handles wrap-around correctly as long as the number of in-flight instructions never exceeds the threshold, which is guaranteed by `IssueWidth × max_pipeline_depth < 2^15` for typical configurations. The `fu_squash_seqnum` input is also truncated to 16 bits for this comparison. Area savings: `numFU × (SeqNumWidth - 16)` bits, e.g., `32 × (48 - 16) = 1024` bits saved for `numFU = 32`.
 
 ### 5.6 Internal State Summary
 
@@ -917,6 +928,8 @@ completionPipelined[0..numFU-1] : bool
 
 > **Note on `fu_op_latency` vs completion counter latency:** The `fu_op_latency` output signal (Section 3.2) returns `maxOpLatencies[opClass]` for the IQ's use in scheduling. The FUPool's internal completion counter uses the actual per-FU latency from `capabilityMatrix[fu_idx][opClass].opLatency`, which may differ. This is a deliberate improvement over gem5, where `maxOpLatencies` is used for both scheduling and the FUCompletion event timing — meaning gem5 may hold non-pipelined FUs busy longer than necessary if the allocated FU has a shorter latency than the pool maximum.
 
+**Summary of latency signal relationships:** The FUPool exposes two latency-related signals with different semantics: (1) `fu_op_latency` (Section 3.2) reports the pool-level `maxOpLatencies[opClass]` — a conservative upper bound for IQ scheduling. (2) The internal completion counter is loaded with the per-FU `capabilityMatrix[fu_idx][opClass].opLatency` — the actual latency of the allocated FU instance. The `fu_complete_valid` signal (Section 3.5) fires when the per-FU counter reaches 0, which may be earlier than `fu_op_latency` suggests. The IQ must use `fu_complete_valid` as the authoritative completion signal (Section 2.5, constraint 12 in Section 8), not `fu_op_latency`. The optional `fu_actual_latency` signal (Section 3.2 design consideration) would expose the per-FU latency to the IQ for tighter scheduling, but is not required for correctness.
+
 ### 7.7 Per-FU Pipelined Tracking vs Pool-Level Flag
 
 | Aspect | gem5 | This Spec |
@@ -998,6 +1011,8 @@ completionPipelined[0..numFU-1] : bool
 10. **Per-FU pipelined flag consistency:** `completionPipelined[fu_idx]` must accurately reflect `capabilityMatrix[fu_idx][opClass].pipelined` for the operation currently executing on FU `fu_idx`. The `fu_complete_free_fu` signal is derived from this per-FU flag (Section 2.8). If this flag is incorrect, pipelined FUs may be freed at the wrong time, causing double-allocation (constraint 1 violation) or FU leaks. The pool-level `pipelined[opClass]` array must also be consistent (false if any FU for that op class is non-pipelined), but it is not used for `fu_complete_free_fu` derivation in hardware.
 
 11. **Squash-completion priority:** When both a squash and a completion event occur in the same cycle for the same FU, squash must take priority. The completion counter must be cleared, `fu_complete_valid` must not be asserted, and the FU must be freed immediately (eager free). This prevents spurious completion signals for squashed instructions (see Section 3.4).
+
+12. **Completion timing authority:** For multi-cycle operations (`opLatency > 1`), `fu_complete_valid` is the **authoritative** completion signal. The `fu_op_latency` output reports the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. The FUPool's internal completion counter uses the per-FU `capabilityMatrix[fu_idx][opClass].opLatency`, which may fire earlier than `fu_op_latency` suggests. The IQ must not rely on `fu_op_latency` for completion detection — it must use `fu_complete_valid` (for multi-cycle ops) or handle 1-cycle ops directly (see Section 2.5).
 
 ---
 
@@ -1573,3 +1588,93 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Changes made:**
 - Section 7.11: Added new deviation entry documenting the per-FU completion state registers, comparing gem5's `FUCompletion` event objects with hardware's fixed register file approach, including storage type, multi-completion handling, `freeFU` flag mapping, and instruction identification.
+
+### Round-3 DS/GLM/Kimi-1 (LOW): Multiple FUDesc entries with same op class, different latencies not explicitly called out
+
+**Issue:** The spec documents the construction behavior implicitly through pseudocode — `maxOpLatencies` takes the maximum and `pipelined` takes the AND — but this is not called out as a design consideration. When two or more `FUDesc` entries provide the same op class with different latencies or pipelined properties, the pool-level summaries may not reflect any individual FU's actual properties.
+
+**Validation:** VALIDATED. C++ confirms at [fu_pool.cc:124-128](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L124): `maxOpLatencies` takes the maximum, `pipelined` takes the AND. The per-FU `capabilityMatrix` entries store exact values, but the pool-level aggregation behavior deserves explicit mention for hardware designers configuring the FU pool.
+
+**Changes made:**
+- Section 2.1: Added "Multiple FUDesc entries with the same op class" paragraph explicitly documenting the conservative aggregation behavior and its implications.
+
+### Round-3 DS-4 (LOW): `fu_squash_seqnum = 0` for full pipeline flush not explicitly justified
+
+**Issue:** The spec mentions that `fu_squash_seqnum` can be set to 0 for a complete pipeline flush but does not explain why this works — the `>` comparison correctly excludes FUs with seqnum 0 (initial/reset value indicating not in use).
+
+**Validation:** VALIDATED. The squash comparison `completionSeqNum[fu_idx] > fu_squash_seqnum` with `fu_squash_seqnum = 0` frees all FUs with `completionSeqNum > 0` (i.e., all active FUs). FUs with `completionSeqNum = 0` are not in use and are correctly excluded.
+
+**Changes made:**
+- Section 3.4: Expanded the "Full squash" paragraph to explain why `fu_squash_seqnum = 0` works, including the `>` comparison semantics and the meaning of seqnum 0.
+
+### Round-3 DS-5 (LOW): `FUQueueDepth` unused entries not explicitly stated as don't-care
+
+**Issue:** For op classes with fewer FUs than `FUQueueDepth`, the entries `funcUnitsIdx[size..FUQueueDepth-1]` are never accessed but this is not explicitly stated, which could confuse hardware implementers about initialization requirements.
+
+**Validation:** VALIDATED. The `getFU()` operation wraps modulo `size` (valid entries), never accessing entries beyond `size`. The depth derivation pseudocode shows `funcUnitsIdx[size..FUQueueDepth-1] = don't care` but this could be more prominent.
+
+**Changes made:**
+- Section 5.2: Added "Unused entries" paragraph explicitly stating that entries beyond `size` are don't-care, never accessed by `getFU()`, and need not be initialized.
+
+### Round-3 DS-6/GLM-6 (MEDIUM): Per-thread squash `fu_squash_tid` should be recommended for SMT designs
+
+**Issue:** The `fu_squash_tid` extension is documented as optional, but for SMT designs the lazy-free approach for per-thread squashes wastes FU cycles for the entire duration of the squashed instructions' completion counters. The extension should be recommended (not just optional) for SMT implementations.
+
+**Validation:** VALIDATED. C++ has no FUPool squash interface — the IQ handles per-thread squash by ignoring completions. The hardware eager-free approach is a design addition, and the `fu_squash_tid` extension enables correct eager-free for per-thread squashes at modest cost (`ThreadIdWidth` bits per FU).
+
+**Changes made:**
+- Section 2.9: Added "Per-thread squash extension (recommended for SMT designs)" paragraph with explicit recommendation for SMT implementations, including the squash comparison formula, cost analysis, and rationale.
+
+### Round-3 DS-7/GLM-5 (LOW): `completionSeqNum` truncation scheme not concretely specified
+
+**Issue:** The spec mentions truncating `completionSeqNum` for squash comparison but does not provide a concrete scheme with wrap-around correctness analysis.
+
+**Validation:** VALIDATED. The area savings from truncation are significant (~3× reduction in `completionSeqNum` storage). A concrete scheme with correctness analysis would guide implementers.
+
+**Changes made:**
+- Section 5.5: Added "Concrete truncation scheme" paragraph specifying a 16-bit truncated register with wrap-around subtraction comparison, threshold-based detection, and area savings calculation.
+
+### Round-3 DS-8 (LOW): Completion buffer depth not tied to `CompletionWidth`
+
+**Issue:** The completion buffer depth recommendation of `2 × IssueWidth` does not reference the `CompletionWidth` parameter, making the relationship between buffer depth and completion bus width unclear.
+
+**Validation:** VALIDATED. The buffer depth depends on the completion bus width — with `CompletionWidth = Min(IssueWidth, numFU)`, the buffer needs to absorb at most one cycle's worth of overflow.
+
+**Changes made:**
+- Section 3.5: Updated the "Completion buffer depth" note to explicitly tie the `2 × IssueWidth` recommendation to the `CompletionWidth = Min(IssueWidth, numFU)` configuration, with rationale.
+
+### Round-3 DS-3/GLM-3 (LOW): `fu_op_latency` vs per-FU latency asymmetry not consolidated
+
+**Issue:** The asymmetry between the pool-level `fu_op_latency` output and the per-FU completion counter latency is discussed in Sections 2.5, 3.2, and 7.6 but never consolidated into a single authoritative statement.
+
+**Validation:** VALIDATED. The information is scattered across multiple sections. A consolidated summary in Section 7.6 (where the deviation is documented) would improve clarity.
+
+**Changes made:**
+- Section 7.6: Added "Summary of latency signal relationships" paragraph consolidating the two latency signals, their semantics, and the `fu_complete_valid` authority rule, with cross-references to relevant sections.
+
+### Round-3 Kimi-6 (MEDIUM): "Completion timing guarantee" should be a formal constraint
+
+**Issue:** The "Completion timing guarantee" note in Section 2.5 is important enough to be elevated to a formal property in Section 8 (Functional Correctness Constraints) rather than being embedded in a note.
+
+**Validation:** VALIDATED. The rule that `fu_complete_valid` is the authoritative completion signal (not `fu_op_latency`) is a critical correctness constraint that should be formally stated alongside the other constraints.
+
+**Changes made:**
+- Section 8: Added constraint 12 "Completion timing authority" formally stating that `fu_complete_valid` is the authoritative completion signal and the IQ must not rely on `fu_op_latency` for completion detection.
+
+### Round-3 Kimi-7 (LOW): Filter evaluation ordering should be explicit in pseudocode
+
+**Issue:** The filter evaluation ordering (Step 2 must run after Step 1) is documented as a note but should be part of the squash pseudocode's explicit sequencing for clarity.
+
+**Validation:** VALIDATED. The ordering dependency is critical for correctness — if the filter runs concurrently with or before the squash loop, it would preserve entries for FUs about to be eagerly freed. Making the sequencing explicit in the pseudocode prevents implementation errors.
+
+**Changes made:**
+- Section 3.4: Updated squash pseudocode to use explicit "Step 1" and "Step 2" labels with a sequencing comment stating Step 2 must run after Step 1 has completed all `unitBusy` updates.
+
+### Round-3 GLM-7 (LOW): `fu_complete_free_fu` semantics repeated in three locations
+
+**Issue:** `fu_complete_free_fu` semantics are described in Section 2.8, Section 3.5, and the top-level spec Section 3.3.7. The descriptions are consistent but lack primary/secondary referencing.
+
+**Validation:** PARTIALLY VALIDATED. The repetition serves different contexts (functionality, interface, top-level). Adding a cross-reference to the primary definition in Section 2.8 would reduce ambiguity.
+
+**Changes made:**
+- Section 3.5: Updated `fu_complete_free_fu` signal description to include "primary definition in Section 2.8" cross-reference.

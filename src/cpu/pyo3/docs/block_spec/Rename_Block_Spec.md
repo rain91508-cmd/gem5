@@ -158,6 +158,20 @@ For each source register in the instruction:
 4. **Write** the physical source register into the instruction bundle
    (`ri_inst_phys_src_reg[src_idx]`).
 
+> **MiscRegClass source lookup behavior:** For MiscRegClass source registers,
+> the RenameMap lookup returns the same physical register as the architectural
+> register (identity mapping — matching the destination behavior in Section
+> 2.2.2). The Scoreboard query at step 3 then checks readiness. For
+> `isAlwaysReady()` misc registers, the Scoreboard returns `true`
+> unconditionally (see Scoreboard block spec Section 2.3). For non-serializing
+> fixed-mapping misc registers, the Scoreboard returns the actual readiness
+> state, which may be `false` if a prior write is still in-flight — this is
+> the condition detected by the WAW hazard check (Section 2.9). The lookup and
+> Scoreboard query are unconditional for all source register classes including
+> MiscRegClass, matching gem5's `renameSrcRegs()` at
+> [rename.cc:1061](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1061) which
+> calls `map->lookup(flat_reg)` for every source register.
+
 #### 2.2.2 Destination Register Renaming (`renameDestRegs`)
 
 > **Ordering constraint:** For each instruction, source registers are renamed
@@ -302,6 +316,22 @@ destination registers where `phys_dest_reg != prev_phys_reg`. The ROB entry
 fields `robii_prev_phys_reg` and `robii_phys_dest_reg` are therefore **essential**
 for correct commit-time register reclamation — they must be present in every
 ROB entry and must be readable by Commit at commit time.
+
+> **Commit-time reclamation edge cases:** In gem5, `removeFromHistory()` has two
+> defensive checks: (1) `historyBuffer[tid].empty()` at
+> [rename.cc:1001](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1001) — early
+> return if no entries to reclaim, and (2) `hb_it->instSeqNum > inst_seq_num`
+> at [rename.cc:1004](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1004) —
+> early return on old sequence number (can occur after a syscall squashed all
+> younger entries). In this spec's ROB-based approach, these edge cases are
+> handled implicitly: (1) an empty ROB has no entries to reclaim (the commit
+> head equals the tail), and (2) the commit head always advances in program
+> order, so a sequence-number discontinuity from a prior squash does not cause
+> incorrect reclamation — the ROB entries after the squash point were already
+> removed during squash recovery. A hardware implementation should ensure that
+> the commit head advancement logic correctly handles the case where the ROB
+> is empty (no reclamation needed) and where a squash has removed entries
+> between the commit head and tail (the head advances to the squash point).
 
 The `rob_insert_set_can_commit` flag is asserted for instructions that bypass
 normal writeback and should be marked as commit-ready at insert time. This
@@ -507,6 +537,15 @@ The flag is cleared during squash recovery.
 > needs `serializeOnNextInst`) and the "SerializeAfter followed by squash"
 > case (where gem5 must clear the flag during squash recovery) uniformly
 > through the signal's assertion/deassertion lifecycle.
+>
+> **`bc_serialize_after_active` interaction with squash:** If the
+> `SerializeAfter` instruction itself is squashed (its `seqNum > squash_seq_num`),
+> Commit deasserts `bc_serialize_after_active[tid]` as part of the squash
+> processing — the instruction is no longer in-flight, so the serialization
+> constraint is removed. This is handled automatically by the signal lifecycle:
+> Commit asserts the signal when the `SerializeAfter` instruction enters the ROB
+> and deasserts it when the instruction either commits or is squashed. No
+> explicit Rename-side logic is needed to handle this case.
 
 ### 2.8 Physical Register Availability Check
 
@@ -938,15 +977,17 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    > pointer and count to their checkpoint-time values. The hardware mechanism
    > is one of:
    >
-   > - **Head/tail/count snapshot (recommended):** Each checkpoint stores
-   >   `{head, tail, count}` per register class. Restore writes all three
-   >   fields back. This is the simplest mechanism and matches the
-   >   circular-buffer FIFO implementation used in hardware. Area overhead:
+   > - **Head/tail/count snapshot (mandatory for checkpoint-based recovery):**
+   >   Each checkpoint stores `{head, tail, count}` per register class. Restore
+   >   writes all three fields back. This is the simplest mechanism and matches
+   >   the circular-buffer FIFO implementation used in hardware. Area overhead:
    >   `NumCheckpoints × NumRegClasses × 3 × log2(NumPhysRegs)` bits —
    >   typically negligible compared to the rename map snapshot itself.
-   >   **Recommended for hardware implementations** due to its simplicity,
-   >   deterministic restore latency, and natural fit with circular-buffer
-   >   FIFO implementations.
+   >   **This is the mandatory mechanism for any hardware implementation using
+   >   checkpoint-based recovery** due to its simplicity, deterministic restore
+   >   latency, and natural fit with circular-buffer FIFO implementations.
+   >   Head-pointer-only checkpointing is **insufficient** — it cannot correctly
+   >   determine how many entries to restore, leading to FreeList corruption.
    > - **Undo log:** Record each FreeList allocation as a log entry
    >   `{regClass, physRegId}`. On checkpoint restore, replay the log in
    >   reverse to push allocated registers back onto the FreeList. This avoids
@@ -1317,7 +1358,15 @@ in-flight counts, decremented by `bc_dispatched_to_lq[tid]` and
 `bc_dispatched_to_sq[tid]` respectively.
 
 > **HW optimization:** With combinational occupancy readback (see Section 2.6.5),
-> these counters are eliminated.
+> **all three** shadow counters — `instsInProgress[tid]`, `loadsInProgress[tid]`,
+> and `storesInProgress[tid]` — are eliminated. The same write-bypass mechanism
+> that eliminates `instsInProgress` also eliminates the load/store counters:
+> `bc_free_lq_entries[tid]` and `bc_free_sq_entries[tid]` with write-bypass
+> reflect same-cycle dispatches, making the `loadsInProgress` and
+> `storesInProgress` adjustments in the LQ/SQ hazard formulas
+> (Section 2.6.3, 2.6.4) unnecessary. The formulas simplify to direct
+> `bc_free_lq/sq_entries[tid]` reads, just as the ROB/IQ formulas simplify
+> to direct `bc_free_rob/iq_entries[tid]` reads.
 
 > **Hardware underflow protection:** In gem5, the decrement loop at
 > [rename.cc:468-475](file:///home/cp/gem5/src/cpu/o3/rename.cc#L468-L475)
@@ -1374,6 +1423,16 @@ scenarios must be considered:
    for rename bandwidth. This can cause starvation of later-listed threads
    under sustained pressure. A round-robin or credit-based arbitration policy
    is recommended for hardware implementations but not mandated by this spec.
+
+> **Round-robin arbitration interaction with `activeThreads`:** When
+> `RenameArbPolicy = RoundRobin` (Section 6), the round-robin pointer
+> **replaces** the `activeThreads` list ordering for thread selection in the
+> rename loop. Each cycle, the pointer advances to the next active thread
+> (skipping idle threads), ensuring fair bandwidth distribution. The
+> `activeThreads` list is still used for non-arbitration purposes (e.g.,
+> iterating all active threads for per-thread state updates in `tick()` step 6).
+> With `RenameArbPolicy = PriorityOrder`, the `activeThreads` list order is
+> used directly (gem5 behavior).
 
 ### 2.17 Reset and Initialization
 
@@ -1493,6 +1552,9 @@ referenced sections. A hardware implementation must handle each case correctly.
 | `Running → Idle` implicit transition | 5.1, 5.2 | When `renameInsts()` returns early because both `insts[tid]` and `skidBuffer[tid]` are empty, the thread effectively transitions to `Idle` without an explicit state change. The transition is not latched — the thread is considered `Idle` when no instructions are available and no stall condition is active. | Must handle — same as gem5 (implicit transition) |
 | Checkpoint save bandwidth contention | 2.11, 5.3.1 | When a branch instruction requires a checkpoint save but the previous save has not yet completed (`rmap_ckpt_save_done` not asserted), Rename must stall. This is a structural hazard on the checkpoint save port. | Must handle — stall until save completes; use `SkipUnconditional` policy to reduce stall frequency |
 | Consecutive `SerializeBefore` instructions | 2.7.1, 8.3 | If a `SerializeBefore` instruction is encountered while the thread is already in `SerializeStall`, the second instruction remains in the queue and is processed after the first `SerializeStall` resolves. The pseudocode handles this correctly (the `break` on `SerializeBefore` detection leaves the instruction at the front of the queue). | Must handle — same as gem5 |
+| `bc_serialize_after_active` + squash | 2.7.2 | If the `SerializeAfter` instruction is squashed, Commit deasserts `bc_serialize_after_active[tid]` automatically (the instruction is no longer in-flight). No explicit Rename-side logic is needed. | Handled by signal lifecycle — no additional logic needed |
+| Blocked/Unblocking → Squashing cleanup | 5.3.6 | When a squash arrives while the thread is Blocked or Unblocking, the block signal must be cleared (`bc_rename_unblock[tid]` asserted) and `resumeSerialize[tid]` set to false. | Must handle — same as gem5 |
+| Commit-time reclamation with empty ROB | 2.5 | If the ROB is empty at commit time, no reclamation is needed (no entries to process). Handled implicitly by the ROB head == tail condition. | Handled implicitly — no special logic needed |
 
 ### 2.19 Physical Register Lifecycle
 
@@ -2625,6 +2687,15 @@ re-queued at the front of the rename input.
 Triggered by `bc_rename_squash[tid]`. Previous state is saved in
 `resumeSerialize` / `resumeUnblocking` flags to determine post-squash state.
 
+**Blocked/Unblocking → Squashing cleanup:** When the thread was in `Blocked` or
+`Unblocking` at the time of squash, the `squash()` function clears the block
+signal by asserting `bc_rename_unblock[tid]` (matching gem5's
+`toDecode->renameUnblock[tid] = 1` at [rename.cc:383](file:///home/cp/gem5/src/cpu/o3/rename.cc#L383))
+and clears `resumeSerialize[tid]` to `false`. The `serializeInst[tid]` is also
+nulled. This cleanup ensures that the block signal does not persist across the
+squash — after the squash completes, the thread resumes from a clean state
+(determined by the resume flags) rather than remaining blocked.
+
 **`resumeSerialize` logic:** Set when the thread was in `SerializeStall` at the
 time of squash **and** the held serializing instruction survives the squash
 (`serializeInst[tid]->seqNum <= squash_seq_num`). If the serializing
@@ -2772,8 +2843,10 @@ FreeList reclamation is consolidated in Commit.
 
 | Aspect | gem5 | This Spec (HW Recommendation) |
 |--------|------|-------------------------------|
-| Counters | `instsInProgress[tid]`, `loadsInProgress[tid]`, `storesInProgress[tid]` in Rename | Eliminated |
-| Free-entry formula | `freeEntries - (inProgress - dispatched)` | Direct read of `bc_free_*_entries` |
+| Counters | `instsInProgress[tid]`, `loadsInProgress[tid]`, `storesInProgress[tid]` in Rename | **All three eliminated** |
+| Free-entry formula (ROB/IQ) | `freeEntries - (instsInProgress - dispatched)` | Direct read of `bc_free_rob/iq_entries` |
+| Free-entry formula (LQ) | `freeEntries - (loadsInProgress - dispatchedToLQ)` | Direct read of `bc_free_lq_entries` |
+| Free-entry formula (SQ) | `freeEntries - (storesInProgress - dispatchedToSQ)` | Direct read of `bc_free_sq_entries` |
 | Prerequisite | TimeBuffer pipeline latency creates in-flight gap | Combinational (same-cycle) occupancy readback from IQ/ROB/LSQ **with write-bypass** (same-cycle writes reflected in reads — see Section 2.6.5) |
 | SerializeStall condition | `!emptyROB[tid] || instsInProgress[tid]` | `!bc_rob_empty[tid]` (sufficient since no in-flight gap) |
 
@@ -2781,7 +2854,9 @@ FreeList reclamation is consolidated in Commit.
 > it, combinational readback alone leaves a same-cycle gap (Rename inserts N
 > instructions but the readback doesn't reflect them until the next cycle),
 > requiring the shadow counters to be retained. See Section 2.6.5 for the
-> full bypass implementation details.
+> full bypass implementation details. The same write-bypass mechanism eliminates
+> all three counters: `instsInProgress` (ROB/IQ bypass), `loadsInProgress`
+> (LQ bypass), and `storesInProgress` (SQ bypass).
 
 ### 7.6 Rename → Commit Forward Path
 
@@ -3039,6 +3114,18 @@ procedure doSquash(squash_seq_num, tid):
 > is the operational counterpart to the prose description in Section 2.11.
 > Section 2.11 provides the rationale for unconditional scoreboard set and
 > walk direction; this section provides the step-by-step procedure.
+
+> **Squash walk abort:** If a new squash signal (`bc_rename_squash[tid]`)
+> arrives while this walk is in progress (before `rob_squash_walk_done`), the
+> current walk is aborted. The abort protocol is:
+> 1. Discard any speculative write buffer entries accumulated during the
+>    aborted walk (if using the speculative buffer approach — see Section 3.7.5).
+> 2. Retain `freeingInProgress[tid]` entries from the aborted walk (they are
+>    correct because the new squash is a superset of the aborted one).
+> 3. Initiate a new walk from the new squash point (or checkpoint restore if
+>    a usable checkpoint exists).
+> See Section 3.7.5 for the full abort handshake protocol and the alternative
+> (direct SRAM write + second walk) approach.
 
 ---
 

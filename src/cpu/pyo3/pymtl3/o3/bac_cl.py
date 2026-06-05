@@ -7,8 +7,8 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .bpred_unit_cl import BPredUnitCL
 from .params import O3Params as P
+from .bpred_unit_cl import BPredUnitCL
 
 
 class BACCL(Component):
@@ -42,14 +42,10 @@ class BACCL(Component):
         def backward_ctrl_rdy():
             return True
 
-        s.backward_ctrl = CalleeIfcCL(
-            method=backward_ctrl_method, rdy=backward_ctrl_rdy
-        )
+        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
 
         s.bpu_req_internal = CallerIfcCL(Type=None)
-        s.bpu_resp_internal = CalleeIfcCL(
-            method=lambda req: None, rdy=lambda: True
-        )
+        s.bpu_resp_internal = CalleeIfcCL(method=lambda req: None, rdy=lambda: True)
 
         s.bpu.bpu_req //= s.bpu_req_internal
         s.bpu.bpu_resp //= s.bpu_resp_internal

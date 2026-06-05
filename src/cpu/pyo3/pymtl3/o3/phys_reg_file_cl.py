@@ -1,12 +1,10 @@
 import os
 import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
-
 from .params import O3Params as P
 
 
@@ -18,9 +16,7 @@ class PhysRegFileCL(Component):
     Writeback stage.
     """
 
-    def construct(
-        s, num_int_regs=P.NumPhysIntRegs, num_float_regs=P.NumPhysFloatRegs
-    ):
+    def construct(s, num_int_regs=P.NumPhysIntRegs, num_float_regs=P.NumPhysFloatRegs):
         s.num_int_regs = num_int_regs
         s.num_float_regs = num_float_regs
 

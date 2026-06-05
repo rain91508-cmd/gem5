@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -34,7 +20,7 @@ class FetchToICacheReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "FetchToICacheReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'FetchToICacheReq':
         return cls(
             icache_req_valid=d.get("icache_req_valid", False),
             icache_req_paddr=d.get("icache_req_paddr", 0),
@@ -58,7 +44,7 @@ class ICacheToFetchResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "ICacheToFetchResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'ICacheToFetchResp':
         return cls(
             icache_resp_valid=d.get("icache_resp_valid", False),
             icache_resp_data=d.get("icache_resp_data", 0),

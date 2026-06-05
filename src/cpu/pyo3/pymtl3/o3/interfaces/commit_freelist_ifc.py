@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -32,10 +18,8 @@ class CommitFreeListReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "CommitFreeListReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'CommitFreeListReq':
         return cls(
             cmt_fl_free_req_valid=d.get("cmt_fl_free_req_valid", False),
-            cmt_fl_free_phys_reg=PhysRegId.from_dict(
-                d.get("cmt_fl_free_phys_reg", PhysRegId().to_dict())
-            ),
+            cmt_fl_free_phys_reg=PhysRegId.from_dict(d.get("cmt_fl_free_phys_reg", PhysRegId().to_dict())),
         )

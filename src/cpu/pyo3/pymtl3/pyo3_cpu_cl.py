@@ -19,10 +19,10 @@ if _pyisa_out_path not in sys.path:
 
 from pymtl3 import *
 
-from .o3 import O3CoreCL
 from .pl2_cache import PyO3PL2CacheCL
 from .pyo3_mmu_cl import PyO3MMUCL
 from .simple_pipeline import SimplePipelineCL
+from .o3 import O3CoreCL
 
 
 class PyO3CPUCL(Component):

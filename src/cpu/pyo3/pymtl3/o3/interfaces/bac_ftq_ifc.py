@@ -1,26 +1,10 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
 
 
-def _u16(val: int) -> int:
-    return int(val) & 0xFFFF
+def _u16(val: int) -> int: return int(val) & 0xFFFF
 
 
 @dataclass
@@ -51,7 +35,7 @@ class BacToFtqReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BacToFtqReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'BacToFtqReq':
         return cls(
             ftq_entry_valid=d.get("ftq_entry_valid", False),
             ftq_seqnum=d.get("ftq_seqnum", 0),
@@ -69,9 +53,7 @@ class BacToFtqReq:
 class BacToFtqResp:
     """BAC → FTQ response (Section 3.1.1)"""
 
-    ftq_full: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
+    ftq_full: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
     ftq_entry_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -81,7 +63,7 @@ class BacToFtqResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BacToFtqResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'BacToFtqResp':
         return cls(
             ftq_full=d.get("ftq_full", [False] * P.MaxThreads),
             ftq_entry_count=d.get("ftq_entry_count", 0),

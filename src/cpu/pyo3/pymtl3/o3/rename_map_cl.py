@@ -1,12 +1,10 @@
 import os
 import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
-
 from .params import O3Params as P
 
 
@@ -18,12 +16,7 @@ class RenameMapCL(Component):
     Commit for squash recovery.
     """
 
-    def construct(
-        s,
-        num_arch_regs=P.NumArchIntRegs,
-        num_phys_regs=P.NumPhysIntRegs,
-        max_threads=P.MaxThreads,
-    ):
+    def construct(s, num_arch_regs=P.NumArchIntRegs, num_phys_regs=P.NumPhysIntRegs, max_threads=P.MaxThreads):
         s.num_arch_regs = num_arch_regs
         s.num_phys_regs = num_phys_regs
         s.max_threads = max_threads
@@ -34,9 +27,7 @@ class RenameMapCL(Component):
         def rename_req_rdy():
             return True
 
-        s.rename_req = CalleeIfcCL(
-            method=rename_req_method, rdy=rename_req_rdy
-        )
+        s.rename_req = CalleeIfcCL(method=rename_req_method, rdy=rename_req_rdy)
 
         def set_req_method(req):
             pass

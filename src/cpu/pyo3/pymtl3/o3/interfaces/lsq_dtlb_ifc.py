@@ -1,21 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
 
 
 @dataclass
@@ -36,7 +22,7 @@ class LSQToDTLBReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "LSQToDTLBReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'LSQToDTLBReq':
         return cls(
             dtlb_req_valid=d.get("dtlb_req_valid", False),
             dtlb_req_vaddr=d.get("dtlb_req_vaddr", 0),
@@ -63,12 +49,10 @@ class DTLBToLSQResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DTLBToLSQResp":
+    def from_dict(cls, d: Dict[str, Any]) -> 'DTLBToLSQResp':
         return cls(
             dtlb_resp_valid=d.get("dtlb_resp_valid", False),
             dtlb_resp_paddr=d.get("dtlb_resp_paddr", 0),
-            dtlb_resp_fault=FaultInfo.from_dict(
-                d.get("dtlb_resp_fault", FaultInfo().to_dict())
-            ),
+            dtlb_resp_fault=FaultInfo.from_dict(d.get("dtlb_resp_fault", FaultInfo().to_dict())),
             dtlb_resp_miss=d.get("dtlb_resp_miss", False),
         )

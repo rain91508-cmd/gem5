@@ -68,19 +68,22 @@ For each instruction entering dispatch:
 
 | Instruction Type | IQ Insertion | LSQ Insertion | IQ Insert Qualifier | `setCanCommit()` | gem5 Function |
 |-----------------|--------------|---------------|---------------------|-------------------|---------------|
-| **Non-memory op** | Yes (`iq_insert_valid`) | — | `00` (normal) | — | `instQueue.insert(inst)` |
-| **Load** | Yes | Yes (LQ) | `00` (normal) | — | `ldstQueue.insertLoad()` + `instQueue.insert()` |
-| **Store** | Yes | Yes (SQ) | `00` (normal) | — | `ldstQueue.insertStore()` + `instQueue.insert()` |
-| **Store conditional** | Yes | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
-| **Atomic (AMO)** | Yes | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
-| **Barrier (read/write)** | Yes | — | `10` (barrier) | Yes | `instQueue.insertBarrier()` |
-| **Non-speculative non-mem** | Yes | — | `01` (non-speculative) | Yes | `instQueue.insertNonSpec(inst)` |
+| **Non-memory op** | Yes (normal) | — | `00` (normal) | — | `instQueue.insert(inst)` |
+| **Load** | Yes (normal) | Yes (LQ) | `00` (normal) | — | `ldstQueue.insertLoad()` + `instQueue.insert()` |
+| **Store** | Yes (normal) | Yes (SQ) | `00` (normal) | — | `ldstQueue.insertStore()` + `instQueue.insert()` |
+| **Store conditional** | Yes (non-spec) | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
+| **Atomic (AMO)** | Yes (non-spec) | Yes (SQ) | `01` (non-speculative) | Yes | `ldstQueue.insertStore()` + `instQueue.insertNonSpec()` |
+| **Barrier (read/write)** | Yes (barrier) | — | `10` (barrier) | Yes | `instQueue.insertBarrier()` |
+| **Non-speculative non-mem** | Yes (non-spec) | — | `01` (non-speculative) | Yes | `instQueue.insertNonSpec(inst)` |
 | **NOP** | No (bypass) | — | — | Yes | `setIssued(); setExecuted(); setCanCommit(); instQueue.recordProducer(inst)` ([iew.cc:1050-1062](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1062)) |
 
 > **NOP bypass semantics (gem5 behavior):** NOPs have `numDestRegs() == 0`, so
-> `recordProducer()` never executes the `addToProducers()` loop. NOPs are
-> marked issued/executed/can-commit immediately at dispatch and never enter the
-> IQ or the writeback path. See
+> `recordProducer()` — which internally calls `addToProducers()` (confirmed at
+> [inst_queue.hh:307-310](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L307-L310)) —
+> never executes the `addToProducers()` loop body (the loop iterates over
+> `numDestRegs()` at [inst_queue.cc:1509](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1509),
+> which is zero for NOPs). NOPs are marked issued/executed/can-commit
+> immediately at dispatch and never enter the IQ or the writeback path. See
 > [iew.cc:1050-1062](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1050-L1062).
 > Because `numDestRegs() == 0`, NOPs bypass both IQ insertion (no scheduling
 > needed) and the `writebackInsts()` path (no destination register to mark
@@ -191,23 +194,31 @@ Rename.
 processing each thread's dispatch independently. Dispatch bandwidth
 (`dispatchWidth`) is **per-thread**, not shared — each thread can dispatch up
 to `dispatchWidth` instructions per cycle. There is no explicit round-robin or
-age-based arbitration between threads at dispatch time. A hardware
-implementation should define an explicit SMT dispatch arbitration policy as a
-design-time parameter. The default policy is **iteration-order** (matching
-gem5's `activeThreads` list order, which is effectively FIFO). Alternative
-policies include **round-robin** (rotating priority each cycle) and
-**oldest-first** (dispatching the thread with the oldest pending instruction
-first). If a shared dispatch bandwidth model is used (total bandwidth across
-all threads ≤ `dispatchWidth`), an explicit arbiter is required.
+age-based arbitration between threads at dispatch time.
 
-> **SMT dispatch arbitration recommendation:** **Iteration-order** is the
-> simplest match to gem5's behavior and is recommended for initial
-> implementations. **Oldest-first** is recommended for fairness in
-> production hardware — it prevents a single thread from monopolizing
-> dispatch bandwidth when multiple threads have pending instructions, and
-> it naturally prioritizes the thread with the most critical-path
-> instructions. **Round-robin** provides fairness without age-tracking
-> overhead but may not prioritize critical-path instructions.
+> **SMT dispatch arbitration for HW (mandatory):** A hardware implementation
+> must define an explicit SMT dispatch arbitration policy as a design-time
+> parameter. Two bandwidth models are supported:
+>
+> **Per-thread bandwidth model** (matches gem5): Each thread has its own
+> `dispatchWidth` budget. No inter-thread arbitration is needed. This is
+> simpler but can waste bandwidth when one thread has fewer than
+> `dispatchWidth` ready instructions while another thread is stalled.
+>
+> **Shared bandwidth model** (recommended for HW): Total dispatch bandwidth
+> across all threads is `dispatchWidth`. An explicit arbiter selects which
+> threads dispatch each cycle. The mandatory default policy is **oldest-first**
+> (dispatch the thread with the oldest pending instruction first), which
+> naturally prioritizes critical-path instructions and prevents starvation.
+> Alternative policies include **round-robin** (rotating priority each cycle,
+> provides fairness without age-tracking overhead) and **iteration-order**
+> (matches gem5's `activeThreads` list order, simplest but can starve threads).
+> If a shared bandwidth model is used, an explicit arbiter is required.
+>
+> The per-thread bandwidth model is a design decision that may not match
+> typical SMT hardware — most production SMT designs use shared dispatch
+> bandwidth with fair arbitration. A hardware implementation should clearly
+> document which model is used.
 
 **Dispatch atomicity:** When an instruction requires insertion into both the IQ
 and the LSQ (loads, stores, atomics), both insertions must succeed in the same
@@ -285,6 +296,16 @@ instructions from Rename are lost.
   This ensures Rename's `instsInProgress`/`loadsInProgress`/`storesInProgress`
   counters remain consistent even though the instructions were never actually
   dispatched to the IQ/LSQ.
+
+> **Skid buffer hardware implementation:** The skid buffer maps to a
+> per-thread circular FIFO SRAM with depth `skidBufferMax = (renameToIEWDelay + 1) * renameWidth`.
+> The SRAM requires 1 write port (from Rename input via `skidInsert()`) and
+> 1 read port (to dispatch via `dispatchInsts()`). Since dispatch reads from
+> either the skid buffer or the Rename input (never both simultaneously),
+> the read port can be time-multiplexed. The maximum size is bounded and
+> known at design time — for typical parameters (renameToIEWDelay=1,
+> renameWidth=8), the depth is 16 entries. On squash, the entire buffer is
+> invalidated in one cycle (clear valid bits rather than popping entries).
 
 ### 2.3 Issue and Execute
 
@@ -653,6 +674,16 @@ Only instructions passing all three checks proceed to wake dependents, update
 the scoreboard, and update the ROB. Filtered instructions still occupy a
 writeback pipeline register slot but are silently dropped.
 
+> **HW note on writeback filter slot compaction:** Filtered instructions
+> consume a writeback pipeline register slot without producing useful work,
+> wasting writeback bandwidth. A hardware implementation may compact the
+> writeback pipeline register by shifting valid (non-filtered) instructions
+> into contiguous slots, reclaiming filtered slots for other completing
+> instructions. This increases effective writeback throughput at the cost of
+> a per-slot compaction mux. Without compaction, the worst-case effective
+> writeback bandwidth is `wbWidth - (number of filtered instructions)`, which
+> may be significantly less than `wbWidth` during squash-heavy workloads.
+
 #### 2.4.3 Multi-Cycle Writeback and instToCommit Timing
 
 The `instToCommit()` function
@@ -679,23 +710,20 @@ writebacks in the same cycle), they are placed into the writeback pipeline
 register in the order `instToCommit()` is called, which corresponds to the
 IQ's issue order (oldest-first within the IQ's age-ordered ready queues) for
 synchronous completions, and D-cache response arrival order for async load
-writebacks. A hardware implementation may add explicit age-based writeback
-arbitration (oldest seqNum first) as a design enhancement to reduce
-worst-case writeback latency for older instructions, but this is not modeled
-in gem5.
+writebacks.
 
-> **Minimum writeback arbitration policy for HW:** A hardware implementation
+> **Writeback arbitration policy for HW (mandatory):** A hardware implementation
 > must define an explicit writeback arbitration policy via the
-> `WritebackArbitrationPolicy` design parameter (Section 6). **FIFO (issue-order)**
-> is the minimum requirement, matching gem5's behavior. **Age-based (oldest
-> seqNum first)** is recommended for hardware, as it reduces worst-case
-> writeback latency for older instructions that may be on the critical path.
-> Any policy that can cause indefinite starvation of an instruction is
-> unacceptable. The `oldest_first` policy is the recommended default for
-> production hardware because it provides bounded worst-case writeback
-> latency proportional to the number of in-flight instructions, whereas
-> FIFO can cause unbounded latency for an older instruction when younger
-> instructions continuously complete ahead of it.
+> `WritebackArbitrationPolicy` design parameter (Section 6). **`oldest_first`**
+> (age-based, oldest seqNum first) is the **mandatory default** for production
+> hardware — it provides bounded worst-case writeback latency proportional to
+> the number of in-flight instructions and reduces starvation risk for
+> critical-path instructions. **`fifo`** (issue-order, matching gem5 behavior)
+> is available as a gem5-compatibility option but is **not recommended for
+> production hardware** because it can cause unbounded worst-case writeback
+> latency for older instructions when younger instructions continuously
+> complete ahead of them. Any policy that can cause indefinite starvation of
+> an instruction is unacceptable.
 
 **Pending writeback queue:** When writeback bandwidth is exceeded, excess
 instructions occupy future slots in the writeback pipeline register (via the
@@ -845,6 +873,32 @@ This is a combinational model — no read latency is modeled. In hardware,
 `RF_READ_LATENCY` typically ranges from 0 (combinational read, common in
 synthesized designs) to 1 (registered read, GPU-style). The IU→RF→IEW
 critical path is analysis-dependent.
+
+> **Timing impact of `RF_READ_LATENCY = 1`:** When the PhysRegFile has
+> registered read ports (`RF_READ_LATENCY = 1`), the Issue→Execute→Writeback
+> pipeline adds one cycle between Issue and Execute for the register read:
+>
+> ```
+> RF_READ_LATENCY = 0 (default, combinational read):
+>   Cycle N   (Issue):     IQ issues → rf_read_req_valid → rf_read_data (same cycle)
+>   Cycle N+1 (Execute):   inst->execute() → instToCommit()
+>   Cycle N+2 (Writeback): wakeDependents → scoreboard setReg → rf_write
+>
+> RF_READ_LATENCY = 1 (registered read):
+>   Cycle N   (Issue):     IQ issues → rf_read_req_valid
+>   Cycle N+1 (RF Read):  rf_read_data available (registered read latency)
+>   Cycle N+2 (Execute):   inst->execute() → instToCommit()
+>   Cycle N+3 (Writeback): wakeDependents → scoreboard setReg → rf_write
+> ```
+>
+> With `RF_READ_LATENCY = 1`, the back-to-back dependent issue latency
+> increases by 1 cycle: a consumer instruction cannot issue until the cycle
+> after the producer's writeback (instead of the same cycle as the producer's
+> writeback when `RF_READ_LATENCY = 0`). This directly impacts the
+> wakeup-select critical path — the IQ must account for the additional read
+> latency when scheduling dependent instructions. The `issueToExecuteDelay`
+> parameter should be increased to at least 2 when `RF_READ_LATENCY = 1`
+> to accommodate the registered read pipeline stage.
 
 **Write port contention:** The PhysRegFile has `WritebackWidth` write ports
 (Section 3.10). If `wbWidth` instructions complete in the same cycle, each
@@ -1146,7 +1200,12 @@ loop as follows:
 - Once the translation completes (page walker fills the TLB), the instruction
   becomes "deferred-ready" and appears on `iq_deferred_mem_valid`. It is
   re-inserted into `executeInsts()` at the same point in the loop where it
-  was deferred.
+  was deferred — this direct re-entry (bypassing `scheduleReadyInsts()`)
+  is necessary because the instruction was already issued and selected by
+  the IQ; it only needs to re-execute, not re-enter the wakeup-select-issue
+  pipeline. Re-entering via `scheduleReadyInsts()` would require the
+  instruction to be re-inserted into the IQ's ready queues and re-selected,
+  adding unnecessary latency and consuming issue bandwidth.
 
 **Execute loop impact:**
 
@@ -1463,6 +1522,16 @@ which prevents dispatch entirely.
 > instruction immediately. A hardware implementation may choose to detect
 > `SerializeAfter` at dispatch time (in Rename or IEW) to close this window,
 > at the cost of earlier pipeline stalling.
+>
+> **Severity assessment:** For ISAs with strict serialization semantics
+> (e.g., ARM ISB/DSB, RISC-V FENCE), this timing window may be a
+> correctness concern — the ISA may require that no younger instruction
+> executes until the serializing instruction commits. For ISAs where
+> serialization is primarily a performance hint (e.g., x86 SFENCE/LFENCE
+> with weaker ordering), the window is a performance concern but not a
+> correctness violation. A hardware implementation targeting strict
+> serialization ISAs should close this window by detecting `SerializeAfter`
+> at dispatch time and stalling dispatch until the signal deasserts.
 
 See top-level spec Section 2.5 for the HW implementation note on `SerializeAfter`,
 Commit block spec Section 7.2 for signal production details, and IQ block spec
@@ -1678,7 +1747,12 @@ Signal source is indicated in the "gem5 Origin" column.
 > point-to-point dedicated wire from IEW to Commit. The preferred name
 > `iew_has_stores_to_wb` (without the `bc_` prefix) is used in the Commit
 > block spec and the top-level spec; the two names refer to the same signal.
-> A hardware implementation should adopt one naming convention consistently.
+> **Naming resolution:** A hardware implementation should adopt
+> `iew_has_stores_to_wb` consistently across all specs and interface
+> definitions, dropping the `bc_` prefix for signals that are dedicated
+> point-to-point wires rather than shared backward bus signals. This applies
+> to `iew_has_stores_to_wb`, `bc_iew_block`, and `bc_iew_unblock` — all
+> three are dedicated wires that do not traverse the shared backward bus.
 
 ### 3.5 IEW → IQ Interface (insert / commit / wake)
 
@@ -1924,6 +1998,13 @@ Section 2.5 for the full arbitration pseudocode.
 > **Register file port banking:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
 > array represents logical requests that must be arbitrated by the register
 > file's physical port structure (typically 2–4 read ports per bank).
+> The `rf_write_reg_class` signal routes each write to the correct sub-file,
+> enabling independent write port sizing per sub-file. A recommended write
+> port allocation is `WritebackWidth` ports distributed across sub-files
+> based on instruction mix: e.g., for a 4-wide machine with 70% integer,
+> 20% FP, 10% vector, allocate 3 integer write ports, 1 FP write port,
+> and 1 shared FP/vector write port. The PhysRegFile block spec Section 3.5
+> provides the full sub-file partitioning and port arbitration details.
 
 > **Wide register multi-beat signals:** The top-level spec Section 3.3.11
 > defines additional signals for wide register (vector, predicate, matrix)
@@ -1955,7 +2036,7 @@ Up to `MaxWidth` completions per cycle (Section 3.3.22).
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Writeback cycle | Effective address for load/store |
 | `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Writeback cycle | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()` ([commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025)). Most instructions have 0 or 1 misc dest regs; see ROB block spec Section 8 for the sparse SRAM storage recommendation. |
 | `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth | Writeback cycle | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. |
-| `wb_rob_update_size` | log2(MaxWidth+1) | Writeback cycle | Number of valid updates this cycle |
+| `wb_rob_update_size` | log2(MaxWidth+1) | Writeback cycle | Number of valid updates this cycle. **Optional** — derivable from `popcount(wb_rob_update_valid[])`, consistent with `ri_size` and `ie_size`. Retained for interface consistency; a hardware implementation may derive this from the valid bit vector instead. |
 
 ---
 
@@ -1990,7 +2071,10 @@ Cycle N:
     │                                    handled individually within
     │                                    executeInsts() and writebackInsts()
     │                                    via inst->isSquashed() checks.
-    │                                    See Section 5.2 for details.]
+    │                                    For HW, consider replacing this
+    │                                    gate with !robSquashing to save
+    │                                    energy during squash — see
+    │                                    Section 5.2 for details.]
     ├── executeInsts()                      [Process FU completions, branch
     │                                       mispredict, memory violations;
     │                                       fills writeback pipeline register
@@ -2355,6 +2439,21 @@ declared as `StageStatus dispatchStatus[MaxThreads]` at
 > ([iew.cc:1169-1184](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1169-L1184));
 > in `writebackInsts()`, squashed instructions are excluded from wakeup
 > and Scoreboard updates ([iew.cc:1405](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1405)).
+>
+> **HW design note — replacing the no-op gate:** A hardware implementation
+> may replace the no-op `exeStatus != Squashing` gate with a meaningful
+> `!robSquashing` gate on Phase 4 (Execute + Writeback). When
+> `bc_iew_rob_squashing[tid]` is asserted, all in-flight instructions for
+> that thread will eventually be squashed, so executing them wastes energy.
+> Gating Phase 4 on `!robSquashing` avoids processing instructions that will
+> be squashed, reducing energy consumption. However, this is a **deviation
+> from gem5 behavior** — gem5 continues to execute and writeback instructions
+> during `robSquashing`, relying on individual `isSquashed()` checks. A
+> hardware implementation that gates Phase 4 must ensure that any
+> instructions already in the execute pipeline (between IQ issue and
+> writeback) are properly drained or cancelled, and that FU completion
+> events for squashed instructions are handled correctly (the IQ's
+> `wbOutstanding` counter must still be decremented).
 
 The `exeStatus` transitions:
 - **Running → Idle**: When `!instQueue.hasReadyInsts() && !ldstQueue.willWB() && !any_unblocking` — no ready instructions, no stores to write back, and no thread is unblocking its dispatch
@@ -2424,7 +2523,9 @@ stores cannot be written back while another store is in flight.
 | `wbWidth` | runtime | — | Maximum instructions written back per cycle |
 | `StoreWritebackWidth` | design | 1 (minimum under TSO) | Maximum stores written back to D-cache per cycle. In gem5, `writebackStores()` is unbounded; hardware requires a fixed limit. Under TSO, `storeInFlight` constrains this to 1. |
 | `PendingWBQueueDepth` | design | `wbWidth * 2` (recommended) | Depth of the bounded pending writeback queue. When the writeback pipeline register is full (all `wbWidth` slots occupied across `wbCycle` entries), excess instructions are buffered in this queue. If the queue is also full, execute stalls. In gem5, the `TimeBuffer<IEWStruct>` serves this role with depth `iewToCommitDelay + 1` (default 2), but hardware should use a dedicated queue with an explicit depth bound to prevent unbounded `wbCycle` growth (Section 2.4.3). |
-| `WritebackArbitrationPolicy` | design | `oldest_first` | Writeback arbitration policy when multiple instructions compete for writeback bandwidth. `fifo` = FIFO order (matches gem5 behavior — first instruction to call `instToCommit()` gets the first slot); `oldest_first` = age-based arbitration (oldest seqNum first, recommended for hardware — reduces worst-case writeback latency for critical-path instructions). Any policy that can cause indefinite starvation of an instruction is unacceptable. See Section 2.4.3 for the writeback arbitration analysis. |
+| `WritebackArbitrationPolicy` | design | `oldest_first` | Writeback arbitration policy when multiple instructions compete for writeback bandwidth. **`oldest_first`** (mandatory default) = age-based arbitration (oldest seqNum first — provides bounded worst-case writeback latency, reduces starvation risk); **`fifo`** (gem5-compatibility option) = FIFO order (first instruction to call `instToCommit()` gets the first slot — can cause unbounded worst-case latency for older instructions). Any policy that can cause indefinite starvation of an instruction is unacceptable. See Section 2.4.3 for the writeback arbitration analysis. |
+| `SMTDispatchBandwidthModel` | design | `shared` | SMT dispatch bandwidth model. **`shared`** (recommended) = total `dispatchWidth` across all threads with explicit arbiter; **`per_thread`** (matches gem5) = each thread gets its own `dispatchWidth` budget, no inter-thread arbitration needed. |
+| `SMTDispatchArbiterPolicy` | design | `oldest_first` | SMT dispatch arbiter policy (used only when `SMTDispatchBandwidthModel = shared`). **`oldest_first`** (mandatory default) = dispatch thread with oldest pending instruction first; `round_robin` = rotating priority each cycle; `iteration_order` = fixed thread order (matches gem5, can starve threads). See Section 2.1 for the SMT dispatch arbitration analysis. |
 | `MaxAsyncWritebacksPerCycle` | design | 1 (or equal to D-cache response ports) | Maximum number of asynchronous load writebacks (`LdWritebackEvent`) that can fire in the same cycle. Bounds the `instToCommit()` slot consumption by async events outside of Phase 4 (Section 4.6.5). Excess D-cache responses are serialized across consecutive cycles. |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
 | `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
@@ -2432,7 +2533,7 @@ stores cannot be written back while another store is in flight.
 | `iewToCommitDelay` | fixed | 1 | Pipeline register delay IEW→Commit |
 | `IQ_WAKE_SELECT_CYCLES` | design | 1 | Wakeup+select cycles: 1 (combined) or 2 (pipelined) |
 | `DCACHE_HIT_CYCLES` | design | — | D-cache load hit latency |
-| `RF_READ_LATENCY` | design | 0 or 1 | PhysRegFile read latency. With 0, register reads are combinational (same cycle as Execute); with 1, reads are registered (result available in the next cycle). Affects the Execute→compute→writeback timing path (Section 2.3.5). |
+| `RF_READ_LATENCY` | design | 0 or 1 | PhysRegFile read latency. With 0, register reads are combinational (same cycle as Execute); with 1, reads are registered (result available in the next cycle). Affects the Execute→compute→writeback timing path — see Section 2.4.4 for the timing diagram showing the impact of `RF_READ_LATENCY = 1` on the Issue→Execute→Writeback pipeline and the wakeup-select critical path. When `RF_READ_LATENCY = 1`, `issueToExecuteDelay` should be increased to at least 2. |
 | `IQSize` | runtime | — | Instruction Queue capacity |
 | `LQSize` | runtime | — | Load Queue capacity |
 | `SQSize` | runtime | — | Store Queue capacity |
@@ -2734,3 +2835,20 @@ This section documents the review issues that were validated against the C++ sou
 | **Kimi-8.1**: Python interface definition files inconsistent with block spec. | **Validated.** The following interface definition files are inconsistent: `iq_fu_pool_ifc.py` (missing `fu_alloc_inst_seqnum`, `fu_squash_valid`, `fu_squash_seqnum`; has stale `fu_alloc_no_need`), `iew_commit_ifc.py` (missing `ic_squash_is_mispredict`), `iew_lsq_ifc.py` (missing `lsq_store_violator_seqnum`). These are interface definition file issues, not spec issues. The spec is the source of truth. | No spec change needed. The interface definition files should be updated to match the spec. |
 | **GLM-8.1**: Redundancy — `wbNumInst` reset described in four sections, squash signal flow in multiple places, `*_size` optionality notes repeated. | **Not a functional gap.** Each description serves a different context. Consolidation would reduce context-specific clarity and force cross-referencing. | No change. |
 | **GLM-8.2**: Clarity improvements — quick-reference signal summary table, consolidated timing reference, signal naming convention section, DynInstWidth inline summaries. | **Not a functional gap.** These are usability improvements that would add significant length to an already comprehensive spec. The existing cross-references to the top-level spec's DynInstWidth breakdowns (Sections 3.4.3, 3.4.5, 3.4.7–3.4.12) are sufficient for hardware implementers who have the top-level spec available. | No change. |
+
+### Round 9 Review Issues (DS/GLM/Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **L1** (DS): NOP `recordProducer()` mechanism — spec says NOPs bypass IQ insertion but `recordProducer()` is still called. Need to clarify that `recordProducer()` → `addToProducers()` iterates over `numDestRegs()` which is 0 for NOPs, making it a no-op. | **Validated.** `recordProducer()` at [inst_queue.hh:307-310](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L307-L310) calls `addToProducers()` internally. `addToProducers()` at [inst_queue.cc:1509](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1509) iterates over `numDestRegs()`, which is 0 for NOPs, so the loop body never executes. | Updated the NOP bypass semantics blockquote in Section 2.1 to explicitly state that `recordProducer()` calls `addToProducers()` internally and explain why it is a no-op for NOPs. |
+| **M1** (DS): Writeback arbitration policy should be mandated as `oldest_first` for production HW, not just "recommended." | **Validated.** The C++ code at iew.cc:593-618 uses FIFO ordering with no age-based arbitration. FIFO can cause unbounded worst-case writeback latency for older instructions. `oldest_first` provides bounded worst-case latency. | Updated Section 2.4.3 to mandate `oldest_first` as the mandatory default for production HW, with `fifo` as gem5-compatibility option only. Changed from "recommended" to "mandatory default" language. |
+| **M2** (DS): SMT dispatch arbitration — gem5 iterates `activeThreads` in list order with per-thread bandwidth. HW needs explicit arbitration with shared bandwidth model. | **Validated.** The C++ code at iew.cc:1448 iterates `activeThreads` in list order with per-thread `dispatchWidth`. No explicit arbitration exists. | Rewrote Section 2.1 to mandate explicit SMT dispatch arbitration with two bandwidth models (per-thread and shared), with `oldest_first` as mandatory default for shared model. Added `SMTDispatchBandwidthModel` and `SMTDispatchArbiterPolicy` design parameters to Section 6. |
+| **M3** (DS): `exeStatus != Squashing` no-op gate in Phase 4 — `exeStatus` is never set to `Squashing`, making the gate a no-op. HW should consider replacing with `!robSquashing` for energy savings. | **Validated.** `exeStatus` is only set to `Running` (iew.cc:107,413,1364) or `Idle` (iew.cc:1473), never `Squashing`. The `if (exeStatus != Squashing)` gate at iew.cc:1455 is a no-op. | Added detailed HW design note in Section 5.2 about replacing the no-op gate with `!robSquashing` for energy savings, including caveats about FU completion handling. Updated Section 4.1 Phase 4 comment to reference the new HW design note. |
+| **M4** (DS): `RF_READ_LATENCY=1` timing impact on wakeup-select critical path not documented. | **Validated.** With registered read ports, the Issue→Execute→Writeback pipeline adds one cycle between Issue and Execute. The `issueToExecuteDelay` should be increased to at least 2. | Added detailed timing diagram in Section 2.4.4 showing the pipeline impact when `RF_READ_LATENCY=1`, including recommendation to increase `issueToExecuteDelay` to at least 2. Updated `RF_READ_LATENCY` parameter description in Section 6 with cross-reference. |
+| **M5** (DS): `bc_iew_has_stores_to_wb` naming inconsistency — `bc_` prefix implies backward bus routing but this is a dedicated point-to-point wire. | **Validated.** The signal is a dedicated IEW→Commit wire, not bus-routed. The `bc_` prefix is misleading for hardware implementers. | Added naming resolution in Section 3.4 recommending `iew_has_stores_to_wb` consistently, applying to all dedicated point-to-point wires (`iew_has_stores_to_wb`, `bc_iew_block`, `bc_iew_unblock`). |
+| **M6** (DS): Writeback filter wastes bandwidth on filtered slots — HW could compact valid instructions into contiguous slots. | **Validated.** Filtered instructions (squashed, not-executed, faulting) consume writeback pipeline register slots without producing useful work. | Added HW note in Section 2.4.2 about compacting filtered writeback slots to reclaim bandwidth, including worst-case analysis. |
+| **L3** (DS): `wb_rob_update_size` is derivable from `popcount(wb_rob_update_valid[])` — should be marked as optional. | **Validated.** The signal width is `log2(MaxWidth+1)` and can be derived from the valid bit vector, consistent with `ri_size` and `ie_size`. | Marked `wb_rob_update_size` as optional/derivable in Section 3.11. |
+| **L6** (DS): Deferred instructions re-enter `executeInsts()` directly instead of via `scheduleReadyInsts()` — rationale not documented. | **Validated.** The deferred instruction was already issued and selected by the IQ; it only needs to re-execute, not re-enter the wakeup-select-issue pipeline. Re-entering via `scheduleReadyInsts()` would add unnecessary latency and consume issue bandwidth. | Added explanation in Section 2.8 for why deferred instructions re-enter `executeInsts()` directly. |
+| **L7** (DS): SerializeAfter timing window severity depends on ISA — strict vs. weak serialization semantics. | **Validated.** ARM ISB/DSB and RISC-V FENCE require strict serialization (correctness concern), while x86 SFENCE/LFENCE with weaker ordering is a performance concern only. | Added ISA-specific severity assessment in Section 2.11 for strict vs. weak serialization semantics. |
+| **L8** (DS): PhysRegFile write port sizing guidance missing — how many write ports per sub-file? | **Validated.** The spec documents `rf_write_reg_class` for sub-file routing but does not provide guidance on how many write ports to allocate per sub-file. | Added recommended write port allocation guidance in Section 3.10 based on instruction mix (e.g., 3 integer, 1 FP, 1 shared FP/vector for a 4-wide machine). |
+| **GLM-L2**: Skid buffer HW implementation not specified — SRAM structure, port count, sizing. | **Validated.** The spec documented the skid buffer as a per-thread FIFO queue but did not describe the hardware implementation (circular FIFO SRAM, port count, sizing). | Added HW implementation note in Section 2.2 describing circular FIFO SRAM with 1 write port, 1 read port (time-multiplexed), and sizing for typical parameters. |

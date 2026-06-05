@@ -1,22 +1,7 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
-from typing import (
-    Any,
-    Dict,
-    List,
-)
-
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
 from ..params import O3Params as P
-from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
-    _u64,
-)
+from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
 
 
 @dataclass
@@ -26,9 +11,7 @@ class FtqToFetchReq:
     ftq_entries: List[dict] = field(default_factory=list)
     ftq_entry_count: int = 0
     ftq_empty: bool = True
-    ftq_full: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
+    ftq_full: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -39,7 +22,7 @@ class FtqToFetchReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "FtqToFetchReq":
+    def from_dict(cls, d: Dict[str, Any]) -> 'FtqToFetchReq':
         return cls(
             ftq_entries=d.get("ftq_entries", []),
             ftq_entry_count=d.get("ftq_entry_count", 0),

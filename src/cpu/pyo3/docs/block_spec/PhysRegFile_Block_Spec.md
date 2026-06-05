@@ -79,6 +79,16 @@ variable-length vectors (e.g., SVE with runtime VL), `elemsPerVec` must be set
 to the **maximum** supported value so that all possible element lanes have a
 physical register entry.
 
+**Impact on `PhysRegIdWidth`:** For ISAs with variable-length vectors, the
+`phys_reg_index` field width for the VecElem class is determined by the
+physical VecElem register count sized for the maximum `elemsPerVec`, not the
+architectural element count. For example, with SVE supporting VL=128 to
+VL=2048 and `elemsPerVec` ranging from 2 to 32, the physical VecElem register
+count must be sized for VL=2048 (32 elements × `NumPhysVecRegs`), yielding a
+significantly larger `phys_reg_index` width than the architectural element
+count would suggest. This affects the `PhysRegIdWidth` calculation
+(Section 7) and the VecElem sub-file SRAM depth.
+
 ### 2.3 Wide Register Support
 
 Vector, predicate, and matrix registers may exceed `RegVal` width (typically
@@ -560,6 +570,14 @@ per-class backpressure is needed (e.g., a design with highly imbalanced
 register-class port demands), it can be added as a parameterized option
 without changing the single-bit default interface.
 
+**When to use per-class backpressure:** Per-class `rf_read_ready[c]` is
+warranted when the ratio of maximum to minimum per-class read port
+utilization exceeds approximately 3:1 (e.g., a design with 8 integer read
+ports but only 1–2 vector read ports, where integer port oversubscription
+would unnecessarily stall vector reads under the single-bit model). For
+designs where all classes have similar port utilization, the single-bit
+model is sufficient.
+
 **Cross-block invariant — read port count:** The IQ select logic must limit the
 number of source-operand reads issued per cycle to the total available read
 ports across all register class sub-files. In gem5, the IQ issues up to
@@ -647,7 +665,12 @@ signal or class-indexed byte-enable width to reduce routing, at the cost of
 additional decode logic. The uniform-width approach is recommended for
 interface simplicity; the wire overhead is acceptable when `MaxDataWidth` is
 moderate (≤ 512b) or when the byte-enable bus is internally muxed before
-routing to the SRAM macros.
+routing to the SRAM macros. For `MaxDataWidth > 512b`, the wire overhead
+becomes significant and implementers should consider either (1) a per-slot
+`write_data_width` signal that selects the active byte-enable width from a
+set of class-specific widths, or (2) class-indexed byte-enable width where
+only the lower `DataWidth[class]/8` bits are valid for each class, with the
+upper bits tied off internally.
 
 **SRAM implementation requirement:** The byte-enable signal maps directly to
 per-byte write strobes on the SRAM macro. If the target SRAM compiler does not
@@ -801,6 +824,16 @@ partially-written register's destination is either (a) a squashed instruction's
 result, which will be reclaimed, or (b) an in-flight instruction whose
 Scoreboard bit is still not-ready, preventing the IQ from issuing a read of
 that register.
+
+**SRAM data corruption after mid-transfer abort:** When a multi-beat write is
+aborted and restarted, the SRAM data for the partially-written register is
+**corrupted** — it contains a mix of old (unwritten) beats and new (already-
+committed) beats. This corruption persists until the restart completes and
+overwrites all beats with the correct value. The corruption is safe because
+the Scoreboard bit for the destination register remains not-ready throughout
+the abort-restart sequence, preventing any instruction from reading the
+corrupted data. Hardware implementers must ensure that no path exists to read
+the partially-written register between the abort and restart completion.
 
 ### 3.7 PhysRegFile → Execute (Wide Register Read Response)
 
@@ -1424,11 +1457,17 @@ register updates). The write is committed to the CSR SRAM in the same cycle.
 | `csr_read_valid` | 1 | Execute → CSR | CSR read request valid |
 | `csr_read_idx` | `log2(NumMiscRegs)` | Execute → CSR | Architectural misc register index to read |
 | `csr_read_data` | `DataWidth` | CSR → Execute | Read data response |
-| `csr_read_data_valid` | 1 | CSR → Execute | Read data valid (1 cycle after request for registered CSR SRAM) |
+| `csr_read_data_valid` | 1 | CSR → Execute | Read data valid (`CSR_READ_LATENCY` cycles after request; **omitted when `CSR_READ_LATENCY = 0`**) |
 
 Reads occur at execute time via `ThreadContext::readMiscReg()`. The CSR read
-latency is typically 1 cycle (registered SRAM output). The execute unit must
-account for this latency when scheduling CSR-reading instructions. For
+latency is controlled by the `CSR_READ_LATENCY` design parameter (0 or 1;
+default 1 for registered CSR SRAM output; see Section 7). When
+`CSR_READ_LATENCY = 0`, the CSR SRAM read is combinational and
+`csr_read_data` is available in the same cycle as the request; in this case,
+`csr_read_data_valid` may be physically omitted (tied to 1 internally). When
+`CSR_READ_LATENCY = 1`, `csr_read_data` is available one cycle after the
+request and `csr_read_data_valid` is asserted in that cycle. The execute unit
+must account for this latency when scheduling CSR-reading instructions. For
 ISAs where misc register reads are rare (e.g., ARM system registers), the
 read port may be shared with other CSR access mechanisms.
 
@@ -1694,17 +1733,17 @@ perform a read-modify-write (RMW) operation:
 
 In `MULTI_BEAT` mode, the RMW cycle count is:
 - Read: `RF_READ_LATENCY + WideBeats` to deliver full register
-- Merge: 1 cycle (combinational MUX or byte-enable logic)
+- Merge: 0 additional cycles (combinational MUX or byte-enable logic; overlaps with the last read beat)
 - Write: `WideBeats` to write modified register back (first beat in request cycle)
-- Total: `1 + RF_READ_LATENCY + 2×WideBeats` cycles
+- Total: `RF_READ_LATENCY + 2×WideBeats` cycles
 
 This RMW overhead is significant. For example, with `WideBeats = 32` and
-`RF_READ_LATENCY = 1`, a partial update takes `1 + 1 + 2×32 = 66` cycles.
+`RF_READ_LATENCY = 1`, a partial update takes `1 + 2×32 = 65` cycles.
 **Recommendation:** Hardware implementations should use SRAM macros with
 per-byte write strobes (byte-write enables) to update only the modified
 bytes in a single write pass, avoiding the full RMW sequence entirely. This
 requires SRAM compiler support for per-byte write strobes but reduces partial
-wide-register update latency from `1 + RF_READ_LATENCY + 2×WideBeats` cycles
+wide-register update latency from `RF_READ_LATENCY + 2×WideBeats` cycles
 to `WideBeats` cycles (a single multi-beat write with the unmodified
 beats masked off). If byte-write strobes are not available, the full RMW
 sequence must be used.
@@ -1901,8 +1940,8 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `MatDataWidth` | Matrix register data width | 512–4096 | ISA-specific `MatRegBytes × 8` |
 | `CCDataWidth` | Condition-code register data width | 64 | Arch-width `RegVal` |
 | `MaxDataWidth` | Max across all classes | max of above | For wide bus sizing |
-| `ReadPorts[class]` | Read ports per class sub-file | 2–8 per class | Section 6.1 |
-| `WritePorts[class]` | Write ports per class sub-file | 1–4 per class | Section 6.2 |
+| `ReadPorts[class]` | Read ports per class sub-file | 2–8 per class | Section 6.1; per-class instances: `ReadPorts_Int`, `ReadPorts_Float`, `ReadPorts_Vec`, `ReadPorts_VecElem`, `ReadPorts_VecPred`, `ReadPorts_Mat`, `ReadPorts_CC` |
+| `WritePorts[class]` | Write ports per class sub-file | 1–4 per class | Section 6.2; per-class instances: `WritePorts_Int`, `WritePorts_Float`, `WritePorts_Vec`, `WritePorts_VecElem`, `WritePorts_VecPred`, `WritePorts_Mat`, `WritePorts_CC` |
 | `NumWritePorts` | Total write ports (`WritebackWidth × MaxDestRegs`) | 2–8 | Derived; for symmetry with read-port count |
 | `PhysRegIdWidth` | Physical register ID width | `RegClassWidth + log2(MaxPhysRegsPerClass)` | Top-level spec Section 3.4.17 |
 | `RegClassWidth` | Register class selector width | `ceil(log2(NumRegClasses))` = 3–4 bits | 8 classes |
@@ -1911,12 +1950,14 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `WritebackWidth` | Max simultaneous writes | 2–4 | Top-level spec |
 | `RF_READ_LATENCY` | Read latency in cycles | 0, 1, or 2 | Design choice (Section 4.1) |
 | `RF_WRITE_LATENCY` | Write latency in cycles (0=same-cycle commit, 1=registered input) | 0 or 1 | Design choice (Section 4.2) |
+| `CSR_READ_LATENCY` | CSR file read latency in cycles (0=combinational, 1=registered) | 0 or 1 | Design choice (Section 5.3); default: 1 |
 | `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | Design choice (Section 2.3); default: `WIDE_BUS` for `MaxDataWidth ≤ 256b`, `MULTI_BEAT` otherwise |
 | `WideBeats` | Beats per wide register (if multi-beat) | `ceil(MaxDataWidth / DataWidth)` | Derived |
-| `RF_RESET_BANDWIDTH` | Number of register entries zeroed per cycle during reset sweep | `WritebackWidth` | Default: `WritebackWidth` (one writeback slot's worth of sweep bandwidth per cycle); worst-case reset latency: `ceil(NumPhysRegs / RF_RESET_BANDWIDTH)` cycles (see Section 2.6) |
+| `RF_RESET_BANDWIDTH` | Number of register entries zeroed per cycle during reset sweep | `WritebackWidth` | Default: `WritebackWidth` (one writeback slot's worth of sweep bandwidth per cycle); worst-case reset latency: `ceil(NumPhysRegs / RF_RESET_BANDWIDTH)` cycles (see Section 2.6). **Note:** When `RF_WRITE_LATENCY = 1`, the write data is registered at the SRAM input and committed one cycle later. The reset sweep must account for this — the sweep cannot advance to the next set of entries until the previous write is committed. The effective reset sweep rate becomes `RF_RESET_BANDWIDTH / (RF_WRITE_LATENCY + 1)` entries per cycle. |
 | `MaxThreads` | Number of hardware threads sharing the PhysRegFile | 1–8 | Top-level spec; determines `rf_thread_reset_valid[tid]` width (`MaxThreads` bits) |
 | `rf_wide_endian` | Byte ordering for multi-beat wide register transfers | `Little` | Default: `Little`; set to `Big` for big-endian ISAs (see Section 2.3) |
 | `RF_BACKPRESSURE_MODE` | Read backpressure granularity | `SINGLE_BIT` | `SINGLE_BIT` (default) or `PER_CLASS`; see Section 3.1 for trade-offs |
+| `RF_DEDUP_READS` | Duplicate source-operand read port sharing | `TRUE` | `TRUE` (default) or `FALSE`; when `TRUE`, two source operands reading the same physical register share one SRAM read port (Section 6.1); when `FALSE`, each source operand uses a separate port regardless of duplication |
 | `WideReadLatency` | Total read latency for wide registers in `MULTI_BEAT` mode | `RF_READ_LATENCY + WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
 | `WideWriteLatency` | Total write latency for wide registers in `MULTI_BEAT` mode | `WideBeats` | Derived; for quick reference (see Sections 4.6–4.8) |
 
@@ -1936,7 +1977,7 @@ implementers:
 | `getWritableReg()` hardware equivalent | Full-width writeback with byte-write strobes (Approach 1) | Matches gem5's pointer-based model where FU operates on full register value (Section 2.3) |
 | Read port arbitration | Structural prevention via IQ issue logic | Eliminates runtime arbitration entirely (Section 6.3.1) |
 | Banking strategy | Per-class sub-files (mandatory) + even/odd banking for Int/Float on IssueWidth ≥ 6 | Section 6.3 and Section 6.3.4 |
-| Partial wide-register updates | Byte-write strobes preferred over RMW | Avoids `1 + RF_READ_LATENCY + 2×WideBeats` cycle penalty (Section 6.3.3) |
+| Partial wide-register updates | Byte-write strobes preferred over RMW | Avoids `RF_READ_LATENCY + 2×WideBeats` cycle penalty (Section 6.3.3) |
 | `rf_wide_endian` | `Little` | Matches gem5's `memcpy`-based ascending address order (Section 2.3) |
 | `rf_read_data_valid` when `RF_READ_LATENCY = 0` | Physically omit (tie to 1 internally) | Reduces wire count; combinational relationship between request and data (Section 3.2) |
 
@@ -3476,3 +3517,170 @@ hardware-only concern.
 (2) zero-latency enable derived combinationally from request signals,
 (3) per-port gating using `rf_read_req_valid`/`rf_write_req_valid` as ICG
 enables.
+
+### Round 8 Review Issues (DS / GLM / Kimi)
+
+#### PRF-R8-M1 (MODERATE): CSR read latency not parameterized
+
+**Issue:** (DS-1, GLM-S1) The CSR read latency is stated as "typically 1
+cycle" (Section 5.3) but not parameterized. For consistency with
+`RF_READ_LATENCY`, a `CSR_READ_LATENCY` parameter should be added.
+
+**C++ Validation:** Misc register reads use `ThreadContext::readMiscReg()`,
+which is a direct function call with no latency concept. The CSR read latency
+parameter is a hardware-only addition, analogous to `RF_READ_LATENCY`.
+
+**Validated:** Yes. Parameterizing the CSR read latency allows hardware
+implementations with combinational CSR SRAM access to avoid unnecessary
+1-cycle latency.
+
+**Change:** Added `CSR_READ_LATENCY` parameter (0 or 1, default 1) to the
+Design Parameters table (Section 7). Updated Section 5.3 CSR read
+description to reference the parameter, including behavior for each value
+and conditional omission of `csr_read_data_valid` when `CSR_READ_LATENCY = 0`.
+Updated `csr_read_data_valid` signal table entry to reference the parameter.
+
+#### PRF-R8-M2 (MODERATE): RMW cycle count formula off by one
+
+**Issue:** (DS-2) Section 6.3.3 gives the total RMW cycle count as
+`1 + RF_READ_LATENCY + 2×WideBeats`. The merge is combinational and can
+overlap with the last read beat, so the correct formula should be
+`RF_READ_LATENCY + 2×WideBeats`.
+
+**C++ Validation:** In gem5, wide register writes use `setReg(phys_reg, const
+void*)` with `memcpy` — atomic, no multi-beat concept. The RMW cycle count
+is a hardware-only concern. The merge operation (combining the new lane value
+with the read data) is combinational and can be performed in the same cycle
+as the last read beat, with the first write beat starting in the next cycle.
+
+**Validated:** Yes. The merge is combinational and overlaps with the last
+read beat, eliminating the "+1".
+
+**Change:** Updated Section 6.3.3 RMW cycle count: merge changed from
+"1 cycle" to "0 additional cycles (overlaps with last read beat)", total
+changed from `1 + RF_READ_LATENCY + 2×WideBeats` to
+`RF_READ_LATENCY + 2×WideBeats`, example updated from 66 to 65 cycles,
+byte-strobe optimization latency updated from
+`1 + RF_READ_LATENCY + 2×WideBeats` to `RF_READ_LATENCY + 2×WideBeats`.
+Updated Section 7.1 Design Defaults Summary to match.
+
+#### PRF-R8-M3 (MODERATE): RF_RESET_BANDWIDTH interaction with RF_WRITE_LATENCY not discussed
+
+**Issue:** (DS-3, GLM-S5) Section 7 defines `RF_RESET_BANDWIDTH` for the
+reset sweep but does not discuss the interaction with `RF_WRITE_LATENCY`.
+When `RF_WRITE_LATENCY = 1`, the write data is registered at the SRAM input
+and committed one cycle later. The reset sweep must account for this.
+
+**C++ Validation:** No reset sweep concept in gem5 — the constructor
+initializes data structures and `initFreeList()` populates the free list.
+The reset sweep and its interaction with write latency are hardware-only
+concerns.
+
+**Validated:** Yes. The interaction affects the effective reset sweep rate.
+
+**Change:** Added note to the `RF_RESET_BANDWIDTH` entry in the Design
+Parameters table (Section 7): when `RF_WRITE_LATENCY = 1`, the effective
+reset sweep rate becomes `RF_RESET_BANDWIDTH / (RF_WRITE_LATENCY + 1)`
+entries per cycle.
+
+#### PRF-R8-M4 (MINOR): Per-class port count naming not explicit
+
+**Issue:** (DS-4, GLM-S2) The `ReadPorts[class]` and `WritePorts[class]`
+entries in the Design Parameters table are generic. Per-class explicit names
+(e.g., `ReadPorts_Int`, `ReadPorts_Float`) would support parameterized RTL
+generation and automated consistency checks.
+
+**C++ Validation:** No port concept in gem5 — reads and writes are direct
+array accesses. Per-class port naming is a hardware-only concern.
+
+**Validated:** Partially. The generic `ReadPorts[class]`/`WritePorts[class]`
+entries exist but lack per-class naming for RTL parameterization.
+
+**Change:** Added per-class instance names (`ReadPorts_Int`, `ReadPorts_Float`,
+etc.) to the `ReadPorts[class]` and `WritePorts[class]` entries in the Design
+Parameters table (Section 7).
+
+#### PRF-R8-M5 (MINOR): Duplicate read port sharing not parameterized
+
+**Issue:** (DS-5, GLM-S3) Section 6.1 describes duplicate read port sharing
+but does not parameterize it. Some implementations may prefer the simpler
+always-separate-ports model.
+
+**C++ Validation:** No port concept in gem5 — reads are direct array accesses.
+Duplicate read port sharing is a hardware-only optimization.
+
+**Validated:** Yes. Parameterizing the choice allows implementations to
+select the simpler model when desired.
+
+**Change:** Added `RF_DEDUP_READS` parameter (`TRUE` default or `FALSE`) to
+the Design Parameters table (Section 7), with description of behavior for
+each value.
+
+#### PRF-R8-M6 (MINOR): Multi-beat write restart SRAM corruption not explicitly stated
+
+**Issue:** (DS-6, GLM-S4) Section 3.6 mentions that a read of a
+partially-written register returns corrupted data, but does not explicitly
+state that the SRAM data itself is corrupted (mix of old and new beats)
+until the restart completes.
+
+**C++ Validation:** No multi-beat concept in gem5 — wide register writes are
+atomic via `memcpy`. The SRAM corruption is a hardware-only concern.
+
+**Validated:** Partially. The spec mentions corrupted read data but does not
+explicitly characterize the SRAM state.
+
+**Change:** Added "SRAM data corruption after mid-transfer abort" paragraph
+in Section 3.6, explicitly stating that the SRAM data is corrupted (mix of
+old and new beats), that corruption persists until restart completes, and
+that the Scoreboard not-ready bit prevents reads of the corrupted data.
+
+#### PRF-R8-M7 (MINOR): Byte-enable wire overhead threshold for MaxDataWidth > 512b
+
+**Issue:** (DS-7) Section 3.3 discusses byte-enable wire overhead and
+recommends the uniform-width approach for "interface simplicity" but does not
+provide a concrete threshold for when to switch to per-slot or class-indexed
+byte-enable width.
+
+**C++ Validation:** No byte-enable concept in gem5 — all writes are full-
+register. The wire overhead threshold is a hardware-only concern.
+
+**Validated:** Yes. A concrete threshold helps implementers decide.
+
+**Change:** Added guidance in Section 3.3: for `MaxDataWidth > 512b`,
+implementers should consider (1) per-slot `write_data_width` signal or
+(2) class-indexed byte-enable width to reduce wire overhead.
+
+#### PRF-R8-M8 (MINOR): Per-class backpressure threshold guidance missing
+
+**Issue:** (DS-8) Section 3.1 recommends single-bit `rf_read_ready` as
+default but does not provide guidance on when to switch to per-class
+backpressure.
+
+**C++ Validation:** No backpressure concept in gem5 — reads are synchronous
+function calls. The threshold is a hardware-only design choice.
+
+**Validated:** Yes. A concrete threshold helps implementers decide.
+
+**Change:** Added "When to use per-class backpressure" paragraph in Section
+3.1, recommending per-class `rf_read_ready[c]` when the ratio of maximum to
+minimum per-class read port utilization exceeds approximately 3:1.
+
+#### PRF-R8-M9 (MINOR): VecElem PhysRegIdWidth for variable-length vectors
+
+**Issue:** (DS-9) Section 2.2 notes that `elemsPerVec` must be set to the
+maximum for variable-length vectors, but does not discuss the impact on
+`PhysRegIdWidth` — the `phys_reg_index` field width is determined by the
+physical register count, not the logical count.
+
+**C++ Validation:** The VecElem sizing formula at `regfile.cc:62-65` uses
+`elemsPerVec` from the architectural register counts. For variable-length
+ISAs, the maximum `elemsPerVec` determines the physical count, which affects
+the index width. The C++ code does not constrain the index width — it uses
+`unsigned` for all indices.
+
+**Validated:** Yes. The impact on `PhysRegIdWidth` should be noted for
+hardware implementers sizing the VecElem sub-file.
+
+**Change:** Added "Impact on `PhysRegIdWidth`" paragraph in Section 2.2,
+noting that for variable-length vectors, the `phys_reg_index` width for
+VecElem is determined by the maximum `elemsPerVec`, with an SVE example.

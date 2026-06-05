@@ -21,9 +21,7 @@ class DecodeCL(Component):
         def fetch_from_rdy():
             return True
 
-        s.fetch_from = CalleeIfcCL(
-            method=fetch_from_method, rdy=fetch_from_rdy
-        )
+        s.fetch_from = CalleeIfcCL(method=fetch_from_method, rdy=fetch_from_rdy)
 
         def backward_ctrl_method(req):
             pass
@@ -31,9 +29,7 @@ class DecodeCL(Component):
         def backward_ctrl_rdy():
             return True
 
-        s.backward_ctrl = CalleeIfcCL(
-            method=backward_ctrl_method, rdy=backward_ctrl_rdy
-        )
+        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
 
         s.decode_to_rename = CallerIfcCL(Type=None)
 
