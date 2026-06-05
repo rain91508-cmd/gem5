@@ -2226,6 +2226,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `itlb_resp_valid` | 1 | Translation complete |
 | `itlb_resp_paddr` | AddrWidth | Translated physical address |
 | `itlb_resp_fault` | FaultWidth | Translation fault (if any) |
+| `itlb_resp_ready` | 1 | Fetch is ready to accept ITLB response. Part of valid/ready handshake protocol. |
 
 ---
 
@@ -2270,6 +2271,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `icache_req_valid` | 1 | Cache request valid |
 | `icache_req_paddr` | AddrWidth | Physical address (post-ITLB translation) |
 | `icache_req_tid` | ThreadIdWidth | Thread ID |
+| `icache_req_ready` | 1 | I-Cache is ready to accept a new request. Part of valid/ready handshake protocol. |
 
 ##### I-Cache → Fetch (response)
 | Signal | Width | Description |
@@ -2277,6 +2279,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `icache_resp_valid` | 1 | Cache line data valid |
 | `icache_resp_data` | CacheLineWidth | Cache line data |
 | `icache_resp_retry` | 1 | Cache NACK — retry request later (cache out of MSHRs/ports) |
+| `icache_resp_ready` | 1 | Fetch is ready to accept I-Cache response data. Part of valid/ready handshake protocol. |
 
 ---
 
@@ -2744,6 +2747,17 @@ creation time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Fetch |
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register indices (allocated from `staticInst` at Fetch; flattened at Rename) | Fetch |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP (derived from `staticInst->isNop()`) | Fetch |
+| `fd_inst_pred_taken` | 1 | Predicted branch direction (1=taken, 0=not-taken). Set by BAC/BPU prediction. | Fetch |
+| `fd_inst_is_branch` | 1 | Whether this instruction is a control flow instruction (branch/jump/call/return). | Fetch |
+| `fd_inst_is_call` | 1 | Whether this instruction is a call (function entry). | Fetch |
+| `fd_inst_is_return` | 1 | Whether this instruction is a return (function exit). | Fetch |
+| `fd_inst_is_uncond` | 1 | Whether this instruction is an unconditional control transfer. | Fetch |
+| `fd_inst_branch_type` | BranchTypeWidth (3) | Encoded branch type (NotBranch=0, Conditional=1, Unconditional=2, Call=3, Return=4, Indirect=5). | Fetch |
+| `fd_inst_fault` | FaultWidth | Embedded fault object (NoFault if no fault). Primary fault communication mechanism. | Fetch |
+| `fd_inst_fetch_tick` | TickWidth (48-64) | Cycle counter at fetch time. Optional -- may omit if no performance monitoring. | Fetch |
+| `fd_inst_size` | InstSizeWidth (8) | Instruction size in bytes. Optional -- derivable from opcode. | Fetch |
+
+**Note:** The fields above were added from the Fetch block spec (Section 3.3) to complete the top-level interface documentation. Previously, only 10 of 19 fields were listed. The Fetch block spec is the authoritative source for the complete field set.
 
 #### 3.4.2 Decode → Rename: `dr_insts` DynInst Fields
 
