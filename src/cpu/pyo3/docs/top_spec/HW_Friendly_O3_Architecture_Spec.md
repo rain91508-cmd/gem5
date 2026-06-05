@@ -474,7 +474,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | `ftq_tid` | ThreadIdWidth | Thread ID (gem5: `FetchTarget::tid` at [ftq.hh:103](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L103)) |
 | `ftq_start_pc` | PCStateWidth | Start PC of the basic block. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:90](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L90), not a raw `Addr`. Requires fixed-width encoding for HW — see Section 5.5. |
 | `ftq_end_pc` | PCStateWidth | End PC of the basic block. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:93](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L93), not a raw `Addr`. Requires fixed-width encoding for HW — see Section 5.5. |
-| `ftq_pred_target` | PCStateWidth | Predicted target PC. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97), not a raw `Addr`. Only valid when `ftq_is_branch == 1`. Requires fixed-width encoding for HW — see Section 5.5. |
+| `ftq_pred_target` | PCStateWidth | Predicted target PC. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97), not a raw `Addr`. Valid for all entries. For branch entries, carries the predicted target PC. For non-branch entries, carries the next sequential PC (`end_pc`). The 'Only valid when ftq_is_branch == 1' constraint applied to an earlier design where non-branch entries did not populate this field; the current design always populates it (see FTQ block spec Section 2.1). Requires fixed-width encoding for HW — see Section 5.5. |
 | `ftq_is_branch` | 1 | Basic block ends with a branch |
 | `ftq_branch_taken` | 1 | Branch predicted taken |
 | `ftq_bpred_hist` | HistPtrWidth | Branch prediction history checkpoint index |
@@ -521,6 +521,14 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty (stall fetch for that thread) |
 | `ftq_head_ready[MaxThreads]` | MaxThreads | Per-thread head entry is ready for consumption. This is the primary signal Fetch uses to gate FTQ reads — equivalent to `isHeadReady(tid)` in gem5. Distinct from `ftq_empty` which only indicates the queue has zero entries; `ftq_head_ready` also reflects the FTQ status (Invalid → head not ready). |
 | `ftq_full[MaxThreads]` | MaxThreads | FTQ is full — back-pressure signal. **Routed via dedicated wire from FTQ to BAC** (not through Fetch). In gem5, BAC checks `ftq->isFull(tid)` and enters the `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). A hardware implementation must route this signal from FTQ to BAC to gate prediction output. Listed here for architectural completeness; the authoritative routing is in the FTQ block spec Section 3.6. |
+| `ftq_squash_valid` | 1 | BAC → FTQ | Asserted to squash all FTQ entries and return to Valid(empty) state. See FTQ block spec Section 3.5. |
+| `ftq_squash_tid` | ThreadIdWidth | BAC → FTQ | Thread ID for the squash operation. |
+| `ftq_lock_valid` | 1 | BAC → FTQ | Asserted to lock the FTQ head entry (complex instruction resteer). See FTQ block spec Section 3.5. |
+| `ftq_lock_tid` | ThreadIdWidth | BAC → FTQ | Thread ID for the lock operation. |
+| `ftq_invalidate_valid` | 1 | Fetch → FTQ | Asserted to invalidate all FTQ entries (fetch redirect). See FTQ block spec Section 3.3. |
+| `ftq_invalidate_tid` | ThreadIdWidth | Fetch → FTQ | Thread ID for the invalidate operation. |
+
+**Note:** The control signals above (ftq_squash, ftq_lock, ftq_invalidate) were added from the FTQ block spec (Sections 3.3, 3.5) to complete the top-level interface documentation. Previously, these signals were only documented in the FTQ block spec.
 
 #### 3.1.3 Fetch → Decode: `fetch_to_decode`
 *(Replaces gem5 TimeBuffer<FetchStruct>)*

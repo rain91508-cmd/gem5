@@ -143,7 +143,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > `bac_to_ftq` pipeline register to the `ftq_to_fetch` output (and to the
 > iteration interface) without SRAM storage. This saves `FTSeqNumWidth` bits
 > per entry (48 bits with the default width), reducing the per-entry SRAM
-> footprint from ~252 bits to ~204 bits for RV64 with HistWidth=8. The
+> footprint from ~253 bits to ~204 bits for RV64 with HistWidth=8. The
 > trade-off is that `ft_seqnum` is not available during backward iteration
 > (`squashBpuHistories()`) unless BAC maintains its own seqnum tracking. If
 > BAC's squash logic does not require the seqnum from FTQ entries (the C++
@@ -165,10 +165,10 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > | `branch_taken` | 1 bit | |
 > | `bpu_history_idx` | HistWidth | Implementation-dependent (e.g., 8 bits for 256-entry checkpoint SRAM) |
 > | `bpu_history_valid` | 1 bit | |
-> | **Total** | **~252 bits** | With HistWidth=8; ~3 bytes/entry overhead beyond the 3×64=192 bits of PC fields |
+> | **Total** | **~253 bits** | With HistWidth=8; ~3 bytes/entry overhead beyond the 3×64=192 bits of PC fields |
 >
-> For FTQSize=8: total SRAM = 8 × 252 = 2016 bits ≈ 252 bytes. For FTQSize=16: 504 bytes.
-> For x86 (PCStateWidth ≈ 96 bits including microcode offset): total ≈ 8 × (48+2+3×96+2+8+1) = 8 × 347 = 2776 bits ≈ 347 bytes.
+> For FTQSize=8: total SRAM = 8 × 253 = 2024 bits ≈ 253 bytes. For FTQSize=16: 506 bytes.
+> For x86 (PCStateWidth ≈ 96 bits including microcode offset): total ≈ 8 × (48+2+3×96+2+8+1) = 8 × 349 = 2792 bits ≈ 349 bytes.
 
 > **FTSeqNum wrap-around:** In gem5, `FTSeqNum` is `InstSeqNum` (= `uint64_t`),
 > defined at [ftq.hh:67](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L67). It is
@@ -196,7 +196,8 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > spec, Option 1: Anchor/index approach). The full `PredictorHistory` struct
 > in gem5 contains 15+ fields (including `seqNum`, `tid`, `pc`, `type`,
 > `predTaken`, `actuallyTaken`, `condPred`, `btbHit`, `targetProvider`,
-> `resteered`, `mispredict`, `target`, `bpHistory`, `indirectHistory`,
+> `resteered` (dead code — never set to `true`; removed from this spec's HW model),
+> `mispredict`, `target`, `bpHistory`, `indirectHistory`,
 > `rasHistory`, etc.) — see the top-level spec Section 3.1.1 for the complete
 > field listing. A hardware implementation must decide which of these are
 > checkpointed in the BPU vs. carried in the FTQ entry. In the HW model,
@@ -501,10 +502,12 @@ Fetch consumes FTQ entries in the following loop (simplified from
 > during the SRAM read bubble. **Recommendation:** Use `maxFTPerCycle = 1`
 > with standard 1W+1R synchronous SRAM as the default hardware configuration.
 > If `maxFTPerCycle > 1` is required, use Option A (second read port, 1W+2R
-> SRAM) from Section 2.7 — this is the only option that guarantees elimination
+> SRAM) from Section 2.7 — this is the only option that **guarantees** elimination
 > of the 1-cycle bubble on every `popHead()`. Option B (shadow register with
 > idle-cycle prefetch) cannot guarantee bubble elimination because idle cycles
-> are workload-dependent and not always available.
+> are workload-dependent and not always available. However, for `maxFTPerCycle = 1`
+> (the recommended default), Option B provides the best area/performance trade-off
+> for typical workloads — see Section 2.7 for the full recommendation.
 
 ### 2.4 Squash (`squash`)
 
@@ -1045,7 +1048,7 @@ Detailed signal descriptions are in the subsections that follow.
 | `ftq_branch_taken` | 1 | BAC → FTQ | Registered | BAC → FTQ | 3.1 |
 | `ftq_bpred_hist` | HistWidth | BAC → FTQ | Registered | BAC → FTQ | 3.1 |
 | `ftq_full` | MaxThreads | FTQ → BAC | Combinational | FTQ → BAC | 3.6 |
-| `ftq_entry_count` | log2(FTQSize+1) | FTQ → BAC | Combinational | FTQ → BAC | 3.1 |
+| `ftq_entry_count` (to BAC) | log2(FTQSize+1) | FTQ → BAC | Combinational | FTQ → BAC | 3.6 |
 | `ftq_head_entry` | FetchTarget struct | FTQ → Fetch | Combinational | FTQ → Fetch | 3.2 |
 | `ftq_head_valid` | 1 | FTQ → Fetch | Combinational | FTQ → Fetch | 3.2 |
 | `ftq_entry_count` (to Fetch) | log2(FTQSize+1) | FTQ → Fetch | Combinational | FTQ → Fetch | 3.2 |
@@ -1148,7 +1151,7 @@ All signals in this interface are **registered** (pipeline register between BAC 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
 | `ftq_head_entry` | FetchTarget struct | FTQ → Fetch | Combinational | Head fetch target entry. Struct fields: `ft_seqnum` (FTSeqNumWidth, pass-through — see Section 2.1 note on seqnum), `start_pc` (PCStateWidth), `end_pc` (PCStateWidth, `MaxAddr` encodes null/invalid), `pred_target` (PCStateWidth, always populated by BAC's `finalize()` — consumed by Fetch only when `is_branch == 1`), `is_branch` (1), `branch_taken` (1), `bpu_history_idx` (HistWidth), `bpu_history_valid` (1). Directly readable by Fetch for I-cache access. Only valid when `ftq_head_valid == 1`. Note: `ftq_end_pc_valid` is not included in this struct because `end_pc` uses `MaxAddr` encoding for the null state (see Section 2.1) — any entry that reaches the head of the FTQ has a valid `end_pc` (BAC finalizes before inserting), so the `MaxAddr` value never appears in normal operation.
-| `ftq_head_valid` | 1 | FTQ → Fetch | Combinational | Head entry is valid and ready for consumption this cycle. Equivalent to `isHeadReady(tid)` for the active thread: `ftqStatus[tid] != Invalid && count[tid] > 0`. Fetch gates all reads of `ftq_head_entry` on this signal. **Transition timing:** Deasserted in the same cycle as: (a) `popHead()` request (head consumed, new head not yet in register — 1-cycle bubble with synchronous SRAM, see Section 2.7), (b) `ftq_invalidate` or `popHead()` failure (FTQ → Invalid), (c) `ftq_squash` (queue cleared). Re-asserted in the next cycle after: (a) successful `popHead()` + SRAM read of new head completes (1-cycle latency), (b) `insert()` into empty queue (data forwarding from `bac_to_ftq`, no SRAM read needed), (c) `ftq_squash` when queue becomes non-empty again. |
+| `ftq_head_valid` | 1 | FTQ → Fetch | Combinational | Head entry is valid and ready for consumption this cycle. Derived from `ftq_head_ready[tid]` for the currently selected thread (SMT muxed output). **Simplified condition:** `ftqStatus[tid] != Invalid && count[tid] > 0` — however, this condition is **necessary but not sufficient**: `ftq_head_valid` is also deasserted during the 1-cycle SRAM read bubble after `popHead()` and during `iter_start` (see truth table in Section 2.3.3). The truth table is the authoritative definition. Fetch gates all reads of `ftq_head_entry` on this signal. **Transition timing:** Deasserted in the same cycle as: (a) `popHead()` request (head consumed, new head not yet in register — 1-cycle bubble with synchronous SRAM, see Section 2.7), (b) `ftq_invalidate` or `popHead()` failure (FTQ → Invalid), (c) `ftq_squash` (queue cleared). Re-asserted in the next cycle after: (a) successful `popHead()` + SRAM read of new head completes (1-cycle latency), (b) `insert()` into empty queue (data forwarding from `bac_to_ftq`, no SRAM read needed), (c) `ftq_squash` when queue becomes non-empty again. |
 | `ftq_entry_count` | log2(FTQSize+1) | FTQ → Fetch | Combinational | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ → Fetch | Combinational | Per-thread FTQ is empty (stalls Fetch for that thread). **Secondary diagnostic signal** — `ftq_empty` is logically redundant with `ftq_entry_count == 0` and may be omitted if the consumer can perform the comparison. When `ftqStatus == Valid`, `ftq_empty` is equivalent to `!ftq_head_ready`. When `ftqStatus == Invalid`, `ftq_head_ready` is `0` but `ftq_empty` may be `0` or `1` depending on count — `ftq_empty` is only meaningful when `ftqStatus == Valid`. Retained for SMT policy decisions and debug visibility. Fetch should not consume based on `ftq_empty` alone — `ftq_head_ready` is the primary gating signal. |
 | `ftq_head_ready[MaxThreads]` | MaxThreads | FTQ → Fetch | Combinational | Per-thread head entry is ready for consumption (`isHeadReady()`). **Primary gating signal** for Fetch consumption — Fetch must check this signal before calling `readHead()`. Combines both non-Invalid status and non-empty occupancy into a single gate. |
@@ -1176,8 +1179,10 @@ All signals in this interface are **registered** (pipeline register between BAC 
 > dicts), while this spec defines `ftq_head_entry` as a single struct with
 > `ftq_head_valid`. The Python implementation should be updated to align with
 > the single-entry consumption model documented here (see Section 7.7 for the
-> reconciliation rationale). Additionally, `ftq_head_ready` should be added to
-> `FtqToFetchReq` as the primary gating signal for Fetch consumption.
+> reconciliation rationale). The `ftq_head_ready` signal has been added to
+> this spec's `ftq_to_fetch` interface (Section 3.2) as the primary gating
+> signal for Fetch consumption; the Python `FtqToFetchReq` class should be
+> updated to include it.
 
 ### 3.3 Fetch → FTQ: Control Signals
 
@@ -1258,16 +1263,14 @@ must be a formal request/response handshake with failure signaling.
 | `ftq_squash[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Squash all entries for this thread. Asserted by BAC after processing squash signals from the backward bus. Clears all entries and restores `Valid` state. |
 | `ftq_lock[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Lock the FTQ for this thread. Asserted by BAC's pre-decode logic when a complex instruction is detected. |
 
-> **Top-level spec gap:** The `ftq_squash`, `ftq_lock`, and `ftq_invalidate`
-> control signals are defined in this block spec (Sections 3.3 and 3.5) but
-> are not explicitly listed in the top-level architecture spec's interface
-> sections (Section 3.1). The top-level spec Section 2.2 describes the FTQ's
-> role and `popHead()` failure semantics, and Section 3.1.1 defines the
-> `bac_to_ftq` forward data interface, but the control signal interfaces
-> (BAC→FTQ squash/lock and Fetch→FTQ invalidate) are not documented there.
-> A hardware implementer should use this block spec as the authoritative
-> source for these control signal definitions. The top-level spec should be
-> updated to include these signals in a future revision.
+> **Top-level spec alignment:** The `ftq_squash`, `ftq_lock`, and `ftq_invalidate`
+> control signals are defined in this block spec (Sections 3.3 and 3.5). The
+> top-level spec Section 2.2 describes the FTQ's role and `popHead()` failure
+> semantics, and Section 3.1.1 defines the `bac_to_ftq` forward data interface.
+> The control signal interfaces (BAC→FTQ squash/lock and Fetch→FTQ invalidate)
+> have been added to the top-level spec Section 3.1.2. A hardware implementer
+> should use this block spec as the authoritative source for detailed control
+> signal definitions.
 
 ### 3.5.1 BPU-Squash Iteration Interface
 
@@ -1703,7 +1706,7 @@ in the same cycle, the net effect is:
 > BAC only calls `lock()` when the FTQ is in `Valid` state.
 
 > **HW note on `Full` state:** The gem5 `Status` enum defines `Full = 2` at
-> [ftq.hh:243](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L243), but this value
+> [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243), but this value
 > is **never assigned** to `ftqStatus` — it is dead code. Validation confirms
 > that all `ftqStatus` assignments in [ftq.cc](file:///home/cp/gem5/src/cpu/o3/ftq.cc)
 > use only `Valid` (lines 100, 206), `Invalid` (lines 147, 244, 257), or
@@ -1811,7 +1814,7 @@ notifications or assert checks.
 | `MaxThreads` | int | Maximum number of hardware threads | 4 ([limits.hh:50](file:///home/cp/gem5/src/cpu/o3/limits.hh#L50)) | Per-thread state arrays (`ftq[MaxThreads]`, `ftqStatus[MaxThreads]`) |
 | `MaxWidth` | int | Maximum fetch width (instructions per cycle). This is an inherited context parameter from the O3 pipeline limits (`limits.hh`), used for array sizing and width validation across pipeline stages (fetch, decode, rename, iew, commit). It is **not** used by the FTQ output interface, which delivers one entry at a time via `ftq_head_entry`. | 16 ([limits.hh:49](file:///home/cp/gem5/src/cpu/o3/limits.hh#L49)) | Pipeline-wide width parameter; not consumed by FTQ logic or output interface |
 | `PCStateWidth` | int | Fixed-width PC encoding (see Section 5.5 of parent spec) | 64–96 bits | `start_pc`, `end_pc`, `pred_target` fields |
-| `FTSeqNumWidth` | int | Fetch target sequence number width. Must be >= 48 bits to avoid wrap-around (see Section 2.1 wrap-around note). | 48 (default; matches the minimum recommended width. gem5 uses 64 bits via `uint64_t` at [ftq.hh:67](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L67); 48 bits is sufficient for hardware since wrap-around at 1 GHz requires ~2.8 years of continuous operation) | `ft_seqnum` field |
+| `FTSeqNumWidth` | int | Fetch target sequence number width. Must be >= 48 bits to avoid wrap-around (see Section 2.1 wrap-around note). | 48 (default; matches the minimum recommended width. gem5 uses 64 bits via `uint64_t` at [ftq.hh:67](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L67); 48 bits is sufficient for hardware since wrap-around at 1 GHz requires ~2.8 years of continuous operation) | `ft_seqnum` field |
 | `ThreadIdWidth` | int | Thread ID encoding width | 2 bits (for MaxThreads=4) | `tid` field, all per-thread indexed signals |
 | `HistWidth` | int | BPU history anchor/index width (`bpu_history_idx`) | 8 (default; matches `HistPtrWidth` in `params.py` for 256-entry checkpoint SRAM. Range: 6–10 bits for 64–1024 checkpoint entries; see note below) | `bpu_history_idx` / `ftq_bpred_hist` field |
 | `fetchTargetWidth` | unsigned | Maximum fetch target size in bytes. When the byte span from `start_pc` to the current search address reaches this limit without encountering a branch, the fetch target is finalized with `is_branch = false` (see Section 2.1, lifecycle step 2). | 32 (gem5 default at [BaseO3CPU.py:233-234](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L233)) | Determines non-branch finalization threshold. Affects FT entry `size()` upper bound. |
@@ -1841,15 +1844,16 @@ notifications or assert checks.
 > **Recommendation:** For consistency with the BAC and BPredUnit block specs,
 > implementers should consider renaming this parameter to `HistPtrWidth` in
 > their RTL code to avoid confusion with the full branch history register
-> width. The spec retains `HistWidth` for backward compatibility with the
-> top-level spec's parameter naming.
+> width. The top-level spec has been updated to use `HistPtrWidth` for
+> `ftq_bpred_hist`; this spec retains `HistWidth` for backward compatibility
+> but the two names refer to the same width.
 
 > **Area estimate (RV64, FTQSize=8, MaxThreads=4):**
 >
 > | Component | Per-Thread Area | Total (4 threads) | Notes |
 > |-----------|----------------|-------------------|-------|
-> | FTQ SRAM (8 entries × 252 bits) | 252 bytes | 1008 bytes | Main entry storage |
-> | `ftq_head_reg` (252 bits) | 32 bytes | 128 bytes | Registered head buffer |
+> | FTQ SRAM (8 entries × 253 bits) | 253 bytes | 1012 bytes | Main entry storage |
+> | `ftq_head_reg` (253 bits) | 32 bytes | 128 bytes | Registered head buffer |
 > | Status FSM register (2 bits) | <1 byte | <1 byte | 3-state encoding (Invalid/Valid/Locked) |
 > | Head/tail/count pointers | ~4 bytes | ~16 bytes | log2(FTQSize) + log2(FTQSize) + log2(FTQSize+1) bits |
 > | `iter_idx` register | ~1 byte | ~4 bytes | log2(FTQSize) bits per thread for backward iteration |
@@ -1875,7 +1879,7 @@ notifications or assert checks.
 >
 > | Component | Activity Factor | Estimated Power | Notes |
 > |-----------|----------------|-----------------|-------|
-> | FTQ SRAM (4 × 252 bytes) | ~0.5 reads + 0.5 writes/cycle (active thread) | ~0.3–0.6 mW | SRAM access power; clock-gated when Valid+empty |
+> | FTQ SRAM (4 × 253 bytes) | ~0.5 reads + 0.5 writes/cycle (active thread) | ~0.3–0.6 mW | SRAM access power; clock-gated when Valid+empty |
 > | `ftq_head_reg` (4 × 32 bytes) | ~1 read/cycle (active thread) | ~0.05–0.1 mW | Registered head buffer, always active when non-empty |
 > | Combinational logic (~120 gates) | ~0.3 activity factor | ~0.01–0.02 mW | Negligible compared to SRAM |
 > | Clock distribution (4 SRAM banks) | Depends on clock-gating | ~0.1–0.2 mW | Gated when Valid+empty |
@@ -3237,7 +3241,7 @@ to `FtqToFetchReq`.
 
 **Review claim:** The FTQ entry stores `tid` (ThreadIdWidth = 2 bits) per entry. If per-thread SRAM banking is used (as recommended in Section 7.1), the `tid` field is redundant — the SRAM bank itself identifies the thread.
 
-**Validation against C++ code:** In gem5, `FetchTarget::tid` is `const ThreadID` ([ftq.hh:103](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L103)), stored per entry. With per-thread `std::list` instances ([ftq.hh:261](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L261)), the thread is implicitly known from the list. In hardware with per-thread SRAM banking, the same implicit knowledge applies.
+**Validation against C++ code:** In gem5, `FetchTarget::tid` is `const ThreadID` ([ftq.hh:103](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L103)), stored per entry. With per-thread `std::list` instances ([ftq.hh:261](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L261)), the thread is implicitly known from the list. In hardware with per-thread SRAM banking, the same implicit knowledge applies.
 
 **Change:** Added a "Note on `tid` field redundancy with per-thread SRAM banking" in Section 2.1, stating that `tid` can be omitted from the SRAM entry if per-thread banking is used, and must be retained if a shared SRAM design is chosen. The `ftq_tid` signal on the `bac_to_ftq` interface remains required regardless.
 
@@ -3277,7 +3281,7 @@ to `FtqToFetchReq`.
 
 **Review claim:** The `bac_to_ftq` interface (Section 3.1) describes `ftq_pred_target` as "Only valid when `ftq_is_branch == 1`", but the C++ code shows `finalize()` always populates `predPC` regardless of `is_branch`. When `is_branch == 0`, `pred_target` holds the next sequential PC.
 
-**Validation against C++ code:** `FetchTarget::finalize()` at [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73) unconditionally sets `predPC` via `set(predPC, pred_pc)` — there is no guard on `is_branch`. When `is_branch == 0` (non-branch exit), BAC sets `pred_pc` to the next sequential PC (the address immediately after `end_pc`). The field is always valid at insertion time. The top-level spec (Section 3.1.1) also incorrectly states "Only valid when `ftq_is_branch == 1`" — this should be corrected in a future revision.
+**Validation against C++ code:** `FetchTarget::finalize()` at [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73) unconditionally sets `predPC` via `set(predPC, pred_pc)` — there is no guard on `is_branch`. When `is_branch == 0` (non-branch exit), BAC sets `pred_pc` to the next sequential PC (the address immediately after `end_pc`). The field is always valid at insertion time. The top-level spec (Section 3.1.1) formerly stated "Only valid when `ftq_is_branch == 1`" — this has been corrected to note that the field is valid for all entries.
 
 **Change:** Updated `ftq_pred_target` description in Section 3.1 to state: "Always populated by BAC's `finalize()` — when `ftq_is_branch == 1`, this is the predicted branch target consumed by Fetch; when `ftq_is_branch == 0`, this holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch." Also updated the `ftq_head_entry` struct field description in Section 3.2 to clarify `pred_target` is always populated.
 
@@ -3319,7 +3323,7 @@ to `FtqToFetchReq`.
 
 **Validation against top-level spec:** The top-level spec Section 3.1.1 defines `bac_to_ftq` (forward data) and Section 3.1.2 defines `ftq_to_fetch` (output). The `ftq_squash`, `ftq_lock` (BAC→FTQ), and `ftq_invalidate` (Fetch→FTQ) control signals are not listed in any top-level spec section. The block spec defines them in Sections 3.3 and 3.5, but the top-level spec gap could cause confusion for implementers who reference only the top-level spec.
 
-**Change:** Added a "Top-level spec gap" note in Section 3.5, documenting that these control signals are not in the top-level spec and that this block spec is the authoritative source. Recommended that the top-level spec be updated to include these signals in a future revision.
+**Change:** Added a "Top-level spec alignment" note in Section 3.5, documenting that these control signals are defined in this block spec and that the top-level spec has been updated to include them in Section 3.1.2.
 
 ### 10.69 DS I5: Lock state's effect on `isReady()` not documented
 
@@ -3337,7 +3341,7 @@ to `FtqToFetchReq`.
 
 **Review claim:** The state machine diagram in Section 5.2 shows "Valid (empty)" as a separate node, but this is not a distinct state — it is simply the Valid state with `count == 0`. Showing it as a separate node could mislead implementers into encoding it as a separate status value.
 
-**Validation against C++ code:** The C++ `Status` enum at [ftq.hh:243](file:///home/cp5/gem5/src/cpu/o3/ftq.hh#L243) has only `Invalid=0`, `Valid=1`, `Full=2` (dead), `Locked=3`. There is no "Valid (empty)" enum value. An empty Valid queue is simply `ftqStatus == Valid && ftq[tid].empty() == true`.
+**Validation against C++ code:** The C++ `Status` enum at [ftq.hh:243](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L243) has only `Invalid=0`, `Valid=1`, `Full=2` (dead), `Locked=3`. There is no "Valid (empty)" enum value. An empty Valid queue is simply `ftqStatus == Valid && ftq[tid].empty() == true`.
 
 **Change:** Simplified the state machine diagram in Section 5.2 by removing the separate "Valid (empty)" node. Added a note that "Valid (empty)" is not a distinct state — it is the Valid state with `count[tid] == 0`, and no additional status encoding is needed.
 
