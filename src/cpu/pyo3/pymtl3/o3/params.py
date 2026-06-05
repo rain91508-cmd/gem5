@@ -2,6 +2,8 @@ class O3Params:
     """Design parameters matching gem5 C++ O3 CPU defaults from BaseO3CPU.py."""
 
     MaxWidth = 8
+    RenameWidth = 8
+    InsertWidth = min(MaxWidth, RenameWidth)
     MaxThreads = 1
     ROBSize = 192
     IQSize = 64
@@ -46,3 +48,5 @@ class O3Params:
     LoadPorts = 4
     StorePorts = 2
     MaxBPUHistoryDepth = 64
+    MaxCheckpoints = 64
+    MDU_WakeupWidth = 4

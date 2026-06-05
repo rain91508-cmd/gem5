@@ -7,6 +7,10 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
+from .interfaces.fetch_bac_ifc import (
+    BACToFetchResteerResp,
+    FetchToBACResteerReq,
+)
 from .params import O3Params as P
 
 
@@ -29,7 +33,9 @@ class FetchCL(Component):
         def icache_resp_rdy():
             return True
 
-        s.icache_resp = CalleeIfcCL(method=icache_resp_method, rdy=icache_resp_rdy)
+        s.icache_resp = CalleeIfcCL(
+            method=icache_resp_method, rdy=icache_resp_rdy
+        )
 
         def itlb_resp_method(req):
             pass
@@ -45,11 +51,18 @@ class FetchCL(Component):
         def backward_ctrl_rdy():
             return True
 
-        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
+        s.backward_ctrl = CalleeIfcCL(
+            method=backward_ctrl_method, rdy=backward_ctrl_rdy
+        )
 
         s.fetch_to_decode = CallerIfcCL(Type=None)
         s.icache_req = CallerIfcCL(Type=None)
         s.itlb_req = CallerIfcCL(Type=None)
+
+        s.bac_resteer_to_bac = CallerIfcCL(Type=None)
+        s.bac_resteer_from_bac = CalleeIfcCL(
+            method=lambda resp: None, rdy=lambda: True
+        )
 
         @update_ff
         def up_fetch():

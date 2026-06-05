@@ -7,20 +7,29 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .params import O3Params as P
-
 from .bac_cl import BACCL
+from .commit_cl import CommitCL
 from .decode_cl import DecodeCL
 from .fetch_cl import FetchCL
 from .free_list_cl import FreeListCL
 from .ftq_cl import FTQCL
 from .iew_cl import IEWCL
+from .interfaces.fetch_bac_ifc import (
+    BACToFetchResteerResp,
+    FetchToBACResteerReq,
+)
+from .interfaces.renamemap_checkpoint_ifc import (
+    RenameMapCheckpointRestoreReq,
+    RenameMapCheckpointRestoreResp,
+    RenameMapCheckpointSaveReq,
+    RenameMapCheckpointSaveResp,
+)
+from .params import O3Params as P
 from .phys_reg_file_cl import PhysRegFileCL
 from .rename_cl import RenameCL
 from .rename_map_cl import RenameMapCL
 from .rob_cl import ROBCL
 from .scoreboard_cl import ScoreboardCL
-from .commit_cl import CommitCL
 
 
 class O3CoreCL(Component):
@@ -154,6 +163,23 @@ class O3CoreCL(Component):
         s.rob.rob_commit_resp //= s.commit.rob_resp
 
         s.iew.wb_rf_write //= s.reg_file.write_req
+
+        # Fetch <-> BAC bac_resteer interface
+        s.fetch.bac_resteer_to_bac //= s.bac.bac_resteer_from_fetch
+        s.bac.bac_resteer_to_fetch //= s.fetch.bac_resteer_from_bac
+
+        # Rename <-> RenameMap checkpoint interface
+        s.rename.checkpoint_save_req //= s.rename_map.checkpoint_save_req
+        s.rename_map.checkpoint_save_resp //= s.rename.checkpoint_save_resp
+        s.rename.checkpoint_restore_req //= s.rename_map.checkpoint_restore_req
+        s.rename_map.checkpoint_restore_resp //= (
+            s.rename.checkpoint_restore_resp
+        )
+
+        # IQ <-> MemDepUnit wakeup interface
+        s.iew.iq.mdu_wakeup_from_memdep //= (
+            s.iew.iq.mem_dep_unit.mdu_wakeup_to_iq
+        )
 
         @update_ff
         def up_o3_core():

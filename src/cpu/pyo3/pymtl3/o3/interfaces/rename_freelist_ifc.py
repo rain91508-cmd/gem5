@@ -1,33 +1,49 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
 from ..params import O3Params as P
-from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u48,
+    _u64,
+)
 
 
 @dataclass
 class RenameFreeListReq:
     """Rename <-> FreeList request (Section 3.3.2)"""
 
-    fl_alloc_req_valid: bool = False
-    fl_alloc_reg_class: int = 0
-    fl_free_req_valid: bool = False
-    fl_free_phys_reg: PhysRegId = field(default_factory=PhysRegId)
+    fl_alloc_req_valid: List[bool] = field(
+        default_factory=lambda: [False] * (P.MaxWidth * P.MaxDestRegs)
+    )
+    fl_alloc_req_reg_class: List[int] = field(
+        default_factory=lambda: [0] * (P.MaxWidth * P.MaxDestRegs)
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "fl_alloc_req_valid": bool(self.fl_alloc_req_valid),
-            "fl_alloc_reg_class": self.fl_alloc_reg_class,
-            "fl_free_req_valid": bool(self.fl_free_req_valid),
-            "fl_free_phys_reg": self.fl_free_phys_reg.to_dict(),
+            "fl_alloc_req_valid": [bool(v) for v in self.fl_alloc_req_valid],
+            "fl_alloc_req_reg_class": list(self.fl_alloc_req_reg_class),
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameFreeListReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameFreeListReq":
         return cls(
-            fl_alloc_req_valid=d.get("fl_alloc_req_valid", False),
-            fl_alloc_reg_class=d.get("fl_alloc_reg_class", 0),
-            fl_free_req_valid=d.get("fl_free_req_valid", False),
-            fl_free_phys_reg=PhysRegId.from_dict(d.get("fl_free_phys_reg", PhysRegId().to_dict())),
+            fl_alloc_req_valid=d.get(
+                "fl_alloc_req_valid", [False] * (P.MaxWidth * P.MaxDestRegs)
+            ),
+            fl_alloc_req_reg_class=d.get(
+                "fl_alloc_req_reg_class", [0] * (P.MaxWidth * P.MaxDestRegs)
+            ),
         )
 
 
@@ -35,21 +51,39 @@ class RenameFreeListReq:
 class RenameFreeListResp:
     """Rename <-> FreeList response (Section 3.3.2)"""
 
-    fl_alloc_resp_valid: bool = False
-    fl_alloc_phys_reg: PhysRegId = field(default_factory=PhysRegId)
-    fl_alloc_empty: bool = False
+    fl_alloc_resp_valid: List[bool] = field(
+        default_factory=lambda: [False] * (P.MaxWidth * P.MaxDestRegs)
+    )
+    fl_alloc_resp_phys_reg: List[PhysRegId] = field(
+        default_factory=lambda: [
+            PhysRegId() for _ in range(P.MaxWidth * P.MaxDestRegs)
+        ]
+    )
+    fl_alloc_empty: List[bool] = field(
+        default_factory=lambda: [False] * P.NumRegClasses
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "fl_alloc_resp_valid": bool(self.fl_alloc_resp_valid),
-            "fl_alloc_phys_reg": self.fl_alloc_phys_reg.to_dict(),
-            "fl_alloc_empty": bool(self.fl_alloc_empty),
+            "fl_alloc_resp_valid": [bool(v) for v in self.fl_alloc_resp_valid],
+            "fl_alloc_resp_phys_reg": [
+                r.to_dict() for r in self.fl_alloc_resp_phys_reg
+            ],
+            "fl_alloc_empty": [bool(v) for v in self.fl_alloc_empty],
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameFreeListResp':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameFreeListResp":
         return cls(
-            fl_alloc_resp_valid=d.get("fl_alloc_resp_valid", False),
-            fl_alloc_phys_reg=PhysRegId.from_dict(d.get("fl_alloc_phys_reg", PhysRegId().to_dict())),
-            fl_alloc_empty=d.get("fl_alloc_empty", False),
+            fl_alloc_resp_valid=d.get(
+                "fl_alloc_resp_valid", [False] * (P.MaxWidth * P.MaxDestRegs)
+            ),
+            fl_alloc_resp_phys_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "fl_alloc_resp_phys_reg",
+                    [PhysRegId().to_dict()] * (P.MaxWidth * P.MaxDestRegs),
+                )
+            ],
+            fl_alloc_empty=d.get("fl_alloc_empty", [False] * P.NumRegClasses),
         )

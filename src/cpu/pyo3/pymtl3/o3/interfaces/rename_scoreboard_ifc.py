@@ -1,7 +1,21 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
 from ..params import O3Params as P
-from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u48,
+    _u64,
+)
 
 
 @dataclass
@@ -18,10 +32,12 @@ class RenameScoreboardUnsetReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameScoreboardUnsetReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameScoreboardUnsetReq":
         return cls(
             sb_unset_req_valid=d.get("sb_unset_req_valid", False),
-            sb_unset_phys_reg=PhysRegId.from_dict(d.get("sb_unset_phys_reg", PhysRegId().to_dict())),
+            sb_unset_phys_reg=PhysRegId.from_dict(
+                d.get("sb_unset_phys_reg", PhysRegId().to_dict())
+            ),
         )
 
 
@@ -39,10 +55,12 @@ class RenameScoreboardQueryReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameScoreboardQueryReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameScoreboardQueryReq":
         return cls(
             sb_rename_query_valid=d.get("sb_rename_query_valid", False),
-            sb_rename_query_phys_reg=PhysRegId.from_dict(d.get("sb_rename_query_phys_reg", PhysRegId().to_dict())),
+            sb_rename_query_phys_reg=PhysRegId.from_dict(
+                d.get("sb_rename_query_phys_reg", PhysRegId().to_dict())
+            ),
         )
 
 
@@ -58,7 +76,7 @@ class RenameScoreboardQueryResp:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameScoreboardQueryResp':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameScoreboardQueryResp":
         return cls(
             sb_rename_query_ready=d.get("sb_rename_query_ready", False),
         )
@@ -70,16 +88,26 @@ class RenameScoreboardSetReq:
 
     sb_set_req_valid: bool = False
     sb_set_phys_reg: PhysRegId = field(default_factory=PhysRegId)
+    sq_sb_set_req_valid: bool = False
+    sq_sb_set_phys_reg: PhysRegId = field(default_factory=PhysRegId)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "sb_set_req_valid": bool(self.sb_set_req_valid),
             "sb_set_phys_reg": self.sb_set_phys_reg.to_dict(),
+            "sq_sb_set_req_valid": bool(self.sq_sb_set_req_valid),
+            "sq_sb_set_phys_reg": self.sq_sb_set_phys_reg.to_dict(),
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'RenameScoreboardSetReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameScoreboardSetReq":
         return cls(
             sb_set_req_valid=d.get("sb_set_req_valid", False),
-            sb_set_phys_reg=PhysRegId.from_dict(d.get("sb_set_phys_reg", PhysRegId().to_dict())),
+            sb_set_phys_reg=PhysRegId.from_dict(
+                d.get("sb_set_phys_reg", PhysRegId().to_dict())
+            ),
+            sq_sb_set_req_valid=d.get("sq_sb_set_req_valid", False),
+            sq_sb_set_phys_reg=PhysRegId.from_dict(
+                d.get("sq_sb_set_phys_reg", PhysRegId().to_dict())
+            ),
         )

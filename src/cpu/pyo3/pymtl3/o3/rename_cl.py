@@ -7,6 +7,12 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
+from .interfaces.renamemap_checkpoint_ifc import (
+    RenameMapCheckpointRestoreReq,
+    RenameMapCheckpointRestoreResp,
+    RenameMapCheckpointSaveReq,
+    RenameMapCheckpointSaveResp,
+)
 from .params import O3Params as P
 
 
@@ -21,7 +27,9 @@ class RenameCL(Component):
         def decode_from_rdy():
             return True
 
-        s.decode_from = CalleeIfcCL(method=decode_from_method, rdy=decode_from_rdy)
+        s.decode_from = CalleeIfcCL(
+            method=decode_from_method, rdy=decode_from_rdy
+        )
 
         def backward_ctrl_method(req):
             pass
@@ -29,7 +37,9 @@ class RenameCL(Component):
         def backward_ctrl_rdy():
             return True
 
-        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
+        s.backward_ctrl = CalleeIfcCL(
+            method=backward_ctrl_method, rdy=backward_ctrl_rdy
+        )
 
         def rmap_resp_method(req):
             pass
@@ -69,13 +79,24 @@ class RenameCL(Component):
         def rob_squash_walk_rdy():
             return True
 
-        s.rob_squash_walk = CalleeIfcCL(method=rob_squash_walk_method, rdy=rob_squash_walk_rdy)
+        s.rob_squash_walk = CalleeIfcCL(
+            method=rob_squash_walk_method, rdy=rob_squash_walk_rdy
+        )
 
         s.rename_to_iew = CallerIfcCL(Type=None)
         s.rmap_req = CallerIfcCL(Type=None)
         s.fl_req = CallerIfcCL(Type=None)
         s.sb_req = CallerIfcCL(Type=None)
         s.rob_req = CallerIfcCL(Type=None)
+
+        s.checkpoint_save_req = CallerIfcCL(Type=None)
+        s.checkpoint_save_resp = CalleeIfcCL(
+            method=lambda resp: None, rdy=lambda: True
+        )
+        s.checkpoint_restore_req = CallerIfcCL(Type=None)
+        s.checkpoint_restore_resp = CalleeIfcCL(
+            method=lambda resp: None, rdy=lambda: True
+        )
 
         @update_ff
         def up_rename():

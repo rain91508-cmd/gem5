@@ -1,7 +1,22 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
 from ..params import O3Params as P
-from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u32,
+    _u48,
+    _u64,
+)
 
 
 @dataclass
@@ -16,8 +31,19 @@ class DynInstDecodeRename:
     dr_inst_static_opcode: int = 0
     dr_inst_num_srcs: int = 0
     dr_inst_num_dests: int = 0
-    dr_inst_flat_dest_reg: List[RegId] = field(default_factory=lambda: [RegId()] * P.MaxDestRegs)
+    dr_inst_flat_dest_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxDestRegs
+    )
     dr_inst_is_nop: bool = False
+    dr_inst_pred_taken: bool = False
+    dr_inst_is_branch: bool = False
+    dr_inst_is_call: bool = False
+    dr_inst_is_return: bool = False
+    dr_inst_is_uncond: bool = False
+    dr_inst_branch_type: int = 0
+    dr_inst_fault: int = 0
+    dr_inst_fetch_tick: int = 0
+    dr_inst_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -29,12 +55,23 @@ class DynInstDecodeRename:
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
             "dr_inst_num_srcs": self.dr_inst_num_srcs,
             "dr_inst_num_dests": self.dr_inst_num_dests,
-            "dr_inst_flat_dest_reg": [r.to_dict() for r in self.dr_inst_flat_dest_reg],
+            "dr_inst_flat_dest_reg": [
+                r.to_dict() for r in self.dr_inst_flat_dest_reg
+            ],
             "dr_inst_is_nop": bool(self.dr_inst_is_nop),
+            "dr_inst_pred_taken": bool(self.dr_inst_pred_taken),
+            "dr_inst_is_branch": bool(self.dr_inst_is_branch),
+            "dr_inst_is_call": bool(self.dr_inst_is_call),
+            "dr_inst_is_return": bool(self.dr_inst_is_return),
+            "dr_inst_is_uncond": bool(self.dr_inst_is_uncond),
+            "dr_inst_branch_type": self.dr_inst_branch_type & 0x7,
+            "dr_inst_fault": self.dr_inst_fault,
+            "dr_inst_fetch_tick": _u48(self.dr_inst_fetch_tick),
+            "dr_inst_size": self.dr_inst_size & 0xFF,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'DynInstDecodeRename':
+    def from_dict(cls, d: Dict[str, Any]) -> "DynInstDecodeRename":
         return cls(
             dr_inst_seqnum=d.get("dr_inst_seqnum", 0),
             dr_inst_tid=d.get("dr_inst_tid", 0),
@@ -44,8 +81,23 @@ class DynInstDecodeRename:
             dr_inst_static_opcode=d.get("dr_inst_static_opcode", 0),
             dr_inst_num_srcs=d.get("dr_inst_num_srcs", 0),
             dr_inst_num_dests=d.get("dr_inst_num_dests", 0),
-            dr_inst_flat_dest_reg=[RegId.from_dict(r) for r in d.get("dr_inst_flat_dest_reg", [RegId().to_dict()] * P.MaxDestRegs)],
+            dr_inst_flat_dest_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "dr_inst_flat_dest_reg",
+                    [RegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
             dr_inst_is_nop=d.get("dr_inst_is_nop", False),
+            dr_inst_pred_taken=d.get("dr_inst_pred_taken", False),
+            dr_inst_is_branch=d.get("dr_inst_is_branch", False),
+            dr_inst_is_call=d.get("dr_inst_is_call", False),
+            dr_inst_is_return=d.get("dr_inst_is_return", False),
+            dr_inst_is_uncond=d.get("dr_inst_is_uncond", False),
+            dr_inst_branch_type=d.get("dr_inst_branch_type", 0),
+            dr_inst_fault=d.get("dr_inst_fault", 0),
+            dr_inst_fetch_tick=d.get("dr_inst_fetch_tick", 0),
+            dr_inst_size=d.get("dr_inst_size", 0),
         )
 
 
@@ -65,9 +117,11 @@ class DecodeToRenameReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'DecodeToRenameReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "DecodeToRenameReq":
         return cls(
             dr_valid=d.get("dr_valid", [False] * P.MaxWidth),
-            dr_insts=[DynInstDecodeRename.from_dict(i) for i in d.get("dr_insts", [])],
+            dr_insts=[
+                DynInstDecodeRename.from_dict(i) for i in d.get("dr_insts", [])
+            ],
             dr_size=d.get("dr_size", 0),
         )

@@ -26,6 +26,7 @@ class CommitToROBReq:
     rob_read_head_thread: int = 0
     rob_retire_req: bool = False
     rob_retire_thread: int = 0
+    rob_retire_count: int = 0
     rob_squash_req: bool = False
     rob_squash_seqnum: int = 0
     rob_squash_thread: int = 0
@@ -39,6 +40,8 @@ class CommitToROBReq:
             "rob_read_head_thread": self.rob_read_head_thread,
             "rob_retire_req": bool(self.rob_retire_req),
             "rob_retire_thread": self.rob_retire_thread,
+            "rob_retire_count": self.rob_retire_count
+            & ((1 << P.MaxWidth.bit_length()) - 1),
             "rob_squash_req": bool(self.rob_squash_req),
             "rob_squash_seqnum": _u48(self.rob_squash_seqnum),
             "rob_squash_thread": self.rob_squash_thread,
@@ -54,6 +57,7 @@ class CommitToROBReq:
             rob_read_head_thread=d.get("rob_read_head_thread", 0),
             rob_retire_req=d.get("rob_retire_req", False),
             rob_retire_thread=d.get("rob_retire_thread", 0),
+            rob_retire_count=d.get("rob_retire_count", 0),
             rob_squash_req=d.get("rob_squash_req", False),
             rob_squash_seqnum=d.get("rob_squash_seqnum", 0),
             rob_squash_thread=d.get("rob_squash_thread", 0),
@@ -72,6 +76,8 @@ class ROBHeadInst:
     robhi_pc: int = 0
     robhi_fault: FaultInfo = field(default_factory=FaultInfo)
     robhi_can_commit: bool = False
+    robhi_status: int = 0
+    robhi_executed: bool = False
     robhi_num_dests: int = 0
     robhi_flat_dest_reg: List[RegId] = field(
         default_factory=lambda: [RegId()] * P.MaxDestRegs
@@ -98,6 +104,8 @@ class ROBHeadInst:
             "robhi_pc": _u64(self.robhi_pc),
             "robhi_fault": self.robhi_fault.to_dict(),
             "robhi_can_commit": bool(self.robhi_can_commit),
+            "robhi_status": self.robhi_status & 0x3,
+            "robhi_executed": bool(self.robhi_executed),
             "robhi_num_dests": self.robhi_num_dests,
             "robhi_flat_dest_reg": [
                 r.to_dict() for r in self.robhi_flat_dest_reg
@@ -126,6 +134,8 @@ class ROBHeadInst:
                 d.get("robhi_fault", FaultInfo().to_dict())
             ),
             robhi_can_commit=d.get("robhi_can_commit", False),
+            robhi_status=d.get("robhi_status", 0),
+            robhi_executed=d.get("robhi_executed", False),
             robhi_num_dests=d.get("robhi_num_dests", 0),
             robhi_flat_dest_reg=[
                 RegId.from_dict(r)
@@ -166,6 +176,7 @@ class ROBToCommitResp:
     rob_head_ready: bool = False
     rob_head_valid: bool = False
     rob_retire_ack: bool = False
+    rob_retire_count_actual: int = 0
     rob_squash_ack: bool = False
     rob_find_inst: ROBHeadInst = field(default_factory=ROBHeadInst)
     rob_can_commit: bool = False
@@ -177,6 +188,7 @@ class ROBToCommitResp:
             "rob_head_ready": bool(self.rob_head_ready),
             "rob_head_valid": bool(self.rob_head_valid),
             "rob_retire_ack": bool(self.rob_retire_ack),
+            "rob_retire_count_actual": self.rob_retire_count_actual,
             "rob_squash_ack": bool(self.rob_squash_ack),
             "rob_find_inst": self.rob_find_inst.to_dict(),
             "rob_can_commit": bool(self.rob_can_commit),
@@ -192,6 +204,7 @@ class ROBToCommitResp:
             rob_head_ready=d.get("rob_head_ready", False),
             rob_head_valid=d.get("rob_head_valid", False),
             rob_retire_ack=d.get("rob_retire_ack", False),
+            rob_retire_count_actual=d.get("rob_retire_count_actual", 0),
             rob_squash_ack=d.get("rob_squash_ack", False),
             rob_find_inst=ROBHeadInst.from_dict(
                 d.get("rob_find_inst", ROBHeadInst().to_dict())

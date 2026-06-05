@@ -1,10 +1,12 @@
 import os
 import sys
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
+
 from .params import O3Params as P
 
 
@@ -28,6 +30,7 @@ class MemDepUnitCL(Component):
         s.mdu_req = CalleeIfcCL(method=mdu_req_method, rdy=mdu_req_rdy)
 
         s.mdu_resp = CallerIfcCL(Type=None)
+        s.mdu_wakeup_to_iq = CallerIfcCL(Type=None)
 
         @update_ff
         def up_mem_dep():
