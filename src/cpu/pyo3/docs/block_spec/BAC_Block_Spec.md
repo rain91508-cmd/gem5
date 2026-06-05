@@ -344,7 +344,7 @@ where `N` tag comparators operate in parallel, producing a one-hot bitmask
 of hit addresses. A priority encoder selects the first hit (lowest address
 offset) as the branch location. The BTB data RAM is then read for that
 selected entry. This parallel CAM lookup plus data RAM read must complete
-within one cycle to meet the critical path timing constraint (see Section 5.2).
+within one cycle to meet the critical path timing constraint (see Section 5.3).
 
 **Power/area tradeoff — pipelined BTB scan fallback:** The fully parallel
 CAM lookup scales with `N`: for a 64-byte fetch target width and 1-byte
@@ -436,7 +436,7 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
 > `checkSignalsAndUpdate()` runs before `generateFetchTargets()` in `tick()`,
 > so no squash can arrive mid-loop. In a hardware implementation where the
 > BTB scan or BPU prediction pipeline spans multiple clock cycles (e.g.,
-> the two-cycle pipelined BTB+RAS described in Section 5.2 mitigation
+> the two-cycle pipelined BTB+RAS described in Section 5.3 mitigation
 > strategy 2), `bacPC` must be buffered via a **shadow register** so that a
 > mid-pipeline squash does not corrupt the architectural PC. The shadow
 > register holds the working copy of `bacPC` during the multi-cycle
@@ -523,7 +523,7 @@ not `Running`), so `generateFetchTargets()` is not called at all.
 - `is_branch` — Whether the FT ends with a branch.
 - `branch_taken` — Whether the branch was predicted taken.
 - `bpuHistory` — Pointer/index to the BPU speculative history checkpoint
-  (for squash rollback; see Section 5.3).
+  (for squash rollback; see Section 5.4).
 
 ### 2.4 Branch Prediction (`predict`)
 
@@ -551,10 +551,10 @@ BPU's main buffer during pre-decode reconciliation (Section 2.5).
 > `requiresBTBHit=true`, the RAS is accessed only after a BTB hit confirms
 > the branch exists and provides its type. This creates a critical path
 > dependency. See Section 3.4.1 for the full discussion of the two-phase
-> RAS access protocol and its timing implications; see Section 5.2 for
+> RAS access protocol and its timing implications; see Section 5.3 for
 > the critical path decomposition.
 
-### 2.4.1 Two-Phase RAS Access — Consolidated Description
+#### 2.4.1 Two-Phase RAS Access — Consolidated Description
 
 When `requiresBTBHit=true` (decoupled mode), the BPU must determine branch
 type before accessing the RAS, creating a two-phase dependency:
@@ -579,7 +579,7 @@ and direction predictor can be accessed concurrently in a single phase.
 **Critical path impact:** The two-phase access adds BTB data read latency
 to the RAS access path. The total critical path is:
 `BTB tag compare → BTB data read → RAS read/write → direction predictor
-read → target mux`. See Section 5.2 for the timing budget decomposition.
+read → target mux`. See Section 5.3 for the timing budget decomposition.
 
 ### 2.5 Pre-Decode Reconciliation (`updatePreDecode`)
 
@@ -694,13 +694,13 @@ worst case (non-branch path is trivially `advancePC` + register write):
 | Stage | Operation | Typical Budget (ps) | Notes |
 |-------|-----------|---------------------|-------|
 | 1 | `inst->isControl()` check | 5–10 | Simple opcode field decode |
-| 2 | BPU prediction (`bpu->predict()`) | 380–550 | Same as decoupled `requiresBTBHit=false` path (Section 5.2): BTB tag compare + data read concurrent with RAS + direction predictor, then target mux. Branch type is known from pre-decode, enabling single-phase access. |
+| 2 | BPU prediction (`bpu->predict()`) | 380–550 | Same as decoupled `requiresBTBHit=false` path (Section 5.3): BTB tag compare + data read concurrent with RAS + direction predictor, then target mux. Branch type is known from pre-decode, enabling single-phase access. |
 | 3 | `inst->setPredTarg()` + `inst->setPredTaken()` | 10–20 | Register writes from prediction result |
 | 4 | FTQ exit check (`ft->isExitInst()` + `ftq->isReady()`) | 10–20 | Comparison + SRAM status flag read (decoupled mode only) |
 | — | **Total (coupled, branch)** | **405–600** | Stages 1→2→3→4 (serial) |
 | — | **Total (coupled, non-branch)** | **25–50** | Stages 1 + `advancePC` + stage 3 |
 
-> **Timing budget assumptions:** Same as Section 5.2 — 2–3 GHz target
+> **Timing budget assumptions:** Same as Section 5.3 — 2–3 GHz target
 > frequency (333–500 ps cycle time) with 28nm/16nm CMOS. The coupled-mode
 > branch path at 405–600 ps **may not close timing at 3 GHz** if the BPU
 > prediction latency is at the upper end. This is a **key motivation for
@@ -1079,7 +1079,7 @@ In coupled mode, this interface is inactive.
 | `ftq_pred_target` | PCStateWidth | BAC → FTQ | Predicted target PC. Valid only when `ftq_is_branch == 1`. | Registered |
 | `ftq_is_branch` | 1 | BAC → FTQ | Basic block ends with a branch (BTB hit) | Registered |
 | `ftq_branch_taken` | 1 | BAC → FTQ | Branch predicted taken | Registered |
-| `ftq_bpred_hist` | HistPtrWidth | BAC → FTQ | Branch prediction history anchor/index. See Section 5.3 for encoding strategy. | Registered |
+| `ftq_bpred_hist` | HistPtrWidth | BAC → FTQ | Branch prediction history anchor/index. See Section 5.4 for encoding strategy. | Registered |
 
 > **FTQ entry capacity:** BAC inserts at most `maxFTPerCycle` entries per cycle
 > per thread (default: 4). The FTQ's depth must accommodate at least
@@ -1354,7 +1354,7 @@ occupancy and reducing the chance of FTQ underflow at Fetch.
 > on the critical path after the BTB hit. When `requiresBTBHit=false`, the
 > branch type is known from pre-decode, allowing a single-phase RAS access
 > concurrent with the direction predictor lookup. The critical path timing
-> decomposition for both modes is provided in Section 5.2.
+> decomposition for both modes is provided in Section 5.3.
 
 #### 3.4.2 Update Interface — Training (BAC → BPU)
 
@@ -1632,26 +1632,26 @@ overloads in gem5:
 > history depth: `log2(MaxBPUHistoryDepth+1)` (see Section 6, Design
 > Parameters).
 
-### 3.4.6 Cross-Reference: Top-Level Spec Reconciliation
+#### 3.4.6 Cross-Reference: Top-Level Spec Reconciliation
 
 This block-level spec elaborates on the parent spec's Section 3.3.21 with
-hardware-detailed signal decompositions. Where the parent spec presents a
-simplified interface for readability, this spec expands each composite signal
-into its constituent wires. The following table maps the naming differences:
+hardware-detailed signal decompositions. The parent spec has been updated to
+align with this block spec's interface; this table documents the current
+naming and structural differences:
 
-| Block Spec Signal (this doc) | Parent Spec Signal (Section 3.3.21) | Reason for Elaboration |
-|------------------------------|--------------------------------------|------------------------|
-| `bpu_predict_hist_ptr` (HistPtrWidth) | `bpu_predict_hist` (HistWidth) | Block spec uses `_ptr` suffix to distinguish the checkpoint index from the abstract "history" concept. The `_ptr` suffix is used consistently throughout this spec for all BPU checkpoint index signals (`bpu_squash_history_anchor`, `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`). The parent spec uses the shorter name without suffix. Both refer to the same signal. |
-| `bpu_btb_get_inst_branch_type`, `bpu_btb_get_inst_is_call`, `bpu_btb_get_inst_is_return`, `bpu_btb_get_inst_is_uncond`, `bpu_btb_get_inst_is_microop`, `bpu_btb_get_inst_is_last_microop`, `bpu_btb_get_inst_size` | `bpu_btb_lookup_inst_type` (single BranchTypeWidth | Parent spec condenses all BTB-instruction metadata into one signal; block spec decomposes into individual wires for hardware clarity |
-| `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (3 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_req_branch_type`, `bpu_predict_hist` (6 signals with `_is_branch` and `_branch_type`) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_req_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds them as request-side inputs (`bpu_predict_req_branch_type`). The parent spec includes them in the response for generality. |
-| `bpu_squash_*` full corrective squash bundle (7 signals) | `bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc` (4 signals) | Parent spec shows a simplified squash interface. Block spec decomposes into simple vs. corrective squash with full `actuallyTaken`, `corr_target`, `from_commit` signals needed for RAS correction. |
-| `bpu_update_*` full PredictorHistory bundle (16 signals, Option B) | `bpu_update_valid`, `bpu_update_tid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` (6 signals) | Parent spec shows core commit-training signals. Block spec provides all PredictorHistory fields needed to replace seqNum-based CAM lookup. Option A (3-signal seqNum-indexed SRAM) is the mandatory default. |
-| `bpu_squash_history_anchor` (HistPtrWidth) | `bpu_squash_history_anchor` (HistPtrWidth) | Same signal, same width name. Naming now consistent between block spec and parent spec. |
-| `bpu_insert_history_ptr` (HistPtrWidth) | `bpu_insert_history_ptr` (HistPtrWidth) | Same signal, same width name. Naming now consistent between block spec and parent spec. |
-| `bpu_placeholder_resp_hist` (HistPtrWidth) | Not present in parent spec | Block spec adds the BPU response signal for `branchPlaceholder()`; parent spec only lists request-side signals. |
-| `bpu_predict_req_ready` (1 bit) | Not present in parent spec | Block spec adds the BPU back-pressure signal for prediction requests. When deasserted, BAC must stall `generateFetchTargets()` after the current FT. The parent spec's Section 3.3.21 does not include this signal; it should be added for hardware completeness. |
-| `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, `bac_resteer_ack` (5 signals) | `bc_fetch_squash`, `bc_fetch_next_pc` (2 signals on shared backward bus) | Block spec defines a dedicated point-to-point `bac_resteer` bundle; parent spec routes the same logical redirect through the shared backward control bus. See Section 3.6 and M2 resolution. |
-| `ftq_bpred_hist` (HistPtrWidth) | `ftq_bpred_hist` (HistWidth) | Same signal, refined width name for consistency with other `HistPtrWidth` signals. |
+| Block Spec Signal (this doc) | Parent Spec Signal (Section 3.3.21) | Difference |
+|------------------------------|--------------------------------------|------------|
+| `bpu_predict_hist_ptr` (HistPtrWidth) | `bpu_predict_hist_ptr` (HistPtrWidth) | **Now aligned.** Parent spec formerly used `bpu_predict_hist` (HistWidth); renamed to `_ptr` suffix and `HistPtrWidth` for consistency. |
+| `bpu_btb_get_inst_branch_type`, `bpu_btb_get_inst_is_call`, `bpu_btb_get_inst_is_return`, `bpu_btb_get_inst_is_uncond`, `bpu_btb_get_inst_is_microop`, `bpu_btb_get_inst_is_last_microop`, `bpu_btb_get_inst_size` | `bpu_btb_lookup_inst_type` (single BranchTypeWidth) | Parent spec condenses all BTB-instruction metadata into one signal; block spec decomposes into individual wires for hardware clarity |
+| `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (4 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_resp_branch_type`, `bpu_predict_hist_ptr` (6 signals) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds `bpu_predict_req_branch_type` as a request-side input. Parent spec now uses `bpu_predict_resp_branch_type` (renamed from `bpu_predict_branch_type`). |
+| `bpu_squash_*` full corrective squash bundle (7 signals) | `bpu_squash_valid`, `bpu_squash_type`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_target`, `bpu_squash_taken`, `bpu_squash_from_commit` (7 signals) | **Now aligned.** Parent spec formerly had a simplified 4-signal interface (`bpu_squash_pc` instead of `bpu_squash_target`, no `bpu_squash_type`/`bpu_squash_taken`/`bpu_squash_from_commit`). Updated to match block spec's decomposed interface. |
+| `bpu_update_*` full PredictorHistory bundle (16 signals, Option B) | `bpu_update_valid`, `bpu_update_done_seqnum`, `bpu_update_tid` (3 signals, batch model) | **Now aligned.** Parent spec formerly used per-instruction update signals (`bpu_update_pc`, `_taken`, `_target`, `_is_uncond`); updated to batch commit model matching C++ `update(done_sn, tid)`. Block spec's Option B (16 signals) remains as an alternative for implementations that want to avoid seqNum-based CAM lookup. |
+| `bpu_squash_history_anchor` (HistPtrWidth) | `bpu_squash_history_anchor` (HistPtrWidth) | Same signal, same width name. Naming consistent. |
+| `bpu_insert_history_ptr` (HistPtrWidth) | `bpu_insert_history_ptr` (HistPtrWidth) | Same signal, same width name. Naming consistent. |
+| `bpu_placeholder_resp_hist` (HistPtrWidth) | `bpu_placeholder_resp_hist` (HistPtrWidth) | **Now aligned.** Parent spec formerly omitted this signal; now included. |
+| `bpu_predict_req_ready` (1 bit) | `bpu_predict_req_ready` (1 bit, optional) | **Now aligned.** Parent spec formerly omitted this signal; now included (marked `[Optional — multi-cycle BPU only]`). |
+| `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, `bac_resteer_ack` (5 signals) | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`, `bac_resteer_ack` (5 signals at Section 3.3.22a) | **Now aligned.** Parent spec defines the dedicated `bac_resteer` bundle at Section 3.3.22a. The `backward_control` bus (Section 3.2.1) still carries `bc_fetch_squash`/`bc_fetch_next_pc` for backward compatibility, but hardware implementations should use `bac_resteer` exclusively. |
+| `ftq_bpred_hist` (HistPtrWidth) | `ftq_bpred_hist` (HistPtrWidth) | **Now aligned.** Parent spec formerly used `HistWidth`; updated to `HistPtrWidth`. |
 | `bac_to_ftq` (Section 3.1) | `bac_to_ftq` (Section 3.1.1) | Identical interface; block spec adds timing classification and `ftq_is_*` combinational control signals. |
 
 The block spec is the **authoritative** source for hardware signal-level detail;
@@ -2077,7 +2077,7 @@ cycle. It iterates over active threads; if any thread is `Running` or
 
 ## 5. Timing
 
-### 5.0 BAC Pipeline Stage Diagram
+### 5.1 BAC Pipeline Stage Diagram
 
 The following diagram shows the sub-operations within a single BAC cycle
 (decoupled mode) and their critical path relationships:
@@ -2118,7 +2118,7 @@ end-of-cycle clock edge. FTQ entries and `bacPC` are visible to
 downstream stages (Fetch via FTQ, BAC itself for next cycle) on the
 next cycle.
 
-### 5.1 Per-Cycle Behavior
+### 5.2 Per-Cycle Behavior
 
 | Cycle | Action | Notes |
 |-------|--------|-------|
@@ -2129,7 +2129,7 @@ next cycle.
 | N | Insert fetch target into FTQ (registered write) | FTQ entry visible to Fetch on cycle N+1 |
 | N | Update `bacPC[tid]` for next cycle | Either branch target or fallthrough |
 
-### 5.2 Prediction Latency
+### 5.3 Prediction Latency
 
 | Mode | Latency | Critical Path |
 |------|---------|---------------|
@@ -2267,7 +2267,7 @@ Cycle N+1: FTQ entry visible to Fetch (registered output from bac_to_ftq pipelin
 
 **End-to-end BAC cycle critical path (decoupled mode):**
 
-The full BAC cycle comprises three phases (see Section 5.0). The
+The full BAC cycle comprises three phases (see Section 5.1). The
 end-to-end critical path from clock edge to clock edge is:
 
 | Phase | Operation | Budget (ps) | Notes |
@@ -2282,7 +2282,7 @@ end-to-end critical path from clock edge to clock edge is:
 > `requiresBTBHit=false` path (510–800 ps) may not close timing without
 > mitigation. At 1.5 GHz (667 ps), the `requiresBTBHit=false` path is
 > marginal and the `requiresBTBHit=true` path requires the two-cycle
-> pipelined BTB+RAS (Section 5.2 mitigation strategy 2). For
+> pipelined BTB+RAS (Section 5.3 mitigation strategy 2). For
 > implementations targeting ≥2 GHz, the two-cycle pipelined BTB+RAS is
 > **mandatory** — it splits Phase 2 across two cycles, reducing the
 > per-cycle critical path to approximately Phase 1 + half-Phase-2 + Phase 3
@@ -2307,7 +2307,7 @@ end-to-end critical path from clock edge to clock edge is:
 > prediction off Fetch's critical path entirely (decoupled-mode `updatePC()`
 > is only 35–70 ps combinational).
 
-### 5.3 Squash Redirect Latency
+### 5.4 Squash Redirect Latency
 
 | Source | Detection Latency | BAC Response Latency | Total Redirect Latency |
 |--------|-------------------|----------------------|------------------------|
@@ -2322,14 +2322,14 @@ end-to-end critical path from clock edge to clock edge is:
 > `Squashing`→`Running` transition). Optionally bypass the IEW→Commit forward
 > register for a direct IEW→BAC path, reducing to 1 cycle.
 
-### 5.4 BPU History Squash Ordering
+### 5.5 BPU History Squash Ordering
 
 `squashBpuHistories()` iterates the FTQ **from tail to head** (youngest to
 oldest). This ordering is critical: the BPU's speculative history is a
 stack-like structure where younger entries must be popped before older ones.
 Reversing the order would corrupt the BPU state.
 
-### 5.5 Speculative History Update Timing
+### 5.6 Speculative History Update Timing
 
 When `speculativeHistUpdate=true`, the BPU updates its internal direction
 history (global and local path histories) speculatively at prediction time
@@ -2367,8 +2367,9 @@ do not modify the global history).
 | `HistWidth` | Width of the BPU history encoding stored per FTQ entry. Depends on encoding strategy (see Section 5.3 of parent spec). | Configurable | N/A |
 | `HistPtrWidth` | Width of BPU history pointer/index signals (`bpu_predict_hist_ptr`, `bpu_squash_history_anchor`, `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`, `bpu_update_*_hist`). Aligned with parent spec and BPredUnit spec naming (previously `BPUHistIdxWidth`). | `log2(MaxBPUHistoryDepth+1)` | N/A |
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries. | 32–128 | Section 3.3.21 of parent spec |
-| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc`, `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
+| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc` (Option B only), `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
 | `FTSeqNumWidth` | Fetch target sequence number bit width. | 32–48 | N/A |
+| `SeqNumWidth` | Instruction sequence number bit width. Used for `bpu_predict_seqnum`, `bpu_squash_seqnum`, `bpu_update_done_seqnum`, `ftq_seqnum`, and all backward bus `*_done_seqnum` signals. Equal to `FTSeqNumWidth` in the current implementation (both are 64-bit `InstSeqNum` in gem5). | 32–64 | `cpu_inst_seq.hh` |
 | `BranchTypeWidth` | Width of branch type encoding. 3 bits for 8 branch types (NoBranch, Return, CallDirect, CallIndirect, DirectCond, DirectUncond, IndirectCond, IndirectUncond). | 3 | `BranchPredictor.py` |
 | `TargetProviderWidth` | Width of target provider encoding. 2 bits for 4 providers (NoTarget, BTB, RAS, Indirect). | 2 | `BranchPredictor.py` |
 | `SquashTypeWidth` | Width of squash type encoding. 1 bit (0=Simple, 1=Corrective). | 1 | N/A |
@@ -2676,7 +2677,133 @@ overall frontend area:
 
 ---
 
-## 9. Function-to-Signal Mapping Summary
+## 9. PyMTL3 CL Implementation Design Choices
+
+This section documents the design decisions made for the PyMTL3 cycle-level (CL) implementation of the BAC. These choices constrain the parameter space described in Section 6 and guide the CL model structure.
+
+### 9.1 Target Configuration
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| **ISA** | RISC-V 64-bit | Fixed 4-byte instructions; `instShiftAmt=2`; `minInstSize=4` |
+| **Frontend mode** | Decoupled | FTQ absorbs BPU latency; BAC runs ahead of Fetch as a separate pipeline stage |
+| **BPU pipeline latency** | Configurable (1 or 2 cycles) | Single-cycle for simple cPred (gshare/bimodal); 2-cycle pipelined for TAGE. `bpu_predict_req_ready` included; tied to `1` for single-cycle |
+| **requiresBTBHit** | `true` | RAS/iPred gated on BTB hit; avoids wrong-path RAS pollution. Two-cycle pipelined BTB+RAS is the mandatory default for >=2 GHz |
+| **updateBTBAtSquash** | `false` | Commit-time BTB updates; avoids wrong-path BTB pollution. Matches HW recommendation |
+| **speculativeHistUpdate** | `true` | Conditional predictor history updated speculatively; checkpoint restore on squash |
+| **takenOnlyHistory** | `true` | Required for decoupled frontend's `branchPlaceholder()` mechanism |
+| **MaxBPUHistoryDepth** | Auto-sized | Derived from `FTQSize + commitWidth × commitLatency` at elaboration time |
+| **numThreads** | Parameterized (SMT from start) | Per-thread FTQ partitions with round-robin arbitration. Dynamic sharing with thread-ID tags per entry |
+
+### 9.2 Interface Implementation Choices
+
+| Design Choice | Selection | Rationale |
+|---------------|-----------|-----------|
+| **BPU update interface** | Option A: seqNum-indexed SRAM (3 signals) | Minimal interface (`bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid`). BPU internally looks up by seqNum. The parallel comparator array is shared with squash restore. Matches C++ `update(done_sn, tid)` directly. No FTQ metadata needed for update path |
+| **SquashBpuHistories** | Bulk squash (O(1)) | Reset BPU checkpoint SRAM tail pointer to squash point. Mandatory default per spec for synthesizable implementations. Avoids O(FTQSize) combinational depth |
+| **Backward bus** | Combinational | Squash signals bypass pipeline register stages. Reduces redirect latency by 1-5 cycles. `commitToFetchDelay=0`, `decodeToFetchDelay=0`, `fetchToBacDelay=0`. Recommended by spec (Section 4) |
+| **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bpred_hist`. ~50-60 bits/entry. No PredictorHistory metadata needed (BPU stores internally). `actuallyTaken` written back at commit time via separate 1-bit SRAM |
+| **maxFTPerCycle** | Configurable (default 1) | Start with 1 (single-ported FTQ SRAM). Increase if FTQ underflow observed. >1 requires multi-port FTQ SRAM or write buffer |
+| **FTQ depth** | Auto-sized | Derived from `BPU_latency * maxFTPerCycle + fetch_consumption_latency` at elaboration time. Typical: 16-32 entries |
+
+### 9.3 Dead Code Handling
+
+The following C++ artifacts are **omitted** from the CL model per the spec's hardware recommendations:
+
+| Dead Code | Section | Action |
+|-----------|---------|--------|
+| `toFetch` wire | 7.1 | Omit entirely. FTQ is sole BAC→Fetch channel |
+| `FetchComm::block` field | 7.9 | Omit. Never written by any stage |
+| `wroteToTimeBuffer` | 7.7 | Omit. Use Running status check for activity reporting |
+| `alignToCacheBlock()` | 7.9 | Omit entirely. Never called |
+| `bacToFetchDelay` parameter | 7.1 | Omit. Dead code (tied to `toFetch` wire) |
+| `ThreadStatusMax` sentinel | 7.10 | Omit from thread status encoding |
+| `BACStats` structure | 7.7 | Omit from CL model (simulation-only). PMU events deferred |
+
+The following is **implemented properly** (not omitted):
+
+| Function | Section | Action |
+|----------|---------|--------|
+| `deactivateThread()` | 7.10 | Implement with `deactivate_thread` control signal. When asserted: clear thread state, set `bacStatus[tid]=Idle`, clear stall flags, flush FTQ for that thread |
+
+### 9.4 SMT Design (numThreads > 1)
+
+Since the CL model supports SMT from the start:
+
+| Design Choice | Selection | Rationale |
+|---------------|-----------|-----------|
+| **FTQ partitioning** | Dynamic sharing | Single circular buffer with thread-ID tags per entry. Maximizes utilization across threads |
+| **BAC thread arbitration** | Round-robin | Simplest arbitration. Each cycle, BAC processes one thread's prediction request |
+| **Per-thread state** | Already per-thread in C++ | `bacPC[tid]`, `bacStatus[tid]`, `stalls[tid]` are already per-thread arrays |
+| **BPU thread tagging** | Thread-ID on checkpoint SRAM | BPU tags all checkpoint SRAM entries with `ThreadIdWidth`. Internal structures replicated per thread or support thread-tagged access |
+| **Per-thread squash isolation** | Per-thread invalidation | FTQ SRAM supports per-thread invalidation without blocking other threads |
+
+### 9.5 Signal Simplifications for Decoupled Mode with requiresBTBHit=true
+
+| Signal | Status | Rationale |
+|--------|--------|-----------|
+| `bpu_predict_is_branch` | **Omit** | Redundant in decoupled mode; BAC knows BTB hit status from standalone BTB lookup |
+| `bpu_predict_resp_branch_type` | **Omit** | Redundant in decoupled mode; BAC has BTB-provided type from standalone lookup |
+| `bpu_predict_req_branch_type` | **Omit** | Not needed when `requiresBTBHit=true`; branch type derived from BTB |
+| `bpu_predict_req_ready` | **Include** | Needed for 2-cycle pipelined configuration; tied to `1` for single-cycle |
+| `bpu_squash_from_commit` | **Omit** | Statistics-only signal; no functional effect. Per-source squash stats tracked externally |
+| `bc_fetch_squash` / `bc_fetch_next_pc` | **Omit** | Replaced by dedicated `bac_resteer` point-to-point bundle |
+| `updatepc_inst_static_inst` | **Omit** | Monolithic `StaticInstPtr` not representable in HW; replaced by decomposed flag signals |
+| `instSize` field in PredictorHistory | **Omit** | Compile-time constant (4) for RISC-V; `pc + 4` in return address computation |
+
+### 9.6 CL Model Structure
+
+```
+BACCL
+├── construct(s, num_threads=1, ftq_size=32, fetch_target_width=32,
+│              max_ft_per_cycle=1, max_taken_pred_per_cycle=1,
+│              bpu_latency=1, commit_width=8, commit_latency=5,
+│              commit_to_fetch_delay=0, decode_to_fetch_delay=0,
+│              fetch_to_bac_delay=0)
+├── CalleeIfcCL: tick(tid) -> (status_change, activity)
+├── CalleeIfcCL: generateFetchTargets(tid)
+├── CalleeIfcCL: checkSignalsAndUpdate(tid) -> (status_change)
+├── CalleeIfcCL: squashBpuHistories(tid, from_seqnum)
+├── CalleeIfcCL: squash(tid, squash_seqnum)
+├── CalleeIfcCL: updatePreDecode(tid, ftq_idx, predecode_info)
+├── CalleeIfcCL: updatePC(tid) -> (next_pc, target_set)
+├── CalleeIfcCL: bacResteer(tid, new_pc)
+├── CalleeIfcCL: deactivateThread(tid)
+├── CalleeIfcCL: drainComplete() -> bool
+├── Sub-components:
+│   ├── FTQCL(num_entries, metadata_width, num_threads)
+│   ├── BPredUnitCL (from BPredUnit spec Section 8)
+│   │   ├── BTBCL
+│   │   ├── ConditionalPredictorCL (pluggable)
+│   │   ├── RASCL
+│   │   └── IndirectPredictorCL (optional)
+│   └── BTBScanCL(fetch_target_width, min_inst_size)
+├── Internal state:
+│   ├── bacPC: list[AddrWidth] per thread
+│   ├── bacStatus: list[BACStatus] per thread
+│   ├── stalls: list[StallFlags] per thread
+│   ├── target_set: list[bool] per thread
+│   ├── loop_count: list[int] per thread
+│   └── FTQ metadata SRAM (minimal, Option A compatible)
+└── @update_once: interface method dispatch
+    @update_ff: state updates (bacPC, bacStatus, FTQ, BPU calls)
+```
+
+### 9.7 Key CL Modeling Rules
+
+1. **Interface methods** (`tick`, `generateFetchTargets`, `checkSignalsAndUpdate`, etc.) use `@update_once`
+2. **State updates** (bacPC, bacStatus, FTQ SRAM, BPU sub-predictor calls) use `@update_ff`
+3. **Python objects** (per-thread state lists) use `=` assignment in `@update_ff`
+4. **Bits signals** (seqnum, hist_ptr) use `mk_bits(n)` for parameterized widths
+5. **BPredUnitCL** connected via `CalleeIfcCL` interfaces; all components are CL, use `//=` for connections
+6. **Combinational backward bus**: delay parameters are 0; squash signals are available same-cycle
+7. **Bulk squash**: `squashBpuHistories()` resets BPU checkpoint tail pointer in O(1), no iterative walk
+8. **Option A update**: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` only; BPU handles seqNum-based lookup internally
+9. **SMT arbitration**: Round-robin thread selection in `@update_once`; per-thread state managed independently in `@update_ff`
+
+---
+
+## 10. Function-to-Signal Mapping Summary
 
 | gem5 Function | Signals Used | Section |
 |---------------|-------------|---------|
@@ -2713,10 +2840,10 @@ shows the serial dependency: `BTBValid()` → `BTBGetInst()` → `predict()`
 (which internally accesses RAS and direction predictor). When
 `requiresBTBHit=true`, the RAS cannot be accessed until the BTB confirms the
 branch type. The spec already documented the timing budget (460–720 ps) in
-Section 5.2 but did not provide explicit mitigation strategies.
+Section 5.3 but did not provide explicit mitigation strategies.
 
 **Change:** Added a "Critical path mitigation for `requiresBTBHit=true` mode"
-note to Section 5.2 with three ranked strategies: (1) parallel RAS access
+note to Section 5.3 with three ranked strategies: (1) parallel RAS access
 (speculatively read RAS for all candidate PCs), (2) two-cycle pipelined
 BTB+RAS, (3) `requiresBTBHit=false` mode with pre-decode.
 
@@ -2792,20 +2919,19 @@ that `stalls[tid].drain` is checked separately at a higher priority level.
 
 ### A.6 MINOR BAC-M2: `bac_resteer` signal not in top-level spec interface bundle
 
-**Issue:** The `bac_resteer` signal bundle is not listed in the top-level
+**Issue:** The `bac_resteer` signal bundle was not listed in the top-level
 spec's interface signal bundle section.
 
-**Validation:** **VALID.** The top-level spec (Section 3.2.1
-`backward_control`) routes Fetch-initiated redirects through the generic
-`bc_fetch_squash` / `bc_fetch_next_pc` signals. The block spec defines
-`bac_resteer_*` as a dedicated point-to-point bundle (Section 3.6) but did
-not cross-reference this gap.
+**Validation:** **RESOLVED.** The top-level spec now defines `bac_resteer` at
+Section 3.3.22a with a full signal table, protocol description, and timing
+diagram. The `backward_control` bus (Section 3.2.1) still carries
+`bc_fetch_squash` / `bc_fetch_next_pc` for backward compatibility, but
+hardware implementations should use `bac_resteer` exclusively.
 
 **Change:** Added a "Top-level spec cross-reference" note to Section 3.6
-documenting that `bac_resteer` is not in the top-level spec's signal bundle
-section and recommending that the top-level spec be updated. Also added the
-`bac_resteer_*` ↔ `bc_fetch_squash`/`bc_fetch_next_pc` mapping to the
-cross-reference table in Section 3.4.6.
+documenting that `bac_resteer` is now defined in the top-level spec at
+Section 3.3.22a. Also added the `bac_resteer_*` ↔ `bc_fetch_squash`/`bc_fetch_next_pc`
+mapping to the cross-reference table in Section 3.4.6.
 
 ### A.7 MINOR BAC-M3: Signal naming inconsistency between BAC spec and top-level spec
 
@@ -2816,7 +2942,7 @@ spec.
 Section 3.4.6, but it was missing several naming differences:
 `bpu_squash_history_anchor` (previously `BPUHistIdxWidth`, now aligned to `HistPtrWidth`),
 `bpu_insert_history_ptr` (previously `BPUHistIdxWidth`, now aligned to `HistPtrWidth`),
-`bpu_placeholder_resp_hist` (not present in parent spec), and the
+`bpu_placeholder_resp_hist` (now present in parent spec), and the
 `bac_resteer_*` vs `bc_fetch_squash`/`bc_fetch_next_pc` mapping.
 
 **Change:** Added four missing rows to the cross-reference table in
@@ -2834,7 +2960,7 @@ signal processing) to warrant a dedicated section.
 
 **Change:** Added Section 2.11 "Coupled-Mode BPU Signal Processing" with a
 complete signal processing order table and key differences from decoupled
-mode. Updated the function-to-signal mapping table (Section 9) to reference
+mode. Updated the function-to-signal mapping table (Section 10) to reference
 Section 2.11.
 
 ### A.9 Kimi: Thread status enum should be documented with state transition diagram
@@ -2983,7 +3109,7 @@ shows that in coupled mode, `updatePC()` calls `bpu->predict()` directly
 (line 925), which is a combinational call on Fetch's critical path. The
 spec documented `updatePC()` as "combinational within Fetch stage" in
 Section 2.6 and Section 7.2 but did not provide a quantified timing budget.
-The existing Section 5.2 timing budget covered only the decoupled-mode BTB
+The existing Section 5.3 timing budget covered only the decoupled-mode BTB
 scan path, not the `updatePC()` path.
 
 **Change:** Added a "Combinational timing budget for `updatePC()`" table to
@@ -3089,7 +3215,7 @@ and BAC's PC calculation logic.
 Interface" with complete request and response signal tables (11 request
 signals, 4 response signals), interface width calculations, coupled vs.
 decoupled mode differences, and timing classification. Updated the
-Function-to-Signal Mapping table (Section 9) to reference Section 3.7.
+Function-to-Signal Mapping table (Section 10) to reference Section 3.7.
 
 ### A.23 Kimi: No hardware resource usage guidance
 
@@ -3123,9 +3249,9 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The parallel RAS access mitigation strategy for `requiresBTBHit=true` mode mentions "N additional RAS read ports" but does not quantify the area cost, making it difficult for hardware designers to evaluate the trade-off.
 
-**Validation:** **VALID.** The spec's Section 5.2 mitigation strategy 1 stated the cost qualitatively ("feasible for fixed-length ISAs (N=8) but may be prohibitive for variable-length ISAs (N=32–64)") but provided no area estimates.
+**Validation:** **VALID.** The spec's Section 5.3 mitigation strategy 1 stated the cost qualitatively ("feasible for fixed-length ISAs (N=8) but may be prohibitive for variable-length ISAs (N=32–64)") but provided no area estimates.
 
-**Change:** Added an "Area cost estimate" paragraph to mitigation strategy 1 in Section 5.2 with quantitative estimates: ~8 KB for N=8 (fixed-length ISA) via SRAM replication, ~32 KB for N=32 (variable-length ISA), and a banked multi-port alternative at ~2–3× single-ported RAS (~2–3 KB for N=8).
+**Change:** Added an "Area cost estimate" paragraph to mitigation strategy 1 in Section 5.3 with quantitative estimates: ~8 KB for N=8 (fixed-length ISA) via SRAM replication, ~32 KB for N=32 (variable-length ISA), and a banked multi-port alternative at ~2–3× single-ported RAS (~2–3 KB for N=8).
 
 ### A.26 GLM: `actuallyTaken` write-back mechanism underspecified
 
@@ -3139,9 +3265,9 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The FTQ depth sizing formula is stated but not illustrated with a concrete numerical example, making it harder for designers to apply.
 
-**Validation:** **VALID.** The spec's Section 5.2 stated the formula but did not provide an example.
+**Validation:** **VALID.** The spec's Section 5.3 stated the formula but did not provide an example.
 
-**Change:** Added a "Numerical example" paragraph to Section 5.2 with a worked example: 2-cycle BPU latency, `maxFTPerCycle=1`, minimum 2 entries, practical minimum 6 entries (including Fetch consumption latency), typical 16–32 entries.
+**Change:** Added a "Numerical example" paragraph to Section 5.3 with a worked example: 2-cycle BPU latency, `maxFTPerCycle=1`, minimum 2 entries, practical minimum 6 entries (including Fetch consumption latency), typical 16–32 entries.
 
 ### A.28 MM: `bac_to_bpu` signal timing classification table missing
 
@@ -3235,9 +3361,9 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The timing budgets assume single-cycle SRAM access for BTB/RAS. Large BTBs (>2K entries) may require 2-cycle SRAM access, breaking the 1-cycle critical path assumption.
 
-**Validation:** **VALID.** The timing budgets in Section 5.2 are hardware estimates assuming SRAM access < 300 ps. For large BTBs, SRAM access time increases with array size. This constraint should be documented.
+**Validation:** **VALID.** The timing budgets in Section 5.3 are hardware estimates assuming SRAM access < 300 ps. For large BTBs, SRAM access time increases with array size. This constraint should be documented.
 
-**Change:** Added "BTB SRAM access time constraint" note to Section 5.2, documenting the single-cycle SRAM access assumption and the requirement to verify timing or use the two-cycle pipelined BTB+RAS approach for large BTBs.
+**Change:** Added "BTB SRAM access time constraint" note to Section 5.3, documenting the single-cycle SRAM access assumption and the requirement to verify timing or use the two-cycle pipelined BTB+RAS approach for large BTBs.
 
 ### A.40 DS/GLM-R6: `updatepc_pred_target` vs. `updatepc_next_pc` semantic distinction
 
@@ -3275,9 +3401,9 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The `generateFetchTargets()` BTB scan is specified as a parallel multi-way CAM lookup in hardware, but no timing budget is given for the priority encoder that selects the first BTB hit.
 
-**Validation:** **VALID.** The C++ code at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658) uses a sequential scan. The hardware replacement uses a parallel CAM with a priority encoder to select the first hit. The priority encoder adds ~50–100 ps to the BTB data read path, which must be accounted for in the timing budget. The spec's Section 5.2 timing budget listed "BTB data RAM read" at 100–150 ps without including the priority encoder.
+**Validation:** **VALID.** The C++ code at [bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658) uses a sequential scan. The hardware replacement uses a parallel CAM with a priority encoder to select the first hit. The priority encoder adds ~50–100 ps to the BTB data read path, which must be accounted for in the timing budget. The spec's Section 5.3 timing budget listed "BTB data RAM read" at 100–150 ps without including the priority encoder.
 
-**Change:** Updated the BTB data RAM read timing budget in Section 5.2 to include the priority encoder, increasing the budget from 100–150 ps to 150–250 ps. Added a note explaining the priority encoder's contribution and its logarithmic scaling with N.
+**Change:** Updated the BTB data RAM read timing budget in Section 5.3 to include the priority encoder, increasing the budget from 100–150 ps to 150–250 ps. Added a note explaining the priority encoder's contribution and its logarithmic scaling with N.
 
 ### A.45 GLM-D11: In-flight BPU predictions on `bac_resteer` redirect
 

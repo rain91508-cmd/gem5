@@ -21,3 +21,11 @@ the goal is to optimize the BAC_Block_Spec.md :
 
 5. for all applied changes, does the orignal recomnmandtion in BPredUnit_Block_Spec.md updated to reflect the current status?
 
+
+in, is there any HW implementation design options to make? guide me through those options to make decisions for the PyMTL3 CL implmenetation, and update the spec with those choices
+
+
+the goal is to optimize the :
+1. find the note or recommandations in the block spec, that's related to the top level spec  or other block spec, and cross check if those recommandtions are applied or not.  as  is reviewed earilier and assume is more accurate when there're any conflict recommandations with 
+2. check internal consistancy, clarity and no duplication
+
