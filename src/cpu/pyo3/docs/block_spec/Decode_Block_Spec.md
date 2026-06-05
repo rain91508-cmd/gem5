@@ -124,9 +124,8 @@ for the complete DynInst field list carried on forward pipeline interfaces).
 Specifically, every field present in `fd_insts` is forwarded unchanged on
 `dr_insts` except: (1) `decodeTick` is omitted (software-only, see HW Note
 below); (2) `setCanIssue()` is implicit (captured by Rename source-ready flags).
-No new DynInst fields are added by Decode.
-Decode does **not** add significant new DynInst fields. Two minor modifications
-occur during forwarding:
+No new DynInst fields are added by Decode. Two modifications occur during
+forwarding:
 
 | Modification | gem5 Reference | HW Note |
 |-------------|----------------|---------|
@@ -853,6 +852,20 @@ including the `SerializeStall` state in Rename and the
 The global status tracks whether Decode has internal activity (skid buffer
 drain in progress). When Inactive, the CPU may deschedule the stage.
 
+> **Clock gating guidance:** The global `_status` signal (Active/Inactive)
+> maps directly to a clock enable for the Decode stage. When `_status` is
+> `Inactive` (no thread is Unblocking), the CPU may clock-gate the entire
+> Decode stage to save power. The `wroteToTimeBuffer` flag provides a
+> finer-grained activity signal: even when the stage is Active, individual
+> sub-blocks (branch target adder array, `decodeQueue` write port) may be
+> conditionally clock-gated based on whether they are used in the current
+> cycle. Specifically: (1) the branch target adder array should be gated
+> with `isDirectCtrl` (only 1–2 adders active per cycle in typical
+> workloads); (2) the `decodeQueue` write port is idle when
+> `toRenameIndex == 0`; (3) the `sortInsts()` demux is idle when
+> `fd_valid[]` is all zeros. These conditional clock gates are
+> combinational enables that do not affect the pipeline protocol.
+
 ### 5.10 Thread Teardown: `clearStates` Hardware Equivalent
 
 gem5's `clearStates(tid)` is called during thread teardown (e.g., context
@@ -1269,6 +1282,52 @@ to the Decode pipeline stage:
   arbitration order, then distribute remaining bandwidth to Running/Idle
   threads via round-robin.
 
+- **Round-robin arbiter design:** The recommended arbiter uses a rotating
+  priority pointer (`rr_ptr`, `log2(MaxThreads)` bits) that advances each
+  cycle. The design operates as follows:
+
+  ```
+  // Sample thread-active vector at phase 1
+  active_mask = thread_active_vector  // snapshot for this cycle
+
+  // Classify threads by priority
+  unblocking_mask = active_mask & (decodeStatus == Unblocking)
+  running_mask   = active_mask & (decodeStatus == Running | Idle)
+
+  // Grant order: Unblocking threads first (round-robin among them),
+  // then Running/Idle threads (round-robin among them)
+  grant_order = concat(round_robin_order(unblocking_mask, rr_ptr),
+                       round_robin_order(running_mask, rr_ptr))
+
+  // Per-instruction arbitration: for each of decodeWidth slots
+  toRenameIndex = 0
+  for each tid in grant_order:
+      while toRenameIndex < decodeWidth:
+          inst = next_instruction(tid)
+          if inst is valid and not squashed:
+              write to toRename->insts[toRenameIndex]
+              toRenameIndex++
+          else:
+              break  // no more instructions for this thread
+      if toRenameIndex == decodeWidth:
+          break  // bandwidth exhausted
+
+  // Advance round-robin pointer at end of cycle
+  rr_ptr = (rr_ptr + 1) % MaxThreads
+  ```
+
+  The `round_robin_order(mask, ptr)` function returns the set bits in
+  `mask` starting from `ptr` and wrapping around, giving each thread a
+  fair chance at the first grant slot over consecutive cycles. The
+  per-instruction arbitration (inner `while` loop) matches the C++
+  `toRenameIndex` behavior: each thread can consume multiple consecutive
+  slots up to its available instruction count, subject to the global
+  `decodeWidth` limit. This ensures that a thread with many available
+  instructions does not starve other threads across cycles, because the
+  starting priority rotates. The arbiter is combinational — the grant
+  order is determined in phase 4 and the `rr_ptr` update is registered
+  for the next cycle.
+
 ---
 
 ## 10. gem5 Deviations and Omissions
@@ -1308,6 +1367,25 @@ to the Decode pipeline stage:
 ---
 
 ## 12. Hardware Implementation Checklist
+
+### 12.1 Key Invariants
+
+The following invariants must hold at the end of every cycle (after phase 6).
+They serve as formal verification properties for the hardware implementation.
+
+| # | Invariant | Rationale |
+|---|-----------|-----------|
+| I1 | `skidBuffer[tid].size() <= SkidBufferMax` for all `tid` | Skid buffer overflow indicates a back-pressure protocol violation. The capacity `SkidBufferMax = (fetchToDecodeDelay + 1) * decodeWidth` is derived from the worst-case pipeline drain. Enforced by assertion at [decode.cc:436](file:///home/cp/gem5/src/cpu/o3/decode.cc#L436). |
+| I2 | `!(bc_decode_block_to_fetch[tid] && bc_decode_unblock_to_fetch[tid])` for all `tid` | Block and unblock are mutually exclusive per thread per cycle. Enforced by the `block()` logic at [decode.cc:279-284](file:///home/cp/gem5/src/cpu/o3/decode.cc#L279-L284) which clears a pending unblock instead of asserting block. |
+| I3 | `toRenameIndex <= decodeWidth` | Total instructions forwarded per cycle across all threads cannot exceed `decodeWidth`. Enforced by the loop condition at [decode.cc:663](file:///home/cp/gem5/src/cpu/o3/decode.cc#L663). |
+| I4 | At most one mispredict detected per thread per cycle | The `break` after the first mispredict ([decode.cc:716](file:///home/cp/gem5/src/cpu/o3/decode.cc#L716), [decode.cc:742](file:///home/cp/gem5/src/cpu/o3/decode.cc#L742)) ensures only the first (lowest `seqNum`) mispredict triggers a squash. |
+| I5 | `decodeStatus[tid] ∈ {Running, Idle, Squashing, Blocked, Unblocking}` | Only the 5 active states are valid. `StartSquash` (encoding 2) is never assigned ([decode.cc](file:///home/cp/gem5/src/cpu/o3/decode.cc)). |
+| I6 | If `decodeStatus[tid] == Blocked`, then `stalls[tid].rename == true` | A thread is only Blocked due to a rename stall. The stall flag is set by `bc_rename_block[tid]` and cleared by `bc_rename_unblock[tid]`. |
+| I7 | If `decodeStatus[tid] == Unblocking`, then `skidBuffer[tid]` was non-empty at the start of the Unblocking phase | Enforced by `assert(!skidsEmpty())` at [decode.cc:618](file:///home/cp/gem5/src/cpu/o3/decode.cc#L618). The skid buffer may become empty during the same cycle (triggering the `Unblocking → Running` transition). |
+| I8 | `decodeInsts(tid)` never executes while `stalls[tid].rename == true` | `checkSignalsAndUpdate()` ensures the thread is either `Blocked` or the stall is cleared before `decodeInsts()` is called. The `Squashing → Blocked` direct transition (when stall persists) prevents any `Running` window with an active stall. |
+| I9 | After a decode-initiated squash, `insts[tid]` and `skidBuffer[tid]` are both empty | `squash(inst, control_miss, tid)` drains both queues unconditionally ([decode.cc:356-362](file:///home/cp/gem5/src/cpu/o3/decode.cc#L356-L362)). |
+
+### 12.2 Implementation Items
 
 - [ ] Implement per-thread skid buffer with capacity `SkidBufferMax`.
 - [ ] Implement per-thread state machine with 5 active states
@@ -1380,6 +1458,9 @@ to the Decode pipeline stage:
 - [ ] Only one mispredict is detected per thread per cycle — the `break` after the first mispredict discards all younger instructions, making a second detection redundant.
 - [ ] Thread-active vector should be sampled once at the start of the cycle (phase 1) and used as a snapshot for the entire cycle; threads added mid-cycle are processed starting the next cycle.
 - [ ] `decodeQueue` shared FIFO write port arbitration is per-instruction (matching C++ `toRenameIndex` behavior), not per-bundle.
+- [ ] Round-robin arbiter: implement rotating priority pointer (`rr_ptr`) with Unblocking-first grant order (see Section 9 for design pseudocode).
+- [ ] Verify all key invariants (I1–I9) in Section 12.1 hold at the end of every cycle.
+- [ ] Clock gating: use `_status` (Active/Inactive) as stage-level clock enable; gate branch target adder array with `isDirectCtrl`, `decodeQueue` write port with `toRenameIndex == 0`, and `sortInsts()` demux with `fd_valid[] == 0` (see Section 5.9).
 
 ---
 

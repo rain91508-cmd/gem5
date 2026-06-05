@@ -91,6 +91,8 @@ count would suggest. This affects the `PhysRegIdWidth` calculation
 
 ### 2.3 Wide Register Support
 
+#### 2.3.1 Wide Register Access Modes
+
 Vector, predicate, and matrix registers may exceed `RegVal` width (typically
 64 bits). In gem5:
 
@@ -135,6 +137,8 @@ use `MULTI_BEAT` for wider registers where bus routing area dominates; use
 `DEDICATED_PORT` when wide and scalar accesses are known to issue in the same
 cycle frequently.
 
+#### 2.3.2 Mode Selection Decision Table
+
 **WIDE_REGISTER_MODE decision table:**
 
 | Condition | Recommended Mode | Rationale |
@@ -149,6 +153,8 @@ cycle frequently.
 The 10% threshold is a design guideline, not a hard rule. The actual crossover
 depends on the target frequency, SRAM area budget, and the criticality of
 wide-register latency for the target workload.
+
+#### 2.3.3 Byte Ordering and Multi-Beat Transfer Index
 
 **Byte ordering:** All multi-beat transfers use **little-endian** byte
 ordering — beat 0 carries the least-significant bytes (bits `[DataWidth-1:0]`
@@ -171,6 +177,8 @@ multi-beat interaction with registered read latency (Section 4.7); multi-beat
 timing diagrams (Section 4.8); SRAM
 addressing and byte-slice layout per mode (Section 6.3.3); gem5 deviation for
 the multi-beat protocol (Section 8.2).
+
+#### 2.3.4 Hardware Equivalent of `getWritableReg()`
 
 The `getWritableReg()` method in gem5 returns a raw pointer into the SRAM
 storage for in-place wide register modification. In hardware, this maps to a
@@ -203,6 +211,8 @@ preserves this model — where the FU receives the full source register and
 produces a full-width result — can use byte-write strobes to mask unmodified
 bytes without a read-modify-write sequence. Approach 2 (RMW via the register
 file) should be used only when the FU cannot retain the full register value.
+
+#### 2.3.5 Method × Register Class Behavior Matrix
 
 **Method × register class behavior matrix:** The following table summarizes
 the behavior of each C++ access method for each register class, derived from
@@ -453,22 +463,32 @@ completion.
 The PhysRegFile has two external interface groups, as defined in the top-level
 spec Section 3.3.11.
 
-**Top-level spec signal consistency note:** The top-level spec Section 3.3.11
-defines the PhysRegFile interface signals. The following signals are defined in
-this block spec but not present in the top-level spec's interface tables:
-`rf_read_data_valid`, `rf_write_byte_enable`, `rf_write_wide_phys_reg`,
-`rf_write_wide_byte_enable`, `rf_ecc_corrected`, `rf_ecc_uncorrectable`.
-These signals should be added to the top-level spec Section 3.3.11 in a
-future update to maintain consistency.
+### 3.0 Top-Level Spec Synchronization Notes
 
-**Top-level spec parameter consistency note:** The top-level spec Section 5.7
-lists `RF_READ_LATENCY` as "0 or 1", while this block spec supports values
+The following inconsistencies exist between this block spec and the top-level
+spec. All are documented here for consolidated tracking; the block spec is the
+more detailed and up-to-date document in each case.
+
+**Missing signals in top-level spec Section 3.3.11:** The following signals
+are defined in this block spec but not present in the top-level spec's
+interface tables: `rf_read_data_valid`, `rf_write_byte_enable`,
+`rf_write_wide_phys_reg`, `rf_write_wide_byte_enable`, `rf_ecc_corrected`,
+`rf_ecc_uncorrectable`. These signals should be added to the top-level spec
+Section 3.3.11 in a future update to maintain consistency.
+
+**Parameter range mismatch:** The top-level spec Section 5.7 lists
+`RF_READ_LATENCY` as "0 or 1", while this block spec supports values
 0, 1, or 2 (see Section 4.1). The extended range accommodates high-frequency
 designs where a single SRAM read cannot complete within one clock cycle. The
 top-level spec Section 5.7 should be updated to reflect the range "0, 1, or 2"
-in a future update. Additionally, the top-level spec Section 5.7 is missing
-`RF_WRITE_LATENCY` (0 or 1; see Section 4.2) and `rf_wide_endian` (default
-`Little`; see Section 2.3) parameters that are defined in this block spec.
+in a future update.
+
+**Missing parameters in top-level spec Section 5.7:** The top-level spec is
+missing `RF_WRITE_LATENCY` (0 or 1; see Section 4.2), `rf_wide_endian`
+(default `Little`; see Section 2.3), `CSR_READ_LATENCY` (0 or 1; see
+Section 5.3), `RF_BACKPRESSURE_MODE` (default `SINGLE_BIT`; see Section 3.1),
+and `RF_DEDUP_READS` (default `TRUE`; see Section 6.1) parameters that are
+defined in this block spec.
 
 **BIST interface:** The PhysRegFile also provides a BIST interface for
 manufacturing test of its SRAM arrays. BIST interface signals are defined in
@@ -886,6 +906,18 @@ issuing a wide-register read. Two mechanisms are available:
    execute-unit-internal state (e.g., in a decoupled front-end/back-end
    design).
 
+### 3.8 Optional Status Signals
+
+The following optional status signals may be provided by the PhysRegFile for
+use by the IQ and writeback stage in scheduling decisions. These signals are
+not required for correct operation — the IQ can infer the same state from its
+own tracking of issued reads and writes — but they simplify IQ logic by
+providing direct hardware indications of PhysRegFile port state.
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `rf_wide_locked[NumRegClasses_renameable]` | `NumRegClasses_renameable` | PhysRegFile → IQ / Writeback | Per-class sub-file port lock status: asserted when a wide-register sub-file's read or write port is locked due to an in-progress multi-beat transfer (see Section 4.5). The IQ uses this signal to gate wide-register issue decisions; the writeback stage uses it to avoid initiating a second multi-beat write to a locked sub-file. |
+
 ---
 
 ## 4. Timing
@@ -969,7 +1001,10 @@ structural hazard constraint enforced by the IQ select logic.
 ### 4.4 Same-Cycle Write-Then-Read Bypass
 
 When a write and a read target the same physical register in the same cycle,
-the **bypass MUX selects the write data over the SRAM read data**:
+the **bypass MUX selects the write data over the SRAM read data**. This
+section specifies the functional behavior of the bypass; the structural
+details (comparator array, priority MUX, wiring area) are specified in
+Section 6.4.1.
 
 ```
 if (rf_write_req_valid[w] &&
@@ -1013,7 +1048,8 @@ separate wide forwarding path could be added but is typically not
 cost-effective given the low frequency of back-to-back wide-register
 dependencies. When `WIDE_REGISTER_MODE = WIDE_BUS` or `DEDICATED_PORT`, wide
 register bypass is supported via `MaxDataWidth`-wide comparators and MUXes
-(see Section 6.4.1 for the forwarding network structure).
+(see Section 6.4.1 for the forwarding network structure and comparator
+details).
 
 ### 4.5 Multi-Beat Transfer Arbitration
 
@@ -1096,9 +1132,9 @@ cycle when a sub-file's read or write port becomes locked (on multi-beat
 transfer initiation) and deasserts when the lock is released. This gives the
 IQ a clean signal to gate issue decisions for wide-register accesses, rather
 than requiring the IQ to infer lock state from prior-cycle `rf_write_wide_valid`
-and `rf_read_wide_valid` assertions. This signal is optional — the IQ can
-function without it by tracking multi-beat transfers in its own issue
-arbitration logic.
+and `rf_read_wide_valid` assertions. This signal is formally defined in
+Section 3.8 (Optional Status Signals); it is optional — the IQ can function
+without it by tracking multi-beat transfers in its own issue arbitration logic.
 
 For wide reads, the same locking applies: the read port of the sub-file is
 occupied for `WideBeats` cycles. The IQ must not issue another instruction
@@ -1943,7 +1979,7 @@ limiting `WIDE_BUS` mode to designs with `MaxDataWidth ≤ 512b`, or (3) using
 | `ReadPorts[class]` | Read ports per class sub-file | 2–8 per class | Section 6.1; per-class instances: `ReadPorts_Int`, `ReadPorts_Float`, `ReadPorts_Vec`, `ReadPorts_VecElem`, `ReadPorts_VecPred`, `ReadPorts_Mat`, `ReadPorts_CC` |
 | `WritePorts[class]` | Write ports per class sub-file | 1–4 per class | Section 6.2; per-class instances: `WritePorts_Int`, `WritePorts_Float`, `WritePorts_Vec`, `WritePorts_VecElem`, `WritePorts_VecPred`, `WritePorts_Mat`, `WritePorts_CC` |
 | `NumWritePorts` | Total write ports (`WritebackWidth × MaxDestRegs`) | 2–8 | Derived; for symmetry with read-port count |
-| `PhysRegIdWidth` | Physical register ID width | `RegClassWidth + log2(MaxPhysRegsPerClass)` | Top-level spec Section 3.4.17 |
+| `PhysRegIdWidth` | Physical register ID width | `RegClassWidth + log2(MaxPhysRegsPerClass)` | Top-level spec Section 3.4.17. **Note:** If SRAM depth is rounded up to a power of 2 per compiler requirements (Section 6.3.5), `phys_reg_index` width is determined by the rounded-up depth: `log2(ceil_pow2(MaxPhysRegsPerClass))`, not the logical register count. This may increase `PhysRegIdWidth` by 1 bit for classes where `NumPhysRegs[class]` is not a power of 2. |
 | `RegClassWidth` | Register class selector width | `ceil(log2(NumRegClasses))` = 3–4 bits | 8 classes |
 | `MaxWidth` | Issue width (max simultaneous instructions) | 4–8 | Top-level spec |
 | `MaxSrcRegs` | Max source operands per instruction | 3–4 | ISA-specific |
@@ -2265,6 +2301,7 @@ for manufacturing test of the PhysRegFile SRAM arrays:
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `bist_mode` | 1 | CPU Test Controller → PhysRegFile | BIST mode enable (active-high); multiplexes functional vs. test access |
+| `bist_subfile_select` | `ceil(log2(NumRegClasses_renameable + 1))` | MBIST Controller → PhysRegFile | Selects which register class sub-file (and which byte-slice sub-SRAM in `MULTI_BEAT` mode) is under test; only one sub-file tested at a time |
 | `bist_addr` | `max(log2(NumPhysRegs[class]))` | MBIST Controller → PhysRegFile | SRAM row address for BIST access |
 | `bist_wdata` | `DataWidth` | MBIST Controller → PhysRegFile | Write data for BIST access |
 | `bist_rdata` | `DataWidth` | PhysRegFile → MBIST Controller | Read data for BIST access |
@@ -2276,12 +2313,13 @@ for manufacturing test of the PhysRegFile SRAM arrays:
 When `bist_mode` is asserted, all functional interface signals
 (`rf_read_req_valid`, `rf_write_req_valid`, etc.) are ignored and the
 PhysRegFile responds only to BIST signals. Each sub-file has its own BIST
-access port; the `bist_addr`, `bist_wdata`, `bist_rdata`, `bist_we`, and
-`bist_re` signals are multiplexed across sub-files by the MBIST controller
-(only one sub-file is tested at a time). For `MULTI_BEAT` mode, each
-byte-slice sub-SRAM is tested independently. The `bist_done` and `bist_fail`
-signals are per-sub-file; an external OR reduction produces a global
-pass/fail indication.
+access port; the `bist_subfile_select` signal selects which sub-file is
+currently under test (only one sub-file is tested at a time). For
+`MULTI_BEAT` mode, each byte-slice sub-SRAM is tested independently —
+`bist_subfile_select` selects the register class sub-file, and the
+`bist_addr` high-order bits select the byte-slice sub-SRAM within that
+class. The `bist_done` and `bist_fail` signals are per-sub-file; an
+external OR reduction produces a global pass/fail indication.
 
 - **Scan chains:** The PhysRegFile's bypass MUX comparators, output
   registers, and control logic should be included in the design's scan chain
@@ -3684,3 +3722,123 @@ hardware implementers sizing the VecElem sub-file.
 **Change:** Added "Impact on `PhysRegIdWidth`" paragraph in Section 2.2,
 noting that for variable-length vectors, the `phys_reg_index` width for
 VecElem is determined by the maximum `elemsPerVec`, with an SVE example.
+
+### Round 9 Review Issues (DS / GLM / Kimi)
+
+#### PRF-R9-M1 (MINOR): BIST sub-file select mechanism not specified
+
+**Issue:** (Kimi gap #2) BIST interface signals are defined in Section 9.3
+but the mechanism for selecting which sub-file (and which byte-slice sub-SRAM
+in `MULTI_BEAT` mode) is under test is not specified. A `bist_subfile_select`
+signal would complete the interface.
+
+**C++ Validation:** No BIST concept in gem5. BIST sub-file selection is a
+hardware-only concern.
+
+**Validated:** Yes. The BIST interface is incomplete without a sub-file
+select signal.
+
+**Change:** Added `bist_subfile_select` signal to the BIST interface table
+in Section 9.3, with width `ceil(log2(NumRegClasses_renameable + 1))` and
+description covering both register class selection and byte-slice sub-SRAM
+selection in `MULTI_BEAT` mode. Updated the BIST mode description paragraph
+to reference `bist_subfile_select` instead of describing implicit
+multiplexing by the MBIST controller.
+
+#### PRF-R9-M2 (MINOR): Power-of-2 depth rounding impact on PhysRegIdWidth not reflected in Section 7
+
+**Issue:** (Kimi gap #3) Section 6.3.5 notes that SRAM compilers may require
+power-of-2 depth, and that this affects the `PhysRegIdWidth` calculation —
+`phys_reg_index` width is determined by the rounded-up depth, not the logical
+count. However, the `PhysRegIdWidth` formula in Section 7 does not account
+for this rounding.
+
+**C++ Validation:** The C++ code uses `unsigned` for all indices with no
+width constraint — the PhysRegId index width is a hardware-only concern.
+The C++ constructor at `regfile.cc:85-140` assigns flat indices
+sequentially without power-of-2 alignment.
+
+**Validated:** Yes. The PhysRegIdWidth formula should note the rounding
+impact for hardware implementations using SRAM compilers with power-of-2
+depth requirements.
+
+**Change:** Added a note to the `PhysRegIdWidth` entry in the Design
+Parameters table (Section 7): if SRAM depth is rounded up to a power of 2,
+`phys_reg_index` width is determined by `log2(ceil_pow2(MaxPhysRegsPerClass))`,
+which may increase `PhysRegIdWidth` by 1 bit for classes where
+`NumPhysRegs[class]` is not a power of 2.
+
+#### PRF-R9-M3 (MINOR): `rf_wide_locked` optional signal not in interface table
+
+**Issue:** (Kimi gap #4) Section 4.5 mentions an optional
+`rf_wide_locked[NumRegClasses_renameable]` status signal but does not
+include it in any interface table. While optional, formalizing it in an
+interface table would improve consistency.
+
+**C++ Validation:** No port locking concept in gem5 — reads are direct
+array accesses. The lock status signal is a hardware-only concern.
+
+**Validated:** Yes. The signal should be formally defined in an interface
+table for completeness.
+
+**Change:** Added Section 3.8 (Optional Status Signals) with a formal
+signal table defining `rf_wide_locked[NumRegClasses_renameable]`. Updated
+the Section 4.5 optional lock status output paragraph to cross-reference
+Section 3.8.
+
+#### PRF-R9-M4 (MINOR): Bypass logic split across sections without forward reference
+
+**Issue:** (GLM MIN-2) Bypass behavior is described in Section 4.4
+(functional) and Section 6.4.1 (structural). A forward reference from
+Section 4.4 to Section 6.4.1 for structural details would reduce the need
+to read both sections in full.
+
+**C++ Validation:** No bypass concept in gem5 — same-cycle write-then-read
+happens naturally in software. The split is a spec organization concern.
+
+**Validated:** Yes. A forward reference improves navigation.
+
+**Change:** Added a forward reference paragraph at the beginning of
+Section 4.4, noting that this section specifies functional behavior while
+Section 6.4.1 specifies structural details (comparator array, priority MUX,
+wiring area). Also expanded the wide register bypass limitation paragraph
+to reference Section 6.4.1 for comparator details.
+
+#### PRF-R9-M5 (MINOR): Section 2.3 organization — no subsection headings
+
+**Issue:** (GLM MIN-1) Section 2.3 covers mode selection, byte ordering,
+`getWritableReg()` HW equivalent, and the method × class matrix. At ~170
+lines, it is the longest section and could benefit from being split into
+titled subsections.
+
+**C++ Validation:** Not a C++ validation concern — this is a spec
+organization improvement.
+
+**Validated:** Yes. Subsection headings improve navigation for this long
+section.
+
+**Change:** Added subsection headings to Section 2.3:
+2.3.1 (Wide Register Access Modes), 2.3.2 (Mode Selection Decision Table),
+2.3.3 (Byte Ordering and Multi-Beat Transfer Index), 2.3.4 (Hardware
+Equivalent of `getWritableReg()`), 2.3.5 (Method × Register Class Behavior
+Matrix).
+
+#### PRF-R9-M6 (MINOR): Top-level spec synchronization notes scattered
+
+**Issue:** (DS M3, Kimi editorial) Multiple "top-level spec missing signal"
+and "top-level spec parameter inconsistency" notes are scattered throughout
+Section 3. These could be consolidated into a single subsection for easier
+maintenance.
+
+**C++ Validation:** Not a C++ validation concern — this is a spec
+organization improvement.
+
+**Validated:** Yes. Consolidated notes are easier to maintain and track.
+
+**Change:** Replaced the scattered "Top-level spec signal consistency note"
+and "Top-level spec parameter consistency note" paragraphs at the start of
+Section 3 with a consolidated Section 3.0 (Top-Level Spec Synchronization
+Notes) that groups all top-level spec inconsistencies in one place:
+missing signals, parameter range mismatch, and missing parameters. Added
+`CSR_READ_LATENCY`, `RF_BACKPRESSURE_MODE`, and `RF_DEDUP_READS` to the
+missing parameters list (they were not in the original scattered notes).

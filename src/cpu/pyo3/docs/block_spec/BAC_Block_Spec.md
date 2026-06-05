@@ -112,6 +112,21 @@ The following definitions disambiguate each usage:
 > | 2.10 `clearStates` | ✓ | — | Coupled: no FTQ to reset |
 > | 2.11 Coupled-Mode BPU Signals | — | ✓ | Dedicated section |
 
+> **Coupled-mode functionality summary:** In coupled mode, BAC is passive.
+> The following table summarizes the key behavioral differences:
+>
+> | Aspect | Decoupled Mode | Coupled Mode |
+> |--------|---------------|--------------|
+> | BAC thread status | Active FSM (Idle/Running/Squashing/FTQFull/FTQLocked) | Always `Idle` after `tick()` |
+> | FTQ | Used — BAC enqueues, Fetch dequeues | Unused |
+> | Branch prediction | BAC predicts during `generateFetchTargets()` | Fetch calls `bpu->predict()` inline via `updatePC()` |
+> | Pre-decode reconciliation | `updatePreDecode()` reconciles FTQ predictions | Not applicable |
+> | Squash handling | `squashBpuHistories()` + `squash()` + `bpu->squash()` | Only `bpu->squash()` / `bpu->update()` |
+> | `bacResteer` | Used for Fetch-initiated redirects | Not used |
+> | BPU prediction timing | Registered (off Fetch critical path) | Combinational (on Fetch critical path, 405–600 ps) |
+> | `stalls[tid].fetch/bpu` | Retained for HW back-pressure (dead in C++) | Not applicable |
+> | `bacPC[tid]` | Runs ahead of Fetch | Not used |
+
 ### 2.1 Per-Cycle Tick Behavior (`tick()`)
 
 The top-level `tick()` function ([bac.cc:503-551](file:///home/cp/gem5/src/cpu/o3/bac.cc#L503-L551))
@@ -309,6 +324,16 @@ evaluated in strict priority order:
 is the core decoupled-mode function. It scans instruction addresses using BTB
 lookups and creates fetch targets for the FTQ.
 
+**Mandatory design constraint — `fetchTargetWidth` must be a multiple of `minInstSize`:**
+The BTB scan loop increments `search_addr` by `minInstSize` and the width
+boundary check uses `(search_addr - start_addr) >= fetchTargetWidth`
+([bac.cc:653](file:///home/cp/gem5/src/cpu/o3/bac.cc#L653)). If
+`fetchTargetWidth` is not a multiple of `minInstSize`, the last address
+before the width boundary may be skipped or the scan may overshoot,
+producing incorrect fetch target boundaries. For fixed-length ISAs with
+`minInstSize=4`, valid `fetchTargetWidth` values are 4, 8, 12, 16, 20, 24,
+28, 32, etc. This constraint must be enforced at configuration time.
+
 **Hardware implementation — BTB scan parallelism:** In gem5 simulation,
 `generateFetchTargets()` scans addresses sequentially in a `while` loop
 ([bac.cc:640-658](file:///home/cp/gem5/src/cpu/o3/bac.cc#L640-L658)).
@@ -409,15 +434,20 @@ while (num_ft < maxFTPerCycle) AND (num_taken < maxTakenPredPerCycle):
 > `curPC.set(search_addr)`, and `bacPC[tid] = next_pc` at the loop bottom).
 > In the current single-cycle C++ model, this is safe because
 > `checkSignalsAndUpdate()` runs before `generateFetchTargets()` in `tick()`,
-> so no squash can arrive mid-loop. In a pipelined HW implementation where
-> `generateFetchTargets()` spans multiple cycles, `bacPC` must be buffered
-> via a **shadow register** so that a mid-loop squash does not corrupt the
-> PC. The shadow register holds the working copy of `bacPC` during the
-> generation loop; it is committed to the architectural `bacPC` register
+> so no squash can arrive mid-loop. In a hardware implementation where the
+> BTB scan or BPU prediction pipeline spans multiple clock cycles (e.g.,
+> the two-cycle pipelined BTB+RAS described in Section 5.2 mitigation
+> strategy 2), `bacPC` must be buffered via a **shadow register** so that a
+> mid-pipeline squash does not corrupt the architectural PC. The shadow
+> register holds the working copy of `bacPC` during the multi-cycle
+> generation process; it is committed to the architectural `bacPC` register
 > only when the fetch target is successfully finalized and inserted into the
 > FTQ. On squash, the shadow register is discarded and the architectural
 > `bacPC` (which was set by `squash()`) is used for the next generation
-> attempt.
+> attempt. Note: this shadow register is needed only when the BTB scan or
+> prediction is pipelined across cycles — it is not needed for a
+> single-cycle `generateFetchTargets()` implementation where the entire
+> function evaluates combinationally within one clock period.
 
 > **Hardware Implementation Note — `finalize()` parameter-to-signal mapping:**
 > The `curFT->finalize(curPC, branch_found, predict_taken, next_pc)` call
@@ -472,6 +502,12 @@ This means the FTQ must have at least one free entry at the start of
 is already full when `generateFetchTargets()` is entered, the `while` loop
 condition is satisfied (since `bacStatus[tid]` would have been `FTQFull`,
 not `Running`), so `generateFetchTargets()` is not called at all.
+
+> **Cross-reference:** The `status_change = true` assignment in the FTQ-full
+> path ([bac.cc:754](file:///home/cp/gem5/src/cpu/o3/bac.cc#L754)) is one
+> of two places where `status_change` is set within `generateFetchTargets()`.
+> See Section 2.1 for the full `status_change` semantics — it gates the call
+> to `updateBACStatus()` at the end of `tick()`.
 
 > **Loop counter `num_ft` is NOT preserved across cycles.** When the FTQ
 > becomes full mid-cycle and the `while` loop breaks, the `num_ft` counter
@@ -580,7 +616,7 @@ the FTQ is unlocked.
 | **Branch type mismatch** | `hist->type != brType` (complex instruction with multiple branch types) | Push history back to FTQ, call `squashBpuHistories(tid)`, lock FTQ via `ftq->lock(tid)`. |
 | **Multi-branch microcoded** | `inst->isMicroop() && !inst->isLastMicroop() && hist == nullptr` | Squash FTQ histories, lock FTQ, make a fresh prediction via `bpu->predict()`. The fresh prediction's taken result sets an internal `target_set` flag (`bac.cc:850`), which causes the PC update at `bac.cc:891-897` to be **skipped** — the prediction's target is used directly instead of the FTQ's stored prediction. The FTQ is locked immediately after, so the actual FTQ consumption is delayed until the complex instruction completes. **Multi-cycle BPU note:** When the BPU prediction pipeline is multi-cycle, the `target_set` flag must be queued (registered) and the PC update deferred to the cycle when the prediction response arrives. The FTQ lock ensures BAC will not overwrite the pending prediction state before it is consumed — BAC is halted in `FTQLocked` state and cannot generate new fetch targets. |
 | **No history (BTB miss)** | `hist == nullptr` (branch was not detected by BAC because BTB had no entry) | Create a "dummy" history assuming not-taken. Call `bpu->branchPlaceholder()` to allocate a placeholder in the BPU. The returned history index (`bpu_placeholder_resp_hist`) is stored in the dummy history's `bpHistory` field. If the branch turns out to be taken or unconditional, Decode/Commit will squash. |
-| **Non-exit branch** | Branch PC does not match FT's exit address | No history pop; branch is within the FT but not the predicted exit branch. Create dummy history as above. |
+| **Non-exit branch** | Branch PC does not match FT's exit address (`!ft->isExitBranch(pc.instAddr())` at [bac.cc:788](file:///home/cp/gem5/src/cpu/o3/bac.cc#L788), so `hist` remains `nullptr`) | No history pop; branch is within the FT but not the predicted exit branch. Falls through to the `hist == nullptr` check at [bac.cc:855](file:///home/cp/gem5/src/cpu/o3/bac.cc#L855) and creates a dummy history as above. This occurs when a branch exists in the instruction stream between the FT start and the predicted exit branch, but was not detected by BAC's BTB scan (e.g., BTB miss on an interior branch). |
 
 > **Placeholder history lifecycle:** The `bpu->branchPlaceholder()` call
 > allocates a conditional predictor history entry assuming not-taken. This
@@ -672,6 +708,15 @@ worst case (non-branch path is trivially `advancePC` + register write):
 > stalling Fetch, enabling higher clock frequencies. If timing cannot be
 > closed, the BPU prediction should be registered (1-cycle latency) and
 > Fetch should stall for one cycle on each branch.
+>
+> **C++ model accuracy note:** The gem5 C++ model does not account for
+> the coupled-mode `updatePC()` timing constraint — `bpu->predict()` is
+> modeled as a zero-latency combinational call. If the gem5 model is
+> intended to be cycle-accurate for hardware validation, the coupled-mode
+> Fetch should model a 1-cycle registered prediction stall for each branch
+> when targeting frequencies where 405–600 ps exceeds the cycle time. This
+> would require modifying `Fetch::tick()` to insert a one-cycle stall when
+> `updatePC()` encounters a branch in coupled mode.
 >
 > **Decoupled-mode `updatePC()` timing:** In decoupled mode, `updatePC()`
 > calls `updatePreDecode()` instead of `bpu->predict()`. The BPU operations
@@ -1058,6 +1103,20 @@ In coupled mode, this interface is inactive.
 > FTQ write port bandwidth supports `maxFTPerCycle` concurrent writes per
 > cycle before configuring `maxFTPerCycle > 1`.
 
+> **FTQ insertion failure handling for `maxFTPerCycle > 1`:** The C++ code
+> assumes `ftq->insert()` always succeeds (it checks `isFull()` before
+> inserting). However, a hardware implementation with single-ported FTQ
+> SRAM and time-multiplexed writes may encounter insertion failure when
+> `maxFTPerCycle > 1` — for example, if two insertions target the same SRAM
+> bank in the same sub-cycle. In this case, the failed insertion must be
+> buffered in a write queue and retried on the next sub-cycle or cycle.
+> The `num_ft` counter must not increment until insertion succeeds, and
+> `bacPC[tid]` must not advance past the failed FT. A simple write buffer
+> (1–2 entries deep) between BAC and the FTQ SRAM is sufficient to handle
+> occasional insertion conflicts. For implementations using
+> `maxFTPerCycle=1`, insertion failure cannot occur and no write buffer is
+> needed.
+
 ### 3.2 FTQ → Fetch: `ftq_to_fetch` (Decoupled Mode Only)
 
 > **Cross-reference:** This interface is consumed by Fetch (not by BAC
@@ -1275,6 +1334,17 @@ fetch-target generation loop. Specifically:
 This partial-stall behavior ensures that non-branch fetch targets can
 still fill the FTQ while the BPU pipeline is busy, maximizing FTQ
 occupancy and reducing the chance of FTQ underflow at Fetch.
+
+> **Loop counter interaction with BPU back-pressure:** When
+> `bpu_predict_req_ready=0` stalls the prediction for a BTB-hit fetch
+> target, the `num_ft` and `num_taken` loop counters in
+> `generateFetchTargets()` do **not** increment for the stalled FT. The
+> counters advance only when the prediction completes and the FT is
+> finalized and inserted into the FTQ. This ensures that the
+> `maxFTPerCycle` and `maxTakenPredPerCycle` limits count only completed
+> fetch targets, not partially-processed ones. In hardware, the loop
+> counter increment must be gated by `bpu_predict_resp_valid` (or the
+> equivalent completion signal for the current FT).
 
 > **Note on two-phase RAS access (`requiresBTBHit=true`):** When
 > `requiresBTBHit=true`, the RAS is accessed only after a BTB hit confirms
@@ -2195,6 +2265,30 @@ Cycle N+1: FTQ entry visible to Fetch (registered output from bac_to_ftq pipelin
 | Coupled, non-branch (`updatePC`) | `isControl` → `advancePC` → `setPredTarg` | 25–50 | Trivial | None needed |
 | Decoupled, `updatePC` (non-critical) | `isControl` → FTQ metadata read → `setPredTarg` → FTQ exit check | 35–70 | FTQ metadata comparison | None needed |
 
+**End-to-end BAC cycle critical path (decoupled mode):**
+
+The full BAC cycle comprises three phases (see Section 5.0). The
+end-to-end critical path from clock edge to clock edge is:
+
+| Phase | Operation | Budget (ps) | Notes |
+|-------|-----------|-------------|-------|
+| Phase 1 | `checkSignalsAndUpdate()` — 13-priority if/else-if chain | 50–100 | Comparisons on SeqNumWidth + PCStateWidth fields; ~2 levels of logic |
+| Phase 2 | `generateFetchTargets()` — BTB scan + predict (worst case: `requiresBTBHit=true`) | 460–720 | See decomposition above; this is the dominant critical path |
+| Phase 3 | FTQ SRAM write + `bacPC` latch + `bacStatus` latch | 80–150 | Registered write; SRAM setup + hold time + clock-to-Q |
+| — | **Total end-to-end (decoupled, `requiresBTBHit=true`)** | **590–970** | Phases 1→2→3 (serial within one clock period) |
+| — | **Total end-to-end (decoupled, `requiresBTBHit=false`)** | **510–800** | Phase 2 reduced to 380–550 ps |
+
+> **Timing closure assessment:** At 2 GHz (500 ps cycle time), even the
+> `requiresBTBHit=false` path (510–800 ps) may not close timing without
+> mitigation. At 1.5 GHz (667 ps), the `requiresBTBHit=false` path is
+> marginal and the `requiresBTBHit=true` path requires the two-cycle
+> pipelined BTB+RAS (Section 5.2 mitigation strategy 2). For
+> implementations targeting ≥2 GHz, the two-cycle pipelined BTB+RAS is
+> **mandatory** — it splits Phase 2 across two cycles, reducing the
+> per-cycle critical path to approximately Phase 1 + half-Phase-2 + Phase 3
+> ≈ 50–100 + 230–360 + 80–150 = 360–610 ps, which closes at 2 GHz with
+> the `requiresBTBHit=true` configuration.
+
 > **Cross-reference:** The coupled-mode `updatePC()` timing budget
 > (405–600 ps for the branch path) is documented in detail in Section 2.6,
 > including the per-stage decomposition. The decoupled-mode `updatePC()`
@@ -2202,6 +2296,16 @@ Cycle N+1: FTQ entry visible to Fetch (registered output from bac_to_ftq pipelin
 > is a key timing concern because it places the BPU prediction directly on
 > Fetch's combinational critical path — this is a primary motivation for
 > the decoupled frontend architecture.
+
+> **⚠ Coupled-mode timing warning:** In coupled mode, the BPU prediction
+> (`bpu->predict()`) is on Fetch's combinational critical path with a
+> total latency of 405–600 ps (Section 2.6). This **may not close timing
+> at ≥2 GHz** (500 ps cycle time). If the coupled-mode frontend is used at
+> high frequencies, the BPU prediction must be registered (adding 1 cycle
+> of fetch latency per branch) or the decoupled frontend must be used
+> instead. The decoupled frontend eliminates this concern by moving BPU
+> prediction off Fetch's critical path entirely (decoupled-mode `updatePC()`
+> is only 35–70 ps combinational).
 
 ### 5.3 Squash Redirect Latency
 
@@ -2282,8 +2386,8 @@ do not modify the global history).
 > - `fetchTargetWidth >= fetchBufferSize` (when decoupled mode enabled)
 > - `numThreads <= 1` (when decoupled mode enabled — multi-thread decoupled
 >   is untested in gem5)
-> - `fetchTargetWidth` must be a multiple of `minInstSize`. This is an
->   implicit design constraint: the BTB scan loop increments by `minInstSize`
+> - `fetchTargetWidth` must be a multiple of `minInstSize`. This is a
+>   **mandatory** design constraint (not merely implicit): the BTB scan loop increments by `minInstSize`
 >   and the width boundary check uses `(search_addr - start_addr) >=
 >   fetchTargetWidth` ([bac.cc:653](file:///home/cp/gem5/src/cpu/o3/bac.cc#L653)).
 >   If `fetchTargetWidth` is not a multiple of `minInstSize`, the last

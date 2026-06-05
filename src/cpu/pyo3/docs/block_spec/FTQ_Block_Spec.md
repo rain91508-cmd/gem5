@@ -92,7 +92,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `tid` | `ThreadID` | ThreadIdWidth | Thread this fetch target belongs to |
 | `start_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | Start address of the fetch target (basic block start) |
 | `end_pc` | `unique_ptr<PCStateBase>` | PCStateWidth | End address of the fetch target (exit instruction PC). `nullptr` until finalized (see lifecycle step 2). |
-| `pred_target` | `unique_ptr<PCStateBase>` | PCStateWidth | Predicted target of the exit branch. Always populated by BAC's `finalize()` (which sets `predPC` regardless of `is_branch`, at [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73)). When `is_branch == 1`, this is the predicted branch target and is consumed by Fetch. When `is_branch == 0`, this holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch — Fetch simply advances to the next FTQ entry. |
+| `pred_target` | `unique_ptr<PCStateBase>` | PCStateWidth | Predicted target of the exit branch. Always populated by BAC's `finalize()` (which sets `predPC` regardless of `is_branch`, at [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73)). When `is_branch == 1`, this is the predicted branch target and is consumed by Fetch. When `is_branch == 0`, this holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch — Fetch simply advances to the next FTQ entry. **Consumer note:** Fetch should only use `pred_target` for I-cache redirect when `is_branch == 1`; when `is_branch == 0`, `pred_target` can be ignored by Fetch consumption logic. |
 
 > **Fixed-width encoding for `PCStateBase` fields:** In gem5, `start_pc`,
 > `end_pc`, and `pred_target` are `unique_ptr<PCStateBase>` — polymorphic
@@ -878,6 +878,13 @@ The FTQ maintains fully independent per-thread state for SMT support.
 > popHead success > insert > invalidate. "Pending SRAM read" means a `popHead()` was
 > issued in the previous cycle and the new head data is not yet in the register.
 >
+> **Common-case summary (before the full truth table):**
+> - **Successful popHead with entries remaining:** `ftq_head_valid` deasserted for 1 cycle (SRAM read bubble), then re-asserted when new head data arrives in `ftq_head_reg`.
+> - **Successful popHead emptying the queue:** `ftq_head_valid` stays deasserted until a new entry is inserted.
+> - **Insert into empty queue:** `ftq_head_valid` asserted immediately (data forwarded from `bac_to_ftq`, no SRAM read needed).
+> - **Squash or iter_start:** `ftq_head_valid` deasserted immediately; re-asserted after squash completes and new entries arrive, or after iteration finishes and squash clears the queue.
+> - **PopHead failure or invalidate:** `ftq_head_valid` deasserted (FTQ → Invalid, consumption blocked).
+>
 > | squash | iter_start | popHead success | popHead fail | insert | invalidate | count_next | ftq_head_valid_next | ftq_head_reg_next | Notes |
 > |--------|------------|----------------|-------------|--------|------------|------------|--------------------|--------------------|-------|
 > | 1 | X | X | X | X | X | 0 | 0 | don't-care | Squash clears all; register invalidated |
@@ -1661,6 +1668,17 @@ in the same cycle, the net effect is:
 
     Note: "Valid (empty)" is not a distinct state — it is Valid with count=0.
     The squash/resetState transition always results in Valid with count=0.
+
+    Note on derived output signal ftq_head_valid: The ftq_head_valid signal
+    is a derived output (not a state variable of ftqStatus). It is affected
+    by ftq_iter_start independently of the ftqStatus state machine — when
+    BAC asserts ftq_iter_start[tid] to begin squashBpuHistories() backward
+    iteration, ftq_head_valid[tid] is implicitly deasserted to prevent Fetch
+    from consuming entries during iteration, even though ftqStatus[tid] may
+    remain Valid (see Section 2.7 truth table and Section 3.5.1 SRAM port
+    arbitration). This side effect is not visible in the ftqStatus state
+    machine diagram above because ftqStatus does not change — only the
+    derived ftq_head_valid output is affected.
 ```
 
 ### 5.3 State Descriptions
@@ -1819,6 +1837,12 @@ notifications or assert checks.
 > in `params.py`, not the 64-bit full history width.** Implementers should
 > use `HistPtrWidth`-sized fields in the FTQ entry, not the full 64-bit
 > history register width.
+>
+> **Recommendation:** For consistency with the BAC and BPredUnit block specs,
+> implementers should consider renaming this parameter to `HistPtrWidth` in
+> their RTL code to avoid confusion with the full branch history register
+> width. The spec retains `HistWidth` for backward compatibility with the
+> top-level spec's parameter naming.
 
 > **Area estimate (RV64, FTQSize=8, MaxThreads=4):**
 >
@@ -1898,6 +1922,12 @@ combination does not arise in practice since Fetch cannot consume while the FTQ
 is being squashed).
 
 **`actuallyTaken` write-back — no additional FTQ SRAM write port required:**
+
+> **Conclusion:** `actuallyTaken` should be stored in the BPU's metadata SRAM
+> (indexed by `bpu_history_idx`), **not** in the FTQ entry. This matches the
+> gem5 C++ implementation and avoids adding a third SRAM write port or CAM
+> search to the FTQ. The detailed analysis follows.
+
 The BAC block spec (Section 3.4.2.1) defines an `actuallyTaken` field that
 records the resolved branch direction after Commit or pre-decode reconciliation.
 In gem5 C++, `actuallyTaken` is a field of `PredictorHistory`
@@ -2162,7 +2192,7 @@ The following performance counters are maintained (per-thread where applicable):
 | `inserts` | Scalar | [ftq.cc:279](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L279) | Total number of FTQ insertions |
 | `removals` | Scalar | [ftq.cc:281](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L281) | Total number of FTQ removals (does not include squashes) |
 | `squashes` | Scalar | [ftq.cc:283](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L283) | Number of times the FTQ was squashed |
-| `locks` | Scalar | [ftq.cc:285](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L285) | Number of times the FTQ was locked. **Note:** In gem5 C++, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented — the `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) does not update `stats.locks`. This is dead code in the stats group. A hardware implementation should implement the counter correctly (increment on each `lock(tid)` call) — lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection. |
+| `locks` | Scalar | [ftq.cc:285](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L285) | Number of times the FTQ was locked. **⚠️ C++ bug:** In gem5 C++, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented — the `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) does not update `stats.locks`. This is not merely dead code; the stat was clearly intended to track lock frequency (its description reads "The number of times the FTQ got locked"), but the `lock()` implementation omits the increment. A hardware implementation should implement the counter correctly (increment on each `lock(tid)` call) — lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection. |
 | `occupancy` | Distribution | [ftq.cc:287-294](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L287-L294) | PDF distribution of FTQ occupancy (bucket size: 4, range: 0 to FTQSize) |
 
 ---
@@ -3412,3 +3442,63 @@ to `FtqToFetchReq`.
 **Validation against C++ code:** In gem5, no such signal exists — stages execute sequentially and there is no concurrent access. In hardware, the iteration interface requires explicit arbitration. The `ftq_iter_start` signal (defined in Section 3.5.1) must implicitly deassert `ftq_head_valid` to prevent Fetch from consuming entries while BAC is iterating backward over them.
 
 **Change:** Updated the `ftq_head_valid` truth table in Section 2.7 to add an `iter_start` column. Priority order: `ftq_squash` > `ftq_iter_start` > `popHead` > `insert`. When `iter_start` is asserted and `ftq_squash` is not, `ftq_head_valid_next = 0` regardless of other signals. This ensures Fetch cannot attempt `popHead()` during BAC's backward iteration.
+
+### 10.81 DS/GLM: `ftq_iter_start` effect on `ftq_head_valid` not reflected in state machine
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `ftq_iter_start` signal implicitly deasserts `ftq_head_valid` (documented in the §2.7 truth table and §3.5.1), but this effect is not shown in the §5.2 state machine diagram. The state machine only tracks `ftqStatus`; `ftq_head_valid` is a derived output signal.
+
+**Validation against C++ code:** In gem5, sequential stage execution prevents concurrent access, so no `ftq_iter_start` signal exists. In hardware, the signal is a necessary HW addition. The `ftq_head_valid` signal is a derived output (not a state variable of `ftqStatus`), so its behavior is not captured by the state machine diagram. A clarifying note is needed to prevent implementers from assuming the state machine fully describes `ftq_head_valid` behavior.
+
+**Change:** Added a "Note on derived output signal ftq_head_valid" to Section 5.2 after the state machine diagram, explaining that `ftq_head_valid` is a derived signal affected by `ftq_iter_start` independently of `ftqStatus`, with cross-references to the truth table (Section 2.7) and SRAM port arbitration (Section 3.5.1).
+
+### 10.82 DS/GLM: `stats.locks` should be flagged as C++ bug, not just dead code
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec documents `stats.locks` as "dead code in the stats group," but this is more accurately a C++ bug — the stat was clearly intended to track lock frequency (its description reads "The number of times the FTQ got locked"), but the `lock()` implementation omits the increment.
+
+**Validation against C++ code:** `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) with description "The number of times the FTQ got locked." The `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) sets `ftqStatus = Locked` but does not increment `stats.locks`. Compare with `squash()` at [ftq.cc:207](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L207) which correctly increments `stats.squashes`. The omission in `lock()` is inconsistent with the other stat updates, confirming this is a bug rather than intentional dead code.
+
+**Change:** Updated Section 9 to flag `stats.locks` as a "⚠️ C++ bug" rather than just "dead code," with explanation that the stat was clearly intended to track lock frequency but the `lock()` implementation omits the increment.
+
+### 10.83 DS/GLM: `ftq_head_valid` truth table needs common-case summary
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The 8-row `ftq_head_valid` truth table in Section 2.7 is comprehensive but dense. A simplified common-case summary before the full table would improve readability for first-time readers.
+
+**Validation against C++ code:** In gem5, `readHead()` returns a direct pointer with zero latency — no register management is needed. The truth table is a hardware-specific concern. A common-case summary helps implementers quickly understand the typical behavior before diving into the full table.
+
+**Change:** Added a "Common-case summary" before the full truth table in Section 2.7, covering the five most important cases: successful popHead with entries remaining (1-cycle bubble), successful popHead emptying queue, insert into empty queue, squash/iter_start, and popHead failure/invalidate.
+
+### 10.84 DS/GLM: `actuallyTaken` analysis should state conclusion upfront
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `actuallyTaken` write-back analysis in Section 7.1 is lengthy. The key conclusion (store in BPU metadata, not FTQ) should be stated upfront with the detailed analysis as supporting rationale.
+
+**Validation against C++ code:** In gem5 C++, `actuallyTaken` is a field of `PredictorHistory` ([bpred_unit.hh:331](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L331)), stored in the BPU's `predHist` queue — never written back to the FTQ entry. The conclusion is correct and can be stated upfront.
+
+**Change:** Added a "Conclusion" block quote at the start of the `actuallyTaken` write-back subsection in Section 7.1, stating that `actuallyTaken` should be stored in the BPU's metadata SRAM (not the FTQ entry), matching the C++ implementation and avoiding a third SRAM write port.
+
+### 10.85 DS/GLM: `pred_target` needs consumer note in entry format table
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The `pred_target` field is always populated by `finalize()` but only consumed by Fetch when `is_branch == 1`. This consumption asymmetry should be explicitly noted as a "Consumer note" in the entry format table.
+
+**Validation against C++ code:** `FetchTarget::finalize()` at [ftq.cc:65-73](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L65-L73) unconditionally sets `predPC`. When `is_branch == 0`, `pred_target` holds the next sequential PC. Fetch only uses `pred_target` for I-cache redirect when the exit instruction is a branch (`is_branch == 1`). The asymmetry is real and should be documented.
+
+**Change:** Added a "Consumer note" to the `pred_target` field in the Section 2.1 entry format table, stating that Fetch should only use `pred_target` for I-cache redirect when `is_branch == 1`; when `is_branch == 0`, `pred_target` can be ignored by Fetch consumption logic.
+
+### 10.86 DS/GLM: `HistWidth` naming should recommend `HistPtrWidth` for RTL
+
+**Status:** Validated. **Change made.**
+
+**Review claim:** The spec uses `HistWidth` while `params.py` defines `HistPtrWidth=8` for the checkpoint index. The naming discrepancy could cause confusion. Consider recommending `HistPtrWidth` for RTL implementations.
+
+**Validation against C++ code:** In gem5 C++, `FetchTarget::bpuHistory` is a `PredictorHistory*` pointer ([ftq.hh:114](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L114)). In hardware, this is replaced by a checkpoint index. `params.py` defines `HistPtrWidth = 8` for this index width, while `HistWidth = 64` refers to the full branch history register width. The spec's `HistWidth` parameter corresponds to `HistPtrWidth`, not the 64-bit width.
+
+**Change:** Added a "Recommendation" paragraph to the `HistWidth` vs. `HistPtrWidth` naming clarification note in Section 6, recommending that implementers consider renaming the parameter to `HistPtrWidth` in their RTL code for consistency with the BAC and BPredUnit block specs, while the spec retains `HistWidth` for backward compatibility with the top-level spec's parameter naming.

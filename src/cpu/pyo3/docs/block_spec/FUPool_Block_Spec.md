@@ -161,7 +161,7 @@ The `pipelined` property exists at two levels with distinct semantics:
 
 In hardware, the FUPool knows exactly which FU was allocated and can return the **per-FU** pipelined flag from `capabilityMatrix[fu_idx][opClass].pipelined` at allocation time. This allows the IQ to correctly free pipelined FUs at issue time even when non-pipelined FUs exist for the same op class. The per-FU flag is returned via the `fu_alloc_fu_pipelined` signal (Section 3.2) and stored in `completionPipelined[fu_idx]` for use at completion time (Section 5.5).
 
-**Safety of per-FU tracking:** Per-FU pipelined tracking is safe because the FUPool's completion counter and free logic are self-consistent: if a pipelined FU is freed at issue, its completion counter still fires at the correct time, and `fu_complete_free_fu = 0` correctly indicates the FU was already freed. If a non-pipelined FU is freed at completion, `fu_complete_free_fu = 1` correctly indicates the FUPool is freeing it now. There is no risk of double-allocation or FU leak because the per-FU flag accurately reflects the allocated FU's pipeline capability. The C++ pool-level approach was a simplification that avoided the need to pass per-FU information through the IQ's completion event, but hardware can easily store the per-FU flag alongside the completion counter.
+**Safety of per-FU tracking:** Per-FU pipelined tracking is safe because the FUPool's completion counter and free logic are self-consistent: if a pipelined FU is freed at issue, its completion counter still fires at the correct time, and `fu_complete_free_fu = 0` correctly indicates the FU was already freed. If a non-pipelined FU is freed at completion, `fu_complete_free_fu = 1` correctly indicates the FUPool is freeing it now. There is no risk of double-allocation or FU leak because the per-FU flag accurately reflects the allocated FU's pipeline capability. The C++ pool-level approach was a simplification that avoided the need to pass per-FU information through the IQ's completion event, but hardware can easily store the per-FU flag alongside the completion counter. (For the `fu_complete_free_fu` signal semantics derived from this per-FU flag, see Section 2.8. For the gem5 deviation documentation, see Section 7.7.)
 
 ### 2.5 FU Completion — Latency Countdown
 
@@ -270,7 +270,7 @@ The `freeFU` flag (carried by the completion event in gem5, encoded as `fu_compl
 | `capabilityMatrix[fu_idx][opClass].pipelined == false` (per-FU) | `1` (true) | Freed at completion via `processFUCompletion()` | This specific FU is non-pipelined; must remain busy until operation completes |
 | Any, 1-cycle | N/A | Freed at issue via `freeUnitNextCycle()` | 1-cycle ops complete in the same cycle; no `FUCompletion` event is created |
 
-**C++ baseline vs hardware improvement:** In gem5's C++ implementation, the IQ calls `fuPool->isPipelined(opClass)` at [inst_queue.cc:956](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L956), which returns the **pool-level** `pipelined[opClass]` flag. This flag is `false` if any FU for that op class is non-pipelined, making the IQ treat all FUs for that op class conservatively as non-pipelined. In hardware, the FUPool returns the **per-FU** pipelined flag via `fu_alloc_fu_pipelined` (Section 3.2) at allocation time, allowing the IQ to correctly distinguish pipelined from non-pipelined FUs within the same op class. This eliminates the throughput penalty for pipelined FUs in mixed pools (see Section 2.4).
+**C++ baseline vs hardware improvement:** In gem5's C++ implementation, the IQ calls `fuPool->isPipelined(opClass)` at [inst_queue.cc:956](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L956), which returns the **pool-level** `pipelined[opClass]` flag. This flag is `false` if any FU for that op class is non-pipelined, making the IQ treat all FUs for that op class conservatively as non-pipelined. In hardware, the FUPool returns the **per-FU** pipelined flag via `fu_alloc_fu_pipelined` (Section 3.2) at allocation time, allowing the IQ to correctly distinguish pipelined from non-pipelined FUs within the same op class. This eliminates the throughput penalty for pipelined FUs in mixed pools (see Section 2.4 for the conceptual discussion and Section 7.7 for the gem5 deviation documentation).
 
 **Hardware encoding:** The `fu_complete_free_fu` signal is an **indicative** signal — it informs the IQ about the FUPool's internal free action for this completion, not a command. Specifically:
 - `fu_complete_free_fu = 1` means: "The FUPool is freeing this FU now as part of the completion process. The IQ must **not** issue a separate `fu_free_req_valid` for this FU."
@@ -290,7 +290,7 @@ The FUPool is globally shared across all hardware threads with no per-thread par
 
 **No thread tagging:** The FUPool does not store a thread ID per FU. As noted above, this means `fu_squash_valid` can only be safely used for full pipeline flushes, not per-thread squashes. Per-thread squash isolation is enforced by the IQ, which ignores completions for squashed instructions rather than using `fu_squash_valid`.
 
-**Per-thread squash extension (recommended for SMT designs):** For SMT implementations that require per-thread squash, an optional `fu_squash_tid` signal and per-FU `completionTid[fu_idx]` register (width `ThreadIdWidth` bits per FU) can be added. This enables correct eager-free for per-thread squashes: the squash comparison becomes `completionSeqNum[fu_idx] > fu_squash_seqnum && completionTid[fu_idx] == fu_squash_tid`, freeing only the squashed thread's FUs. The cost is `ThreadIdWidth` bits per FU (e.g., 2 bits for 4-thread SMT) plus 1 input signal. **Recommendation:** For SMT designs, this extension should be adopted rather than relying on the lazy-free approach for per-thread squashes, since the lazy-free approach wastes FU cycles for the entire duration of the squashed instructions' completion counters.
+**Per-thread squash extension (recommended for SMT designs):** For SMT implementations that require per-thread squash, a `fu_squash_tid` signal and per-FU `completionTid[fu_idx]` register (width `ThreadIdWidth` bits per FU) should be added. This enables correct eager-free for per-thread squashes: the squash comparison becomes `completionSeqNum[fu_idx] > fu_squash_seqnum && completionTid[fu_idx] == fu_squash_tid`, freeing only the squashed thread's FUs. The cost is `ThreadIdWidth` bits per FU (e.g., 2 bits for 4-thread SMT) plus 1 input signal. **This extension is recommended for SMT designs** because the alternative — lazy-free via completion counter elapse — wastes FU cycles for the entire duration of the squashed instructions' completion counters, reducing FU availability for non-squashed threads. Without this extension, per-thread squashes must not assert `fu_squash_valid`, and the IQ must instead ignore completions for squashed instructions (matching gem5's C++ behavior), which preserves correctness but delays FU freeing.
 
 **Fairness:** In an SMT configuration with aggressive single-thread workloads, FU starvation is possible. Mitigation strategies (outside the FUPool's scope) include IQ-level thread arbitration policies (e.g., round-robin issue, ICOUNT) and per-thread FU allocation caps.
 
@@ -395,21 +395,22 @@ All interfaces are defined in the parent spec (Section 3.3.7). This section anno
 | `fu_alloc_fu_idx` | `FUIdxWidth` | FUPool → IQ | Combinational | Index of allocated FU (valid when `fu_alloc_resp_valid && !fu_alloc_no_capable && !fu_alloc_busy`) |
 | `fu_alloc_no_capable` | 1 | FUPool → IQ | Combinational | No FU in the pool provides this capability (`NoCapableFU`) |
 | `fu_alloc_busy` | 1 | FUPool → IQ | Combinational | FU exists but all instances are busy (`NoFreeFU`) |
-| `fu_op_latency` | `LatencyWidth` | FUPool → IQ | Combinational | Operation latency for the allocated FU's op class (`maxOpLatencies[opClass]`). Valid when allocation succeeds. |
+| `fu_op_latency` | `LatencyWidth` | FUPool → IQ | Combinational | Pool-level maximum operation latency for the op class (`maxOpLatencies[opClass]`), which may overestimate the actual per-FU latency. The IQ must use `fu_complete_valid` as the authoritative completion signal (see Section 2.5 and constraint 12 in Section 8). Valid when allocation succeeds. |
 | `fu_alloc_fu_pipelined` | 1 | FUPool → IQ | Combinational | Per-FU pipelined flag for the allocated FU (`capabilityMatrix[fu_idx][opClass].pipelined`). Valid when allocation succeeds. The IQ uses this flag to determine whether to free the FU at issue time (pipelined) or at completion time (non-pipelined) — see Section 2.8. This is a per-FU flag, not the pool-level `pipelined[opClass]` summary, allowing correct treatment of pipelined FUs in mixed pools (see Section 2.4). |
+| `fu_actual_latency` | `LatencyWidth` | FUPool → IQ | Combinational | Per-FU, per-opClass operation latency for the allocated FU (`capabilityMatrix[fu_idx][opClass].opLatency`). This is the actual latency used by the FUPool's internal completion counter, which may be shorter than the pool-level `fu_op_latency`. The IQ can use this for tighter wakeup scheduling — dependent instructions can be woken up earlier when the actual latency is shorter than `maxOpLatencies`, improving instruction-level parallelism. Valid when allocation succeeds. |
 
-> **Design consideration — per-FU latency reporting:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. An optional `fu_actual_latency` signal could report the per-FU, per-opClass latency from `capabilityMatrix[fu_idx][opClass].opLatency` at allocation time, allowing the IQ to schedule more accurately. This is not included in the current interface because the IQ uses `maxOpLatencies` for its `FUCompletion` event scheduling in gem5, and the FUPool internally uses the per-FU latency for its completion counter (see Section 7.6). **Recommendation:** Adding `fu_actual_latency` is **strongly recommended** for hardware implementations. The FUPool already computes per-FU latency internally for its completion counter, so exposing this information via an additional `LatencyWidth`-wide output signal is nearly free (one additional output bus). The IQ can use it for tighter wakeup scheduling — dependent instructions can be woken up earlier when the actual latency is shorter than `maxOpLatencies`, improving instruction-level parallelism. For implementations that can tolerate the conservative scheduling (relying on `fu_complete_valid` as the authoritative signal, per Section 2.5), the current approach is functionally correct and sufficient.
+> **Latency signal relationship:** The FUPool exposes two latency signals with different semantics: (1) `fu_op_latency` reports the pool-level `maxOpLatencies[opClass]` — a conservative upper bound for IQ scheduling. (2) `fu_actual_latency` reports the per-FU `capabilityMatrix[fu_idx][opClass].opLatency` — the actual latency of the allocated FU instance, which is the same value used by the FUPool's internal completion counter. The IQ can use `fu_actual_latency` for tighter wakeup scheduling — dependent instructions can be woken up earlier when the actual latency is shorter than `maxOpLatencies`, improving instruction-level parallelism. The `fu_complete_valid` signal (Section 3.5) fires when the per-FU counter reaches 0, which is always at cycle N + `fu_actual_latency` - 1. The IQ must use `fu_complete_valid` as the authoritative completion signal (Section 2.5, constraint 12 in Section 8), not `fu_op_latency`. In gem5's C++ implementation, `maxOpLatencies` is used for both scheduling and FUCompletion event timing ([fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193)), meaning gem5 may hold non-pipelined FUs busy longer than necessary if the allocated FU has a shorter latency than the pool maximum. The hardware spec's `fu_actual_latency` signal and per-FU completion counter eliminate this conservatism.
 
 **Response encoding (mutually exclusive conditions):**
 
-| `fu_alloc_resp_valid` | `fu_alloc_no_capable` | `fu_alloc_busy` | `fu_alloc_fu_idx` | `fu_op_latency` | `fu_alloc_fu_pipelined` | Meaning |
-|----------------------|----------------------|-----------------|-------------------|-----------------|------------------------|---------|
-| 1 | 1 | 0 | don't care | don't care | don't care | No capable FU in pool |
-| 1 | 0 | 1 | don't care | don't care | don't care | All capable FUs busy |
-| 1 | 0 | 0 | valid FU index | valid latency | valid pipelined flag | Allocation successful |
-| 0 | don't care | don't care | don't care | don't care | don't care | No request this cycle |
+| `fu_alloc_resp_valid` | `fu_alloc_no_capable` | `fu_alloc_busy` | `fu_alloc_fu_idx` | `fu_op_latency` | `fu_actual_latency` | `fu_alloc_fu_pipelined` | Meaning |
+|----------------------|----------------------|-----------------|-------------------|-----------------|---------------------|------------------------|---------|
+| 1 | 1 | 0 | don't care | don't care | don't care | don't care | No capable FU in pool |
+| 1 | 0 | 1 | don't care | don't care | don't care | don't care | All capable FUs busy |
+| 1 | 0 | 0 | valid FU index | valid latency | valid per-FU latency | valid pipelined flag | Allocation successful |
+| 0 | don't care | don't care | don't care | don't care | don't care | don't care | No request this cycle |
 
-> **Note on undefined output values:** When `fu_alloc_no_capable` or `fu_alloc_busy` is asserted, `fu_op_latency` and `fu_alloc_fu_pipelined` are don't care. Hardware implementations may drive these outputs to any value (typically 0) in failure cases. The IQ must not sample these signals when allocation fails.
+> **Note on undefined output values:** When `fu_alloc_no_capable` or `fu_alloc_busy` is asserted, `fu_op_latency`, `fu_actual_latency`, and `fu_alloc_fu_pipelined` are don't care. Hardware implementations may drive these outputs to any value (typically 0) in failure cases. The IQ must not sample these signals when allocation fails.
 
 > **Note on `NoNeedFU`:** The `NoNeedFU` condition (`opClass == No_OpClass`) is determined by the IQ before sending an allocation request — the FUPool never generates this response. The IQ skips the FU allocation request entirely for instructions that don't need an FU (see Section 2.6 and Section 7.4).
 
@@ -466,6 +467,8 @@ for fu_idx in 0..numFU-1:
 unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 ```
 
+> **Note on `completionPipelined` clearing in squash:** The squash pseudocode clears `completionPipelined[fu_idx] ← false` for squashed FUs. This is for cleanliness — it resets the register to a known state so that stale pipelined flags from squashed operations do not persist. In normal (non-squash) operation, `completionPipelined[fu_idx]` is never explicitly cleared for pipelined FUs freed at issue — it retains its value from allocation until overwritten by the next allocation (see Section 5.5 retention note). This asymmetry is functionally safe because `completionActive[fu_idx] = false` gates all reads of `completionPipelined` (completion output and squash matching). The squash clearing is a defensive measure, not a correctness requirement.
+
 **Why `filter` instead of `flush`:** A naive `flush()` of `unitsToBeFreed` would discard pending-free entries for non-squashed pipelined/1-cycle FUs that were allocated and freed at issue in the same cycle as the squash. Since those FUs' `unitBusy` flags remain `true` (only `processFreeUnits()` would clear them), flushing the list causes an FU leak — the FU is permanently busy with no mechanism to ever free it. The `filter` preserves entries for FUs that are still busy (non-squashed), while removing entries for eagerly-freed FUs (squashed, `unitBusy` already `false`) to prevent `processFreeUnits()` from asserting on an already-free FU.
 
 **Filter evaluation ordering:** The `filter` operation on `unitsToBeFreed` must be evaluated **after** the squash loop has completed all `unitBusy` flag updates. This ensures that eagerly-freed FUs (whose `unitBusy` flags have been cleared to `false` by the squash loop) are correctly removed from the pending-free list. If the filter were evaluated concurrently or before the squash loop, it would preserve entries for FUs that are about to be eagerly freed, causing `processFreeUnits()` to assert on already-free FUs at end-of-cycle.
@@ -491,7 +494,7 @@ unitsToBeFreed ← filter(fu_idx => unitBusy[fu_idx])
 | `fu_complete_valid` | 1 | FUPool → IQ | Combinational | FU operation completed (latency counter reached 0) |
 | `fu_complete_fu_idx` | `FUIdxWidth` | FUPool → IQ | Combinational | Index of completed FU |
 | `fu_complete_inst_seqnum` | `SeqNumWidth` | FUPool → IQ | Combinational | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]` loaded at allocation) |
-| `fu_complete_free_fu` | 1 | FUPool → IQ | Combinational | **Indicative signal** (not a command): `1` = this FU is non-pipelined (per-FU flag), and the FUPool is freeing it now as part of the completion process — the IQ must **not** issue a separate `fu_free_req_valid`; `0` = this FU is pipelined (per-FU flag), and was already freed at issue time via `fu_free_req_valid` (Section 3.3) — no additional free action is needed. Derived from `completionPipelined[fu_idx]` (stored at allocation time from `fu_alloc_fu_pipelined`), which reflects the per-FU pipelined property — primary definition in Section 2.8. |
+| `fu_complete_free_fu` | 1 | FUPool → IQ | Combinational | **Indicative signal** (not a command): `1` = this FU is non-pipelined (per-FU flag), and the FUPool is freeing it now as part of the completion process — the IQ must **not** issue a separate `fu_free_req_valid`; `0` = this FU is pipelined (per-FU flag), and was already freed at issue time via `fu_free_req_valid` (Section 3.3) — no additional free action is needed. Derived from `completionPipelined[fu_idx]` (stored at allocation time from `fu_alloc_fu_pipelined`), which reflects the per-FU pipelined property. **Primary definition** in Section 2.8; this section provides the interface-level specification. |
 
 **Multi-completion:** When `IssueWidth > 1` or multiple FUs complete in the same cycle, the completion output must support multiple completions. Options:
 
@@ -584,6 +587,7 @@ The PyMTL3 interface definition file ([`iq_fu_pool_ifc.py`](../../pymtl3/o3/inte
 | `fu_free_next_cycle` present in `IQFUPoolReq` | Line 29 | Removed from block spec — was always `1`, deferred-free is now an implicit invariant (Section 3.3) | Redundant signal; PyMTL3 model should be updated to remove it |
 | `fu_alloc_inst_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool input (Section 3.1) | FUPool cannot track completion seqnums or perform squash matching |
 | `fu_squash_valid` / `fu_squash_seqnum` missing from `IQFUPoolReq` | Not present | Required IQ→FUPool inputs (Section 3.4) | FUPool cannot perform eager-free squash |
+| `fu_actual_latency` missing from `FUPoolToIQResp` | Not present | Required FUPool→IQ output (Section 3.2) | IQ cannot use per-FU latency for tighter wakeup scheduling |
 | `OpClassWidth = 5` in `params.py` | params.py line 26 | `OpClassWidth = ceil(log2(Num_OpClasses)) = 7` bits for ~80 ARM op classes (Section 6) | 5 bits can only encode 32 op classes; op classes ≥ 32 would cause `NoCapableFU` errors |
 
 ---
@@ -926,9 +930,9 @@ completionPipelined[0..numFU-1] : bool
 | Latency reporting | `maxOpLatencies[opClass]` — maximum across all FUs for that op class ([fu_pool.cc:124-125](file:///home/cp/gem5/src/cpu/o3/fu_pool.cc#L124)) | Same — reports worst-case latency. IQ uses this to schedule `FUCompletion` events. A FU with shorter latency for the same op class will be freed early if non-pipelined, or freed at issue if pipelined. |
 | Per-FU latency | Each `FuncUnit` stores per-opClass latency in `opLatencies[opClass]` ([func_unit.hh:102](file:///home/cp/gem5/src/cpu/func_unit.hh#L102)) | Hardware must use per-FU latency for the completion counter, not the pool-level maximum. The pool-level `maxOpLatencies` is only used by the IQ for scheduling decisions. The FUPool loads the completion counter from `capabilityMatrix[fu_idx][opClass].opLatency` (the per-FU, per-opClass latency) at issue time, which may be shorter than `maxOpLatencies[opClass]`. This means a non-pipelined FU with a shorter-than-maximum latency will complete and be freed earlier than the IQ's worst-case schedule expects. The IQ must use `fu_complete_valid` as the authoritative completion signal (see Section 2.5 completion timing guarantee), not `fu_op_latency`. |
 
-> **Note on `fu_op_latency` vs completion counter latency:** The `fu_op_latency` output signal (Section 3.2) returns `maxOpLatencies[opClass]` for the IQ's use in scheduling. The FUPool's internal completion counter uses the actual per-FU latency from `capabilityMatrix[fu_idx][opClass].opLatency`, which may differ. This is a deliberate improvement over gem5, where `maxOpLatencies` is used for both scheduling and the FUCompletion event timing — meaning gem5 may hold non-pipelined FUs busy longer than necessary if the allocated FU has a shorter latency than the pool maximum.
+> **Note on `fu_op_latency` vs completion counter latency:** The `fu_op_latency` output signal (Section 3.2) returns `maxOpLatencies[opClass]` for the IQ's use in scheduling. The FUPool's internal completion counter uses the actual per-FU latency from `capabilityMatrix[fu_idx][opClass].opLatency`, which may differ. This is a deliberate improvement over gem5, where `maxOpLatencies` is used for both scheduling and the FUCompletion event timing — meaning gem5 may hold non-pipelined FUs busy longer than necessary if the allocated FU has a shorter latency than the pool maximum. The `fu_actual_latency` output signal (Section 3.2) exposes the per-FU latency to the IQ, enabling tighter wakeup scheduling.
 
-**Summary of latency signal relationships:** The FUPool exposes two latency-related signals with different semantics: (1) `fu_op_latency` (Section 3.2) reports the pool-level `maxOpLatencies[opClass]` — a conservative upper bound for IQ scheduling. (2) The internal completion counter is loaded with the per-FU `capabilityMatrix[fu_idx][opClass].opLatency` — the actual latency of the allocated FU instance. The `fu_complete_valid` signal (Section 3.5) fires when the per-FU counter reaches 0, which may be earlier than `fu_op_latency` suggests. The IQ must use `fu_complete_valid` as the authoritative completion signal (Section 2.5, constraint 12 in Section 8), not `fu_op_latency`. The optional `fu_actual_latency` signal (Section 3.2 design consideration) would expose the per-FU latency to the IQ for tighter scheduling, but is not required for correctness.
+**Summary of latency signal relationships:** The FUPool exposes two latency signals with different semantics: (1) `fu_op_latency` (Section 3.2) reports the pool-level `maxOpLatencies[opClass]` — a conservative upper bound for IQ scheduling. (2) `fu_actual_latency` (Section 3.2) reports the per-FU `capabilityMatrix[fu_idx][opClass].opLatency` — the actual latency of the allocated FU instance, which is the same value used by the FUPool's internal completion counter. The `fu_complete_valid` signal (Section 3.5) fires when the per-FU counter reaches 0, which is always at cycle N + `fu_actual_latency` - 1 (may be earlier than `fu_op_latency` suggests). The IQ must use `fu_complete_valid` as the authoritative completion signal (Section 2.5, constraint 12 in Section 8), not `fu_op_latency`. The `fu_actual_latency` signal enables the IQ to schedule tighter wakeups for dependent instructions when the actual latency is shorter than `maxOpLatencies`.
 
 ### 7.7 Per-FU Pipelined Tracking vs Pool-Level Flag
 
@@ -981,6 +985,16 @@ completionPipelined[0..numFU-1] : bool
 
 **Rationale:** gem5's event-driven completion model does not translate directly to hardware — heap-allocated event objects with instruction pointers have no hardware equivalent. The per-FU register file approach provides: (1) deterministic area (fixed `numFU` entries regardless of outstanding operations), (2) cycle-accurate timing (counter decrement each cycle, zero-detect for completion), (3) self-contained completion identification (seqnum register eliminates the need for the IQ to maintain a separate FU-to-instruction mapping), and (4) per-FU pipelined tracking (Section 7.7) via the `completionPipelined` register. This is a fundamental architectural change from event-driven simulation to cycle-accurate hardware counters, and is the most significant hardware addition in the FUPool spec.
 
+### 7.12 Per-FU Latency Exposure via `fu_actual_latency`
+
+| Aspect | gem5 | This Spec |
+|--------|------|-----------|
+| Latency reporting | `getOpLatency(opClass)` returns `maxOpLatencies[opClass]` only ([fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193)). No per-FU latency is exposed to the IQ. | Two latency signals: `fu_op_latency` (pool-level `maxOpLatencies[opClass]`, same as gem5) and `fu_actual_latency` (per-FU `capabilityMatrix[fu_idx][opClass].opLatency`). |
+| IQ scheduling | Uses `maxOpLatencies` for FUCompletion event scheduling ([inst_queue.cc:929](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L929)). Conservative — always schedules at worst-case latency. | IQ can use `fu_actual_latency` for tighter wakeup scheduling — dependent instructions can be woken up earlier when the actual latency is shorter than `maxOpLatencies`, improving instruction-level parallelism. |
+| Hardware cost | None — single function call | One additional `LatencyWidth`-wide output bus. The FUPool already computes per-FU latency internally for its completion counter (loaded from `capabilityMatrix[fu_idx][opClass].opLatency`), so exposing it is nearly free. |
+
+**Rationale:** In gem5, `maxOpLatencies` is used for both scheduling and FUCompletion event timing, meaning completions always fire at the expected time. The hardware spec's per-FU completion counter (Section 7.11) already uses per-FU latency internally, which may cause completions earlier than `maxOpLatencies` suggests. The `fu_actual_latency` signal makes this per-FU latency visible to the IQ, enabling it to schedule wakeups at the actual completion time rather than the worst-case time. This improves instruction-level parallelism for mixed-latency FU pools without additional hardware cost beyond one output bus.
+
 ---
 
 ## 8. Functional Correctness Constraints
@@ -1012,7 +1026,7 @@ completionPipelined[0..numFU-1] : bool
 
 11. **Squash-completion priority:** When both a squash and a completion event occur in the same cycle for the same FU, squash must take priority. The completion counter must be cleared, `fu_complete_valid` must not be asserted, and the FU must be freed immediately (eager free). This prevents spurious completion signals for squashed instructions (see Section 3.4).
 
-12. **Completion timing authority:** For multi-cycle operations (`opLatency > 1`), `fu_complete_valid` is the **authoritative** completion signal. The `fu_op_latency` output reports the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. The FUPool's internal completion counter uses the per-FU `capabilityMatrix[fu_idx][opClass].opLatency`, which may fire earlier than `fu_op_latency` suggests. The IQ must not rely on `fu_op_latency` for completion detection — it must use `fu_complete_valid` (for multi-cycle ops) or handle 1-cycle ops directly (see Section 2.5).
+12. **Completion timing authority:** For multi-cycle operations (`opLatency > 1`), `fu_complete_valid` is the **authoritative** completion signal. The `fu_op_latency` output reports the pool-level `maxOpLatencies[opClass]`, which may overestimate the actual latency of the allocated FU. The `fu_actual_latency` output reports the per-FU `capabilityMatrix[fu_idx][opClass].opLatency`, which is the same value used by the FUPool's internal completion counter. The IQ must not rely on `fu_op_latency` for completion detection — it must use `fu_complete_valid` (for multi-cycle ops) or handle 1-cycle ops directly (see Section 2.5). The `fu_actual_latency` signal enables the IQ to schedule tighter wakeups at the actual completion time.
 
 ---
 
@@ -1276,9 +1290,9 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Issue:** The `fu_op_latency` signal returns the pool-level `maxOpLatencies[opClass]`, not the per-FU latency. Different FUs in the same pool may have different latencies for the same op-class. The spec should discuss whether this is a simplification.
 
-**Validation:** ALREADY ADDRESSED. The spec's Section 7.6 ("maxOpLatencies Conservative Approximation") already documents this in detail, including the distinction between `fu_op_latency` (pool-level, for IQ scheduling) and the completion counter load value (per-FU, from `capabilityMatrix`). Section 3.2 also has a "Design consideration — per-FU latency reporting" note discussing an optional `fu_actual_latency` signal. No additional changes needed.
+**Validation:** ADDRESSED. The spec's Section 7.6 ("maxOpLatencies Conservative Approximation") already documents this in detail, including the distinction between `fu_op_latency` (pool-level, for IQ scheduling) and the completion counter load value (per-FU, from `capabilityMatrix`). Section 3.2 previously had a "Design consideration — per-FU latency reporting" note discussing an optional `fu_actual_latency` signal. In Round-4, `fu_actual_latency` was elevated from optional to a required signal (see Round-4 DS-H1/GLM-m4/Kimi-gap entry).
 
-**Changes made:** None — already addressed in Section 7.6 and Section 3.2.
+**Changes made:** Originally addressed in Section 7.6 and Section 3.2. In Round-4, `fu_actual_latency` was elevated from optional to required signal — see Round-4 DS-H1/GLM-m4/Kimi-gap entry for detailed changes.
 
 ### MM FUPOOL-C1: Squash interface cross-reference to top-level spec
 
@@ -1457,11 +1471,21 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Validation:** NOT ADOPTED. Timing budgets depend on technology node, library, and implementation choices. Adding ps-range estimates would be speculative and potentially misleading for a functional specification. The spec already documents critical paths and provides optimization strategies. Timing budgets are more appropriate for an implementation guide at a specific technology node.
 
-### Round-2 GLM issue 4 / DS recommendation 2 / KIMI-FUP-9 (MEDIUM): Per-FU latency reporting `fu_actual_latency` not adopted
+### Round-2 GLM issue 4 / DS recommendation 2 / KIMI-FUP-9 (MEDIUM): Per-FU latency reporting `fu_actual_latency` — ADOPTED
 
 **Issue:** The FUPool uses per-FU latency for its completion counter but reports pool-level `maxOpLatencies[opClass]` to the IQ via `fu_op_latency`. Adding a `fu_actual_latency` signal would enable tighter IQ scheduling.
 
-**Validation:** NOT ADOPTED. The spec already documents this as an optional enhancement in Section 3.2 ("Design consideration — per-FU latency reporting"). Making it a required signal would change the interface and add complexity to the IQ. The current approach (pool-level `fu_op_latency` + per-FU completion counter + `fu_complete_valid` as authoritative signal) is sufficient and matches gem5's IQ scheduling behavior. The IQ already uses `fu_complete_valid` for actual completion detection (Section 2.5 completion timing guarantee). Adding `fu_actual_latency` remains a low-risk optional enhancement for future implementations.
+**Validation:** VALIDATED AND ADOPTED. C++ `getOpLatency()` returns `maxOpLatencies[capability]` at [fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193) — only the pool-level maximum is exposed. The hardware FUPool already computes per-FU latency internally for its completion counter (loaded from `capabilityMatrix[fu_idx][opClass].opLatency`), so exposing it via an additional `LatencyWidth`-wide output signal is nearly free (one additional output bus). The IQ can use `fu_actual_latency` for tighter wakeup scheduling — dependent instructions can be woken up earlier when the actual latency is shorter than `maxOpLatencies`, improving instruction-level parallelism for mixed-latency FU pools.
+
+**Changes made:**
+- Section 3.2: Added `fu_actual_latency` as a required signal in the allocation response table, with description noting it reports the per-FU latency used by the completion counter.
+- Section 3.2: Replaced the "Design consideration — per-FU latency reporting" note (which discussed `fu_actual_latency` as optional) with a "Latency signal relationship" note that documents both `fu_op_latency` and `fu_actual_latency` as required signals with their distinct semantics.
+- Section 3.2: Updated the response encoding table to include `fu_actual_latency` column.
+- Section 3.2: Updated the "Note on undefined output values" to include `fu_actual_latency` in the don't-care list for failure cases.
+- Section 7.6: Updated the "Summary of latency signal relationships" to reference `fu_actual_latency` as a required signal.
+- Section 7.6: Updated the "Note on `fu_op_latency` vs completion counter latency" to mention `fu_actual_latency`.
+- Section 7.12: Added new gem5 deviation entry documenting `fu_actual_latency` as a hardware addition.
+- Section 3.7: Added `fu_actual_latency` to the PyMTL3 interface discrepancies table.
 
 ### Round-2 GLM issue 5 (MEDIUM): Completion counter decrement power not estimated — NOT ADOPTED
 
@@ -1540,7 +1564,7 @@ This section documents each review issue, its validation against the C++ O3 sour
 **Validation:** VALIDATED. C++ `getOpLatency()` returns `maxOpLatencies[capability]` at [fu_pool.hh:193-195](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193). The hardware FUPool uses per-FU latency for its completion counter (Section 7.6). The asymmetry is functionally correct but could confuse implementers.
 
 **Changes made:**
-- Section 3.2: Strengthened the `fu_actual_latency` design consideration from "low-risk enhancement" to an explicit recommendation for implementations that benefit from tighter IQ scheduling, with guidance on when the current approach is sufficient.
+- Section 3.2: Strengthened the `fu_actual_latency` design consideration from "low-risk enhancement" to an explicit recommendation for implementations that benefit from tighter IQ scheduling, with guidance on when the current approach is sufficient. Updated in Round-4: `fu_actual_latency` elevated from optional to required signal (see Round-4 DS-H1/GLM-m4/Kimi-gap entry).
 
 ### DS/GLM R6 (MEDIUM): `fu_free_next_cycle` signal removed
 
@@ -1623,7 +1647,7 @@ This section documents each review issue, its validation against the C++ O3 sour
 **Validation:** VALIDATED. C++ has no FUPool squash interface — the IQ handles per-thread squash by ignoring completions. The hardware eager-free approach is a design addition, and the `fu_squash_tid` extension enables correct eager-free for per-thread squashes at modest cost (`ThreadIdWidth` bits per FU).
 
 **Changes made:**
-- Section 2.9: Added "Per-thread squash extension (recommended for SMT designs)" paragraph with explicit recommendation for SMT implementations, including the squash comparison formula, cost analysis, and rationale.
+- Section 2.9: Added "Per-thread squash extension (recommended for SMT designs)" paragraph with explicit recommendation for SMT implementations, including the squash comparison formula, cost analysis, and rationale. Updated in Round-4 to strengthen from "optional" to "recommended for SMT designs" with clearer language about the cost of not adopting the extension.
 
 ### Round-3 DS-7/GLM-5 (LOW): `completionSeqNum` truncation scheme not concretely specified
 
@@ -1678,3 +1702,64 @@ This section documents each review issue, its validation against the C++ O3 sour
 
 **Changes made:**
 - Section 3.5: Updated `fu_complete_free_fu` signal description to include "primary definition in Section 2.8" cross-reference.
+
+### Round-4 DS-H1/GLM-m4/Kimi-gap (HIGH): `fu_actual_latency` elevated from optional to required signal
+
+**Issue:** All three reviews recommend elevating `fu_actual_latency` from optional to required. The FUPool already computes per-FU latency internally for its completion counter, so exposing it is nearly free. The IQ can use it for tighter wakeup scheduling, improving instruction-level parallelism for mixed-latency FU pools.
+
+**Validation:** VALIDATED. C++ `getOpLatency()` at [fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193) returns only `maxOpLatencies[capability]` — the pool-level maximum. The hardware FUPool already computes per-FU latency from `capabilityMatrix[fu_idx][opClass].opLatency` for its completion counter. Exposing this via an additional `LatencyWidth`-wide output bus is nearly free hardware cost. The IQ can use `fu_actual_latency` to schedule wakeups at the actual completion time rather than the worst-case time, improving ILP when the actual latency is shorter than `maxOpLatencies`.
+
+**Changes made:**
+- Section 3.2: Added `fu_actual_latency` as a required signal in the allocation response table.
+- Section 3.2: Replaced the "Design consideration — per-FU latency reporting" note with a "Latency signal relationship" note documenting both `fu_op_latency` and `fu_actual_latency` as required signals.
+- Section 3.2: Updated the response encoding table to include `fu_actual_latency`.
+- Section 3.2: Updated the "Note on undefined output values" to include `fu_actual_latency`.
+- Section 7.6: Updated the "Summary of latency signal relationships" and "Note on `fu_op_latency` vs completion counter latency" to reference `fu_actual_latency` as a required signal.
+- Section 7.12: Added new gem5 deviation entry for `fu_actual_latency`.
+- Section 3.7: Added `fu_actual_latency` to the PyMTL3 interface discrepancies table.
+
+### Round-4 GLM-M1/Kimi-gap (MEDIUM): `fu_op_latency` signal description does not explicitly note pool-level maximum
+
+**Issue:** The `fu_op_latency` signal description in Section 3.2 says "Operation latency for the allocated FU's op class" without clearly noting it is a pool-level maximum that may overestimate the actual per-FU latency. This could confuse implementers into using `fu_op_latency` for completion detection instead of `fu_complete_valid`.
+
+**Validation:** VALIDATED. C++ `getOpLatency()` at [fu_pool.hh:193](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L193) returns `maxOpLatencies[capability]` — the pool-level maximum. The hardware FUPool's completion counter uses per-FU latency from `capabilityMatrix[fu_idx][opClass].opLatency`, which may be shorter. The signal description should explicitly state this is a pool-level maximum and direct implementers to `fu_complete_valid` as the authoritative signal.
+
+**Changes made:**
+- Section 3.2: Updated `fu_op_latency` signal description to explicitly state "Pool-level maximum operation latency for the op class (`maxOpLatencies[opClass]`), which may overestimate the actual per-FU latency" and reference Section 2.5 and constraint 12 in Section 8.
+
+### Round-4 DS-H3/GLM-M6 (HIGH): `fu_squash_tid` extension elevated from optional to recommended for SMT
+
+**Issue:** The `fu_squash_tid` extension was documented as optional, but for SMT designs the lazy-free approach for per-thread squashes wastes FU cycles for the entire duration of the squashed instructions' completion counters. The extension should be recommended (not just optional) for SMT implementations.
+
+**Validation:** VALIDATED. C++ has no FUPool squash interface — the IQ handles per-thread squash by ignoring completions. The hardware eager-free approach is a design addition, and the `fu_squash_tid` extension enables correct eager-free for per-thread squashes at modest cost (`ThreadIdWidth` bits per FU, e.g., 2 bits for 4-thread SMT). Without this extension, per-thread squashes must not assert `fu_squash_valid`, and the IQ must instead ignore completions for squashed instructions, which preserves correctness but delays FU freeing.
+
+**Changes made:**
+- Section 2.9: Updated "Per-thread squash extension" from "optional" to "recommended for SMT designs", strengthening the language to clearly state the extension should be adopted for SMT designs and explaining the cost of not adopting it (delayed FU freeing for per-thread squashes).
+
+### Round-4 GLM-m1/Kimi-gap (LOW): `completionPipelined` asymmetry between squash and normal completion
+
+**Issue:** The squash pseudocode clears `completionPipelined[fu_idx] ← false` for squashed FUs, but on normal pipelined completion, `completionPipelined` is never explicitly cleared — it retains its value from allocation until overwritten. This asymmetry is functionally correct but could confuse implementers.
+
+**Validation:** VALIDATED. The asymmetry is functionally safe because `completionActive[fu_idx] = false` gates all reads of `completionPipelined` (completion output and squash matching). The squash clearing is for cleanliness (resetting to known state), not correctness. However, the spec should document this asymmetry explicitly to avoid confusion.
+
+**Changes made:**
+- Section 3.4: Added "Note on `completionPipelined` clearing in squash" after the squash pseudocode, explaining the asymmetry and stating that the squash clearing is for cleanliness, not correctness, with reference to Section 5.5 retention note.
+
+### Round-4 GLM-m2 (LOW): Cross-references between pipelined discussion sections
+
+**Issue:** Section 2.4 (pipelined concept), Section 2.8 (`fu_complete_free_fu` semantics), and Section 7.7 (gem5 deviation) discuss overlapping content about per-FU pipelined tracking without cross-referencing each other.
+
+**Validation:** VALIDATED. The overlap is manageable because each section addresses the topic from a different angle, but cross-references would help readers navigate between related discussions.
+
+**Changes made:**
+- Section 2.4: Added cross-references to Section 2.8 and Section 7.7 in the "Safety of per-FU tracking" paragraph.
+- Section 2.8: Added cross-reference to Section 2.4 and Section 7.7 in the "C++ baseline vs hardware improvement" paragraph.
+
+### Round-4 Kimi-gap (LOW): `fu_complete_free_fu` primary definition cross-reference in Section 3.5
+
+**Issue:** Section 3.5 describes `fu_complete_free_fu` semantics but does not clearly indicate that Section 2.8 is the primary definition. The current text says "primary definition in Section 2.8" but could be more prominent.
+
+**Validation:** VALIDATED. Adding a clearer "Primary definition" marker in Section 3.5 would help readers find the authoritative description.
+
+**Changes made:**
+- Section 3.5: Updated `fu_complete_free_fu` signal description to include "**Primary definition** in Section 2.8; this section provides the interface-level specification."

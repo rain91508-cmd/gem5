@@ -276,7 +276,10 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
    parameter), call `renameMap[tid]->setEntry(flattenedDestIdx(i),
    renamedDestIdx(i))` — updates the committed architectural rename map.
    Hardware must support up to `MaxDestRegs` setEntry operations per
-   instruction per cycle.
+   instruction per cycle. The valid pattern across the `commitWidth ×
+   MaxDestRegs` slot array is sparse — only the first `numDestRegs()` slots
+   per instruction are active; remaining slots are invalidated. See
+   Section 3.3.1 for the full slot layout and sparse valid pattern.
 
    gem5 source: [commit.cc:1263-1265](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1263-L1265).
 
@@ -286,9 +289,22 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
    signals. This is the commit-time reclamation path (immediate) — see
    Section 3.3.14. The `prevPhysReg` value for each destination register is
    read from the ROB entry's `robhi_prev_phys_reg[]` field (ROB block spec
-   Section 4.1). The guard condition `newPhysReg != prevPhysReg` is applied
-   per destination register to skip misc/zero registers where no actual rename
-   occurred (FreeList block spec Section 2.4.1).
+   Section 4.1), which is populated by Rename at insert time via the
+   `rob_insert_prev_phys_reg[]` interface. The guard condition
+   `newPhysReg != prevPhysReg` is applied per destination register to skip
+   misc/zero registers where no actual rename occurred (FreeList block spec
+   Section 2.4.1).
+
+   > **Hardware deviation from gem5:** In gem5, `setEntry()` at
+   > `rename_map.hh:135` is a void function that updates the committed
+   > rename map without returning the old mapping. The old physical register
+   > is instead obtained from Rename's **history buffer** via
+   > `removeFromHistory()` at `rename.cc:991-1037`, which walks the buffer
+   > and frees `prevPhysReg` entries where `newPhysReg != prevPhysReg`. The
+   > hardware spec deviates by storing `prevPhysReg` directly in the ROB
+   > entry (written by Rename at insert time), which eliminates the need for
+   > a separate history buffer and enables Commit to free registers directly
+   > to the FreeList rather than indirectly through Rename.
 
 4. **ROB retire**: `rob->retireHead(tid)` removes the head entry from the ROB.
 
@@ -422,6 +438,13 @@ the start of `commit()` (before `commitInsts()`). The priority order is:
 4. **IEW-originated squash** (`fromIEW->squash[tid]`) — subject to age guard
 
 Trap and TC squashes are mutually exclusive within a thread (asserted in gem5).
+This mutual exclusion is enforced by two mechanisms: (1) `generateTCEvent()`
+includes `assert(!trapInFlight[tid])` at [commit.cc:496](file:///home/cp/gem5/src/cpu/o3/commit.cc#L496),
+preventing a TC squash from being generated while a trap is in flight; and
+(2) once `commitStatus[tid] = TrapPending` is set by `generateTrapEvent()`,
+the commit loop does not execute for that thread, so no instruction at the
+ROB head can trigger a fault/TC event. The trap path naturally blocks the TC
+path by draining the pipeline before any new fault can be detected.
 IEW squashes are processed independently after the above three.
 
 **Interrupt vs. fault priority:** Interrupts and faults interact through the
@@ -773,13 +796,16 @@ convention:
 
 **`checkEmptyROB` set/clear truth table:**
 
-| Condition | `changedROBNumEntries` | `rob->isEmpty` | `checkEmptyROB` (next) | Notes |
-|-----------|:---:|:---:|:---:|-------|
-| ROB entry changes, ROB empty | 1 | 1 | **1** (set) | Normal case: commit or squash empties the ROB |
-| ROB entry changes, ROB not empty | 1 | 0 | **0** (unchanged) | ROB still has entries |
-| No ROB entry change | 0 | X | **0** (cleared) | No change this cycle — clear to prevent stale signal |
-| After `emptyROB` evaluation | X | X | **0** (cleared) | Unconditional clear after broadcast phase ([commit.cc:888](file:///home/cp/gem5/src/cpu/o3/commit.cc#L888)) |
-| Safety clear in `updateStatus()` | X | X | **0** (cleared) | End-of-cycle safety clear ([commit.cc:429](file:///home/cp/gem5/src/cpu/o3/commit.cc#L429)) |
+| Condition | `changedROBNumEntries` | `stores_wb_falling_edge` | `rob->isEmpty` | `!committedStores` | `checkEmptyROB` (next) | Notes |
+|-----------|:---:|:---:|:---:|:---:|:---:|-------|
+| ROB entry changes, ROB empty | 1 | X | 1 | X | **1** (set) | Normal case: commit or squash empties the ROB |
+| ROB entry changes, ROB not empty | 1 | X | 0 | X | **0** (unchanged) | ROB still has entries |
+| `hasStoresToWB` falling edge, ROB empty, no stores committed | 0 | 1 | 1 | 1 | **1** (set) | **Hardware addition:** store WB completes while ROB empty — re-evaluate `bc_rob_empty` |
+| `hasStoresToWB` falling edge, ROB not empty | 0 | 1 | 0 | X | **0** (unchanged) | ROB not empty — no need to signal |
+| `hasStoresToWB` falling edge, stores committed this cycle | 0 | 1 | 1 | 0 | **0** (unchanged) | Must wait for next cycle (committedStores guard) |
+| No ROB entry change, no falling edge | 0 | 0 | X | X | **0** (cleared) | No trigger this cycle — clear to prevent stale signal |
+| After `emptyROB` evaluation | X | X | X | X | **0** (cleared) | Unconditional clear after broadcast phase ([commit.cc:888](file:///home/cp/gem5/src/cpu/o3/commit.cc#L888)) |
+| Safety clear in `updateStatus()` | X | X | X | X | **0** (cleared) | End-of-cycle safety clear ([commit.cc:429](file:///home/cp/gem5/src/cpu/o3/commit.cc#L429)) |
 
 The key invariant: `checkEmptyROB[tid]` is never held across cycles — it is
 set and cleared within the same cycle (combinational pulse).
@@ -906,6 +932,28 @@ All four conditions hold: `bc_rob_empty=1`.
 > ([commit.cc:968](file:///home/cp/gem5/src/cpu/o3/commit.cc#L968)). If no
 > ROB entry change occurs while the ROB remains empty, `checkEmptyROB` is not
 > re-asserted and `bc_rob_empty` will not fire until a new change occurs.
+>
+> **`hasStoresToWB` deassertion re-evaluation (hardware addition):** The C++
+> code does not provide a mechanism to re-trigger `checkEmptyROB` when
+> `hasStoresToWB` deasserts without a concurrent ROB entry change. In the
+> scenario where a store commits and empties the ROB (cycle N), then
+> `hasStoresToWB` deasserts on a later cycle (cycle N+K) with no intervening
+> ROB entry changes, `bc_rob_empty` would never fire. This can cause Rename
+> to remain stuck in `SerializeStall` indefinitely. A hardware implementation
+> **must** add a re-evaluation trigger: when `iew_has_stores_to_wb[tid]`
+> transitions from true to false (falling edge detected) and
+> `rob->isEmpty(tid)` and `!committedStores[tid]`, set
+> `checkEmptyROB[tid] = true` combinationally. This ensures the four-way
+> conjunction is re-evaluated when the store-writeback blocking condition
+> clears, even without a new ROB entry change. The edge detection can be
+> implemented with a 1-bit register `hasStoresToWB_prev[tid]` that latches
+> the previous cycle's value:
+>
+> ```
+> stores_wb_falling_edge[tid] = hasStoresToWB_prev[tid] && !iew_has_stores_to_wb[tid]
+> checkEmptyROB[tid] = (changedROBNumEntries[tid] && rob->isEmpty(tid))
+>                      || (stores_wb_falling_edge[tid] && rob->isEmpty(tid) && !committedStores[tid])
+> ```
 
 gem5 source: [commit.cc:886-893](file:///home/cp/gem5/src/cpu/o3/commit.cc#L886-L893).
 
@@ -1227,7 +1275,8 @@ and is re-checked on the next iteration/cycle.
 **Interrupt processing** (`handleInterrupt()` at
 [commit.cc:669-719](file:///home/cp/gem5/src/cpu/o3/commit.cc#L669-L719)):
 - Requires `canHandleInterrupts == true` (no delayed-commit microops in flight)
-  and `cpu->instList.empty()` (all instructions retired).
+  and `cpu->instList.empty()` (all instructions from **all threads** retired —
+  see cross-thread dependency note below).
 - Calls `cpu->processInterrupts(cpu->getInterrupts())`.
 - Sets `commitStatus[0] = TrapPending`.
 - Generates a trap squash event via `generateTrapEvent(0, interrupt)`.
@@ -1261,6 +1310,22 @@ interface to be per-thread: `interrupt[MaxThreads]`, `canHandleInterrupts[MaxThr
 and per-thread `avoidQuiesceLiveLock[MaxThreads]`. The interrupt controller
 interface (Section 2.10) must also be extended to support per-thread interrupt
 polling and acknowledgment.
+
+**Cross-thread `instList.empty()` dependency:** In gem5, `cpu->instList`
+([cpu.hh:394](file:///home/cp/gem5/src/cpu/o3/cpu.hh#L394)) is a single
+global list containing in-flight instructions from **all threads**, not just
+thread 0. This means `handleInterrupt()` on thread 0 cannot proceed until
+**all** threads have drained their in-flight instructions — even if thread 0's
+ROB is empty, an interrupt is blocked while any other thread has instructions
+in flight. For a hardware implementation, this translates to a global
+`all_threads_rob_empty ∧ all_threads_no_stores_to_wb` condition (or
+equivalently, the logical OR of all threads' `bc_rob_empty` signals must be
+asserted). The SMT interrupt extension below proposes per-thread `instList`
+equivalents, but the cross-thread drain requirement remains — a hardware
+implementation must decide whether to preserve gem5's global drain semantics
+(wait for all threads) or adopt per-thread drain semantics (allow interrupt
+handling when only the interrupting thread is quiescent), which is a
+design-time deviation from gem5 behavior.
 
 **SMT interrupt extension (optional):** For hardware implementations
 targeting full SMT with per-thread interrupt support, the following
@@ -1456,6 +1521,18 @@ distinction is critical for RenameMap port arbitration — the single bit
 selects whether both speculative and architectural maps are updated
 (commit) or only the speculative map (squash recovery).
 
+**Sequencing constraint:** Commit's `setEntry` operations always complete
+before any squash-recovery `setEntry` operations begin for the same thread.
+This is guaranteed by the commit flow: when a squash is detected at the
+start of `commit()` (Section 2.4), `commitStatus[tid]` transitions to
+`ROBSquashing`, which prevents the commit loop from executing
+(Section 4.1 step 1 — the `num_squashing_threads` gate). Squash-recovery
+`setEntry` calls (driven by Rename during the ROB walk) only begin after
+the commit loop has terminated for that thread. Therefore, in any given
+cycle, at most one source drives the RenameMap `setEntry` ports for a
+given thread, and the `cmt_map_is_commit` qualifier unambiguously identifies
+which source is active.
+
 **Top-level spec signal consistency note:** The following signals defined in
 this block spec are missing or have incorrect dimensions in the top-level spec
 (HW_Friendly_O3_Architecture_Spec.md) and should be added in a future update:
@@ -1527,6 +1604,16 @@ ic_squash[tid]                  └───┘   value at start of commit())
 
 This timing applies to all signals in the `iew_to_commit` interface — they are
 all registered at the IEW→Commit boundary with 1-cycle latency.
+
+> **Minimum latency requirement:** `iewToCommitDelay ≥ 1` is a hard
+> requirement for this spec's combinational backward bus model. The backward
+> bus signals (Section 3.5) are combinational from Commit's output to the
+> consuming stages' input within the same cycle. If `iewToCommitDelay = 0`,
+> a signal could propagate from IEW through Commit's combinational logic and
+> back to IEW on the backward bus within a single cycle, creating a
+> combinational loop. The 1-cycle forward bus latency breaks this loop by
+> ensuring that IEW's input from Commit always reflects the **previous**
+> cycle's commit state.
 
 ### 3.2 Commit ↔ ROB Interface
 
@@ -1755,7 +1842,7 @@ backward bus signal to the Commit action that produces it, for quick lookup:
 | `valid` | 1 | `0` = NULL (trap/TC squash, no specific instruction); `1` = valid instruction reference |
 
 When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer instead.
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → Fetch/BAC, IEW | Combinational | Latest retired/squashed seqNum. **Fetch/BAC consumption:** Used for BPU training — identifies the sequence number up to which branch predictions have been resolved. **IEW consumption:** When `doneSeqNum` advances past a store instruction's seqNum, IEW/LSQ interprets this as implicit permission to begin D-cache writeback for that store via `commitStores()` ([iew.cc:1494](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494)). There is no separate "store commit" signal — store writeback is inferred from `doneSeqNum` advancement. | `CommitComm.doneSeqNum` at [commit.cc:521,823,1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013) |
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → Fetch/BAC, IEW | Combinational | Latest retired/squashed seqNum. This signal always carries the value written to `CommitComm.doneSeqNum` — the last committed instruction's seqNum during normal operation, or the squash boundary seqNum during squash processing. **Fetch/BAC consumption:** Used for BPU training — identifies the sequence number up to which branch predictions have been resolved (commit seqNum), and for BPU squash recovery (squash seqNum). **IEW consumption:** When `doneSeqNum` advances past a store instruction's seqNum, IEW/LSQ interprets this as implicit permission to begin D-cache writeback for that store via `commitStores()` ([iew.cc:1494](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494)). There is no separate "store commit" signal — store writeback is inferred from `doneSeqNum` advancement. | `CommitComm.doneSeqNum` at [commit.cc:521,823,1013](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1013) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit → Fetch/BAC | Combinational | Branch actually taken. Only meaningful with branch mispredict squash. | `CommitComm.branchTaken` at [commit.cc:833-834](file:///home/cp/gem5/src/cpu/o3/commit.cc#L833-L834) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit → Fetch/BAC | Combinational | Interrupt is pending | `CommitComm.interruptPending` at [commit.cc:742](file:///home/cp/gem5/src/cpu/o3/commit.cc#L742) |
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit → Fetch/BAC | Combinational | Clear pending interrupt. Asserted in two cases: (1) interrupt is being handled ([commit.cc:689](file:///home/cp/gem5/src/cpu/o3/commit.cc#L689)), (2) interrupt was cleared by the requester before handling — fetch must restart from the original path ([commit.cc:675](file:///home/cp/gem5/src/cpu/o3/commit.cc#L675)). | `CommitComm.clearInterrupt` at [commit.cc:675,689](file:///home/cp/gem5/src/cpu/o3/commit.cc#L689) |
@@ -1785,7 +1872,7 @@ When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer
 |--------|-------|-----------|--------|-------------|-------------|
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | Squash signal for IEW | `CommitComm.squash` (*I) |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | ROB is in squash mode | `CommitComm.robSquashing` (*I) |
-| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Commit → IEW | Combinational | Non-speculative instruction seqNum. Triggers scheduling of non-spec instructions held in IQ. Two-condition guard: no-commits-yet AND no-stores-pending-WB. | `CommitComm.nonSpecSeqNum` at [commit.cc:1141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1141) |
+| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Commit → IEW | Combinational | Non-speculative instruction seqNum. Triggers scheduling of non-spec instructions held in IQ. Two-condition guard: no-commits-yet AND no-stores-pending-WB. **When the guard conditions are not met**, the signal is not asserted and the commit loop breaks — the non-speculative instruction remains at the ROB head and is retried on the next cycle. The signal is only driven when both guard conditions pass and the instruction is eligible for commit. | `CommitComm.nonSpecSeqNum` at [commit.cc:1141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1141) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Commit → IEW | Combinational | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` at [commit.cc:1152](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1152) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Commit → IEW | Combinational | Strictly ordered flag | `CommitComm.strictlyOrdered` at [commit.cc:1151](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1151) |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | A `SerializeAfter` instruction is in-flight but not yet committed. IQ holds younger instructions until deasserted. **Detection**: Commit detects a `SerializeAfter` instruction when it reads the ROB head during `commitInsts()` — the instruction's static info identifies it as `IsSerializeAfter`. The signal is asserted combinationally in the cycle when the `SerializeAfter` instruction first becomes the ROB head (and is not yet committed). **Deassertion**: Deasserted in the same cycle that the `SerializeAfter` instruction commits. **Squash behavior**: If a `SerializeAfter` instruction at the ROB head is squashed before commitment (e.g., by an IEW-originated branch mispredict or memory violation), `bc_serialize_after_active` is deasserted because the instruction is removed from the ROB. The IQ's `rob_insert_is_serialize_after` latch must also be cleared on the same squash that removes the `SerializeAfter` instruction — this is naturally handled because the squash removes all younger instructions from the IQ. If the new ROB head after squash is subsequently another `SerializeAfter` instruction, the signal is re-asserted. This implies `bc_serialize_after_active` is a **function of the current ROB head instruction**, not a sticky latch — it reflects the serialization state of whatever instruction currently occupies the ROB head position. **Timing concern**: Detection at the ROB head means there is a window between the instruction's IQ entry (when it is dispatched) and its arrival at the ROB head during which `bc_serialize_after_active` is not yet asserted. During this window, younger instructions in the IQ could incorrectly issue before the serialization constraint is enforced. **Required mitigation:** Add a `rob_insert_is_serialize_after[InsertWidth]` signal from Rename to IQ (asserted at ROB insert time when the inserted instruction has `IsSerializeAfter`), allowing the IQ to hold younger instructions immediately upon dispatch. This closes the detection window at the cost of one additional signal per insert slot from Rename to IQ. The Commit-produced `bc_serialize_after_active` signal remains as the authoritative deassertion mechanism (when the `SerializeAfter` instruction commits). **Signal ownership note:** The `rob_insert_is_serialize_after` signal is produced by Rename and consumed by IQ — its definition (width, direction, protocol) belongs in the IQ block spec (Section 2.13) and Rename block spec (Section 2.7.2), not in the Commit spec. The Commit spec references it here only to document the detection-window mitigation. **Note**: In gem5, this is handled by Rename converting `SerializeAfter` on the next instruction to `SerializeBefore` ([rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)); this spec uses a direct Commit→IQ signal instead (see Section 7.2 for the full deviation rationale). **Signal routing**: This signal is produced by Commit and consumed by the IQ (within the IEW stage). It is listed in this IEW section of the backward bus, not in the Rename section. The top-level spec (Section 3.2.1) groups it with Rename signals for historical reasons — this is a routing artifact of the shared backward bus, not a producer/consumer relationship. **Cross-references:** Signal definition: this section (3.5.4). Deviation rationale: Section 7.2. IQ consumption: IQ block spec Section 2.13. Rename-side handling: Rename block spec Section 2.7.2. Top-level note: top-level spec Section 2.5. | New signal, no gem5 equivalent (see Section 7.2) |

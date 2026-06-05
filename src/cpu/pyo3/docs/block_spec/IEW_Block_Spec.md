@@ -129,6 +129,32 @@ For each instruction entering dispatch:
 > paths with different timing: insert-time (combinational with Rename→ROB
 > insert) vs. writeback-time (combinational with WB→ROB update). See ROB block
 > spec Section 2.2 for the interaction between insert-time and WB-time flags.
+>
+> **`INSERT_FLAG_LATENCY` timing parameter:** The ROB block spec defines the
+> `INSERT_FLAG_LATENCY` design parameter (ROB block spec Section 6) that
+> controls whether the `rob_insert_set_can_commit` / `rob_insert_set_executed`
+> flags are available at insert time or delayed by one cycle. Two implementation
+> approaches exist:
+>
+> | Approach | Signal Path | Critical Path | `INSERT_FLAG_LATENCY` |
+> |----------|-------------|---------------|----------------------|
+> | **(A) Rename-driven flags** (this spec) | Rename decodes instruction type → asserts `rob_insert_set_can_commit` at insert | Rename type decode (~100 ps) + flag computation (~20-30 ps) + ROB SRAM write (~50 ps) = **~170-180 ps** | N/A (no IEW→Rename feedback) |
+> | **(B) IEW-driven flags** (ROB spec §2.2) | IEW evaluates type at dispatch → combinational feedback to Rename → Rename asserts flags at insert | IEW type decode (~100 ps) + IEW→Rename feedback (~50-100 ps) + Rename insert valid (~20 ps) + ROB SRAM write (~50 ps) = **~220-270 ps** | 0 (combinational) or 1 (pipelined) |
+>
+> Approach (A) eliminates the IEW→Rename combinational feedback path entirely,
+> reducing the critical path by ~50-90 ps. This is the approach described in
+> this spec. Approach (B) preserves gem5's dispatch-time type evaluation and is
+> documented in the ROB block spec with the `INSERT_FLAG_LATENCY` parameter.
+> For designs targeting >1.5 GHz (cycle time <667 ps), Approach (A) is
+> recommended; if Approach (B) is used, `INSERT_FLAG_LATENCY = 1` should be the
+> default for designs targeting >1.5 GHz (the >2 GHz threshold in the ROB spec
+> is optimistic — the three-stage combinational path at ~220-270 ps leaves
+> insufficient margin in a 500 ps cycle). When `INSERT_FLAG_LATENCY = 1`, NOPs
+> are inserted with `can_commit = 0` and `executed = 0`, and the flags are
+> updated via the WB→ROB update port in the next cycle; estimated IPC impact is
+> ~1% (engineering estimate, not validated against workload data). See ROB block
+> spec Section 2.2 for the full `INSERT_FLAG_LATENCY = 1` pipelined fallback
+> protocol.
 
 > **`iq_insert_qualifier` encoding (Section 3.3.5):** `00` = normal speculative,
 > `01` = non-speculative (no source dependency edges registered; waits for
@@ -240,6 +266,31 @@ check-before-insert ordering to maintain atomicity.
 > insertions must be rolled back and the instruction must remain in the
 > dispatch queue for retry; `block(tid)` is asserted to prevent further
 > dispatch until the structural hazard clears.
+>
+> **Defensive NACK handling:** A robust hardware implementation should handle
+> the "pre-check passes but insertion fails" case defensively, even though it
+> should never occur with check-before-insert ordering. The recommended
+> defensive protocol is:
+>
+> 1. **Detection:** After asserting the insert request, sample
+>    `iq_insert_ack[i]` and `lsq_insert_ack` on the response. A NACK is
+>    `iq_insert_ack[i] = 0` for an IQ insertion or `lsq_insert_ack = 0` for
+>    an LSQ insertion.
+> 2. **Rollback:** If any NACK is detected, both IQ and LSQ insertions for
+>    that instruction are invalidated. The IQ/LSQ must deallocate the
+>    erroneously allocated entry in the same cycle (CAM by seqnum or
+>    invalidate the most-recently-allocated entry pointer).
+> 3. **Retry:** The instruction remains at the head of the dispatch queue and
+>    is retried on the next cycle. The dispatch counter
+>    (`toRename->iewInfo[tid].dispatched`) is **not** incremented for the
+>    failed dispatch.
+> 4. **Stall:** `block(tid)` is asserted to prevent further dispatch on this
+>    thread until the structural hazard clears and the retry succeeds.
+> 5. **Fatal alternative:** If the implementation guarantees check-before-insert
+>    atomicity (matching gem5's behavior), a NACK after a passing pre-check
+>    indicates a design error. In this case, asserting a fatal error is
+>    acceptable instead of rollback — the NACK path is unreachable by
+>    construction.
 
 **Block/unblock signal guards:**
 
@@ -763,6 +814,26 @@ end of `executeInsts()`
 end-of-`executeInsts()` reset ensures that asynchronous load writeback events
 (Section 2.3.7) can correctly place instructions into the writeback pipeline
 register outside of Phase 4.
+
+> **`PendingWBQueueDepth` sizing formula:** The pending writeback queue must
+> accommodate the worst-case number of instructions that complete execution but
+> cannot be written back in the current cycle. The conservative bound is:
+>
+> ```
+> PendingWBQueueDepth ≥ MaxWidth + MaxAsyncWritebacksPerCycle
+> ```
+>
+> Where `MaxWidth` covers the worst case of all issue-width instructions
+> completing in the same cycle (synchronous completions from `executeInsts()`
+> plus any deferred instructions from prior cycles), and
+> `MaxAsyncWritebacksPerCycle` covers asynchronous load writebacks from D-cache
+> responses. A simpler but more conservative formula is
+> `MaxWidth + wbWidth + 1`, which adds a full cycle's writeback bandwidth as
+> margin. For typical parameters (MaxWidth=8, wbWidth=8,
+> MaxAsyncWritebacksPerCycle=1), the minimum depth is 9 and the conservative
+> depth is 17. The default value of `wbWidth * 2` (Section 6) is sufficient
+> when `wbWidth ≥ MaxWidth` and `MaxAsyncWritebacksPerCycle = 1`, but should be
+> increased if `MaxWidth > wbWidth` or multiple D-cache response ports are used.
 
 > **`wbCycle` overflow bound:** The `wbCycle` counter indexes into the
 > `TimeBuffer<IEWStruct>` to find a free writeback slot. Its maximum value is
@@ -1995,6 +2066,25 @@ Section 2.5 for the full arbitration pseudocode.
 | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | WB→RF | Writeback cycle | Data to write per slot |
 | `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | WB→RF | Writeback cycle | Register class per slot (e.g., IntReg, FloatReg, VecReg). Used by the PhysRegFile to dispatch the write to the correct sub-file — the physical register file is partitioned into class-specific sub-files (integer, floating-point, vector), each with independent write ports. The `rf_write_reg_class` field routes each write to the appropriate sub-file's write port, enabling class-level port banking. Without this field, the PhysRegFile would need a unified cross-bar from all writeback slots to all sub-files. See PhysRegFile block spec Section 3.5 for the sub-file partitioning and port arbitration details. |
 
+> **PhysRegFile read port bandwidth requirements for `inst->execute()`
+> decomposition:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]` array
+> represents the total logical read port demand. For full parallel execution of
+> `MaxWidth` instructions, each with up to `MaxSrcRegs` source operands, the
+> PhysRegFile must support `MaxWidth × MaxSrcRegs` simultaneous reads. For
+> typical parameters (MaxWidth=8, MaxSrcRegs=3), this is 24 read ports — far
+> exceeding what a monolithic SRAM can provide. Hardware implementations must
+> reduce port count through: (1) **register class banking** — partition the
+> PhysRegFile into class-specific sub-files (integer, floating-point, vector),
+> each with independent read ports, using `rf_read_reg_class` to route requests;
+> (2) **issue-width throttling** — limit the number of instructions that read
+> from the same sub-file per cycle; (3) **time-multiplexed reads** — when
+> `RF_READ_LATENCY > 0`, read ports can be shared across cycles. A recommended
+> read port allocation for a 4-wide machine: 8 integer read ports (4
+> instructions × 2 typical int src regs), 4 FP read ports (2 FP instructions ×
+> 2 typical FP src regs), and 4 vector read ports. The `rf_read_ready`
+> backpressure signal must be asserted when all read ports for a given register
+> class are occupied, stalling the corresponding issue slots.
+
 > **Register file port banking:** The `rf_read_req_valid[MaxWidth × MaxSrcRegs]`
 > array represents logical requests that must be arbitrated by the register
 > file's physical port structure (typically 2–4 read ports per bank).
@@ -2211,6 +2301,15 @@ single cycle. The following constraints derive from this ordering:
 | `writebackInsts()` must complete before `scheduleReadyInsts()` | Woken dependents must be visible to the IQ selector in the current cycle (when `IQ_WAKE_SELECT_CYCLES=1`) |
 | `scheduleReadyInsts()` must complete before `issueToExecQueue.advance()` | The pipeline register advance commits the issue results for the next cycle |
 
+**Consolidated `wbNumInst` reset reference:** The `wbNumInst` counter is reset
+to 0 at three points each cycle, each serving a distinct purpose:
+
+| Reset Point | C++ Location | Purpose | Context |
+|-------------|-------------|---------|---------|
+| Start of `tick()` | [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432) | Initialize for new cycle | Ensures clean state at the beginning of each tick |
+| Start of `executeInsts()` | [iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140) | Prepare for synchronous writeback | Allows `instToCommit()` to place synchronous completions starting at slot 0 |
+| End of `executeInsts()` | [iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375) | Prepare for async writeback | After synchronous writeback processing completes, resets so async load writeback events (Section 2.3.7) can place instructions starting at slot 0 |
+
 #### 4.6.2 Combinational vs. Registered Signal Classification
 
 | Signal Category | Timing | Examples |
@@ -2314,6 +2413,21 @@ interacts with synchronous IEW state:
    guaranteed by the sequential callback model in gem5; a hardware
    implementation must ensure mutual exclusion on the `wbNumInst` counter
    (e.g., via a priority arbiter that grants one async writeback at a time).
+
+> **Preferred async writeback serialization approach:** For hardware
+> implementations, **serialization across consecutive cycles** is the preferred
+> approach when multiple D-cache responses arrive simultaneously. This matches
+> gem5's sequential event callback model and is simpler to implement: a priority
+> arbiter selects one async writeback per cycle (oldest-first or FIFO), and
+> excess responses are held in a response buffer until the next cycle. The
+> alternative — atomic allocation where all async writebacks claim slots in the
+> same cycle — requires a wider `wbNumInst` incrementor and more complex slot
+> allocation logic, but may reduce writeback latency for the second and
+> subsequent responses by one cycle. Serialization is recommended as the default
+> because: (1) it naturally bounds `instToCommit()` slot consumption to
+> `MaxAsyncWritebacksPerCycle` per cycle, (2) it avoids the need for a
+> multi-port writeback pipeline register, and (3) the latency impact is
+> typically negligible since D-cache responses are already variable-latency.
 
 #### 4.6.6 Interface Handshake Requirements
 
@@ -2527,6 +2641,7 @@ stores cannot be written back while another store is in flight.
 | `SMTDispatchBandwidthModel` | design | `shared` | SMT dispatch bandwidth model. **`shared`** (recommended) = total `dispatchWidth` across all threads with explicit arbiter; **`per_thread`** (matches gem5) = each thread gets its own `dispatchWidth` budget, no inter-thread arbitration needed. |
 | `SMTDispatchArbiterPolicy` | design | `oldest_first` | SMT dispatch arbiter policy (used only when `SMTDispatchBandwidthModel = shared`). **`oldest_first`** (mandatory default) = dispatch thread with oldest pending instruction first; `round_robin` = rotating priority each cycle; `iteration_order` = fixed thread order (matches gem5, can starve threads). See Section 2.1 for the SMT dispatch arbitration analysis. |
 | `MaxAsyncWritebacksPerCycle` | design | 1 (or equal to D-cache response ports) | Maximum number of asynchronous load writebacks (`LdWritebackEvent`) that can fire in the same cycle. Bounds the `instToCommit()` slot consumption by async events outside of Phase 4 (Section 4.6.5). Excess D-cache responses are serialized across consecutive cycles. |
+| `INSERT_FLAG_LATENCY` | design | 0 | Latency of the `rob_insert_set_can_commit` / `rob_insert_set_executed` flag path at ROB insert time. **0** = Rename drives flags directly at insert (this spec's approach — no IEW→Rename feedback, critical path ~170-180 ps); **1** = IEW writes flags via WB→ROB update port in cycle after insert (pipelined fallback, adds 1 cycle NOP commit latency, ~1% IPC impact). Fully defined in ROB block spec Section 6. See Section 2.1 for the timing analysis and approach comparison. |
 | `renameToIEWDelay` | runtime | — | Pipeline register delay Rename→IEW |
 | `issueToExecuteDelay` | runtime | Default: **1** (from [BaseO3CPU.py:116](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L116)) | Pipeline register delay Issue→Execute (`iq_to_exec`). With the default value of 1, an instruction issued in cycle N is available to Execute in cycle N+1. This delay decouples IQ scheduling from Execute, allowing the IQ to speculatively schedule back-to-back instructions without waiting for execution confirmation. Increasing this value adds issue-to-execute latency but can relax the IQ→Execute timing path. |
 | `commitToIEWDelay` | runtime | — | Pipeline register delay Commit→IEW (backward bus) |
@@ -2852,3 +2967,14 @@ This section documents the review issues that were validated against the C++ sou
 | **L7** (DS): SerializeAfter timing window severity depends on ISA — strict vs. weak serialization semantics. | **Validated.** ARM ISB/DSB and RISC-V FENCE require strict serialization (correctness concern), while x86 SFENCE/LFENCE with weaker ordering is a performance concern only. | Added ISA-specific severity assessment in Section 2.11 for strict vs. weak serialization semantics. |
 | **L8** (DS): PhysRegFile write port sizing guidance missing — how many write ports per sub-file? | **Validated.** The spec documents `rf_write_reg_class` for sub-file routing but does not provide guidance on how many write ports to allocate per sub-file. | Added recommended write port allocation guidance in Section 3.10 based on instruction mix (e.g., 3 integer, 1 FP, 1 shared FP/vector for a 4-wide machine). |
 | **GLM-L2**: Skid buffer HW implementation not specified — SRAM structure, port count, sizing. | **Validated.** The spec documented the skid buffer as a per-thread FIFO queue but did not describe the hardware implementation (circular FIFO SRAM, port count, sizing). | Added HW implementation note in Section 2.2 describing circular FIFO SRAM with 1 write port, 1 read port (time-multiplexed), and sizing for typical parameters. |
+
+### Round 10 Review Issues (DS/GLM/Kimi)
+
+| Issue | Validated | Change Made |
+|-------|-----------|-------------|
+| **DS-H1**: `PendingWBQueueDepth` sizing formula not documented. Conservative bound of `MaxWidth + wbWidth + 1` should be specified. | **Validated.** The C++ code at iew.cc:605-611 shows `instToCommit()` loops until a free slot is found, with no bound check. The TimeBuffer depth provides an implicit bound in gem5, but hardware needs an explicit formula. The worst case occurs when `MaxWidth` instructions complete in Phase 4 and `MaxAsyncWritebacksPerCycle` async writebacks fire simultaneously, all competing for `wbWidth` writeback slots. | Added `PendingWBQueueDepth` sizing formula blockquote to Section 2.4.3 with formula `PendingWBQueueDepth ≥ MaxWidth + MaxAsyncWritebacksPerCycle` and conservative formula `MaxWidth + wbWidth + 1`. |
+| **DS-C2**: Async writeback port conflict — preferred serialization approach not explicitly stated. | **Validated.** The C++ code at iew.cc:1432 resets `wbNumInst` at the start of each tick, and iew.cc:1140/1375 reset it at other points. Multiple async writebacks firing in the same cycle must be serialized to prevent `wbNumInst` overflow. | Added "Preferred async writeback serialization approach" blockquote to Section 4.6.5, recommending serialization across consecutive cycles as the default approach. |
+| **DS-M4**: PhysRegFile read port bandwidth requirements not quantified for `inst->execute()` decomposition. | **Validated.** The `inst->execute()` Read→Compute→Write decomposition requires `MaxWidth × MaxSrcRegs` total logical read ports for full parallel execution. The spec documented the decomposition but did not quantify the port requirements. | Added PhysRegFile read port bandwidth requirements blockquote to Section 3.10, quantifying `MaxWidth × MaxSrcRegs` total logical read ports and recommending banking strategies. |
+| **GLM-5/Kimi**: `wbNumInst` reset points scattered across four sections — consolidated reference needed. | **Validated.** The three reset points are at iew.cc:1432 (tick start), iew.cc:1140 (executeInsts start), and iew.cc:1375 (executeInsts end after branch mispredict). Each was documented separately in different sections. | Added consolidated `wbNumInst` reset reference table to Section 4.6.1, listing all three reset points with code references and purposes. |
+| **DS-C3**: `INSERT_FLAG_LATENCY` timing path — critical path length not quantified for combinational IEW→Rename feedback; default for ≥2 GHz not documented. | **Validated.** The ROB block spec defines `INSERT_FLAG_LATENCY` (0/1) for the IEW→Rename combinational feedback path. The IEW spec's approach (Rename-driven flags) eliminates this feedback path, reducing the critical path to ~170-180 ps vs. ~220-270 ps for the IEW-driven approach. The >2 GHz threshold in the ROB spec is optimistic for the IEW-driven approach. | Added `INSERT_FLAG_LATENCY` timing parameter note to Section 2.1 with critical path budget table comparing Rename-driven (this spec) vs. IEW-driven (ROB spec) approaches. Added `INSERT_FLAG_LATENCY` parameter to Section 6 (Design Parameters). Recommended >1.5 GHz threshold for `INSERT_FLAG_LATENCY = 1` if IEW-driven approach is used. |
+| **DS-M3**: `iq_insert_ack`/`lsq_insert_ack` behavior when pre-check passes but insertion fails not fully specified — defensive design needs explicit handling. | **Validated.** The C++ code at iew.cc:942-974 guarantees both insertions succeed via pre-check, so NACK after a passing pre-check should never occur. However, hardware implementations using speculative insert with rollback need explicit NACK handling. | Added "Defensive NACK handling" blockquote to Section 2.1, specifying the 5-step defensive protocol: detection, rollback, retry, stall, and fatal alternative. |

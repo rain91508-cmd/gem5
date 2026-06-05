@@ -703,11 +703,18 @@ The function performs the following:
    can be taken). It is also set conservatively to `true` during squash
    recovery (see Section 2.11, step 9).
 
-8. **Timestamp**: `instruction->fetchTick = curTick()` records the cycle at
-   which the instruction was fetched. This is used for latency tracking and
-   statistics.
-
 The resulting `DynInst` carries the fields listed in Section 3.3.
+
+> **Note on `fetchTick` assignment:** The `instruction->fetchTick = curTick()`
+> assignment is **not** part of `buildInst()` itself — it occurs in the fetch
+> loop at [fetch.cc:1282](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1282),
+> after `buildInst()` returns and `numInst` is incremented. In the C++ code,
+> the sequence is: `buildInst()` (lines 1005–1055) → `ppFetch->notify()` →
+> `numInst++` → `instruction->fetchTick = curTick()`. A hardware
+> implementation should set the timestamp in the same cycle as `buildInst()`
+> but should not consider it part of the `buildInst()` function's critical
+> path — it is a statistics-only field (see `fd_inst_fetch_tick` in
+> Section 3.3) and may be omitted if performance monitoring is not required.
 
 > **HW allocation mechanism:** In gem5, `DynInst` objects are dynamically
 > allocated via `new`. A hardware implementation should replace this with a
@@ -1472,14 +1479,14 @@ memcpy(dec_ptr->moreBytesPtr(), fetchBuffer[tid] + blkOffset * instSize, instSiz
 >
 > | Variable | Update Site | Action | C++ Reference |
 > |----------|-------------|--------|---------------|
-> | `pcOffset` | Start of `fetch()` | Initialize from `fetchOffset[tid]` | [fetch.cc:1087](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1087) |
-> | `pcOffset` | `needMoreBytes()` true | `pcOffset += instSize` | [fetch.cc:1222](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1222) |
-> | `pcOffset` | Instruction complete (non-macro) | Reset to 0 | [fetch.cc:1240](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1240) |
-> | `pcOffset` | `newMacro` true | Reset to 0 | [fetch.cc:1264](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1264) |
-> | `pcOffset` | End of `fetch()` | Write back to `fetchOffset[tid]` | [fetch.cc:1394](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1394) |
-> | `blkOffset` | Start of fetch loop iteration | Compute `(fetchAddr - fetchBufferPC[tid]) / instSize` | [fetch.cc:1187](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1187) |
-> | `blkOffset` | `needMoreBytes()` true | `blkOffset += 1` | [fetch.cc:1223](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1223) |
-> | `blkOffset` | `newMacro` true | Recompute from new `fetchAddr` | [fetch.cc:1265](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1265) |
+> | `pcOffset` | Start of `fetch()` | Initialize from `fetchOffset[tid]` | [fetch.cc:1092](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1092) |
+> | `pcOffset` | `needMoreBytes()` true | `pcOffset += instSize` | [fetch.cc:1237](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1237) |
+> | `pcOffset` | Instruction complete (non-macro) | Reset to 0 | [fetch.cc:1254](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1254) |
+> | `pcOffset` | `newMacro` true | Reset to 0 | [fetch.cc:1311](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1311) |
+> | `pcOffset` | End of `fetch()` | Write back to `fetchOffset[tid]` | [fetch.cc:1384](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1384) |
+> | `blkOffset` | Start of fetch loop iteration | Compute `(fetchAddr - fetchBufferPC[tid]) / instSize` | [fetch.cc:1188](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1188) |
+> | `blkOffset` | `needMoreBytes()` true | `blkOffset += 1` | [fetch.cc:1235](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1235) |
+> | `blkOffset` | `newMacro` true | Recompute from new `fetchAddr` | [fetch.cc:1310](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1310) |
 
 ### 2.19 Drain Stall Mechanism
 
@@ -2592,45 +2599,54 @@ after removing the dead `Fetching` state, there are 12 operational states:
               +-------------------+-------------------+     |
               |                   |                   |     |
          +----v----+    +---------v--------+    +-----v-------+
-         | Running  |--->| IcacheWaitResponse|    | Squashing   |
-         +----+----+    +---------+--------+    +-----+-------+
-              |                   |                   |
-              | cache miss        | response          | squash done
-              |                   v                   |
-              |           +-------+----------+        |
-              +---------->|IcacheAccessComplete|       |
-              |           +------------------+        |
-              |                                       |
-              | ITLB request                          |
-              +---->+--------+                         |
-                    |ItlbWait|                         |
-                    +---+----+                         |
-                        |                              |
-              fault     | translated                   |
-              +---------+-------+                      |
-              |                 |                      |
-              v                 v                      |
-      +----------+    +---------+-----------+          |
-      |TrapPending|    | IcacheWaitRetry     |          |
-      +----------+    +---------+-----------+          |
-              ^                 | retry                |
-              |                 v                      |
-              |     +-----------+--------+             |
-              +-----|    Blocked         |<------------+
-                    +--------+----------+              |
-                             |                         |
-                    +--------v--------+                |
-                    |  FtqWait        |                |
-                    +-----------------+                |
-                             |                         |
-                    +--------v--------+                |
-                    |  NoGoodAddr     |                |
-                    +-----------------+                |
-                             |                         |
-                    +--------v--------+                |
-                    | QuiescePending  |                |
-                    +-----------------+                |
+         | Running  |--->| IcacheWaitResponse|    | Squashing   |<-------+
+         +----+----+    +---------+--------+    +-----+-------+        |
+              |                   |                   |                 |
+              | cache miss        | response          | squash done     |
+              |                   v                   |                 |
+              |     +=============================+   |                 |
+              |     |‖IcacheAccessComplete‖(transient)|                 |
+              |     +=============================+   |                 |
+              |                   |                   |                 |
+              | ITLB request      |                   |                 |
+              +---->+--------+    |                   |                 |
+                    |ItlbWait|    |                   |                 |
+                    +---+----+    |                   |                 |
+                        |         |                   |                 |
+              fault     | translated                   |                 |
+              +---------+-------+                      |                 |
+              |                 |                      |                 |
+              v                 v                      |                 |
+      +----------+    +---------+-----------+          |                 |
+      |TrapPending|    | IcacheWaitRetry     |          |                 |
+      +----------+    +---------+-----------+          |                 |
+              ^                 | retry                |                 |
+              |                 v                      |                 |
+              |     +-----------+--------+             |                 |
+              +-----|    Blocked         |<------------+                 |
+                    +--------+----------+              |                 |
+                             |                         |                 |
+                    +--------v--------+                |                 |
+                    |  FtqWait        |                |                 |
+                    +-----------------+                |                 |
+                             |                         |                 |
+                    +--------v--------+   squash       |                 |
+                    |  NoGoodAddr     |----------------+                 |
+                    +-----------------+                                  |
+                             |                                            |
+                    +--------v--------+                                  |
+                    | QuiescePending  |----------------------------------+
+                    +-----------------+    squash
 ```
+
+> **Diagram legend:** States marked with `‖double vertical bars‖` are
+> **transient states** — they resolve to another state within the same cycle
+> (in gem5) or at the next cycle boundary (in the single-phase hardware FSM
+> per FETCH-N1). `IcacheAccessComplete` is the only transient state; it
+> automatically transitions to `Running`. All other states are stable until
+> an explicit condition triggers a transition. The `NoGoodAddr → Squashing`
+> and `QuiescePending → Squashing` transitions occur when a squash arrives
+> from Commit or Decode (see Section 5.2).
 
 **State descriptions:**
 
@@ -4128,3 +4144,96 @@ dedicated bundle ack protocol, which is a hardware-specific addition.
 **Change:** Added note in Section 3.7 after the `bac_resteer_ack`
 protocol documentation clarifying that `resteering[tid]` is a
 hardware-specific addition not present in gem5's C++ code.
+
+### MINOR FETCH-M49: `fetchTick` incorrectly listed as step 8 of `buildInst()`
+
+**Source:** DS review (BUILDINST-1), GLM review (BUILDINST-1, CLARITY-1, CONSIST-1)
+
+**Issue:** Section 2.5 lists "Timestamp: `instruction->fetchTick = curTick()`" as
+step 8 of `buildInst()`, but in the C++ code this assignment occurs at
+[fetch.cc:1282](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1282), **outside**
+`buildInst()` (which ends at [fetch.cc:1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1055)).
+The spec text says "The function performs the following" and includes the
+timestamp, which is misleading — it implies `fetchTick` is set inside
+`buildInst()` when it is actually set in the fetch loop after `buildInst()`
+returns and `numInst` is incremented.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `buildInst()` ends at [fetch.cc:1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1055) with `return instruction;`
+- `instruction->fetchTick = curTick()` is at [fetch.cc:1282](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1282)
+- The sequence in the fetch loop is: `buildInst()` → `ppFetch->notify()` → `numInst++` → `instruction->fetchTick = curTick()`
+
+**Change:** Removed step 8 ("Timestamp") from the `buildInst()` step list in
+Section 2.5. Added a note after the step list clarifying that `fetchTick` is
+assigned in the fetch loop at `fetch.cc:1282`, after `buildInst()` returns,
+not inside the function. The note explains the exact C++ code sequence and
+provides hardware implementation guidance (statistics-only field, may be
+omitted if performance monitoring is not required).
+
+### MINOR FETCH-M50: Incorrect C++ line references in `pcOffset`/`blkOffset` update site summary table
+
+**Source:** GLM review (CLARITY-4)
+
+**Issue:** The `pcOffset`/`blkOffset` update site summary table in Section 2.17
+contains 8 C++ line references that are all incorrect — they do not correspond
+to the actual lines in the current source code where these variables are
+modified.
+
+**Validation:** **VALIDATED.** Cross-checked all 8 references against the
+current C++ source:
+
+| Variable | Update Site | Spec Reference (incorrect) | Actual Line |
+|----------|-------------|---------------------------|-------------|
+| `pcOffset` | Start of `fetch()` | fetch.cc:1087 | fetch.cc:1092 |
+| `pcOffset` | `needMoreBytes()` true | fetch.cc:1222 | fetch.cc:1237 |
+| `pcOffset` | Instruction complete | fetch.cc:1240 | fetch.cc:1254 |
+| `pcOffset` | `newMacro` true | fetch.cc:1264 | fetch.cc:1311 |
+| `pcOffset` | End of `fetch()` | fetch.cc:1394 | fetch.cc:1384 |
+| `blkOffset` | Start of fetch loop | fetch.cc:1187 | fetch.cc:1188 |
+| `blkOffset` | `needMoreBytes()` true | fetch.cc:1223 | fetch.cc:1235 |
+| `blkOffset` | `newMacro` true | fetch.cc:1265 | fetch.cc:1310 |
+
+**Change:** Corrected all 8 line references in the `pcOffset`/`blkOffset`
+update site summary table in Section 2.17 to match the actual C++ source
+code.
+
+### MINOR FETCH-M51: FSM diagram missing `NoGoodAddr → Squashing` transition
+
+**Source:** DS review (FSM-1), GLM review (FSM-1)
+
+**Issue:** The ASCII FSM diagram in Section 5.1 does not show the
+`NoGoodAddr → Squashing` transition explicitly. The transition is documented
+in the transition table (Section 5.2: `NoGoodAddr | Squash arrives | Squashing`)
+but is missing from the visual diagram, which could lead implementers to
+incorrectly assume `NoGoodAddr` can only exit via the path shown in the
+diagram.
+
+**Validation:** **VALIDATED.** The C++ code confirms:
+- `NoGoodAddr` is set at [fetch.cc:605](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L605) when the translated physical address is invalid
+- The only exit from `NoGoodAddr` is via a squash from Commit or Decode, which sets `fetchStatus[tid] = Squashing`
+- The transition table correctly documents this, but the diagram did not
+
+**Change:** Added `NoGoodAddr → Squashing` transition arrow in the FSM
+diagram in Section 5.1. Also added `QuiescePending → Squashing` transition
+arrow (same pattern — squash is the only exit from `QuiescePending` besides
+`wakeFromQuiesce()`).
+
+### MINOR FETCH-M52: FSM diagram lacks visual distinction for transient states
+
+**Source:** DS review (FSM-2), GLM review (FSM-2)
+
+**Issue:** `IcacheAccessComplete` is described as a transient state in the
+text (it resolves to `Running` within the same cycle in gem5, or at the next
+cycle boundary in the single-phase hardware FSM per FETCH-N1), but the FSM
+diagram shows it as a regular box with no visual distinction from stable
+states. This can mislead implementers into treating it as a stable state.
+
+**Validation:** **VALIDATED.** The spec text in Section 5.2 already uses the
+`Running*` notation and provides a thorough explanation, but the diagram
+lacked any visual indicator. The `IcacheAccessComplete` state is unique — it
+is the only transient state in the FSM.
+
+**Change:** Updated the FSM diagram in Section 5.1 to mark
+`IcacheAccessComplete` with `‖double vertical bars‖` and a `(transient)`
+label, visually distinguishing it from stable states. Added a diagram legend
+explaining the transient state notation and referencing FETCH-N1.

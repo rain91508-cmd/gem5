@@ -149,6 +149,22 @@ For each source register in the instruction:
 1. **Flatten** the architectural register ID (resolve ISA-specific aliases such
    as R0-vs-Zero, vector-element sub-registers, etc.). The flattening step
    produces a canonical `RegId` that the RenameMap can look up directly.
+
+   > **Flatten latency classification:** The `flatten()` operation is
+   > ISA-specific and may be either combinational or require a lookup table:
+   > - **Combinational (typical):** For simple alias resolution (e.g., R0 →
+   >   Zero, condition-code mapping), `flatten()` is a few gate levels of
+   >   muxing — well within the rename critical path. This is the common case
+   >   for RISC ISAs (ARM, RISC-V).
+   > - **ROM lookup (rare):** For complex sub-register encoding (e.g., vector
+   >   element indices that require a table to resolve the canonical `RegId`),
+   >   `flatten()` may require a small ROM lookup. This adds ~200–300 ps of
+   >   latency and may require pipelining if it falls on the critical path.
+   >   A hardware implementation should verify the ISA-specific `flatten()`
+   >   complexity and budget accordingly. If ROM lookup is needed, the
+   >   `flatten` step should be moved to the Decode stage (before the
+   >   `decode_to_rename` pipeline register) to avoid impacting the rename
+   >   critical path.
 2. **Lookup** the current physical register mapping via
    `renameMap[tid]->lookup(flatReg)` → `rmap_lookup_req_valid` /
    `rmap_lookup_phys_reg`.
@@ -476,6 +492,16 @@ When an instruction with the `SerializeBefore` flag is encountered:
    eliminated (Section 7.5), the exit condition simplifies to `bc_rob_empty[tid]`
    alone, since combinational readback with write-bypass eliminates the in-flight
    gap.
+
+   > **Signal choice note:** The exit condition uses `bc_rob_empty` (the
+   > backward bus signal from Commit), **not** `rob_is_empty` (the direct
+   > structural ROB signal). These differ: `bc_rob_empty` is a four-way
+   > conjunction that additionally requires all stores to have completed
+   > writeback, while `rob_is_empty` is a simple head==tail check. Using
+   > `rob_is_empty` instead of `bc_rob_empty` would incorrectly exit
+   > `SerializeStall` while stores are still in flight. See Section 3.7.2 for
+   > the full naming clarification table comparing `rob_is_empty`,
+   > `bc_rob_empty`, and `emptyROB[tid]`.
 5. When the stall resolves, the `SerializeBefore` flag is cleared
    (`inst->clearSerializeBefore()`), and the instruction is re-queued at the
    front of the rename input for re-processing. If the `skidBuffer[tid]` is
@@ -573,7 +599,7 @@ FreeList per-class FIFO
     │               └─→ canRename(inst)     (per-instruction: checks each dest
     │                       │                reg class has free entries > 0)
     │                       │
-    │                       └─→ canRenameBundle()  (pre-scan: checks the first
+    │                       └─→ canRenamePreCheck()  (pre-scan: checks the first
     │                               │              instruction in the bundle)
     │                               │
     │                               └─→ rename loop decision
@@ -607,24 +633,18 @@ renameMaps[C].numFreeEntries()`.
 > **Same-cycle allocation accounting:** When multiple instructions are renamed
 > in the same cycle, the per-instruction `canRename()` check inside the rename
 > loop must account for FreeList registers already consumed by earlier
-> instructions in the same cycle. The mechanism is:
->
-> - **RenameMap bypass write buffer (Section 2.10):** Each same-cycle rename
->   allocation decrements the effective `rmap_free_entries[C]` count. The
->   bypass write buffer tracks which register classes have been allocated,
->   and the `canRename()` check for subsequent instructions reads the
->   adjusted count.
-> - **FreeList per-cycle allocation counter:** The FreeList maintains a
->   per-class counter `fl_alloc_count_this_cycle[C]` that tracks the number
->   of registers allocated in the current cycle. This counter is subtracted
->   from `rmap_free_entries[C]` when evaluating `canRename()` for subsequent
->   instructions. The counter is reset to zero at the start of each cycle.
->
-> Without this accounting, a bundle of instructions could collectively
-> request more FreeList registers than are available, causing the later
-> instructions to fail at allocation time (after `canRename()` passed).
-> The accounting ensures that `canRename()` returns false for an instruction
-> whose register class has been exhausted by earlier same-cycle allocations.
+> instructions in the same cycle. The **RenameMap bypass write buffer**
+> (Section 2.10) handles this accounting: each same-cycle rename allocation
+> decrements the effective `rmap_free_entries[C]` count, and the `canRename()`
+> check for subsequent instructions reads the adjusted count. The bypass write
+> buffer is already required for intra-bundle dependency handling (Section
+> 2.10), so no separate FreeList per-cycle allocation counter is needed — the
+> same mechanism serves both purposes. Without this accounting, a bundle of
+> instructions could collectively request more FreeList registers than are
+> available, causing the later instructions to fail at allocation time (after
+> `canRename()` passed). The accounting ensures that `canRename()` returns
+> false for an instruction whose register class has been exhausted by earlier
+> same-cycle allocations.
 
 > **MiscRegClass handling:** MiscRegClass does not consume FreeList entries
 > (Section 2.2.2: identity mapping returns `{physReg, physReg}`). The
@@ -636,40 +656,42 @@ renameMaps[C].numFreeEntries()`.
 > destinations, the check passes trivially because the FreeList is never empty
 > for this class.
 
-**canRenameBundle() (pre-scan before rename loop):**
+**canRenamePreCheck() (pre-scan before rename loop):**
 
-Before entering the per-instruction rename loop, `canRenameBundle()` evaluates
+Before entering the per-instruction rename loop, `canRenamePreCheck()` evaluates
 `canRename()` for the first instruction in the bundle. If it returns false,
 the entire rename loop is skipped and `blockThisCycle` is set. This avoids
 wasting rename bandwidth on a cycle where no instructions can make progress.
 See Section 4.1 Phase 2 step 1a for the timing.
 
-> **Naming clarification:** `canRenameBundle()` checks only the **first
-> instruction** in the bundle, not the entire bundle. This matches gem5's
-> behavior at [rename.cc:639-645](file:///home/cp/gem5/src/cpu/o3/rename.cc#L639-L645),
+> **Naming clarification:** `canRenamePreCheck()` (previously called
+> `canRenamePreCheck()`) checks only the **first instruction** in the bundle,
+> not the entire bundle. This matches gem5's behavior at
+> [rename.cc:639-645](file:///home/cp/gem5/src/cpu/o3/rename.cc#L639-L645),
 > where the pre-scan is a quick check before entering the rename loop. The
-> name "Bundle" refers to the context (called before processing the bundle),
-> not the scope (does not scan the entire bundle). Other block specs (FreeList
-> Section 2.2, RenameMap Section 2.7) may describe a full-bundle pre-scan that
-> sums per-class destination counts across all instructions — this is a
-> different, more conservative check. The Rename block spec's version is the
-> authoritative definition for Rename's behavior.
+> name "PreCheck" reflects the actual behavior (a pre-scan of the first
+> instruction), avoiding the implication that the entire bundle is checked.
+> Other block specs (FreeList Section 2.2, RenameMap Section 2.7) may
+> describe a full-bundle pre-scan that sums per-class destination counts
+> across all instructions — this is a different, more conservative check.
+> The Rename block spec's version is the authoritative definition for
+> Rename's behavior.
 
-> **Trade-off note:** `canRenameBundle()` only checks the first instruction.
+> **Trade-off note:** `canRenamePreCheck()` only checks the first instruction.
 > If the first instruction passes but a later instruction in the same bundle
 > fails per-instruction `canRename()`, the rename loop will process the earlier
 > instructions (which are committed to the pipeline — see "Partial rename
 > handling" below) and then set `blockThisCycle` on the failing instruction.
-> This means `blockThisCycle` can be set even when `canRenameBundle()` passed.
+> This means `blockThisCycle` can be set even when `canRenamePreCheck()` passed.
 > The pre-scan optimization saves a full rename loop iteration when the first
 > instruction is register-starved, at the cost of potentially processing one
 > or more instructions before blocking. This trade-off is favorable because
 > partial rename progress is still forward progress — the successfully renamed
 > instructions advance through the pipeline.
 
-**canRenameBundle failure behavior:**
+**canRenamePreCheck failure behavior:**
 
-When `canRenameBundle()` returns false for the first instruction:
+When `canRenamePreCheck()` returns false for the first instruction:
 
 - `blockThisCycle = true`
 - `rmap_can_rename_result = false`
@@ -685,12 +707,12 @@ check `fl_alloc_empty` per register class directly (bypassing
 `rmap_free_entries`), or maintain a `rmap_free_entries[]` register array that
 shadows the FreeList counts (updated on each allocation and free). The
 `fl_alloc_empty` path is simpler (single-bit flags) but provides less
-information for the `canRenameBundle()` pre-scan; the `rmap_free_entries`
+information for the `canRenamePreCheck()` pre-scan; the `rmap_free_entries`
 path provides exact counts, enabling the pre-scan to determine how many
 instructions can be renamed before blocking.
 
 **Partial rename handling (per-instruction `canRename()` failure inside the
-rename loop):** When `canRenameBundle()` passes for the first instruction but
+rename loop):** When `canRenamePreCheck()` passes for the first instruction but
 a later instruction in the same cycle fails the per-instruction `canRename()`
 check, the earlier instructions that were already renamed in this cycle **are
 committed** — they have already been written to the `rename_to_iew` pipeline
@@ -1237,6 +1259,17 @@ drain (it resumes as soon as the ROB walk completes).
 **Buffer depth:** `ROBSize × MaxDestRegs` worst case; typically sized to
 `ROBSize × 2`.
 
+> **FIFO implementation recommendation:** The `freeingInProgress` buffer should
+> be implemented as a **circular FIFO with head and tail pointers** (not a
+> shift register). Rationale: (a) the buffer depth is typically 256–1024
+> entries, making a shift-register design area-prohibitive; (b) a circular
+> FIFO requires only two pointers (`head`, `tail`) plus a count register,
+> which is area-efficient and supports O(1) push/pop; (c) the concurrent
+> push (Rename during walk) and pop (Commit during drain) access pattern
+> maps naturally to a dual-port circular buffer. The pointer arithmetic adds
+> ~1 gate level of latency compared to a shift register, which is negligible
+> relative to the ROB walk's multi-cycle duration.
+
 > **Recommended depth for checkpoint-based recovery:** When checkpoint-based
 > recovery is enabled (Section 2.11), the buffer only needs to hold the gap
 > walk's squashed registers, bounded by `SquashCheckpointInterval × 2`. The
@@ -1454,7 +1487,7 @@ reset(tid):
     freeEntries[tid] ← {0, 0, 0, 0}
     emptyROB[tid] ← false
     stalls[tid].iew ← false
-    stalls[tid].commit ← false
+    // stalls[tid].commit is dead code — omitted in hardware (see Section 2.13)
     serializeInst[tid] ← null
     serializeOnNextInst[tid] ← false
     freeingInProgress[tid].clear()
@@ -1541,7 +1574,7 @@ referenced sections. A hardware implementation must handle each case correctly.
 | Edge Case | Section | Description | HW Path Impact |
 |-----------|---------|-------------|----------------|
 | `serializeOnNextInst` | 2.7.2, 7.4 | When a `SerializeAfter` instruction is the last in a rename batch, there is no "next instruction" to mark. gem5 uses a per-thread flag; the HW deviation (`bc_serialize_after_active`) eliminates this flag entirely. | Eliminated by `bc_serialize_after_active` |
-| Partial rename commit | 2.8 | When `canRenameBundle()` passes but a later instruction fails per-instruction `canRename()`, earlier instructions are already committed to the pipeline. No rollback is performed. | Must handle — same as gem5 |
+| Partial rename commit | 2.8 | When `canRenamePreCheck()` passes but a later instruction fails per-instruction `canRename()`, earlier instructions are already committed to the pipeline. No rollback is performed. | Must handle — same as gem5 |
 | SerializeStall + squash | 2.16, 5.3.6 | If a squash occurs while in `SerializeStall`, the `resumeSerialize` flag preserves the serialization intent. If the held serializing instruction itself is squashed, the flag is cleared. | Must handle — same as gem5 |
 | SerializeStall + skid buffer | 5.3.4 | Skid buffer is typically empty during `SerializeStall` (Decode is blocked). Exception: instructions arriving during a squash walk may accumulate. | Must handle — same as gem5 |
 | Squash walk + Decode | 3.7.5 | Instructions from Decode accumulate in the skid buffer during the squash walk. They are drained after the walk completes. | Must handle — same as gem5 |
@@ -1699,13 +1732,23 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 | `bc_iew_block[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | IEW is blocking (internal resources full) | `TimeStruct.iewBlock` |
 | `bc_iew_unblock[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | IEW unblocked (resources available) | `TimeStruct.iewUnblock` |
 | `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) | IEW → Rename | Combinational | Available IQ entries | `IewComm.freeIQEntries` |
-| `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Number dispatched **from IQ** this cycle (i.e., issued from IQ to execution units, not dispatched from Rename to IQ) | `IewComm.dispatched` |
+| `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Number dispatched from IQ this cycle | `IewComm.dispatched` |
 | `bc_used_iq[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | IQ was used this cycle (re-read free entries) | `IewComm.usedIQ` |
 | `bc_free_lq_entries[MaxThreads]` | log2(LQSize+1) | IEW → Rename | Combinational | Available LQ entries | `IewComm.freeLQEntries` |
 | `bc_free_sq_entries[MaxThreads]` | log2(SQSize+1) | IEW → Rename | Combinational | Available SQ entries | `IewComm.freeSQEntries` |
 | `bc_used_lsq[MaxThreads]` | MaxThreads | IEW → Rename | Combinational | LSQ was used this cycle (re-read free entries) | `IewComm.usedLSQ` |
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Entries dispatched to LQ this cycle | `IewComm.dispatchedToLQ` |
 | `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | IEW → Rename | Combinational | Entries dispatched to SQ this cycle | `IewComm.dispatchedToSQ` |
+
+> **`bc_iq_dispatched` semantics clarification:** This signal counts
+> instructions dispatched **from IQ to execution units** (i.e., issued from
+> the IQ for execution), **not** instructions dispatched from Rename to IQ.
+> The distinction is critical: Rename dispatches instructions to IQ via the
+> `rename_to_iew` interface, while `bc_iq_dispatched` reports how many of
+> those instructions the IQ subsequently issued to the execution units. The
+> `instsInProgress` shadow counter (Section 2.15) bridges the gap between
+> these two events.
+
 > **HW design note:** `bc_iew_block` / `bc_iew_unblock` are point-to-point
 > signals from IEW to Rename. Use dedicated wires, not the shared backward bus.
 >
@@ -1804,7 +1847,7 @@ RenameMap interface is vectorized accordingly:
 | `rmap_set_arch_reg[SquashWidth × MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register |
 | `rmap_set_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to map to |
 | `rmap_set_thread` | `log2(MaxThreads)` | Thread ID for the set operation (selects which per-thread rename map to update during squash recovery) |
-| `rmap_ckpt_save_valid` | 1 | Request checkpoint save. Asserted for one cycle. The save begins in the same cycle and completes after `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles. Rename is **not** stalled during save. |
+| `rmap_ckpt_save_valid` | 1 | Request checkpoint save. Asserted for one cycle. The save begins in the same cycle and completes after `ceil(NumRegClasses_renameable × NumArchRegs / CkptSaveWidth)` cycles. Rename is **not** stalled during save. **Timing relative to rename loop:** `rmap_ckpt_save_valid` is asserted in the same cycle as the trigger instruction's `renameSrcRegs()` but **before** its `renameDestRegs()` — the checkpoint captures the architectural state before the trigger instruction's destination registers are renamed (see Section 2.11). |
 | `rmap_ckpt_id` | `log2(NumCheckpoints)` | Checkpoint slot ID for save/restore. Must be stable while `rmap_ckpt_save_valid` or `rmap_ckpt_restore_valid` is asserted. |
 | `rmap_ckpt_restore_valid` | 1 | Request checkpoint restore. Asserted for one cycle. Rename is stalled until `rmap_ckpt_restore_done` is asserted. The restore completes after `ceil(NumRegClasses_renameable × NumArchRegs / CkptRestoreWidth)` cycles. |
 | `rmap_ckpt_restore_id` | `log2(NumCheckpoints)` | Checkpoint slot ID to restore from. Must be stable while `rmap_ckpt_restore_valid` is asserted. |
@@ -1842,7 +1885,7 @@ RenameMap interface is vectorized accordingly:
 | `rmap_lookup_resp_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Lookup result valid per slot |
 | `rmap_lookup_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | Current physical register mapping |
 | `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set mapping acknowledged per slot |
-| `rmap_can_rename_result` | 1 | True if sufficient free physical registers exist for all dest register classes. Pre-computed by the RenameMap as a NOR reduction of `fl_alloc_empty[C]` for each required class. Evaluated by `canRenameBundle()` before the rename loop. |
+| `rmap_can_rename_result` | 1 | True if sufficient free physical registers exist for all dest register classes. Pre-computed by the RenameMap as a NOR reduction of `fl_alloc_empty[C]` for each required class. Evaluated by `canRenamePreCheck()` before the rename loop. |
 | `rmap_free_entries[NumRegClasses]` | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count (derived from FreeList `fl_alloc_empty` per class) |
 | `rmap_ckpt_save_done` | 1 | Checkpoint save completed. Asserted for one cycle on the final cycle of the multi-cycle save operation. Rename may request a new checkpoint save in the next cycle after this signal is asserted. |
 | `rmap_ckpt_restore_done` | 1 | Checkpoint restore completed. Asserted for one cycle on the final cycle of the multi-cycle restore operation. Rename uses this to begin the ROB gap walk. Rename remains stalled until the gap walk completes. |
@@ -1865,7 +1908,7 @@ RenameMap interface is vectorized accordingly:
 
 #### 3.3.3 canRename Implementation Detail
 
-The **authoritative** definition of the `canRename()` / `canRenameBundle()` check
+The **authoritative** definition of the `canRename()` / `canRenamePreCheck()` check
 and the `fl_alloc_empty` → `rmap_free_entries` → `rmap_can_rename_result`
 signaling chain is in Section 2.8. The signal definitions in Section 3.3.2
 (`rmap_can_rename_result`, `rmap_free_entries[]`) and Section 3.4.2
@@ -1916,7 +1959,7 @@ for all destination registers across all instructions renamed in a cycle:
 |--------|-------|-------------|
 | `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if the class is empty. |
 | `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
-| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()` / `canRenameBundle()`. |
+| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()` / `canRenamePreCheck()`. |
 
 > **FreeList allocation timing clarification:** The FreeList allocation is
 > combinational (0-cycle latency): when `fl_alloc_req_valid[i,d]` is asserted,
@@ -2017,11 +2060,24 @@ RenameMap block spec (Section 3.2.3) and FreeList block spec (Section 3.2):
 | `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Per-slot valid for writing a phys reg into `freeingInProgress`. Only asserted for entries where `new_phys_reg != prev_phys_reg`. |
 | `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register ID to push per slot |
 | `cmt_fip_write_thread` | `ThreadIdWidth` | Thread ID identifying which thread's buffer receives this batch |
+| `cmt_fip_full` | 1 | FIP buffer is full — back-pressure signal from Commit. When asserted, the ROB walk must stall until Commit drains entries. |
 
 **Drain ownership:** Commit drains the buffer when `squash_in_progress[tid]`
 transitions from true to false. Rename populates the buffer during the squash
 walk but does **not** drain it. See the FreeList block spec (Section 2.5) for
 the three-phase protocol and Section 7.3 of this spec for the gem5 deviation.
+
+**Back-pressure during ROB walk:** If the FIP buffer is full (`cmt_fip_full`
+asserted), the ROB walk must stall until Commit drains entries. The walk logic
+must check `cmt_fip_full` before asserting `cmt_fip_write_valid` — if full,
+the current walk cycle's entries are held in a staging buffer and the walk does
+not advance to the next ROB entry. This back-pressure is implicit in the
+streaming drain design: the FIP buffer depth bounds the maximum number of
+squashed physical registers that can be buffered before the walk must pause.
+With the minimum drain bandwidth guarantee (`FreeInProgressDrainWidth`, Section
+6), the stall duration is bounded to
+`ceil(FreeInProgressBufDepth / FreeInProgressDrainWidth)` cycles after the
+buffer becomes full.
 
 > **Cross-reference — signal name mapping to FreeList and Commit specs:**
 > The `cmt_fip_write_*` signals defined here correspond to signals in other
@@ -2134,7 +2190,7 @@ Vectorized to `InsertWidth` slots (= `min(MaxWidth, RenameWidth)`):
 
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
-| `rob_insert_ack[InsertWidth]` | `InsertWidth` | Combinational | Per-instruction insertion acknowledged |
+| `rob_insert_ack[InsertWidth]` | `InsertWidth` | Combinational | Per-instruction insertion acknowledged. Deasserted when the ROB has no free entry for that slot. In this case, Rename must treat the deassertion as a structural hazard: the instruction remains at the front of the rename queue, `blockThisCycle` is set, and Rename enters `Blocked` state. This ensures the ROB insert interface is treated consistently with other structural hazards (ROB/IQ/LQ/SQ capacity checks in Section 2.6). |
 | `rob_free_entries` | `log2(ROBSize+1)` | Combinational | Number of free ROB entries |
 | `rob_is_full` | 1 | Combinational | ROB is full |
 | `rob_is_empty` | 1 | Combinational | ROB is empty (direct structural check from the ROB instance) |
@@ -2380,7 +2436,7 @@ Cycle N+1: Rename reads fromDecode, processes in tick():
   ║         ROB insertions, Scoreboard/RenameMap updates                ║
   ║                                                                      ║
   ║  1. rename(tid) for each active thread:                              ║
-  ║     a. canRenameBundle() check (pre-scan capacity)                   ║
+  ║     a. canRenamePreCheck() check (pre-scan capacity)                   ║
   ║     b. Structural hazard check using Phase 1 counts                  ║
   ║     c. Per-instruction rename loop:                                  ║
   ║        - renameSrcRegs(): RenameMap lookup + Scoreboard query        ║
@@ -2542,7 +2598,7 @@ When Rename blocks:
 
 | State | Description | Entry Condition | Exit Condition |
 |-------|-------------|-----------------|----------------|
-| **Running** | Actively renaming instructions from `insts[tid]` | Default after squash recovery; transition from Idle when instructions arrive | Stall detected → Blocked; `SerializeBefore` → SerializeStall; `canRenameBundle()` failure → Blocked (immediate, without entering rename loop — see Section 2.8); **no instructions available → Idle** (implicit — `renameInsts()` returns early when both `insts[tid]` and `skidBuffer[tid]` are empty; not a latched state change) |
+| **Running** | Actively renaming instructions from `insts[tid]` | Default after squash recovery; transition from Idle when instructions arrive | Stall detected → Blocked; `SerializeBefore` → SerializeStall; `canRenamePreCheck()` failure → Blocked (immediate, without entering rename loop — see Section 2.8); **no instructions available → Idle** (implicit — `renameInsts()` returns early when both `insts[tid]` and `skidBuffer[tid]` are empty; not a latched state change) |
 | **Idle** | No instructions to rename (both `insts[tid]` and `skidBuffer[tid]` are empty). Distinct from the stage-level `Inactive` status: a thread in `Idle` is ready to process instructions but has none available; the stage is `Inactive` only when **all** threads are idle and none are unblocking. | No instructions in `insts[tid]` or `skidBuffer[tid]` | Instructions arrive from Decode |
 | **Blocked** | Structural hazard — waiting for downstream resources | `checkStall()` returns true (IEW blocked, ROB/IQ/LQ/SQ full) | Stall conditions clear → Unblocking |
 | **Unblocking** | Draining skid buffer after block resolved | Transition from Blocked when stall clears | Skid buffer empty → Running |
@@ -2596,7 +2652,7 @@ Triggered by `checkStall(tid)`:
 - `calcFreeLQEntries(tid) ≤ 0 && calcFreeSQEntries(tid) ≤ 0`
 
 Additional blocking conditions outside `checkStall()`:
-- `canRename()` / `canRenameBundle()` failure (no free physical registers — see Section 2.8)
+- `canRename()` / `canRenamePreCheck()` failure (no free physical registers — see Section 2.8)
 - `SerializeBefore` instruction encountered (enters `SerializeStall` — see Section 5.3.4)
 - Checkpoint save bandwidth contention: when a branch instruction requires a checkpoint save but the previous save has not yet completed (`rmap_ckpt_save_done` not asserted), Rename must stall until the save completes. This is a structural hazard on the checkpoint save port (see Section 2.11 "Checkpoint save stall risk"). With the recommended `SkipUnconditional` policy, this stall is rare but not eliminated.
 
@@ -2724,6 +2780,7 @@ After ROB walk completes:
 | Parameter | Type | Description | Typical Value | Where Used |
 |-----------|------|-------------|---------------|------------|
 | `MaxWidth` | int | Maximum rename width (instructions per cycle) | 4–8 | `renameWidth`, `toIEWIndex` bound, `dr_insts[]`, `ri_insts[]` |
+| `decodeWidth` | int | Decode stage throughput (instructions per cycle). Typically equal to `MaxWidth`, but may be smaller in designs where Decode throughput is intentionally limited. The skid buffer depth scales with `decodeWidth`, not `MaxWidth` (see `skidBufferMax`). | `MaxWidth` | `skidBufferMax` computation |
 | `MaxThreads` | int | Number of hardware threads | 1–4 | Per-thread state arrays |
 | `MaxSrcRegs` | int | Maximum source registers per instruction | 4–8 | `ri_inst_phys_src_reg[]`, `ri_inst_src_ready[]` |
 | `MaxDestRegs` | int | Maximum destination registers per instruction | 2–4 | `ri_inst_phys_dest_reg[]`, `ri_inst_prev_phys_reg[]`, `rob_insert_inst` arrays |
@@ -2981,6 +3038,10 @@ procedure checkStall(tid):
         return true
     else if renameStatus[tid] == SerializeStall
             and (!emptyROB[tid] or instsInProgress[tid]):
+        // [HW deviation: When instsInProgress is eliminated (Section 7.5),
+        //  the condition simplifies to: !bc_rob_empty[tid]
+        //  Combinational readback with write-bypass eliminates the in-flight
+        //  gap, so instsInProgress[tid] is always 0 effectively.]
         return true
     return false
 
@@ -2988,7 +3049,7 @@ procedure renameInsts(tid):
     insts_available = count of instructions to process (from skidBuffer if Unblocking, else insts)
     if insts_available == 0: return
 
-    // canRenameBundle() pre-scan: check first instruction's register availability
+    // canRenamePreCheck() pre-scan: check first instruction's register availability
     // before entering the rename loop. If the first instruction cannot be renamed,
     // skip the entire loop and block immediately (see Section 2.8).
     if insts_available > 0 and !rmap_can_rename_result:
@@ -3011,6 +3072,8 @@ procedure renameInsts(tid):
     // SerializeOnNextInst handling (gem5 path)
     if serializeOnNextInst[tid]:          // [gem5-only] HW deviation: bc_serialize_after_active eliminates this
         if emptyROB[tid] and instsInProgress[tid] == 0:
+            // [HW deviation: When instsInProgress is eliminated (Section 7.5),
+            //  the condition simplifies to: if bc_rob_empty[tid]: ...]
             serializeOnNextInst[tid] = false
         else if queue not empty:
             queue.front().setSerializeBefore()
@@ -3179,6 +3242,7 @@ subordinate structures (RenameMap, FreeList, Scoreboard). Estimates assume
 | RenameMap checkpoint SRAM | 8 × 7 × 64 | 9 | 32 K | Per checkpoint |
 | FreeList per-class FIFO | 7 × 256 | 9 | 16 K | Allocation pool (renameable classes) |
 | FreeList checkpoint | 8 × 7 | 27 | 1.5 K | Per-checkpoint head/tail/count |
+| Bypass write buffer (per class) | 7 × (8 × 2) | 18 | 2 K | `MaxWidth × MaxDestRegs` entries × `{archReg(9) + newPhysReg(9)}` per class. Total: 7 × 16 × 18 = 2,016 bits ≈ 252 bytes. Modest area but active every cycle. |
 
 **Total memory across Rename + RenameMap + FreeList + Scoreboard (rough):** ~70–80 KB.
 
@@ -3189,7 +3253,7 @@ subordinate structures (RenameMap, FreeList, Scoreboard). Estimates assume
 | `checkSignalsAndUpdate` priority chain | 200–400 | 7-way if/else-if per thread × MaxThreads |
 | `renameSrcRegs` chain (per src reg) | 200–400 | `flatten → lookup → scoreboard → ready flag` |
 | `renameDestRegs` chain (per dest reg) | 300–500 | `flatten → rename → unset` |
-| `canRenameBundle` pre-scan | 100–200 | NOR reduction of `fl_alloc_empty[]` |
+| `canRenamePreCheck` pre-scan | 100–200 | NOR reduction of `fl_alloc_empty[]` |
 | `handleMiscRegWaW` | 50–100 | Per-dest misc check |
 | Bypass write buffer CAM (HW deviation) | N × `MaxWidth × MaxDestRegs` × 100 | N per-class partitions |
 | Scoreboard unset/query bypass | 100–200 | Same-cycle visibility for intra-bundle deps |
@@ -3208,6 +3272,19 @@ subordinate structures (RenameMap, FreeList, Scoreboard). Estimates assume
 > instruction mix at runtime. A hardware implementation may further reduce
 > port count by time-multiplexing Scoreboard queries across half-cycles or
 > using a register caching structure for frequently accessed readiness bits.
+>
+> **Scoreboard write port quantification:** With `MaxWidth = 8` and
+> `MaxDestRegs = 2`, the Scoreboard requires `8 × 2 = 16` write ports for
+> unset operations per register class (marking newly allocated physical
+> registers as not-ready). Combined with the 32 read ports for queries, the
+> total port count is 48 per class — exceeding even aggressive multi-port SRAM
+> limits. The same banking and time-multiplexing strategies that reduce read
+> port pressure apply to write ports: per-class banking reduces effective
+> per-class write ports to ~4–8 (2 destinations per instruction, ~2–4
+> instructions per class per cycle), and the unset operations can be
+> time-multiplexed into the second half-cycle (after the rename loop completes
+> in the first half). A hardware implementation should apply the same port
+> reduction strategy to both read and write ports.
 
 ### 9.1.3 Critical Path Estimates
 

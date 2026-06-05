@@ -475,7 +475,7 @@ if (hist->inst->size()) {
     return_addr->set(hist->pc + hist->inst->size());
 }
 ```
-This override replaces the `buildRetPC` result with `pc + inst->size()`, which is always correct regardless of ISA. In hardware, the `instSize` field stored in PredictorHistory (Section 2.2) provides this value. **HW recommendation:** For simplicity and correctness across all ISAs, the hardware implementation should always compute the return address as `pc + instSize` rather than implementing the ISA-specific `buildRetPC` logic. The `instSize` field is already stored in the PredictorHistory entry and in the BTB entry (Section 3.2), making this computation straightforward.
+This override replaces the `buildRetPC` result with `pc + inst->size()`, which is always correct regardless of ISA. In hardware, the `instSize` field stored in PredictorHistory (Section 2.2) provides this value. **HW Implementation Rule:** The hardware implementation **must** compute the return address as `pc + instSize`. Do **not** implement the ISA-specific `buildRetPC()` virtual method dispatch — it is not synthesizable. The `instSize` value is available from two sources: (1) the `instSize` field stored in the PredictorHistory entry (Section 2.2), and (2) the `bpu_btb_lookup_inst_size` signal from the BTB entry (Section 3.2). For fixed-width ISAs, `instSize` is a compile-time constant and the computation reduces to `pc + constant`. For variable-width ISAs, the per-instruction size stored in the BTB/PredictorHistory is used. This rule supersedes all ISA-specific `buildRetPC()` implementations.
 
 ---
 
@@ -1152,7 +1152,7 @@ Checkpoint SRAM (per sub-predictor, per thread):
 
 **Full/empty detection** uses either a wrap bit on each pointer or a dedicated count register. The count register approach is recommended: `count == 0` → empty, `count == N` → full.
 
-**Multi-threaded SRAM sharing:** When `numThreads > 1`, the per-thread history circular buffers may be implemented as either (1) **static partitioning** — each thread gets `N/numThreads` dedicated entries in a shared SRAM, with per-thread head/tail pointers, or (2) **dynamic sharing** — a single circular buffer shared across all threads with thread-ID tags on each entry. Static partitioning guarantees per-thread capacity but wastes entries when one thread is idle. Dynamic sharing maximizes utilization but requires thread-ID comparison during squash/update walks. The recommended approach is static partitioning for simplicity and deterministic per-thread capacity guarantees.
+**Multi-threaded SRAM sharing:** When `numThreads > 1`, the per-thread history circular buffers may be implemented as either (1) **static partitioning** — each thread gets `N/numThreads` dedicated entries in a shared SRAM, with per-thread head/tail pointers, or (2) **dynamic sharing** — a single circular buffer shared across all threads with thread-ID tags on each entry. Static partitioning guarantees per-thread capacity but wastes entries when one thread is idle. Dynamic sharing maximizes utilization but requires thread-ID comparison during squash/update walks. The recommended approach is static partitioning for simplicity and deterministic per-thread capacity guarantees. **Partition sizing formula (static partitioning):** `entries_per_thread = ⌈MaxBPUHistoryDepth / numThreads⌉`. The total SRAM depth is `entries_per_thread × numThreads` (which may be slightly larger than `MaxBPUHistoryDepth` due to rounding). Each thread's head/tail pointers and count register operate independently within its partition. The `HistPtrWidth` is computed from the total SRAM depth: `HistPtrWidth = log2(entries_per_thread × numThreads + 1)`.
 
 #### 5.2.2 Checkpoint Allocation and Deallocation
 
@@ -1190,6 +1190,17 @@ The checkpoint operation must be **atomic** with respect to the sub-predictor hi
 **Atomicity requirement:** All three sub-predictor checkpoints (condHistIdx, indHistIdx, rasHistIdx) must be captured in the same cycle. This is feasible because each sub-predictor's checkpoint is an independent write to its own SRAM. The checkpoint SRAMs operate as independent register files with parallel write ports. Note: the checkpoint captures only the **derived** state (history registers, table indices), not the full counter table. Counter tables are updated only at commit via `cPred->update()`; they do not require checkpoint/restore.
 
 **Circular buffer SRAM port requirements:** The per-thread history circular buffer must support concurrent access from three operations that may overlap in hardware: (1) **predict** writes a new entry at `hist_tail_ptr` (1 write port), (2) **commit** reads and deallocates entries from `hist_head_ptr` (1 read + 1 write port for pointer update), and (3) **squash** reads entries from `hist_tail_ptr - 1` backward (1 read port). In the C++ code, these operations are sequential within a single thread ([bpred_unit.cc](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc)), but in hardware they may arrive in the same cycle from different pipeline stages. A minimum of **2 read ports + 1 write port** (or 1 read-write port + 1 read port) is recommended for the history circular buffer SRAM to support simultaneous predict (write) and commit (read) operations. Squash and commit do not overlap for the same thread (squash removes entries from the front, commit from the back), so they can share a read port. Alternatively, a single-ported SRAM can be used with arbitration, accepting that one operation per cycle is deferred when contention occurs — this is acceptable since predict is the only critical-path operation. **Arbitration priority:** When predict and commit contend for the same SRAM port, predict (critical path) takes priority over commit (non-critical path).
+
+**Arbitration protocol (single-ported SRAM):** When using a single-ported SRAM with arbitration, the following cycle-by-cycle protocol applies:
+
+| Cycle | Predict Request | Commit Request | Winner | Action |
+|-------|----------------|----------------|--------|--------|
+| N | Valid | Valid | Predict | Predict writes at `tail_ptr`; commit deferred to cycle N+1 |
+| N | Valid | Not valid | Predict | Predict writes at `tail_ptr` |
+| N | Not valid | Valid | Commit | Commit reads from `head_ptr` |
+| N | Not valid | Not valid | Neither | SRAM idle |
+
+When commit is deferred, the committed entry's checkpoint indices are buffered in a single-entry commit buffer register. On the next cycle, the buffered commit proceeds if predict does not contend. If predict contends again, the commit buffer holds the deferred entry (only one entry can be buffered; if a second commit arrives while the buffer is occupied, the commit pipeline must stall until the buffer drains). This one-entry buffering is sufficient because commit processes entries sequentially from the back of the queue, and the commit bandwidth is typically much lower than the prediction bandwidth.
 
 #### 5.2.4 Rollback Mechanism (Squash Without Pointer Traversal)
 
@@ -1252,6 +1263,8 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `conditionalBranchPred` | `params.conditionalBranchPred` | `ConditionalPredictor*` | Conditional predictor instance (e.g., TAGE, gshare, bimodal). |
 | `indirectBranchPred` | `params.indirectBranchPred` | `IndirectPredictor*` | Indirect predictor instance. **Optional sub-predictor:** May be `nullptr` if indirect prediction is not supported. When absent, the C++ code gates all `iPred` calls with `if (iPred)` checks ([bpred_unit.cc:254](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L254), [bpred_unit.cc:384](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L384), [bpred_unit.cc:447](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L447), [bpred_unit.cc:531](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L531)). In hardware, absence of the indirect predictor eliminates the `indHistIdx` field from PredictorHistory, the indirect predictor checkpoint SRAM, and all `iPred`-related interface signals. The `bpu_btb_lookup_is_call`/`is_return` signals and RAS still function independently. |
 | `CondHistCheckpointWidth` | (derived) | `unsigned` | Bit width of the conditional predictor checkpoint storage per history entry. Determined by the conditional predictor configuration. **Derivation formula:** `CondHistCheckpointWidth = GHR_width + local_history_index_width + path_history_width + Σ(tagged_table_index_widths)`, where: `GHR_width = log2(globalPredictorSize)` for gshare/TAGE, `local_history_index_width = log2(localHistoryTableSize)` for local predictors, `path_history_width` = path history register width, `tagged_table_index_widths = Σ(log2(numSets_i) + tagBits_i)` for TAGE-style tagged components. This parameter sizes the conditional predictor checkpoint SRAM and determines the per-entry storage cost in the circular buffer (Section 5.2.1). Typical values: gshare (GHR=20): ~20 bits; TAGE-8 (maxHist=400): ~500 bits; TAGE-SC-L (maxHist=1000): ~1200 bits; perceptron (maxHist=40): ~40 bits. **Worked example (TAGE-8 with `maxHist=400`, `numSets=256`, `tagBits=12`):** `GHR_width = 400`, `path_history_width = 32`, `Σ(tagged_table_index_widths) = 8 × (log2(256) + 12) = 8 × 20 = 160`. Total: `CondHistCheckpointWidth = 400 + 32 + 160 = 592 bits`. |
+
+**Dead code note — `indirectMispredicted` statistic:** The C++ `BPredUnitStats` struct declares `statistics::Scalar indirectMispredicted` at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479), but this counter is **never incremented** anywhere in the BPU code. It is dead code in gem5 and must **not** be implemented as a hardware performance counter. The `bpu_perf_mispredicts` signal (Section 3.5.1) covers the general misprediction count; per-predictor-type misprediction attribution (direction vs. target vs. BTB-miss) is available via the `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)), which are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
 
 ---
 
@@ -1885,3 +1898,35 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:320-322](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L320-L322) calls `cPred->updateHistories()` unconditionally. The `speculativeHistUpdate` parameter is checked inside the conditional predictor (e.g., TAGE at [tage_base.cc:635](file:///home/cp/gem5/src/cpu/pred/tage_base.cc#L635): `if (speculative != speculativeHistUpdate) { return; }`). The pseudocode correctly reflects the C++ behavior but the comment could be clearer.
 
 **Change:** Added a clarifying note in the Section 2.3 pseudocode comment explaining that `cPred->updateHistories()` is called unconditionally and the `speculativeHistUpdate` gate is internal to the conditional predictor implementation.
+
+### REV7-1: Prominent "HW Implementation Rule" for buildRetPC
+
+**Issue:** The recommendation to use `pc + instSize` instead of ISA-specific `buildRetPC()` is stated as a recommendation ("should") rather than a mandatory rule, and is buried in prose at the end of Section 2.13. For a hardware implementation spec, this must be a prominent, mandatory rule since the C++ virtual method dispatch is not synthesizable. (Identified by DS review M1, GLM review minor issue 1.)
+
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:559-561](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559-L561) shows the `inst->size()` override that corrects the `buildRetPC` result to `pc + inst->size()`. The `buildRetPC` method is virtual ([static_inst.hh:313-317](file:///home/cp/gem5/src/cpu/static_inst.hh#L313-L317)) with ISA-specific overrides — this polymorphic dispatch is not synthesizable in hardware. The `instSize` field is already stored in PredictorHistory (Section 2.2) and BTB entries (Section 3.2).
+
+**Change:** Replaced the "HW recommendation" prose in Section 2.13 with a bold **"HW Implementation Rule"** stating that the hardware implementation **must** compute the return address as `pc + instSize` and **must not** implement the ISA-specific `buildRetPC()` virtual method dispatch. Added explicit statement that this rule supersedes all ISA-specific implementations.
+
+### REV7-2: Multi-threaded SRAM partition sizing formula
+
+**Issue:** Section 5.2.1 discusses static partitioning vs. dynamic sharing for multi-threaded SRAM but provides no concrete partition sizing formula. Implementers need a specific formula. (Identified by DS review M3, GLM review minor issue 3.)
+
+**Validation:** ✅ Validated. The C++ code uses `std::vector<std::deque<PredictorHistory *>> predHist` ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)) — separate deques per thread with no size limit. In hardware, static partitioning requires a concrete formula to size each partition.
+
+**Change:** Added partition sizing formula to Section 5.2.1: `entries_per_thread = ⌈MaxBPUHistoryDepth / numThreads⌉`, with total SRAM depth and HistPtrWidth derivation.
+
+### REV7-3: Circular buffer SRAM arbitration protocol detail
+
+**Issue:** Section 5.2.3 states the arbitration priority (predict > commit) but does not specify the cycle-by-cycle protocol for single-ported SRAM contention. Implementers need to know what happens when predict and commit contend in the same cycle. (Identified by DS review M2, GLM review minor issue 2.)
+
+**Validation:** ✅ Validated. The C++ code processes predict and commit sequentially within a single thread, so no contention exists in software. In hardware, these operations may arrive in the same cycle from different pipeline stages, requiring an explicit arbitration protocol.
+
+**Change:** Added a cycle-by-cycle arbitration protocol table to Section 5.2.3, covering all four contention cases (predict+commit, predict only, commit only, neither) with a single-entry commit buffer for deferred commits.
+
+### REV7-4: `indirectMispredicted` dead code note in Design Parameters
+
+**Issue:** The `indirectMispredicted` stat is identified as dead code in Section 3.5.1 but is not mentioned in Section 6 (Design Parameters), where implementers look for parameter definitions. A note should be added to Section 6 to prevent implementing a dead counter. (Identified by DS review M4, GLM review minor issue 4.)
+
+**Validation:** ✅ Validated. The stat is declared at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479) but never incremented in `bpred_unit.cc`. The `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)) provide the equivalent functionality and are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
+
+**Change:** Added a "Dead code note" paragraph after the Design Parameters table in Section 6, documenting that `indirectMispredicted` is dead code and must not be implemented as a HW counter, with cross-references to the existing misprediction attribution statistics.
