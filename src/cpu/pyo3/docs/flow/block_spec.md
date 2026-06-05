@@ -7,3 +7,17 @@ for each block in , create parallel tasks for each block that do the following:
 6. the spec should be hardware implementation friendly
 7. should keep the spec internally consistent and consistent with the top level spec
 8. avoid redundancy, and keep the spec clear for understanding
+
+
+the goal is to optimize the BAC_Block_Spec.md :
+
+1. find the note or recommandations in the block spec, that's related to the top level spec HW_Friendly_O3_Architecture_Spec.md or other block spec, and cross check if those recommandtions are applied or not.
+
+2. check internal consistancy, clarity and no duplication
+
+3. as BPredUnit_Block_Spec.md is reviewed earilier and assume its more accurate. Is there any conflict recommandations with BPredUnit_Block_Spec.md ?
+
+4. does other block spec or the top spec need update according to the BPredUnit_Block_Spec.md recommandations? and apply those updates.
+
+5. for all applied changes, does the orignal recomnmandtion in BPredUnit_Block_Spec.md updated to reflect the current status?
+

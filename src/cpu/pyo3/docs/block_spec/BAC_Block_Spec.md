@@ -545,7 +545,7 @@ BPU's main buffer during pre-decode reconciliation (Section 2.5).
 > to determine branch type (call, return, conditional, unconditional). In
 > decoupled mode, this is obtained from the BTB via `BTBGetInst()`. When
 > `requiresBTBHit=false`, the branch type may be available from pre-decode
-> and must be provided via `bpu_predict_branch_type` (see Section 3.4.1).
+> and must be provided via `bpu_predict_req_branch_type` (see Section 3.4.1).
 
 > **Two-phase RAS access (`requiresBTBHit=true`):** When
 > `requiresBTBHit=true`, the RAS is accessed only after a BTB hit confirms
@@ -1271,8 +1271,8 @@ direction predictor, RAS, and history register management.
 | `bpu_predict_pc` | AddrWidth | BAC → BPU | PC to predict | `predict()` parameter | — |
 | `bpu_predict_tid` | ThreadIdWidth | BAC → BPU | Thread ID | `predict()` parameter | — |
 | `bpu_predict_inst` | StaticInstWidth | BAC → BPU | Static instruction (provides branch type, call/return flags, instruction size) | `predict()` parameter | — |
-| `bpu_predict_branch_type` | BranchTypeWidth | BAC → BPU | Branch type encoding. Valid when `requiresBTBHit=false` and pre-decode provides branch type. When `requiresBTBHit=true`, derived from BTB entry. | Derived from `inst` via `getBranchType()` | `updatePC()` (coupled mode with pre-decode) |
-| `bpu_predict_ftnum` | FTSeqNumWidth | BAC → BPU | Fetch target number (decoupled mode) | `predict()` parameter | `generateFetchTargets()` |
+| `bpu_predict_req_branch_type` | BranchTypeWidth | BAC → BPU | Branch type encoding. Valid when `requiresBTBHit=false` and pre-decode provides branch type. When `requiresBTBHit=true`, derived from BTB entry. | Derived from `inst` via `getBranchType()` | `updatePC()` (coupled mode with pre-decode) |
+| `bpu_predict_seqnum` | SeqNumWidth | BAC → BPU | Sequence number for this prediction (allocates a history checkpoint) | `predict()` parameter | `generateFetchTargets()` |
 
 **Response signals (BPU → BAC):**
 
@@ -1284,24 +1284,24 @@ direction predictor, RAS, and history register management.
 | `bpu_predict_target` | PCStateWidth | BPU → BAC | Predicted target PC (updated in `pc` parameter) | `predict()` output parameter |
 | `bpu_predict_hist_ptr` | HistPtrWidth | BPU → BAC | Pointer/index to allocated BPU history entry (stored in `ft->bpuHistory` in decoupled mode) | `predict()` output parameter |
 
-> **Note on omitted `bpu_predict_is_branch` and `bpu_predict_branch_type`
+> **Note on omitted `bpu_predict_is_branch` and `bpu_predict_req_branch_type`
 > response signals:** The parent spec (Section 3.3.21) includes these in the
 > BPU→BAC response. This block spec omits them because: (1) In decoupled mode,
 > the prediction is triggered by a BTB hit, so the caller already knows the
 > instruction is a branch and its type from the BTB compact descriptor
 > (Section 3.4.4). (2) In coupled mode, `updatePC()` is called only after
 > `inst->isControl()` confirms the instruction is a branch, and the branch
-> type is available from pre-decode via `bpu_predict_branch_type` on the
+> type is available from pre-decode via `bpu_predict_req_branch_type` on the
 > **request** side. Therefore, these signals are redundant in the response
 > for both modes. If a hardware implementation requires them for BPU-internal
 > consistency, they can be derived from the request-side `bpu_predict_inst`
-> or `bpu_predict_branch_type` signals.
+> or `bpu_predict_req_branch_type` signals.
 
-> **Note on `bpu_predict_branch_type`:** When `requiresBTBHit=true` (decoupled
+> **Note on `bpu_predict_req_branch_type`:** When `requiresBTBHit=true` (decoupled
 > mode), the BPU derives branch type from the BTB entry's stored `StaticInst`.
 > When `requiresBTBHit=false` (coupled mode with pre-decode), the branch type
 > is available from the pre-decoded instruction and must be provided explicitly.
-> In hardware, `bpu_predict_inst` can be replaced by `bpu_predict_branch_type`
+> In hardware, `bpu_predict_inst` can be replaced by `bpu_predict_req_branch_type`
 > plus call/return/uncond flags to avoid storing full `StaticInst` objects.
 
 > **Handshake protocol for multi-cycle BPU:** The prediction interface uses
@@ -1321,8 +1321,8 @@ direction predictor, RAS, and history register management.
 **Back-pressure behavior when `bpu_predict_req_ready=0`:** When the BPU
 asserts back-pressure (`bpu_predict_req_ready=0`), BAC must hold
 `bpu_predict_req_valid` and all request signals (`bpu_predict_pc`,
-`bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_branch_type`,
-`bpu_predict_ftnum`) stable. BAC freezes **only the prediction sub-step**
+`bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`,
+`bpu_predict_seqnum`) stable. BAC freezes **only the prediction sub-step**
 within `generateFetchTargets()` — it does not freeze the entire
 fetch-target generation loop. Specifically:
 - The BTB scan (Phase 1) may continue for fetch targets that do not
@@ -1548,7 +1548,7 @@ overloads in gem5:
 | `bpu_squash_type` | SquashTypeWidth | BAC → BPU | Squash type: `0=Simple`, `1=Corrective` | Always | Determines which `squash()` overload |
 | `bpu_squash_seqnum` | SeqNumWidth | BAC → BPU | Sequence number of squashing instruction (squash point) | Always | `squash()` parameter |
 | `bpu_squash_tid` | ThreadIdWidth | BAC → BPU | Thread to squash | Always | `squash()` parameter |
-| `bpu_squash_corr_target` | PCStateWidth | BAC → BPU | Corrected target PC after squash | `type=Corrective` | `squash()` 2nd parameter |
+| `bpu_squash_target` | PCStateWidth | BAC → BPU | Corrected target PC after squash | `type=Corrective` | `squash()` 2nd parameter |
 | `bpu_squash_taken` | 1 | BAC → BPU | Actual branch direction (`actuallyTaken`) — used for RAS correction | `type=Corrective` | `squash()` 3rd parameter |
 | `bpu_squash_from_commit` | 1 | BAC → BPU | Whether the corrective squash originates from Commit (vs. Decode) | `type=Corrective` | `squash()` 5th parameter |
 
@@ -1643,7 +1643,7 @@ into its constituent wires. The following table maps the naming differences:
 |------------------------------|--------------------------------------|------------------------|
 | `bpu_predict_hist_ptr` (HistPtrWidth) | `bpu_predict_hist` (HistWidth) | Block spec uses `_ptr` suffix to distinguish the checkpoint index from the abstract "history" concept. The `_ptr` suffix is used consistently throughout this spec for all BPU checkpoint index signals (`bpu_squash_history_anchor`, `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`). The parent spec uses the shorter name without suffix. Both refer to the same signal. |
 | `bpu_btb_get_inst_branch_type`, `bpu_btb_get_inst_is_call`, `bpu_btb_get_inst_is_return`, `bpu_btb_get_inst_is_uncond`, `bpu_btb_get_inst_is_microop`, `bpu_btb_get_inst_is_last_microop`, `bpu_btb_get_inst_size` | `bpu_btb_lookup_inst_type` (single BranchTypeWidth | Parent spec condenses all BTB-instruction metadata into one signal; block spec decomposes into individual wires for hardware clarity |
-| `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (3 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_branch_type`, `bpu_predict_hist` (6 signals with `_is_branch` and `_branch_type`) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds them as request-side inputs (`bpu_predict_branch_type`). The parent spec includes them in the response for generality. |
+| `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (3 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_req_branch_type`, `bpu_predict_hist` (6 signals with `_is_branch` and `_branch_type`) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_req_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds them as request-side inputs (`bpu_predict_req_branch_type`). The parent spec includes them in the response for generality. |
 | `bpu_squash_*` full corrective squash bundle (7 signals) | `bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc` (4 signals) | Parent spec shows a simplified squash interface. Block spec decomposes into simple vs. corrective squash with full `actuallyTaken`, `corr_target`, `from_commit` signals needed for RAS correction. |
 | `bpu_update_*` full PredictorHistory bundle (16 signals, Option B) | `bpu_update_valid`, `bpu_update_tid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` (6 signals) | Parent spec shows core commit-training signals. Block spec provides all PredictorHistory fields needed to replace seqNum-based CAM lookup. Option A (3-signal seqNum-indexed SRAM) is the mandatory default. |
 | `bpu_squash_history_anchor` (HistPtrWidth) | `bpu_squash_history_anchor` (HistPtrWidth) | Same signal, same width name. Naming now consistent between block spec and parent spec. |
@@ -2367,7 +2367,7 @@ do not modify the global history).
 | `HistWidth` | Width of the BPU history encoding stored per FTQ entry. Depends on encoding strategy (see Section 5.3 of parent spec). | Configurable | N/A |
 | `HistPtrWidth` | Width of BPU history pointer/index signals (`bpu_predict_hist_ptr`, `bpu_squash_history_anchor`, `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`, `bpu_update_*_hist`). Aligned with parent spec and BPredUnit spec naming (previously `BPUHistIdxWidth`). | `log2(MaxBPUHistoryDepth+1)` | N/A |
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries. | 32–128 | Section 3.3.21 of parent spec |
-| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc`, `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_corr_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
+| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc`, `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
 | `FTSeqNumWidth` | Fetch target sequence number bit width. | 32–48 | N/A |
 | `BranchTypeWidth` | Width of branch type encoding. 3 bits for 8 branch types (NoBranch, Return, CallDirect, CallIndirect, DirectCond, DirectUncond, IndirectCond, IndirectUncond). | 3 | `BranchPredictor.py` |
 | `TargetProviderWidth` | Width of target provider encoding. 2 bits for 4 providers (NoTarget, BTB, RAS, Indirect). | 2 | `BranchPredictor.py` |
@@ -2684,7 +2684,7 @@ overall frontend area:
 | `checkSignalsAndUpdate(tid)` | `bc_commit_squash`, `bc_commit_pc`, `bc_mispredict_inst`, `bc_done_seqnum`, `bc_branch_taken`, `bc_decode_*`, `bc_fetch_*`, `ftq_is_full`, `ftq_is_locked`, `ftq_is_ready`, stall signals | 2.2 |
 | `checkAndUpdateBPUSignals(tid)` | `bc_commit_*`, `bc_decode_*`, `bc_fetch_*` + BPU squash/update signals | 2.2, 2.11, 3.4.2, 3.4.3 |
 | `generateFetchTargets(tid, status_change)` | `bpu_btb_lookup_*`, `bpu_predict_*`, `bpu_btb_get_inst_*`, `bac_to_ftq`, `ftq_is_full` | 2.3 |
-| `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_branch_type`, `bpu_predict_ftnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
+| `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`, `bpu_predict_seqnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_insert_history_*`, `bpu_placeholder_*` (incl. `bpu_placeholder_resp_hist`), `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
 | `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum`, `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
 | `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` | 2.7.1 |
@@ -3359,13 +3359,13 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Change:** Updated the bulk squash description in Section 2.7.1 to clarify that the bulk reset achieves the same tail-to-head ordering naturally by discarding all entries younger than the committed tail.
 
-### A.55 DS/GLM-R11: `bpu_predict_is_branch` and `bpu_predict_branch_type` response signal omission rationale
+### A.55 DS/GLM-R11: `bpu_predict_is_branch` and `bpu_predict_req_branch_type` response signal omission rationale
 
-**Issue:** The parent spec includes `bpu_predict_is_branch` and `bpu_predict_branch_type` in the BPU→BAC response, but the block spec omits them. The rationale should be documented in the response signal table, not just in the cross-reference table.
+**Issue:** The parent spec includes `bpu_predict_is_branch` and `bpu_predict_req_branch_type` in the BPU→BAC response, but the block spec omits them. The rationale should be documented in the response signal table, not just in the cross-reference table.
 
 **Validation:** **VALID.** The cross-reference table (Section 3.4.6) explains the omission, but the response signal table itself (Section 3.4.1) does not. Hardware designers reading the response table may wonder why these signals are missing.
 
-**Change:** Added a "Note on omitted `bpu_predict_is_branch` and `bpu_predict_branch_type` response signals" callout to Section 3.4.1, explaining the rationale for both decoupled and coupled modes.
+**Change:** Added a "Note on omitted `bpu_predict_is_branch` and `bpu_predict_req_branch_type` response signals" callout to Section 3.4.1, explaining the rationale for both decoupled and coupled modes.
 
 ### A.56 DS/GLM-R12: `maxFTPerCycle > 1` validation note
 

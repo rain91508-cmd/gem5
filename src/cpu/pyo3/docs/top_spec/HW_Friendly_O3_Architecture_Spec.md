@@ -477,7 +477,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | `ftq_pred_target` | PCStateWidth | Predicted target PC. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97), not a raw `Addr`. Only valid when `ftq_is_branch == 1`. Requires fixed-width encoding for HW — see Section 5.5. |
 | `ftq_is_branch` | 1 | Basic block ends with a branch |
 | `ftq_branch_taken` | 1 | Branch predicted taken |
-| `ftq_bpred_hist` | HistWidth | Branch prediction history |
+| `ftq_bpred_hist` | HistPtrWidth | Branch prediction history checkpoint index |
 
 > **HW Design Note:** In gem5, `FetchTarget::bpuHistory` is a
 > `BPredUnit::PredictorHistory*` — a pointer to a struct
@@ -489,7 +489,8 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > | `seqNum` | InstSeqNum | Instruction sequence number |
 > | `tid` | ThreadID | Thread ID |
 > | `pc` | Addr | PC of the branch |
-> | `inst` | StaticInstPtr | The branch instruction |
+> | `inst` | StaticInstPtr | The branch instruction (**Not stored in HW** — HW extracts `instSize` and branch metadata at prediction time) |
+> | `instSize` | uint8_t | Instruction size (extracted from `StaticInstPtr` at prediction time; needed for next-PC computation) |
 > | `type` | BranchType | Branch type enum (conditional, unconditional, indirect, return, etc.) |
 > | `call` | bool | Whether the instruction was a call |
 > | `uncond` | bool | Whether the instruction was unconditional control flow |
@@ -498,7 +499,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > | `condPred` | bool | Raw output of the conditional predictor (distinct from `predTaken` which may incorporate other factors) |
 > | `btbHit` | bool | Whether the BTB hit at prediction time |
 > | `targetProvider` | TargetProvider enum | Which BPU sub-component provided the target |
-> | `resteered` | bool | Whether the prediction was overridden/redirected by a different predictor |
+> | ~~`resteered`~~ | ~~bool~~ | ~~Removed in HW — dead code in C++ (initialized to `false`, never set to `true`)~~ |
 > | `mispredict` | bool | Whether the branch was mispredicted (set at resolution) |
 > | `target` | `unique_ptr<PCStateBase>` | The predicted target PC |
 > | `bpHistory` | `void*` | Opaque pointer to conditional predictor history |
@@ -508,11 +509,9 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > It is a plain struct with **no** linked-list pointers
 > (`next`/`prev`); the BPU manages `PredictorHistory` objects in its own
 > internal container. It is **not** a simple fixed-width history register.
-> The `HistWidth` signal above is a simplification. A hardware implementation
-> must decide how to encode this state: options include (1) reconstructing
-> from the BPU's internal speculative history per FT entry, (2) encoding as a
-> variable-length structure in the FTQ, or (3) keeping the history in the BPU
-> itself with the FTQ entry carrying only an anchor/index pointer.
+> The `HistPtrWidth` signal above reflects the chosen anchor/index encoding
+> (Option 3): the BPU keeps the history internally and the FTQ entry carries
+> only an anchor/index pointer of width `log2(MaxBPUHistoryDepth+1)`.
 
 #### 3.1.2 FTQ → Fetch: `ftq_to_fetch`
 | Signal | Width | Description |
@@ -2377,32 +2376,44 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 >   signals are **training/recovery** operations that happen off the critical
 >   path. They can be registered (multi-cycle) without affecting performance.
 
-##### BAC → BPredUnit (request)
+##### BAC → BPredUnit (prediction request)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_predict_req_valid` | 1 | Request branch prediction |
 | `bpu_predict_pc` | AddrWidth | PC to predict |
 | `bpu_predict_tid` | ThreadIdWidth | Thread ID |
+| `bpu_predict_seqnum` | SeqNumWidth | Sequence number for this prediction (allocates a history checkpoint) |
+| `bpu_predict_req_branch_type` | BranchTypeWidth | Branch type from pre-decode (request direction). Valid when `requiresBTBHit=false` |
+
+##### BAC → BPredUnit (squash)
+| Signal | Width | Description |
+|--------|-------|-------------|
 | `bpu_squash_valid` | 1 | Squash predictor state |
+| `bpu_squash_type` | SquashTypeWidth | Squash type: `0=Simple` (redirect only), `1=Corrective` (update predictor + redirect) |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
 | `bpu_squash_seqnum` | SeqNumWidth | Sequence number of squashing instruction |
-| `bpu_squash_pc` | AddrWidth | Correct PC after squash |
-| `bpu_update_valid` | 1 | Update predictor with resolved branch |
-| `bpu_update_tid` | ThreadIdWidth | Thread ID |
-| `bpu_update_pc` | AddrWidth | PC of resolved branch |
-| `bpu_update_taken` | 1 | Branch was actually taken |
-| `bpu_update_target` | AddrWidth | Actual target PC |
-| `bpu_update_is_uncond` | 1 | Branch is unconditional |
+| `bpu_squash_target` | PCStateWidth | Corrected target PC after squash (valid when `type=Corrective`) |
+| `bpu_squash_taken` | 1 | Actual branch direction for RAS correction (valid when `type=Corrective`) |
+| `bpu_squash_from_commit` | 1 | Whether corrective squash originates from Commit (vs. Decode). `[Optional — HW may omit]` (statistics attribution only) |
 
-##### BPredUnit → BAC (response)
+##### BAC → BPredUnit (update — batch commit model)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bpu_update_valid` | 1 | Commit all outstanding history entries up to `done_seqnum` |
+| `bpu_update_done_seqnum` | SeqNumWidth | All predictions with `seqNum <= done_seqnum` are committed (batch model matching C++ `update(done_sn, tid)`) |
+| `bpu_update_tid` | ThreadIdWidth | Thread ID |
+
+##### BPredUnit → BAC (prediction response)
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_predict_resp_valid` | 1 | Prediction result valid |
 | `bpu_predict_taken` | 1 | Branch predicted taken |
-| `bpu_predict_target` | AddrWidth | Predicted target PC |
+| `bpu_predict_target` | PCStateWidth | Predicted target PC |
 | `bpu_predict_is_branch` | 1 | BTB hit — instruction is a branch |
-| `bpu_predict_branch_type` | BranchTypeWidth | Type of branch (conditional, unconditional, indirect, return) |
-| `bpu_predict_hist` | HistWidth | Prediction history for rollback |
+| `bpu_predict_resp_branch_type` | BranchTypeWidth | Branch type from BTB (response direction) |
+| `bpu_predict_hist_ptr` | HistPtrWidth | Prediction history checkpoint index for rollback |
+| `bpu_hist_full` | 1 | History checkpoint buffer full — BAC must not assert `bpu_predict_req_valid` until deasserted |
+| `bpu_predict_req_ready` | 1 | BPU ready to accept new prediction request. `[Optional — multi-cycle BPU only]` |
 
 ##### Additional BPU → BAC / BPU → Fetch signals
 
@@ -2420,14 +2431,17 @@ following hardware signals:
 | `bpu_placeholder_valid` | 1 | Fetch→BPU | Allocate a placeholder history entry for a non-branch instruction | `branchPlaceholder(tid, pc, uncond, bpHistory)` at [bpred_unit.cc:618](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L618) |
 | `bpu_placeholder_pc` | AddrWidth | Fetch→BPU | PC of the non-branch instruction | `branchPlaceholder()` parameter |
 | `bpu_placeholder_is_uncond` | 1 | Fetch→BPU | Whether the instruction is unconditional control | `branchPlaceholder()` parameter |
+| `bpu_placeholder_resp_hist` | HistPtrWidth | BPU→Fetch | Pointer/index to the allocated placeholder history entry | `branchPlaceholder()` output parameter |
 | `bpu_insert_history_valid` | 1 | BAC→BPU | Insert a newly allocated history entry | `insertPredictorHistory(tid, bpu_history)` at [bpred_unit.cc:115](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L115) |
 | `bpu_insert_history_ptr` | HistPtrWidth | BAC→BPU | Pointer/index to the history entry to insert | `insertPredictorHistory()` parameter |
 
-> **Note on `HistPtrWidth`:** The `bpu_squash_history_anchor` and
-> `bpu_insert_history_ptr` signals carry references to BPU-internal history
-> state. In hardware, these are typically indices into a history FIFO or
-> checkpoint SRAM within the BPU, not full history structures. The width
-> depends on the BPU's internal history depth (e.g., `log2(MaxHistoryDepth+1)`).
+> **Note on `HistPtrWidth`:** The `bpu_predict_hist_ptr`, `bpu_squash_history_anchor`,
+> `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`, and `bpu_update_*_hist`
+> signals carry references to BPU-internal history state. In hardware, these
+> are indices into a history FIFO or checkpoint SRAM within the BPU, not full
+> history structures. The width is `log2(MaxBPUHistoryDepth+1)`. The canonical
+> name `HistPtrWidth` replaces the generic `HistWidth` used in earlier versions
+> of this spec, reflecting the chosen anchor/index encoding (see Section 5.3).
 
 #### 3.3.22 WB → ROB Interface
 

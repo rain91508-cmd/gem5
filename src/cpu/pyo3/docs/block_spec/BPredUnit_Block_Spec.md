@@ -41,7 +41,7 @@ Target:     BTB lookup    → base target for all branches
             Fallthrough   → no target found → advancePC, predTaken = false
 ```
 
-For the signal-level interaction diagram showing how these sub-predictors are orchestrated during prediction (including parallelism and gating conditions), see Section 3.6.5.
+For the signal-level interaction diagram showing how these sub-predictors are orchestrated during prediction (including parallelism and gating conditions), see Section 3.8.5.
 
 **Key rule:** The BTB is always consulted regardless of which sub-predictor provides the final target. In high-performance mode (`requiresBTBHit = true`), a BTB miss means the branch is invisible to the frontend — no RAS or indirect predictor operations occur. In low-end mode (`requiresBTBHit = false`), predecoding identifies branches, and RAS/indirect predictors operate independently of BTB hit status.
 
@@ -76,7 +76,7 @@ Each predicted branch allocates a `PredictorHistory` object that captures the co
 | `condPred` | `bool` | 1 bit | Raw conditional predictor output (before target-provider override) |
 | `btbHit` | `bool` | 1 bit | BTB hit at prediction time |
 | `targetProvider` | `TargetProvider` | 2-bit enum | Which sub-predictor provided the target |
-| ~~`resteered`~~ | ~~`bool`~~ | ~~1 bit~~ | **Omitted in HW.** The C++ `PredictorHistory` declares `bool resteered` ([bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343)), initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. It carries no functional information and must not appear in any hardware implementation. **Cross-spec action required:** The top-level spec (Section 3.1.1, PredictorHistory field table) still lists `resteered` as a valid field — it must be removed. The BAC_Block_Spec.md also references `bpu_update_resteered` (Section 3.4.2) which must be removed in coordination. |
+| ~~`resteered`~~ | ~~`bool`~~ | ~~1 bit~~ | **Omitted in HW.** The C++ `PredictorHistory` declares `bool resteered` ([bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343)), initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. It carries no functional information and must not appear in any hardware implementation. **Cross-spec update applied:** The top-level spec (Section 3.1.1) now strikes through `resteered`. The BAC_Block_Spec.md has removed `bpu_update_resteered`. |
 | `mispredict` | `bool` | 1 bit | Branch was mispredicted (set at squash, read at commit) |
 | `target` | `unique_ptr<PCStateBase>` | PC register | Predicted target PC |
 | `instSize` | `unsigned` | `log2(MaxInstSize+1)` bits | Instruction size in bytes. **Hardware deviation from C++:** This field does not exist in the C++ `PredictorHistory` struct ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363)). In C++, the instruction size is accessed via `hist->inst->size()` through the `StaticInstPtr` stored in the `inst` field ([bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559)). Since hardware cannot store a full `StaticInstPtr`, the size is extracted at prediction time and stored as a dedicated field. Used during corrective squash for computing the return address: `pc + instSize` (see Section 2.13 for full `buildRetPC` definition). **Variable-width ISA handling:** For variable-length ISAs (x86), the ISA-specific `buildRetPC` may produce an incorrect return address because it assumes a fixed instruction size. The `inst->size()` override at [bpred_unit.cc:559](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L559) corrects this by computing `pc + actual_instruction_size`. For fixed-width ISAs (Arm, RISC-V), `buildRetPC` already produces the correct address and `inst->size()` is a constant (e.g., 4); the override is redundant and the field may be omitted in HW, replaced by a compile-time constant. |
@@ -145,7 +145,7 @@ This overload is used in the **decoupled frontend** mode. It returns the `Predic
 
 **Algorithm (pseudocode):**
 
-> **Note:** The pseudocode below omits statistics and PMU calls for clarity. The C++ code increments `stats.lookups[tid][brType]++` and fires `ppBranches->notify(1)` at the start of `predict()` ([bpred_unit.cc:135-136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L135-L136)), and increments various per-branch-type statistics throughout. The HW equivalents are the `bpu_perf_branches`/`bpu_perf_mispredicts` signals (Section 3.5.1) and optional additional counters.
+> **Note:** The pseudocode below omits statistics and PMU calls for clarity. The C++ code increments `stats.lookups[tid][brType]++` and fires `ppBranches->notify(1)` at the start of `predict()` ([bpred_unit.cc:135-136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L135-L136)), and increments various per-branch-type statistics throughout. The HW equivalents are the `bpu_perf_branches`/`bpu_perf_mispredicts` signals (Section 3.6) and optional additional counters.
 
 ```
 // Coupled-mode overload: pushes history into predHist automatically
@@ -250,7 +250,7 @@ update(done_sn, tid):
 1. Update statistics (committed count, mispredict count, BTB-miss vs predictor mispredict attribution).
 2. **cPred->update()** — Train conditional predictor counter tables with the actual direction (`actuallyTaken`). This is distinct from the speculative `updateHistories()` call in `predict()` — the history was already speculatively updated; here the counter tables are trained with the ground truth.
 3. **iPred->commit()** — Commit indirect predictor speculative state.
-4. **ras->commit()** — Commit RAS state. In hardware, `ras->commit()` performs two actions: (a) releases the checkpoint entry at `rasHistIdx` (marks it invalid, advances the RAS checkpoint SRAM head pointer), and (b) updates RAS statistics using the `mispredict` flag (correct/incorrect return prediction count). The `mispredict` flag does **not** affect RAS state — all RAS state correction was already performed at corrective squash time (Section 2.5.2, step 6). The C++ code passes `hist->mispredict` and `hist->type` to `ras->commit()` ([bpred_unit.cc:390-393](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L390-L393)), where `mispredict` is used only for the `stats.incorrect`/`stats.correct` counters ([ras.cc:291-295](file:///home/cp/gem5/src/cpu/pred/ras.cc#L291-L295)). The checkpoint release is always performed regardless of mispredict status. See Section 3.6.4 for the full `ras_commit_mispredict` usage note.
+4. **ras->commit()** — Commit RAS state. In hardware, `ras->commit()` performs two actions: (a) releases the checkpoint entry at `rasHistIdx` (marks it invalid, advances the RAS checkpoint SRAM head pointer), and (b) updates RAS statistics using the `mispredict` flag (correct/incorrect return prediction count). The `mispredict` flag does **not** affect RAS state — all RAS state correction was already performed at corrective squash time (Section 2.5.2, step 6). The C++ code passes `hist->mispredict` and `hist->type` to `ras->commit()` ([bpred_unit.cc:390-393](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L390-L393)), where `mispredict` is used only for the `stats.incorrect`/`stats.correct` counters ([ras.cc:291-295](file:///home/cp/gem5/src/cpu/pred/ras.cc#L291-L295)). The checkpoint release is always performed regardless of mispredict status. See Section 3.8.4 for the full `ras_commit_mispredict` usage note.
 5. **BTB update** — If `actuallyTaken && !updateBTBAtSquash`, install/update the branch target in the BTB via `updateBTB()`. When `updateBTBAtSquash=true`, the BTB was already updated during the corrective squash (Section 2.5.2, step 7), so the commit-time update is skipped to avoid a redundant write.
 
 ### 2.5 `squash()` — Squash Recovery
@@ -499,7 +499,7 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 |--------|-------|-----------|-------|-------------|-------------|
 | `bpu_predict_req_valid` | 1 | **Yes** | Prediction | Request branch prediction | `predict()` |
 | `bpu_predict_pc` | AddrWidth | **Yes** | Prediction | PC to predict | `predict()` parameter |
-| `bpu_predict_seqnum` | SeqNumWidth | **Yes** | Prediction | Instruction sequence number for history tracking. **Naming note:** The BAC spec refers to this signal as `bpu_predict_ftnum` (fetch target number) at the BAC→BPU interface; the BPredUnit spec uses `seqnum` to match the C++ `predict()` parameter. These are the same logical signal — the sequence number identifies the prediction for history tracking. | `predict()` parameter |
+| `bpu_predict_seqnum` | SeqNumWidth | **Yes** | Prediction | Instruction sequence number for history tracking. **Naming note:** The BAC spec previously referred to this signal as `bpu_predict_ftnum` (fetch target number); it has been renamed to `bpu_predict_seqnum` to match the C++ `predict()` parameter and align with the top-level spec. | `predict()` parameter |
 | `bpu_predict_tid` | ThreadIdWidth | **Yes** | Prediction | Thread ID | `predict()` parameter |
 | `bpu_predict_req_branch_type` | BranchTypeWidth | **Yes** | Prediction | Branch type from predecoding (used when `requiresBTBHit=false` to identify branches without BTB). This is the **request** direction signal, carrying predecode information **into** the BPU. Distinct from the response signal `bpu_predict_resp_branch_type` (Section 3.1.2) which carries BTB-derived information **out of** the BPU. **Priority when both sources disagree:** When `requiresBTBHit=true`, the BTB-derived branch type (response) is authoritative — the predecoded type is ignored. When `requiresBTBHit=false`, the predecoded type (request) is authoritative — it drives sub-predictor activation directly. The two sources are mutually exclusive by the `requiresBTBHit` configuration; a hardware implementation must ensure that only one source controls sub-predictor activation at any time. | `getBranchType(inst)` |
 | `bpu_update_valid` | 1 | No | Update | Commit branches up to this sequence number | `update()` |
@@ -531,23 +531,19 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 > **Recommendation for decoupled mode:** In decoupled mode, BAC performs a standalone BTB lookup (Section 3.2) before triggering prediction. The `bpu_predict_is_branch` signal is therefore redundant — BAC already knows the BTB hit status from the standalone lookup. Hardware implementations targeting decoupled mode should remove `bpu_predict_is_branch` from the prediction response bundle and rely exclusively on the standalone BTB lookup channel for branch detection. The `bpu_predict_resp_branch_type` signal may still be retained if the prediction path produces a refined type (e.g., from the conditional predictor), but in most implementations the BTB-provided type is sufficient and this signal is also redundant.
 | `bpu_placeholder_resp_hist` | HistPtrWidth | No | Placeholder | History index returned by `branchPlaceholder()`. See Section 3.4 for full signal definition. | `branchPlaceholder()` output `bp_history` |
 
-> **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the three specification documents. This section clarifies their relationship:
+> **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the three specification documents:
 >
 > | Term | Document | Description |
 > |------|----------|-------------|
-> | `HistWidth` | Top-level spec (Sections 3.1.1, 3.3.21) | Generic width of the BPU history encoding stored per FTQ entry and carried on `ftq_bpred_hist` / `bpu_predict_hist`. Width depends on the encoding strategy (anchor/index, variable-length, or compressed). No assumption about internal encoding. |
-> | `HistPtrWidth` | Block spec (this document) | Concrete width under the **anchor/index encoding** (Option 1 in Section 5.3 of the parent spec). Equals `log2(MaxBPUHistoryDepth + 1)` bits — the minimal width achievable by storing only an index into the BPU's checkpoint SRAM rather than the full history state. |
-> | `BPUHistIdxWidth` | BAC_Block_Spec.md | Same as `HistPtrWidth` — used for signal-level detail in the BAC-BPU interface. The name emphasizes that the signal carries a BPU-internal history index. |
+> | `HistWidth` | Top-level spec (Sections 3.1.1, 3.3.21) | Generic width of the BPU history encoding. No assumption about internal encoding. |
+> | `HistPtrWidth` | Block spec (this document) | Concrete width under the anchor/index encoding: `log2(MaxBPUHistoryDepth + 1)` bits. |
+> | `BPUHistIdxWidth` | BAC_Block_Spec.md | Same as `HistPtrWidth`. Deprecated in favor of `HistPtrWidth`. |
 >
-> **Reconciliation:** All three terms describe the same signal width. The top-level spec uses `HistWidth` as a generic placeholder. The block spec (this document) and BAC_Block_Spec.md refine it to `HistPtrWidth` / `BPUHistIdxWidth` once the anchor/index encoding is chosen as the concrete implementation strategy. In all cases:
-> ```
-> HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth
-> ```
-> The anchor/index encoding produces the **minimal** `HistWidth`; other encoding strategies (full history, compressed) would produce larger widths. The block spec's use of `HistPtrWidth` signals that the anchor/index encoding has been selected and the width is a function of the history buffer depth alone.
+> Relationship: `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`. The anchor/index encoding produces the minimal `HistWidth`.
 >
 > **Signal name consistency:** The signals `ftq_bpred_hist` (top-level spec Section 3.1.1), `bpu_predict_hist` (top-level spec Section 3.3.21), and `bpu_predict_hist` (block spec Section 3.1.2) all carry the same logical value — a history anchor/index. The signal name `_hist` is retained from the top-level spec for consistency; the block spec simply documents its width as `HistPtrWidth` rather than the generic `HistWidth`.
 >
-> **Canonical naming recommendation:** To reduce cross-spec confusion, `HistPtrWidth` should be adopted as the canonical name across all specs (top-level, BPU block, BAC block), replacing `HistWidth` and `BPUHistIdxWidth`. Similarly, `bpu_predict_seqnum` should be adopted over `bpu_predict_ftnum` (used in the BAC spec) since it matches the C++ `predict()` parameter and is more descriptive of the signal's purpose. `bpu_squash_target` should be adopted over `bpu_squash_pc` (used in the top-level spec) since it carries the corrected target, not the squashed branch's own PC.
+> **Canonical naming recommendation:** To reduce cross-spec confusion, `HistPtrWidth` is adopted as the canonical name across all specs (top-level, BPU block, BAC block), replacing `HistWidth` and `BPUHistIdxWidth`. Similarly, `bpu_predict_seqnum` is adopted over `bpu_predict_ftnum` since it matches the C++ `predict()` parameter and is more descriptive of the signal's purpose. `bpu_squash_target` is adopted over `bpu_squash_pc` since it carries the corrected target, not the squashed branch's own PC. `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` are adopted over the undifferentiated `bpu_predict_branch_type` to avoid request/response naming collision. All naming alignments have been applied to the top-level and BAC specs.
 
 ### 3.2 BTB Lookup Signals
 
@@ -592,7 +588,7 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 | `bpu_insert_history_valid` | 1 | BAC→BPU | No | Insert a newly allocated history entry | `insertPredictorHistory(tid, bpu_history)` ([bpred_unit.cc:115](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L115)) |
 | `bpu_insert_history_ptr` | HistPtrWidth | BAC→BPU | No | Pointer/index to the history entry to insert | `insertPredictorHistory()` parameter |
 
-### 3.5.1 Performance Counter Signals
+### 3.6 Performance Counter Signals
 
 The C++ BPredUnit uses `ppBranches` and `ppMisses` PMU probe points ([bpred_unit.hh:505-508](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L505-L508)) for observability. These are software-only hooks that fire on every prediction (`ppBranches` at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136)) and on every committed misprediction (`ppMisses` at [bpred_unit.cc:369](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L369)). In hardware, these are replaced by explicit performance counter output signals that increment dedicated PMU counters.
 
@@ -603,7 +599,7 @@ The C++ BPredUnit uses `ppBranches` and `ppMisses` PMU probe points ([bpred_unit
 
 These signals are level-pulse outputs that connect to an external PMU unit. They are non-critical and may be registered. A hardware implementation may add additional performance counter signals (e.g., per-branch-type counters, BTB hit/miss counters, target-provider attribution counters) by extending this signal bundle. The existing C++ statistics ([bpred_unit.hh:444-481](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L444-481)) provide a comprehensive list of measurable events. **Note:** The `indirectMispredicted` stat ([bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479)) is declared but never incremented in the BPU code — it is dead code in gem5 and should not be implemented as a HW counter.
 
-### 3.5.2 Drain-Complete Signal
+### 3.7 Drain-Complete Signal
 
 The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a more thorough drain-complete indication.
 
@@ -621,7 +617,7 @@ The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src
 
 **Relationship to C++ `drainSanityCheck()`:** The C++ method only checks condition (1) — that `predHist` deques are empty ([bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92)). Conditions (2) and (3) are hardware-specific extensions that address the C++ limitation where sub-predictor checkpoint state may outlive the `predHist` entries that reference it. In a well-functioning implementation, conditions (1) and (2) are equivalent — if all `PredictorHistory` entries are committed/squashed, all their referenced checkpoints are also released. However, providing the explicit check ensures correctness even in edge cases (e.g., a bug that leaks checkpoint entries).
 
-### 3.6 Internal Sub-Block Interfaces
+### 3.8 Internal Sub-Block Interfaces
 
 The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObject`s in gem5, accessed via virtual method calls through raw pointers (`btb`, `cPred`, `iPred`, `ras`). In a hardware implementation, these become distinct SRAM-based blocks with explicit signal interfaces. The BPredUnit's role is to: (1) orchestrate sub-predictor call ordering during prediction, (2) arbitrate target-provider priority, (3) manage the shared history checkpoint buffer, and (4) route update/squash signals to the correct sub-predictor.
 
@@ -629,16 +625,16 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 | Sub-Block | C++ Class | HW Function | Externally Visible? | Section |
 |-----------|-----------|-------------|---------------------|---------|
-| BTB | `BranchTargetBuffer` ([btb.hh](file:///home/cp/gem5/src/cpu/pred/btb.hh)) | Branch detection + static target prediction | **Yes** — BAC accesses BTB directly for branch scanning (Section 3.2) | 3.6.1 |
-| Conditional Predictor | `ConditionalPredictor` ([conditional.hh](file:///home/cp/gem5/src/cpu/pred/conditional.hh)) | Direction prediction (taken/not-taken) | No — accessed only through BPredUnit orchestration | 3.6.2 |
-| Indirect Predictor | `IndirectPredictor` ([indirect.hh](file:///home/cp/gem5/src/cpu/pred/indirect.hh)) | Indirect branch target prediction | No — accessed only through BPredUnit orchestration | 3.6.3 |
-| RAS | `ReturnAddrStack` ([ras.hh](file:///home/cp/gem5/src/cpu/pred/ras.hh)) | Call/return address tracking | No — accessed only through BPredUnit orchestration | 3.6.4 |
+| BTB | `BranchTargetBuffer` ([btb.hh](file:///home/cp/gem5/src/cpu/pred/btb.hh)) | Branch detection + static target prediction | **Yes** — BAC accesses BTB directly for branch scanning (Section 3.2) | 3.8.1 |
+| Conditional Predictor | `ConditionalPredictor` ([conditional.hh](file:///home/cp/gem5/src/cpu/pred/conditional.hh)) | Direction prediction (taken/not-taken) | No — accessed only through BPredUnit orchestration | 3.8.2 |
+| Indirect Predictor | `IndirectPredictor` ([indirect.hh](file:///home/cp/gem5/src/cpu/pred/indirect.hh)) | Indirect branch target prediction | No — accessed only through BPredUnit orchestration | 3.8.3 |
+| RAS | `ReturnAddrStack` ([ras.hh](file:///home/cp/gem5/src/cpu/pred/ras.hh)) | Call/return address tracking | No — accessed only through BPredUnit orchestration | 3.8.4 |
 
 > **Design note — why BTB is externally visible but the other three are not:** In the decoupled frontend, BAC's `generateFetchTargets()` scan loop calls `BTBValid()` / `BTBGetInst()` to detect branches *before* triggering a full prediction. This standalone BTB access is the only sub-predictor operation that bypasses the `predict()` orchestration. The conditional predictor, indirect predictor, and RAS are only consulted during `predict()`, `squash()`, and `update()` — all of which are orchestrated by the BPredUnit. Therefore, only the BTB needs an externally visible interface (Section 3.2); the other three sub-blocks have purely internal interfaces documented here for HW implementation clarity.
 
 > **Optional sub-predictors:** The indirect predictor (`iPred`) and RAS (`ras`) may be `nullptr` in gem5. When absent, the C++ code gates all calls with `if (iPred)` / `if (ras)` checks. In hardware, absence of a sub-predictor eliminates its checkpoint SRAM, its interface signals, and the corresponding `indHistIdx` / `rasHistIdx` fields from `PredictorHistory`. The BPredUnit orchestration logic must skip the missing sub-predictor's operations.
 
-#### 3.6.1 BTB (Branch Target Buffer)
+#### 3.8.1 BTB (Branch Target Buffer)
 
 **C++ class:** `BranchTargetBuffer` (abstract, extends `ClockedObject`) → `SimpleBTB` (concrete)
 **Source:** [btb.hh](file:///home/cp/gem5/src/cpu/pred/btb.hh), [simple_btb.hh](file:///home/cp/gem5/src/cpu/pred/simple_btb.hh), [btb_entry.hh](file:///home/cp/gem5/src/cpu/pred/btb_entry.hh)
@@ -684,7 +680,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Timing:** All BTB operations are single-cycle (combinational) in gem5. In hardware, the BTB lookup decomposes into: (1) index computation (combinational), (2) tag compare across ways (determines hit/miss), (3) data read from hit way (produces target). For small BTBs (≤256 entries, 2–4 ways), all three phases complete in one cycle. For larger BTBs, phases 2–3 may be pipelined, adding one cycle of latency. See Section 4.1 for the prediction path timing breakdown.
 
-#### 3.6.2 Conditional Predictor
+#### 3.8.2 Conditional Predictor
 
 **C++ class:** `ConditionalPredictor` (abstract, extends `SimObject`) → concrete implementations: `LocalBP`, `TournamentBP`, `TAGE`, `LTAGE`, etc.
 **Source:** [conditional.hh](file:///home/cp/gem5/src/cpu/pred/conditional.hh), [conditional.cc](file:///home/cp/gem5/src/cpu/pred/conditional.cc)
@@ -733,7 +729,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Timing:** `lookup` is on the critical path (single-cycle SRAM read). `updateHistories` is combinational (register write, no SRAM access). `train`, `squash`, and `placeholder` are non-critical and may be registered. See Section 4.1 for the prediction path timing.
 
-#### 3.6.3 Indirect Predictor
+#### 3.8.3 Indirect Predictor
 
 **C++ class:** `IndirectPredictor` (abstract, extends `SimObject`) → `SimpleIndirectPredictor` (concrete)
 **Source:** [indirect.hh](file:///home/cp/gem5/src/cpu/pred/indirect.hh), [simple_indirect.hh](file:///home/cp/gem5/src/cpu/pred/simple_indirect.hh)
@@ -784,7 +780,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Timing:** `lookup` is on the critical path when `requiresBTBHit=true` (starts after BTB tag compare; see Section 4.1). When `requiresBTBHit=false`, it can proceed in parallel with BTB lookup. All other operations are non-critical.
 
-#### 3.6.4 RAS (Return Address Stack)
+#### 3.8.4 RAS (Return Address Stack)
 
 **C++ class:** `ReturnAddrStack` (extends `SimObject`)
 **Source:** [ras.hh](file:///home/cp/gem5/src/cpu/pred/ras.hh), [ras.cc](file:///home/cp/gem5/src/cpu/pred/ras.cc)
@@ -825,7 +821,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Timing:** `push` and `pop` are on the critical path when `requiresBTBHit=true` (they start after BTB tag compare determines branch type). When `requiresBTBHit=false`, they can proceed in parallel with BTB lookup since branch type is known from predecoding. `squash` and `commit` are non-critical. See Section 4.1 for the prediction path timing.
 
-#### 3.6.5 Sub-Block Interaction During Prediction
+#### 3.8.5 Sub-Block Interaction During Prediction
 
 The following diagram shows the sub-block interaction during a single `predict()` call, illustrating the orchestration performed by the BPredUnit:
 
@@ -860,8 +856,8 @@ BPredUnit::predict(tid, pc, seqnum, inst/branch_type)
 │  └─ Fallthrough (no target)                  → lowest priority
 │
 ├─ Phase 5: Speculative history update
-│  ├─ if speculativeHistUpdate:
-│  │   └─ cPred_update_hist_valid + cPred_update_hist_taken + ...
+│  ├─ cPred_update_hist_valid + cPred_update_hist_taken + ...  (always called;
+│  │   speculativeHistUpdate is checked INSIDE the conditional predictor)
 │  ├─ iPred_spec_update_valid + iPred_spec_update_taken + ...  (always)
 │  └─ (RAS push/pop already updated RAS state in Phase 3)
 │
@@ -872,13 +868,13 @@ BPredUnit::predict(tid, pc, seqnum, inst/branch_type)
 
 > **Parallelism:** Phases 1 and 2 are fully parallel. Phase 3 depends on Phase 1 only when `requiresBTBHit=true` (BTB hit gates RAS/indirect activation). When `requiresBTBHit=false`, all three phases can proceed in parallel since branch type is known from predecoding. Phase 4 is combinational (mux). Phase 5 is a register write. The critical path is the union (not sum) of the sub-predictor lookup latencies.
 
-### 3.7 Cross-Reference: Reconciliation with Top-Level Spec (Section 3.3.21)
+### 3.9 Cross-Reference: Reconciliation with Top-Level Spec (Section 3.3.21)
 
-The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface ([bpred_unit.hh:71-511](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L71-L511)), which differs from the top-level spec's simplified interface in three key areas. This section reconciles those differences and explains why the block spec is the authoritative source for hardware signal definition.
+The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface ([bpred_unit.hh:71-511](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L71-L511)), which formerly differed from the top-level spec's simplified interface in three key areas. The top-level and BAC specs have been updated to align with this block spec; this section documents the reconciliation and explains why the block spec is the authoritative source for hardware signal definition.
 
-#### 3.7.1 Batch Update Model vs. Per-Instruction Update
+#### 3.9.1 Batch Update Model vs. Per-Instruction Update
 
-**Top-level spec (Section 3.3.21):** Defines a per-instruction update interface with signals `bpu_update_valid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` — implying one update per committed branch.
+**Top-level spec (Section 3.3.21):** Formerly defined a per-instruction update interface with signals `bpu_update_valid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` — implying one update per committed branch. **Now updated** to use the batch commit model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid`.
 
 **C++ code:** The `BPredUnit::update()` method ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106), [bpred_unit.cc:336-353](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L336-L353)) uses a **batch commit** model: `update(done_sn, tid)` commits **all** outstanding history entries with `seqNum <= done_sn` in a single call. It walks `predHist` from back to front, calling `commitBranch()` on each entry. The caller (BAC) passes `bc_done_seqnum` — the sequence number up to which all branches have been committed — and the BPU commits everything in that range.
 
@@ -890,9 +886,9 @@ The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface 
 
 This block spec adopts **Option A** as the primary interface and documents Option B as an alternative in the BAC_Block_Spec.md update interface section.
 
-#### 3.7.2 Two Squash Overloads (Simple vs. Corrective)
+#### 3.9.2 Two Squash Overloads (Simple vs. Corrective)
 
-**Top-level spec (Section 3.3.21):** Shows a unified squash interface with 4 signals: `bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc`. No distinction between simple squash (history-only rollback) and corrective squash (rollback + direction/target correction + RAS fixup).
+**Top-level spec (Section 3.3.21):** Previously showed a unified squash interface with 4 signals (`bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc`) with no distinction between simple and corrective squash. **Now updated** to include `bpu_squash_type`, `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`, aligned with this block spec.
 
 **C++ code:** The `BPredUnit` has **two distinct squash overloads**:
 
@@ -909,50 +905,59 @@ This block spec adopts **Option A** as the primary interface and documents Optio
    ```
    Performs the simple squash first, then corrects the mispredicted branch's direction (`hist->actuallyTaken = actually_taken`), target (`hist->target = corr_target`), and marks it as mispredicted. Also corrects the conditional predictor (`cPred->update()` with `squash=true`), indirect predictor (`iPred->update()` with `squash=true`), and RAS (push/pop/squash depending on `actuallyTaken` and original prediction). Used for branch mispredictions from Commit or Decode.
 
-**Reconciliation:** The block spec's `bpu_squash_type` signal (Section 3.1.1) explicitly encodes whether the squash is simple (type=0) or corrective (type=1). The corrective squash path additionally drives `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`. The top-level spec's `bpu_squash_pc` signal is renamed to `bpu_squash_target` in the block spec for clarity (it carries the corrected target, not the squashed branch's own PC).
+**Reconciliation:** The block spec's `bpu_squash_type` signal (Section 3.1.1) explicitly encodes whether the squash is simple (type=0) or corrective (type=1). The corrective squash path additionally drives `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`. The top-level spec's former `bpu_squash_pc` signal has been renamed to `bpu_squash_target` for clarity (it carries the corrected target, not the squashed branch's own PC).
 
 The two overloads have fundamentally different hardware semantics:
 - Simple squash: walk history deque front-to-back, call `squashHistory()` per entry, no state correction.
 - Corrective squash: same deque walk, plus cPred/iPred/RAS correction on the squashed branch itself, plus RAS push/pop reconciliation.
 
-A hardware implementation MUST distinguish these two cases. The `bpu_squash_type` signal is the mechanism for doing so. The top-level spec's unified interface is a simplification for readability; the block spec's decomposed interface is the hardware-correct representation.
+A hardware implementation MUST distinguish these two cases. The `bpu_squash_type` signal is the mechanism for doing so. The top-level spec formerly used a unified interface as a simplification; it has been updated to include `bpu_squash_type`, `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`, aligning with the block spec's decomposed interface.
 
-#### 3.7.3 Extended Update/Squash Field Provenance
+#### 3.9.3 Extended Update/Squash Field Provenance
 
-The extra fields in the block spec's update and squash signals that are absent from the top-level spec correspond to PredictorHistory fields that are populated at prediction time and needed by the BPU at commit/squash time. The following table reconciles the top-level spec's simplified signals with the block spec's extended signals:
+The block spec's update and squash signals include fields that were formerly absent from the top-level spec but have now been added. The following table reconciles the current top-level spec signals with the block spec's signals, noting which were added or renamed:
 
 | Top-Level Spec Signal | Block Spec Equivalent | Reconciliation |
 |----------------------|----------------------|----------------|
 | `bpu_squash_valid` | `bpu_squash_valid` | Same |
 | `bpu_squash_tid` | `bpu_squash_tid` | Same |
 | `bpu_squash_seqnum` | `bpu_squash_seqnum` | Same |
-| `bpu_squash_pc` | `bpu_squash_target` (+ `bpu_squash_type`) | Top-level spec uses single `_pc` for corrected PC; block spec renames to `_target` for clarity (it carries the corrected target PC, not the squashed branch's own PC). This is a naming deviation from the top-level spec — the signal semantics are equivalent. |
-| (absent) | `bpu_squash_type` | Encodes simple vs corrective squash; essential for hardware |
-| (absent) | `bpu_squash_taken` | `actuallyTaken` — required for RAS correction logic in corrective squash |
-| (absent) | `bpu_squash_from_commit` | Statistics attribution; non-functional |
+| `bpu_squash_target` | `bpu_squash_target` | Same (formerly `bpu_squash_pc` in top-level spec; renamed for clarity) |
+| `bpu_squash_type` | `bpu_squash_type` | Same (added to top-level spec) |
+| `bpu_squash_taken` | `bpu_squash_taken` | Same (added to top-level spec) |
+| `bpu_squash_from_commit` | `bpu_squash_from_commit` | Same (added to top-level spec, marked optional) |
 | `bpu_update_valid` | `bpu_update_valid` | Same |
 | `bpu_update_tid` | `bpu_update_tid` | Same |
-| `bpu_update_pc` | `bpu_update_done_seqnum` | Top-level spec shows per-instruction PC; block spec uses batch `done_sn` model consistent with C++ code |
-| `bpu_update_taken` | (omitted in minimal interface, N/A in batch model) | Batch model commits everything up to `done_sn` without per-entry `taken` signal |
-| `bpu_update_target` | (omitted in minimal interface) | Batch model uses seqNum-based lookup into history SRAM |
-| `bpu_predict_hist` (HistWidth) | `bpu_predict_hist` (HistPtrWidth) | Same signal, refined width naming (see Section 3.1.2 note) |
-| `bpu_placeholder_resp_hist` | (absent in top-level spec) | Top-level spec omits the placeholder response; block spec includes it for the decoupled frontend's `branchPlaceholder()` flow |
+| ~~`bpu_update_pc`~~ | `bpu_update_done_seqnum` | Top-level spec formerly showed per-instruction PC; now uses batch `done_sn` model consistent with C++ code |
+| ~~`bpu_update_taken`~~ | (omitted in minimal interface, N/A in batch model) | Batch model commits everything up to `done_sn` without per-entry `taken` signal |
+| ~~`bpu_update_target`~~ | (omitted in minimal interface) | Batch model uses seqNum-based lookup into history SRAM |
+| ~~`bpu_update_is_uncond`~~ | (omitted in minimal interface) | Batch model uses seqNum-based lookup into history SRAM |
+| `bpu_predict_hist_ptr` (HistPtrWidth) | `bpu_predict_hist_ptr` (HistPtrWidth) | Same signal (formerly `bpu_predict_hist` with `HistWidth` in top-level spec; renamed for consistency) |
+| `bpu_placeholder_resp_hist` | `bpu_placeholder_resp_hist` | Same (added to top-level spec) |
 
-#### 3.7.4 Required Top-Level Spec Updates
+#### 3.9.4 Cross-Spec Update Tracker
 
-The following top-level spec updates are required to align with this block spec (which is the authoritative HW interface definition, validated against the C++ source):
+The following updates have been applied to align the top-level and BAC specs with this block spec (which is the authoritative HW interface definition, validated against the C++ source):
 
-| # | Top-Level Spec Location | Required Change | Rationale |
-|---|------------------------|-----------------|-----------|
-| 1 | Section 3.1.1, PredictorHistory field table | Remove `resteered` field | Dead code in C++ — never set to `true` ([bpred_unit.hh:285, 343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) |
-| 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) |
-| 3 | Section 3.3.21, squash interface | Add `bpu_squash_type`, `bpu_squash_taken`; rename `bpu_squash_pc` to `bpu_squash_target` | C++ has two `squash()` overloads with different semantics ([bpred_unit.hh:114](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L114), [bpred_unit.hh:127-128](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L127-L128)) |
-| 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode |
-| 5 | Section 3.3.21, prediction response | Add `bpu_hist_full` back-pressure signal | Essential for HW correctness — prevents checkpoint buffer overflow |
-| 6 | Section 3.3.21, signal naming | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` | Avoid request/response naming collision |
-| 7 | BAC_Block_Spec.md Section 3.4.2 | Remove `bpu_update_resteered` signal | `resteered` is dead code |
+| # | Top-Level Spec Location | Required Change | Rationale | Status |
+|---|------------------------|-----------------|-----------|--------|
+| 1 | Section 3.1.1, PredictorHistory field table | Remove `resteered` field | Dead code in C++ — never set to `true` ([bpred_unit.hh:285, 343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) | **Applied** ✅ |
+| 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) | **Applied** ✅ |
+| 3 | Section 3.3.21, squash interface | Add `bpu_squash_type`, `bpu_squash_taken`; rename `bpu_squash_pc` to `bpu_squash_target` | C++ has two `squash()` overloads with different semantics ([bpred_unit.hh:114](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L114), [bpred_unit.hh:127-128](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L127-L128)) | **Applied** ✅ |
+| 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode | **Applied** ✅ |
+| 5 | Section 3.3.21, prediction response | Add `bpu_hist_full` back-pressure signal | Essential for HW correctness — prevents checkpoint buffer overflow | **Applied** ✅ |
+| 6 | Section 3.3.21, signal naming | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` | Avoid request/response naming collision | **Applied** ✅ |
+| 7 | BAC_Block_Spec.md Section 3.4.2 | Remove `bpu_update_resteered` signal | `resteered` is dead code | **Applied** ✅ |
+| 8 | Section 3.3.21, squash interface | Add `bpu_squash_from_commit` signal (mark as `[Optional — HW may omit]`) | Statistics attribution only; no functional effect | **Applied** ✅ |
+| 9 | Section 3.3.21, prediction response | Add `bpu_placeholder_resp_hist` signal | Required for decoupled frontend `branchPlaceholder()` flow | **Applied** ✅ |
+| 10 | Section 3.3.21, prediction interface | Add `bpu_predict_req_ready` signal (mark as `[Optional — multi-cycle BPU only]`) | Pipeline back-pressure for multi-cycle BPU configurations | **Applied** ✅ |
+| 11 | Section 3.1.1, PredictorHistory field table | Add `instSize` field; mark `inst`/StaticInstPtr as "Not stored in HW" | HW cannot store `StaticInstPtr`; size must be extracted at prediction time | **Applied** ✅ |
+| 12 | Section 3.3.21, signal width naming | Adopt `HistPtrWidth` as canonical name, replacing `HistWidth` | `HistPtrWidth` is the concrete width under anchor/index encoding; `HistWidth` is generic | **Applied** ✅ |
+| 13 | BAC_Block_Spec.md, squash interface | Rename `bpu_squash_corr_target` to `bpu_squash_target` | Canonical naming: signal carries corrected target, not squashed branch's PC | **Applied** ✅ |
+| 14 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_ftnum` to `bpu_predict_seqnum` | Matches C++ `predict()` parameter; more descriptive of signal's purpose | **Applied** ✅ |
+| 15 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` | Align with top-level spec request/response naming convention | **Applied** ✅ |
 
-### 3.8 Critical vs Non-Critical Path Summary
+### 3.10 Critical vs Non-Critical Path Summary
 
 | Path Category | External Signals | Internal Sub-Block Signals | Timing Requirement |
 |---------------|---------|---------|-------------------|
@@ -1264,7 +1269,7 @@ In hardware, these pointers become indices into per-sub-predictor checkpoint SRA
 | `indirectBranchPred` | `params.indirectBranchPred` | `IndirectPredictor*` | Indirect predictor instance. **Optional sub-predictor:** May be `nullptr` if indirect prediction is not supported. When absent, the C++ code gates all `iPred` calls with `if (iPred)` checks ([bpred_unit.cc:254](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L254), [bpred_unit.cc:384](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L384), [bpred_unit.cc:447](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L447), [bpred_unit.cc:531](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L531)). In hardware, absence of the indirect predictor eliminates the `indHistIdx` field from PredictorHistory, the indirect predictor checkpoint SRAM, and all `iPred`-related interface signals. The `bpu_btb_lookup_is_call`/`is_return` signals and RAS still function independently. |
 | `CondHistCheckpointWidth` | (derived) | `unsigned` | Bit width of the conditional predictor checkpoint storage per history entry. Determined by the conditional predictor configuration. **Derivation formula:** `CondHistCheckpointWidth = GHR_width + local_history_index_width + path_history_width + Σ(tagged_table_index_widths)`, where: `GHR_width = log2(globalPredictorSize)` for gshare/TAGE, `local_history_index_width = log2(localHistoryTableSize)` for local predictors, `path_history_width` = path history register width, `tagged_table_index_widths = Σ(log2(numSets_i) + tagBits_i)` for TAGE-style tagged components. This parameter sizes the conditional predictor checkpoint SRAM and determines the per-entry storage cost in the circular buffer (Section 5.2.1). Typical values: gshare (GHR=20): ~20 bits; TAGE-8 (maxHist=400): ~500 bits; TAGE-SC-L (maxHist=1000): ~1200 bits; perceptron (maxHist=40): ~40 bits. **Worked example (TAGE-8 with `maxHist=400`, `numSets=256`, `tagBits=12`):** `GHR_width = 400`, `path_history_width = 32`, `Σ(tagged_table_index_widths) = 8 × (log2(256) + 12) = 8 × 20 = 160`. Total: `CondHistCheckpointWidth = 400 + 32 + 160 = 592 bits`. |
 
-**Dead code note — `indirectMispredicted` statistic:** The C++ `BPredUnitStats` struct declares `statistics::Scalar indirectMispredicted` at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479), but this counter is **never incremented** anywhere in the BPU code. It is dead code in gem5 and must **not** be implemented as a hardware performance counter. The `bpu_perf_mispredicts` signal (Section 3.5.1) covers the general misprediction count; per-predictor-type misprediction attribution (direction vs. target vs. BTB-miss) is available via the `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)), which are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
+**Dead code note — `indirectMispredicted` statistic:** The C++ `BPredUnitStats` struct declares `statistics::Scalar indirectMispredicted` at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479), but this counter is **never incremented** anywhere in the BPU code. It is dead code in gem5 and must **not** be implemented as a hardware performance counter. The `bpu_perf_mispredicts` signal (Section 3.6) covers the general misprediction count; per-predictor-type misprediction attribution (direction vs. target vs. BTB-miss) is available via the `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)), which are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
 
 ---
 
@@ -1339,7 +1344,7 @@ The fixed-width encoding ensures that each checkpoint SRAM entry has a uniform s
 
 **gem5 approach:** Sub-predictors (`cPred`, `iPred`, `ras`, `btb`) are C++ objects accessed via virtual method calls. The BPredUnit orchestrates them in sequence within `predict()`.
 
-**HW approach:** Sub-predictors are independent SRAM-based blocks with explicit signal interfaces (Section 3.6) and parallel lookup ports. The BPredUnit's role is reduced to: (1) orchestrating sub-predictor call ordering during prediction (Section 3.6.5), (2) arbitrating target-provider priority, (3) managing the history checkpoint buffer, and (4) routing update/squash signals to the correct sub-predictor. The prediction critical path is the union (not sum) of the sub-predictor lookup latencies, as all lookups happen in parallel.
+**HW approach:** Sub-predictors are independent SRAM-based blocks with explicit signal interfaces (Section 3.8) and parallel lookup ports. The BPredUnit's role is reduced to: (1) orchestrating sub-predictor call ordering during prediction (Section 3.8.5), (2) arbitrating target-provider priority, (3) managing the history checkpoint buffer, and (4) routing update/squash signals to the correct sub-predictor. The prediction critical path is the union (not sum) of the sub-predictor lookup latencies, as all lookups happen in parallel.
 
 ### 7.7 Reset and Initialization
 
@@ -1355,7 +1360,7 @@ The BPU is ready to accept predictions immediately after reset — no warm-up se
 
 **Power and clock gating:** When the BPU is in a low-power state (indicated by `bpu_drain_complete` asserted and no prediction requests in flight), the following clock-gating opportunities are available: (1) sub-predictor SRAMs (BTB, cPred counter tables, iPred target cache, RAS stack) can be clock-gated when no prediction, lookup, update, or squash operation is in flight; (2) the conditional predictor's counter tables can be power-gated during long idle periods (e.g., when a thread is halted), since they are only needed for prediction accuracy and will retrain naturally after power-up; (3) the history circular buffer SRAM can be clock-gated when `count == 0` for all threads. Clock gating should not be applied to the prediction request/response registers or the `bpu_hist_full`/`bpu_predict_req_ready` signals, as these must remain active to wake the BPU when a new prediction request arrives.
 
-**Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** via the `bpu_drain_complete` signal (Section 3.5.2) that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This signal may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
+**Drain semantics:** The C++ `drainSanityCheck()` method ([bpred_unit.hh:86](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L86)) asserts that all `predHist` deques are empty after drain. However, it does **not** verify that sub-predictor checkpoint SRAMs are empty — a known C++ limitation where drain may leave sub-predictor speculative state in a checkpointed but not-yet-committed state. A hardware implementation must provide a **drain-complete indication** via the `bpu_drain_complete` signal (Section 3.7) that asserts only when all internal queues are empty: (1) the per-thread history circular buffer (`count == 0` for all threads), (2) all sub-predictor checkpoint SRAMs (`count == 0` for each), and (3) no in-flight prediction requests. This signal may be used by the pipeline controller to confirm that the BPU is fully drained before entering a low-power state or performing a context switch. The drain-complete signal is non-critical and may be registered.
 
 ---
 
@@ -1553,7 +1558,7 @@ This section documents each review issue, whether it was validated against the C
 
 **Validation:** ✅ Validated. The C++ code defines `ppBranches` ([bpred_unit.hh:505](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L505)) and `ppMisses` ([bpred_unit.hh:508](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L508)) as PMU probe points, fired at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136) and [bpred_unit.cc:369](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L369) respectively. These are software observability hooks with no HW equivalent.
 
-**Change:** Added Section 3.5.1 "Performance Counter Signals" with explicit `bpu_perf_branches` and `bpu_perf_mispredicts` output signals that replace the C++ probe points. Added the observability category to the critical vs non-critical path summary table (Section 3.7). Noted that additional counters may be added based on the existing C++ statistics.
+**Change:** Added Section 3.6 "Performance Counter Signals" with explicit `bpu_perf_branches` and `bpu_perf_mispredicts` output signals that replace the C++ probe points. Added the observability category to the critical vs non-critical path summary table (Section 3.10). Noted that additional counters may be added based on the existing C++ statistics.
 
 ### MM-A4: BTB update atomicity / write port conflict
 
@@ -1575,9 +1580,9 @@ This section documents each review issue, whether it was validated against the C
 
 **Issue:** The `resteered` field is flagged as unused in C++ but still listed in the top-level spec. The block spec should explicitly demand (not just recommend) the top-level spec update.
 
-**Validation:** ✅ Validated. The C++ code at [bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343) declares `bool resteered` initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. The top-level spec ([HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md) Section 3.1.1, line 501) still lists it. The BAC_Block_Spec.md Section 3.4.2 also references `bpu_update_resteered`.
+**Validation:** ✅ Validated. The C++ code at [bpred_unit.hh:343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L343) declares `bool resteered` initialized to `false` ([bpred_unit.hh:285](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) and never set to `true` anywhere in the codebase. The top-level spec formerly listed it (Section 3.1.1, line 501); it has now been struck through. The BAC_Block_Spec.md formerly referenced `bpu_update_resteered`; it has been removed.
 
-**Change:** Strengthened the `resteered` field note in Section 2.2 from "should be updated" to "requires" the top-level spec update. Added C++ source line references. Added cross-reference to BAC_Block_Spec.md's `bpu_update_resteered` signal that should also be removed. Added explicit statement that the field must not appear in any hardware implementation.
+**Change:** Strengthened the `resteered` field note in Section 2.2 to explicitly demand the top-level spec update. Added C++ source line references. Added cross-reference to BAC_Block_Spec.md's `bpu_update_resteered` signal. Added explicit statement that the field must not appear in any hardware implementation. **All cross-spec updates applied.**
 
 ### GLM-R9: Consolidate speculativeHistUpdate rationale
 
@@ -1673,7 +1678,7 @@ This section documents each review issue, whether it was validated against the C
 
 **Validation:** ✅ Validated. The stat is declared at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479) but never incremented in `bpred_unit.cc`.
 
-**Change:** Added note to Section 3.5.1 that `indirectMispredicted` is dead code and should not be implemented as a HW counter.
+**Change:** Added note to Section 3.6 that `indirectMispredicted` is dead code and should not be implemented as a HW counter.
 
 ### REV2-9: Add `branchPlaceholder()` interaction with `requiresBTBHit=false`
 
@@ -1689,13 +1694,13 @@ This section documents each review issue, whether it was validated against the C
 
 **Validation:** ✅ Validated. Cross-block observations X-1, X-2, X-5, X-6 all identify top-level spec issues.
 
-**Change:** Added Section 3.6.4 "Required Top-Level Spec Updates" with a consolidated table of 7 required changes, each with C++ source validation and rationale.
+**Change:** Added Section 3.9.4 "Cross-Spec Update Tracker" with a consolidated table of 15 required changes, each with C++ source validation and rationale. All 15 items have been applied to the top-level and BAC specs.
 
 ### REV2-11: Add canonical naming recommendation
 
 **Issue:** Three different names for the same signal width concept (`HistWidth`/`HistPtrWidth`/`BPUHistIdxWidth`) and two names for the same signal (`bpu_predict_seqnum`/`bpu_predict_ftnum`, `bpu_squash_target`/`bpu_squash_pc`).
 
-**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec already reconciles the names but doesn't recommend a canonical choice.
+**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec now recommends canonical names and all have been applied across specs: `HistPtrWidth` replaces `HistWidth`/`BPUHistIdxWidth`, `bpu_predict_seqnum` replaces `bpu_predict_ftnum`, `bpu_squash_target` replaces `bpu_squash_pc`, and `bpu_predict_req_branch_type`/`bpu_predict_resp_branch_type` replace `bpu_predict_branch_type`.
 
 **Change:** Added "Canonical naming recommendation" to Section 3.1.2 note, recommending `HistPtrWidth`, `bpu_predict_seqnum`, and `bpu_squash_target` as the canonical names across all specs.
 
@@ -1785,7 +1790,7 @@ This section documents each review issue, whether it was validated against the C
 
 **Validation:** ✅ Validated. The C++ code at [bpred_unit.cc:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L136) fires `ppBranches->notify(1)` at the start of `predict()`, before the prediction algorithm executes. The HW equivalent is a pulse on request acceptance, not response production.
 
-**Change:** Updated `bpu_perf_branches` description in Section 3.5.1 to clarify that the pulse fires on request acceptance (before prediction result is computed), and noted the semantic distinction for downstream PMU counters.
+**Change:** Updated `bpu_perf_branches` description in Section 3.6 to clarify that the pulse fires on request acceptance (before prediction result is computed), and noted the semantic distinction for downstream PMU counters.
 
 ### REV3-5: Multi-cycle BPU may need `bpu_predict_req_ready` signal
 
@@ -1809,15 +1814,15 @@ This section documents each review issue, whether it was validated against the C
 
 **Validation:** ✅ Validated. The C++ `drainSanityCheck()` at [bpred_unit.cc:86-92](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L86-L92) only asserts `predHist` deques are empty. Sub-predictor checkpoint state is not verified. The hardware implementation needs a formal output signal that the pipeline controller can sample to confirm drain completion.
 
-**Change:** Added Section 3.5.2 "Drain-Complete Signal" with formal signal definition table (`bpu_drain_complete`, 1-bit, BPU→Pipeline Controller, non-critical), assertion conditions (3 conditions: history buffer empty, checkpoint SRAMs empty, no in-flight requests), usage notes, and relationship to C++ `drainSanityCheck()`. Updated Section 3.8 observability category to include `bpu_drain_complete`. Updated Section 7.7 drain semantics paragraph to reference the formal signal definition in Section 3.5.2.
+**Change:** Added Section 3.7 "Drain-Complete Signal" with formal signal definition table (`bpu_drain_complete`, 1-bit, BPU→Pipeline Controller, non-critical), assertion conditions (3 conditions: history buffer empty, checkpoint SRAMs empty, no in-flight requests), usage notes, and relationship to C++ `drainSanityCheck()`. Updated Section 3.10 observability category to include `bpu_drain_complete`. Updated Section 7.7 drain semantics paragraph to reference the formal signal definition in Section 3.7.
 
-### REV5-1: `ras->commit()` mispredict flag — fix contradiction between Section 2.4 and Section 3.6.4
+### REV5-1: `ras->commit()` mispredict flag — fix contradiction between Section 2.4 and Section 3.8.4
 
-**Issue:** Section 2.4 step 4 states that `ras->commit()` "corrects the committed RAS state" based on the `mispredict` flag (e.g., pushing a return address for a mispredicted-not-taken call). However, Section 3.6.4 states that the `mispredict` flag is "used for statistics only" and "does not affect RAS state." These two statements contradict each other. (Identified by Kimi review, Section 7.1.3.)
+**Issue:** Section 2.4 step 4 states that `ras->commit()` "corrects the committed RAS state" based on the `mispredict` flag (e.g., pushing a return address for a mispredicted-not-taken call). However, Section 3.8.4 states that the `mispredict` flag is "used for statistics only" and "does not affect RAS state." These two statements contradict each other. (Identified by Kimi review, Section 7.1.3.)
 
-**Validation:** ✅ Validated against C++ source. The `ras->commit()` implementation at [ras.cc:251-303](file:///home/cp/gem5/src/cpu/pred/ras.cc#L251-L303) uses the `misp` parameter only for statistics (`stats.incorrect`/`stats.correct` at lines 291-295). It does not modify RAS state — all RAS state correction is performed at corrective squash time ([bpred_unit.cc:538-577](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L538-L577)). Section 3.6.4 is correct; Section 2.4 step 4 was incorrect.
+**Validation:** ✅ Validated against C++ source. The `ras->commit()` implementation at [ras.cc:251-303](file:///home/cp/gem5/src/cpu/pred/ras.cc#L251-L303) uses the `misp` parameter only for statistics (`stats.incorrect`/`stats.correct` at lines 291-295). It does not modify RAS state — all RAS state correction is performed at corrective squash time ([bpred_unit.cc:538-577](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L538-L577)). Section 3.8.4 is correct; Section 2.4 step 4 was incorrect.
 
-**Change:** Fixed Section 2.4 step 4 to correctly describe `ras->commit()` as performing: (a) checkpoint release, and (b) statistics update using the `mispredict` flag. Removed the incorrect claim that commit-time RAS state correction occurs. Added explicit statement that all RAS state correction happens at corrective squash time (Section 2.5.2, step 6). Added C++ source reference to [ras.cc:291-295](file:///home/cp/gem5/src/cpu/pred/ras.cc#L291-L295). Added cross-reference to Section 3.6.4.
+**Change:** Fixed Section 2.4 step 4 to correctly describe `ras->commit()` as performing: (a) checkpoint release, and (b) statistics update using the `mispredict` flag. Removed the incorrect claim that commit-time RAS state correction occurs. Added explicit statement that all RAS state correction happens at corrective squash time (Section 2.5.2, step 6). Added C++ source reference to [ras.cc:291-295](file:///home/cp/gem5/src/cpu/pred/ras.cc#L291-L295). Added cross-reference to Section 3.8.4.
 
 ### REV5-2: PredictorHistory `inst` field — explicitly state StaticInstPtr is not stored in HW
 
@@ -1877,19 +1882,19 @@ This section documents each review issue, whether it was validated against the C
 
 ### REV6-5: CondHistDepth == MaxBPUHistoryDepth relationship not explicit
 
-**Issue:** The conditional predictor interface table (Section 3.6.2) lists `cPred_lookup_hist_idx` as `log2(CondHistDepth)` bits, but the relationship between `CondHistDepth` and `MaxBPUHistoryDepth` is not stated explicitly. (Identified by Kimi review Section 3.6, action item B2.)
+**Issue:** The conditional predictor interface table (Section 3.8.2) lists `cPred_lookup_hist_idx` as `log2(CondHistDepth)` bits, but the relationship between `CondHistDepth` and `MaxBPUHistoryDepth` is not stated explicitly. (Identified by Kimi review Section 3.6, action item B2.)
 
-**Validation:** ✅ Validated. The C++ code uses a shared `predHist` deque ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)) that holds entries for all sub-predictors. Each prediction allocates one entry in both the BPU's history buffer and the conditional predictor's checkpoint SRAM, so their depths must match. The spec's Section 3.6.2 already states `CondHistDepth == MaxBPUHistoryDepth` but the relationship and its implications for index width were not fully explained.
+**Validation:** ✅ Validated. The C++ code uses a shared `predHist` deque ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)) that holds entries for all sub-predictors. Each prediction allocates one entry in both the BPU's history buffer and the conditional predictor's checkpoint SRAM, so their depths must match. The spec's Section 3.8.2 already states `CondHistDepth == MaxBPUHistoryDepth` but the relationship and its implications for index width were not fully explained.
 
-**Change:** Expanded the "Checkpoint index width" note in Section 3.6.2 to explicitly state `CondHistDepth == MaxBPUHistoryDepth`, explain why (each prediction allocates one entry in both structures), and derive the relationship between `log2(CondHistDepth)` and `HistPtrWidth`.
+**Change:** Expanded the "Checkpoint index width" note in Section 3.8.2 to explicitly state `CondHistDepth == MaxBPUHistoryDepth`, explain why (each prediction allocates one entry in both structures), and derive the relationship between `log2(CondHistDepth)` and `HistPtrWidth`.
 
-### REV6-6: Forward reference from Section 2.1 to Section 3.6.5
+### REV6-6: Forward reference from Section 2.1 to Section 3.8.5
 
-**Issue:** Section 2.1 describes the prediction pipeline at a high level, and Section 3.6.5 provides the signal-level interaction diagram. A forward reference would help readers navigate. (Identified by Kimi review Section 10.2, action item B3.)
+**Issue:** Section 2.1 describes the prediction pipeline at a high level, and Section 3.8.5 provides the signal-level interaction diagram. A forward reference would help readers navigate. (Identified by Kimi review Section 10.2, action item B3.)
 
 **Validation:** ✅ Validated. The two sections serve different purposes (algorithm vs. signals) and some redundancy is intentional, but a cross-reference aids navigation.
 
-**Change:** Added a forward reference sentence after the priority chain description in Section 2.1, directing readers to Section 3.6.5 for the signal-level interaction diagram.
+**Change:** Added a forward reference sentence after the priority chain description in Section 2.1, directing readers to Section 3.8.5 for the signal-level interaction diagram.
 
 ### REV6-7: Clarify cPred->updateHistories() gate is internal to conditional predictor
 
@@ -1925,7 +1930,7 @@ This section documents each review issue, whether it was validated against the C
 
 ### REV7-4: `indirectMispredicted` dead code note in Design Parameters
 
-**Issue:** The `indirectMispredicted` stat is identified as dead code in Section 3.5.1 but is not mentioned in Section 6 (Design Parameters), where implementers look for parameter definitions. A note should be added to Section 6 to prevent implementing a dead counter. (Identified by DS review M4, GLM review minor issue 4.)
+**Issue:** The `indirectMispredicted` stat is identified as dead code in Section 3.6 but is not mentioned in Section 6 (Design Parameters), where implementers look for parameter definitions. A note should be added to Section 6 to prevent implementing a dead counter. (Identified by DS review M4, GLM review minor issue 4.)
 
 **Validation:** ✅ Validated. The stat is declared at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479) but never incremented in `bpred_unit.cc`. The `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)) provide the equivalent functionality and are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
 
