@@ -2187,7 +2187,131 @@ procedure invalidate(tid):
 
 ---
 
-## 9. Statistics
+## 9. PyMTL3 CL Implementation Design Choices
+
+This section documents the design decisions made for the PyMTL3 cycle-level (CL) implementation of the FTQ. These choices constrain the parameter space described in Section 6 and guide the CL model structure.
+
+### 9.1 Target Configuration
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| **ISA** | RISC-V 64-bit | Fixed 4-byte instructions; `PCStateWidth=64`; `instShiftAmt=2` |
+| **Frontend mode** | Decoupled | FTQ sits between BAC and Fetch as a separate pipeline stage |
+| **FTQSize** | Auto-sized | Derived from `BPU_latency * maxFTPerCycle + fetch_consumption_latency` at elaboration time. Default: 8 entries per thread |
+| **maxFTPerCycle** | Configurable (default 1) | Start with 1 (single-ported SRAM). >1 requires speculative prefetch (Option A) |
+| **maxTakenPredPerCycle** | 1 | Matches gem5 default; no need for >1 in typical workloads |
+| **BPU history encoding** | Option 1 (anchor/index) | `bpu_history_idx` (HistPtrWidth=8 bits) replaces full PredictorHistory struct |
+| **numThreads** | Parameterized (SMT from start) | Per-thread SRAM banks with round-robin thread selection |
+
+### 9.2 Memory Implementation Choices
+
+| Design Choice | Selection | Rationale |
+|---------------|-----------|-----------|
+| **SRAM structure** | Circular SRAM buffer | Per-thread banking (4 independent SRAMs for MaxThreads=4). Each bank: 1W+1R (or 1W+2R for full-performance). No CAM required |
+| **Speculative prefetch** | Configurable (default Option B) | Option B (shadow register with idle-cycle prefetch) for `maxFTPerCycle=1`. Option A (second read port, 1W+2R) available for `maxFTPerCycle>1` or zero-bubble requirement |
+| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Saves 48 bits/entry (19% area reduction: 253→204 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum` |
+| **tid field** | Omit from SRAM entry | Per-thread banking makes `tid` implicit from bank selection. `ftq_tid` signal on `bac_to_ftq` interface still required for bank selection |
+| **actuallyTaken** | Store in BPU metadata SRAM | Not in FTQ entry. Avoids hidden third SRAM write port. Matches gem5 C++ implementation |
+| **end_pc null encoding** | MaxAddr sentinel | Eliminates dedicated `ftq_end_pc_valid` bit. Simpler than explicit valid bit |
+| **Status enum** | 3 states: Invalid=0, Valid=1, Locked=2 | Omit `Full` state (dead code -- never assigned in C++). Use counter comparison (`count[tid] >= FTQSize`) for fullness detection |
+
+### 9.3 Dead Code Handling
+
+The following C++ artifacts are **omitted** from the CL model:
+
+| Dead Code | Section | Action |
+|-----------|---------|--------|
+| `forAllForward` | 2.11 | Omit entirely. Zero call sites in gem5 |
+| Status enum `Full` | 5.2 | Omit from HW status enum. Use counter comparison |
+| `resteered` field | 2.1 | Omit. Dead code -- never set to `true` |
+| Probe points (`ppFTQInsert`, `ppFTQRemove`) | 3.7 | Omit. Squash reduces to single-cycle pointer reset |
+| `squashSanityCheck()` | 2.4 | Omit. Debug-only assertion |
+| `stats.locks` | 9 | Omit. C++ bug -- declared but never incremented |
+| `ftq_empty` signal | 3.2 | Omit. Logically redundant with `ftq_entry_count == 0` and `!ftq_head_ready` |
+
+### 9.4 Clock Gating Strategy
+
+| State | Clock Gating | Rationale |
+|-------|-------------|-----------|
+| `Valid` + `count == 0` | **Gate** | No active entries; no reads needed until BAC produces new entries |
+| `Valid` + `count > 0` | **Do not gate** | Active entries; Fetch may read at any time |
+| `Invalid` + `count > 0` | **Do not gate** | SRAM entries still needed by `squashBpuHistories()` |
+| `Invalid` + `count == 0` | **Gate** | No active entries; safe to gate |
+| `Locked` | **Do not gate** | Head entry must remain readable by Fetch |
+
+Control signal: `gate_clock[tid] = (ftqStatus[tid] == Valid && count[tid] == 0) || (ftqStatus[tid] == Invalid && count[tid] == 0)`
+
+### 9.5 Signal Simplifications
+
+| Signal | Status | Rationale |
+|--------|--------|-----------|
+| `ftq_empty` | **Omit** | Redundant with `ftq_entry_count == 0` and `!ftq_head_ready` |
+| `forAllForward` interface | **Omit** | Dead code -- zero call sites |
+| `ftq_end_pc_valid` | **Omit** | Replaced by `MaxAddr` sentinel encoding |
+| `ftq_entry_valid` (per-entry) | **Omit** | Entry validity is implicit from position relative to head/tail pointers |
+
+### 9.6 CL Model Structure
+
+```
+FTQCL
+├── construct(s, num_threads=1, ftq_size=8, pc_state_width=64,
+│              ft_seq_num_width=48, hist_ptr_width=8,
+│              fetch_target_width=32, max_ft_per_cycle=1,
+│              max_taken_pred_per_cycle=1, bpu_latency=1,
+│              prefetch_option='B', seqnum_bypass=True)
+├── CalleeIfcCL: insert(tid, fetch_target)
+├── CalleeIfcCL: readHead(tid) -> ftq_head_entry
+├── CalleeIfcCL: popHead(tid) -> (success, fail_reason)
+├── CalleeIfcCL: squash(tid)
+├── CalleeIfcCL: invalidate(tid)
+├── CalleeIfcCL: lock(tid)
+├── CalleeIfcCL: unlock(tid)
+├── CalleeIfcCL: iterStart(tid)
+├── CalleeIfcCL: iterNext(tid) -> ftq_iter_entry
+├── CalleeIfcCL: isFull(tid) -> bool
+├── CalleeIfcCL: isEmpty(tid) -> bool
+├── CalleeIfcCL: resetState(tid)
+├── Sub-components:
+│   ├── Per-thread SRAM banks (num_threads x ftq_size x entry_width)
+│   ├── ftq_head_reg (per thread: registered head buffer)
+│   ├── ftq_next_reg (per thread: shadow register for Option B prefetch)
+│   ├── Head/tail pointers (per thread: log2(ftq_size) bits)
+│   ├── iter_idx (per thread: log2(ftq_size) bits)
+│   └── Status registers (per thread: 2-bit enum)
+├── Internal state:
+│   ├── buffer: list[list[dict]]  # per-thread circular SRAM
+│   ├── head_idx: list[int]       # per-thread head pointer
+│   ├── tail_idx: list[int]       # per-thread tail pointer
+│   ├── count: list[int]          # per-thread entry count
+│   ├── ftq_status: list[int]     # per-thread status enum
+│   ├── ftq_head_reg: list[dict]  # per-thread registered head
+│   ├── ftq_next_reg: list[dict]  # per-thread shadow register (Option B)
+│   ├── next_valid: list[bool]    # per-thread shadow register valid
+│   ├── iter_idx: list[int]       # per-thread iteration index
+│   ├── iter_active: list[bool]   # per-thread iteration in progress
+│   └── gate_clock: list[bool]    # per-thread clock gating control
+└── @update_once: interface method dispatch (readHead, isFull, isEmpty)
+    @update_ff: state updates (insert, popHead, squash, invalidate,
+                lock, unlock, iterStart, iterNext, resetState,
+                pointer management, SRAM reads/writes, clock gating)
+```
+
+### 9.7 Key CL Modeling Rules
+
+1. **Interface methods** (`readHead`, `isFull`, `isEmpty`) use `@update_once` (combinational reads)
+2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `unlock`, `iterStart`, `iterNext`, `resetState`) use `@update_ff` (sequential state changes)
+3. **Python objects** (per-thread state lists, SRAM as list of dicts) use `=` assignment in `@update_ff`
+4. **Bits signals** (head/tail pointers, iter_idx, status) use `mk_bits(n)` for parameterized widths
+5. **Per-thread banking**: Each thread has independent SRAM bank, head/tail pointers, and status register
+6. **Circular buffer**: `head_idx[tid]` and `tail_idx[tid]` wrap modulo `ftq_size`
+7. **Shadow register prefetch (Option B)**: During idle cycles (Fetch not consuming), prefetch `buffer[(head_idx[tid] + 1) % ftq_size]` into `ftq_next_reg[tid]`. On `popHead()`, promote `ftq_next_reg` to `ftq_head_reg` if `next_valid[tid]`; otherwise fall back to 1-cycle SRAM read
+8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output. Not stored in SRAM. During `forAllBackward` iteration, `ftq_iter_entry` does not include seqnum
+9. **Squash optimization**: Without probe points, `squash()` is a single-cycle pointer reset (set `count[tid]=0`, `head_idx[tid]=tail_idx[tid]`, `ftq_status[tid]=Valid`)
+10. **Clock gating**: Gate SRAM clock when `ftq_status[tid] in {Valid, Invalid} and count[tid] == 0`
+
+---
+
+## 10. Statistics
 
 The following performance counters are maintained (per-thread where applicable):
 
@@ -2201,13 +2325,13 @@ The following performance counters are maintained (per-thread where applicable):
 
 ---
 
-## 10. Review Issue Resolutions
+## 11. Review Issue Resolutions
 
 This section documents the review issues raised against the FTQ block spec,
 whether each was validated against the C++ O3 source code, and what changes
 were made.
 
-### 10.1 FTQ-S1: `actuallyTaken` write-back creates hidden third SRAM write port
+### 11.1 FTQ-S1: `actuallyTaken` write-back creates hidden third SRAM write port
 
 **Status:** Validated. **Change made.**
 
@@ -2231,7 +2355,7 @@ in the FTQ: use a separate small SRAM indexed by FTQ entry position (avoiding
 CAM search and additional write port on the main SRAM). The main FTQ SRAM
 retains its 1-write-port + 1-read-port minimum configuration.
 
-### 10.2 FTQ-S2: Head entry must be register-backed for timing
+### 11.2 FTQ-S2: Head entry must be register-backed for timing
 
 **Status:** Validated. **Change made.**
 
@@ -2253,7 +2377,7 @@ Critical Path 1 in Section 4.5 to explicitly reference the head buffer
 mechanism and explain why it is needed (SRAM read latency vs. combinational
 access requirement).
 
-### 10.3 FTQ-M1: FTSeqNum wrap-around recommends ≥48 bits but no default value
+### 11.3 FTQ-M1: FTSeqNum wrap-around recommends ≥48 bits but no default value
 
 **Status:** Validated. **Change made.**
 
@@ -2269,7 +2393,7 @@ The spec's wrap-around analysis shows 48 bits is sufficient (2.8 years at 1 GHz)
 is sufficient for hardware. Changed the "Default / Typical Value" column from
 "48-64 bits" to "48 (default; ...)".
 
-### 10.4 FTQ-M2: `ftq_entries[MaxWidth]` vs `ftq_head_entry` cross-reference
+### 11.4 FTQ-M2: `ftq_entries[MaxWidth]` vs `ftq_head_entry` cross-reference
 
 **Status:** Validated. **Change made.**
 
@@ -2287,7 +2411,7 @@ notes this mapping in Section 3.1.2.
 interface) pointing to Section 7.7 for the full reconciliation rationale, and
 noting that the top-level spec has been updated to reflect the mapping.
 
-### 10.5 FTQ-M3: `bpuHistory` terminology disambiguation duplicated between FTQ and BAC specs
+### 11.5 FTQ-M3: `bpuHistory` terminology disambiguation duplicated between FTQ and BAC specs
 
 **Status:** Validated. **Change made.**
 
@@ -2304,7 +2428,7 @@ BPU history terminology definitions. The FTQ spec now states that its
 terminology is aligned with the BAC spec rather than independently defining
 the same concepts.
 
-### 10.6 Kimi: `popHead()` failure case leaves stale FT at head
+### 11.6 Kimi: `popHead()` failure case leaves stale FT at head
 
 **Status:** Validated. **Change made.**
 
@@ -2324,7 +2448,7 @@ before Fetch attempts `popHead()`. The failure path should still be
 implemented as a safety mechanism, but the common-case path avoids the
 recovery latency.
 
-### 10.7 Kimi: `unique_ptr<PCStateBase>` needs fixed-width encoding for hardware
+### 11.7 Kimi: `unique_ptr<PCStateBase>` needs fixed-width encoding for hardware
 
 **Status:** Validated. **Change made.**
 
@@ -2343,7 +2467,7 @@ for hardware (fixed-width `PCStateWidth`-bit values per Section 5.5 of the
 parent spec), handling of the `nullptr` state for `end_pc` (dedicated valid
 bit or `MaxAddr` sentinel), and ISA-specific considerations.
 
-### 10.8 FTQ-M4: `Full` status enum value is dead code
+### 11.8 FTQ-M4: `Full` status enum value is dead code
 
 **Status:** Validated. **Change made.**
 
@@ -2372,7 +2496,7 @@ code:
 below the table with validation details citing specific line numbers for all
 `ftqStatus` assignments.
 
-### 10.9 FTQ-M5: Concurrent `ftq_invalidate` and `ftq_squash` arbitration undefined
+### 11.9 FTQ-M5: Concurrent `ftq_invalidate` and `ftq_squash` arbitration undefined
 
 **Status:** Validated. **Change made.**
 
@@ -2409,7 +2533,7 @@ and restores Valid state, subsuming invalidate's effect. Includes pseudocode
 implementation and validation against C++ code confirming the rule matches
 gem5's sequential execution semantics.
 
-### 10.10 FTQ-L1: SRAM read latency for `ftq_head_reg` update after `popHead()`
+### 11.10 FTQ-L1: SRAM read latency for `ftq_head_reg` update after `popHead()`
 
 **Status:** Validated. **Change made.**
 
@@ -2438,7 +2562,7 @@ asynchronous (combinational-read) SRAM that eliminates the bubble, (c) the
 avoids the SRAM read. Updated Critical Path 1 in Section 4.5 to reference
 the SRAM read latency and the bubble.
 
-### 10.11 GLM-S1: Missing signal `ftq_redirect_valid`
+### 11.11 GLM-S1: Missing signal `ftq_redirect_valid`
 
 **Status:** Invalid. **No change made.**
 
@@ -2455,7 +2579,7 @@ all redirect-to-FTQ interactions via `squashBpuHistories()` → `ftq->squash()`.
 The FTQ block spec already documents all FTQ-relevant redirect recovery paths
 in Section 4.3 (Recovery Timing). No `ftq_redirect_valid` signal is needed.
 
-### 10.12 GLM-S2: `ftq_entry_valid` timing not specified (combinational vs. registered)
+### 11.12 GLM-S2: `ftq_entry_valid` timing not specified (combinational vs. registered)
 
 **Status:** Partially valid. **Change made.**
 
@@ -2477,7 +2601,7 @@ into empty queue, squash recovery). This makes the timing information
 accessible directly from the interface specification without cross-referencing
 other sections.
 
-### 10.13 GLM-S3: Squash vs. redirect semantics overlap
+### 11.13 GLM-S3: Squash vs. redirect semantics overlap
 
 **Status:** Validated. **Change made.**
 
@@ -2499,7 +2623,7 @@ redirect (pipeline-wide, indirect effect on FTQ), FTQ-squash (FTQ-only,
 direct effect), and FTQ-invalidate (FTQ-only, immediate block). Noted that
 the top-level spec's `redirect_valid` does not directly connect to the FTQ.
 
-### 10.14 GLM-L1: FTQ entry size calculation needs concrete numerical example
+### 11.14 GLM-L1: FTQ entry size calculation needs concrete numerical example
 
 **Status:** Validated. **Change made.**
 
@@ -2517,7 +2641,7 @@ structure in Section 2.1, computing total entry size for RV64 (PCStateWidth=64)
 with FTQSize=8 and HistWidth=8: ~254 bits/entry, ~254 bytes total for 8
 entries. Also provided an x86 estimate (PCStateWidth≈96): ~348 bytes.
 
-### 10.15 GLM-L2: Redundancy between Section 2.1 (entry format) and Section 3 (interface signals)
+### 11.15 GLM-L2: Redundancy between Section 2.1 (entry format) and Section 3 (interface signals)
 
 **Status:** Validated. **Change made.**
 
@@ -2536,7 +2660,7 @@ valid-signal behavior). Removed the redundant Timing column from the
 `bac_to_ftq` table since all signals share the same timing (Registered),
 documented once in the section header.
 
-### 10.16 GLM-L3: Missing parameter `FTQCommitSquashWidth`
+### 11.16 GLM-L3: Missing parameter `FTQCommitSquashWidth`
 
 **Status:** Invalid. **No change made.**
 
@@ -2551,7 +2675,7 @@ which controls how many ROB entries are squashed per cycle. The FTQ's
 HW optimization) — there is no per-entry squash width. The `squashWidth`
 parameter is irrelevant to the FTQ and belongs in the ROB block spec.
 
-### 10.17 Kimi: Signal timing descriptions could be more explicit for the Fetch interface
+### 11.17 Kimi: Signal timing descriptions could be more explicit for the Fetch interface
 
 **Status:** Partially valid. **Change made.**
 
@@ -2566,7 +2690,7 @@ table — it was in Section 2.7 and Section 4.5.
 **Change:** Same as 10.12 — added explicit transition timing for
 `ftq_head_valid` in the Section 3.2 interface table.
 
-### 10.18 Kimi: Squash vs. redirect semantics overlap
+### 11.18 Kimi: Squash vs. redirect semantics overlap
 
 **Status:** Validated. **Change made.**
 
@@ -2576,7 +2700,7 @@ clarified.
 **Change:** Same as 10.13 — added "Squash vs. redirect terminology" note in
 Section 2.4.
 
-### 10.19 Kimi: Missing discussion of FTQ fullness back-pressure on Fetch/BPredUnit
+### 11.19 Kimi: Missing discussion of FTQ fullness back-pressure on Fetch/BPredUnit
 
 **Status:** Validated. **Change made.**
 
@@ -2597,7 +2721,7 @@ FTQFull → BAC stops prediction → Fetch drains FTQ → FTQ not full → BAC
 resumes. Explicitly noted that FTQ fullness does NOT directly stall Fetch —
 the back-pressure is entirely on the producer side (BAC).
 
-### 10.20 DS: Cross-reference to BAC block spec for branch resolution
+### 11.20 DS: Cross-reference to BAC block spec for branch resolution
 
 **Status:** Validated. **Change made.**
 
@@ -2614,7 +2738,7 @@ responsibility description (Section 1.1, item 4), noting that BAC detects
 mispredictions and orchestrates the `squashBpuHistories()` → `ftq->squash()`
 recovery sequence.
 
-### 10.21 MM: `forAllForward` dead-code note should include verification reference
+### 11.21 MM: `forAllForward` dead-code note should include verification reference
 
 **Status:** Validated. **Change made.**
 
@@ -2630,7 +2754,7 @@ zero call sites. The dead-code claim is confirmed.
 **Change:** Added a "Verification" note to the `forAllForward` entry in
 Section 2.10, documenting the grep command and result (zero call sites).
 
-### 10.22 MM: `pop_head_resp_fail_reason` should be mandatory, not recommended
+### 11.22 MM: `pop_head_resp_fail_reason` should be mandatory, not recommended
 
 **Status:** Validated. **Change made.**
 
@@ -2656,7 +2780,7 @@ Section 3.4 from "recommended" to "mandatory", with justification that
 the two failure cases have different FTQ state effects and explicit
 encoding avoids fragile post-pop state inference.
 
-### 10.23 MM: `bpu_history_valid` flag interaction with `popHead` Failure Case 1 timing should be explicit
+### 11.23 MM: `bpu_history_valid` flag interaction with `popHead` Failure Case 1 timing should be explicit
 
 **Status:** Validated. **Change made.**
 
@@ -2678,7 +2802,7 @@ machine (Invalid blocks consumption) but was not stated explicitly.
 the next `popHead()` attempt because the FTQ is `Invalid` (blocking
 consumption) until BAC completes the full recovery sequence.
 
-### 10.24 MM: Speculative prefetch should include concrete read-port requirement
+### 11.24 MM: Speculative prefetch should include concrete read-port requirement
 
 **Status:** Validated. **Change made.**
 
@@ -2699,7 +2823,7 @@ table in Section 2.7 with three options: (A) second read port (1W+2R SRAM),
 time-multiplexed read (1W+1R shared). Includes a recommendation for Option B
 as the best area/performance trade-off.
 
-### 10.25 MM: 1-cycle bubble after `popHead()` impact on Fetch throughput should be quantified
+### 11.25 MM: 1-cycle bubble after `popHead()` impact on Fetch throughput should be quantified
 
 **Status:** Validated. **Change made.**
 
@@ -2719,7 +2843,7 @@ sizes: single-instruction FTs (50% utilization), 2-instruction FTs (67%),
 4-instruction FTs (80%), 8-instruction FTs (89%). Noted that the bubble is
 most impactful for short basic blocks.
 
-### 10.26 MM: `pcOffset`/`blkOffset` cross-reference with Fetch spec should be explicit
+### 11.26 MM: `pcOffset`/`blkOffset` cross-reference with Fetch spec should be explicit
 
 **Status:** Validated. **Change made.**
 
@@ -2743,7 +2867,7 @@ Section 2.1 after the boundary semantics discussion, mapping FTQ's
 C++ source line references. Noted that the Fetch block spec provides the
 authoritative definitions.
 
-### 10.27 DS: Head buffer update on enqueue-to-empty-FTQ
+### 11.27 DS: Head buffer update on enqueue-to-empty-FTQ
 
 **Status:** Already addressed. **No change needed.**
 
@@ -2754,7 +2878,7 @@ when BAC inserts into an empty queue.
 empty queue — no SRAM read needed" note documenting data forwarding from
 `bac_to_ftq` to `ftq_head_reg` without an additional SRAM read cycle.
 
-### 10.28 DS: SRAM port conflict during concurrent enqueue+dequeue with single-entry FTQ
+### 11.28 DS: SRAM port conflict during concurrent enqueue+dequeue with single-entry FTQ
 
 **Status:** Already addressed. **No change needed.**
 
@@ -2765,7 +2889,7 @@ cause SRAM port conflicts.
 single-entry FTQ with concurrent enqueue and dequeue" subsection with
 count update logic and implementation notes.
 
-### 10.29 DS: FTQSize sizing guidance
+### 11.29 DS: FTQSize sizing guidance
 
 **Status:** Already addressed. **No change needed.**
 
@@ -2776,7 +2900,7 @@ count update logic and implementation notes.
 entries, including BPU-squash impact and a reference to the BAC spec's
 sizing formula.
 
-### 10.30 GLM: Top-level spec vs. block spec FTQ interface discrepancy
+### 11.30 GLM: Top-level spec vs. block spec FTQ interface discrepancy
 
 **Status:** Already addressed. **No change needed.**
 
@@ -2789,7 +2913,7 @@ rationale. The top-level spec has been updated to note that
 `ftq_entries[MaxWidth]` is a logical array implemented as a single-entry
 `ftq_head_entry` struct.
 
-### 10.31 GLM: `actuallyTaken` write-back mechanism not fully specified
+### 11.31 GLM: `actuallyTaken` write-back mechanism not fully specified
 
 **Status:** Already addressed. **No change needed.**
 
@@ -2802,7 +2926,7 @@ subsection explaining that `actuallyTaken` is stored in the BPU's metadata
 SRAM (not the FTQ entry), matching the C++ implementation. A fallback
 recommendation for designs requiring it in the FTQ is also provided.
 
-### 10.32 GLM: `bpu_history_valid` missing from `bac_to_ftq` interface
+### 11.32 GLM: `bpu_history_valid` missing from `bac_to_ftq` interface
 
 **Status:** Validated. **Change made.**
 
@@ -2821,7 +2945,7 @@ is always 1 at insertion time, following the same convention as `ftq_end_pc_vali
 same format as the existing `ftq_end_pc_valid` note, stating that the bit is
 implicitly 1 at insertion and not carried on the interface.
 
-### 10.33 GLM: Multi-entry dequeue for `maxFTPerCycle > 1` underspecified
+### 11.33 GLM: Multi-entry dequeue for `maxFTPerCycle > 1` underspecified
 
 **Status:** Validated. **Change made.**
 
@@ -2839,7 +2963,7 @@ without speculative prefetch.
 HW default, with a note that gem5's default is 4 but `maxFTPerCycle > 1`
 requires speculative prefetch (Section 2.3.3).
 
-### 10.34 GLM: `forAllBackward` SRAM iteration protocol undefined
+### 11.34 GLM: `forAllBackward` SRAM iteration protocol undefined
 
 **Status:** Validated. **Change made.**
 
@@ -2856,7 +2980,7 @@ multi-cycle SRAM read protocol. The C++ code confirms the iteration is used by
 `ftq_iter_done`, with protocol steps, SRAM port arbitration, and latency
 information.
 
-### 10.35 GLM: `ftq_head_reg`/`ftq_head_valid` next-state truth table missing
+### 11.35 GLM: `ftq_head_reg`/`ftq_head_valid` next-state truth table missing
 
 **Status:** Validated. **Change made.**
 
@@ -2871,7 +2995,7 @@ hardware-specific concern for the registered head buffer design.
 all combinations of squash, popHead success/failure, insert, and invalidate,
 with priority rules and key rules summary.
 
-### 10.36 GLM: Clock-gating recommendation has timing ambiguity
+### 11.36 GLM: Clock-gating recommendation has timing ambiguity
 
 **Status:** Validated. **Change made.**
 
@@ -2888,7 +3012,7 @@ would prevent these reads.
 restores Valid with an empty queue, with control signal derived from
 `ftqStatus[tid] == Valid && count[tid] == 0`.
 
-### 10.37 GLM: Per-thread SRAM banking strategy not discussed
+### 11.37 GLM: Per-thread SRAM banking strategy not discussed
 
 **Status:** Validated. **Change made.**
 
@@ -2902,7 +3026,7 @@ per-thread lists. The HW model should follow the same independence.
 **Change:** Added per-thread SRAM banking strategy to Section 7.1, recommending
 independent SRAM banks per thread for MaxThreads ≤ 4 with FTQSize ≤ 16.
 
-### 10.38 GLM: Recovery latency label ambiguity
+### 11.38 GLM: Recovery latency label ambiguity
 
 **Status:** Validated. **Change made.**
 
@@ -2919,7 +3043,7 @@ but the inline text in Section 4.3.2 could mislead.
 added a concrete example (11 cycles for FTQSize=8), and clarified that the
 3-cycle figure measures end-to-end from popHead failure to first new entry.
 
-### 10.39 GLM: `ftq_entry_count` width note references unnamed specs
+### 11.39 GLM: `ftq_entry_count` width note references unnamed specs
 
 **Status:** Validated. **Change made.**
 
@@ -2933,7 +3057,7 @@ width discrepancy (uses MaxWidth-based sizing).
 (`HW_Friendly_O3_Architecture_Spec.md`, Section 3.1.2) instead of the vague
 "other block specs."
 
-### 10.40 GLM: `ftq_seqnum` not consumed by FTQ-internal logic
+### 11.40 GLM: `ftq_seqnum` not consumed by FTQ-internal logic
 
 **Status:** Validated. **Change made.**
 
@@ -2949,7 +3073,7 @@ branches on `ftSeqNum`.
 stating that the FTQ never uses it for internal logic and implementers should
 not add seqnum-based lookup.
 
-### 10.41 Kimi: `fetchTargetWidth` default does not match gem5
+### 11.41 Kimi: `fetchTargetWidth` default does not match gem5
 
 **Status:** Validated. **Change made.**
 
@@ -2962,7 +3086,7 @@ default is 64, but `BaseO3CPU.py:233-234` sets it to 32.
 **Change:** Corrected `fetchTargetWidth` default from 64 to 32 in Section 6,
 with updated line reference to `BaseO3CPU.py:233-234`.
 
-### 10.42 Kimi: `ftq_head_ready` and `ftq_empty` signals partially redundant
+### 11.42 Kimi: `ftq_head_ready` and `ftq_empty` signals partially redundant
 
 **Status:** Validated. **Change made.**
 
@@ -2977,7 +3101,7 @@ back-pressure, not by Fetch for consumption gating.
 signal" and `ftq_empty` as a "Secondary diagnostic signal," with a note that
 Fetch should not consume based on `ftq_empty` alone.
 
-### 10.43 Kimi: `FTQStats::locks` counter never incremented
+### 11.43 Kimi: `FTQStats::locks` counter never incremented
 
 **Status:** Validated. **Change made.**
 
@@ -2990,11 +3114,11 @@ in [ftq.cc](file:///home/cp/gem5/src/cpu/o3/ftq.cc). The `lock()` method at
 `ftqStatus = Locked` but does not increment the counter. This is dead code in
 the stats group.
 
-**Change:** Updated Section 9 to document that `stats.locks` is declared but
+**Change:** Updated Section 10 to document that `stats.locks` is declared but
 never incremented in gem5 C++, and recommend that a HW implementation either
 implement the counter correctly or omit it.
 
-### 10.44 Kimi: `ftq_head_reg` update on `insert()` into empty queue timing ambiguity
+### 11.44 Kimi: `ftq_head_reg` update on `insert()` into empty queue timing ambiguity
 
 **Status:** Validated. **Change made.**
 
@@ -3010,7 +3134,7 @@ registered, so the data arrives one cycle after BAC produces it.
 clarify that forwarding occurs in cycle N+1 (the cycle FTQ reads `bac_to_ftq`),
 not cycle N (when BAC produced the data).
 
-### 10.45 Kimi: Recovery latency text could mislead about HW penalty
+### 11.45 Kimi: Recovery latency text could mislead about HW penalty
 
 **Status:** Validated. **Change made.**
 
@@ -3022,7 +3146,7 @@ O(FTQSize) iteration makes it 3 + O(FTQSize) cycles.
 
 **Change:** Same as 10.38 — updated Section 4.3.2 with explicit HW penalty.
 
-### 10.46 MM: `forAllBackward` race with `popHead` not addressed
+### 11.46 MM: `forAllBackward` race with `popHead` not addressed
 
 **Status:** Validated. **Change made.**
 
@@ -3040,7 +3164,7 @@ Section 2.10, documenting that same-thread conflicts are prevented by the
 Invalid state, different threads use independent SRAM banks, and shared SRAM
 designs should prioritize `popHead` over iteration.
 
-### 10.47 MM: `ftq_head_valid` deassertion on empty-after-pop ambiguous
+### 11.47 MM: `ftq_head_valid` deassertion on empty-after-pop ambiguous
 
 **Status:** Validated. **Change made.**
 
@@ -3055,7 +3179,7 @@ handle the empty-after-pop case.
 after `popHead()`" in Section 3.2, specifying that `ftq_head_valid` is
 deasserted in the same cycle when count reaches zero, with no SRAM read bubble.
 
-### 10.48 MM: No total area estimate for FTQ block
+### 11.48 MM: No total area estimate for FTQ block
 
 **Status:** Validated. **Change made.**
 
@@ -3068,7 +3192,7 @@ total area is a straightforward summation.
 **Change:** Added an area estimate table in Section 6: ~290 bytes per thread,
 ~1.2 KB total for MaxThreads=4 with FTQSize=8.
 
-### 10.49 MM: `maxFTPerCycle > 1` default not specified
+### 11.49 MM: `maxFTPerCycle > 1` default not specified
 
 **Status:** Validated. **Change made.**
 
@@ -3082,7 +3206,7 @@ In hardware, `maxFTPerCycle > 1` requires speculative prefetch (Section 2.3.3).
 default, noting gem5's default is 4 and that `maxFTPerCycle > 1` requires
 speculative prefetch.
 
-### 10.50 MM: FTQSize typical range inconsistency with BAC review
+### 11.50 MM: FTQSize typical range inconsistency with BAC review
 
 **Status:** Validated. **Change made.**
 
@@ -3097,7 +3221,7 @@ reconciled.
 the high-BPU-latency case (16–32 entries) with a recommendation to implement
 bulk BPU checkpoint reset for such configurations.
 
-### 10.51 DS/GLM/Kimi/MM: Reset and power-on behavior not documented
+### 11.51 DS/GLM/Kimi/MM: Reset and power-on behavior not documented
 
 **Status:** Validated. **Change made.**
 
@@ -3115,7 +3239,7 @@ warm-reset behavior, initial signal states table (ftqStatus=Valid, count=0,
 ftq_head_valid=0, ftq_empty=1, ftq_full=0, ftq_ready=1, ftq_locked=0),
 and reset sequencing via BAC's `clearStates()`.
 
-### 10.52 MM: Drain semantics not documented
+### 11.52 MM: Drain semantics not documented
 
 **Status:** Validated. **Change made.**
 
@@ -3131,7 +3255,7 @@ empty (count=0, ftq_empty=1) before drain is considered complete.
 must be empty before drain-complete, with C++ references to
 `BAC::drainSanityCheck()` and `CPU::removeThread()`.
 
-### 10.53 GLM/MM: FTQ role in recovery — passive vs active
+### 11.53 GLM/MM: FTQ role in recovery — passive vs active
 
 **Status:** Validated. **Change made.**
 
@@ -3150,7 +3274,7 @@ callback.
 (Squash) explaining that FTQ never initiates squash — all recovery driven
 by BAC, Fetch, or BAC pre-decode. No internal recovery FSM.
 
-### 10.54 DS: HistWidth vs HistPtrWidth naming confusion with params.py
+### 11.54 DS: HistWidth vs HistPtrWidth naming confusion with params.py
 
 **Status:** Validated. **Change made.**
 
@@ -3172,7 +3296,7 @@ width. Also added combinational logic resource estimates table (~120 gates
 total for status FSM, counter compare, pointer increment, failure-reason
 encoding, iteration index logic, head_valid next-state logic).
 
-### 10.55 GLM: Python interface cross-references and inconsistencies
+### 11.55 GLM: Python interface cross-references and inconsistencies
 
 **Status:** Validated. **Change made.**
 
@@ -3195,7 +3319,7 @@ that Python uses `ftq_entries: List[dict]` while spec defines
 `ftq_head_entry` single struct, and that `ftq_head_ready` should be added
 to `FtqToFetchReq`.
 
-### 10.56 DS/GLM: `ftq_lock` missing from concurrent control signal arbitration pseudocode
+### 11.56 DS/GLM: `ftq_lock` missing from concurrent control signal arbitration pseudocode
 
 **Status:** Validated. **Change made.**
 
@@ -3205,7 +3329,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added an `elif (ftq_lock[tid])` branch to the pseudocode in Section 4.2.1, explicitly showing the lock case between squash and invalidate, matching the stated priority order.
 
-### 10.57 DS/GLM: `ftq_entry_count` width note references stale top-level spec discrepancy
+### 11.57 DS/GLM: `ftq_entry_count` width note references stale top-level spec discrepancy
 
 **Status:** Validated. **Change made.**
 
@@ -3215,7 +3339,7 @@ to `FtqToFetchReq`.
 
 **Change:** Updated the note in Section 3.2 to state that both specs now use `log2(FTQSize+1)`, removing the stale reference to `log2(MaxWidth+1)`.
 
-### 10.58 DS/GLM: `stats.locks` recommendation should favor implementation over omission
+### 11.58 DS/GLM: `stats.locks` recommendation should favor implementation over omission
 
 **Status:** Validated. **Change made.**
 
@@ -3223,9 +3347,9 @@ to `FtqToFetchReq`.
 
 **Validation against C++ code:** In gem5, `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) but never incremented in `lock()` at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161). The counter would provide useful diagnostic information if implemented correctly.
 
-**Change:** Updated Section 9 to recommend implementing the counter correctly (increment on each `lock(tid)` call), noting that lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection.
+**Change:** Updated Section 10 to recommend implementing the counter correctly (increment on each `lock(tid)` call), noting that lock frequency is a useful performance metric for diagnosing branch type mismatch issues and complex instruction detection.
 
-### 10.59 DS/GLM: No explicit discussion of SMT thread selection impact on FTQ output
+### 11.59 DS/GLM: No explicit discussion of SMT thread selection impact on FTQ output
 
 **Status:** Validated. **Change made.**
 
@@ -3235,7 +3359,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Note on SMT thread selection" in Section 3.2, clarifying that the `ftq_to_fetch` interface presents one thread's head entry per cycle, that Fetch's SMT policy selects the active thread using `ftq_head_ready[tid]` as an eligibility input, and that the selected thread's head entry is driven onto `ftq_head_entry`. Cross-references the Fetch block spec and top-level spec Section 2.3.
 
-### 10.60 DS/GLM: `ft_tid` field redundancy with per-thread SRAM banking
+### 11.60 DS/GLM: `ft_tid` field redundancy with per-thread SRAM banking
 
 **Status:** Validated. **Change made.**
 
@@ -3245,7 +3369,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Note on `tid` field redundancy with per-thread SRAM banking" in Section 2.1, stating that `tid` can be omitted from the SRAM entry if per-thread banking is used, and must be retained if a shared SRAM design is chosen. The `ftq_tid` signal on the `bac_to_ftq` interface remains required regardless.
 
-### 10.61 DS/GLM: No FTQSize tuning guidelines vs. BPU latency
+### 11.61 DS/GLM: No FTQSize tuning guidelines vs. BPU latency
 
 **Status:** Validated. **Change made.**
 
@@ -3255,7 +3379,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added an "FTQSize tuning methodology" note in Section 6, listing the components of BPU latency (BTB lookup, direction predictor, RAS lookup, pipeline register stages, bac_to_ftq register latency) and providing concrete examples of FTQSize calculation for different BPU latencies.
 
-### 10.62 DS/GLM: Pseudocode `squash()` iteration should reference HW optimization
+### 11.62 DS/GLM: Pseudocode `squash()` iteration should reference HW optimization
 
 **Status:** Validated. **Change made.**
 
@@ -3265,7 +3389,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added an "HW optimization note" after the squash pseudocode in Section 8.5, cross-referencing Section 2.4's bulk pointer reset optimization and noting that the loop is replaced by a single-cycle pointer reset when probe points are omitted.
 
-### 10.63 GLM: `iter_idx[tid]` missing from per-thread state table
+### 11.63 GLM: `iter_idx[tid]` missing from per-thread state table
 
 **Status:** Validated. **Change made.**
 
@@ -3275,7 +3399,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added `iter_idx[tid]` row to the per-thread state table in Section 2.7, with type "N/A (gem5 uses list iterator) / log2(FTQSize) bits (HW)" and description of its purpose and behavior. Also added `iter_idx` register to the area estimate table in Section 6.
 
-### 10.64 GLM/Kimi: `ftq_pred_target` description in `bac_to_ftq` incorrectly states "Only valid when `ftq_is_branch == 1`"
+### 11.64 GLM/Kimi: `ftq_pred_target` description in `bac_to_ftq` incorrectly states "Only valid when `ftq_is_branch == 1`"
 
 **Status:** Validated. **Change made.**
 
@@ -3285,7 +3409,7 @@ to `FtqToFetchReq`.
 
 **Change:** Updated `ftq_pred_target` description in Section 3.1 to state: "Always populated by BAC's `finalize()` — when `ftq_is_branch == 1`, this is the predicted branch target consumed by Fetch; when `ftq_is_branch == 0`, this holds the next sequential PC (start of the subsequent fetch target) but is not consumed by Fetch." Also updated the `ftq_head_entry` struct field description in Section 3.2 to clarify `pred_target` is always populated.
 
-### 10.65 GLM/Kimi: `ft_seqnum` missing from `ftq_head_entry` struct
+### 11.65 GLM/Kimi: `ft_seqnum` missing from `ftq_head_entry` struct
 
 **Status:** Validated. **Change made.**
 
@@ -3295,7 +3419,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added `ft_seqnum` (FTSeqNumWidth) to the `ftq_head_entry` struct field list in Section 3.2, with a note that it is pass-through (see Section 2.1 seqnum note).
 
-### 10.66 GLM: Missing explicit documentation that `Invalid → Locked` transition is not valid
+### 11.66 GLM: Missing explicit documentation that `Invalid → Locked` transition is not valid
 
 **Status:** Validated. **Change made.**
 
@@ -3305,7 +3429,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Note on absent transitions" in Section 5.3 after the Locked state description, explicitly documenting that `Invalid → Locked` and `Locked → Valid` are not valid transitions, with rationale citing the calling convention and C++ behavior.
 
-### 10.67 DS: Insertion into an Invalid FTQ is undefined behavior — not documented
+### 11.67 DS: Insertion into an Invalid FTQ is undefined behavior — not documented
 
 **Status:** Validated. **Change made.**
 
@@ -3315,7 +3439,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added an "Insertion into an Invalid FTQ" note in Section 2.2, stating that: (1) BAC must not assert `ftq_entry_valid` when `ftq_ready[tid] == 0`, (2) if an insertion into an Invalid FTQ is attempted, the entry is dropped (undefined behavior), and (3) an insertion must NOT automatically transition the FTQ to Valid because the recovery protocol requires `squashBpuHistories()` → `ftq->squash()` to complete first.
 
-### 10.68 DS: `ftq_squash`, `ftq_lock`, `ftq_invalidate` control signals missing from top-level spec
+### 11.68 DS: `ftq_squash`, `ftq_lock`, `ftq_invalidate` control signals missing from top-level spec
 
 **Status:** Validated. **Change made.**
 
@@ -3325,7 +3449,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Top-level spec alignment" note in Section 3.5, documenting that these control signals are defined in this block spec and that the top-level spec has been updated to include them in Section 3.1.2.
 
-### 10.69 DS I5: Lock state's effect on `isReady()` not documented
+### 11.69 DS I5: Lock state's effect on `isReady()` not documented
 
 **Status:** Validated. **Change made.**
 
@@ -3335,7 +3459,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Note on `isReady()` returning `true` for Locked state" in Section 2.6.1 (Lock semantics), documenting that `isReady()` returns `true` for Locked FTQ but BAC's `FTQLocked` state machine prevents insertion, and explaining why this design is intentional (head entry remains accessible for Fetch consumption).
 
-### 10.70 DS I7: State machine diagram shows "Valid (empty)" as separate node
+### 11.70 DS I7: State machine diagram shows "Valid (empty)" as separate node
 
 **Status:** Validated. **Change made.**
 
@@ -3345,7 +3469,7 @@ to `FtqToFetchReq`.
 
 **Change:** Simplified the state machine diagram in Section 5.2 by removing the separate "Valid (empty)" node. Added a note that "Valid (empty)" is not a distinct state — it is the Valid state with `count[tid] == 0`, and no additional status encoding is needed.
 
-### 10.71 DS I9: SRAM write-enable timing not explicitly documented
+### 11.71 DS I9: SRAM write-enable timing not explicitly documented
 
 **Status:** Validated. **Change made.**
 
@@ -3355,7 +3479,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added SRAM write-enable timing documentation in Section 7.1, stating that write-enable is derived from `ftq_entry_valid && !ftq_full[tid]`, with a note that the `!ftq_full` gate is a safety measure (BAC should never assert `ftq_entry_valid` when `ftq_full` is true due to back-pressure).
 
-### 10.72 GLM R5: Merge overlapping terminology notes in Section 2.4
+### 11.72 GLM R5: Merge overlapping terminology notes in Section 2.4
 
 **Status:** Validated. **Change made.**
 
@@ -3365,7 +3489,7 @@ to `FtqToFetchReq`.
 
 **Change:** Merged the two terminology notes in Section 2.4 into a single "Terminology — squash, invalidate, and redirect" table with columns for Term, Scope, C++ Function, Caller, and Effect. The consolidated table covers FTQ-squash, BPU-squash (squashBpuHistories), FTQ-invalidate, and pipeline-redirect in one place.
 
-### 10.73 GLM R9: Make speculative prefetch recommendation more prominent
+### 11.73 GLM R9: Make speculative prefetch recommendation more prominent
 
 **Status:** Validated. **Change made.**
 
@@ -3375,7 +3499,7 @@ to `FtqToFetchReq`.
 
 **Change:** Bolded "**Option B is the recommended default configuration**" in Section 2.7's speculative prefetch table, making the recommendation immediately visible to implementers.
 
-### 10.74 Kimi FTQ-R1: `ft_seqnum` could bypass FTQ SRAM storage
+### 11.74 Kimi FTQ-R1: `ft_seqnum` could bypass FTQ SRAM storage
 
 **Status:** Validated. **Change made.**
 
@@ -3385,7 +3509,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added an "Area optimization — `ft_seqnum` SRAM bypass" note in Section 2.1, stating that `ft_seqnum` can bypass the FTQ SRAM entirely by forwarding from `bac_to_ftq` pipeline register to `ftq_to_fetch` output when the entry is at the head position. This saves `FTSeqNumWidth` (48 bits default) per SRAM entry. Noted that if SRAM bypass is used, `ft_seqnum` must be stored in `ftq_head_reg` alongside the other head entry fields.
 
-### 10.75 Kimi FTQ-R3: Concurrent pop+insert in 1-entry queue lacks cycle diagram
+### 11.75 Kimi FTQ-R3: Concurrent pop+insert in 1-entry queue lacks cycle diagram
 
 **Status:** Validated. **Change made.**
 
@@ -3395,7 +3519,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a cycle-by-cycle example table in Section 4.4 for concurrent pop+insert in a 1-entry queue, showing: Cycle N (popHead + insert arrive simultaneously), Cycle N+1 (SRAM write at tail pointer, head pointer advances, count stays at 1, ftq_head_reg updated from SRAM read of new entry). Includes count update logic: `count_next = count + insert_valid - pop_success`.
 
-### 10.76 Kimi FTQ-R5: Add quick-reference signal summary table at start of Section 3
+### 11.76 Kimi FTQ-R5: Add quick-reference signal summary table at start of Section 3
 
 **Status:** Validated. **Change made.**
 
@@ -3405,7 +3529,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a quick-reference signal summary table at the start of Section 3, consolidating all FTQ signals with columns for Signal, Width, Direction, Timing, Source, and Destination. Each signal entry includes a cross-reference to its detailed subsection.
 
-### 10.77 DS I6 / GLM R4: `HistWidth` default value not specified
+### 11.77 DS I6 / GLM R4: `HistWidth` default value not specified
 
 **Status:** Validated. **Change made.**
 
@@ -3415,7 +3539,7 @@ to `FtqToFetchReq`.
 
 **Change:** Updated `HistWidth` default in Section 6 from "Implementation-dependent" to "8 (default; matches `HistPtrWidth` in `params.py`)". Added a note clarifying that `HistWidth` is the BPU checkpoint index width, not the full branch history register width.
 
-### 10.78 DS I4 / Kimi FTQ-R2: `ftq_empty` derivability and redundancy
+### 11.78 DS I4 / Kimi FTQ-R2: `ftq_empty` derivability and redundancy
 
 **Status:** Validated. **Change made.**
 
@@ -3425,7 +3549,7 @@ to `FtqToFetchReq`.
 
 **Change:** Updated `ftq_empty` description in Section 3.2 to add a derivability note: "`ftq_empty` is logically equivalent to `ftq_entry_count == 0` and may be omitted if the consumer can perform the comparison. In the Valid state, `ftq_empty` is also equivalent to `!ftq_head_ready`; in the Invalid state, the two signals differ (entries may exist but be invalid)."
 
-### 10.79 DS I8: Race between `popHead()` and `squashBpuHistories()` iteration
+### 11.79 DS I8: Race between `popHead()` and `squashBpuHistories()` iteration
 
 **Status:** Validated. **Change made.**
 
@@ -3437,7 +3561,7 @@ to `FtqToFetchReq`.
 
 **Change:** (1) Fixed the `forAllBackward` race note in Section 2.11 — corrected the same-thread race prevention mechanism from "FTQ is in Invalid state" to "ftq_iter_start implicitly deasserts ftq_head_valid, preventing Fetch from attempting popHead during iteration." (2) Updated the SRAM port arbitration in Section 3.5.1 to note that FTQ may be in Valid state during BAC-initiated squash iteration, and that `ftq_iter_start` implicitly deasserts `ftq_head_valid`. (3) Updated the `ftq_head_valid` truth table in Section 2.7 to add the `iter_start` signal column with priority between squash and popHead.
 
-### 10.80 Updated `ftq_head_valid` truth table with `iter_start` column
+### 11.80 Updated `ftq_head_valid` truth table with `iter_start` column
 
 **Status:** Validated. **Change made.**
 
@@ -3447,7 +3571,7 @@ to `FtqToFetchReq`.
 
 **Change:** Updated the `ftq_head_valid` truth table in Section 2.7 to add an `iter_start` column. Priority order: `ftq_squash` > `ftq_iter_start` > `popHead` > `insert`. When `iter_start` is asserted and `ftq_squash` is not, `ftq_head_valid_next = 0` regardless of other signals. This ensures Fetch cannot attempt `popHead()` during BAC's backward iteration.
 
-### 10.81 DS/GLM: `ftq_iter_start` effect on `ftq_head_valid` not reflected in state machine
+### 11.81 DS/GLM: `ftq_iter_start` effect on `ftq_head_valid` not reflected in state machine
 
 **Status:** Validated. **Change made.**
 
@@ -3457,7 +3581,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Note on derived output signal ftq_head_valid" to Section 5.2 after the state machine diagram, explaining that `ftq_head_valid` is a derived signal affected by `ftq_iter_start` independently of `ftqStatus`, with cross-references to the truth table (Section 2.7) and SRAM port arbitration (Section 3.5.1).
 
-### 10.82 DS/GLM: `stats.locks` should be flagged as C++ bug, not just dead code
+### 11.82 DS/GLM: `stats.locks` should be flagged as C++ bug, not just dead code
 
 **Status:** Validated. **Change made.**
 
@@ -3465,9 +3589,9 @@ to `FtqToFetchReq`.
 
 **Validation against C++ code:** `stats.locks` is declared at [ftq.hh:347](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L347) with description "The number of times the FTQ got locked." The `lock()` method at [ftq.cc:158-161](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L158-L161) sets `ftqStatus = Locked` but does not increment `stats.locks`. Compare with `squash()` at [ftq.cc:207](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L207) which correctly increments `stats.squashes`. The omission in `lock()` is inconsistent with the other stat updates, confirming this is a bug rather than intentional dead code.
 
-**Change:** Updated Section 9 to flag `stats.locks` as a "⚠️ C++ bug" rather than just "dead code," with explanation that the stat was clearly intended to track lock frequency but the `lock()` implementation omits the increment.
+**Change:** Updated Section 10 to flag `stats.locks` as a "⚠️ C++ bug" rather than just "dead code," with explanation that the stat was clearly intended to track lock frequency but the `lock()` implementation omits the increment.
 
-### 10.83 DS/GLM: `ftq_head_valid` truth table needs common-case summary
+### 11.83 DS/GLM: `ftq_head_valid` truth table needs common-case summary
 
 **Status:** Validated. **Change made.**
 
@@ -3477,7 +3601,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Common-case summary" before the full truth table in Section 2.7, covering the five most important cases: successful popHead with entries remaining (1-cycle bubble), successful popHead emptying queue, insert into empty queue, squash/iter_start, and popHead failure/invalidate.
 
-### 10.84 DS/GLM: `actuallyTaken` analysis should state conclusion upfront
+### 11.84 DS/GLM: `actuallyTaken` analysis should state conclusion upfront
 
 **Status:** Validated. **Change made.**
 
@@ -3487,7 +3611,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Conclusion" block quote at the start of the `actuallyTaken` write-back subsection in Section 7.1, stating that `actuallyTaken` should be stored in the BPU's metadata SRAM (not the FTQ entry), matching the C++ implementation and avoiding a third SRAM write port.
 
-### 10.85 DS/GLM: `pred_target` needs consumer note in entry format table
+### 11.85 DS/GLM: `pred_target` needs consumer note in entry format table
 
 **Status:** Validated. **Change made.**
 
@@ -3497,7 +3621,7 @@ to `FtqToFetchReq`.
 
 **Change:** Added a "Consumer note" to the `pred_target` field in the Section 2.1 entry format table, stating that Fetch should only use `pred_target` for I-cache redirect when `is_branch == 1`; when `is_branch == 0`, `pred_target` can be ignored by Fetch consumption logic.
 
-### 10.86 DS/GLM: `HistWidth` naming should recommend `HistPtrWidth` for RTL
+### 11.86 DS/GLM: `HistWidth` naming should recommend `HistPtrWidth` for RTL
 
 **Status:** Validated. **Change made.**
 
