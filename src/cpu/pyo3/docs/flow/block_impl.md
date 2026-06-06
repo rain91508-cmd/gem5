@@ -2,14 +2,14 @@ the goal is to implement full functionality of  and its sub-blocks according to 
 
 1. the implementation should follow cycle level PyMTL modeling guidelines
 
-2. write testplan in that using the test-driven-development and writing-plans skills. And the testplan should cover functionality in the block spec
+2. write testplan in that using the test-driven-development and writing-plans skills. And the testplan should cover full functionality in the block spec
 
-3. execute the testplan and implementation using the test-driven-development, and the test related code should be in  sub-folder with the block's name
+3. execute the testplan and implementation using the test-driven-development skills, and the test related code should be in  sub-folder with the block's name
 
 additional requirement when implementing the PyMTL3 components:
-1. create PyMTL3 components for the sub-blocks based on the spec. Each sub-component should have its own python files.
+1. if the block has sub-blocks, create PyMTL3 components for the sub-blocks based on the spec. Each sub-component should have its own python files.
 
-2. create PyMTL3 CL interfaces for each sub-components. The interfaces should follow the interfaces defined in the block spec. Each interface should have its own argument and return data class. The fields of the class should follow the spec and with comments from the spec. Each interface should be defined its own python files.
+2. if the block has sub-blocks, create PyMTL3 CL interfaces for each sub-components. The interfaces should follow the interfaces defined in the block spec. Each interface should have its own argument and return data class. The fields of the class should follow the spec and with comments from the spec. Each interface should be defined its own python files.
 
 3. the interface signals defination should follow design choices made in the spec. Signals not related or used in the design choices should be omited.
 
@@ -20,7 +20,7 @@ additional requirement when implementing the PyMTL3 components:
 6. the PyMTL3 code should have comments and reference to its spec for clear understanding
 
 
-now do a comprehesive review to analyze how to do the implementation. Guide me through any questions you have to clarify them.
+first do a comprehesive review using the grill-with-docs skills to analyze how to do the implementation. Guide me through any questions you have to clarify them. then start implmentation.
 
 
 
