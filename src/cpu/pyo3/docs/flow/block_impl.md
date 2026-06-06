@@ -22,8 +22,4 @@ additional requirement when implementing the PyMTL3 components:
 
 first do a comprehesive review using the grill-with-docs skills to analyze how to do the implementation. Guide me through any questions you have to clarify them. then start implmentation.
 
-
-
-
-
-review the PyMTL3 implmentation and cross check with block spec if all functionality are done. If gaps are found, update the testplan and implement the gaps using test-driven-development skills. start new round of review and implemention until all gaps are fixed.
+second, review the PyMTL3 implmentation and cross check with block spec if all functionality are done. If gaps are found, update the testplan and implement the gaps using test-driven-development skills. start new round of review and implemention until all gaps are fixed.

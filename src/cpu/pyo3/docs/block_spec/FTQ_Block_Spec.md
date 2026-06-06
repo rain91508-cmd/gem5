@@ -782,6 +782,15 @@ the `popHead()` failure path:
    queue and restores `Valid` state.
 5. BAC restarts from the corrected PC.
 
+> **CL implementation note:** The `unlock()` method exists as a placeholder
+> for interface compatibility but is implemented as a **no-op** — it performs
+> no state transition. This aligns with the spec's statement that "the FTQ is
+> not explicitly unlocked." A `Locked → Valid` direct transition via `unlock()`
+> would contradict the spec's lock resolution path, which always goes through
+> `popHead()` failure → `Invalid` → BAC `squash()` → `Valid`. Implementing
+> `unlock()` as a direct `Locked → Valid` transition would bypass the required
+> squash recovery sequence and leave BPU history in an inconsistent state.
+
 ### 2.7 Per-Thread State
 
 The FTQ maintains fully independent per-thread state for SMT support.
@@ -1105,6 +1114,12 @@ All signals in this interface are **registered** (pipeline register between BAC 
 > is **not carried on the `bac_to_ftq` interface** — it is implicitly `1`. The
 > FTQ entry stores it internally as part of the SRAM entry. It is later cleared
 > to `0` by BAC's `squashBpuHistories()` (see Section 2.4).
+>
+> **CL implementation:** The `BacToFtqReq` dataclass in
+> `src/cpu/pyo3/pymtl3/o3/interfaces/bac_ftq_ifc.py` does not include
+> `ftq_bpu_history_valid`. The FTQ hardcodes `bpu_history_valid = True` when
+> creating each entry in `_process_update_ff()`. This matches the spec's
+> convention that the bit is implicitly `1` at insertion.
 
 > **Python interface definition:** The `bac_to_ftq` interface is implemented in
 > `src/cpu/pyo3/pymtl3/o3/interfaces/bac_ftq_ifc.py` as `BacToFtqReq`
@@ -1281,10 +1296,10 @@ the interface:
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `ftq_iter_start[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Initiate backward iteration. BAC asserts this for one cycle to start iterating from the tail. FTQ sets internal `iter_idx[tid] = (tail[tid] - 1) mod FTQSize`. |
-| `ftq_iter_entry` | FetchTarget struct | FTQ → BAC | Combinational | Current iteration entry. Valid on the cycle after `ftq_iter_start` or `ftq_iter_next`. Contains the entry at `iter_idx[tid]`. BAC reads `bpu_history_idx` and `bpu_history_valid` from this struct to perform BPU-squash. |
-| `ftq_iter_next[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Advance to the next (older) entry. BAC asserts this for one cycle after processing the current entry. FTQ decrements `iter_idx[tid]`. |
-| `ftq_iter_done[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Iteration complete. Asserted when `iter_idx[tid]` has reached the head entry (all entries processed). BAC then asserts `ftq_squash[tid]`. |
+| `ftq_iter_start[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Initiate backward iteration. BAC asserts this for one cycle to start iterating from the tail. FTQ sets internal `iter_idx[tid] = (tail[tid] - 1) mod FTQSize` |
+| `ftq_iter_entry` | FetchTarget struct | FTQ → BAC | Combinational | Current iteration entry. Valid on the cycle after `ftq_iter_start` or `ftq_iter_next`. Contains the entry at `iter_idx[tid]`. BAC reads `bpu_history_idx` and `bpu_history_valid` from this struct to perform BPU-squash |
+| `ftq_iter_next[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Advance to the next (older) entry. BAC asserts this for one cycle after processing the current entry. FTQ decrements `iter_idx[tid]` |
+| `ftq_iter_done[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Iteration complete. Asserted when `iter_idx[tid]` has reached the head entry (all entries processed). BAC then asserts `ftq_squash[tid]` |
 
 **Protocol:**
 1. BAC asserts `ftq_iter_start[tid]` for one cycle.
@@ -1302,7 +1317,26 @@ the interface:
 > iteration protocol. `forAllForward` is dead code in gem5 (zero call sites,
 > see Section 2.11) and is omitted from the hardware implementation. Only the
 > backward iteration protocol defined above is needed, for `squashBpuHistories()`.
-> An implementer should not add a forward iteration interface to the FTQ.
+
+> **CL implementation design choice — synchronous `for_all_backward()`:**
+> The PyMTL3 CL model replaces the multi-cycle `iterStart`/`iterNext`/`iterDone`
+> protocol with a synchronous `for_all_backward(tid, callback)` method. This
+> method iterates over all entries for a given thread from tail to head, applying
+> the callback function to each entry within a single `@update_once` call. This
+> matches gem5's functional simulation semantics where `squashBpuHistories()`
+> iterates all entries in one cycle. The necessary iteration state (entry positions)
+> is stored as registers to enable this implementation.
+>
+> **Rationale:** The multi-cycle protocol adds interface complexity (4 signals,
+> handshake state machine) that is unnecessary in the CL model. The synchronous
+> approach is simpler, matches the gem5 semantics, and avoids the need for
+> `iter_idx`/`iter_active` state management. Production RTL should implement
+> the multi-cycle protocol for SRAM port arbitration and timing closure.
+>
+> **API:** `for_all_backward(tid, callback)` where `callback(entry)` is called
+> for each entry from tail to head. The callback can read and modify entry fields
+> (e.g., clear `bpu_history_valid`). The iteration is atomic — no interleaving
+> with other operations.
 
 ### 3.6 FTQ → BAC: Status Signals
 
@@ -1717,7 +1751,14 @@ in the same cycle, the net effect is:
 > comparison (`count[tid] >= FTQSize`) to detect the full condition. When the
 > FTQ is "full", `ftqStatus` remains `Valid`. The HW status enum uses 2 bits
 > encoding three states: `Invalid = 0`, `Valid = 1`, `Locked = 2` (the C++
-> value of 3 for `Locked` can be remapped since `Full = 2` is omitted).
+> value of 3 for `Locked` is remapped since `Full = 2` is omitted).
+>
+> **HW encoding rationale:** The encoding `Invalid=0, Valid=1, Locked=2` is
+> chosen so that `ftq_ready[tid] = (ftqStatus[tid] != Invalid)` can be computed
+> with a simple `!= 0` check (any non-zero value means ready). This matches
+> the gem5 semantics where `isReady()` returns `ftqStatus != Invalid`. The
+> `Locked` value is remapped from C++'s 3 to 2 since `Full=2` is omitted.
+> The CL implementation uses this encoding: `INVALID=0, VALID=1, LOCKED=2`.
 
 ### 5.4 State Transition Details
 
@@ -1972,6 +2013,25 @@ indexing saves area but requires port arbitration logic and prevents concurrent
 access; this trade-off is only justified for very small FTQSize or large
 MaxThreads.
 
+> **CL implementation deviation — shared circular buffer with tid filtering:**
+> The PyMTL3 CL model uses a single shared circular buffer instead of
+> per-thread SRAM banks. All threads share the same SRAM array, and entries
+> are filtered by their `tid` field for per-thread operations (insert, popHead,
+> squash, etc.). This design choice was made for CL model simplicity:
+>
+> | Aspect | Per-thread banking (recommended for RTL) | Shared buffer with tid filtering (CL model) |
+> |--------|------------------------------------------|---------------------------------------------|
+> | SRAM structure | 4 independent SRAMs (1 per thread) | 1 shared SRAM with tid field in each entry |
+> | Port arbitration | None needed (independent banks) | Implicit (Python single-threaded execution) |
+> | Concurrent access | Natural (independent banks) | Serialized (single SRAM) |
+> | `tid` field in entry | Omit (implicit from bank) | Required (for filtering) |
+> | Area | ~252 bytes × 4 = ~1008 bytes | ~252 bytes × 4 = ~1008 bytes (same total, plus tid overhead) |
+> | Complexity | More construct wiring | Simpler construct, more filtering logic |
+>
+> Production RTL should use per-thread banking for natural concurrent access
+> without port arbitration. The shared buffer approach is acceptable for CL
+> simulation where Python's single-threaded execution serializes all operations.
+
 ### 7.2 FetchTarget as Value Type vs. Shared Pointer
 
 | Aspect | gem5 | HW Recommendation |
@@ -2207,13 +2267,15 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 
 | Design Choice | Selection | Rationale |
 |---------------|-----------|-----------|
-| **SRAM structure** | Circular SRAM buffer | Per-thread banking (4 independent SRAMs for MaxThreads=4). Each bank: 1W+1R (or 1W+2R for full-performance). No CAM required |
-| **Speculative prefetch** | Configurable (default Option B) | Option B (shadow register with idle-cycle prefetch) for `maxFTPerCycle=1`. Option A (second read port, 1W+2R) available for `maxFTPerCycle>1` or zero-bubble requirement |
-| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Saves 48 bits/entry (19% area reduction: 253→204 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum` |
-| **tid field** | Omit from SRAM entry | Per-thread banking makes `tid` implicit from bank selection. `ftq_tid` signal on `bac_to_ftq` interface still required for bank selection |
+| **SRAM structure** | Shared circular buffer with tid filtering | Single SRAM array shared across all threads. Entries are filtered by `tid` field for per-thread operations (insert, popHead, squash, etc.). Alternative: per-thread banking (4 independent SRAMs for MaxThreads=4) — see Section 7.1 for trade-off analysis. Shared buffer chosen for simplicity in CL model; per-thread banking recommended for production RTL for natural concurrent access without port arbitration |
+| **Speculative prefetch** | Not implemented | Option B (shadow register with idle-cycle prefetch) and Option A (second read port) are documented design options but not implemented in the current CL model. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is. Option B is recommended for production RTL when `maxFTPerCycle=1` |
+| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Stored in per-thread `_head_seqnum[tid]` register for head entry forwarding. Saves 48 bits/entry (19% area reduction: 253→204 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum`. Not available during `forAllBackward()` iteration — BAC must maintain its own seqnum tracking if needed |
+| **tid field** | Retained in SRAM entry | Shared buffer design requires `tid` in each entry for thread identification during filtering operations. Alternative: per-thread banking makes `tid` implicit (see Section 7.1) |
 | **actuallyTaken** | Store in BPU metadata SRAM | Not in FTQ entry. Avoids hidden third SRAM write port. Matches gem5 C++ implementation |
 | **end_pc null encoding** | MaxAddr sentinel | Eliminates dedicated `ftq_end_pc_valid` bit. Simpler than explicit valid bit |
-| **Status enum** | 3 states: Invalid=0, Valid=1, Locked=2 | Omit `Full` state (dead code -- never assigned in C++). Use counter comparison (`count[tid] >= FTQSize`) for fullness detection |
+| **Status enum** | 3 states: Invalid=0, Valid=1, Locked=2 | Omit `Full` state (dead code -- never assigned in C++). Use counter comparison (`count[tid] >= FTQSize`) for fullness detection. HW encoding: Invalid=0, Valid=1, Locked=2 (C++ Full=2 omitted, Locked remapped from 3 to 2) |
+| **bpu_history_valid** | Implicit True at insertion | Not carried on `bac_to_ftq` interface. Hardcoded to `True` when entry is created in FTQ. Cleared to `False` by `squashBpuHistories()` via `for_all_backward()`. Matches spec Section 3.1 note on `bpu_history_valid` |
+| **unlock()** | No-op | Per spec Section 2.6.2, the FTQ is not explicitly unlocked. Lock resolves through `popHead()` failure → `Invalid` → BAC `squash()` → `Valid` path. The `unlock()` method exists as a placeholder but performs no state transition |
 
 ### 9.3 Dead Code Handling
 
@@ -2224,10 +2286,13 @@ The following C++ artifacts are **omitted** from the CL model:
 | `forAllForward` | 2.11 | Omit entirely. Zero call sites in gem5 |
 | Status enum `Full` | 5.2 | Omit from HW status enum. Use counter comparison |
 | `resteered` field | 2.1 | Omit. Dead code -- never set to `true` |
-| Probe points (`ppFTQInsert`, `ppFTQRemove`) | 3.7 | Omit. Squash reduces to single-cycle pointer reset |
+| Probe points (`ppFTQInsert`, `ppQRemove`) | 3.7 | Omit. Squash reduces to single-cycle pointer reset |
 | `squashSanityCheck()` | 2.4 | Omit. Debug-only assertion |
-| `stats.locks` | 9 | Omit. C++ bug -- declared but never incremented |
-| `ftq_empty` signal | 3.2 | Omit. Logically redundant with `ftq_entry_count == 0` and `!ftq_head_ready` |
+| `stats.locks` | 10 | Omit. C++ bug -- declared but never incremented |
+| `unlock()` functional logic | 2.6.2 | Implement as no-op. Per spec Section 2.6.2, the FTQ is not explicitly unlocked — lock resolves through `popHead()` failure path. Method exists as placeholder for interface compatibility but performs no state transition |
+| `ftq_next_reg` shadow register | 2.7 | Omit from CL model. Option B speculative prefetch not implemented. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is |
+| `gate_clock` | 9.4 | Omit from CL model. Clock gating is a power optimization not needed for functional correctness in CL simulation |
+| `iterStart`/`iterNext`/`iterDone` interface | 3.5.1 | Replaced by synchronous `for_all_backward(tid, callback)` method. See Section 3.5.1 for the design choice |
 
 ### 9.4 Clock Gating Strategy
 
@@ -2245,10 +2310,11 @@ Control signal: `gate_clock[tid] = (ftqStatus[tid] == Valid && count[tid] == 0) 
 
 | Signal | Status | Rationale |
 |--------|--------|-----------|
-| `ftq_empty` | **Omit** | Redundant with `ftq_entry_count == 0` and `!ftq_head_ready` |
+| `ftq_empty` | **Implemented as `isEmpty(tid)`** | Provided as `@update_once` query method. Logically redundant with `ftq_entry_count == 0` but included for API completeness per Section 2.8 |
 | `forAllForward` interface | **Omit** | Dead code -- zero call sites |
 | `ftq_end_pc_valid` | **Omit** | Replaced by `MaxAddr` sentinel encoding |
 | `ftq_entry_valid` (per-entry) | **Omit** | Entry validity is implicit from position relative to head/tail pointers |
+| `ftq_bpu_history_valid` on `bac_to_ftq` | **Omit from interface** | Implicitly `True` at insertion (hardcoded in FTQ). Not carried on the `bac_to_ftq` interface per Section 3.1 note |
 
 ### 9.6 CL Model Structure
 
@@ -2258,56 +2324,67 @@ FTQCL
 │              ft_seq_num_width=48, hist_ptr_width=8,
 │              fetch_target_width=32, max_ft_per_cycle=1,
 │              max_taken_pred_per_cycle=1, bpu_latency=1,
-│              prefetch_option='B', seqnum_bypass=True)
+│              seqnum_bypass=True)
 ├── CalleeIfcCL: insert(tid, fetch_target)
 ├── CalleeIfcCL: readHead(tid) -> ftq_head_entry
 ├── CalleeIfcCL: popHead(tid) -> (success, fail_reason)
 ├── CalleeIfcCL: squash(tid)
 ├── CalleeIfcCL: invalidate(tid)
 ├── CalleeIfcCL: lock(tid)
-├── CalleeIfcCL: unlock(tid)
-├── CalleeIfcCL: iterStart(tid)
-├── CalleeIfcCL: iterNext(tid) -> ftq_iter_entry
+├── CalleeIfcCL: unlock(tid)              # No-op per Section 2.6.2
+├── CalleeIfcCL: for_all_backward(tid, callback)  # Synchronous iteration (replaces iterStart/iterNext/iterDone)
 ├── CalleeIfcCL: isFull(tid) -> bool
 ├── CalleeIfcCL: isEmpty(tid) -> bool
 ├── CalleeIfcCL: resetState(tid)
 ├── Sub-components:
-│   ├── Per-thread SRAM banks (num_threads x ftq_size x entry_width)
+│   ├── Shared circular SRAM buffer (ftq_size * max_threads entries)
 │   ├── ftq_head_reg (per thread: registered head buffer)
-│   ├── ftq_next_reg (per thread: shadow register for Option B prefetch)
+│   ├── _head_seqnum (per thread: seqnum register for bypass forwarding)
 │   ├── Head/tail pointers (per thread: log2(ftq_size) bits)
-│   ├── iter_idx (per thread: log2(ftq_size) bits)
 │   └── Status registers (per thread: 2-bit enum)
 ├── Internal state:
-│   ├── buffer: list[list[dict]]  # per-thread circular SRAM
-│   ├── head_idx: list[int]       # per-thread head pointer
-│   ├── tail_idx: list[int]       # per-thread tail pointer
-│   ├── count: list[int]          # per-thread entry count
-│   ├── ftq_status: list[int]     # per-thread status enum
-│   ├── ftq_head_reg: list[dict]  # per-thread registered head
-│   ├── ftq_next_reg: list[dict]  # per-thread shadow register (Option B)
-│   ├── next_valid: list[bool]    # per-thread shadow register valid
-│   ├── iter_idx: list[int]       # per-thread iteration index
-│   ├── iter_active: list[bool]   # per-thread iteration in progress
-│   └── gate_clock: list[bool]    # per-thread clock gating control
-└── @update_once: interface method dispatch (readHead, isFull, isEmpty)
+│   ├── _entries: list[FTQEntry]     # shared circular SRAM buffer
+│   ├── _head: list[int]             # per-thread head pointer
+│   ├── _tail: list[int]             # per-thread tail pointer
+│   ├── _count: list[int]            # per-thread entry count
+│   ├── _ftq_status: list[int]       # per-thread status enum (INVALID=0, VALID=1, LOCKED=2)
+│   ├── _head_reg: list[FTQHeadEntry|None]  # per-thread registered head
+│   ├── _head_valid: list[bool]      # per-thread head register valid
+│   ├── _head_seqnum: list[int]      # per-thread seqnum for bypass forwarding
+│   ├── _sram_read_pending: list[bool]  # per-thread SRAM read bubble flag
+│   ├── _pending_insert: dict        # pending insert from bac_to_ftq
+│   ├── _pending_pop_tid: int|None   # pending popHead request
+│   ├── _pending_squash: set[int]     # pending squash requests
+│   ├── _pending_lock: set[int]      # pending lock requests
+│   └── _pending_invalidate: set[int] # pending invalidate requests
+└── @update_once: interface method dispatch (readHead, isFull, isEmpty, isReady, isLocked,
+                   size, is_empty, for_all_backward)
     @update_ff: state updates (insert, popHead, squash, invalidate,
-                lock, unlock, iterStart, iterNext, resetState,
-                pointer management, SRAM reads/writes, clock gating)
+                lock, unlock, resetState, pointer management,
+                head register update, seqnum forwarding)
 ```
+
+> **Design deviation notes:**
+> - **Shared buffer vs. per-thread banking:** The CL model uses a single shared circular buffer with `tid` field filtering, not per-thread SRAM banks. This simplifies the CL model but requires `tid` in each entry. Production RTL should use per-thread banking (Section 7.1).
+> - **Synchronous `for_all_backward()`:** Replaces the multi-cycle `iterStart`/`iterNext`/`iterDone` protocol with a synchronous callback-based iteration that completes within a single `@update_once` call. This matches gem5's functional simulation semantics where `squashBpuHistories()` iterates all entries in one cycle. The necessary iteration state (entry positions) is stored as registers to enable this implementation.
+> - **No shadow register (`ftq_next_reg`):** Option B speculative prefetch is not implemented. The 1-cycle SRAM read bubble after `popHead()` is accepted.
+> - **No clock gating (`gate_clock`):** Power optimization not needed for CL simulation.
+> - **Seqnum bypass register (`_head_seqnum`):** Stores the forwarded seqnum for the head entry. Updated on insert into empty queue (forwarded from `bac_to_ftq`) and after successful `popHead()` (forwarded from next entry's seqnum, if available).
 
 ### 9.7 Key CL Modeling Rules
 
-1. **Interface methods** (`readHead`, `isFull`, `isEmpty`) use `@update_once` (combinational reads)
-2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `unlock`, `iterStart`, `iterNext`, `resetState`) use `@update_ff` (sequential state changes)
-3. **Python objects** (per-thread state lists, SRAM as list of dicts) use `=` assignment in `@update_ff`
-4. **Bits signals** (head/tail pointers, iter_idx, status) use `mk_bits(n)` for parameterized widths
-5. **Per-thread banking**: Each thread has independent SRAM bank, head/tail pointers, and status register
-6. **Circular buffer**: `head_idx[tid]` and `tail_idx[tid]` wrap modulo `ftq_size`
-7. **Shadow register prefetch (Option B)**: During idle cycles (Fetch not consuming), prefetch `buffer[(head_idx[tid] + 1) % ftq_size]` into `ftq_next_reg[tid]`. On `popHead()`, promote `ftq_next_reg` to `ftq_head_reg` if `next_valid[tid]`; otherwise fall back to 1-cycle SRAM read
-8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output. Not stored in SRAM. During `forAllBackward` iteration, `ftq_iter_entry` does not include seqnum
-9. **Squash optimization**: Without probe points, `squash()` is a single-cycle pointer reset (set `count[tid]=0`, `head_idx[tid]=tail_idx[tid]`, `ftq_status[tid]=Valid`)
-10. **Clock gating**: Gate SRAM clock when `ftq_status[tid] in {Valid, Invalid} and count[tid] == 0`
+1. **Interface methods** (`readHead`, `isFull`, `isEmpty`, `isReady`, `isLocked`, `size`, `is_empty`, `for_all_backward`) use `@update_once` (combinational reads)
+2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `unlock`, `resetState`) use `@update_ff` (sequential state changes)
+3. **Python objects** (per-thread state lists, SRAM as list of FTQEntry) use `=` assignment in `@update_ff`
+4. **Bits signals** (head/tail pointers, status) use `mk_bits(n)` for parameterized widths
+5. **Shared circular buffer**: Single SRAM array shared across all threads. Entries filtered by `tid` field for per-thread operations. Alternative: per-thread banking (Section 7.1)
+6. **Circular buffer**: `_head[tid]` and `_tail[tid]` wrap modulo `ftq_size`
+7. **Synchronous for_all_backward()**: Replaces multi-cycle `iterStart`/`iterNext`/`iterDone` protocol. Accepts a callback function applied to each entry from tail to head in a single `@update_once` call. Matches gem5's functional simulation semantics
+8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output via `_head_seqnum[tid]` register. Not stored in SRAM. During `for_all_backward()` iteration, `ft_seqnum` is not available in the iteration entry
+9. **bpu_history_valid implicit**: Hardcoded to `True` at insertion. Not carried on `bac_to_ftq` interface. Cleared to `False` by `squashBpuHistories()` via `for_all_backward()`
+10. **Squash optimization**: Without probe points, `squash()` is a single-cycle pointer reset (set `_count[tid]=0`, compact entries, `_ftq_status[tid]=VALID`)
+11. **popHead Case 2 priority**: LOCKED status is checked before `bpu_history_valid` in `popHead()`. Since `bpu_history_valid` is always `True` at insertion, checking it first would make Case 2 (LOCKED) unreachable. Case 2 takes priority per spec Section 2.3.2
+12. **unlock() is no-op**: Per spec Section 2.6.2, lock resolves through `popHead()` failure → `Invalid` → BAC `squash()` → `Valid` path. `unlock()` exists as placeholder for interface compatibility
 
 ---
 

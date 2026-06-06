@@ -1,73 +1,97 @@
-from dataclasses import (
-    dataclass,
-    field,
-)
+from dataclasses import dataclass
 from typing import (
     Any,
     Dict,
-    List,
+    Optional,
 )
 
-from ..params import O3Params as P
 from .types import (
-    FaultInfo,
-    PhysRegId,
-    RegId,
-    _u32,
-    _u48,
+    _u8,
     _u64,
 )
 
 
 @dataclass
-class FtqToFetchReq:
-    """FTQ → Fetch request (Section 3.1.2)"""
+class FtqHeadEntry:
+    """FTQ head entry data for Fetch consumption.
 
-    ftq_entries: List[dict] = field(default_factory=list)
-    ftq_entry_count: int = 0
-    ftq_empty: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
+    Spec reference: Section 2.1 FTQ Entry Structure, Section 3.2 ftq_head_entry.
+    Note: ft_seqnum is bypassed (not stored in SRAM), forwarded from bac_to_ftq.
+    Note: actually_taken is stored in BPU metadata, not in FTQ entry.
+    """
+
+    ft_seqnum: int = (
+        0  # Fetch target sequence number (bypassed from bac_to_ftq), FTSeqNumWidth=16
     )
-    ftq_full: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    ftq_head_ready: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    ftq_squash_valid: bool = False
-    ftq_squash_tid: int = 0
-    ftq_lock_valid: bool = False
-    ftq_lock_tid: int = 0
-    ftq_invalidate_valid: bool = False
-    ftq_invalidate_tid: int = 0
+    start_pc: int = 0  # Start PC of the basic block, PCStateWidth=64
+    end_pc: int = 0  # End PC of the basic block, PCStateWidth=64
+    pred_target: int = 0  # Predicted target PC (valid when is_branch=1)
+    is_branch: bool = False  # Basic block ends with a branch (BTB hit)
+    branch_taken: bool = False  # Branch predicted taken
+    bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8
+    bpu_history_valid: bool = False  # BPU history anchor is valid
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "ftq_entries": list(self.ftq_entries),
+            "ft_seqnum": _u16(self.ft_seqnum),
+            "start_pc": _u64(self.start_pc),
+            "end_pc": _u64(self.end_pc),
+            "pred_target": _u64(self.pred_target),
+            "is_branch": bool(self.is_branch),
+            "branch_taken": bool(self.branch_taken),
+            "bpred_hist": _u8(self.bpred_hist),
+            "bpu_history_valid": bool(self.bpu_history_valid),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "FtqHeadEntry":
+        return cls(
+            ft_seqnum=d.get("ft_seqnum", 0),
+            start_pc=d.get("start_pc", 0),
+            end_pc=d.get("end_pc", 0),
+            pred_target=d.get("pred_target", 0),
+            is_branch=d.get("is_branch", False),
+            branch_taken=d.get("branch_taken", False),
+            bpred_hist=d.get("bpred_hist", 0),
+            bpu_history_valid=d.get("bpu_history_valid", False),
+        )
+
+
+@dataclass
+class FtqToFetchReq:
+    """FTQ → Fetch request (Section 3.2, Section 7.7).
+
+    Single-entry consumption model: Fetch reads one head entry at a time.
+    ftq_empty omitted per spec Section 9.5 (redundant with entry_count).
+    """
+
+    ftq_head_valid: bool = (
+        False  # Head entry is valid and ready for consumption
+    )
+    ftq_head_entry: Optional[FtqHeadEntry] = (
+        None  # Head entry data (valid when ftq_head_valid=1)
+    )
+    ftq_head_ready: bool = False  # isHeadReady: status != Invalid && count > 0
+    ftq_entry_count: int = 0  # Number of valid entries for the thread
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ftq_head_valid": bool(self.ftq_head_valid),
+            "ftq_head_entry": (
+                self.ftq_head_entry.to_dict() if self.ftq_head_entry else None
+            ),
+            "ftq_head_ready": bool(self.ftq_head_ready),
             "ftq_entry_count": self.ftq_entry_count,
-            "ftq_empty": [bool(v) for v in self.ftq_empty],
-            "ftq_full": [bool(v) for v in self.ftq_full],
-            "ftq_head_ready": [bool(v) for v in self.ftq_head_ready],
-            "ftq_squash_valid": bool(self.ftq_squash_valid),
-            "ftq_squash_tid": self.ftq_squash_tid,
-            "ftq_lock_valid": bool(self.ftq_lock_valid),
-            "ftq_lock_tid": self.ftq_lock_tid,
-            "ftq_invalidate_valid": bool(self.ftq_invalidate_valid),
-            "ftq_invalidate_tid": self.ftq_invalidate_tid,
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "FtqToFetchReq":
+        entry_d = d.get("ftq_head_entry")
         return cls(
-            ftq_entries=d.get("ftq_entries", []),
+            ftq_head_valid=d.get("ftq_head_valid", False),
+            ftq_head_entry=(
+                FtqHeadEntry.from_dict(entry_d) if entry_d else None
+            ),
+            ftq_head_ready=d.get("ftq_head_ready", False),
             ftq_entry_count=d.get("ftq_entry_count", 0),
-            ftq_empty=d.get("ftq_empty", [False] * P.MaxThreads),
-            ftq_full=d.get("ftq_full", [False] * P.MaxThreads),
-            ftq_head_ready=d.get("ftq_head_ready", [False] * P.MaxThreads),
-            ftq_squash_valid=d.get("ftq_squash_valid", False),
-            ftq_squash_tid=d.get("ftq_squash_tid", 0),
-            ftq_lock_valid=d.get("ftq_lock_valid", False),
-            ftq_lock_tid=d.get("ftq_lock_tid", 0),
-            ftq_invalidate_valid=d.get("ftq_invalidate_valid", False),
-            ftq_invalidate_tid=d.get("ftq_invalidate_tid", 0),
         )
