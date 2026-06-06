@@ -50,3 +50,60 @@ class O3Params:
     MaxBPUHistoryDepth = 64
     MaxCheckpoints = 64
     MDU_WakeupWidth = 4
+
+    # --- BPU Configuration (Spec Section 8.1) ---
+    # ISA: RISC-V 64-bit, fixed 4-byte instructions
+    InstShiftAmt = 2  # log2(4) for RISC-V; 0 for x86
+    InstSizeBytes = 4  # RISC-V fixed instruction size; omit instSize field in PredictorHistory
+
+    # Frontend mode: Decoupled (FTQ absorbs multi-cycle BPU latency)
+    RequiresBTBHit = (
+        True  # RAS/iPred only activate on BTB hit (Spec Section 8.1)
+    )
+    UpdateBTBAtSquash = False  # Commit-time BTB updates; avoids wrong-path pollution (Spec Section 8.1)
+    SpeculativeHistUpdate = (
+        True  # cPred history updated speculatively (Spec Section 8.1)
+    )
+    TakenOnlyHistory = False  # GHR built from all branches (Spec Section 6)
+
+    # BPU pipeline latency: 1 or 2 cycles (Spec Section 8.1)
+    BPULatency = 1  # Default single-cycle; set to 2 for TAGE
+
+    # BTB configuration (Spec Section 6, Section 8.2)
+    BTBEntries = 4096
+    BTBWays = 4  # Set-associative; 1 = direct-mapped
+    BTBTagBits = 16
+    BTBReplPolicy = "lru"  # Replacement policy
+
+    # RAS configuration (Spec Section 8.2)
+    RASDepth = 32
+    RASCheckpointWithAddr = (
+        True  # Full checkpoint: TOS index + address snapshot
+    )
+
+    # Conditional predictor configuration (Spec Section 8.2)
+    # Pluggable: "gshare", "tage", "bimodal"
+    DefaultCPredType = "gshare"
+    GshareGHRWidth = 20  # Global history register width for gshare
+    GshareNumCounters = 4096  # Number of 2-bit saturating counters
+    BimodalNumEntries = 4096  # Number of 2-bit counters for bimodal
+    TAGEMaxHist = 400  # Maximum history length for TAGE
+    TAGENumTables = 8  # Number of tagged tables (plus 1 base table)
+    TAGEBaseTableSize = 1024  # Base predictor table size
+    TAGETaggedTableSize = 1024  # Tagged table size (per table)
+    TAGETagBits = 12  # Tag width for tagged tables
+    TAGEUsefulBits = 2  # Useful counter width
+
+    # Indirect predictor configuration (Spec Section 8.2)
+    # Optional: may be None at elaboration
+    DefaultIPredType = "simple"  # "simple" or None
+    IndirectTargetCacheEntries = 64
+    IndirectGHRWidth = 12
+    IndirectPathHistWidth = 16
+    IndirectTagBits = 8
+    IndirectAssoc = 4  # Ways per set in target cache
+
+    # Derived: checkpoint SRAM depths match MaxBPUHistoryDepth (Spec Section 5.2.1)
+    CondHistDepth = MaxBPUHistoryDepth
+    IndHistDepth = MaxBPUHistoryDepth
+    RASHistDepth = MaxBPUHistoryDepth

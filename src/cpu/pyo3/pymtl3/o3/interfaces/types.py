@@ -12,7 +12,7 @@ from typing import (
 )
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from .params import O3Params as P
+from ..params import O3Params as P
 
 
 def _u64(val: int) -> int:

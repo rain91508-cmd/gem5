@@ -1,0 +1,401 @@
+"""TAGE conditional predictor — CL (cycle-level) implementation.
+
+Spec reference: BPredUnit Block Spec Section 3.8.2
+
+TAGE (TAgged GEometric history length) predictor:
+- Base table: bimodal predictor (2-bit counters), indexed by PC
+- Tagged tables: multiple tables with geometrically increasing history lengths
+- Each tagged entry: tag, counter (2-3 bits), useful bits
+- Lookup: find longest-matching tagged table hit; if none, use base table
+- GHR and path history for indexing tagged tables
+"""
+
+import os
+import sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import *
+
+from .cond_pred_base_cl import _CheckpointSRAM
+from .interfaces.bpu_cpred_ifc import (
+    CPredLookupReq,
+    CPredLookupResp,
+    CPredPlaceholderReq,
+    CPredPlaceholderResp,
+    CPredSquashReq,
+    CPredTrainReq,
+    CPredUpdateHistReq,
+)
+
+
+class TAGECL(Component):
+    """TAGE conditional predictor.
+
+    Parameters
+    ----------
+    num_tables : int
+        Number of tagged tables (excluding base table).
+    max_hist : int
+        Maximum history length (for the longest tagged table).
+    base_size : int
+        Number of entries in the base (bimodal) table.
+    tagged_size : int
+        Number of entries per tagged table.
+    tag_bits : int
+        Width of the tag field in tagged entries.
+    useful_bits : int
+        Width of the useful counter (typically 2 bits).
+    inst_shift : int
+        Log2 of instruction size (PC >> inst_shift before indexing).
+    num_threads : int
+        Number of hardware threads.
+    hist_depth : int
+        Depth of the checkpoint SRAM.
+    speculative_hist_update : bool
+        Whether to speculatively update GHR on update_hist.
+    """
+
+    def construct(
+        s,
+        num_tables=4,
+        max_hist=64,
+        base_size=1024,
+        tagged_size=512,
+        tag_bits=8,
+        useful_bits=2,
+        inst_shift=2,
+        num_threads=1,
+        hist_depth=64,
+        speculative_hist_update=True,
+    ):
+        s.num_tables = num_tables
+        s.max_hist = max_hist
+        s.base_size = base_size
+        s.tagged_size = tagged_size
+        s.tag_bits = tag_bits
+        s.useful_bits = useful_bits
+        s.inst_shift = inst_shift
+        s.num_threads = num_threads
+        s.hist_depth = hist_depth
+        s.speculative_hist_update = speculative_hist_update
+
+        # Compute geometric history lengths for tagged tables
+        # Table i has history length: min_hist * (max_hist/min_hist)^(i/(num_tables-1))
+        # Simplified: linearly interpolate in log-space, or just use
+        # hist_len[i] = int(max_hist ** ((i + 1) / num_tables))
+        s._hist_lengths = []
+        for i in range(num_tables):
+            s._hist_lengths.append(int(max_hist ** ((i + 1) / num_tables)))
+
+        # GHR width = max_hist
+        s._ghr_width = max_hist
+        s._ghr_mask = (1 << max_hist) - 1
+
+        # Path history width
+        s._path_hist_width = max_hist
+        s._path_hist_mask = (1 << max_hist) - 1
+
+        # --- Internal state ---
+        # Base table: 2-bit saturating counters
+        s.base_table = [0] * base_size
+
+        # Tagged tables: each entry has {tag, counter, useful}
+        s.tagged_tables = []
+        for _ in range(num_tables):
+            table = [
+                {"tag": 0, "counter": 0, "useful": 0}
+                for _ in range(tagged_size)
+            ]
+            s.tagged_tables.append(table)
+
+        # GHR and path history per thread
+        s.ghr = [0] * num_threads
+        s.path_hist = [0] * num_threads
+
+        # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
+        s._chkpt = _CheckpointSRAM(
+            depth=hist_depth,
+            entry_factory=lambda: {
+                "valid": False,
+                "tid": 0,
+                "ghr": 0,
+                "path_hist": 0,
+            },
+        )
+
+        # --- Buffered operations for @update_ff ---
+        s._pending_updates = []
+
+        # --- Interfaces ---
+        s.lookup_req = CalleeIfcCL(
+            method=s._lookup_req_method,
+            rdy=lambda: True,
+            Type=CPredLookupReq,
+        )
+        s.update_hist_req = CalleeIfcCL(
+            method=s._update_hist_req_method,
+            rdy=lambda: True,
+            Type=CPredUpdateHistReq,
+        )
+        s.train_req = CalleeIfcCL(
+            method=s._train_req_method,
+            rdy=lambda: True,
+            Type=CPredTrainReq,
+        )
+        s.squash_req = CalleeIfcCL(
+            method=s._squash_req_method,
+            rdy=lambda: True,
+            Type=CPredSquashReq,
+        )
+        s.placeholder_req = CalleeIfcCL(
+            method=s._placeholder_req_method,
+            rdy=lambda: True,
+            Type=CPredPlaceholderReq,
+        )
+
+    # ------------------------------------------------------------------
+    # Index and tag computation
+    # ------------------------------------------------------------------
+
+    def _compute_base_index(s, pc):
+        """Base table index: (pc >> inst_shift) % base_size"""
+        return (pc >> s.inst_shift) % s.base_size
+
+    def _compute_tagged_index(s, pc, tid, table_idx):
+        """Tagged table index: (pc >> inst_shift) ^ folded_history) % tagged_size"""
+        shifted_pc = pc >> s.inst_shift
+        hist_len = s._hist_lengths[table_idx]
+        # Fold GHR to tagged_size bits by XOR-ing chunks
+        folded = s._fold_history(s.ghr[tid], hist_len, s.tagged_size)
+        return (shifted_pc ^ folded) % s.tagged_size
+
+    def _compute_tag(s, pc):
+        """Tag: (pc >> inst_shift) & tag_mask"""
+        return (pc >> s.inst_shift) & ((1 << s.tag_bits) - 1)
+
+    def _fold_history(s, hist, hist_len, table_size):
+        """Fold history to table_size bits by XOR-ing chunks."""
+        mask = table_size - 1
+        result = 0
+        remaining = hist & ((1 << hist_len) - 1)
+        while remaining:
+            result ^= remaining & mask
+            remaining >>= (
+                (table_size.bit_length() - 1) if table_size > 1 else 1
+            )
+        return result & mask
+
+    # ------------------------------------------------------------------
+    # Combinational operations
+    # ------------------------------------------------------------------
+
+    def _lookup_req_method(s, req):
+        """Combinational lookup: find longest-matching tagged table hit; use base if none."""
+        if not req.cPred_lookup_req_valid:
+            return CPredLookupResp(
+                cPred_lookup_taken=False,
+                cPred_lookup_hist_idx=0,
+            )
+
+        tid = req.cPred_lookup_tid
+        pc = req.cPred_lookup_pc
+
+        # Search tagged tables from longest history to shortest
+        provider_table = -1
+        provider_idx = -1
+        for t in range(s.num_tables - 1, -1, -1):
+            idx = s._compute_tagged_index(pc, tid, t)
+            entry = s.tagged_tables[t][idx]
+            if entry["tag"] == s._compute_tag(pc):
+                provider_table = t
+                provider_idx = idx
+                break
+
+        if provider_table >= 0:
+            # Tagged hit: use the tagged table's counter
+            taken = (
+                s.tagged_tables[provider_table][provider_idx]["counter"] >= 2
+            )
+        else:
+            # No tagged hit: use base table
+            base_idx = s._compute_base_index(pc)
+            taken = s.base_table[base_idx] >= 2
+
+        # Allocate checkpoint saving current GHR and path_hist
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": s.ghr[tid],
+                "path_hist": s.path_hist[tid],
+            },
+        )
+
+        return CPredLookupResp(
+            cPred_lookup_taken=taken,
+            cPred_lookup_hist_idx=chkpt_idx,
+        )
+
+    def _placeholder_req_method(s, req):
+        """Combinational placeholder: allocate checkpoint without state change."""
+        if not req.cPred_placeholder_valid:
+            return CPredPlaceholderResp(cPred_placeholder_hist_idx=0)
+
+        tid = req.cPred_placeholder_tid
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": s.ghr[tid],
+                "path_hist": s.path_hist[tid],
+            },
+        )
+
+        return CPredPlaceholderResp(
+            cPred_placeholder_hist_idx=chkpt_idx,
+        )
+
+    # ------------------------------------------------------------------
+    # Deferred operations (buffered for @update_ff)
+    # ------------------------------------------------------------------
+
+    def _update_hist_req_method(s, req):
+        """Buffer a speculative GHR/path_hist update for @update_ff."""
+        if req.cPred_update_hist_valid:
+            s._pending_updates.append(("update_hist", req))
+
+    def _train_req_method(s, req):
+        """Buffer a training request for @update_ff."""
+        if req.cPred_train_valid:
+            s._pending_updates.append(("train", req))
+
+    def _squash_req_method(s, req):
+        """Buffer a squash request for @update_ff."""
+        if req.cPred_squash_valid:
+            s._pending_updates.append(("squash", req))
+
+    # ------------------------------------------------------------------
+    # @update_ff simulation helper
+    # ------------------------------------------------------------------
+
+    def apply_update_ff(s):
+        """Apply all buffered @update_ff operations.
+
+        In the real PyMTL3 runtime, @update_ff is invoked automatically
+        at the clock edge.  In the mock environment, tests call this
+        explicitly to flush pending operations.
+        """
+        for op_type, req in s._pending_updates:
+            if op_type == "update_hist":
+                s._do_update_hist(req)
+            elif op_type == "train":
+                s._do_train(req)
+            elif op_type == "squash":
+                s._do_squash(req)
+        s._pending_updates.clear()
+
+    # ------------------------------------------------------------------
+    # @update_ff implementations
+    # ------------------------------------------------------------------
+
+    def _do_update_hist(s, req):
+        """Speculative GHR and path history update."""
+        tid = req.cPred_update_hist_tid
+        taken = req.cPred_update_hist_taken
+        pc = req.cPred_update_hist_pc
+
+        # Update GHR: shift left by 1, LSB = taken
+        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
+
+        # Update path history: shift left by 1, LSB = (pc >> inst_shift) & 1
+        pc_bit = (pc >> s.inst_shift) & 1
+        s.path_hist[tid] = (
+            (s.path_hist[tid] << 1) | pc_bit
+        ) & s._path_hist_mask
+
+    def _do_train(s, req):
+        """Train base table and tagged tables, consume checkpoint.
+
+        When squashed=True (corrective squash):
+          1. Restore GHR and path_hist from checkpoint at hist_idx
+          2. Release the checkpoint (tail — corrective action)
+          3. If speculative_hist_update: replay correct direction into GHR and path_hist
+          4. DO NOT update counter tables (base or tagged)
+
+        When squashed=False (commit):
+          1. Train counter tables with ground-truth direction
+          2. Release checkpoint from head
+        """
+        tid = req.cPred_train_tid
+        pc = req.cPred_train_pc
+        taken = req.cPred_train_taken
+        hist_idx = req.cPred_train_hist_idx
+
+        if req.cPred_train_squashed:
+            # Step 1: Restore GHR and path_hist from checkpoint
+            if hist_idx < s._chkpt.depth:
+                entry = s._chkpt.read(hist_idx)
+                if entry["valid"]:
+                    s.ghr[tid] = entry["ghr"]
+                    s.path_hist[tid] = entry["path_hist"]
+                # Step 2: Release checkpoint (tail — like squash)
+                s._chkpt.release_tail()
+            # Step 3: If speculative_hist_update, replay correct direction
+            if s.speculative_hist_update:
+                s.ghr[tid] = (
+                    (s.ghr[tid] << 1) | (1 if taken else 0)
+                ) & s._ghr_mask
+                pc_bit = (pc >> s.inst_shift) & 1
+                s.path_hist[tid] = (
+                    (s.path_hist[tid] << 1) | pc_bit
+                ) & s._path_hist_mask
+            # Step 4: DO NOT update counter tables
+        else:
+            # Normal commit: train counter tables, release checkpoint from head
+            # Train base table
+            base_idx = s._compute_base_index(pc)
+            counter = s.base_table[base_idx]
+            if taken:
+                s.base_table[base_idx] = min(counter + 1, 3)
+            else:
+                s.base_table[base_idx] = max(counter - 1, 0)
+
+            # Train tagged tables: update counter and useful bits for matching entries
+            for t in range(s.num_tables):
+                idx = s._compute_tagged_index(pc, tid, t)
+                entry = s.tagged_tables[t][idx]
+                if entry["tag"] == s._compute_tag(pc):
+                    # Update counter
+                    ctr = entry["counter"]
+                    if taken:
+                        entry["counter"] = min(ctr + 1, 3)
+                    else:
+                        entry["counter"] = max(ctr - 1, 0)
+                    # Update useful bits (increment on correct, decrement on wrong)
+                    max_useful = (1 << s.useful_bits) - 1
+                    if (ctr >= 2) == taken:
+                        entry["useful"] = min(entry["useful"] + 1, max_useful)
+                    else:
+                        entry["useful"] = max(entry["useful"] - 1, 0)
+
+            # Release checkpoint from head
+            if hist_idx < s._chkpt.depth:
+                s._chkpt.release_head()
+
+    def _do_squash(s, req):
+        """Restore GHR and path_hist from checkpoint and release it."""
+        tid = req.cPred_squash_tid
+        hist_idx = req.cPred_squash_hist_idx
+
+        # Read checkpoint and restore GHR and path_hist
+        if hist_idx < s._chkpt.depth:
+            entry = s._chkpt.read(hist_idx)
+            if entry["valid"]:
+                s.ghr[tid] = entry["ghr"]
+                s.path_hist[tid] = entry["path_hist"]
+            s._chkpt.release_tail()

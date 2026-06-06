@@ -1,0 +1,261 @@
+"""Gshare conditional predictor — CL (cycle-level) implementation.
+
+Spec reference: BPredUnit Block Spec Section 3.8.2
+
+Gshare predictor: XOR of PC and GHR indexes a counter table.
+2-bit saturating counters (0-3): >=2 = taken, <2 = not-taken.
+GHR (Global History Register): shifted left by 1 on each branch, LSB = taken.
+"""
+
+import os
+import sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import *
+
+from .cond_pred_base_cl import _CheckpointSRAM
+from .interfaces.bpu_cpred_ifc import (
+    CPredLookupReq,
+    CPredLookupResp,
+    CPredPlaceholderReq,
+    CPredPlaceholderResp,
+    CPredSquashReq,
+    CPredTrainReq,
+    CPredUpdateHistReq,
+)
+
+
+class GshareCL(Component):
+    """Gshare conditional predictor.
+
+    Parameters
+    ----------
+    ghr_width : int
+        Width of the Global History Register in bits.
+    num_counters : int
+        Number of 2-bit saturating counters.
+    inst_shift : int
+        Log2 of instruction size (PC >> inst_shift before XOR with GHR).
+    num_threads : int
+        Number of hardware threads.
+    hist_depth : int
+        Depth of the checkpoint SRAM.
+    """
+
+    def construct(
+        s,
+        ghr_width=20,
+        num_counters=4096,
+        inst_shift=2,
+        num_threads=1,
+        hist_depth=64,
+    ):
+        s.ghr_width = ghr_width
+        s.num_counters = num_counters
+        s.inst_shift = inst_shift
+        s.num_threads = num_threads
+        s.hist_depth = hist_depth
+
+        # --- Internal state ---
+        s.counters = [0] * num_counters
+        s.ghr = [0] * num_threads
+        s._ghr_mask = (1 << ghr_width) - 1
+
+        # Checkpoint SRAM: each entry stores GHR snapshot
+        s._chkpt = _CheckpointSRAM(
+            depth=hist_depth,
+            entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
+        )
+
+        # --- Buffered operations for @update_ff ---
+        s._pending_updates = []
+
+        # --- Interfaces ---
+        s.lookup_req = CalleeIfcCL(
+            method=s._lookup_req_method,
+            rdy=lambda: True,
+            Type=CPredLookupReq,
+        )
+        s.update_hist_req = CalleeIfcCL(
+            method=s._update_hist_req_method,
+            rdy=lambda: True,
+            Type=CPredUpdateHistReq,
+        )
+        s.train_req = CalleeIfcCL(
+            method=s._train_req_method,
+            rdy=lambda: True,
+            Type=CPredTrainReq,
+        )
+        s.squash_req = CalleeIfcCL(
+            method=s._squash_req_method,
+            rdy=lambda: True,
+            Type=CPredSquashReq,
+        )
+        s.placeholder_req = CalleeIfcCL(
+            method=s._placeholder_req_method,
+            rdy=lambda: True,
+            Type=CPredPlaceholderReq,
+        )
+
+    # ------------------------------------------------------------------
+    # Index computation
+    # ------------------------------------------------------------------
+
+    def _compute_index(s, pc, tid):
+        """index = ((pc >> inst_shift) ^ ghr) % num_counters"""
+        shifted_pc = pc >> s.inst_shift
+        return (shifted_pc ^ s.ghr[tid]) % s.num_counters
+
+    # ------------------------------------------------------------------
+    # Combinational operations
+    # ------------------------------------------------------------------
+
+    def _lookup_req_method(s, req):
+        """Combinational lookup: read counter table, allocate checkpoint."""
+        if not req.cPred_lookup_req_valid:
+            return CPredLookupResp(
+                cPred_lookup_taken=False,
+                cPred_lookup_hist_idx=0,
+            )
+
+        tid = req.cPred_lookup_tid
+        idx = s._compute_index(req.cPred_lookup_pc, tid)
+        taken = s.counters[idx] >= 2
+
+        # Allocate checkpoint saving current GHR
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": s.ghr[tid],
+            },
+        )
+
+        return CPredLookupResp(
+            cPred_lookup_taken=taken,
+            cPred_lookup_hist_idx=chkpt_idx,
+        )
+
+    def _placeholder_req_method(s, req):
+        """Combinational placeholder: allocate checkpoint without state change."""
+        if not req.cPred_placeholder_valid:
+            return CPredPlaceholderResp(cPred_placeholder_hist_idx=0)
+
+        tid = req.cPred_placeholder_tid
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": s.ghr[tid],
+            },
+        )
+
+        return CPredPlaceholderResp(
+            cPred_placeholder_hist_idx=chkpt_idx,
+        )
+
+    # ------------------------------------------------------------------
+    # Deferred operations (buffered for @update_ff)
+    # ------------------------------------------------------------------
+
+    def _update_hist_req_method(s, req):
+        """Buffer a speculative GHR update for @update_ff."""
+        if req.cPred_update_hist_valid:
+            s._pending_updates.append(("update_hist", req))
+
+    def _train_req_method(s, req):
+        """Buffer a training request for @update_ff."""
+        if req.cPred_train_valid:
+            s._pending_updates.append(("train", req))
+
+    def _squash_req_method(s, req):
+        """Buffer a squash request for @update_ff."""
+        if req.cPred_squash_valid:
+            s._pending_updates.append(("squash", req))
+
+    # ------------------------------------------------------------------
+    # @update_ff simulation helper
+    # ------------------------------------------------------------------
+
+    def apply_update_ff(s):
+        """Apply all buffered @update_ff operations.
+
+        In the real PyMTL3 runtime, @update_ff is invoked automatically
+        at the clock edge.  In the mock environment, tests call this
+        explicitly to flush pending operations.
+        """
+        for op_type, req in s._pending_updates:
+            if op_type == "update_hist":
+                s._do_update_hist(req)
+            elif op_type == "train":
+                s._do_train(req)
+            elif op_type == "squash":
+                s._do_squash(req)
+        s._pending_updates.clear()
+
+    # ------------------------------------------------------------------
+    # @update_ff implementations
+    # ------------------------------------------------------------------
+
+    def _do_update_hist(s, req):
+        """Speculative GHR update: ghr = (ghr << 1) | taken, masked to width."""
+        tid = req.cPred_update_hist_tid
+        taken = req.cPred_update_hist_taken
+        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
+
+    def _do_train(s, req):
+        """Train counter table and consume checkpoint.
+
+        When squashed=True (corrective squash):
+          1. Restore GHR from checkpoint at hist_idx
+          2. Release the checkpoint (tail — corrective action)
+          3. If speculativeHistUpdate: replay correct direction into GHR
+          4. DO NOT update counter tables
+
+        When squashed=False (commit):
+          1. Train counter tables with ground-truth direction
+          2. Release checkpoint from head
+        """
+        tid = req.cPred_train_tid
+        hist_idx = req.cPred_train_hist_idx
+
+        if req.cPred_train_squashed:
+            # Step 1: Restore GHR from checkpoint
+            if hist_idx < s._chkpt.depth:
+                entry = s._chkpt.read(hist_idx)
+                if entry["valid"]:
+                    s.ghr[tid] = entry["ghr"]
+                # Step 2: Release checkpoint (tail — like squash)
+                s._chkpt.release_tail()
+            # Step 3: Replay correct direction into GHR
+            s.ghr[tid] = (
+                (s.ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
+            ) & s._ghr_mask
+            # Step 4: DO NOT update counter tables
+        else:
+            # Normal train: compute index with current GHR, update counter, consume checkpoint
+            idx = s._compute_index(req.cPred_train_pc, tid)
+            counter = s.counters[idx]
+            if req.cPred_train_taken:
+                s.counters[idx] = min(counter + 1, 3)
+            else:
+                s.counters[idx] = max(counter - 1, 0)
+            if hist_idx < s._chkpt.depth:
+                s._chkpt.release_head()
+
+    def _do_squash(s, req):
+        """Restore GHR from checkpoint and release it."""
+        tid = req.cPred_squash_tid
+        hist_idx = req.cPred_squash_hist_idx
+
+        # Read checkpoint and restore GHR
+        if hist_idx < s._chkpt.depth:
+            entry = s._chkpt.read(hist_idx)
+            if entry["valid"]:
+                s.ghr[tid] = entry["ghr"]
+            s._chkpt.release_tail()

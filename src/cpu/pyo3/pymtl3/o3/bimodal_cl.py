@@ -1,0 +1,226 @@
+"""Bimodal conditional predictor — CL (cycle-level) implementation.
+
+Spec reference: BPredUnit Block Spec Section 3.8.2
+
+Bimodal predictor: PC indexes a table of 2-bit saturating counters.
+No GHR — update_hist_req is a no-op.
+Index: (pc >> inst_shift) % num_entries
+Counter rules: >=2 = taken, 0-3 saturating.
+"""
+
+import os
+import sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import *
+
+from .cond_pred_base_cl import _CheckpointSRAM
+from .interfaces.bpu_cpred_ifc import (
+    CPredLookupReq,
+    CPredLookupResp,
+    CPredPlaceholderReq,
+    CPredPlaceholderResp,
+    CPredSquashReq,
+    CPredTrainReq,
+    CPredUpdateHistReq,
+)
+
+
+class BimodalCL(Component):
+    """Bimodal conditional predictor.
+
+    Parameters
+    ----------
+    num_entries : int
+        Number of 2-bit saturating counters.
+    inst_shift : int
+        Log2 of instruction size (PC >> inst_shift before indexing).
+    num_threads : int
+        Number of hardware threads.
+    hist_depth : int
+        Depth of the checkpoint SRAM.
+    """
+
+    def construct(
+        s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64
+    ):
+        s.num_entries = num_entries
+        s.inst_shift = inst_shift
+        s.num_threads = num_threads
+        s.hist_depth = hist_depth
+
+        # --- Internal state ---
+        s.counters = [0] * num_entries
+
+        # Checkpoint SRAM: each entry stores GHR=0 (bimodal has no GHR)
+        s._chkpt = _CheckpointSRAM(
+            depth=hist_depth,
+            entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
+        )
+
+        # --- Buffered operations for @update_ff ---
+        s._pending_updates = []
+
+        # --- Interfaces ---
+        s.lookup_req = CalleeIfcCL(
+            method=s._lookup_req_method,
+            rdy=lambda: True,
+            Type=CPredLookupReq,
+        )
+        s.update_hist_req = CalleeIfcCL(
+            method=s._update_hist_req_method,
+            rdy=lambda: True,
+            Type=CPredUpdateHistReq,
+        )
+        s.train_req = CalleeIfcCL(
+            method=s._train_req_method,
+            rdy=lambda: True,
+            Type=CPredTrainReq,
+        )
+        s.squash_req = CalleeIfcCL(
+            method=s._squash_req_method,
+            rdy=lambda: True,
+            Type=CPredSquashReq,
+        )
+        s.placeholder_req = CalleeIfcCL(
+            method=s._placeholder_req_method,
+            rdy=lambda: True,
+            Type=CPredPlaceholderReq,
+        )
+
+    # ------------------------------------------------------------------
+    # Index computation
+    # ------------------------------------------------------------------
+
+    def _compute_index(s, pc):
+        """index = (pc >> inst_shift) % num_entries"""
+        return (pc >> s.inst_shift) % s.num_entries
+
+    # ------------------------------------------------------------------
+    # Combinational operations
+    # ------------------------------------------------------------------
+
+    def _lookup_req_method(s, req):
+        """Combinational lookup: read counter table, allocate checkpoint."""
+        if not req.cPred_lookup_req_valid:
+            return CPredLookupResp(
+                cPred_lookup_taken=False,
+                cPred_lookup_hist_idx=0,
+            )
+
+        tid = req.cPred_lookup_tid
+        idx = s._compute_index(req.cPred_lookup_pc)
+        taken = s.counters[idx] >= 2
+
+        # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": 0,
+            },
+        )
+
+        return CPredLookupResp(
+            cPred_lookup_taken=taken,
+            cPred_lookup_hist_idx=chkpt_idx,
+        )
+
+    def _placeholder_req_method(s, req):
+        """Combinational placeholder: allocate checkpoint without state change."""
+        if not req.cPred_placeholder_valid:
+            return CPredPlaceholderResp(cPred_placeholder_hist_idx=0)
+
+        tid = req.cPred_placeholder_tid
+        chkpt_idx = s._chkpt.alloc(
+            tid,
+            {
+                "valid": True,
+                "tid": tid,
+                "ghr": 0,
+            },
+        )
+
+        return CPredPlaceholderResp(
+            cPred_placeholder_hist_idx=chkpt_idx,
+        )
+
+    # ------------------------------------------------------------------
+    # Deferred operations (buffered for @update_ff)
+    # ------------------------------------------------------------------
+
+    def _update_hist_req_method(s, req):
+        """No-op: bimodal has no GHR to update."""
+        pass
+
+    def _train_req_method(s, req):
+        """Buffer a training request for @update_ff."""
+        if req.cPred_train_valid:
+            s._pending_updates.append(("train", req))
+
+    def _squash_req_method(s, req):
+        """Buffer a squash request for @update_ff."""
+        if req.cPred_squash_valid:
+            s._pending_updates.append(("squash", req))
+
+    # ------------------------------------------------------------------
+    # @update_ff simulation helper
+    # ------------------------------------------------------------------
+
+    def apply_update_ff(s):
+        """Apply all buffered @update_ff operations.
+
+        In the real PyMTL3 runtime, @update_ff is invoked automatically
+        at the clock edge.  In the mock environment, tests call this
+        explicitly to flush pending operations.
+        """
+        for op_type, req in s._pending_updates:
+            if op_type == "train":
+                s._do_train(req)
+            elif op_type == "squash":
+                s._do_squash(req)
+        s._pending_updates.clear()
+
+    # ------------------------------------------------------------------
+    # @update_ff implementations
+    # ------------------------------------------------------------------
+
+    def _do_train(s, req):
+        """Train counter table and consume checkpoint.
+
+        When squashed=True (corrective squash):
+          1. Release checkpoint from tail
+          2. DO NOT update counter tables
+
+        When squashed=False (commit):
+          1. Train counter tables with ground-truth direction
+          2. Release checkpoint from head
+        """
+        hist_idx = req.cPred_train_hist_idx
+
+        if req.cPred_train_squashed:
+            # Corrective squash: release checkpoint from tail, do NOT update counter
+            if hist_idx < s._chkpt.depth:
+                s._chkpt.release_tail()
+        else:
+            # Normal commit: update counter, release checkpoint from head
+            idx = s._compute_index(req.cPred_train_pc)
+            counter = s.counters[idx]
+            if req.cPred_train_taken:
+                s.counters[idx] = min(counter + 1, 3)
+            else:
+                s.counters[idx] = max(counter - 1, 0)
+            if hist_idx < s._chkpt.depth:
+                s._chkpt.release_head()
+
+    def _do_squash(s, req):
+        """Release checkpoint (no GHR to restore in bimodal)."""
+        hist_idx = req.cPred_squash_hist_idx
+
+        # Release the checkpoint entry
+        if hist_idx < s._chkpt.depth:
+            s._chkpt.release_tail()
