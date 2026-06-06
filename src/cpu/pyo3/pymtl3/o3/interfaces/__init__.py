@@ -53,6 +53,10 @@ from .fetch_bac_ifc import (
     BACToFetchResteerResp,
     FetchToBACResteerReq,
 )
+from .per_thread_fetch_ifc import (
+    PerThreadFetchTickReq,
+    PerThreadFetchTickResp,
+)
 from .renamemap_checkpoint_ifc import (
     RenameMapCheckpointRestoreReq,
     RenameMapCheckpointRestoreResp,
