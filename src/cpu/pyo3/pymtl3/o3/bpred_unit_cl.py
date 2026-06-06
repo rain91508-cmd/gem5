@@ -219,11 +219,11 @@ class BPredUnitCL(Component):
         else:
             s.ipred = None
 
-        # --- PredictorHistory circular buffer ---
+        # --- PredictorHistory circular buffer (global, shared across threads) ---
         s.hist_buf = [_make_hist_entry() for _ in range(max_hist_depth)]
-        s.hist_head = [0] * num_threads
-        s.hist_tail = [0] * num_threads
-        s.hist_count = [0] * num_threads
+        s.hist_head = 0
+        s.hist_tail = 0
+        s.hist_count = 0
 
         # --- Buffered operations for @update_ff ---
         s._pending_updates = []
@@ -262,29 +262,29 @@ class BPredUnitCL(Component):
     # ------------------------------------------------------------------
 
     def _hist_alloc(s, tid):
-        """Allocate a history entry at tail. Returns index or -1 if full."""
-        if s.hist_count[tid] >= s.max_hist_depth:
+        """Allocate a history entry at global tail. Returns index or -1 if full."""
+        if s.hist_count >= s.max_hist_depth:
             return -1
-        idx = s.hist_tail[tid]
-        s.hist_tail[tid] = (s.hist_tail[tid] + 1) % s.max_hist_depth
-        s.hist_count[tid] += 1
+        idx = s.hist_tail
+        s.hist_tail = (s.hist_tail + 1) % s.max_hist_depth
+        s.hist_count += 1
         return idx
 
     def _hist_release_head(s, tid):
         """Release the oldest history entry (commit side)."""
-        if s.hist_count[tid] == 0:
+        if s.hist_count == 0:
             return
-        s.hist_buf[s.hist_head[tid]] = _make_hist_entry()
-        s.hist_head[tid] = (s.hist_head[tid] + 1) % s.max_hist_depth
-        s.hist_count[tid] -= 1
+        s.hist_buf[s.hist_head] = _make_hist_entry()
+        s.hist_head = (s.hist_head + 1) % s.max_hist_depth
+        s.hist_count -= 1
 
     def _hist_release_tail(s, tid):
         """Release the newest history entry (squash side)."""
-        if s.hist_count[tid] == 0:
+        if s.hist_count == 0:
             return
-        s.hist_tail[tid] = (s.hist_tail[tid] - 1) % s.max_hist_depth
-        s.hist_buf[s.hist_tail[tid]] = _make_hist_entry()
-        s.hist_count[tid] -= 1
+        s.hist_tail = (s.hist_tail - 1) % s.max_hist_depth
+        s.hist_buf[s.hist_tail] = _make_hist_entry()
+        s.hist_count -= 1
 
     # ------------------------------------------------------------------
     # predict (combinational — @update_once semantics)
@@ -309,7 +309,7 @@ class BPredUnitCL(Component):
         tid = req.bpu_predict_tid
 
         # Spec Section 5.2.1: Check history buffer full BEFORE any sub-predictor ops
-        if s.hist_count[tid] >= s.max_hist_depth:
+        if s.hist_count >= s.max_hist_depth:
             return BPUPredictResp(
                 bpu_predict_resp_valid=False,
                 bpu_hist_full=True,
@@ -570,10 +570,11 @@ class BPredUnitCL(Component):
             return BPUBTBLookupResp()
 
         pc = req.bpu_btb_lookup_pc
+        tid = req.bpu_btb_lookup_tid
         btb_req = BTBAccessReq(
             btb_access_req_valid=True,
             btb_access_pc=pc,
-            btb_access_tid=0,
+            btb_access_tid=tid,
         )
         btb_resp = s.btb.access_req(btb_req)
 
@@ -584,6 +585,7 @@ class BPredUnitCL(Component):
                 bpu_btb_lookup_is_call=btb_resp.btb_access_is_call,
                 bpu_btb_lookup_is_return=btb_resp.btb_access_is_return,
                 bpu_btb_lookup_inst_size=btb_resp.btb_access_inst_size,
+                bpu_btb_lookup_is_uncond=btb_resp.btb_access_is_uncond,
             )
         return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=False)
 
@@ -604,7 +606,7 @@ class BPredUnitCL(Component):
             return BPUPlaceholderResp()
 
         pc = req.bpu_placeholder_pc
-        tid = 0
+        tid = req.bpu_placeholder_tid
 
         # Allocate conditional predictor checkpoint only
         cpred_resp = s.cpred.placeholder_req(
@@ -643,10 +645,9 @@ class BPredUnitCL(Component):
 
     def _buffer_drain_complete(s, req):
         """Return True when all history buffers and checkpoint SRAMs are empty."""
-        # Check BPU history buffer for all threads
-        for tid in range(s.num_threads):
-            if s.hist_count[tid] != 0:
-                return False
+        # Check BPU history buffer (global)
+        if s.hist_count != 0:
+            return False
 
         # Check cpred checkpoint SRAM
         if not s.cpred._chkpt.is_empty():
@@ -742,11 +743,14 @@ class BPredUnitCL(Component):
         Walk history from head forward, commit entries with seqnum <= done_seqnum.
         For each: cPred train, iPred commit, RAS commit, BTB update.
         """
+        if not req.bpu_update_valid:
+            return
+
         tid = req.bpu_update_tid
         done_seqnum = req.bpu_update_done_seqnum
 
-        while s.hist_count[tid] > 0:
-            entry = s.hist_buf[s.hist_head[tid]]
+        while s.hist_count > 0:
+            entry = s.hist_buf[s.hist_head]
             if not entry["valid"] or entry["seqnum"] > done_seqnum:
                 break
 
@@ -835,6 +839,7 @@ class BPredUnitCL(Component):
         bpu_insert_history_ptr already exists — just mark it valid.
         Otherwise, allocate a new entry at the tail.
         """
+        tid = req.bpu_insert_history_tid
         if req.bpu_insert_history_valid:
             # Use the provided history pointer — entry already exists
             hist_ptr = req.bpu_insert_history_ptr
@@ -842,12 +847,12 @@ class BPredUnitCL(Component):
                 s.hist_buf[hist_ptr]["valid"] = True
         else:
             # Allocate a new entry at the tail
-            hist_idx = s._hist_alloc(0)  # tid=0 default
+            hist_idx = s._hist_alloc(tid)
             if hist_idx >= 0:
                 s.hist_buf[hist_idx] = {
                     "valid": True,
                     "seqnum": 0,
-                    "tid": 0,
+                    "tid": tid,
                     "pc": 0,
                     "type": NoBranch,
                     "call": False,
@@ -917,11 +922,11 @@ class BPredUnitCL(Component):
 
         # Release the history entry
         s.hist_buf[anchor] = _make_hist_entry()
-        s.hist_count[tid] -= 1
+        s.hist_count -= 1
 
         # Adjust tail if this was the tail entry
-        if anchor == (s.hist_tail[tid] - 1) % s.max_hist_depth:
-            s.hist_tail[tid] = (s.hist_tail[tid] - 1) % s.max_hist_depth
+        if anchor == (s.hist_tail - 1) % s.max_hist_depth:
+            s.hist_tail = (s.hist_tail - 1) % s.max_hist_depth
 
     def _do_squash(s, req):
         """Spec Section 2.5: Squash flow.
@@ -932,13 +937,16 @@ class BPredUnitCL(Component):
         Corrective squash (type=1): Same as simple + correct the mispredicted
         branch.
         """
+        if not req.bpu_squash_valid:
+            return
+
         tid = req.bpu_squash_tid
         squash_seqnum = req.bpu_squash_seqnum
         squash_type = req.bpu_squash_type
 
         # Walk from tail backward, removing entries with seqnum > squash_seqnum
-        while s.hist_count[tid] > 0:
-            tail_idx = (s.hist_tail[tid] - 1) % s.max_hist_depth
+        while s.hist_count > 0:
+            tail_idx = (s.hist_tail - 1) % s.max_hist_depth
             entry = s.hist_buf[tail_idx]
             if not entry["valid"] or entry["seqnum"] <= squash_seqnum:
                 break
@@ -980,8 +988,8 @@ class BPredUnitCL(Component):
         # Corrective squash: correct the mispredicted branch
         if squash_type == 1:
             # Find the entry at squash_seqnum
-            idx = s.hist_head[tid]
-            for _ in range(s.hist_count[tid]):
+            idx = s.hist_head
+            for _ in range(s.hist_count):
                 entry = s.hist_buf[idx]
                 if entry["valid"] and entry["seqnum"] == squash_seqnum:
                     # Mark as mispredict

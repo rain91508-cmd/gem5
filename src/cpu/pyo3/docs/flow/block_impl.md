@@ -26,6 +26,4 @@ first do a comprehesive review using the grill-with-docs skills to analyze how t
 
 
 
-review the PyMTL3 implmentation and cross check with block spec if all functionality are done
-
-update the testplan and implement the gpas using TDD skills
+review the PyMTL3 implmentation and cross check with block spec if all functionality are done. If gaps are found, update the testplan and implement the gaps using test-driven-development skills. start new round of review and implemention until all gaps are fixed.

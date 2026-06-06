@@ -28,12 +28,14 @@ class BPUPlaceholderReq:
     bpu_placeholder_valid: bool = False  # placeholder request valid
     bpu_placeholder_pc: int = 0  # PC, AddrWidth=64
     bpu_placeholder_is_uncond: bool = False  # unconditional branch
+    bpu_placeholder_tid: int = 0  # thread ID
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bpu_placeholder_valid": bool(self.bpu_placeholder_valid),
             "bpu_placeholder_pc": _u64(self.bpu_placeholder_pc),
             "bpu_placeholder_is_uncond": bool(self.bpu_placeholder_is_uncond),
+            "bpu_placeholder_tid": self.bpu_placeholder_tid,
         }
 
     @classmethod
@@ -44,6 +46,7 @@ class BPUPlaceholderReq:
             bpu_placeholder_is_uncond=d.get(
                 "bpu_placeholder_is_uncond", False
             ),
+            bpu_placeholder_tid=d.get("bpu_placeholder_tid", 0),
         )
 
 

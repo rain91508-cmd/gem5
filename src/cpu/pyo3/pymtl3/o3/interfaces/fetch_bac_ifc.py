@@ -20,8 +20,9 @@ class FetchToBACResteerReq:
     """Fetch -> BAC resteering request (spec 3.3.22a).
 
     Fetch asserts bac_resteer_req_valid with the new PC. BAC processes it
-    on the next cycle by calling squashBpuHistories(tid) + squash(new_pc, tid).
-    If bac_resteer_req_invalidate_ftq is set, BAC also calls ftq->squash(tid).
+    immediately by calling squashBpuHistories(tid) + squash(new_pc, tid).
+    If bac_resteer_req_invalidate_ftq is set, BAC also calls ftq->invalidate(tid).
+    The bac_resteer_ack is deferred to the next cycle (Section 3.6).
     """
 
     bac_resteer_req_valid: bool = False

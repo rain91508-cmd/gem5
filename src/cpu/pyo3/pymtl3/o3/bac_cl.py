@@ -8,6 +8,14 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import *
 
 from .bpred_unit_cl import BPredUnitCL
+from .ftq_cl import (
+    FTQCL,
+    FTQEntry,
+)
+from .interfaces.bac_ctrl_ifc import (
+    BACTickReq,
+    BACTickResp,
+)
 from .interfaces.bpu_btb_lookup_ifc import (
     BPUBTBLookupReq,
     BPUBTBLookupResp,
@@ -27,73 +35,150 @@ from .interfaces.fetch_bac_ifc import (
     BACToFetchResteerResp,
     FetchToBACResteerReq,
 )
+from .interfaces.ftq_ctrl_ifc import (
+    FTQInsertReq,
+    FTQStatusResp,
+)
+from .interfaces.update_predecode_ifc import (
+    UpdatePreDecodeReq,
+    UpdatePreDecodeResp,
+)
+from .interfaces.updatepc_ifc import (
+    UpdatePCReq,
+    UpdatePCResp,
+)
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# BAC Thread Status Enum (Section 2.8.1)
+# ---------------------------------------------------------------------------
+
+
+class BACStatus:
+    """BAC per-thread status enum.
+
+    Spec reference: Section 2.8.1 Thread Status Enum.
+    ThreadStatusMax sentinel omitted per Section 9.3.
+    """
+
+    Idle = 0
+    Running = 1
+    Squashing = 2
+    Blocked = 3  # Unreachable in current C++ (Section 7.8); retained for HW
+    FTQFull = 4
+    FTQLocked = 5
+
+
+# ---------------------------------------------------------------------------
+# Branch type enum (matches BPredUnitCL)
+# ---------------------------------------------------------------------------
+
+
+class BranchType:
+    NoBranch = 0
+    Return = 1
+    CallDirect = 2
+    CallIndirect = 3
+    DirectCond = 4
+    DirectUncond = 5
+    IndirectCond = 6
+    IndirectUncond = 7
+
+
+# ---------------------------------------------------------------------------
+# Squash type enum (Section 3.4.3)
+# ---------------------------------------------------------------------------
+
+
+class SquashType:
+    Simple = 0  # History-only rollback (trap, interrupt, non-control)
+    Corrective = 1  # Direction + target correction (branch mispredict)
+
+
+# ---------------------------------------------------------------------------
+# Stall flags per thread (Section 2.9)
+# ---------------------------------------------------------------------------
+
+
+class StallFlags:
+    """Per-thread stall flags.
+
+    Spec reference: Section 2.9 Stall Sources.
+    fetch and bpu are dead code in C++ (Section 7.8) but retained
+    for hardware back-pressure scenarios.
+    """
+
+    def __init__(self):
+        self.fetch = False
+        self.bpu = False
+        self.drain = False
 
 
 class BACCL(Component):
-    """Branch Address Calculator - generates fetch addresses using branch prediction.
+    """Branch Address Calculator — generates fetch addresses using branch prediction.
 
+    Decoupled frontend mode only (Section 9.1 design choices).
     Wires to BPredUnitCL via split CL interfaces:
       - predict_req / predict_resp
       - update_req
       - squash_req
+      - squash_history_req
       - btb_lookup
       - placeholder_req
       - insert_req
 
-    Spec reference: BPredUnit Block Spec Section 3.1
+    Spec reference: BAC Block Spec Section 1–9.
     """
 
-    def construct(s, max_threads=P.MaxThreads):
-        # --- Instantiate BPU sub-component ---
+    def construct(
+        s,
+        num_threads=P.MaxThreads,
+        ftq_entries=P.FTQEntries,
+        fetch_target_width=32,
+        min_inst_size=4,
+        max_ft_per_cycle=1,
+        max_taken_pred_per_cycle=1,
+        bpu_latency=1,
+        commit_width=8,
+        commit_latency=5,
+    ):
+        assert fetch_target_width % min_inst_size == 0, (
+            f"fetchTargetWidth ({fetch_target_width}) must be a multiple of "
+            f"minInstSize ({min_inst_size})"
+        )
+        s._num_threads = num_threads
+        s._ftq_entries = ftq_entries
+        s._fetch_target_width = fetch_target_width
+        s._min_inst_size = min_inst_size
+        s._max_ft_per_cycle = max_ft_per_cycle
+        s._max_taken_pred_per_cycle = max_taken_pred_per_cycle
+        s._bpu_latency = bpu_latency
+
+        # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL()
+        s.ftq = FTQCL(ftq_entries=ftq_entries, max_threads=num_threads)
 
-        # --- External interfaces ---
-        s.bac_to_ftq = CallerIfcCL(Type=None)
-        s.bpu_req = CallerIfcCL(Type=None)
+        # --- Per-thread state (Section 2.8, 9.4) ---
+        s._bacPC = [0] * num_threads  # Per-thread PC register
+        s._bacStatus = [BACStatus.Idle] * num_threads  # Per-thread status
+        s._stalls = [StallFlags() for _ in range(num_threads)]
+        s._target_set = [False] * num_threads  # Multi-branch uOp target flag
+        # Note: target_set is set in updatePreDecode Case 3 (multi-branch
+        # microop) but not consumed in updatePC() for RISC-V, which has
+        # no microcoded branches. Retained for ISA-agnostic HW compatibility.
+        s._ft_seq_counter = 0  # Global FT sequence number
+        # Per-thread pending bac_resteer_ack (Section 3.6)
+        # ack is asserted one cycle after resteer, when Squashing -> Running
+        s._pending_resteer_ack = [False] * num_threads
+        # Registered output for 1-cycle delayed ack (Section 3.6)
+        # Latched from _pending_resteer_ack at the start of tick()
+        s._resteer_ack_output = [False] * num_threads
 
-        s.bac_resteer_from_fetch = CalleeIfcCL(
-            method=lambda req: None, rdy=lambda: True
-        )
-        s.bac_resteer_to_fetch = CallerIfcCL(Type=None)
-
-        def ftq_resp_method(req):
-            pass
-
-        def ftq_resp_rdy():
-            return True
-
-        s.ftq_resp = CalleeIfcCL(method=ftq_resp_method, rdy=ftq_resp_rdy)
-
-        def bpu_resp_method(req):
-            pass
-
-        def bpu_resp_rdy():
-            return True
-
-        s.bpu_resp = CalleeIfcCL(method=bpu_resp_method, rdy=bpu_resp_rdy)
-
-        def backward_ctrl_method(req):
-            pass
-
-        def backward_ctrl_rdy():
-            return True
-
-        s.backward_ctrl = CalleeIfcCL(
-            method=backward_ctrl_method, rdy=backward_ctrl_rdy
-        )
-
-        # --- Internal BPU wiring ---
-        # The BPU now exposes split interfaces (predict_req, update_req,
-        # squash_req, btb_lookup, placeholder_req, insert_req) instead of
-        # the old flat bpu_req/bpu_resp pair. These are CalleeIfcCL on the
-        # BPU side; BAC calls them directly.
-
-        # BAC-side CallerIfcCL stubs for BPU split interfaces
-        # (These will be connected when BAC logic is fully implemented)
+        # --- BPU split interface callers (BAC -> BPU) ---
         s.bpu_predict_req = CallerIfcCL(Type=None)
         s.bpu_update_req = CallerIfcCL(Type=None)
         s.bpu_squash_req = CallerIfcCL(Type=None)
+        s.bpu_squash_history = CallerIfcCL(Type=None)
         s.bpu_btb_lookup = CallerIfcCL(Type=None)
         s.bpu_placeholder_req = CallerIfcCL(Type=None)
         s.bpu_insert_req = CallerIfcCL(Type=None)
@@ -102,13 +187,894 @@ class BACCL(Component):
         s.bpu_predict_req //= s.bpu.predict_req
         s.bpu_update_req //= s.bpu.update_req
         s.bpu_squash_req //= s.bpu.squash_req
-        s.bpu_btb_lookup //= s.bpu.btb_lookup
+        s.bpu_squash_history //= s.bpu.squash_history_req
+        s.bpu_btb_lookup //= s.bpu.btb_lookup_req
         s.bpu_placeholder_req //= s.bpu.placeholder_req
         s.bpu_insert_req //= s.bpu.insert_req
+
+        # --- External interfaces ---
+        # BAC -> FTQ insert (CalleeIfcCL on FTQ side)
+        s.bac_to_ftq = CallerIfcCL(Type=None)
+
+        # Fetch -> BAC resteering (Section 3.6)
+        s.bac_resteer_from_fetch = CalleeIfcCL(
+            method=lambda req: None, rdy=lambda: True
+        )
+        s.bac_resteer_to_fetch = CallerIfcCL(Type=None)
+
+        # Backward control bus (Section 3.3)
+        s.backward_ctrl = CalleeIfcCL(
+            method=lambda req: None, rdy=lambda: True
+        )
+
+        # updatePC combinational interface (Section 3.7)
+        s.updatepc = CalleeIfcCL(
+            method=lambda req: UpdatePCResp(), rdy=lambda: True
+        )
+
+        # updatePreDecode interface (Section 2.5)
+        s.update_predecode = CalleeIfcCL(
+            method=lambda req: UpdatePreDecodeResp(), rdy=lambda: True
+        )
+
+        # Tick interface (Section 2.1)
+        s.tick_ifc = CalleeIfcCL(
+            method=lambda req: BACTickResp(), rdy=lambda: True
+        )
+
+        # deactivate_thread interface (Section 7.10)
+        s.deactivate_thread_ifc = CalleeIfcCL(
+            method=lambda tid: s.deactivate_thread(tid), rdy=lambda: True
+        )
+
+        # ===================================================================
+        # Core BAC methods
+        # ===================================================================
+
+        # --- tick() — Section 2.1 ---
+        def tick(tid, tick_req=None):
+            """Per-cycle BAC tick for thread tid.
+
+            Spec reference: Section 2.1 Per-Cycle Tick Behavior.
+            Decoupled mode only.
+
+            Returns BACTickResp(status_change, activity).
+            """
+            status_change = False
+            activity = False
+
+            # Phase 0: Latch registered resteer_ack output from pending.
+            # This implements the 1-cycle delay: ack becomes visible
+            # the cycle after the resteer request (Section 3.6).
+            s._resteer_ack_output[tid] = s._pending_resteer_ack[tid]
+
+            # Phase 1: checkSignalsAndUpdate (Section 2.2)
+            sc = s._check_signals_and_update(tid, tick_req)
+            status_change = status_change or sc
+
+            # Phase 2: generateFetchTargets (Section 2.3)
+            if s._bacStatus[tid] == BACStatus.Running:
+                gen_status_change = s._generate_fetch_targets(tid)
+                status_change = status_change or gen_status_change
+                activity = True
+
+            # Phase 3: updateBACStatus (Section 2.1)
+            if status_change:
+                s.update_bac_status()
+
+            return BACTickResp(status_change=status_change, activity=activity)
+
+        s.tick = tick
+
+        # --- checkSignalsAndUpdate() — Section 2.2 ---
+        def _check_signals_and_update(tid, tick_req):
+            """Evaluate all input signals and transition thread status.
+
+            Spec reference: Section 2.2 Signal Checking and State Update.
+            13-priority chain in strict order.
+            Returns True if any status transition occurred.
+            """
+            if tick_req is None:
+                return False
+
+            old_status = s._bacStatus[tid]
+
+            # Priority 1: Commit squash (Section 3.3.1)
+            if tick_req.bc_commit_squash[tid]:
+                # Squash BPU histories in FTQ
+                s._squash_bpu_histories(tid)
+                # Determine squash type
+                is_mispredict = tick_req.bc_mispredict_inst_valid[tid]
+                is_control = tick_req.bc_mispredict_inst_is_control[tid]
+                corrected_pc = tick_req.bc_commit_pc[tid]
+                done_seqnum = tick_req.bc_done_seqnum[tid]
+
+                if is_mispredict and is_control:
+                    # Corrective squash (Section 2.2 priority 1)
+                    s._squash(corrected_pc, tid)
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.Corrective,
+                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_tid=tid,
+                            bpu_squash_target=corrected_pc,
+                            bpu_squash_taken=tick_req.bc_branch_taken[tid],
+                        )
+                    )
+                else:
+                    # Simple squash (non-control or trap)
+                    s._squash(corrected_pc, tid)
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.Simple,
+                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_tid=tid,
+                        )
+                    )
+                return s._bacStatus[tid] != old_status
+
+            # Priority 2: Commit doneSeqNum (non-exclusive, falls through)
+            if (
+                tick_req.bc_done_seqnum[tid] != 0
+                and not tick_req.bc_commit_squash[tid]
+            ):
+                # BPU update (training) — Section 2.2 priority 2
+                s.bpu_update_req(
+                    BPUUpdateReq(
+                        bpu_update_valid=True,
+                        bpu_update_done_seqnum=tick_req.bc_done_seqnum[tid],
+                        bpu_update_tid=tid,
+                    )
+                )
+                # Write actuallyTaken to FTQ entry (Section 3.4.2.1)
+                done_seq = tick_req.bc_done_seqnum[tid]
+                _, ft_entry = s.ftq.find_entry_by_seqnum(done_seq, tid)
+                if ft_entry is not None:
+                    ft_entry.actually_taken = tick_req.bc_branch_taken[tid]
+                # Does NOT return — falls through to lower priorities
+
+            # Priority 3: Decode squash (Section 3.3.2)
+            if tick_req.bc_decode_squash[tid]:
+                s._squash_bpu_histories(tid)
+                corrected_pc = tick_req.bc_decode_next_pc[tid]
+                done_seqnum = tick_req.bc_decode_done_seqnum[tid]
+
+                if tick_req.bc_decode_branch_mispredict[tid]:
+                    # Corrective squash from decode
+                    s._squash(corrected_pc, tid)
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.Corrective,
+                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_tid=tid,
+                            bpu_squash_target=corrected_pc,
+                            bpu_squash_taken=tick_req.bc_decode_branch_taken[
+                                tid
+                            ],
+                        )
+                    )
+                else:
+                    # Simple squash from decode
+                    s._squash(corrected_pc, tid)
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.Simple,
+                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_tid=tid,
+                        )
+                    )
+                return s._bacStatus[tid] != old_status
+
+            # Priority 4: Fetch squash via bac_resteer (Section 3.6)
+            # Note: bc_fetch_squash is omitted per Section 9.5;
+            # Fetch redirects use bac_resteer exclusively.
+            # This priority is handled by the bac_resteer method directly.
+
+            # Priority 5: Drain stall (Section 2.9)
+            if tick_req.bc_drain_stall[tid]:
+                s._squash_bpu_histories(tid)
+                s.ftq.squash(tid)
+                s._bacStatus[tid] = BACStatus.Idle
+                return s._bacStatus[tid] != old_status
+
+            # Priority 6: Fetch/BPU stall (dead code, Section 7.8)
+            # checkStall(tid) — retained for HW back-pressure
+            if s._check_stall(tid):
+                s._bacStatus[tid] = BACStatus.Blocked
+                return s._bacStatus[tid] != old_status
+
+            # Priority 7: FTQ not ready (not Idle)
+            if not s.ftq.is_ready(tid) and s._bacStatus[tid] != BACStatus.Idle:
+                s._bacStatus[tid] = BACStatus.Idle
+                return s._bacStatus[tid] != old_status
+
+            # Priority 8: FTQ locked while Running
+            if s.ftq.is_locked(tid) and s._bacStatus[tid] == BACStatus.Running:
+                s._bacStatus[tid] = BACStatus.FTQLocked
+                return s._bacStatus[tid] != old_status
+
+            # Priority 9: FTQ unlocked while FTQLocked
+            if (
+                not s.ftq.is_locked(tid)
+                and s._bacStatus[tid] == BACStatus.FTQLocked
+            ):
+                s._bacStatus[tid] = BACStatus.Running
+                return s._bacStatus[tid] != old_status
+
+            # Priority 10: FTQ not full while FTQFull
+            if (
+                not s.ftq.is_full(tid)
+                and s._bacStatus[tid] == BACStatus.FTQFull
+            ):
+                s._bacStatus[tid] = BACStatus.Running
+                return s._bacStatus[tid] != old_status
+
+            # Priority 11: Was Squashing -> Running (one-cycle transient)
+            if s._bacStatus[tid] == BACStatus.Squashing:
+                s._bacStatus[tid] = BACStatus.Running
+                # Clear pending_resteer_ack only when this transition fires
+                s._pending_resteer_ack[tid] = False
+                return True
+
+            # Priority 12: FTQ full
+            if s.ftq.is_full(tid):
+                s._bacStatus[tid] = BACStatus.FTQFull
+                return s._bacStatus[tid] != old_status
+
+            # Priority 13: FTQ ready + was Idle or Blocked -> Running
+            if s.ftq.is_ready(tid) and s._bacStatus[tid] in (
+                BACStatus.Idle,
+                BACStatus.Blocked,
+            ):
+                s._bacStatus[tid] = BACStatus.Running
+                return True
+
+            return s._bacStatus[tid] != old_status
+
+        s._check_signals_and_update = _check_signals_and_update
+
+        # --- generateFetchTargets() — Section 2.3 ---
+        def _generate_fetch_targets(tid):
+            """Core decoupled-mode function: scan BTB, predict, emit FTQ entries.
+
+            Spec reference: Section 2.3 Fetch Target Generation.
+            Inline BTB scan (no separate BTBScanCL component).
+
+            Note on BPU back-pressure (bpu_predict_req_ready): The spec defines
+            a valid/ready handshake for multi-cycle BPU implementations. In this
+            CL model, the BPU is single-cycle combinational (blocking function
+            call), so bpu_predict_req_ready is implicitly always 1 and
+            back-pressure handling is not needed. See spec Section 8.1.
+
+            Returns True if the BAC status was changed (e.g., to FTQFull).
+            """
+            status_changed = False
+            num_ft = 0
+            num_taken = 0
+
+            while (
+                num_ft < s._max_ft_per_cycle
+                and num_taken < s._max_taken_pred_per_cycle
+            ):
+                start_addr = s._bacPC[tid]
+                search_addr = start_addr
+                branch_found = False
+                btb_resp = None
+
+                # BTB scan loop (Section 2.3 inner loop)
+                while True:
+                    # BTB lookup at search_addr
+                    btb_req = BPUBTBLookupReq(
+                        bpu_btb_lookup_req_valid=True,
+                        bpu_btb_lookup_pc=search_addr,
+                        bpu_btb_lookup_tid=tid,
+                    )
+                    btb_resp = s.bpu_btb_lookup(btb_req)
+
+                    if (
+                        btb_resp is not None
+                        and btb_resp.bpu_btb_lookup_resp_valid
+                    ):
+                        # BTB hit -> branch found
+                        branch_found = True
+                        break
+
+                    # Check fetch target width boundary
+                    if (search_addr - start_addr) >= s._fetch_target_width:
+                        break
+
+                    search_addr += s._min_inst_size
+
+                # Set end PC
+                end_pc = search_addr
+
+                # Every fetch target gets a unique sequence number
+                # (Section 3.1: ftq_seqnum is global per-CPU monotonically
+                # increasing counter, assigned to every FT)
+                s._ft_seq_counter += 1
+                seq_num = s._ft_seq_counter
+
+                # Branch prediction if branch found
+                predict_taken = False
+                next_pc = end_pc + s._min_inst_size  # Conservative fallthrough
+                pred_resp = None
+
+                if branch_found and btb_resp is not None:
+                    # Make prediction via BPU (Section 2.4)
+                    pred_req = BPUPredictReq(
+                        bpu_predict_req_valid=True,
+                        bpu_predict_pc=end_pc,
+                        bpu_predict_seqnum=seq_num,
+                        bpu_predict_tid=tid,
+                    )
+                    pred_resp = s.bpu_predict_req(pred_req)
+
+                    if (
+                        pred_resp is not None
+                        and pred_resp.bpu_predict_resp_valid
+                    ):
+                        predict_taken = pred_resp.bpu_predict_taken
+                        if predict_taken:
+                            next_pc = pred_resp.bpu_predict_target
+                            num_taken += 1
+                        else:
+                            next_pc = end_pc + s._min_inst_size
+                    else:
+                        # BPU not ready or no response — use fallthrough
+                        next_pc = end_pc + s._min_inst_size
+
+                # Create FTQ entry
+                # Determine if BPU history is valid (when branch_found and
+                # prediction was successful)
+                bpu_hist_valid = (
+                    branch_found
+                    and pred_resp is not None
+                    and pred_resp.bpu_predict_resp_valid
+                )
+                ftq_req = FTQInsertReq(
+                    ftq_entry_valid=True,
+                    ftq_seqnum=seq_num,
+                    ftq_tid=tid,
+                    ftq_start_pc=start_addr,
+                    ftq_end_pc=end_pc,
+                    # Spec Section 2.3: ftq_pred_target = next_pc (target if
+                    # taken, fallthrough if not-taken). Always carries the
+                    # branch target regardless of taken/not-taken (Section 3.7).
+                    ftq_pred_target=next_pc if branch_found else 0,
+                    ftq_is_branch=branch_found,
+                    ftq_branch_taken=predict_taken,
+                    ftq_bpred_hist=(
+                        pred_resp.bpu_predict_hist_ptr if bpu_hist_valid else 0
+                    ),
+                    ftq_branch_type=(
+                        btb_resp.bpu_btb_lookup_inst_type
+                        if branch_found and btb_resp is not None
+                        else 0
+                    ),
+                    ftq_bpu_history_valid=bpu_hist_valid,
+                )
+
+                # Insert into FTQ
+                success = s.ftq.insert(tid, ftq_req)
+                if not success:
+                    # FTQ full — this shouldn't happen since we check isFull
+                    # in checkSignalsAndUpdate, but handle gracefully
+                    break
+
+                num_ft += 1
+
+                # Update bacPC
+                s._bacPC[tid] = next_pc
+
+                # Check FTQ full (Section 2.3 mid-cycle handling)
+                if s.ftq.is_full(tid):
+                    s._bacStatus[tid] = BACStatus.FTQFull
+                    status_changed = True
+                    break
+
+            return status_changed
+
+        s._generate_fetch_targets = _generate_fetch_targets
+
+        # --- squashBpuHistories() — Section 2.7.1 ---
+        def _squash_bpu_histories(tid):
+            """Revert all FTQ-anchored BPU histories (tail-to-head).
+
+            Spec reference: Section 2.7.1 BPU History Squash.
+            Iterates FTQ entries in reverse order, calling
+            bpu_squash_history for each entry with valid bpred_hist.
+            Per Section 9.2, bulk squash (O(1)) is the target
+            implementation, but this CL model uses per-entry iteration.
+            """
+
+            def revert_entry(entry):
+                if entry.bpu_history_valid:
+                    # Call BPU squash_history for this entry
+                    # (Section 3.4.5: bpu_squash_history_valid/anchor)
+                    s.bpu_squash_history(
+                        squash_history_valid=True,
+                        squash_history_anchor=entry.bpred_hist,
+                        squash_history_tid=tid,
+                    )
+                    entry.bpred_hist = 0
+                    entry.bpu_history_valid = False
+
+            s.ftq.for_all_backward(tid, revert_entry)
+
+        s._squash_bpu_histories = _squash_bpu_histories
+
+        # --- squash() — Section 2.7.2 ---
+        def _squash(new_pc, tid):
+            """Flush FTQ and redirect BAC.
+
+            Spec reference: Section 2.7.2 FTQ Squash.
+            Sets Squashing status (one-cycle transient), redirects bacPC,
+            flushes FTQ.
+            """
+            s._bacStatus[tid] = BACStatus.Squashing
+            s._bacPC[tid] = new_pc
+            s.ftq.squash(tid)
+
+        s._squash = _squash
+
+        # --- bacResteer() — Section 3.6 ---
+        def bac_resteer(req):
+            """Process Fetch-initiated redirect.
+
+            Spec reference: Section 3.6 Fetch -> BAC: bac_resteer.
+            Priority 4: Fetch squash (bac_resteer).
+            Guard: bacStatus[tid] != Squashing — prevents a second Fetch
+            squash from being processed while BAC is already in the one-cycle
+            Squashing transient (handles stale-target window of time buffer).
+            Fetch asserts bac_resteer_req_valid with the new PC.
+            BAC processes: squashBpuHistories + optional invalidate + squash.
+            bac_resteer_ack is deferred to the next cycle when
+            Squashing -> Running transition occurs.
+            """
+            if not req.bac_resteer_req_valid:
+                return BACToFetchResteerResp()
+
+            tid = req.bac_resteer_req_tid
+
+            # Priority 4 guard: skip if already Squashing (Section 2.2)
+            if s._bacStatus[tid] == BACStatus.Squashing:
+                return BACToFetchResteerResp()
+            new_pc = req.bac_resteer_req_pc
+
+            # Step 1: squashBpuHistories (Section 2.7.3)
+            s._squash_bpu_histories(tid)
+
+            # Step 2: squash (flush FTQ, redirect PC)
+            # Note: squash() calls ftq.squash() which clears entries
+            # and sets ftq_status to Valid, so invalidate() must be
+            # called AFTER squash if we want the Invalid state to stick.
+            s._squash(new_pc, tid)
+
+            # Step 3: Invalidate FTQ if requested (Section 3.6)
+            # After squash clears entries, invalidate prevents Fetch
+            # from consuming until clearStates() is called.
+            if req.bac_resteer_req_invalidate_ftq:
+                s.ftq.invalidate(tid)
+
+            # Defer ack to next cycle (Section 3.6 protocol)
+            # ack is asserted when Squashing -> Running transition occurs
+            s._pending_resteer_ack[tid] = True
+
+            return BACToFetchResteerResp(bac_resteer_ack=False)
+
+        s.bac_resteer = bac_resteer
+
+        # --- get_resteer_ack() — Section 3.6 ---
+        def get_resteer_ack(tid):
+            """Check if bac_resteer_ack should be asserted this cycle.
+
+            Per Section 3.6, ack is "Registered (1 cycle)" — it becomes
+            visible one cycle after the resteer request, when tick()
+            latches _pending_resteer_ack into _resteer_ack_output.
+            """
+            return s._resteer_ack_output[tid]
+
+        s.get_resteer_ack = get_resteer_ack
+
+        # --- clearStates() — Section 2.10 ---
+        def clear_states(tid, committed_pc):
+            """Reset all per-thread BAC state.
+
+            Spec reference: Section 2.10 BAC Reset (clearStates).
+            Called from bacResteer() after complex instruction completes,
+            and from resetStage() during CPU initialization.
+            """
+            s._bacStatus[tid] = BACStatus.Running
+            s._bacPC[tid] = committed_pc
+            s._stalls[tid].fetch = False
+            s._stalls[tid].drain = False
+            s._stalls[tid].bpu = False
+            s._target_set[tid] = False
+            s._pending_resteer_ack[tid] = False
+            s._resteer_ack_output[tid] = False
+            s.ftq.reset_state(tid)
+
+        s.clear_states = clear_states
+
+        # --- deactivateThread() — Section 7.10 ---
+        def deactivate_thread(tid):
+            """Deactivate thread: clear state, set Idle, flush FTQ.
+
+            Spec reference: Section 7.10 deactivateThread().
+            """
+            s._bacStatus[tid] = BACStatus.Idle
+            s._bacPC[tid] = 0
+            s._stalls[tid].fetch = False
+            s._stalls[tid].drain = False
+            s._stalls[tid].bpu = False
+            s._target_set[tid] = False
+            s._pending_resteer_ack[tid] = False
+            s._resteer_ack_output[tid] = False
+            s.ftq.reset_state(tid)
+
+        s.deactivate_thread = deactivate_thread
+
+        # --- checkStall() — Section 2.9 ---
+        def _check_stall(tid):
+            """Check if BAC should stall due to Fetch or BPU back-pressure.
+
+            Spec reference: Section 2.9 Stall Sources.
+            Dead code in C++ (Section 7.8) — retained for HW.
+            """
+            return s._stalls[tid].fetch or s._stalls[tid].bpu
+
+        s._check_stall = _check_stall
+
+        # --- drainComplete() — Section 2.9 ---
+        def drain_complete():
+            """Check if all BAC operations have drained.
+
+            Returns True when no pending operations remain.
+            """
+            # Check BPU drain status
+            if hasattr(s.bpu, "drain_complete_req"):
+                resp = s.bpu.drain_complete_req(None)
+                if resp is not None and not resp:
+                    return False
+            # Check all threads are Idle
+            for tid in range(s._num_threads):
+                if s._bacStatus[tid] not in (BACStatus.Idle,):
+                    return False
+            return True
+
+        s.drain_complete = drain_complete
+
+        # --- updateBACStatus() — Section 2.8.2 ---
+        def update_bac_status():
+            """Update global BAC stage status (Active/Inactive).
+
+            Spec reference: Section 2.8.2 Global Stage Status.
+            Active if any thread is Running or Squashing.
+            """
+            for tid in range(s._num_threads):
+                if s._bacStatus[tid] in (
+                    BACStatus.Running,
+                    BACStatus.Squashing,
+                ):
+                    return True  # Active
+            return False  # Inactive
+
+        s.update_bac_status = update_bac_status
+
+        # --- updatePC() — Section 2.6, 3.7 ---
+        def update_pc(req):
+            """Combinational interface for Fetch to advance PC.
+
+            Spec reference: Section 2.6 PC Update, Section 3.7 interface.
+            Decoupled mode: calls updatePreDecode for branches.
+            """
+            if not req.updatepc_req_valid:
+                return UpdatePCResp()
+
+            tid = req.updatepc_tid
+            next_pc = req.updatepc_fetch_pc
+            pred_taken = False
+            pred_target = 0
+            ft_consumed = False
+
+            if req.updatepc_inst_is_control:
+                # Branch instruction — call updatePreDecode (Section 2.6)
+                upd_req = UpdatePreDecodeReq(
+                    updatepd_req_valid=True,
+                    updatepd_tid=tid,
+                    updatepd_seqnum=req.updatepc_inst_seqnum,
+                    updatepd_inst_pc=req.updatepc_inst_pc,
+                    updatepd_branch_type=req.updatepc_inst_branch_type,
+                    updatepd_is_call=req.updatepc_is_call,
+                    updatepd_is_return=req.updatepc_is_return,
+                    updatepd_is_uncond=req.updatepc_is_uncond,
+                    updatepd_is_microop=req.updatepc_inst_is_microop,
+                    updatepd_is_last_microop=req.updatepc_inst_is_last_microop,
+                    updatepd_inst_size=req.updatepc_inst_size,
+                )
+                upd_resp = s._update_pre_decode(upd_req)
+                pred_taken = upd_resp.updatepd_taken
+                if pred_taken:
+                    next_pc = upd_resp.updatepd_target
+                    pred_target = upd_resp.updatepd_target
+                else:
+                    next_pc = req.updatepc_fetch_pc + req.updatepc_inst_size
+                    # Spec Section 3.7: pred_target always carries the branch
+                    # target regardless of taken/not-taken.
+                    pred_target = upd_resp.updatepd_target
+            else:
+                # Non-branch: advance PC
+                next_pc = req.updatepc_fetch_pc + req.updatepc_inst_size
+
+            # Check if FT is consumed (Section 2.6 decoupled mode)
+            if req.updatepc_ft_ptr != 0:
+                # Check if this instruction is the exit of the current FT
+                # or if FTQ became invalid
+                ft_entry = s.ftq.peek_head(tid)
+                if ft_entry is not None:
+                    is_exit = req.updatepc_inst_pc == ft_entry.end_pc and (
+                        not req.updatepc_inst_is_microop
+                        or req.updatepc_inst_is_last_microop
+                    )
+                    if is_exit or not s.ftq.is_ready(tid):
+                        ft_consumed = True
+
+            return UpdatePCResp(
+                updatepc_pred_taken=pred_taken,
+                updatepc_next_pc=next_pc,
+                updatepc_pred_target=pred_target,
+                updatepc_ft_consumed=ft_consumed,
+            )
+
+        s.update_pc = update_pc
+
+        # --- updatePreDecode() — Section 2.5 ---
+        def _update_pre_decode(req):
+            """Reconcile pre-decoded branch with BPU prediction in FTQ.
+
+            Spec reference: Section 2.5 Pre-Decode Reconciliation.
+            Cases (in spec order):
+              1. Normal match: exit branch with valid history
+              2. Type mismatch: exit branch but BTB type != pre-decoded type
+              3. Multi-branch microcoded: non-last microop needs fresh prediction
+              4. No history at exit: BTB miss, create placeholder
+              5. Non-exit branch: branch within FT but not the predicted exit
+            """
+            if not req.updatepd_req_valid:
+                return UpdatePreDecodeResp()
+
+            tid = req.updatepd_tid
+            taken = False
+            target = 0
+            ft_locked = False
+            hist_assigned = False
+
+            # Find the FTQ entry for this branch
+            # Use seqnum-based lookup (Section 3.4.2.1), fall back to peek_head
+            if req.updatepd_seqnum != 0:
+                _, ft_entry = s.ftq.find_entry_by_seqnum(
+                    req.updatepd_seqnum, tid
+                )
+            else:
+                ft_entry = None
+            if ft_entry is None:
+                ft_entry = s.ftq.peek_head(tid)
+            if ft_entry is None or not ft_entry.valid:
+                # No FTQ entry — create placeholder (Section 2.5 no history)
+                placeholder_req = BPUPlaceholderReq(
+                    bpu_placeholder_valid=True,
+                    bpu_placeholder_pc=req.updatepd_inst_pc,
+                    bpu_placeholder_is_uncond=(
+                        req.updatepd_branch_type == BranchType.DirectUncond
+                        or req.updatepd_branch_type
+                        == BranchType.IndirectUncond
+                    ),
+                    bpu_placeholder_tid=tid,
+                )
+                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
+                # Store placeholder history in FTQ entry if available
+                if placeholder_resp is not None:
+                    _store_placeholder_hist(ft_entry, placeholder_resp)
+                taken = False  # Placeholder assumes not-taken
+                hist_assigned = True
+                return UpdatePreDecodeResp(
+                    updatepd_taken=taken,
+                    updatepd_target=target,
+                    updatepd_ft_locked=ft_locked,
+                    updatepd_hist_assigned=hist_assigned,
+                )
+
+            # Check if this branch is the exit branch of the FT
+            is_exit = req.updatepd_inst_pc == ft_entry.end_pc
+
+            # --- Case 1: Normal match (Section 2.5 Case 1) ---
+            # Exit branch with valid history AND BTB type matches pre-decoded type
+            if (
+                is_exit
+                and ft_entry.bpu_history_valid
+                and ft_entry.branch_type == req.updatepd_branch_type
+            ):
+                # Pop history from FTQ, insert into BPU main history
+                insert_req = BPUInsertReq(
+                    bpu_insert_history_valid=True,
+                    bpu_insert_history_ptr=ft_entry.bpred_hist,
+                    bpu_insert_history_tid=tid,
+                )
+                s.bpu_insert_req(insert_req)
+                taken = ft_entry.branch_taken
+                target = ft_entry.pred_target
+                hist_assigned = True
+                # Clear bpred_hist after pop (prevent stale references)
+                ft_entry.bpred_hist = 0
+                ft_entry.bpu_history_valid = False
+
+            # --- Case 2: Type mismatch (Section 2.5 Case 2) ---
+            # Exit branch with valid history BUT BTB type differs from
+            # pre-decoded type. Must squash histories and lock the FTQ.
+            elif (
+                is_exit
+                and ft_entry.bpu_history_valid
+                and ft_entry.branch_type != req.updatepd_branch_type
+            ):
+                # Type mismatch detected: squash histories and lock FTQ
+                s._squash_bpu_histories(tid)
+                s.ftq.lock(tid)
+                ft_locked = True
+                hist_assigned = True
+                # Create placeholder for the branch
+                placeholder_req = BPUPlaceholderReq(
+                    bpu_placeholder_valid=True,
+                    bpu_placeholder_pc=req.updatepd_inst_pc,
+                    bpu_placeholder_is_uncond=(
+                        req.updatepd_branch_type == BranchType.DirectUncond
+                        or req.updatepd_branch_type
+                        == BranchType.IndirectUncond
+                    ),
+                    bpu_placeholder_tid=tid,
+                )
+                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
+                _store_placeholder_hist(ft_entry, placeholder_resp)
+
+            # --- Case 3: Multi-branch microcoded (Section 2.5 Case 3) ---
+            # Must be checked before Case 4 to prevent misrouting.
+            # A non-last microop at the exit with no history needs
+            # a fresh prediction and FTQ lock.
+            # Spec order: squashBpuHistories, lock FTQ, then fresh prediction.
+            elif req.updatepd_is_microop and not req.updatepd_is_last_microop:
+                # Step 1: squashBpuHistories
+                s._squash_bpu_histories(tid)
+
+                # Step 2: Lock FTQ
+                s.ftq.lock(tid)
+                ft_locked = True
+                hist_assigned = True
+
+                # Step 3: Fresh prediction for multi-branch uOp
+                s._ft_seq_counter += 1
+                pred_req = BPUPredictReq(
+                    bpu_predict_req_valid=True,
+                    bpu_predict_pc=req.updatepd_inst_pc,
+                    bpu_predict_seqnum=s._ft_seq_counter,
+                    bpu_predict_tid=tid,
+                )
+                pred_resp = s.bpu_predict_req(pred_req)
+                if pred_resp is not None and pred_resp.bpu_predict_resp_valid:
+                    taken = pred_resp.bpu_predict_taken
+                    target = pred_resp.bpu_predict_target
+                    s._target_set[tid] = True
+
+            # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
+            elif is_exit and not ft_entry.bpu_history_valid:
+                placeholder_req = BPUPlaceholderReq(
+                    bpu_placeholder_valid=True,
+                    bpu_placeholder_pc=req.updatepd_inst_pc,
+                    bpu_placeholder_is_uncond=(
+                        req.updatepd_branch_type == BranchType.DirectUncond
+                        or req.updatepd_branch_type
+                        == BranchType.IndirectUncond
+                    ),
+                    bpu_placeholder_tid=tid,
+                )
+                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
+                _store_placeholder_hist(ft_entry, placeholder_resp)
+                taken = False
+                hist_assigned = True
+
+            # --- Case 5: Non-exit branch (Section 2.5 Case 5) ---
+            elif not is_exit:
+                # Branch within FT but not the predicted exit
+                placeholder_req = BPUPlaceholderReq(
+                    bpu_placeholder_valid=True,
+                    bpu_placeholder_pc=req.updatepd_inst_pc,
+                    bpu_placeholder_is_uncond=(
+                        req.updatepd_branch_type
+                        in (BranchType.DirectUncond, BranchType.IndirectUncond)
+                    ),
+                    bpu_placeholder_tid=tid,
+                )
+                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
+                _store_placeholder_hist(ft_entry, placeholder_resp)
+                taken = False
+                hist_assigned = True
+
+            return UpdatePreDecodeResp(
+                updatepd_taken=taken,
+                updatepd_target=target,
+                updatepd_ft_locked=ft_locked,
+                updatepd_hist_assigned=hist_assigned,
+            )
+
+        def _store_placeholder_hist(ft_entry, placeholder_resp):
+            """Store placeholder response history index in FTQ entry.
+
+            Spec reference: Section 2.5 — placeholder allocates a BPU
+            history entry that must be anchored to the FTQ for later
+            squash/update operations.
+            """
+            if ft_entry is not None and placeholder_resp is not None:
+                ft_entry.bpred_hist = (
+                    placeholder_resp.bpu_placeholder_resp_hist
+                )
+                ft_entry.bpu_history_valid = True
+
+        s._update_pre_decode = _update_pre_decode
+        s._store_placeholder_hist = _store_placeholder_hist
+
+        # --- getAndIncrementFTSeq() — Section 3.1 ---
+        def get_and_increment_ft_seq():
+            """Get current FT sequence number and increment.
+
+            Spec reference: Section 3.1 ftq_seqnum.
+            Global per-CPU monotonically increasing counter.
+            """
+            seq = s._ft_seq_counter
+            s._ft_seq_counter += 1
+            return seq
+
+        s.get_and_increment_ft_seq = get_and_increment_ft_seq
+
+        # --- Public accessors ---
+        def get_status(tid):
+            """Get BAC thread status."""
+            return s._bacStatus[tid]
+
+        s.get_status = get_status
+
+        def get_pc(tid):
+            """Get BAC PC for thread."""
+            return s._bacPC[tid]
+
+        s.get_pc = get_pc
+
+        def set_pc(tid, pc):
+            """Set BAC PC for thread (for initialization)."""
+            s._bacPC[tid] = pc
+
+        s.set_pc = set_pc
+
+        def set_status(tid, status):
+            """Set BAC thread status (for testing)."""
+            s._bacStatus[tid] = status
+
+        s.set_status = set_status
 
         @update_ff
         def up_bac():
             if s.reset:
-                pass
+                # Reset all per-thread state
+                for tid in range(s._num_threads):
+                    s._bacPC[tid] = 0
+                    s._bacStatus[tid] = BACStatus.Idle
+                    s._stalls[tid].fetch = False
+                    s._stalls[tid].drain = False
+                    s._stalls[tid].bpu = False
+                    s._target_set[tid] = False
+                    s._pending_resteer_ack[tid] = False
+                    s._resteer_ack_output[tid] = False
+                s._ft_seq_counter = 0
             else:
                 pass

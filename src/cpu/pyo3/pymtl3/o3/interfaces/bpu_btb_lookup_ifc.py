@@ -28,11 +28,13 @@ class BPUBTBLookupReq:
 
     bpu_btb_lookup_req_valid: bool = False  # lookup request valid
     bpu_btb_lookup_pc: int = 0  # PC to look up, AddrWidth=64
+    bpu_btb_lookup_tid: int = 0  # thread ID
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bpu_btb_lookup_req_valid": bool(self.bpu_btb_lookup_req_valid),
             "bpu_btb_lookup_pc": _u64(self.bpu_btb_lookup_pc),
+            "bpu_btb_lookup_tid": self.bpu_btb_lookup_tid,
         }
 
     @classmethod
@@ -40,6 +42,7 @@ class BPUBTBLookupReq:
         return cls(
             bpu_btb_lookup_req_valid=d.get("bpu_btb_lookup_req_valid", False),
             bpu_btb_lookup_pc=d.get("bpu_btb_lookup_pc", 0),
+            bpu_btb_lookup_tid=d.get("bpu_btb_lookup_tid", 0),
         )
 
 
@@ -52,6 +55,7 @@ class BPUBTBLookupResp:
     bpu_btb_lookup_is_call: bool = False  # instruction is a call
     bpu_btb_lookup_is_return: bool = False  # instruction is a return
     bpu_btb_lookup_inst_size: int = 4  # instruction size, default 4 for RISC-V
+    bpu_btb_lookup_is_uncond: bool = False  # instruction is unconditional
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,6 +64,7 @@ class BPUBTBLookupResp:
             "bpu_btb_lookup_is_call": bool(self.bpu_btb_lookup_is_call),
             "bpu_btb_lookup_is_return": bool(self.bpu_btb_lookup_is_return),
             "bpu_btb_lookup_inst_size": self.bpu_btb_lookup_inst_size,
+            "bpu_btb_lookup_is_uncond": bool(self.bpu_btb_lookup_is_uncond),
         }
 
     @classmethod
@@ -72,4 +77,5 @@ class BPUBTBLookupResp:
             bpu_btb_lookup_is_call=d.get("bpu_btb_lookup_is_call", False),
             bpu_btb_lookup_is_return=d.get("bpu_btb_lookup_is_return", False),
             bpu_btb_lookup_inst_size=d.get("bpu_btb_lookup_inst_size", 4),
+            bpu_btb_lookup_is_uncond=d.get("bpu_btb_lookup_is_uncond", False),
         )

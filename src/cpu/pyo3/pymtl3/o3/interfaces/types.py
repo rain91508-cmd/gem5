@@ -27,6 +27,10 @@ def _u32(val: int) -> int:
     return int(val) & ((1 << 32) - 1)
 
 
+def _u16(val: int) -> int:
+    return int(val) & ((1 << 16) - 1)
+
+
 def _u8(val: int) -> int:
     return int(val) & 0xFF
 
