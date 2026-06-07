@@ -35,7 +35,7 @@ A stepwise methodology for RTL microarchitecture design — from specification p
 - **Data flow**: method call patterns between `CallerIfcCL`/`CalleeIfcCL` → identify inter-module communication and dependencies
 - **Performance**: infer from state machine structure (e.g. pipeline depth, throughput per cycle)
 
-Ask clarifying questions if specs are vague (e.g. "target frequency?", "pipeline depth?"). Default assumptions: 200–500 MHz if unspecified, single clock domain unless noted.
+Ask clarifying questions if specs are vague (e.g. "target NAND2 gate delay budget?", "pipeline depth?"). Default assumptions: medium budget (~20 NAND2 FO4 delays/stage) if unspecified, single clock domain unless noted.
 
 ### 2. High-Level Architecture
 
@@ -51,13 +51,205 @@ Assign each control function to an FSM and each data computation to pipeline sta
 
 ### 4. Pipeline Derivation
 
-Given the target clock period, identify **critical paths** and split them into stages:
-- Each stage's logic delay must be below the clock period
-- Balance logic across stages — avoid one overly slow stage
-- Use registers as pipeline boundaries
-- For each stage define *inputs, outputs, internal logic* and *handshake signals* (valid/ready, stall, flush)
+Given the target clock period, derive pipeline stages through critical path analysis and stage splitting.
 
-**Pipeline Stage Template:**
+#### 4a. Set Delay Budget
+
+Before analyzing paths, establish the per-stage delay budget in **NAND2 gate delays** (the standard technology-independent unit).
+
+**Ask the user** for one of:
+- **Target NAND2 gate delay budget** directly (if they know their technology node and frequency target)
+- **Frequency tier** — then estimate the budget:
+
+| Frequency Tier | Typical Freq Range | Max NAND2 Delays/Stage | Notes |
+|----------------|--------------------|:----------------------:|-------|
+| **High** | >500 MHz | 8–10 | Aggressive pipelining; deep pipelines expected |
+| **Medium** | 200–500 MHz | ~20 | Moderate pipelining; typical for ASIC |
+| **Low** | <200 MHz | ~30+ | Shallow or no pipelining needed |
+
+**If max NAND2 delays exceed 30**, ask the user whether pipelining is needed — the combinational path may be too long for reliable single-cycle operation.
+
+**Register overhead:** Every pipeline stage pays 2–3 NAND2 delays for register I/O — ~1 for clk-to-Q (reading the pipeline register at the start) and 1–2 for setup time (writing to the pipeline register at the end). The usable combinational logic budget per stage is therefore **T − 2 to T − 3**.
+
+#### 4b. Estimate Operation Delays
+
+Delays depend on **operand width** and **implementation choice**. Use NAND2 gate delays as the unit.
+
+**Width-dependent delay formulas** (approximate, for N-bit operands):
+
+| Operation | Slow (Small Area) | Fast (Large Area) | Notes |
+|-----------|:-----------------:|:------------------:|-------|
+| **clk-to-Q** | 1 | 1 | Pipeline register output delay (start of stage) |
+| **Setup Time** | 1–2 | 1–2 | Data must be stable before next clock edge (end of stage) |
+| **Add/Sub** | 2N (Ripple Carry) | 2·log₂N (Kogge-Stone / Carry Lookahead) | RCA: 2 gate delays/bit carry chain; KSA/CLA: parallel prefix, 2 delays/stage |
+| **Multiply** | 2N (Array) | 2·log₂N + 1 (Wallace/Dadda tree) | Array: N rows × 2 delays/row; Tree: log₂N stages × 2 delays + final CPA |
+| **Magnitude Compare (</>/≤/≥)** | 2N (Ripple) | 2·log₂N (Tree) | Same carry-chain structure as adder |
+| **Equality (==)** | 1 + log₂N | 1 + log₂N | XNOR per bit (1 delay) + AND tree (log₂N levels) |
+| **Shift (barrel)** | 2·log₂N | 2·log₂N | MUX-based; log₂N stages of 2:1 MUXes, ~2 delays each |
+| **MUX 2:1** | 2 | 2 | 2 NAND levels |
+| **MUX N:1** | 2·log₂N | 2·log₂N | Tree of 2:1 MUXes |
+| **Bitwise AND/OR/XOR** | 1 | 1 | Single gate level; width affects area, not delay |
+
+**Implementation choice affects delay estimation, not RTL code.** The synthesis tool selects the actual implementation. Our estimates determine whether a path is critical and needs pipelining.
+
+**Critical-path-driven implementation selection:**
+
+1. **First pass**: estimate all operators using **slow** implementations to find the critical path
+2. **Identify the critical path** (longest delay path)
+3. **Second pass**: for operators **on the critical path**, re-estimate using **fast** implementations (lower delay, more area)
+4. **For operators NOT on the critical path**, keep **slow** estimates (higher delay is acceptable; saves area)
+5. **Re-verify** the critical path with updated estimates — the critical path may shift to a different path
+6. **Iterate** until the critical path stabilizes (typically 2–3 passes)
+
+**Example: 32-bit ALU path estimation (budget T=8, high frequency)**
+
+```
+First pass (all slow estimates):
+  clk_to_Q(1) + add_RCA(64) + setup(2) = 67 NAND2 delays
+  clk_to_Q(1) + mul_Array(64) + setup(2) = 67 NAND2 delays ← tied critical
+
+Second pass (fast estimates for critical path operators):
+  clk_to_Q(1) + mul_Wallace(11) + setup(2) = 14 ← still exceeds T=8
+  clk_to_Q(1) + add_KSA(10) + setup(2) = 13 ← new critical path
+
+Third pass (both paths need pipelining at T=8):
+  Multiply path: 2 stages needed (11 NAND2 combinational logic)
+  Add path: 2 stages needed (10 NAND2 combinational logic)
+  → Pipeline both paths; see Step 4d for splitting
+```
+
+**RAM Delay Estimation**
+
+SRAM delay is **depth-dependent** — the address decoder, word-line driver, sense amplifier, and column MUX all scale with RAM size. Unlike logic operations, RAM is a black-box macro; the RTL designer cannot modify its internal structure after the size is determined.
+
+| RAM Size | Approx. NAND2 Delay | Notes |
+|----------|:--------------------:|-------|
+| Small (≤32 entries, register file) | 1–2 | Direct decode, no sense amp needed |
+| Medium (32–256 entries) | 3–5 | Address decoder + sense amp + column MUX |
+| Large (256+ entries) | 5–10+ | Multi-level decode, longer bit-lines |
+
+**If RAM delay exceeds the stage budget**, choose one of:
+
+| Strategy | Throughput | Area | When to Use |
+|----------|:----------:|:----:|-------------|
+| **Multi-cycle RAM** (single-port, N cycles) | Low | Low | Throughput not critical; simplest implementation |
+| **Multi-bank multi-cycle RAM** | Medium | Medium | Throughput important; each bank is smaller/faster |
+| **Pipelined SRAM** | High | High | Rarely supported by ASIC technology — only use if user confirms availability |
+
+#### 4c. Identify Critical Paths
+
+1. **List all combinational operations** from the spec or CL model — every arithmetic op, comparison, MUX select, memory read
+2. **Estimate delay per operation** using the width-dependent table above, applying critical-path-driven implementation selection
+3. **Trace each data path** from input to output, summing delays along the way
+4. **The longest path = critical path**. Its total delay determines the minimum clock period (before pipelining)
+
+**Example:** A 32-bit ALU-MEM-WB path (budget T=8, high frequency):
+
+| Path | Operations | Slow Est. | Fast Est. (if critical) |
+|------|-----------|:---------:|:-----------------------:|
+| clk→Add→setup | clk_to_Q(1) + add(10) + setup(2) | 1+64+2=67 | 1+10+2=13 |
+| clk→Mul→setup | clk_to_Q(1) + mul(11) + setup(2) | 1+64+2=67 | 1+11+2=14 |
+| clk→Shift→Mem→setup | clk_to_Q(1) + shift(10) + mem(3) + setup(2) | 1+10+3+2=16 | 16 |
+
+Even with fast implementations, the multiply (14) and add (13) paths exceed T=8 — both need pipelining. The shift+mem path (16) also exceeds T=8.
+
+#### 4d. Split into Stages
+
+1. **Set target NAND2 delay budget T** (from Step 4a)
+2. **Walk the critical path** accumulating delay per operation (including clk-to-Q at start and setup time at end)
+3. **When accumulated delay approaches T**, insert a pipeline register at that boundary
+4. **Continue** from the register until the path ends
+5. **Verify** each stage's delay ≤ T
+
+**Cuts requiring extra techniques:**
+
+| Cut Location | Technique Needed | Notes |
+|---|---|---|
+| Mid-transaction (addr/data phase) | Request/response handshake | Split across stages with explicit protocol |
+| Atomic operation (CAS, RMW) | Replay on conflict detection | Detect conflict and re-execute |
+| Combinational feedback loop | Forwarding or stall | Resolve RAW/WAW/WAW hazard |
+| Inside RAM access | **Cannot cut** | RAM is a black-box macro; use multi-cycle or banking instead |
+
+**Example:** Splitting the multiply path (budget T=8):
+
+```
+Before: [clk_to_Q(1) → mul_Wallace_32(11) → setup(2)] = 14, exceeds T=8
+After:  [clk_to_Q(1) + mul_part1(5)] | [mul_part2(6) + setup(2)]
+        Stage 1: delay=6 ✓         Stage 2: delay=8 ✓
+```
+
+#### 4e. Balance Logic Across Stages
+
+1. **Compute delay per stage** after initial splitting
+2. **Identify the bottleneck** — the stage with the longest delay
+3. **Move combinational logic** from the bottleneck to adjacent stages where possible
+4. **Re-check balance** — aim for ≤10% delay variance across stages
+
+**Rebalancing rules:**
+- Move logic *forward* (to a later stage) if the later stage has slack — this adds latency but doesn't change correctness
+- Move logic *backward* (to an earlier stage) only if the earlier stage has slack AND the logic doesn't depend on signals produced in that earlier stage
+- If a stage cannot be balanced (e.g. a multiplier that can't be split), accept the imbalance and set T to accommodate it, or use multi-cycle execution for that operation
+
+**Example:** Initial split has imbalance (budget T=8):
+
+```
+Stage 1: clk_to_Q(1) + decode(2) = 3      ← slack of 5
+Stage 2: mul(11)                            ← BOTTLENECK (11 > T=8)
+Stage 3: mem_read(3) + setup(2) = 5         ← slack of 3
+
+Fix: Split mul into 2 cycles (multi-cycle execution):
+Stage 2a: mul_cycle1(6) = 6 ✓
+Stage 2b: mul_cycle2(5) + setup(2) = 7 ✓
+Now all stages ≤ 8 ✓
+```
+
+#### 4f. Pipeline Derivation from CL Models
+
+When the spec is a CL model, the pipeline structure is often already embedded in the code. Identify it by:
+
+1. **Trace `@update_ff` boundaries** — each `@update_ff` that stores an intermediate result creates a natural pipeline register. E.g. `s.stage1_result` written in one `@update_ff` and consumed in the next cycle = a pipeline boundary
+2. **Identify multi-cycle operations** — CL code that uses intermediate state variables to break a long computation across cycles (e.g. `s.partial_sum` computed in cycle N, used in cycle N+1) is already pipelined. Each cycle boundary = one pipeline stage
+3. **Identify cycle-counted delays** — CL code that uses counters or waits N cycles before producing output (e.g. `s.wait_count` decremented each cycle, result produced when 0) maps to N pipeline stages in RTL
+4. **Map method calls to inter-stage handshakes** — `CallerIfcCL` calls between CL components that take >1 cycle correspond to valid/ready handshake boundaries between pipeline stages
+5. **Validate** each identified stage's delay using Steps 4b–4e to confirm it meets the budget from Step 4a
+
+**Example: CL pipeline pattern → RTL stages**
+
+```python
+# --- CL Model: 3-cycle operation with explicit pipeline ---
+class MultiplierCL(Component):
+    def construct(s):
+        s.cycle_count = 0
+        s.partial_result = 0
+        s.input_reg = 0
+        s.output_valid = False
+
+        def start_method(a, b):
+            s.input_reg = a * b          # Stage 1: compute (simplified)
+            s.partial_result = a * b     # would be partial in real design
+            s.cycle_count = 2            # 2 more cycles to wait
+            s.output_valid = False
+
+        s.start = CalleeIfcCL(method=start_method)
+
+        @update_ff
+        def up_pipeline():
+            if s.reset:
+                s.cycle_count = 0
+                s.output_valid = False
+            elif s.cycle_count > 0:
+                s.cycle_count -= 1       # Stage 2: wait
+                if s.cycle_count == 0:
+                    s.output_valid = True  # Stage 3: output ready
+
+# The CL model has 3 implicit stages:
+# Stage 1: input latch + start of computation
+# Stage 2: pipeline delay (cycle_count > 0)
+# Stage 3: output valid
+# → Map to 3 RTL pipeline stages with valid/ready handshake
+```
+
+#### 4g. Pipeline Stage Template
 
 | Stage | Purpose | Inputs | Outputs | Control | Notes |
 |:-----:|---------|--------|---------|---------|-------|
@@ -65,6 +257,42 @@ Given the target clock period, identify **critical paths** and split them into s
 | S2 | Core computation | data_reg, valid_in | result_bus, valid_out | `stall=S3.stall`, `flush=branch_taken` | ALU etc. |
 | S3 | Secondary ops (mem/MAC) | result_bus, valid_in | final_data, valid_out | `stall=S4.stall`, `flush=branch_taken` | Memory access |
 | S4 | Writeback/output | final_data, valid_in | output_reg, valid_out | `stall=0`, `flush=0` | Last stage |
+
+#### 4h. Pipeline Handshake and Flow Control
+
+Adopt valid/ready handshake: data transfers when both `valid` and `ready` are high. Pipeline stage boundaries identified in Step 4d require handshake signals between them.
+
+**PyMTL3 Pipeline Register with Stall/Flush:**
+
+```python
+class PipelineRegRTL(Component):
+    def construct(s, nbits=32):
+        s.in_       = InPort(mk_bits(nbits))
+        s.valid_in  = InPort(Bits1)
+        s.stall     = InPort(Bits1)
+        s.flush     = InPort(Bits1)
+        s.out       = OutPort(mk_bits(nbits))
+        s.valid_out = OutPort(Bits1)
+
+        @update_ff
+        def up_reg():
+            if s.reset:
+                s.out       <<= 0
+                s.valid_out <<= 0
+            elif s.flush:
+                s.out       <<= 0           # flush: insert bubble
+                s.valid_out <<= 0
+            elif ~s.stall:
+                s.out       <<= s.in_       # no stall: latch new data
+                s.valid_out <<= s.valid_in
+            # stall: hold existing values (no assignment)
+```
+
+**Back-pressure propagation:** If any stage is not ready, it deasserts `ready`, stalling earlier stages. Combinatorial ready paths can become timing bottlenecks — use skid buffers to break the path.
+
+**Stall/Flush convention:**
+- **Stall** (ready=0) at stage _n_ → stage _n−1_ holds output, keeps valid high
+- **Flush** at stage _n_ → clears that stage, stages ≥_n_ insert bubbles until valid returns
 
 ### 5. FSM Derivation
 
@@ -430,42 +658,6 @@ class ArbiterRTL(Component):
             s.send.msg @= s.queue[s.head_ptr]
 ```
 
-## Pipeline Handshake and Flow Control
-
-Adopt valid/ready handshake: data transfers when both `valid` and `ready` are high.
-
-**PyMTL3 Pipeline Register with Stall/Flush:**
-
-```python
-class PipelineRegRTL(Component):
-    def construct(s, nbits=32):
-        s.in_       = InPort(mk_bits(nbits))
-        s.valid_in  = InPort(Bits1)
-        s.stall     = InPort(Bits1)
-        s.flush     = InPort(Bits1)
-        s.out       = OutPort(mk_bits(nbits))
-        s.valid_out = OutPort(Bits1)
-
-        @update_ff
-        def up_reg():
-            if s.reset:
-                s.out       <<= 0
-                s.valid_out <<= 0
-            elif s.flush:
-                s.out       <<= 0           # flush: insert bubble
-                s.valid_out <<= 0
-            elif ~s.stall:
-                s.out       <<= s.in_       # no stall: latch new data
-                s.valid_out <<= s.valid_in
-            # stall: hold existing values (no assignment)
-```
-
-**Back-pressure propagation:** If any stage is not ready, it deasserts `ready`, stalling earlier stages. Combinatorial ready paths can become timing bottlenecks — use skid buffers to break the path.
-
-**Stall/Flush convention:**
-- **Stall** (ready=0) at stage _n_ → stage _n−1_ holds output, keeps valid high
-- **Flush** at stage _n_ → clears that stage, stages ≥_n_ insert bubbles until valid returns
-
 ## Buffering Patterns
 
 | Buffer Type | Depth | Latency | Throughput | When to Use |
@@ -481,11 +673,12 @@ class PipelineRegRTL(Component):
 
 For interfaces that can NACK/reject (memory controllers, NoC):
 
-- **Transaction Tracking:** Assign each request a unique tag/ID; store context (address, data, size) in a replay queue
-- **Ordering:** FIFO reissue (oldest first), or use a reorder buffer for out-of-order completion
+- **Transaction Tracking:** Assign each request a unique tag/ID; store context (address, data, size) in a replay queue. If the pipeline request data structure already has an ID, reuse it for tracking instead of assigning a separate tag.
+- **Ordering:** FIFO reissue (oldest first) only if downstream cannot handle out-of-order processing. If requests already carry IDs and downstream supports out-of-order completion, FIFO order is unnecessary.
 - **Reissue Logic:** On NACK/stall, keep request in queue and retry; on timeout, generate error or retry
 - **Idempotency:** Only replay safe operations (reads or idempotent writes)
 - **Flow Control:** Track credits/outstanding counts; decrement on send, replenish on ACK
+- **Pipeline Entry Buffer:** A buffering structure at the pipeline entry that tracks all in-flight requests. This buffer can serve as a reorder buffer for in-order commit, simplify state tracking even when out-of-order is acceptable (avoids complex pipeline control logic), and initiate reissue on NACK. If the upstream already provides a replay interface, use it instead of implementing a separate entry buffer.
 
 ## Strategy Comparison
 
@@ -520,4 +713,6 @@ For interfaces that can NACK/reject (memory controllers, NoC):
 | Using `=` in RTL update blocks | Use `<<=` for sequential (`@update_ff`), `@=` for combinational (`@update`) |
 | Python `list`/`dict` left as Python objects in RTL | Convert to `Wire` arrays, SRAM, or CAM — Python objects are not synthesizable |
 | `CalleeIfcCL`/`CallerIfcCL` used in RTL model | Replace with `RecvIfcRTL`/`SendIfcRTL` and valid/ready handshake |
+| Underestimating delay by ignoring register overhead | Subtract 2–3 NAND2 delays per stage for clk-to-Q + setup time |
+| Using fast implementations for all operators | Only use fast implementations on the critical path; slow implementations save area on non-critical paths |
 | Reading `s.reset` in `@update` block | Only read `s.reset` in `@update_ff` — handle reset there |

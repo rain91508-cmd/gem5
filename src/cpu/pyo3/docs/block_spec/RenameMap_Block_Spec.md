@@ -614,11 +614,14 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Cross-reference note — Rename block spec:** The Rename block spec (Sections 3.3.1–3.3.2) mirrors these signal definitions from the Rename block's perspective and adds `rmap_can_rename_result` and `rmap_free_entries[]`. The RenameMap signal interface is the canonical definition; the Rename block spec provides the consumer-side mapping. Both must be kept in sync.
 >
-> **Cross-reference note — top-level spec:** The top-level spec (Section 3.3.1) defines the Rename ↔ RenameMap interface at a high level with scalar signals. The top-level spec now includes checkpoint save/restore signals in Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), with signal names `rmap_checkpoint_save_valid`, `rmap_checkpoint_id`, `rmap_checkpoint_tid`, `rmap_checkpoint_save_ack`, `rmap_checkpoint_restore_valid`, `rmap_checkpoint_restore_id`, `rmap_checkpoint_restore_tid`, `rmap_checkpoint_restore_ack`. These are equivalent to this block spec's `rmap_ckpt_save_valid`, `rmap_ckpt_id`, `rmap_ckpt_tid`, `rmap_ckpt_save_done`, `rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`, `rmap_ckpt_restore_tid`, `rmap_ckpt_restore_done` (Section 3.1.1/3.1.2), with minor naming differences (`checkpoint` vs. `ckpt`, `ack` vs. `done`). Per cross-block observation X-9, the recommended naming convention is `rmap_ckpt_*`/`done` (matching this block spec and the `fl_ckpt_*` convention in the FreeList spec). The top-level spec should be updated to adopt this convention. This block spec also adds `rmap_ckpt_save_done_id` and `rmap_ckpt_restore_done_id` response signals (Section 3.1.2) that allow Rename to confirm which checkpoint slot was operated on — these are not present in the top-level spec and should be added. The top-level spec's Section 3.3.1 interface tables still do not include checkpoint signals — they should be cross-referenced there for discoverability.
+> **Pending top-level spec updates (cross-block action items):**
 >
-> **NumRegClasses vs. NumRegClasses_renameable discrepancy in top-level spec:** The top-level spec uses `NumRegClasses` (= 8, including MiscRegClass) in several checkpoint-related statements where `NumRegClasses_renameable` (= 7) is correct: (1) Section 3.3.14 note: "The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register mappings per checkpoint" — should be `NumRegClasses_renameable` since MiscRegClass is not stored in checkpoints; (2) Section 3.3.22b: "Each checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction; (3) Section 5.1: "one checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings" — same correction. Similarly, the FreeList interface signal `fl_alloc_empty[NumRegClasses]` (Section 3.3.2) should be `fl_alloc_empty[NumRegClasses_renameable]` since MiscRegClass has no free list. This block spec consistently uses `NumRegClasses_renameable` throughout.
->
-> **Commit signal width alignment across specs:** The `cmt_map_set_req_valid` signal width is now `commitWidth × MaxDestRegs` in this block spec (Section 3.2.1), matching the Commit block spec's vectorized interface. The top-level spec §3.3.13 still uses width `1` (scalar) — it should be updated to `commitWidth × MaxDestRegs` for consistency. This block spec previously used `MaxDestRegs` (per-instruction vectorization); the width has been updated to the full vectorized width to avoid ambiguity for hardware implementors.
+> 1. **Checkpoint signal naming (X-9):** The top-level spec §3.3.22b uses `rmap_checkpoint_*`/`ack`, while this spec and the FreeList spec use `rmap_ckpt_*`/`done`. Per cross-block observation X-9, the top-level spec should adopt `rmap_ckpt_*`/`done`.
+> 2. **Missing checkpoint response signals:** This spec adds `rmap_ckpt_save_done_id` and `rmap_ckpt_restore_done_id` (Section 3.1.2) that are not in the top-level spec §3.3.22b. These should be added.
+> 3. **Checkpoint signals missing from §3.3.1 tables:** The top-level spec §3.3.1 interface tables do not include checkpoint signals. They should be cross-referenced there for discoverability.
+> 4. **`NumRegClasses` → `NumRegClasses_renameable`:** The top-level spec uses `NumRegClasses` (=8) where `NumRegClasses_renameable` (=7) is correct in: §3.3.14 (checkpoint SRAM sizing), §3.3.22b (checkpoint sizing), §5.1 (checkpoint sizing), and §3.3.2 (`fl_alloc_empty[NumRegClasses]` should be `fl_alloc_empty[NumRegClasses_renameable]`).
+> 5. **Commit signal width:** The top-level spec §3.3.13 uses scalar width `1` for `cmt_map_set_req_valid`. It should be updated to `commitWidth × MaxDestRegs` to match this spec (Section 3.2.1) and the Commit block spec.
+> 6. **Checkpoint ID width formula:** The top-level spec §3.3.22b uses `log2(MaxCheckpoints+1)`. This should be reconciled to `ceil(log2(NumCheckpoints))` — the `+1` is unnecessary.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -634,7 +637,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 | `rmap_set_arch_reg[RmapSquashWidth × MaxDestRegs]` | `RegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Architectural register |
 | `rmap_set_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Physical register to map to |
 | `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint save. Asserted for one cycle. The save operation begins in the same cycle and completes after `NumRegClasses_renameable` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (bandwidth-limited). |
-| `rmap_ckpt_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. **Note:** The top-level spec (Section 3.3.22b) uses `log2(MaxCheckpoints+1)` for checkpoint ID width. This block spec uses `ceil(log2(NumCheckpoints))` which is the minimum width sufficient for addressing `NumCheckpoints` slots (0 to `NumCheckpoints-1`). When `NumCheckpoints` is a power of 2 (recommended for SRAM addressing), `ceil(log2(NumCheckpoints)) = log2(NumCheckpoints)`. The top-level spec's `+1` is unnecessary and should be reconciled to `ceil(log2(NumCheckpoints))`. |
+| `rmap_ckpt_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. **Note:** The top-level spec §3.3.22b uses `log2(MaxCheckpoints+1)` — the `+1` is unnecessary. See "Pending top-level spec updates" item 6 above. |
 | `rmap_ckpt_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID identifying which thread's rename map to checkpoint. Must be stable while `rmap_ckpt_save_valid` is asserted. Required for SMT configurations where multiple threads share the checkpoint SRAM. |
 | `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint restore. Asserted for one cycle. Rename is stalled until `rmap_ckpt_restore_done` is asserted. The restore operation completes after `NumRegClasses_renameable + 1` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (bandwidth-limited). |
 | `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from. Must be stable while `rmap_ckpt_restore_valid` is asserted. |
@@ -1692,7 +1695,7 @@ The following issues were identified during a cross-review of three independent 
 
 **Issue:** The Rename block spec §2.8 defines `rmap_free_entries[C]` with `NumRegClasses` (8 entries), while this block spec uses `NumRegClasses_renameable` (7 entries).
 
-**Validation:** **Validated as a Rename block spec issue.** This block spec correctly uses `NumRegClasses_renameable` (7) for `rmap_free_entries`. No change needed in this block spec.
+**Validation:** **Validated as a Rename block spec issue.** This block spec correctly uses `NumRegClasses_renameable` (7) for `rmap_free_entries`. The Rename block spec §3.3.2 now includes a note that the `MiscRegClass` entry is always non-zero and that hardware implementations may optimize to `NumRegClasses_renameable` (7) entries. No change needed in this block spec.
 
 #### I-7 (LOW): Top-level spec checkpoint signal naming convention
 
@@ -2099,3 +2102,23 @@ The following issues were identified during a cross-review of three independent 
 **Validation:** **Validated.** No C++ reference (checkpoint is a hardware addition). Area scales linearly with `NumCheckpoints`.
 
 **Change:** Added "Checkpoint area scaling" paragraph to Section 5.3 with per-slot area formula, concrete example for `NumCheckpoints = 16`, and guidance to evaluate area for the minimum required count.
+
+---
+
+### Cross-Check Review Resolutions (XCC)
+
+#### XCC-RMAP-1: Cross-Reference Notes Consolidation
+
+**Issue:** Section 3 contained three separate, verbose cross-reference notes about top-level spec discrepancies (checkpoint naming, NumRegClasses, commit signal width). These were scattered and hard to track as action items.
+
+**Changes made:**
+- Consolidated the three cross-reference notes into a single "Pending top-level spec updates (cross-block action items)" numbered list with 6 items.
+- Each item is now a concise, actionable description with specific section references.
+- Reduced the `rmap_ckpt_id` signal note from a full paragraph to a one-liner referencing the consolidated list.
+
+#### XCC-RMAP-2: Issue I-6 Status Update
+
+**Issue:** Issue I-6 noted that the Rename block spec uses `NumRegClasses` (8) for `rmap_free_entries` while this spec uses `NumRegClasses_renameable` (7). The Rename block spec has since been updated with a note about the optimization opportunity.
+
+**Changes made:**
+- Updated Issue I-6 validation to note that the Rename block spec §3.3.2 now includes a MiscRegClass optimization note.

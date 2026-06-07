@@ -671,11 +671,19 @@ See Section 4.1 Phase 2 step 1a for the timing.
 > where the pre-scan is a quick check before entering the rename loop. The
 > name "PreCheck" reflects the actual behavior (a pre-scan of the first
 > instruction), avoiding the implication that the entire bundle is checked.
-> Other block specs (FreeList Section 2.2, RenameMap Section 2.7) may
-> describe a full-bundle pre-scan that sums per-class destination counts
-> across all instructions — this is a different, more conservative check.
-> The Rename block spec's version is the authoritative definition for
-> Rename's behavior.
+>
+> **Relationship to `canRenameBundle()` in other specs:** The RenameMap block
+> spec (Section 2.7) and FreeList block spec (Section 2.2) describe
+> `canRenameBundle()`, which sums per-class destination counts across **all**
+> instructions in the bundle and checks against `rmap_free_entries[]`. This is
+> a more conservative check that guarantees the entire bundle can be renamed
+> before entering the loop. The two checks serve different purposes:
+> `canRenamePreCheck()` is a lightweight early-exit optimization (avoids
+> entering the rename loop when the first instruction is register-starved),
+> while `canRenameBundle()` is a stronger guarantee (ensures no partial rename
+> will occur). A hardware implementation may use either approach; the Rename
+> block spec's `canRenamePreCheck()` is the default matching gem5's behavior,
+> and `canRenameBundle()` is an optional stronger alternative.
 
 > **Trade-off note:** `canRenamePreCheck()` only checks the first instruction.
 > If the first instruction passes but a later instruction in the same bundle
@@ -1016,14 +1024,12 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
    >   storing tail/count but requires log storage proportional to the number
    >   of renames between checkpoints and has variable restore latency.
    >
-   > The RenameMap block spec (Section 2.9) and FreeList block spec must be
-> updated to reflect this requirement. The current "head pointer only" design
-> is a correctness bug for any implementation using checkpoint-based squash
-> recovery. **A hardware implementation must verify that the FreeList block
-> spec specifies head/tail/count or undo-log based checkpointing before
-> adopting checkpoint-based recovery. If the FreeList block spec still
-> specifies head-pointer-only checkpointing, checkpoint-based recovery must
-> not be used — fall back to full ROB walk instead.**
+   > The RenameMap block spec (Section 2.9) and FreeList block spec (Section 2.11.1)
+   > now correctly specify head/tail/count checkpointing. The earlier "head pointer
+   > only" design has been corrected in both specs. A hardware implementation using
+   > checkpoint-based squash recovery must ensure that the FreeList checkpoint
+   > captures all three fields (head, tail, count) per register class, as specified
+   > in the FreeList block spec Section 2.11.1.
 
 > **ROB walk bandwidth:** The walk processes `SquashWidth` entries per cycle.
 > Worst-case walk latency: `ceil(ROBSize / SquashWidth)` cycles. With
@@ -1886,7 +1892,7 @@ RenameMap interface is vectorized accordingly:
 | `rmap_lookup_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | Current physical register mapping |
 | `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set mapping acknowledged per slot |
 | `rmap_can_rename_result` | 1 | True if sufficient free physical registers exist for all dest register classes. Pre-computed by the RenameMap as a NOR reduction of `fl_alloc_empty[C]` for each required class. Evaluated by `canRenamePreCheck()` before the rename loop. |
-| `rmap_free_entries[NumRegClasses]` | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count (derived from FreeList `fl_alloc_empty` per class) |
+| `rmap_free_entries[NumRegClasses]` | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count (derived from FreeList `fl_alloc_empty` per class). The `MiscRegClass` entry is always non-zero (misc registers use identity mapping and have no FreeList). A hardware implementation may optimize to `NumRegClasses_renameable` (7) entries, matching the RenameMap block spec (Section 3.1.2). |
 | `rmap_ckpt_save_done` | 1 | Checkpoint save completed. Asserted for one cycle on the final cycle of the multi-cycle save operation. Rename may request a new checkpoint save in the next cycle after this signal is asserted. |
 | `rmap_ckpt_restore_done` | 1 | Checkpoint restore completed. Asserted for one cycle on the final cycle of the multi-cycle restore operation. Rename uses this to begin the ROB gap walk. Rename remains stalled until the gap walk completes. |
 
@@ -2085,22 +2091,22 @@ buffer becomes full.
 >
 > | This Spec Signal | FreeList Block Spec | Commit Block Spec | Description |
 > |------------------|---------------------|-------------------|-------------|
-> | `cmt_fip_write_valid` | `fl_fip_push_valid` (Section 3.2) | `fip_drain_valid` (Section 3.5) | Valid for pushing into FIP buffer |
-> | `cmt_fip_write_phys_reg` | `fl_fip_push_phys_reg` (Section 3.2) | `fip_drain_phys_reg` (Section 3.5) | Physical register being pushed |
-> | `cmt_fip_write_thread` | `fl_fip_push_thread` (Section 3.2) | `fip_drain_thread` (Section 3.5) | Thread ID |
+> | `cmt_fip_write_valid` | `cmt_fip_write_valid` (Section 3.2) | `fip_drain_valid` (Section 3.5) | Valid for pushing into FIP buffer |
+> | `cmt_fip_write_phys_reg` | `cmt_fip_write_phys_reg` (Section 3.2) | `fip_drain_phys_reg` (Section 3.5) | Physical register being pushed |
+> | `cmt_fip_write_thread` | `cmt_fip_write_thread` (Section 3.2) | `fip_drain_thread` (Section 3.5) | Thread ID |
 >
 > The drain side uses `cmt_fl_free_req_*` signals (Commit → FreeList) to free
 > registers from the FIP buffer. See FreeList block spec Section 2.5 for the
 > three-phase FIP protocol (populate → settle → drain) and Section 3.2 for
-> the `fl_fip_*` signal definitions. See Commit block spec Section 3.5 for
+> the `cmt_fip_write_*` signal definitions. See Commit block spec Section 3.5 for
 > the `fip_drain_*` signal definitions and the drain trigger logic.
 >
-> **Naming convention recommendation:** The three different naming conventions
-> (`cmt_fip_write_*` here, `fl_fip_push_*` in FreeList, `fip_drain_*` in
-> Commit) describe the same physical signals from different perspectives. A
-> hardware implementation should adopt a single canonical naming convention
-> to reduce cognitive load. Recommended: `fip_write_*` for the Rename→FIP
-> write side, `fip_drain_*` for the Commit→FreeList drain side.
+> **Naming convention note:** The Rename spec and FreeList spec both use
+> `cmt_fip_write_*` for the Rename→Commit FIP write interface. The Commit spec
+> uses `fip_drain_*` for the Commit→FreeList drain side. A hardware
+> implementation should adopt a single canonical naming convention to reduce
+> cognitive load. Recommended: `fip_write_*` for the Rename→FIP write side,
+> `fip_drain_*` for the Commit→FreeList drain side.
 
 ### 3.7 Rename ↔ ROB Interface (Insertion + Structural Hazard Check)
 
@@ -2348,24 +2354,22 @@ The ROB squash walk uses a request/streaming-response protocol:
 >    (which is faster than a full walk).
 >
 > 5. **`freeingInProgress` buffer handling:** Physical registers accumulated
->    in `freeingInProgress[tid]` during the aborted walk are **retained** —
->    they are correct because the aborted walk's entries were squashed
->    instructions that are also squashed by the new (more aggressive) squash.
->    The new walk may add additional entries to the buffer.
+>    in `freeingInProgress[tid]` during the aborted walk are **cleared** —
+>    the buffer is reset to empty before the new walk begins. This matches
+>    the FreeList block spec (Section 2.5, "Superseding Squash Behavior"),
+>    which mandates clearing the FIP buffer on a superseding squash. The
+>    new walk will re-identify all registers that need to be freed,
+>    including those from the aborted walk's region (which is a subset of
+>    the new squash region).
 >
->    **Cross-block consistency note:** The FreeList block spec (Section 2.5,
->    "Superseding Squash Behavior") states that the FIP buffer is **cleared**
->    before a new squash walk begins, which differs from the "retain" approach
->    described here. Both approaches are correct: "retain" avoids re-walking
->    the same entries (lower latency) while "clear" avoids potential
->    double-counting (simpler). A hardware implementation must choose one
->    approach and ensure consistency with the FreeList block spec. The
->    recommended approach is "retain" because the new squash is a superset of
->    the aborted squash, making all retained entries valid — no double-counting
->    occurs because the same physical register is never freed twice (each
->    register appears at most once in the FIP buffer). If the FreeList block
->    spec mandates "clear," the implementation must clear the buffer before
->    initiating the new walk.
+>    **Cross-block consistency note:** An alternative "retain" approach was
+>    previously considered: keeping FIP entries from the aborted walk because
+>    the new squash is a superset, avoiding re-walking the same entries.
+>    However, the FreeList block spec mandates "clear" to guarantee the
+>    invariant that the FIP buffer is always empty before a new walk begins,
+>    preventing potential double-counting. A hardware implementation must
+>    follow the FreeList block spec's "clear" approach for cross-block
+>    consistency.
 >
 > This handshake ensures that the RenameMap is never corrupted by a partial
 > walk and that the transition between walks is atomic from the RenameMap's
@@ -4473,3 +4477,51 @@ first `SerializeStall` resolves.
 **Changes made:**
 - Added "Consecutive `SerializeBefore` instructions" to the Known Edge
   Cases table in Section 2.18.
+
+### 10.51 CROSS-CHECK XCC-1: FreeList Checkpoint Correctness Warning Outdated
+
+**Issue:** Section 2.11 contained a conditional warning that "A hardware implementation must verify that the FreeList block spec specifies head/tail/count or undo-log based checkpointing before adopting checkpoint-based recovery. If the FreeList block spec still specifies head-pointer-only checkpointing, checkpoint-based recovery must not be used." The FreeList block spec (Section 2.11.1) now correctly specifies head/tail/count checkpointing, making this conditional warning outdated.
+
+**Validation:** **Validated.** The FreeList block spec Section 2.11.1 explicitly states: "A checkpoint must capture the full FIFO state of each per-class free list, not just the head pointer." The RenameMap block spec (Section 2.9) also correctly saves head/tail/count. The warning has been updated to reflect the corrected state.
+
+**Changes made:**
+- Replaced the conditional warning in Section 2.11 with a positive statement that both specs now correctly specify head/tail/count checkpointing.
+
+### 10.52 CROSS-CHECK XCC-2: FIP Signal Cross-Reference Table Incorrect
+
+**Issue:** Section 3.6 cross-reference table listed the FreeList block spec's FIP signals as `fl_fip_push_*`, but the FreeList block spec actually uses `cmt_fip_write_*` (matching the Rename spec's naming). The incorrect naming created a false impression of naming inconsistency across specs.
+
+**Validation:** **Validated.** The FreeList block spec Section 3.2 defines `cmt_fip_write_valid`, `cmt_fip_write_phys_reg`, and `cmt_fip_write_thread` — the same names used in this spec. The `fl_fip_push_*` naming never existed in the FreeList spec.
+
+**Changes made:**
+- Corrected the cross-reference table in Section 3.6 to use `cmt_fip_write_*` for the FreeList block spec column.
+- Updated the naming convention note to reflect that the Rename and FreeList specs use the same naming.
+
+### 10.53 CROSS-CHECK XCC-3: FIP Buffer Handling on Superseding Squash — "Retain" vs "Clear"
+
+**Issue:** Section 3.7.5 (squash-walk-abort rollback) described the FIP buffer handling as "retain" (keep entries from the aborted walk), while the FreeList block spec (Section 2.5, "Superseding Squash Behavior") mandates "clear" (reset buffer to empty before new walk). Per cross-block priority rules, the FreeList block spec takes precedence.
+
+**Validation:** **Validated.** The FreeList block spec's "clear" approach guarantees the invariant that the FIP buffer is always empty before a new walk begins, preventing potential double-counting. The "retain" approach was considered as an optimization but creates cross-block inconsistency.
+
+**Changes made:**
+- Changed Section 3.7.5 step 5 from "retained" to "cleared," matching the FreeList block spec.
+- Added cross-block consistency note explaining the rationale for the "clear" approach and the previously considered "retain" alternative.
+
+### 10.54 CROSS-CHECK XCC-4: canRenamePreCheck vs canRenameBundle Relationship Clarified
+
+**Issue:** Section 2.8 stated that the Rename block spec's `canRenamePreCheck()` is the "authoritative definition for Rename's behavior" when compared to the RenameMap/FreeList specs' `canRenameBundle()`, but did not clearly explain the relationship between the two checks or how an implementor should choose.
+
+**Validation:** **Validated.** The two checks serve different purposes: `canRenamePreCheck()` is a lightweight early-exit (first instruction only, matches gem5), while `canRenameBundle()` is a stronger guarantee (full bundle, avoids partial rename). Both are valid approaches.
+
+**Changes made:**
+- Replaced the "authoritative definition" claim with a clear explanation of the relationship between the two checks.
+- Noted that `canRenamePreCheck()` is the default (matching gem5) and `canRenameBundle()` is an optional stronger alternative.
+
+### 10.55 CROSS-CHECK XCC-5: rmap_free_entries NumRegClasses Clarification
+
+**Issue:** Section 3.3.2 defined `rmap_free_entries[NumRegClasses]` with width `NumRegClasses` (8), while the RenameMap block spec uses `NumRegClasses_renameable` (7). The MiscRegClass entry is always non-zero, making it a wasted signal.
+
+**Validation:** **Validated.** The RenameMap block spec (Section 3.1.2) correctly uses `NumRegClasses_renameable`. The Rename spec's use of `NumRegClasses` is not incorrect (the MiscRegClass slot is always non-zero) but should note the optimization opportunity.
+
+**Changes made:**
+- Added a note to the `rmap_free_entries` signal definition in Section 3.3.2 explaining that the MiscRegClass entry is always non-zero and that hardware implementations may optimize to `NumRegClasses_renameable` (7) entries.

@@ -579,13 +579,8 @@ See LSQ block spec Section 2.4 for the complete `LdWritebackEvent` lifecycle
 and D-cache response handling.
 
 > **Async writeback port conflict:** `wbNumInst` is reset to 0 at three
-> locations each cycle: (1) at the start of `tick()`
-> ([iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)),
-> (2) at the start of `executeInsts()`
-> ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140)), and
-> (3) at the end of `executeInsts()`
-> ([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)).
-> The end-of-`executeInsts()` reset (location 3) is the one relevant to
+> locations each cycle (see the consolidated reference in Section 4.6.1).
+> The end-of-`executeInsts()` reset is the one relevant to
 > async load writebacks — after synchronous writeback processing completes,
 > `wbNumInst` is reset so that async load writeback events (Section 2.3.7)
 > can correctly place instructions into the writeback pipeline register
@@ -805,15 +800,11 @@ logic.
 > gem5 `TimeBuffer<IEWStruct>` indexed by `wbCycle`/`wbNumInst` with an
 > explicit bounded queue that has clear full/empty semantics.
 
-The `wbNumInst` counter is reset to 0 at three points each cycle: at the
-start of `tick()` ([iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)),
-at the start of `executeInsts()`
-([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140)), and at the
-end of `executeInsts()`
-([iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375)). The
-end-of-`executeInsts()` reset ensures that asynchronous load writeback events
-(Section 2.3.7) can correctly place instructions into the writeback pipeline
-register outside of Phase 4.
+The `wbNumInst` counter is reset to 0 at three points each cycle (see the
+consolidated reference in Section 4.6.1 for all reset locations with code
+references). The end-of-`executeInsts()` reset ensures that asynchronous load
+writeback events (Section 2.3.7) can correctly place instructions into the
+writeback pipeline register outside of Phase 4.
 
 > **`PendingWBQueueDepth` sizing formula:** The pending writeback queue must
 > accommodate the worst-case number of instructions that complete execution but
@@ -993,6 +984,17 @@ invariant specification and enforcement strategies.
 During Execute, after each non-squashed, non-memory-not-yet-executed instruction,
 the IEW checks for misprediction ([iew.cc:1286-1311](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1286-L1311)):
 
+> **Note on parallel mispredict detection paths:** Branch mispredicts can be
+> detected at two points in the pipeline: (1) **Decode** — direct branches
+> with computable targets can be resolved at decode time (see Decode block spec
+> Section 5.4), and (2) **IEW Execute** — all branches (direct and indirect)
+> are resolved after execution. Decode-originated squashes reach IEW via the
+> backward bus (`bc_iew_squash`), while IEW-originated squashes are written to
+> `iew_to_commit` and propagate via Commit. The two paths are independent —
+> a Decode-detected mispredict may arrive at IEW in the same cycle that IEW
+> detects a different mispredict, in which case the standard squash priority
+> rules apply (Section 2.10).
+
 The outer guard `!fetchRedirect[tid] || !toCommit->squash[tid] || toCommit->squashedSeqNum[tid] > inst->seqNum`
 ensures that a new squash is generated only if no redirect has been requested this
 cycle, or if the existing squash targets a younger instruction and should be
@@ -1042,6 +1044,15 @@ unconditionally write their squash signals.
 `checkMisprediction()` ([iew.cc:1595-1625](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1595-L1625)),
 called from `LSQUnit::writeback()` when a load completes and its data changes
 the outcome of a dependent branch.
+
+> **Mispredict information flow to BPU:** IEW does not send a dedicated
+> mispredict signal to the branch predictor. Mispredict information flows
+> through the existing squash interface: IEW → `iew_to_commit` → Commit →
+> backward bus → BAC → BPU. BAC derives the squash type (corrective vs. simple)
+> from `bc_mispredict_inst` and calls the appropriate BPU squash overload.
+> See BPredUnit block spec Section 2.5.0 for the complete mispredict
+> information flow path and BAC block spec Section 2.2 for the squash type
+> derivation logic.
 
 > **`fetchRedirect[tid]` multi-squash behavior:** The `fetchRedirect[tid]`
 > flag is explicitly cleared to `false` at the start of `executeInsts()` every
@@ -1099,10 +1110,7 @@ load-vs-non-load asymmetry in mispredict detection timing:
    prevents overwriting it unless the load is older.
 
 3. **`wbNumInst` reset:** The `wbNumInst` counter is reset to 0 at three
-   points each cycle
-   ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140),
-   [iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375),
-   [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432)).
+   points each cycle (see the consolidated reference in Section 4.6.1).
    The end-of-`executeInsts()` reset specifically ensures async load writebacks
    can use `instToCommit()` to place instructions into the writeback pipeline
    register without conflicting with Phase 4 writeback slot allocation.
@@ -1661,6 +1669,10 @@ Read via `fromRename` wire at time buffer offset `-renameToIEWDelay`.
 > The `ri_` prefix matches the top-level spec Section 3.1.5 naming
 > convention (`ri_valid` / `ri_insts` / `ri_size`).
 
+> **Dead code note:** The `fromIEW` TimeBuffer wire is allocated in the Decode
+> block but never read — the `iewToDecodeDelay` parameter should be omitted
+> from hardware interface definitions. See Decode block spec Section 7.1.
+
 > **`sortInsts()` precondition:** The `sortInsts()` function
 > ([iew.cc:781-791](file:///home/cp/gem5/src/cpu/o3/iew.cc#L781-L791))
 > demultiplexes `fromRename` inputs into per-thread `insts[tid]` queues. A
@@ -1732,7 +1744,7 @@ Execute in cycle N+1 (or after `issueToExecuteDelay` cycles).
 
 ### 3.3 Forward Interface: IEW → Commit (`iew_to_commit`)
 
-Carries **only squash signals** (instruction bundle removed — see Section 2.4).
+Carries **only squash and redirect signals** (instruction bundle removed — see Section 2.4).
 
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
@@ -1753,6 +1765,12 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 > bit pattern. The `ic_mispredict_inst` signal is valid only when
 > `ic_squash_is_mispredict = 1`; when `ic_squash_is_mispredict = 0`, the
 > `ic_mispredict_inst` fields are don't-care.
+>
+> **Top-level spec inconsistency note:** The top-level spec Section 3.1.7
+> currently does not include `ic_squash_is_mispredict` and still uses the
+> null-pointer convention on `ic_mispredict_inst`. This block spec defines
+> `ic_squash_is_mispredict` as the required hardware encoding. The top-level
+> spec should be updated to include this signal.
 
 > **`ic_next_pc` per-squash-type semantics:**
 >
@@ -1768,6 +1786,12 @@ Carries **only squash signals** (instruction bundle removed — see Section 2.4)
 > **gem5:** TimeBuffer<IEWStruct> with `iewToCommitDelay = 1`.
 > Fields `branchMispredict` and `mispredPC` in `IEWStruct` are dead code —
 > omitted from this spec.
+>
+> **Cross-references for squash signal flow:** The squash signals defined here
+> are described from three perspectives: (1) this section defines the
+> interface signals and their encoding; (2) Section 2.10.1 describes the
+> complete squash fan-out timing from IEW to all targets; (3) Section 4.4
+> describes the end-to-end squash latency from IEW to Fetch redirect.
 
 ### 3.4 Backward Control Bus Signals (IEW section)
 
@@ -1776,16 +1800,16 @@ Signal source is indicated in the "gem5 Origin" column.
 
 | Signal | Width | Timing | Description | gem5 Origin |
 |--------|-------|--------|-------------|-------------|
-| `bc_iew_block[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Block IEW dispatch (self-generated by IEW when internal resources are full) | `TimeStruct.iewBlock` |
-| `bc_iew_unblock[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Unblock IEW dispatch (self-generated by IEW when resources free up) | `TimeStruct.iewUnblock` |
+| `bc_iew_block[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Block IEW dispatch (self-generated by IEW when internal resources are full). **Preferred HW name:** `iew_block` — this is a dedicated IEW→Rename point-to-point wire, not a shared backward bus signal (see naming note below). | `TimeStruct.iewBlock` |
+| `bc_iew_unblock[MaxThreads]` | MaxThreads | Combinational (self-generated within IEW) | Unblock IEW dispatch (self-generated by IEW when resources free up). **Preferred HW name:** `iew_unblock` — same rationale as `iew_block`. | `TimeStruct.iewUnblock` |
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Registered (arrives `commitToIEWDelay` cycles after Commit output) | Squash signal for IEW (from Commit) | `CommitComm.squash` |
-| `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Registered (held high for multiple cycles) | ROB is in squash mode — forces dispatch into `Squashing` state (suppresses new dispatch, drains Rename inputs via `emptyRenameInsts()`). Does NOT gate execute/writeback (Phase 4) in gem5 — squashed instructions are handled individually via `inst->isSquashed()` checks. Set by Commit when ROB squash is in progress; deasserted when squash walk completes. | `CommitComm.robSquashing` |
-| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | Combinational (dedicated wire) | LSQ has stores pending writeback (dedicated IEW→Commit wire, not bus-routed) | `IEW::hasStoresToWB()` cross-stage call |
+| `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Registered (held high for multiple cycles) | ROB is in squash mode — forces dispatch into `Squashing` state (suppresses new dispatch, drains Rename inputs via `emptyRenameInsts()`). Does NOT gate execute/writeback (Phase 4) in gem5 — squashed instructions are handled individually via `inst->isSquashed()` checks. Set by Commit when ROB squash is in progress; deasserted when squash walk completes. **Note:** Only Rename and IEW consume `robSquashing` — Fetch and Decode do not (despite the gem5 comment `*F, D, R, I` at comm.hh:208). See Decode block spec Section 4.4. | `CommitComm.robSquashing` |
+| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | Combinational (dedicated wire) | LSQ has stores pending writeback (dedicated IEW→Commit wire, not bus-routed). **Preferred HW name:** `iew_has_stores_to_wb` — see naming note below. | `IEW::hasStoresToWB()` cross-stage call |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Registered (arrives `commitToIEWDelay` cycles after Commit output) | Non-speculative instruction scheduling trigger | `CommitComm.nonSpecSeqNum` |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Registered | Strictly ordered load to replay | `CommitComm.strictlyOrderedLoad` |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Registered | Strictly ordered flag | `CommitComm.strictlyOrdered` |
-| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IQ occupancy count (for Fetch/SMT policy). Sourced from `instQueue.getCount(tid)` ([iew.cc:1517](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1517)). | `IewComm.iqCount` |
-| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | LSQ occupancy count (for Fetch/SMT policy). **Signal origin:** `ldstQueue.getCount(tid)` ([iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) — the LSQ's internal occupancy counter, written into `IewComm` for Fetch consumption. Although this signal appears on the IEW→Fetch output, the data source is the LSQ, not IEW-internal state. | `IewComm.ldstqCount` |
+| `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IQ occupancy count (for Fetch/SMT policy). Sourced from `instQueue.getCount(tid)` ([iew.cc:1517](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1517)). Consumed by Fetch's `IQCount` SMT policy — see Fetch block spec Section 2.10. | `IewComm.iqCount` |
+| `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | LSQ occupancy count (for Fetch/SMT policy). **Signal origin:** `ldstQueue.getCount(tid)` ([iew.cc:1518](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1518)) — the LSQ's internal occupancy counter, written into `IewComm` for Fetch consumption. Although this signal appears on the IEW→Fetch output, the data source is the LSQ, not IEW-internal state. Consumed by Fetch's `LSQCount` SMT policy — see Fetch block spec Section 2.10. | `IewComm.ldstqCount` |
 | `bc_iq_dispatched[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of instructions dispatched this cycle (for Rename's `instsInProgress` tracking — see [rename.cc:469](file:///home/cp/gem5/src/cpu/o3/rename.cc#L469)) | `IewComm.dispatched` |
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of loads dispatched to LQ this cycle (for Rename's `loadsInProgress` tracking — see [rename.cc:470](file:///home/cp/gem5/src/cpu/o3/rename.cc#L470)) | `IewComm.dispatchedToLQ` |
 | `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Combinational | Number of stores dispatched to SQ this cycle (for Rename's `storesInProgress` tracking — see [rename.cc:471](file:///home/cp/gem5/src/cpu/o3/rename.cc#L471)) | `IewComm.dispatchedToSQ` |
@@ -1807,7 +1831,10 @@ Signal source is indicated in the "gem5 Origin" column.
 > the shared backward bus, since: (1) these signals are combinational
 > (same-cycle) and must reach Rename without pipeline delay; (2) they carry
 > no information useful to other stages on the backward bus; (3) dedicated
-> wires avoid bus contention and simplify timing closure.
+> wires avoid bus contention and simplify timing closure. Note that Fetch
+> does NOT consume these signals for stall control — Fetch only reads
+> IEW-originated signals for SMT fetch policy arbitration (`bc_iq_count`,
+> `bc_ldstq_count`). See Fetch block spec Section 3.6.
 
 > **HW Design Note on `bc_iew_has_stores_to_wb`:** In gem5, this is a
 > cross-stage pointer call `iewStage->hasStoresToWB(tid)`, not a TimeBuffer
@@ -1879,7 +1906,6 @@ Signal source is indicated in the "gem5 Origin" column.
 | `fu_alloc_inst_seqnum` | SeqNumWidth | Issue cycle (combinational) | IQ→FUPool | Sequence number of the requesting instruction. Stored in the FUPool's per-FU `completionSeqNum` register at allocation time for later completion signaling. |
 | `fu_free_req_valid` | 1 | Writeback/completion cycle | IQ→FUPool | Free a functional unit |
 | `fu_free_fu_idx` | FUIdxWidth | Writeback/completion cycle | IQ→FUPool | FU index to free |
-| `fu_free_next_cycle` | 1 | Writeback/completion cycle | IQ→FUPool | Free starting next cycle (pipelined FU) |
 | `fu_squash_valid` | 1 | Squash cycle (combinational) | IQ→FUPool | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. |
 | `fu_squash_seqnum` | SeqNumWidth | Squash cycle (combinational) | IQ→FUPool | Squash all instructions younger than this sequence number. The FUPool compares against `completionSeqNum[fu_idx]` for each active FU. |
 | `fu_alloc_resp_valid` | 1 | Issue cycle (combinational) | FUPool→IQ | Allocation result valid |
@@ -1894,6 +1920,8 @@ Signal source is indicated in the "gem5 Origin" column.
 | `fu_complete_free_fu` | 1 | Completion cycle | FUPool→IQ | Indicative: 1 = per-FU non-pipelined (FUPool frees on completion), 0 = per-FU pipelined (already freed at issue) |
 
 > **Note on `fu_alloc_no_need` removal:** The `NoNeedFU` condition (`opClass == No_OpClass`) is checked by the IQ **before** sending an allocation request to the FUPool. The IQ skips the `fu_alloc_req_valid` assertion entirely for instructions with `opClass == No_OpClass` ([inst_queue.cc:919](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L919)). The `fu_alloc_no_need` signal has been removed from the FUPool→IQ interface. See FUPool block spec Sections 2.6 and 3.2, and IQ block spec Section 3.3.
+>
+> **Note on `fu_free_next_cycle` removal:** The `fu_free_next_cycle` signal has been removed from the IQ→FUPool interface. In gem5, this signal was functionally constant (`1`) because all `fu_free_req_valid` requests are processed at end-of-cycle via `processFreeUnits()` — there is no scenario where a free request is deferred to the next cycle. Pipelined FUs are freed at issue time (via the per-FU `fu_alloc_fu_pipelined` flag), and non-pipelined FUs are freed at completion time (via `fu_complete_free_fu`). See FUPool block spec Sections 2.6 and 3.2, and top-level spec Section 3.3.7.
 
 > **Note on FUPool squash signals:** The `fu_squash_valid` and `fu_squash_seqnum` signals implement an **eager-free** squash policy: when asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed `FUCompletion` events still fire and FUs are freed lazily. The `fu_squash_valid` signal is derived from the backward bus `bc_iew_squash[tid]` — it is asserted combinationally when Commit signals a squash. See FUPool block spec Sections 3.4 and 7.7, and top-level spec Section 3.4.4 for the complete signal definition.
 
@@ -2125,7 +2153,7 @@ Up to `MaxWidth` completions per cycle (Section 3.3.22).
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Writeback cycle | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Writeback cycle | Effective address for load/store |
 | `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Writeback cycle | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()` ([commit.cc:1025](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1025)). Most instructions have 0 or 1 misc dest regs; see ROB block spec Section 8 for the sparse SRAM storage recommendation. |
-| `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth | Writeback cycle | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. |
+| `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth | Writeback cycle | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. **Top-level spec gap:** The top-level spec Section 3.3.22 does not include this signal; this block spec is more complete. The top-level spec should be updated to include it. |
 | `wb_rob_update_size` | log2(MaxWidth+1) | Writeback cycle | Number of valid updates this cycle. **Optional** — derivable from `popcount(wb_rob_update_valid[])`, consistent with `ri_size` and `ie_size`. Retained for interface consistency; a hardware implementation may derive this from the valid bit vector instead. |
 
 ---
@@ -2245,6 +2273,13 @@ Total: **2 cycles** from mispredict detection to fetch redirect.
 **combinational (same-cycle)**, reducing latency to **1 cycle**. An optional
 direct IEW→BAC bypass can achieve **0 cycles** at the cost of additional wiring.
 
+> **Cross-reference:** The BAC block spec Section 5.4 provides detailed
+> redirect latency analysis from the BAC/FTQ perspective, confirming the
+> 2-cycle total latency with combinational backward bus (1 for IEW→Commit
+> forward register + 1 for `Squashing`→`Running` transition). The FTQ block
+> spec Section 4.3.1 documents the cycle-accurate squash recovery protocol
+> from IEW-originated Commit squash.
+
 ### 4.5 Memory Load Path Timing
 
 The load execution path spans multiple cycles and crosses the IEW/LSQ/D-cache
@@ -2316,7 +2351,7 @@ to 0 at three points each cycle, each serving a distinct purpose:
 |----------------|--------|----------|
 | **Forward pipeline registers** | Registered (parameterized delay) | `ri_*` (renameToIEWDelay), `ie_*` (issueToExecuteDelay), `ic_*` (iewToCommitDelay=1) |
 | **Self-generated control signals** | Combinational | `bc_iew_block`, `bc_iew_unblock` |
-| **Backward bus Commit→IEW** | Registered (commitToIEWDelay) | `bc_iew_squash`, `bc_non_spec_seqnum` |
+| **Backward bus Commit→IEW** | Registered (commitToIEWDelay) in gem5; **combinational recommended for HW** (see Section 4.4) | `bc_iew_squash`, `bc_non_spec_seqnum` |
 | **Occupancy/status signals** | Combinational | `bc_iq_count`, `bc_free_iq_entries`, `bc_iew_has_stores_to_wb` |
 | **Dispatch output signals** | Combinational (dispatch cycle) | `iq_insert_*`, `lsq_insert_*` |
 | **Wakeup/scheduling signals** | Combinational (writeback/issue cycle) | `iq_wakeup_*`, `iq_issue_*` |
@@ -2350,10 +2385,8 @@ The LSQ's `LdWritebackEvent` (Section 2.3.7) fires asynchronously and
 interacts with synchronous IEW state:
 
 1. **`toCommit` wire write:** Async events write directly to `toCommit->insts[wbNumInst]`
-   via `instToCommit()`. `wbNumInst` is reset to 0 at three points each cycle
-   ([iew.cc:1140](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1140),
-   [iew.cc:1375](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1375),
-   [iew.cc:1432](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1432));
+   via `instToCommit()`. The `wbNumInst` counter is reset to 0 at three points
+   each cycle (see the consolidated reference in Section 4.6.1);
    after the end-of-`executeInsts()` reset, the write targets slot 0.
    This is safe because same-cycle writebacks were already processed in Phase 4.
    The end-of-`executeInsts()` reset (L1375) serves as a **"prepare for async"
@@ -2703,6 +2736,7 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 | 17 | **`StartSquash`/`ThreadStatusMax` enum sentinels** | `StageStatus` enum at [iew.hh:100-109](file:///home/cp/gem5/src/cpu/o3/iew.hh#L100-L109) includes `StartSquash` (never assigned) and `ThreadStatusMax` (statistics-only) | Omitted from hardware — no pipeline control function | — |
 | 18 | **Probe points simulation-only** | `ppDispatch`, `ppMispredict`, `ppExecute`, `ppToCommit` at [iew.hh:122-127](file:///home/cp/gem5/src/cpu/o3/iew.hh#L122-L127) are simulation infrastructure | Omitted from hardware — no functional role | — |
 | 19 | **`wroteToTimeBuffer` flag redundancy** | `bool wroteToTimeBuffer` at [iew.hh:352](file:///home/cp/gem5/src/cpu/o3/iew.hh#L352) tracks activity for CPU descheduling; functionally redundant with `updatedQueues` | Hardware can derive activity from `updatedQueues` alone | Section 5.3 |
+| 20 | **`fu_free_next_cycle` signal removed** | `fu_free_next_cycle` was functionally constant (`1`) — all free requests processed at end-of-cycle via `processFreeUnits()` | Omitted from IQ→FUPool interface; pipelined FUs freed at issue time, non-pipelined at completion time | Section 3.7 |
 
 ---
 
