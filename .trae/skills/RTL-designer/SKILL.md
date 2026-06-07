@@ -58,14 +58,30 @@ Given the target NAND2 gate delay budget, derive pipeline stages through critica
 Before analyzing paths, establish the per-stage delay budget in **NAND2 gate delays** (the standard technology-independent unit).
 
 **Ask the user** for one of:
-- **Target NAND2 gate delay budget** directly (if they know their technology node and frequency target)
+- **Target NAND2 FO4 delay budget** directly (if they know their technology node and frequency target)
 - **Frequency tier** — then estimate the budget:
+- **Frequency + technology node** — convert to FO4 budget (see conversion below)
 
-| Frequency Tier | Typical Freq Range | Max NAND2 Delays/Stage | Notes |
-|----------------|--------------------|:----------------------:|-------|
+| Frequency Tier | Typical Freq Range (65nm) | Max FO4 Delays/Stage | Notes |
+|----------------|----------------------------|:--------------------:|-------|
 | **High** | >500 MHz | 8–10 | Aggressive pipelining; deep pipelines expected |
 | **Medium** | 200–500 MHz | ~20 | Moderate pipelining; typical for ASIC |
 | **Low** | <200 MHz | ~30+ | Shallow or no pipelining needed |
+
+**Frequency + tech node → FO4 budget conversion:**
+
+Reference: at 65nm, 500 MHz ≈ 10 FO4 delays/stage (1 FO4 ≈ 200ps). Each half-shrink in technology reduces FO4 delay by ~0.8× (frequency improves by ~1.25×).
+
+```
+FO4_delay_at_tech = 200ps × 0.8^(half_shrinks_from_65nm)
+Max_FO4_per_stage = Clock_Period / FO4_delay_at_tech
+
+Example: 28nm, 1 GHz
+  half_shrinks from 65nm: 65→45→28 = 2 (approximate)
+  FO4_delay ≈ 200ps × 0.8² ≈ 128ps
+  Clock_Period = 1000ps
+  Max_FO4 = 1000/128 ≈ 8 → High frequency tier
+```
 
 **If max NAND2 delays exceed 30**, ask the user whether pipelining is needed — the combinational path may be too long for reliable single-cycle operation.
 
@@ -210,42 +226,44 @@ When the spec is a CL model, the pipeline structure is often already embedded in
 1. **Trace `@update_ff` boundaries** — each `@update_ff` that stores an intermediate result creates a natural pipeline register. E.g. `s.stage1_result` written in one `@update_ff` and consumed in the next cycle = a pipeline boundary
 2. **Identify multi-cycle operations** — CL code that uses intermediate state variables to break a long computation across cycles (e.g. `s.partial_sum` computed in cycle N, used in cycle N+1) is already pipelined. Each cycle boundary = one pipeline stage
 3. **Identify cycle-counted delays** — CL code that uses counters or waits N cycles before producing output (e.g. `s.wait_count` decremented each cycle, result produced when 0) maps to N pipeline stages in RTL
-4. **Map method calls to inter-stage handshakes** — `CallerIfcCL` calls between CL components that take >1 cycle correspond to valid/ready handshake boundaries between pipeline stages
-5. **Validate** each identified stage's delay using Steps 4b–4e to confirm it meets the budget from Step 4a
+4. **Identify compute-then-delay patterns** — CL code that computes a result in one step then passes it through N `@update_ff` delay registers to match cycle timing. This is a **latency model**, not a true pipeline partition — the CL model captures correct cycle timing but does not partition the computation. The RTL designer must analyze the combinational delay and determine the actual pipeline partition using Steps 4b–4e
+5. **Map method calls to inter-stage handshakes** — `CallerIfcCL` calls between CL components that take >1 cycle correspond to valid/ready handshake boundaries between pipeline stages
+6. **Validate** each identified stage's delay using Steps 4b–4e to confirm it meets the budget from Step 4a
 
-**Example: CL pipeline pattern → RTL stages**
+**Example: True pipeline CL pattern → RTL stages**
 
 ```python
-# --- CL Model: 3-cycle operation with explicit pipeline ---
-class MultiplierCL(Component):
+# --- CL Model: 3-stage pipeline with per-stage computation ---
+class AddPipelineCL(Component):
     def construct(s):
-        s.cycle_count = 0
-        s.partial_result = 0
-        s.input_reg = 0
-        s.output_valid = False
+        # Per-stage registers (pipeline boundaries)
+        s.stage1_result = 0    # Written by stage 1, read by stage 2
+        s.stage2_result = 0    # Written by stage 2, read by stage 3
+        s.output_valid  = False
 
-        def start_method(a, b):
-            s.input_reg = a * b          # Stage 1: compute (simplified)
-            s.partial_result = a * b     # would be partial in real design
-            s.cycle_count = 2            # 2 more cycles to wait
-            s.output_valid = False
+        def start_method(a, b, c):
+            # Stage 1: first addition
+            s.stage1_result = a + b       # Partial computation
+            s.output_valid  = False
 
         s.start = CalleeIfcCL(method=start_method)
 
         @update_ff
-        def up_pipeline():
+        def up_stage2():
             if s.reset:
-                s.cycle_count = 0
-                s.output_valid = False
-            elif s.cycle_count > 0:
-                s.cycle_count -= 1       # Stage 2: wait
-                if s.cycle_count == 0:
-                    s.output_valid = True  # Stage 3: output ready
+                s.stage2_result = 0
+                s.output_valid  = False
+            else:
+                # Stage 2: second addition (reads stage1, writes stage2)
+                s.stage2_result = s.stage1_result + s.constant_c
+                # Stage 3: output (reads stage2)
+                s.output_valid  = True
 
-# The CL model has 3 implicit stages:
-# Stage 1: input latch + start of computation
-# Stage 2: pipeline delay (cycle_count > 0)
-# Stage 3: output valid
+# The CL model has 3 true pipeline stages:
+# Stage 1: input + first add (start_method)
+# Stage 2: second add (@update_ff reads stage1, writes stage2)
+# Stage 3: output valid (@update_ff reads stage2)
+# New inputs can be accepted every cycle → throughput = 1 result/cycle
 # → Map to 3 RTL pipeline stages with valid/ready handshake
 ```
 
@@ -421,7 +439,7 @@ class ProducerRTL(Component):
 
 | CL Construct | RTL Construct | Notes |
 |-------------|---------------|-------|
-| `@update_once` (interface logic) | `@update` (combinational) | `@update_once` may execute multiple times/cycle; `@update` runs to convergence |
+| `@update_once` (interface logic) | `@update` or `@update_once` | Use `@update` when convergence is needed (signal written by one block, read by another that also writes it). Use `@update_once` when no convergence is needed (simple combinational logic). If convergence cannot be determined, use `@update` for safety. |
 | `@update_ff` (state updates) | `@update_ff` (same) | Semantics preserved; only assignment operator changes |
 | Python `=` (all assignments) | `<<=` (sequential) or `@=` (combinational) | State targets use `<<=`, combinational outputs use `@=` |
 | `s.reset` in `@update_ff` | `s.reset` in `@update_ff` | Same — only `@update_ff` can read `s.reset` |
