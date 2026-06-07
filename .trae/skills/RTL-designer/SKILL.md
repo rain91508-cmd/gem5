@@ -105,6 +105,7 @@ Delays depend on **operand width** and **implementation choice**. Use NAND2 gate
 | **MUX 2:1** | 2 | 2 | 2 NAND levels |
 | **MUX N:1** | 2·log₂N | 2·log₂N | Tree of 2:1 MUXes |
 | **Bitwise AND/OR/XOR** | 1 | 1 | Single gate level; width affects area, not delay |
+| **Reductive AND/OR/XOR** | log₂N | log₂N | N-bit to 1-bit reduction tree (e.g. detect any/all bits set) |
 
 **Implementation choice affects delay estimation, not RTL code.** The synthesis tool selects the actual implementation. Our estimates determine whether a path is critical and needs pipelining.
 
@@ -140,9 +141,9 @@ SRAM delay is **depth-dependent** — the address decoder, word-line driver, sen
 
 | RAM Size | Approx. NAND2 Delay | Notes |
 |----------|:--------------------:|-------|
-| Small (≤32 entries, register file) | 1–2 | Direct decode, no sense amp needed |
-| Medium (32–256 entries) | 3–5 | Address decoder + sense amp + column MUX |
-| Large (256+ entries) | 5–10+ | Multi-level decode, longer bit-lines |
+| Small (≤32 entries, register file) | ~5 | Direct decode, small bit-lines |
+| Medium (32–256 entries) | ~8 | Address decoder + sense amp + column MUX |
+| Large (256+ entries) | ~log₂N | Multi-level decode, longer bit-lines; N = number of entries |
 
 **If RAM delay exceeds the stage budget**, choose one of:
 
