@@ -1,9 +1,9 @@
 ---
-name: HDL-designer
+name: RTL-designer
 description: Use when designing RTL microarchitecture, pipelined datapaths, FSMs, hazard resolution, or buffering strategies for digital hardware. Applies to ASIC/FPGA design tasks requiring systematic decomposition from spec to verified RTL. Also use when converting a PyMTL3 CL model (executable spec) to RTL.
 ---
 
-# HDL Designer
+# RTL Designer
 
 ## Overview
 
@@ -51,7 +51,7 @@ Assign each control function to an FSM and each data computation to pipeline sta
 
 ### 4. Pipeline Derivation
 
-Given the target clock period, derive pipeline stages through critical path analysis and stage splitting.
+Given the target NAND2 gate delay budget, derive pipeline stages through critical path analysis and stage splitting.
 
 #### 4a. Set Delay Budget
 
