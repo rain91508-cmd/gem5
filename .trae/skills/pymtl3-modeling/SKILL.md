@@ -39,24 +39,56 @@ class MyComp(Component):
 | Buffer操作/计数器/FSM | @update_ff | 状态更新,时钟触发 |
 | reset处理 | @update_ff | 同步复位 |
 
-**关键区别**:
-- @update_once: 纯组合逻辑,一个周期内可能执行多次,仿真速度比 @update 快 2-5 倍
-- @update_ff: 时序逻辑,每个时钟周期执行一次,管理状态
+### 周期(Cycle)与 Tick
 
-**@update_ff 执行语义**: `@update_ff` 在时钟上升沿把计算结果写入寄存器,新值要到**下个周期**才能被读到。它不是阻塞式的——状态更新和组合计算分两个阶段:
+**周期(Cycle)** 是硬件时钟的基本时间单位。一个周期内,信号经历两个阶段:
 
 ```
 Cycle N:
-  1. 时钟上升沿: @update_ff 把 Cycle N-1 的计算结果写入寄存器
-  2. 组合逻辑阶段: @update 读取更新后的状态,计算下一周期的值
-  3. 采样输入: 外部输入信号在本周期保持稳定
-
-Cycle N+1:
-  1. 时钟上升沿: @update_ff 把 Cycle N 的计算结果写入寄存器
-  ...
+  ├─ 组合逻辑阶段: 输入信号 + 当前寄存器值 → 计算下一状态
+  └─ 时钟上升沿: 将计算结果写入寄存器,成为下一周期的初始状态
 ```
 
-**重要**: 同一个周期内,多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 模型的 `@update_ff` 分多个 phase(后一个 phase 要读前一个 phase 改过的状态),转成 RTL 时必须合并成一个 `@update`,用组合逻辑链实现。
+**`sim_tick()`** 推进仿真一个周期。调用一次 `sim_tick()`,周期计数器 +1,所有寄存器更新一次。
+
+**PyMTL3 仿真执行顺序**(每个 `sim_tick()` 内部):
+
+```
+1. 评估 @update_once 块 (CL 接口逻辑)
+2. 评估 @update 块 (RTL 组合逻辑)
+3. 重复步骤 2 直到组合逻辑收敛(信号稳定)
+4. 时钟上升沿: 执行 @update_ff 块 (写入寄存器),周期计数 +1
+```
+
+### 三种装饰器的区别
+
+| 特性 | `@update` | `@update_ff` | `@update_once` |
+|------|-----------|--------------|----------------|
+| 触发时机 | 组合逻辑,信号变化时执行 | 时钟上升沿,每周期一次 | 信号变化时执行,收敛后停止 |
+| 执行次数 | 多次,直到收敛 | 每周期一次 | 每周期一次 |
+| 赋值符号 | `@=` | `<<=` | `=` |
+| 可读 `s.reset` | 否 | 是 | 否 |
+| 写入何时可见 | 本 tick 内 | **下 tick** | 本 tick 内 |
+| 用途 | RTL 组合逻辑 | 状态寄存器 | CL 接口逻辑 |
+
+**核心区别**: `@update`/`@update_once` 计算的是**本周期**的组合输出;`@update_ff` 的 `<<=` 在**下周期**才生效。
+
+**示例**: CL 模型用 `@update_once` 缓冲请求,`@update_ff` 在同一 tick 的时钟沿处理
+
+```python
+@update_once
+def up_interface():
+    if s.recv.rdy():
+        s.pending_val = True          # 本 tick 内 @update_ff 可见
+
+@update_ff
+def up_state():
+    if s.pending_val:
+        s.reg <<= s.recv_msg          # 下 tick 生效
+        s.pending_val = False
+```
+
+**重要**: 多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 的 `@update_ff` 分多个 phase(后一个读前一个的状态),RTL 中必须合并成 `@update` 组合链。
 
 ---
 
