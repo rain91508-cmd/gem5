@@ -25,7 +25,9 @@ class FtqHeadEntry:
     )
     start_pc: int = 0  # Start PC of the basic block, PCStateWidth=64
     end_pc: int = 0  # End PC of the basic block, PCStateWidth=64
-    pred_target: int = 0  # Predicted target PC (valid when is_branch=1)
+    pred_target: int = (
+        0  # Predicted target PC (valid when is_branch=1), PCStateWidth=64
+    )
     is_branch: bool = False  # Basic block ends with a branch (BTB hit)
     branch_taken: bool = False  # Branch predicted taken
     bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8
@@ -72,7 +74,9 @@ class FtqToFetchReq:
         None  # Head entry data (valid when ftq_head_valid=1)
     )
     ftq_head_ready: bool = False  # isHeadReady: status != Invalid && count > 0
-    ftq_entry_count: int = 0  # Number of valid entries for the thread
+    ftq_entry_count: int = (
+        0  # Number of valid entries for the thread, log2(FTQSize+1) bits
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

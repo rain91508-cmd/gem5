@@ -49,12 +49,12 @@ class TestConstructionAndReset:
         """After construction: empty, not full, ready, not locked."""
         ftq = make_ftq()
         assert ftq.size(0) == 0
-        assert ftq.is_full(0) is False
+        assert ftq.is_full() is False
         assert ftq.is_ready(0) is True
         assert ftq.is_locked(0) is False
         assert ftq.is_head_ready(0) is False
         assert ftq.get_count() == 0
-        assert ftq.num_free_entries(0) == 8
+        assert ftq.num_free_entries() == 8
         assert ftq.get_status(0) == FTQCL.VALID
 
     def test_reset_clears_all(self):
@@ -66,6 +66,7 @@ class TestConstructionAndReset:
         assert ftq.get_count() == 1
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.size(0) == 0
         assert ftq.get_count() == 0
 
@@ -78,6 +79,7 @@ class TestConstructionAndReset:
         tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.get_status(0) == FTQCL.VALID
         assert ftq.is_locked(0) is False
         assert ftq.is_ready(0) is True
@@ -132,7 +134,7 @@ class TestInsertOperations:
         tick_ftq(ftq)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         tick_ftq(ftq)
-        assert ftq.is_full(0) is True
+        assert ftq.is_full() is True
 
         # Insert returns True (buffers the request), but _process_update_ff
         # will reject it because the queue is full
@@ -198,11 +200,11 @@ class TestInsertOperations:
         ftq = make_ftq(ftq_entries=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.is_full(0) is False
+        assert ftq.is_full() is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.is_full(0) is True
+        assert ftq.is_full() is True
 
     def test_insert_locked_accepted(self):
         """Insert when FTQ is LOCKED is accepted (LOCKED != INVALID).
@@ -465,6 +467,7 @@ class TestPopHeadOperations:
 
         # Reset and test Case 2: Locked
         ftq.reset_state(0)
+        tick_ftq(ftq)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_ftq(ftq)
         ftq.lock(0)
@@ -914,7 +917,7 @@ class TestLockUnlockOperations:
         assert ftq.is_locked(0) is True
 
         # unlock is a no-op per spec
-        ftq.unlock(0)
+        ftq.unlock()
         # Status should remain LOCKED (unlock does nothing)
         assert ftq.is_locked(0) is True
         assert ftq.get_status(0) == FTQCL.LOCKED
@@ -922,7 +925,7 @@ class TestLockUnlockOperations:
     def test_unlock_not_locked_noop(self):
         """Unlock when not locked is a no-op."""
         ftq = make_ftq()
-        ftq.unlock(0)
+        ftq.unlock()
         assert ftq.get_status(0) == FTQCL.VALID
         assert ftq.is_locked(0) is False
 
@@ -979,6 +982,7 @@ class TestResetStateOperations:
             tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.size(0) == 0
         assert ftq.get_count() == 0
 
@@ -991,6 +995,7 @@ class TestResetStateOperations:
         tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.get_status(0) == FTQCL.VALID
         assert ftq.is_ready(0) is True
 
@@ -1003,6 +1008,7 @@ class TestResetStateOperations:
         tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.is_locked(0) is False
         assert ftq.get_status(0) == FTQCL.VALID
 
@@ -1015,6 +1021,7 @@ class TestResetStateOperations:
         tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.size(0) == 0
         assert ftq.size(1) == 1
 
@@ -1030,15 +1037,15 @@ class TestStatusQueries:
     def test_is_full(self):
         """is_full reflects global buffer capacity."""
         ftq = make_ftq(ftq_entries=2)
-        assert ftq.is_full(0) is False
+        assert ftq.is_full() is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.is_full(0) is False
+        assert ftq.is_full() is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.is_full(0) is True
+        assert ftq.is_full() is True
 
     def test_is_ready(self):
         """is_ready returns True when status != INVALID."""
@@ -1053,6 +1060,7 @@ class TestStatusQueries:
         assert ftq.is_ready(0) is False
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.is_ready(0) is True
 
     def test_is_locked(self):
@@ -1066,6 +1074,7 @@ class TestStatusQueries:
 
         # unlock is a no-op, so we use reset_state
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.is_locked(0) is False
 
     def test_is_head_ready(self):
@@ -1084,15 +1093,15 @@ class TestStatusQueries:
     def test_num_free_entries(self):
         """num_free_entries returns correct count."""
         ftq = make_ftq(ftq_entries=4)
-        assert ftq.num_free_entries(0) == 4
+        assert ftq.num_free_entries() == 4
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.num_free_entries(0) == 3
+        assert ftq.num_free_entries() == 3
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_ftq(ftq)
-        assert ftq.num_free_entries(0) == 2
+        assert ftq.num_free_entries() == 2
 
     def test_size(self):
         """size returns per-thread entry count."""
@@ -1509,8 +1518,8 @@ class TestSMTMultiThread:
         tick_ftq(ftq)
 
         # Buffer is full globally
-        assert ftq.is_full(0) is True
-        assert ftq.is_full(1) is True
+        assert ftq.is_full() is True
+        assert ftq.is_full() is True
 
     def test_insert_rejected_when_invalid(self):
         """Insert is rejected when FTQ status is INVALID for that tid."""
@@ -1539,6 +1548,7 @@ class TestSMTMultiThread:
         tick_ftq(ftq)
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.size(0) == 0
         assert ftq.size(1) == 1
 
@@ -1605,6 +1615,7 @@ class TestRecoveryTiming:
         assert ftq.get_status(0) == FTQCL.INVALID
 
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.get_status(0) == FTQCL.VALID
         assert ftq.size(0) == 0
         # Can accept new inserts
@@ -1646,6 +1657,7 @@ class TestRecoveryTiming:
 
         # Recovery via reset_state
         ftq.reset_state(0)
+        tick_ftq(ftq)
         assert ftq.get_status(0) == FTQCL.VALID
 
 
@@ -1801,7 +1813,7 @@ class TestEdgeCases:
         tick_ftq(ftq)
 
         assert ftq.size(0) == 1
-        assert ftq.is_full(0) is True
+        assert ftq.is_full() is True
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
@@ -1819,9 +1831,9 @@ class TestEdgeCases:
 
     def test_wrap_around(self):
         """Circular buffer wraps around correctly."""
-        ftq = make_ftq(ftq_entries=3)
+        ftq = make_ftq(ftq_entries=4)
         # Fill the buffer
-        for i in range(3):
+        for i in range(4):
             ftq.insert(
                 0,
                 make_ftq_insert_req(
@@ -1837,7 +1849,7 @@ class TestEdgeCases:
         ftq.for_all_backward(0, clear_history)
 
         # Pop all entries
-        for _ in range(3):
+        for _ in range(4):
             ftq.pop_head(make_pop_head_req(tid=0))
             tick_ftq(ftq)
 
@@ -1909,6 +1921,7 @@ class TestEdgeCases:
 
         # Clear bpu_history via backward iteration
         ftq.reset_state(0)
+        tick_ftq(ftq)
         ftq.insert(
             0,
             make_ftq_insert_req(

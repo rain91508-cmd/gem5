@@ -21,7 +21,7 @@ class ReadHeadReq:
     Spec reference: Section 3.2 ftq_head_entry access.
     """
 
-    tid: int = 0  # Thread ID to read head from
+    tid: int = 0  # Thread ID, MaxThreadBits (4 bits max)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"tid": self.tid}
@@ -124,7 +124,9 @@ class ReadHeadResp:
         None  # Head entry data (valid when head_valid=1)
     )
     head_ready: bool = False  # isHeadReady: status != Invalid && count > 0
-    entry_count: int = 0  # Number of valid entries for the thread
+    entry_count: int = (
+        0  # Number of valid entries for the thread, log2(FTQSize+1) bits
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

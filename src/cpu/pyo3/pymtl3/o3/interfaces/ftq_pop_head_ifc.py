@@ -20,7 +20,7 @@ class PopHeadReq:
     Spec reference: Section 3.4 pop_head_req signals.
     """
 
-    tid: int = 0  # Thread ID to pop from
+    tid: int = 0  # Thread ID, MaxThreadBits (4 bits max)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"tid": self.tid}
@@ -39,9 +39,9 @@ class PopHeadResp:
 
     valid: bool = False  # Pop operation completed this cycle
     success: bool = False  # Pop succeeded (true) or failed (false)
-    fail_reason: int = 0  # 0: bpu_history_valid still set (Case 1)
-    # 1: FTQ in Locked state (Case 2)
-    # 2-3: reserved
+    fail_reason: int = (
+        0  # 0=bpu_history_valid(Case1), 1=LOCKED(Case2), 2-3=reserved (2 bits)
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

@@ -29,14 +29,14 @@ class BacToFtqReq:
     """BAC → FTQ request (Section 3.1.1)"""
 
     ftq_entry_valid: bool = False
-    ftq_seqnum: int = 0
-    ftq_tid: int = 0
-    ftq_start_pc: int = 0
-    ftq_end_pc: int = 0
-    ftq_pred_target: int = 0
+    ftq_seqnum: int = 0  # FTSeqNumWidth=16
+    ftq_tid: int = 0  # MaxThreadBits (4 bits max)
+    ftq_start_pc: int = 0  # AddrWidth=64
+    ftq_end_pc: int = 0  # AddrWidth=64
+    ftq_pred_target: int = 0  # AddrWidth=64
     ftq_is_branch: bool = False
     ftq_branch_taken: bool = False
-    ftq_bpred_hist: int = 0
+    ftq_bpred_hist: int = 0  # HistPtrWidth=8
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -73,7 +73,7 @@ class BacToFtqResp:
     ftq_full: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
-    ftq_entry_count: int = 0
+    ftq_entry_count: int = 0  # log2(FTQSize+1) bits
 
     def to_dict(self) -> Dict[str, Any]:
         return {
