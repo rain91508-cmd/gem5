@@ -1,0 +1,144 @@
+# CL Modeling Checklist
+
+Use this checklist before declaring a CL model complete and ready for RTL conversion. Each item must pass before proceeding.
+
+---
+
+## 1. State Update Discipline
+
+- [ ] **Each state variable is updated in exactly one `@update_ff` block**
+  - Different state variables can be in different `@update_ff` blocks
+  - The same state variable must not be updated in multiple `@update_ff` or `@update` blocks
+  - No state mutation outside `@update_ff` (e.g., in methods called by other components)
+  - If a method needs to modify state, buffer it through a pending variable (modeled as a wire) and process in `@update_ff`
+
+- [ ] **No multi-phase dependencies within `@update_ff`**
+  - Phase 2 cannot read state modified by Phase 1 in the same cycle
+  - If needed, restructure to combinational chaining in `@update` or use explicit FSM
+
+- [ ] **Temporary variables are set to `None`/`0` after consumption**
+  - Variables that don't persist across cycles should be modeled as wires, not state
+
+## 2. Algorithmic Complexity
+
+- [ ] **No O(N) operations on the common-case path**
+  - Every pop/insert/push should be O(1)
+  - Full-array scans, compaction, repacking on every transaction should be flagged to user
+  - Exception: if the CL file contains a comment explicitly confirming the parallel scan is desired (e.g., `# Parallel scan: OK for small N`), accept it
+
+- [ ] **Iteration is bounded and explicit**
+  - All loops use `for i in range(N)` with compile-time constant N
+  - No `while` loops with variable termination
+  - No recursive algorithms
+
+- [ ] **Iteration order is intentional**
+  - If iterating tail→head (youngest→oldest), document why
+  - If order doesn't matter, state explicitly
+
+## 3. Data Structures
+
+- [ ] **Fixed-size arrays only**
+  - No dynamically growing/shrinking Python lists or dicts
+  - Pre-allocate to maximum size; use valid flags for occupancy
+
+- [ ] **Array sizes are power of 2 where used with modulo indexing**
+  - `% N` requires hardware divider if N is not power of 2
+  - Before assuming N should be power of 2, check code comments or ask user for confirmation
+  - Alternative: use comparator-based wrap (`if idx == N-1: idx = 0 else: idx += 1`)
+
+- [ ] **Signal-indexed array access is intentional**
+  - `array[signal]` where index is a runtime value is handled by RTL conversion (MUX tree or SRAM)
+  - No action needed in CL; RTL designer will choose appropriate implementation
+
+## 4. Interfaces
+
+- [ ] **Cross-component calls use `CalleeIfcCL`/`CallerIfcCL`**
+  - No direct method calls between components
+  - All interfaces have proper `rdy()` methods
+
+- [ ] **Callback or function pointer patterns are intentional**
+  - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface
+  - No action needed in CL unless the callback is used across component boundaries
+
+- [ ] **Handshake-only interfaces (`Type=None`) are truly data-less**
+  - If data is passed implicitly, make it explicit in the interface type
+
+## 5. Data Types
+
+- [ ] **All message types use `@dataclass` or `__slots__`**
+  - No plain dicts or tuples passed across interfaces
+  - Optional fields use explicit `Optional[T]` with `None` default
+
+- [ ] **Bit widths are explicit or derivable**
+  - Every `int` field should have a documented range
+  - Every `bool` is a single bit
+  - Enums have explicit integer values
+
+## 6. Reset and Initialization
+
+- [ ] **All state has explicit reset value**
+  - Every variable in `@update_ff` is assigned in the `if s.reset:` branch
+  - No implicit Python defaults (e.g., `s.count = 0` is explicit; `[]` is not)
+
+- [ ] **Reset behavior matches hardware semantics**
+  - Synchronous reset only (PyMTL3 `@update_ff` reset)
+  - No asynchronous reset assumptions
+
+## 7. Timing and Cycle Accuracy
+
+- [ ] **CL cycle timing matches intended RTL timing**
+  - `@update_ff` boundaries are intentional pipeline stages
+  - One-cycle delays (SRAM bubbles) are explicitly modeled
+  - No hidden combinational paths that will become multi-cycle in RTL
+
+- [ ] **Simultaneous operations are well-defined**
+  - If two methods can be called in the same cycle, define their interaction
+  - Priority order is explicit (e.g., squash > pop > insert)
+
+## 8. Dead Code and Redundancy
+
+- [ ] **All interfaces are used**
+  - No unused `CallerIfcCL` or `CalleeIfcCL` ports
+  - If an interface exists for future use, document it
+
+- [ ] **All method parameters are used**
+  - Unused parameters (e.g., `tid` in `is_full(tid)`) are removed
+
+- [ ] **All state fields are modified after initialization**
+  - Fields that are never modified after reset can be constants, not state
+
+## 9. Documentation
+
+- [ ] **Module has header comment with:**
+  - Purpose and responsibility
+  - Interface contract (what each method does, rdy conditions)
+  - State invariants
+
+- [ ] **Complex algorithms have inline comments**
+  - Why, not just what
+  - References to spec sections
+
+---
+
+## Sign-off
+
+Before declaring CL model complete:
+
+1. Run `pytest` — all tests pass
+2. Run with `linetrace=True` — waveforms match expected behavior
+3. Review this checklist — all items checked
+4. **Trigger RTL-designer skill for conversion review**
+
+---
+
+## Common Violations Summary
+
+| Violation | CL Pattern | Why It Fails RTL |
+|-----------|-----------|------------------|
+| Immediate state mutation | `def method(): s.state = x` outside `@update_ff` | State updates must be in single `@update_ff` |
+| O(N) common-case | Compaction/scan on every pop | Flag to user; may need CL restructuring |
+| Unbounded loop | `while` with variable termination | Not synthesizable |
+| Signal-indexed array | `array[signal]` | RTL conversion handles via MUX or SRAM |
+| Non-power-of-2 buffer | `% N` where N not power of 2 | Flag to user; confirm intent or use comparator wrap |
+| Callback pattern | `for_all(tid, func)` | RTL conversion inlines or adds iterator |
+| Dynamic allocation | `list.append()` / `dict[key] = val` | No dynamic memory in hardware |

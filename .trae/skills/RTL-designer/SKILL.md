@@ -547,6 +547,30 @@ def up_next_state():
     s.next_status   @= apply_control(s.next_head_valid, s.current_state)
 ```
 
+### CL Modeling Violations (Must Fix Before RTL Conversion)
+
+The following patterns are legal in CL but must be resolved **before** RTL conversion. Do not silently implement expensive hardware — flag to the user and ask for CL model fixes.
+
+| Violation | Why It's a Problem | Fix in CL |
+|-----------|-------------------|-----------|
+| **Expensive O(N) operation on common-case path** | Any linear scan, compaction, or repacking that runs on every transaction (e.g., every pop, every insert) creates a large combinational path or requires multi-cycle FSM | Restructure algorithm to O(1) per operation: use lazy advancement, linked lists, or accept gaps |
+| **Synchronous iteration over N elements** | `for_all_backward(tid, func)` blocks until all entries processed → models parallel scan; expensive for large N | Convert to explicit parallel scan (if N≤16) or explicit sequential iterator FSM (if N>16) |
+| **Immediate state mutation outside `@update_ff`** | Methods that directly modify instance variables violate single-cycle update semantics | Buffer through pending registers; all state updates in one `@update_ff` |
+| **Dynamic memory allocation** | Python lists/dicts that grow/shrink have no hardware equivalent | Pre-allocate fixed-size arrays; use valid flags to track occupancy |
+| **Unbounded loops** | `while` loops with variable termination are not synthesizable | Convert to `for i in range(N)` with fixed N |
+| **Recursive algorithms** | No hardware equivalent for recursion | Convert to iterative with explicit stack (if depth bounded) or restructure algorithm |
+| **Callback / function pointers** | `for_all_entries(tid, func)` passes a function as parameter — no hardware equivalent | Inline per-caller or add explicit iterator interface |
+| **Signal-indexed array access** | `array[signal]` where index is a runtime signal value is not directly synthesizable in PyMTL3 `@update` | Use MUX tree for small arrays; SRAM with address port for large arrays |
+| **Non-power-of-2 circular buffer sizes** | `% N` requires hardware divider if not power of 2 | Use power-of-2 sizes (wrap via bitwise AND) or replace with comparator-based wrap |
+
+**Rule:** If a CL pattern appears on the common-case path and is expensive in hardware, **flag it as a violation and ask the user to fix the CL model first**. RTL conversion should faithfully convert CL, not redesign algorithms.
+
+**Examples of expensive common-case operations:**
+- Circular buffer compaction/defragmentation on every pop
+- Full array scan to find minimum/maximum on every cycle
+- Dynamic priority reordering on every request
+- String/pattern matching with variable-length inputs
+
 ### Immediate State Mutation
 
 CL models may mutate sequential state **outside** `@update_ff` — e.g., a method that directly modifies instance variables without buffering. This violates the rule that **all sequential state updates must be in a single `@update_ff` method**.
@@ -585,9 +609,36 @@ def up_seq():
 | `list[T]` (large, >8) | SRAM with address-decoded access | See List→RAM section below |
 | `dict[K,V]` (small) | CAM (Content-Addressable Memory) | Associative lookup; area-expensive |
 | `dict[K,V]` (large) | Hash table + SRAM | Hash key → SRAM address; handle collisions |
-| `None` / optional | `Bits1` valid flag + data `BitsN` | Separate valid signal alongside data |
-| Python `@dataclass` or `__slots__` class | `@bitstruct` | Field-by-field mapping to Bits. Both `@dataclass` and `__slots__` classes map identically. **Separate valid/enable flags out of the BitStruct** if stored in RAM and accessed every cycle — this saves SRAM width and enables parallel checking without reading the full entry. |
+| `None` / optional | `Bits1` valid flag + data `BitsN` | Separate valid signal alongside data. See None-to-Valid pattern below. |
+| Python `@dataclass` or `__slots__` class | `@bitstruct` | Field-by-field mapping to Bits. Both `@dataclass` and `__slots__` classes map identically. **Separate valid/enable flags out of the BitStruct** if stored in RAM and accessed every cycle — this saves SRAM width and enables parallel checking without reading the full entry. **Splitting a CL dataclass into multiple RTL bitstructs is allowed for hardware optimization** (e.g., tag vs data splitting), provided interface behavior is preserved. |
 | Python `Enum` | `BitsN` with named constants | Encode as integer constants |
+
+#### None-to-Valid Pattern
+
+CL models use `None` as a sentinel for "no data." In RTL, this becomes a `valid` flag plus a data wire.
+
+```python
+# --- CL Model ---
+s._pending_insert = None          # No pending insert
+s._pending_insert = FTQInsertReq(...)  # Pending insert exists
+# ... later in same @update_ff ...
+s._pending_insert = None          # Cleared after consumption → TEMPORARY
+
+# --- RTL Model ---
+s.pending_insert_val  = Wire(Bits1)           # valid flag (wire)
+s.pending_insert_msg  = Wire(FTQInsertReqBits)  # data (wire)
+
+# In @update: drive combinationally from inputs
+@update
+def up_pending():
+    s.pending_insert_val @= s.bac_to_ftq_val | s.insert_val
+    if s.bac_to_ftq_val:
+        s.pending_insert_msg @= s.bac_to_ftq_msg
+    elif s.insert_val:
+        s.pending_insert_msg @= s.insert_msg
+```
+
+**Key rule:** If a CL variable is set to `None` after being consumed in `@update_ff`, it maps to a **wire** (`@update` with `@=`), not a register (`@update_ff` with `<<=`). It is temporary state that does not persist across cycles. See Wire vs Register Inference below.
 
 ### List → RAM Conversion
 
@@ -693,19 +744,26 @@ def up_tid_count():
     s.tid_count @= cnt
 ```
 
-### Compaction / Defragmentation
+### Expensive Common-Case Operations
 
-CL models may compact a circular buffer after removing entries — collecting valid entries and repacking them contiguously. In hardware, compaction is a multi-step operation that cannot be atomic.
+Any operation that is O(N) or requires global state repacking on the common-case path is expensive in hardware. Examples include circular buffer compaction, full-array scans, and dynamic reordering.
 
-**Design principle:** Optimize for the common case, not the rare event. Compaction is typically triggered by error/recovery paths (squash, invalidate) — rare events that don't warrant complex hardware.
+**Design principle:** Optimize for the common case, not the rare event.
+
+**Critical distinction:** Expensive operations on **rare events** (error/recovery) can be eliminated or handled with multi-cycle FSMs. Expensive operations on **common-case paths** (every transaction) are a **CL modeling violation** — flag to user and ask for CL model restructuring.
 
 **Decision Table:**
 
 | Condition | Strategy | Notes |
 |-----------|----------|-------|
-| Rare event (error/recovery) | **Eliminate compaction** — mark entries invalid, skip via tag filter | Simplest; invalid entries are just skipped by the parallel comparator tree. Head/tail pointers may wrap around gaps. |
-| Must maintain contiguous buffer | **Multi-cycle compact FSM** — state machine takes N cycles to compact; stall FTQ during compaction | Adds stall cycles; only use if contiguity is a hard requirement |
-| Small buffer (≤8 entries) | **Single-cycle parallel compaction** — priority encoder + barrel shifter | Complex logic, doesn't scale; confirm with user |
+| Rare event (error/recovery) | **Eliminate or defer** — mark entries invalid, skip via filter, or handle asynchronously | Simplest; invalid entries are skipped by parallel comparator tree |
+| Common-case path (every transaction) | **Flag as CL modeling violation** — ask user to restructure CL | Do not implement expensive O(N) logic in RTL. Fix the algorithm in CL first. |
+| Must maintain invariant | **Multi-cycle FSM** — state machine takes N cycles; stall during operation | Adds stall cycles; only use if invariant is a hard requirement |
+| Small N (≤8) | **Single-cycle parallel logic** — priority encoder + shifter | Complex logic, doesn't scale; confirm with user |
+
+**Example — Circular buffer compaction/defragmentation:**
+
+CL models may compact a circular buffer after removing entries — collecting valid entries and repacking them contiguously. In hardware, compaction is a multi-step operation that cannot be atomic.
 
 If compaction is eliminated, the head pointer advances past invalid entries using the parallel comparator tree (find-next-valid logic). This may cause the circular buffer to wrap around gaps, but the tag filter handles this transparently.
 
@@ -728,7 +786,10 @@ if s.sram_read_pending[tid]:
     s.head_valid[tid] <<= Bits1(1)
 ```
 
-**Design choice:** Even if the current storage is a register file (combinational reads, no latency), preserve the SRAM read bubble pattern for scalability — if the buffer grows beyond register file size, the bubble is already in place. If the designer confirms the buffer will always be a register file, the bubble can be eliminated.
+**Design choice:**
+- If storage is a **register file** (combinational reads, no latency): preserve the bubble **only if CL cycle accuracy is required**. If the designer confirms cycle accuracy with CL is not needed, eliminate the artificial bubble.
+- If storage is **SRAM** (has real 1-cycle read latency): **eliminate the artificial bubble** — the real SRAM already provides the latency. Do not double-bubble.
+- If the buffer may grow from register file to SRAM in the future: preserve the bubble now to avoid redesign later.
 
 ### Dict → Hardware Conversion
 
@@ -894,6 +955,16 @@ CL models may use callback functions or function pointers (e.g., `for_all_entrie
 | Multiple callers with different callbacks | **Iterator interface** — provide start/next/done handshake; caller reads one entry per cycle | General-purpose but multi-cycle; adds latency |
 | No RTL caller needs the iteration | **Remove entirely** — if the iteration is only used in CL for testing/debugging, don't implement it in RTL | Reduces hardware complexity |
 
+**Synchronous iteration decision tree:**
+
+When CL iterates over N elements in a single cycle (e.g., `for_all_backward`), this models either a **parallel scan** or a **sequential loop**. Determine which:
+
+1. **If N ≤ 16 and the loop body is simple comparison/MUX** → Implement as parallel comparator tree. Flag to user: "This generates O(N) comparators."
+2. **If N > 16 or loop body is complex** → Flag as CL modeling violation. Ask user to convert to:
+   - Explicit parallel scan (if one-cycle is required)
+   - Explicit sequential iterator FSM (if multi-cycle is acceptable)
+3. **If iteration order matters** (e.g., tail→head) → Preserve order in RTL. For parallel scan, add priority encoding. For sequential FSM, decrement counter.
+
 **Example:**
 
 ```python
@@ -1008,6 +1079,95 @@ Or use the convenience script:
 ```bash
 python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3
 ```
+
+## Software vs Hardware Optimization Differences
+
+Patterns that save computation in software often do **not** save hardware area:
+
+| Software Pattern | Hardware Reality |
+|-----------------|------------------|
+| Early termination (`break` from loop) | All parallel comparators still exist; early exit is just a control signal gating the result |
+| Unrolled `for` loops | All iterations exist as parallel hardware; unrolling increases area |
+| Conditional execution (`if` inside loop) | Becomes MUXes, not skipped execution; all paths are evaluated, result is selected |
+| Dynamic array indexing (`arr[i]` where `i` is signal) | Requires MUX tree or SRAM; cannot directly index register array with signal in PyMTL3 `@update` |
+| Recursive function calls | No hardware equivalent; must unroll to fixed-depth iteration or use explicit stack |
+
+**Rule:** In parallel hardware, area is determined by the **worst-case path**, not the average case. Optimize for reducing the number of parallel elements, not for early exit.
+
+## Wire vs Register Inference
+
+CL variables map to RTL wires or registers based on their lifecycle:
+
+| CL Pattern | RTL Mapping | Reason |
+|-----------|-------------|--------|
+| Variable set in `@update_ff`, read next cycle | **Register** (`@update_ff` with `<<=`) | Value must persist across cycles |
+| Variable set to `None`/`0` after consumption in `@update_ff` | **Wire** (`@update` with `@=`) | Temporary value, does not persist |
+| Variable used only within one `@update_once` block | **Wire** or **combinational output** | No state retention needed |
+| Variable read by combinational interface methods | **Register** if updated in `@update_ff`; **Wire** if computed combinationally | Depends on update timing |
+
+**Example:**
+```python
+# --- CL Model ---
+s._pending_pop = req        # Set when pop arrives
+# ... later in same @update_ff ...
+s._pending_pop = None       # Cleared after consumption → WIRE in RTL
+
+# --- RTL Model ---
+s.pending_pop_val @= s.pop_head_val   # Wire, not register
+```
+
+## Simultaneous Operations
+
+In RTL, combinational responses are computed from **current register state only**. Simultaneous incoming operations do **not** affect each other's responses in the same cycle. This matches CL deferred-commit semantics (`@update_ff`).
+
+**Exception:** If the CL model has inter-phase dependencies within a single `@update_ff` block (Phase 2 reads state modified by Phase 1), the RTL must replicate that dependency structure through combinational chaining in `@update`.
+
+## Single Next-State Block Rule
+
+**All state updates must be in a single `@update_ff` block.** If a CL helper modifies state and is called from N places, the RTL must inline the helper's logic N times into the single next-state `@update` block, with each instance using the appropriate state snapshot (current state or next-state from a prior phase).
+
+## Signal-Indexed Array Access
+
+PyMTL3 does not support dynamic array indexing with signal values in `@update` blocks:
+
+```python
+# WRONG — not synthesizable
+tid = s.some_input
+s.out @= s.ftq_status[tid]   # tid is a signal, not a constant
+
+# CORRECT — MUX tree for small arrays
+for t in range(max_threads):
+    if tid == mk_bits(tid_bits)(t):
+        s.out @= s.ftq_status[t]
+
+# CORRECT — SRAM for large arrays
+s.rd_addr @= tid
+s.out @= s.mem[s.rd_addr]
+```
+
+**Threshold:** Parallel comparison (MUX tree) is acceptable for up to 16 elements. Above 16, use SRAM or flag as CL modeling violation.
+
+## Internal State Optimization
+
+Internal state that is **not observable through any interface** may be optimized, merged, or eliminated during RTL conversion, provided the cycle-accurate behavior of all interfaces is preserved.
+
+**Examples:**
+- Remove `head_seqnum` register if seqnum can be derived from insert request directly
+- Merge redundant pending registers if they serve the same purpose
+- Eliminate fields that are never modified after initialization (e.g., `bpu_history_valid` if always True)
+
+## Grilling Checklist
+
+Before declaring RTL conversion complete, verify:
+
+1. [ ] **Field usage:** Is each state field modified after initialization? If not, can it be optimized away?
+2. [ ] **Interface usage:** Is each defined interface actually called/connected? If not, flag as potentially dead.
+3. [ ] **Parameter usage:** Is each method parameter used in the logic? If not, remove from RTL.
+4. [ ] **Common-case path:** Are there expensive operations (compaction, parallel scan) on the common-case path? If yes, flag as CL modeling violation.
+5. [ ] **Wire vs register:** Are temporary variables (set to None after use) implemented as wires, not registers?
+6. [ ] **Signal indexing:** Are all array accesses indexed by constants or loop variables? If signal-indexed, use MUX tree or SRAM.
+7. [ ] **Power-of-2 sizes:** Are circular buffer sizes power of 2? If not, flag divider cost.
+8. [ ] **Double-bubble:** If using SRAM read bubble, is there also real SRAM latency? Don't double-bubble.
 
 ## Common Mistakes
 

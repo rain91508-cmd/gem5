@@ -40,8 +40,23 @@ class MyComp(Component):
 | reset处理 | @update_ff | 同步复位 |
 
 **关键区别**:
-- @update_once: 信号触发,可能多次执行/周期,用于组合逻辑,比@update快2-5x
-- @update_ff: 时钟触发,每周期一次,用于状态管理
+- @update_once: 纯组合逻辑,一个周期内可能执行多次,仿真速度比 @update 快 2-5 倍
+- @update_ff: 时序逻辑,每个时钟周期执行一次,管理状态
+
+**@update_ff 执行语义**: `@update_ff` 在时钟上升沿把计算结果写入寄存器,新值要到**下个周期**才能被读到。它不是阻塞式的——状态更新和组合计算分两个阶段:
+
+```
+Cycle N:
+  1. 时钟上升沿: @update_ff 把 Cycle N-1 的计算结果写入寄存器
+  2. 组合逻辑阶段: @update 读取更新后的状态,计算下一周期的值
+  3. 采样输入: 外部输入信号在本周期保持稳定
+
+Cycle N+1:
+  1. 时钟上升沿: @update_ff 把 Cycle N 的计算结果写入寄存器
+  ...
+```
+
+**重要**: 同一个周期内,多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 模型的 `@update_ff` 分多个 phase(后一个 phase 要读前一个 phase 改过的状态),转成 RTL 时必须合并成一个 `@update`,用组合逻辑链实现。
 
 ---
 
@@ -165,6 +180,25 @@ s.send //= s.q.deq
 
 **禁止**: `/`, `%`, 动态内存, Python变量边界循环
 
+**信号索引数组的限制**: `@update` 中不能用信号值作为数组索引:
+
+```python
+# 错误 - 不可综合
+tid = s.some_input
+s.out @= s.ftq_status[tid]   # tid 是信号,不是常量
+
+# 正确 - 小数组用 MUX 树
+for t in range(max_threads):
+    if tid == mk_bits(tid_bits)(t):
+        s.out @= s.ftq_status[t]
+
+# 正确 - 大数组用 SRAM
+s.rd_addr @= tid
+s.out @= s.mem[s.rd_addr]
+```
+
+**阈值**: MUX 树适用于 ≤16 个元素。超过 16 个元素应使用 SRAM。
+
 ### RTL模板
 
 ```python
@@ -257,6 +291,8 @@ def up_seq():
 ```
 
 **警告**: 非Bits类型不能转RTL; PyMTL3不能追踪Python对象内部 - 用@update_ff或@update_once而非@update
+
+**CL 建模完成检查**: 在声明 CL 模型完成之前,必须对照 [CL_MODELING_CHECKLIST.md](CL_MODELING_CHECKLIST.md) 逐项检查。如果任何一项未通过,修复后再继续。 checklist 涵盖: 状态更新规范、算法复杂度、数据结构、接口设计、数据类型、复位初始化、时序周期精度、冗余代码清理、文档注释。
 
 ### CL模板 (混合使用)
 
@@ -471,6 +507,9 @@ def test_comp(cmdline_opts):
 | 8 | 跨层级直接//=连接 | 手动桥接 |
 | 9 | @update_ff输出延迟困惑 | @update_ff结果**下周期**可见 |
 | 10 | 有状态CL只用@update_once | 混合@update_once(接口)+@update_ff(状态) |
+| 11 | `@update_ff` 多 phase 依赖 | 同一周期内 `@update_ff` 块之间不能读取 `<<=` 结果; 转为 `@update` 组合链 |
+| 12 | 信号索引数组 | `@update` 中不能用信号值索引数组; 用 MUX 树(≤16)或 SRAM(>16) |
+| 13 | 非2的幂次环形缓冲区 | `% N` 需要硬件除法器; 用2的幂次大小(位与操作)或比较器环绕 |
 
 ### 错误详情
 
