@@ -409,6 +409,50 @@ When the spec is a PyMTL3 CL model, the following systematic conversion is neede
 | `CallerIfcCL(Type=None)` | `SendIfcRTL(BitsN)` | Trace all call sites to determine actual return type → BitStruct with fixed fields. If truly no data → handshake-only (`val`/`rdy`, no `msg`). |
 | `@update_once` direct method (not CalleeIfcCL) | Per-instance output ports | **Flag as CL modeling violation if called externally** — cross-component calls should use `CalleeIfcCL`. For conversion: method parameters → address/index input ports; return values → output ports. For parameterized methods (e.g., `method(tid)`): use per-tid output ports for small MaxThreads, or single ports with tid input MUX for large MaxThreads. Always parameterize from the start. |
 
+### Parameter-Driven Logic Specialization
+
+When a parameter has a **degenerate case** (e.g., `max_threads=1`, `num_entries=1`, `width=0`), generate simplified logic for that case. This eliminates unnecessary arrays, MUXes, and control logic.
+
+**Pattern:**
+
+```python
+class FTQRTL(Component):
+    def construct(s, ftq_entries=8, max_threads=1):
+        # --- Degenerate case: max_threads == 1 ---
+        # No need for per-thread arrays, tid input, or MUX trees
+        if max_threads == 1:
+            s.head_reg    = Wire(FTQHeadEntryBits)
+            s.ftq_status  = Wire(STATUS_BITS)
+            s.count       = Wire(addr_bits)
+            # No tid input port needed
+        else:
+            s.head_reg    = [Wire(FTQHeadEntryBits) for _ in range(max_threads)]
+            s.ftq_status  = [Wire(STATUS_BITS) for _ in range(max_threads)]
+            s.count       = [Wire(addr_bits) for _ in range(max_threads)]
+            s.tid         = InPort(mk_bits(tid_bits))  # tid input only when >1
+
+        # --- Usage: conditional access ---
+        @update
+        def up_head():
+            if max_threads == 1:
+                s.head_out @= s.head_reg      # Scalar access
+            else:
+                for t in range(max_threads):
+                    if s.tid == mk_bits(tid_bits)(t):
+                        s.head_out @= s.head_reg[t]  # MUX tree
+```
+
+**When to apply:**
+
+| Parameter | Degenerate Case | Simplification |
+|-----------|----------------|----------------|
+| `max_threads` | `== 1` | Scalar state (no arrays), no tid input, no per-thread loops |
+| `num_entries` | `== 1` | Single entry (no head/tail pointers), always full/empty |
+| `width` / `nbits` | `== 0` | Data-less handshake, no payload |
+| `num_ports` | `== 1` | No arbitration, no crossbar |
+
+**Rule:** Check degenerate cases at `construct` time using Python `if`. PyMTL3 generates different hardware for each unique parameter combination. Document the expected parameter values in the module header.
+
 **Example: CL interface → RTL interface**
 
 ```python
