@@ -405,8 +405,9 @@ When the spec is a PyMTL3 CL model, the following systematic conversion is neede
 |-------------|---------------|------------|
 | `CalleeIfcCL(method=fn, rdy=rdy_fn)` | `RecvIfcRTL(BitsN)` | Method args → `.msg` input; `rdy()` → `.rdy` signal; method invocation → `val=1` |
 | `CallerIfcCL(Type=BitsN)` | `SendIfcRTL(BitsN)` | Call site → assert `.val`; return value → read `.msg`; check `rdy()` → check `.rdy` |
-| `CalleeIfcCL(Type=None)` | `RecvIfcRTL(BitsN)` | Python object args → BitStruct with fixed fields |
-| `CallerIfcCL(Type=None)` | `SendIfcRTL(BitsN)` | Python object returns → BitStruct with fixed fields |
+| `CalleeIfcCL(Type=None)` | `RecvIfcRTL(BitsN)` | Trace all call sites to determine actual argument type → BitStruct with fixed fields. If truly no data → handshake-only (`val`/`rdy`, no `msg`). |
+| `CallerIfcCL(Type=None)` | `SendIfcRTL(BitsN)` | Trace all call sites to determine actual return type → BitStruct with fixed fields. If truly no data → handshake-only (`val`/`rdy`, no `msg`). |
+| `@update_once` direct method (not CalleeIfcCL) | Per-instance output ports | **Flag as CL modeling violation if called externally** — cross-component calls should use `CalleeIfcCL`. For conversion: method parameters → address/index input ports; return values → output ports. For parameterized methods (e.g., `method(tid)`): use per-tid output ports for small MaxThreads, or single ports with tid input MUX for large MaxThreads. Always parameterize from the start. |
 
 **Example: CL interface → RTL interface**
 
@@ -435,6 +436,37 @@ class ProducerRTL(Component):
             # ready comes from downstream — no explicit assignment needed
             pass
 ```
+
+### Split-Phase Operations
+
+CL models may have operations that return an **immediate combinational response** based on current state, but defer the actual **state change** to `@update_ff`. In RTL, this maps to:
+
+1. **Combinational response** — compute the response in `@update` based on current register values
+2. **Deferred commit** — buffer the request (pending flag + data register), process it in `@update_ff` next cycle
+3. **Priority arbitration** — if multiple deferred operations can arrive in the same cycle, define priority (e.g., squash > pop > insert). Higher-priority operations override lower-priority pending operations
+
+**Pattern:**
+
+```python
+# --- CL Model ---
+def pop_method(req):
+    s._pending_pop = req          # buffer for @update_ff
+    return Response(success=...)  # immediate combinational response
+
+# --- RTL Model ---
+@update
+def up_response():
+    # Combinational response based on current state
+    s.pop_resp @= compute_response(s.current_state, s.pop_req.msg)
+
+@update_ff
+def up_commit():
+    # Deferred state change
+    if s.pending_pop:
+        s.current_state <<= apply_pop(s.current_state, s.pending_pop_data)
+```
+
+**Key concern:** If a higher-priority operation (e.g., squash) arrives in the same cycle as a deferred commit, the squash must take priority. The deferred commit may need to be cancelled or its effects overridden.
 
 ### Decorator and Assignment Migration
 
@@ -480,6 +512,69 @@ class CounterRTL(Component):
                 s.count <<= s.count + 1        # <<= sequential
 ```
 
+### Multi-Phase Sequential Processing
+
+CL models may have multiple sequential phases within a single `@update_ff` block, where earlier phases modify state that later phases read within the same cycle. In RTL, `@update_ff` assigns take effect at the next clock edge — you **cannot** read Phase 1's result in Phase 2 within the same cycle.
+
+**Resolution strategies:**
+
+| Condition | Strategy | Notes |
+|-----------|----------|-------|
+| All phases are combinational | **Combinational chaining** — convert all phases to a single `@update` block with dependency-ordered logic | The Python sequential ordering becomes combinational dependency ordering. Requires that all operations (comparisons, MUXes, etc.) are combinational. |
+| Some phases require sequential state | **Multi-cycle FSM** — spread phases across 2+ cycles with an FSM | Adds latency but handles non-combinational operations. Define acceptable latency with user. |
+| Phases have implicit priority | **Restructure to eliminate dependencies** — compute all phase effects independently, then merge with priority | Complex but preserves single-cycle operation. Requires careful analysis of priority ordering. |
+
+**Combinational chaining pattern:**
+
+```python
+# --- CL Model: 4 phases in @update_ff, each reads prior phase's result ---
+@update_ff
+def up_process():
+    # Phase 1: resolve SRAM bubble (modifies head_reg)
+    # Phase 2: process insert (reads head_reg, modifies entries)
+    # Phase 3: process pop (reads entries, modifies head_valid)
+    # Phase 4: apply control signals (reads head_valid, modifies status)
+
+# --- RTL Model: single @update block with combinational chaining ---
+@update
+def up_next_state():
+    # All phases computed combinationally in dependency order
+    # Phase 1 result feeds directly into Phase 2, etc.
+    # Next-state wires computed from current state + inputs
+    s.next_head_reg @= resolve_sram_bubble(s.current_state)
+    s.next_entries  @= process_insert(s.next_head_reg, s.current_state)
+    s.next_head_valid @= process_pop(s.next_entries, s.current_state)
+    s.next_status   @= apply_control(s.next_head_valid, s.current_state)
+```
+
+### Immediate State Mutation
+
+CL models may mutate sequential state **outside** `@update_ff` — e.g., a method that directly modifies instance variables without buffering. This violates the rule that **all sequential state updates must be in a single `@update_ff` method**.
+
+**Flag to user** as a CL modeling violation. The fix is to convert the immediate mutation to a buffered operation:
+
+```python
+# --- CL Model (violation): immediate state mutation ---
+def reset_method(tid):
+    for entry in s.entries:
+        if entry.valid and entry.tid == tid:
+            entry.valid = False      # IMMEDIATE mutation!
+    s.ftq_status[tid] = VALID        # IMMEDIATE mutation!
+
+# --- RTL Model: buffered operation ---
+s.pending_reset_val = InPort(Bits1)
+s.pending_reset_tid = InPort(mk_bits(tid_bits))
+
+@update_ff
+def up_seq():
+    if s.pending_reset_val:
+        # Process reset in @update_ff (sequential)
+        for i in range(N):
+            if s.valid[i] & (s.entries[i].tag == s.pending_reset_tid):
+                s.valid[i] <<= Bits1(0)
+        s.ftq_status[s.pending_reset_tid] <<= STATUS_VALID
+```
+
 ### Data Type Migration
 
 | Python / CL Type | RTL Type | Notes |
@@ -491,7 +586,7 @@ class CounterRTL(Component):
 | `dict[K,V]` (small) | CAM (Content-Addressable Memory) | Associative lookup; area-expensive |
 | `dict[K,V]` (large) | Hash table + SRAM | Hash key → SRAM address; handle collisions |
 | `None` / optional | `Bits1` valid flag + data `BitsN` | Separate valid signal alongside data |
-| Python `@dataclass` | `@bitstruct` | Field-by-field mapping to Bits |
+| Python `@dataclass` or `__slots__` class | `@bitstruct` | Field-by-field mapping to Bits. Both `@dataclass` and `__slots__` classes map identically. **Separate valid/enable flags out of the BitStruct** if stored in RAM and accessed every cycle — this saves SRAM width and enables parallel checking without reading the full entry. |
 | Python `Enum` | `BitsN` with named constants | Encode as integer constants |
 
 ### List → RAM Conversion
@@ -564,6 +659,76 @@ class ROBRTL(Component):
             if s.wr_en:
                 s.mem[s.wr_addr] <<= s.wr_data
 ```
+
+### Tag-Filtered Circular Buffer
+
+CL models often use a shared circular buffer where entries carry a tag (e.g., thread ID) and operations filter by tag — linearly scanning all entries to find/count entries matching a specific tag. This pattern has no direct hardware equivalent.
+
+**Decision Table:**
+
+| Condition | Implementation | Trade-off |
+|-----------|---------------|-----------|
+| Small buffer (≤16 entries) | **Parallel comparator tree** — compare all entries' tag fields in one cycle | O(N) comparators, 1-cycle latency. Confirm with user if N > 16. |
+| Need per-tag counts | **Per-tag count registers** — maintain `_count_per_tag[tag]` updated on insert/remove | O(1) lookup, but must stay consistent with buffer state |
+| Large buffer (>16 entries) | **Sequential scan FSM** — multi-cycle counter that walks the buffer | Adds latency to every count/find operation |
+| Tags known at design time | **Per-tag separate buffers** — each tag gets its own circular buffer | Eliminates filtering entirely, but wastes space if tags are uneven |
+
+**Parallel comparator tree pattern:**
+
+```python
+# For each entry, compute tag match in parallel
+s.tid_match = [Wire(Bits1) for _ in range(N)]
+
+@update
+def up_tid_match():
+    for i in range(N):
+        s.tid_match[i] @= s.valid[i] & (s.entries[i].tag == s.query_tag)
+
+# Per-tag count: popcount over tid_match signals
+@update
+def up_tid_count():
+    cnt = mk_bits(count_bits)(0)
+    for i in range(N):
+        cnt = cnt + zext(s.tid_match[i], count_bits)
+    s.tid_count @= cnt
+```
+
+### Compaction / Defragmentation
+
+CL models may compact a circular buffer after removing entries — collecting valid entries and repacking them contiguously. In hardware, compaction is a multi-step operation that cannot be atomic.
+
+**Design principle:** Optimize for the common case, not the rare event. Compaction is typically triggered by error/recovery paths (squash, invalidate) — rare events that don't warrant complex hardware.
+
+**Decision Table:**
+
+| Condition | Strategy | Notes |
+|-----------|----------|-------|
+| Rare event (error/recovery) | **Eliminate compaction** — mark entries invalid, skip via tag filter | Simplest; invalid entries are just skipped by the parallel comparator tree. Head/tail pointers may wrap around gaps. |
+| Must maintain contiguous buffer | **Multi-cycle compact FSM** — state machine takes N cycles to compact; stall FTQ during compaction | Adds stall cycles; only use if contiguity is a hard requirement |
+| Small buffer (≤8 entries) | **Single-cycle parallel compaction** — priority encoder + barrel shifter | Complex logic, doesn't scale; confirm with user |
+
+If compaction is eliminated, the head pointer advances past invalid entries using the parallel comparator tree (find-next-valid logic). This may cause the circular buffer to wrap around gaps, but the tag filter handles this transparently.
+
+### SRAM Read Bubble
+
+CL models may use a `_sram_read_pending` flag to model a 1-cycle SRAM read latency after a pop/remove operation. The head entry is invalid for 1 cycle while the SRAM re-reads.
+
+**Pattern:**
+
+```python
+# After pop/remove:
+s.head_valid[tid] <<= Bits1(0)                    # deassert valid
+s.sram_read_pending[tid] <<= Bits1(1)             # set pending flag
+
+# Next cycle, resolve the bubble:
+if s.sram_read_pending[tid]:
+    s.sram_read_pending[tid] <<= Bits1(0)
+    # Read new head from SRAM/register file
+    s.head_reg[tid] <<= read_head_for_tid(tid)
+    s.head_valid[tid] <<= Bits1(1)
+```
+
+**Design choice:** Even if the current storage is a register file (combinational reads, no latency), preserve the SRAM read bubble pattern for scalability — if the buffer grows beyond register file size, the bubble is already in place. If the designer confirms the buffer will always be a register file, the bubble can be eliminated.
 
 ### Dict → Hardware Conversion
 
@@ -717,6 +882,133 @@ For interfaces that can NACK/reject (memory controllers, NoC):
 - **Timing:** STA after synthesis; track WNS per clock domain; iterate pipeline depth if slack negative; perform corner-case STA (PVT corners, multi-cycle paths, false paths)
 - **Golden reference:** When a CL model exists as the executable spec, it can serve as a golden reference for cycle-accurate co-simulation against the RTL model
 
+### Callback / Iterator Pattern
+
+CL models may use callback functions or function pointers (e.g., `for_all_entries(tid, func)`) — there is no hardware equivalent of passing a function as a parameter.
+
+**Resolution strategies:**
+
+| Condition | Strategy | Notes |
+|-----------|----------|-------|
+| Only one caller uses the callback | **Eliminate callback, inline per-caller** — implement the iteration + caller-specific logic as a dedicated operation | Simplest; removes the abstraction entirely |
+| Multiple callers with different callbacks | **Iterator interface** — provide start/next/done handshake; caller reads one entry per cycle | General-purpose but multi-cycle; adds latency |
+| No RTL caller needs the iteration | **Remove entirely** — if the iteration is only used in CL for testing/debugging, don't implement it in RTL | Reduces hardware complexity |
+
+**Example:**
+
+```python
+# --- CL Model: callback pattern ---
+def for_all_backward(tid, func):
+    for entry in s.entries:
+        if entry.valid and entry.tid == tid:
+            func(entry)  # callback!
+
+# --- RTL Model: inline per-caller ---
+# If only BPU's squashBpuHistories() uses this:
+@update
+def up_squash_bpu():
+    for i in range(N):
+        if s.valid[i] & (s.entries[i].tag == s.squash_tid):
+            # BPU-specific logic inlined here
+            s.bpu_hist_update(i)
+```
+
+### Resource Sharing vs Duplication
+
+CL helper functions called from multiple code sites may need to be shared or duplicated in hardware. Sharing requires input MUXing and output distribution; duplication uses more area but is simpler and faster.
+
+**Decision table:**
+
+| Condition | Strategy | Notes |
+|-----------|----------|-------|
+| Small buffer (≤8 entries) | **Duplicate** — simpler, faster, negligible area cost | Logic is small enough that duplication is acceptable |
+| Complex method with >3 call sites | **Confirm with user** — sharing may be warranted | Many call sites → significant area if duplicated; sharing saves area but adds MUX delay |
+| Large buffer (>8 entries) | **Share with input MUXing** — MUX inputs from multiple control paths, share the logic, distribute output | Saves area; adds 1 MUX delay to critical path |
+
+## PyMTL3 Verilog Translation
+
+When converting PyMTL3 RTL to Verilog via `VerilogTranslationPass`, the following coding patterns were required to make a real-world design (FTQRTL) translatable.
+
+### Coding Patterns Required in RTL Source
+
+**1. Derived parameters must be constructor parameters with defaults**
+
+PyMTL3's Verilog pass treats only constructor parameters and integer literals as compile-time constants. Variables computed inside `construct` are closure variables, which the pass may reject as non-constant (e.g., for slice bounds or array sizes).
+
+```python
+# WRONG — entry_addr_bits is a local variable, not a constant
+class FTQRTL(Component):
+    def construct(s, ftq_entries=8):
+        entry_addr_bits = max(1, (ftq_entries - 1).bit_length())  # local var!
+        s.addr = InPort(mk_bits(entry_addr_bits))
+        # x[:entry_addr_bits] will fail: "slice bounds must be constant!"
+
+# CORRECT — pass as parameter with default, compute only when default (0) is given
+class FTQRTL(Component):
+    def construct(s, ftq_entries=8, entry_addr_bits=0, count_bits=0):
+        if entry_addr_bits == 0:
+            entry_addr_bits = max(1, (ftq_entries - 1).bit_length())
+        if count_bits == 0:
+            count_bits = max(1, ftq_entries.bit_length())
+        s.addr = InPort(mk_bits(entry_addr_bits))
+        # x[:entry_addr_bits] now works — treated as constant
+```
+
+**2. Slice bounds must be constants (or integer closure variables)**
+
+The Verilog pass requires slice bounds to be compile-time constants. `x[:N]`, `x[N:]`, and `x[N:M]` all require `N` and `M` to be constants — either integer literals, constructor parameters, or integer closure variables (with the `visit_Name` patch applied).
+
+```python
+# WRONG — n is a local variable computed at runtime
+n = s.some_port + 1
+s.out @= s.data[:n]             # n is not constant!
+
+# CORRECT — use constructor parameters or literals
+s.out @= s.data[:entry_addr_bits]   # entry_addr_bits is a constructor param
+s.out @= s.data[4:8]                 # literal constants
+s.out @= s.data[i]                   # single-bit select with loop variable is fine
+```
+
+**Note:** Loop variables like `i` in `for i in range(N)` are handled as `FreeVar` and work for **single-bit indexing** (`s.data[i]`) but not for **slice bounds** (`s.data[i:i+1]`). The slice bound must be a `bir.Number` (constant), not a `FreeVar`.
+
+**3. BitStruct constructors must use positional or supported keyword args**
+
+```python
+# Both work if keyword support is patched:
+s.pt @= Point(x=1, y=2)        # keyword
+s.pt @= Point(1, 2)             # positional
+```
+
+**4. `mk_bits(N)` in update blocks**
+
+`mk_bits` is used to create bit-width types at runtime. The RTLIR generator must recognize it as a valid function call.
+
+```python
+# This must be supported by the RTLIR generator
+s.val @= mk_bits(8)(0xFF)
+```
+
+### Translation Command
+
+After applying the above patterns and patches:
+
+```python
+from pymtl3 import *
+from pymtl3.passes.backends.verilog import VerilogTranslationPass
+
+dut = FTQRTL()
+dut.elaborate()
+dut.set_metadata(VerilogTranslationPass.enable, True)
+dut.apply(VerilogTranslationPass())
+# Generates: FTQRTL__<params>__pickled.v
+```
+
+Or use the convenience script:
+
+```bash
+python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3
+```
+
 ## Common Mistakes
 
 | Mistake | Fix |
@@ -735,3 +1027,12 @@ For interfaces that can NACK/reject (memory controllers, NoC):
 | Underestimating delay by ignoring register overhead | Subtract 2–3 NAND2 delays per stage for clk-to-Q + setup time |
 | Using fast implementations for all operators | Only use fast implementations on the critical path; slow implementations save area on non-critical paths |
 | Reading `s.reset` in `@update` block | Only read `s.reset` in `@update_ff` — handle reset there |
+| `@update_once` methods called externally | **CL modeling violation** — cross-component calls should use `CalleeIfcCL`/`CallerIfcCL`. Map to per-instance output ports in RTL. |
+| Sequential state mutated outside `@update_ff` | **CL modeling violation** — all sequential state updates must be in a single `@update_ff` method. Convert to buffered operation (pending flag + processing in `@update_ff`). |
+| Multi-phase `@update_ff` with inter-phase dependencies | Cannot read Phase 1's `<<=` result in Phase 2 within same cycle. Convert to combinational chaining in `@update` or use multi-cycle FSM. |
+| Callback/function pointer in CL model | No hardware equivalent. Eliminate callback: inline per-caller, use iterator interface, or remove entirely. |
+| Over-engineering for rare events (e.g., compaction) | Optimize for common case. Mark invalid entries and skip via tag filter instead of compacting. |
+| Derived parameters computed inside `construct` | Pass as `construct` parameters with default values; compute only when default (e.g., `0`) is passed |
+| Using `x[:N]` or `x[N:]` slice with variable `N` | Ensure `N` is a compile-time constant (constructor parameter or `bir.Number`); PyMTL3 Verilog pass only supports constant slice bounds |
+| BitStruct constructor with keyword arguments | PyMTL3 L3 pass must support keyword args; if not, use positional args or patch `BehavioralRTLIRGenL3Pass` |
+| `mk_bits(N)` used in update blocks | Ensure `mk_bits` is in `pymtl_functions` set of the RTLIR generator; patch `BehavioralRTLIRGenL1Pass` if needed |

@@ -172,7 +172,7 @@ class {Name}RTL(Component):
     def construct(s, nbits={default}):
         s.in_ = InPort(mk_bits(nbits))
         s.out = OutPort(mk_bits(nbits))
-        
+
         @update_ff
         def up_seq():
             if s.reset:
@@ -190,13 +190,13 @@ class {Name}(Component):
         s.in_ = InPort(mk_bits(nbits))
         s.out = OutPort(mk_bits(nbits))
         s.addr = InPort(mk_bits(max(1, (num_entries-1).bit_length())))
-        
+
         # 使用参数创建信号数组
         s.regs = [Wire(mk_bits(nbits)) for _ in range(num_entries)]
-        
+
         # 参数用于比较时需转换为Bits类型
         max_addr = mk_bits(s.addr.dtype.nbits)(num_entries - 1)
-        
+
         @update_ff
         def up_logic():
             if s.reset:
@@ -248,10 +248,10 @@ s.counter = 0    # Python int
 
 @update_ff
 def up_seq():
-    if s.reset: 
+    if s.reset:
         s.queue = []; s.counter = 0
     else:
-        if s.queue: 
+        if s.queue:
             s.queue.pop(0)
             s.counter += 1
 ```
@@ -265,15 +265,15 @@ class {Name}CL(Component):
     def construct(s):
         s.queue = []
         s.send_en = False
-        
+
         def {method}({args}):
             return {result}
-        
+
         def {method}_rdy():
             return {condition}
-        
+
         s.{ifc} = CalleeIfcCL(method={method}, rdy={method}_rdy)
-        
+
         @update_once
         def up_interface():
             if s.{ifc}.rdy() and s.queue:
@@ -281,7 +281,7 @@ class {Name}CL(Component):
                 s.send_en = True
             else:
                 s.send_en = False
-        
+
         @update_ff
         def up_state():
             if s.reset:
@@ -298,7 +298,7 @@ class {Name}CL(Component):
         def {method}({args}):
             {logic}
             return {result}
-        
+
         s.{ifc} = CalleeIfcCL(method={method})
         # 纯组合只用@update_once,无需@update_ff
 ```
@@ -394,9 +394,9 @@ class RegFile(Component):
         addr_bits = max(1, (num_entries - 1).bit_length())
         s.addr = InPort(mk_bits(addr_bits))
         s.regs = [Wire(mk_bits(nbits)) for _ in range(num_entries)]
-        
+
         max_addr = mk_bits(addr_bits)(num_entries - 1)  # Bits与int比较需转换
-        
+
         @update_ff
         def up_rf():
             if s.reset:
@@ -488,6 +488,95 @@ if s.addr <= mk_bits(addr_bits)(num_entries - 1): ...
 s.fl.out //= s.cl.in_
 # 正确 - 在@update_once中手动桥接
 ```
+
+---
+
+## Verilog 生成
+
+PyMTL3 RTL 组件可以通过 `VerilogTranslationPass` 转换为 SystemVerilog。
+
+### 使用脚本生成 Verilog
+
+项目提供了 `pymtl3_to_verilog.py` 脚本，支持命令行一键生成 Verilog：
+
+```bash
+# 基本用法
+python3 pymtl3_to_verilog.py <module_path> <class_name> -I <import_path>
+
+# 示例：生成 FTQRTL 的 Verilog
+python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3
+
+# 指定输出文件名和模块名
+python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3 \
+    -o ftq.v --module-name MyFTQ
+
+# 传递构造参数（Python 字面量）
+python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3 \
+    --params "ftq_entries=16,max_threads=4"
+
+# 详细模式
+python3 pymtl3_to_verilog.py o3_rtl.ftq_rtl FTQRTL -I src/cpu/pyo3/pymtl3 -v
+```
+
+**脚本参数说明：**
+
+| 参数 | 说明 |
+|------|------|
+| `module_path` | Python 模块导入路径，如 `o3_rtl.ftq_rtl` |
+| `class_name` | 组件类名，如 `FTQRTL` |
+| `-I <path>` | 添加到 `sys.path` 的目录（可多次使用） |
+| `-o <file>` | 输出 Verilog 文件名 |
+| `--module-name <name>` | 生成的 Verilog 模块名 |
+| `--params "k1=v1,k2=v2"` | 构造参数（自动解析 Python 字面量） |
+| `--no-synthesis` | 在 `` `ifndef SYNTHESIS `` 中包裹模块 |
+| `--no-clk` | 移除 clk 引脚（需 `--no-synthesis`） |
+| `--no-reset` | 移除 reset 引脚（需 `--no-synthesis`） |
+| `-v` | 详细输出 |
+
+### 在 Python 代码中生成 Verilog
+
+```python
+from pymtl3 import *
+from pymtl3.passes.backends.verilog import VerilogTranslationPass
+
+dut = MyRTLComponent()
+dut.elaborate()
+dut.set_metadata(VerilogTranslationPass.enable, True)
+dut.apply(VerilogTranslationPass())
+# 在当前目录生成 <ModuleName>__<params>__pickled.v
+```
+
+**常用配置选项：**
+
+```python
+# 显式指定输出文件名
+dut.set_metadata(VerilogTranslationPass.explicit_file_name, "my_module.v")
+
+# 显式指定模块名
+dut.set_metadata(VerilogTranslationPass.explicit_module_name, "MyModule")
+
+# 不综合（用于仿真桩）
+dut.set_metadata(VerilogTranslationPass.no_synthesis, True)
+```
+
+### RTL 转 Verilog 的限制
+
+PyMTL3 的 Verilog 翻译只支持 RTL 子集：
+
+| 支持 | 不支持 |
+|------|--------|
+| `@update`, `@update_ff` | `@update_once`（CL 装饰器） |
+| `if-else`, `for i in range(N)` | `while`, `break`, `continue` |
+| `+`, `-`, `*`, `&`, `\|`, `^`, `~`, `<<`, `>>` | `/`, `%` |
+| `concat`, `sext`, `zext`, `trunc` | 任意 Python 函数调用 |
+| `BitsN`, `BitStruct` | Python `list`, `dict`, `set` |
+| 数组索引 `s.arr[i]` | 动态内存分配 |
+
+**关键注意事项：**
+- 循环边界必须是编译时常量（`range(N)` 中的 `N` 需为常数）
+- 切片 `[:N]` 和 `[N:]` 中的 `N` 需为常数
+- BitStruct 构造支持关键字参数：`Point(x=1, y=2)`
+- 派生参数建议作为 `construct` 参数并设置默认值，以确保被识别为常量
 
 ---
 

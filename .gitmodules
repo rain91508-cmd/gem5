@@ -1,0 +1,3 @@
+[submodule "pymtl3_submodule"]
+	path = pymtl3_submodule
+	url = https://github.com/rain91508-cmd/pymtl3.git
