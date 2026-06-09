@@ -1838,7 +1838,7 @@ backward bus signal to the Commit action that produces it, for quick lookup:
 | `branchTarget` | PCWidth | Actual target address of the branch |
 | `isUnconditional` | 1 | Branch is unconditional (always taken) |
 
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. **Note:** The top-level spec (Section 3.2.1) describes this signal as "Instruction causing non-mispredict squash," implying it is NULL for branch mispredicts. This is **incorrect** — the C++ code sets `squashInst` for all IEW-originated squashes, including branch mispredicts. For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. **Note:** For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
 
 **`bc_squash_inst` field subset (SquashInfoWidth):**
 
@@ -2991,6 +2991,13 @@ note table (Section 3) documenting the semantic mismatch. Enhanced the signal
 description in Section 3.5.1 with a note explaining the discrepancy and
 clarifying that for branch mispredicts, both `bc_mispredict_inst` and
 `bc_squash_inst` are non-NULL.
+
+**Follow-up:** The top-level spec Section 3.4.6 has been updated: the
+`bc_squash_inst` field breakdown label now correctly states "set for **all**
+IEW-originated squashes, including branch mispredicts and memory violations"
+instead of the incorrect "non-mispredict squash only." The signal description
+note in Section 3.5.1 was also updated to remove the stale top-level spec
+discrepancy note.
 
 #### COMMIT-S8 (SIGNIFICANT): Missing timing spec for WB→ROB `canCommit` visibility
 

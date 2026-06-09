@@ -709,8 +709,8 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_fip_write_valid[RmapSquashWidth × MaxDestRegs]` | `RmapSquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Per-slot push entry into Commit's `freeingInProgress` buffer. Slot `(e, d)` corresponds to the `d`-th destination of the `e`-th ROB walk entry. Only asserted for entries where `newPhysReg != prevPhysReg`. |
-| `cmt_fip_write_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Physical register to push into `freeingInProgress` per slot |
+| `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Per-slot push entry into Commit's `freeingInProgress` buffer. Slot `(e, d)` corresponds to the `d`-th destination of the `e`-th ROB walk entry. Only asserted for entries where `newPhysReg != prevPhysReg`. |
+| `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Rename → Commit | Combinational | Physical register to push into `freeingInProgress` per slot |
 | `cmt_fip_write_thread` | `ThreadIdWidth` | Rename → Commit | Combinational | Thread ID identifying which thread's `freeingInProgress` buffer receives this batch |
 
 These signals are driven by Rename during squash recovery to populate the `freeingInProgress` buffer owned by Commit. Commit drains the buffer when the squash is confirmed complete. See Commit block spec Section 2.9 and FreeList block spec Section 2.5 for the full three-phase protocol.
@@ -748,13 +748,24 @@ During squash recovery, Rename walks the ROB and issues `setEntry()` calls to re
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rob_squash_walk_valid[RmapSquashWidth]` | `RmapSquashWidth` | Walk entry is valid |
-| `rob_squash_walk_seqnum[RmapSquashWidth]` | `SeqNumWidth × RmapSquashWidth` | Sequence number of current entry |
-| `rob_squash_walk_num_dests[RmapSquashWidth]` | `log2(MaxDestRegs+1) × RmapSquashWidth` | Number of destination registers |
-| `rob_squash_walk_arch_reg[RmapSquashWidth][MaxDestRegs]` | `RegIdWidth × RmapSquashWidth × MaxDestRegs` | Architectural register for rename map restore |
-| `rob_squash_walk_prev_phys_reg[RmapSquashWidth][MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Previous physical register (for `rmap_set_req`) |
-| `rob_squash_walk_new_phys_reg[RmapSquashWidth][MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Allocated physical register (for `freeingInProgress`) |
+| `rob_squash_walk_valid[SquashWidth]` | `SquashWidth` | Walk entry is valid |
+| `rob_squash_walk_seqnum[SquashWidth]` | `SeqNumWidth × SquashWidth` | Sequence number of current entry |
+| `rob_squash_walk_num_dests[SquashWidth]` | `log2(MaxDestRegs+1) × SquashWidth` | Number of destination registers |
+| `rob_squash_walk_arch_reg[SquashWidth][MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register for rename map restore |
+| `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Previous physical register (for `rmap_set_req`) |
+| `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Allocated physical register (for `freeingInProgress`) |
 | `rob_squash_walk_done` | 1 | Walk complete |
+
+> **Width note — `SquashWidth` vs `RmapSquashWidth`:** The `rob_squash_walk_*`
+> signals use `SquashWidth` because they are **ROB-produced** signals — the ROB
+> always produces `SquashWidth` entries per cycle during the walk, regardless of
+> the RenameMap's consumption rate. When `RmapSquashWidth < SquashWidth`, Rename
+> must buffer the excess ROB walk entries in a skid buffer and process them over
+> multiple cycles. The `rmap_set_*` signals (Section 3.1.1) use `RmapSquashWidth`
+> because they reflect the RenameMap's actual write port consumption rate. See
+> Section 6 for the `RmapSquashWidth` parameter definition and the skid buffer
+> sizing when `RmapSquashWidth < SquashWidth`. This width convention is consistent
+> with the ROB block spec (Section 3.4) and the Rename block spec (Section 3.7.5).
 
 #### 3.3.2 Squash Recovery Data Flow
 
@@ -1311,6 +1322,8 @@ Updated Section 3.2.4: Changed "replicated `MaxDestRegs` times (or time-multiple
 - Section 3.3.1 (ROB walk signals): Changed all `SquashWidth` references to `RmapSquashWidth`
 - Section 4.3 (port requirements): Changed `SquashWidth` to `RmapSquashWidth` in squash port counts and total calculations
 
+**Follow-up correction:** The `cmt_fip_write_*` and `rob_squash_walk_*` signal widths were subsequently changed back from `RmapSquashWidth` to `SquashWidth` because these are ROB-produced signals that always operate at the ROB walk rate. A "Width note" was added at Section 3.3.1 explaining the `SquashWidth` vs `RmapSquashWidth` convention. Only the `rmap_set_*` signals (Sections 3.1.1, 3.1.2) retain `RmapSquashWidth` because they reflect the RenameMap's actual write port consumption rate.
+
 ### DS/Kimi: Checkpoint signals in top-level spec
 
 **Issue:** Checkpoint save/restore signals should be added to the top-level spec's Section 3.3.1 interface tables for completeness. The top-level spec previously stated these signals were "not defined in this spec's interface tables since they are internal to the Rename block and implementation-specific."
@@ -1695,13 +1708,13 @@ The following issues were identified during a cross-review of three independent 
 
 **Issue:** The Rename block spec §2.8 defines `rmap_free_entries[C]` with `NumRegClasses` (8 entries), while this block spec uses `NumRegClasses_renameable` (7 entries).
 
-**Validation:** **Validated as a Rename block spec issue.** This block spec correctly uses `NumRegClasses_renameable` (7) for `rmap_free_entries`. The Rename block spec §3.3.2 now includes a note that the `MiscRegClass` entry is always non-zero and that hardware implementations may optimize to `NumRegClasses_renameable` (7) entries. No change needed in this block spec.
+**Validation:** **Validated as a Rename block spec issue — now resolved.** This block spec correctly uses `NumRegClasses_renameable` (7) for `rmap_free_entries`. The Rename block spec has been updated to also use `NumRegClasses_renameable` as the default width for `rmap_free_entries` (Sections 2.8, 3.3.2), matching this spec. No change needed in this block spec.
 
 #### I-7 (LOW): Top-level spec checkpoint signal naming convention
 
 **Issue:** The top-level spec §3.3.22b uses `rmap_checkpoint_*`/`ack`, while this block spec uses `rmap_ckpt_*`/`done`.
 
-**Validation:** **Validated as a top-level spec issue.** This block spec already uses `rmap_ckpt_*`/`done` and documents the discrepancy in its Section 3 cross-reference note. No change needed in this block spec.
+**Validation:** **Validated as a top-level spec issue — now resolved.** This block spec uses `rmap_ckpt_*`/`done` and the top-level spec Section 3.3.22b has been updated to also use `rmap_ckpt_*`/`done` naming. No change needed in this block spec.
 
 ### Round 5 Review Resolutions (DS/GLM/Kimi Cross-Review)
 
@@ -2118,7 +2131,8 @@ The following issues were identified during a cross-review of three independent 
 
 #### XCC-RMAP-2: Issue I-6 Status Update
 
-**Issue:** Issue I-6 noted that the Rename block spec uses `NumRegClasses` (8) for `rmap_free_entries` while this spec uses `NumRegClasses_renameable` (7). The Rename block spec has since been updated with a note about the optimization opportunity.
+**Issue:** Issue I-6 noted that the Rename block spec uses `NumRegClasses` (8) for `rmap_free_entries` while this spec uses `NumRegClasses_renameable` (7). The Rename block spec has since been updated to use `NumRegClasses_renameable` as the default width, fully resolving this inconsistency.
 
 **Changes made:**
 - Updated Issue I-6 validation to note that the Rename block spec §3.3.2 now includes a MiscRegClass optimization note.
+- **Follow-up:** Updated Issue I-6 validation again to reflect that the Rename block spec now uses `NumRegClasses_renameable` as the default width for `rmap_free_entries` (Sections 2.8, 3.3.2), fully aligning with this spec.

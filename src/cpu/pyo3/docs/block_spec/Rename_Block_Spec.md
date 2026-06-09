@@ -593,8 +593,8 @@ FreeList per-class FIFO
     │
     ├─→ fl_alloc_empty[NumRegClasses]     (per-class empty flag, always valid)
     │       │
-    │       └─→ rmap_free_entries[NumRegClasses]  (per-class free count,
-    │               │                              derived from FreeList)
+    │       └─→ rmap_free_entries[NumRegClasses_renameable]  (per-class free count,
+    │               │                                        derived from FreeList)
     │               │
     │               └─→ canRename(inst)     (per-instruction: checks each dest
     │                       │                reg class has free entries > 0)
@@ -614,7 +614,7 @@ FreeList per-class FIFO
 | Signal | Source | Width | Description |
 |--------|--------|-------|-------------|
 | `fl_alloc_empty[C]` | FreeList | `NumRegClasses` | Per-class empty flag. Asserted when class `C` has zero free registers. Always valid — not gated by any request. |
-| `rmap_free_entries[C]` | RenameMap | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count. Derived from `fl_alloc_empty` (zero when empty, nonzero count otherwise). In gem5, this is `SimpleRenameMap::numFreeEntries()` → `SimpleFreeList::numFreeRegs()`. |
+| `rmap_free_entries[C]` | RenameMap | `log2(NumPhysRegs+1) × NumRegClasses_renameable` | Per-class free physical register count for renameable classes only. Derived from `fl_alloc_empty` (zero when empty, nonzero count otherwise). `NumRegClasses_renameable` (=7) is used instead of `NumRegClasses` (=8) because `MiscRegClass` has no FreeList. In gem5, this is `SimpleRenameMap::numFreeEntries()` → `SimpleFreeList::numFreeRegs()`. A hardware implementation using the full `NumRegClasses` width must hardwire `rmap_free_entries[MiscRegClass]` to a non-zero sentinel value. |
 | `rmap_can_rename_result` | RenameMap | 1 | Aggregated result: true iff `rmap_free_entries[C] > 0` for every register class `C` used by the instruction's destinations. **Pre-computed by the RenameMap** from `fl_alloc_empty[]` per class — Rename does not need to read `rmap_free_entries[]` and perform the reduction itself. The RenameMap evaluates this as a NOR reduction of `fl_alloc_empty[C]` for each class `C` that the instruction's destinations require. Evaluated by `canRename()` before the rename loop. |
 
 **canRename() implementation (per-instruction):**
@@ -1741,12 +1741,11 @@ Not present in this hardware-friendly design.
 > Commit's ROB head read, which must be resolved via half-cycle boundary
 > (Section 3.7.1).
 >
-> **Top-level spec update needed:** The top-level spec Section 3.1.6 still
-> defines the `rename_to_commit` interface with `rc_valid`, `rc_insts`,
-> `rc_size` signals. This interface should be marked as superseded by direct
-> Rename→ROB insertion. An implementer who reads the top-level spec first may
-> wire the obsolete `rename_to_commit` path before discovering the deviation
-> in this block spec.
+> **[RESOLVED] Top-level spec update needed:** The top-level spec Section 3.1.6
+> now marks the `rename_to_commit` interface as `**SUPERSEDED / NOT USED**` with
+> a detailed explanation that it is replaced by direct Rename→ROB insertion
+> (Section 3.3.4). The signal table (`rc_valid`, `rc_insts`, `rc_size`) is
+> retained for reference only.
 
 ### 3.2 Backward Control Bus Signals Consumed by Rename
 
@@ -1788,27 +1787,25 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 > assertion at [rename.cc:1273](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1273):
 > `assert(stalls[tid].iew)`. A hardware implementation should enforce this
 > constraint to prevent spurious unblock signals from clearing a valid stall.
->
-> **⚠ MISPLACED SIGNAL — `bc_serialize_after_active`:** This signal is listed
-> in the Rename section of the backward control bus (Section 3.2.1 of the
-> parent spec) for historical organizational reasons (it replaces a
-> Rename-internal mechanism, `serializeAfter()` at
-> [rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465)).
-> Its **actual direction is Commit → IQ**: it is **produced by Commit** (asserted
-> when a `SerializeAfter` instruction enters the ROB, deasserted when it commits)
-> and **consumed by IQ** (gates scheduling of younger instructions until
-> deasserted). Rename does **not** consume this signal. The signal should
-> logically be listed under the IEW/IQ section of the backward bus. A hardware
-> implementation **must** route this signal directly from Commit to IQ without
-> passing through Rename. See Section 2.5 of the parent spec for the
-> `SerializeAfter` HW deviation and Section 7.4 of this spec for the gem5
-> comparison. See also Section 10.10 for the review issue resolution.
->
-> **Signal definition (Commit → IQ, cross-referenced here for completeness):**
->
-> | Signal | Width | Direction | Timing | Description |
-> |--------|-------|-----------|--------|-------------|
-> | `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | Asserted when a `SerializeAfter` instruction is active in the ROB (has not yet committed). IQ must not schedule any younger instructions for this thread while asserted. Deasserted when the `SerializeAfter` instruction commits. |
+
+#### 3.2.1b Cross-Referenced Signal (Commit → IQ, Not Consumed by Rename)
+
+The following signal is listed in the Rename section of the backward control bus
+(Section 3.2.1 of the parent spec) for historical organizational reasons — it
+replaces a Rename-internal mechanism, `serializeAfter()` at
+[rename.cc:1454-1465](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1454-L1465).
+Its **actual direction is Commit → IQ**: it is **produced by Commit** (asserted
+when a `SerializeAfter` instruction enters the ROB, deasserted when it commits)
+and **consumed by IQ** (gates scheduling of younger instructions until
+deasserted). Rename does **not** consume this signal. A hardware implementation
+**must** route this signal directly from Commit to IQ without passing through
+Rename. See Section 2.5 of the parent spec for the `SerializeAfter` HW deviation
+and Section 7.4 of this spec for the gem5 comparison. See also Section 10.10 for
+the review issue resolution.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | Commit → IQ | Combinational | Asserted when a `SerializeAfter` instruction is active in the ROB (has not yet committed). IQ must not schedule any younger instructions for this thread while asserted. Deasserted when the `SerializeAfter` instruction commits. |
 
 #### 3.2.2 From Commit
 
@@ -1844,14 +1841,12 @@ the `bc_rename_` prefix for Rename-specific derived signals and `bc_free_` /
 > is also asserted. The `bc_rename_serialize_stall` signal is optional — a
 > minimal implementation can use `bc_rename_block` alone.
 >
-> **Classification note:** The top-level spec (Section 2.5) presents
-> `bc_rename_serialize_stall` as a required signal ("A hardware implementation
-> must provide"), while this block spec classifies it as optional. The block
-> spec's optional classification is more appropriate: the signal is a
-> debugging/observability aid, not a functional requirement. All functional
-> behavior is correctly implemented using `bc_rename_block` alone. A hardware
-> implementation may omit `bc_rename_serialize_stall` without affecting
-> correctness.
+> **[RESOLVED] Classification note:** The top-level spec (Section 2.5) previously
+> presented `bc_rename_serialize_stall` as a required signal ("A hardware
+> implementation must provide"), while this block spec classified it as optional.
+> The top-level spec has been updated to mark the signal as **optional** — a
+> minimal implementation can use `bc_rename_block` alone (see Section 2.5 of the
+> top-level spec and Section 3.2.3 of this spec for the classification rationale).
 
 ### 3.3 Rename ↔ RenameMap Interface
 
@@ -1873,7 +1868,7 @@ RenameMap interface is vectorized accordingly:
 | `rmap_rename_arch_reg[MaxWidth × MaxDestRegs]` | `RegIdWidth × MaxWidth × MaxDestRegs` | Architectural register to rename |
 | `rmap_lookup_req_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Request a lookup (src regs). Slot `(i, s)` = `s`-th source of `i`-th instruction. |
 | `rmap_lookup_arch_reg[MaxWidth × MaxSrcRegs]` | `RegIdWidth × MaxWidth × MaxSrcRegs` | Architectural register to look up |
-| `rmap_set_req_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set a mapping (squash recovery). Slot `(e, d)` = `d`-th dest of `e`-th ROB walk entry. |
+| `rmap_set_req_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set a mapping (squash recovery). Slot `(e, d)` = `d`-th dest of `e`-th ROB walk entry. **Width note:** The RenameMap block spec (Section 3.1.1) defines this signal with width `RmapSquashWidth × MaxDestRegs`, where `RmapSquashWidth` decouples the RenameMap's write port count from the ROB's walk width. When `RmapSquashWidth < SquashWidth`, Rename must buffer excess ROB walk entries in a skid buffer. The default is `RmapSquashWidth = SquashWidth`. See RenameMap block spec Section 6 for the parameter definition. |
 | `rmap_set_arch_reg[SquashWidth × MaxDestRegs]` | `RegIdWidth × SquashWidth × MaxDestRegs` | Architectural register |
 | `rmap_set_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to map to |
 | `rmap_set_thread` | `log2(MaxThreads)` | Thread ID for the set operation (selects which per-thread rename map to update during squash recovery) |
@@ -1914,9 +1909,9 @@ RenameMap interface is vectorized accordingly:
 | `rmap_rename_prev_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Previous physical register mapping |
 | `rmap_lookup_resp_valid[MaxWidth × MaxSrcRegs]` | `MaxWidth × MaxSrcRegs` | Lookup result valid per slot |
 | `rmap_lookup_phys_reg[MaxWidth × MaxSrcRegs]` | `PhysRegIdWidth × MaxWidth × MaxSrcRegs` | Current physical register mapping |
-| `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set mapping acknowledged per slot |
+| `rmap_set_resp_done[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Set mapping acknowledged per slot. **Width note:** The RenameMap block spec (Section 3.1.2) defines this signal with width `RmapSquashWidth × MaxDestRegs`. See the width note on `rmap_set_req_valid` above for the `SquashWidth` vs `RmapSquashWidth` relationship. |
 | `rmap_can_rename_result` | 1 | True if sufficient free physical registers exist for all dest register classes. Pre-computed by the RenameMap as a NOR reduction of `fl_alloc_empty[C]` for each required class. Evaluated by `canRenamePreCheck()` before the rename loop. |
-| `rmap_free_entries[NumRegClasses]` | `log2(NumPhysRegs+1) × NumRegClasses` | Per-class free physical register count (derived from FreeList `fl_alloc_empty` per class). The `MiscRegClass` entry is always non-zero (misc registers use identity mapping and have no FreeList). A hardware implementation may optimize to `NumRegClasses_renameable` (7) entries, matching the RenameMap block spec (Section 3.1.2). |
+| `rmap_free_entries[NumRegClasses_renameable]` | `log2(NumPhysRegs+1) × NumRegClasses_renameable` | Per-class free physical register count for renameable classes only (derived from FreeList `fl_alloc_empty` per class). `NumRegClasses_renameable` (=7) is used instead of `NumRegClasses` (=8) because `MiscRegClass` has no FreeList. A hardware implementation using the full `NumRegClasses` width must hardwire `rmap_free_entries[MiscRegClass]` to a non-zero sentinel value. Matches the RenameMap block spec (Section 3.1.2). |
 | `rmap_ckpt_save_done` | 1 | Checkpoint save completed. Asserted for one cycle on the final cycle of the multi-cycle save operation. Rename may request a new checkpoint save in the next cycle after this signal is asserted. |
 | `rmap_ckpt_restore_done` | 1 | Checkpoint restore completed. Asserted for one cycle on the final cycle of the multi-cycle restore operation. Rename uses this to begin the ROB gap walk. Rename remains stalled until the gap walk completes. |
 
@@ -2009,13 +2004,15 @@ for all destination registers across all instructions renamed in a cycle:
 > MiscRegClass does not have a FreeList — misc registers use identity mapping
 > (Section 2.2.2: "For misc registers (non-renameable): returns `{physReg,
 > physReg}`"). The `fl_alloc_empty[MiscRegClass]` flag is therefore always
-> deasserted (never empty — misc regs don't consume FreeList entries). A
-> hardware implementation may optionally use `NumRegClasses_renameable` (7)
-> for the `fl_alloc_empty` array and handle MiscRegClass as an implicit
-> non-empty class in the `canRename()` logic. The `rmap_free_entries` array
-> (Section 3.3.2) follows the same convention. Checkpoint SRAM sizing must
-> use `NumRegClasses_renameable` — see Section 2.11 checkpoint timing and
-> the RenameMap block spec (Section 2.9) for the correct count.
+> deasserted (never empty — misc regs don't consume FreeList entries). The
+> `rmap_free_entries` signal (Sections 2.8, 3.3.2) uses `NumRegClasses_renameable`
+> (7) as the default width, matching the RenameMap block spec (Section 3.1.2).
+> A hardware implementation using the full `NumRegClasses` width for
+> `fl_alloc_empty` must handle MiscRegClass as an implicit non-empty class in
+> the `canRename()` logic and hardwire `rmap_free_entries[MiscRegClass]` to a
+> non-zero sentinel value. Checkpoint SRAM sizing must use
+> `NumRegClasses_renameable` — see Section 2.11 checkpoint timing and the
+> RenameMap block spec (Section 2.9) for the correct count.
 
 ### 3.5 Rename ↔ Scoreboard Interface
 
@@ -2115,22 +2112,25 @@ buffer becomes full.
 >
 > | This Spec Signal | FreeList Block Spec | Commit Block Spec | Description |
 > |------------------|---------------------|-------------------|-------------|
-> | `cmt_fip_write_valid` | `cmt_fip_write_valid` (Section 3.2) | `fip_drain_valid` (Section 3.5) | Valid for pushing into FIP buffer |
-> | `cmt_fip_write_phys_reg` | `cmt_fip_write_phys_reg` (Section 3.2) | `fip_drain_phys_reg` (Section 3.5) | Physical register being pushed |
-> | `cmt_fip_write_thread` | `cmt_fip_write_thread` (Section 3.2) | `fip_drain_thread` (Section 3.5) | Thread ID |
+> | `cmt_fip_write_valid` | `cmt_fip_write_valid` (Section 3.2) | `cmt_fip_write_valid` (Section 3.4.2) | Valid for pushing into FIP buffer |
+> | `cmt_fip_write_phys_reg` | `cmt_fip_write_phys_reg` (Section 3.2) | `cmt_fip_write_phys_reg` (Section 3.4.2) | Physical register being pushed |
+> | `cmt_fip_write_thread` | `cmt_fip_write_thread` (Section 3.2) | `cmt_fip_write_thread` (Section 3.4.2) | Thread ID |
 >
 > The drain side uses `cmt_fl_free_req_*` signals (Commit → FreeList) to free
 > registers from the FIP buffer. See FreeList block spec Section 2.5 for the
 > three-phase FIP protocol (populate → settle → drain) and Section 3.2 for
-> the `cmt_fip_write_*` signal definitions. See Commit block spec Section 3.5 for
-> the `fip_drain_*` signal definitions and the drain trigger logic.
+> the `cmt_fip_write_*` signal definitions. See Commit block spec Section 2.9 for
+> the FIP drain protocol and Section 3.4.2 for the `cmt_fip_write_*` signal
+> definitions (Rename → Commit FIP write interface) and Section 3.4.1 for the
+> `cmt_fl_free_req_*` signal definitions (Commit → FreeList reclamation
+> interface).
 >
-> **Naming convention note:** The Rename spec and FreeList spec both use
-> `cmt_fip_write_*` for the Rename→Commit FIP write interface. The Commit spec
-> uses `fip_drain_*` for the Commit→FreeList drain side. A hardware
+> **Naming convention note:** The Rename spec, FreeList spec, and Commit spec
+> all use `cmt_fip_write_*` for the Rename→Commit FIP write interface. The
+> Commit→FreeList drain side uses `cmt_fl_free_req_*` signals. A hardware
 > implementation should adopt a single canonical naming convention to reduce
 > cognitive load. Recommended: `fip_write_*` for the Rename→FIP write side,
-> `fip_drain_*` for the Commit→FreeList drain side.
+> `cmt_fl_free_*` for the Commit→FreeList drain side.
 
 ### 3.7 Rename ↔ ROB Interface (Insertion + Structural Hazard Check)
 
@@ -3587,6 +3587,11 @@ signal replacing a Rename-internal mechanism.
 - Added explicit C++ source reference (`serializeAfter()` at rename.cc:1454-1465)
   explaining the historical reason for the misplacement.
 - Added cross-reference to this review issue resolution (Section 10.10).
+- **Follow-up change:** Moved `bc_serialize_after_active` from the "From IEW"
+  section (3.2.1) into its own subsection "3.2.1b Cross-Referenced Signal
+  (Commit → IQ, Not Consumed by Rename)", eliminating the MISPLACED SIGNAL
+  warning. The signal definition is now in a semantically correct location
+  that makes clear it is not consumed by Rename.
 
 ### 10.11 MEDIUM RENAME-M6: Backward Bus Combinational Timing Prerequisite Qualification
 
@@ -3982,6 +3987,12 @@ hardware implementors who may optimize by using `NumRegClasses_renameable`.
   explaining that `fl_alloc_empty[MiscRegClass]` is always deasserted, that
   hardware implementations may optionally use `NumRegClasses_renameable` (7),
   and that checkpoint SRAM sizing must use `NumRegClasses_renameable`.
+- **Follow-up change:** Updated `rmap_free_entries` signal definitions in
+  Sections 2.8 and 3.3.2 to use `NumRegClasses_renameable` (7) as the default
+  width, matching the RenameMap block spec (Section 3.1.2). The ASCII diagram
+  in Section 2.8 was also updated. The Section 3.4.2 note was revised to
+  reflect that `rmap_free_entries` now defaults to `NumRegClasses_renameable`
+  rather than treating it as an optional optimization.
 
 ### 10.27 MEDIUM MM-S2: cmt_fip_write_* and cmt_fl_free_req_* Cross-References Should Be Explicit
 

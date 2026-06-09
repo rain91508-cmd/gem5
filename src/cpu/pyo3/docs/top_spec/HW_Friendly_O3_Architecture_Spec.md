@@ -189,9 +189,12 @@ rename history for squash/commit recovery. Handles serializing instructions.
 > that must not allow younger instructions to execute until they commit (e.g.,
 > writes to serializing control registers); these pass through Rename but are
 > marked so that younger instructions are held until the serializing instruction
-> commits. A hardware implementation must provide a `bc_rename_serialize_stall`
+> commits. A hardware implementation should provide a `bc_rename_serialize_stall`
 > signal (or equivalent) that gates Rename's output while in `SerializeStall`,
-> preventing any instructions from being emitted until the ROB drains.
+> preventing any instructions from being emitted until the ROB drains. This
+> signal is **optional** — a minimal implementation can use `bc_rename_block`
+> alone (see the Rename block spec, Section 3.2.3, for the classification
+> rationale).
 >
 > **HW Implementation Note on `SerializeAfter`:** Unlike `SerializeBefore`
 > (which stalls in Rename), `SerializeAfter` instructions pass through the
@@ -2936,7 +2939,7 @@ fields are needed.
 | `bc_misp_inst_tid` | ThreadIdWidth | Thread ID |
 | `bc_misp_inst_pc` | AddrWidth | PC of mispredicting branch |
 
-**`bc_squash_inst`** — instruction causing non-mispredict squash:
+**`bc_squash_inst`** — instruction causing the squash (set for **all** IEW-originated squashes, including branch mispredicts and memory violations; NULL for trap/TC squashes — see Section 3.2 signal table for full semantics):
 
 | Signal | Width | Description |
 |--------|-------|-------------|
