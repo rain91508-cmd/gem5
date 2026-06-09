@@ -906,21 +906,21 @@ The `rob_free_entries` signal is also broadcast to IEW via the backward bus (`bc
 
 ## 3. Interfaces
 
-**Top-level spec signal consistency note:** The following signals defined in
-this block spec are missing from the top-level spec's interface signal tables
-and should be added in a future update:
+**Top-level spec signal consistency note:** All signals defined in
+this block spec that were previously missing or had discrepancies in the
+top-level spec's interface signal tables have now been resolved.
 
-| Signal | Block Spec Section | Top-Level Spec Section | Gap |
-|--------|-------------------|----------------------|-----|
-| `rob_clear_can_commit_req` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
-| `rob_clear_can_commit_seqnum` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
-| `rob_clear_can_commit_thread` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
-| `rob_youngest_seqnum` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
-| `rob_entries_changed` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
-| `rob_squash_walk_abort` | 3.4 | 3.3.4 | Missing from ROB → Rename squash recovery walk response table |
-| `rob_is_full` width | 3.2 | 3.3.4 | Width mismatch: block spec defines `MaxThreads` (per-thread vector); top-level spec defines `1` |
-| `rob_head_ready_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
-| `rob_head_valid_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
+| Signal | Block Spec Section | Top-Level Spec Section | Gap | Status |
+|--------|-------------------|----------------------|-----|--------|
+| `rob_clear_can_commit_req` | 3.5 | 3.3.12 | Missing from Commit → ROB table | **[Resolved]** — Present at L1901 |
+| `rob_clear_can_commit_seqnum` | 3.5 | 3.3.12 | Missing from Commit → ROB table | **[Resolved]** — Added at L1904 |
+| `rob_clear_can_commit_thread` | 3.5 | 3.3.12 | Missing from Commit → ROB table | **[Resolved]** — Present at L1902 |
+| `rob_youngest_seqnum` | 3.6 | 3.3.12 | Missing from ROB → Commit table | **[Resolved]** — Added to ROB→Commit response table |
+| `rob_entries_changed` | 3.6 | 3.3.12 | Missing from ROB → Commit table | **[Resolved]** — Added to ROB→Commit response table |
+| `rob_squash_walk_abort` | 3.4 | 3.3.4 | Missing from ROB → Rename squash recovery walk response table | **[Resolved]** — Added at L1150 |
+| `rob_is_full` width | 3.2 | 3.3.4 | Width mismatch: block spec defines `MaxThreads` (per-thread vector); top-level spec defines `1` | **[Resolved]** — Width updated to `MaxThreads` at L1131 |
+| `rob_head_ready_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table | **[Resolved]** — Added to ROB→Commit response table |
+| `rob_head_valid_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table | **[Resolved]** — Added to ROB→Commit response table |
 
 ### 3.1 Rename → ROB (Insert Request — up to InsertWidth per cycle)
 

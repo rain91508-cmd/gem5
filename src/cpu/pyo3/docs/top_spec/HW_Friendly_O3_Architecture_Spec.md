@@ -769,11 +769,11 @@ with annotations showing their gem5 origin.
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Clear pending interrupt | `CommitComm.clearInterrupt` (*F) |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Trap is pending | `CommitComm.trapPending` (*F) |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode-detected squash (redirects Fetch) | `DecodeComm.squash` |
-| `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode squash-causing instruction (consumed by BAC for BPU recovery via `squashFromDecode` and by Fetch for PC redirect). **Note:** This maps to `DecodeComm.squashInst`, NOT `DecodeComm.mispredictInst` — the latter is dead code (written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer; see Appendix A.2). | `DecodeComm.squashInst` |
+| `bc_decode_squash_inst_to_fetch[MaxThreads]` | SquashInfoWidth | Decode squash-causing instruction (consumed by BAC for BPU recovery via `squashFromDecode` and by Fetch for PC redirect). Only minimal identification fields are needed (seqNum + pc + tid) — narrower than full `DynInstWidth`. **Note:** This maps to `DecodeComm.squashInst`, NOT `DecodeComm.mispredictInst` — the latter is dead code (written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer; see Appendix A.2). | `DecodeComm.squashInst` |
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode-detected branch mispredict flag (consumed by BAC for branch predictor recovery at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347)) | `DecodeComm.branchMispredict` |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode-detected branch taken flag (consumed by BAC for branch predictor update at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351)) | `DecodeComm.branchTaken` |
 | `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | SeqNum of decode-squashed instruction (used by BAC to squash BP state at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355)) | `DecodeComm.doneSeqNum` |
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Corrected PC from decode mispredict. This is a **single wire** fanned out to three consumers: BAC (redirect at [bac.cc:344](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344)), Fetch (PC update at [fetch.cc:957](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L957)), and Decode itself ([decode.cc](file:///home/cp/gem5/src/cpu/o3/decode.cc)). In gem5, all three read `DecodeComm.nextPC` at [comm.hh:127](file:///home/cp/gem5/src/cpu/o3/comm.hh#L127). **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `DecodeComm.nextPC` |
+| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Corrected PC from decode mispredict. This is a **single wire** fanned out to BAC (redirect at [bac.cc:344](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344)) and Fetch (PC update at [fetch.cc:957](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L957)). Decode writes this signal but does **not** read it back — the `setPredTarg()` update at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741) writes to the instruction object (SW-only bookkeeping), not to the backward bus. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `DecodeComm.nextPC` |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode signals Fetch to stop sending instructions (backpressure from Decode's skid buffer). **Produced by Decode** at [decode.cc:282](file:///home/cp/gem5/src/cpu/o3/decode.cc#L282), **consumed by Fetch** at [fetch.cc:922-928](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L928). | `TimeStruct.decodeBlock` |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode signals Fetch to resume sending instructions (skid buffer drained). **Produced by Decode** at [decode.cc:298](file:///home/cp/gem5/src/cpu/o3/decode.cc#L298), **consumed by Fetch** at [fetch.cc:922-928](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L928). | `TimeStruct.decodeUnblock` |
 
@@ -992,6 +992,12 @@ Source: [rename_map.hh:L122](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L122)
 
 Source: [rename_map.hh:L135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135). Used by both Rename (squash recovery) and Commit (commit update).
 
+> **Note on RenameMap checkpoint signals:** The RenameMap checkpoint save/restore
+> signals (`rmap_ckpt_*`) are defined in Section 3.3.22b. They are cross-referenced
+> here for discoverability. Similarly, the FreeList checkpoint signals (`fl_ckpt_*`)
+> are defined in Section 3.3.22b and are required for atomic checkpoint save/restore
+> (the RenameMap and FreeList checkpoint signals must be asserted simultaneously).
+
 ---
 
 #### 3.3.2 Rename ↔ FreeList Interface
@@ -1018,8 +1024,8 @@ for all destination registers across all instructions renamed in a cycle:
 |--------|-------|-------------|
 | `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if class is empty. |
 | `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
-| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
-| `fl_alloc_count[NumRegClasses]` | `ceil(log2(NumPhysRegs_max + 1)) × NumRegClasses` | Per-class free register count. Always valid — not gated by any request. Used by `canRenameBundle()` for bundle-level admission control. See FreeList block spec Section 3.1.3 for full specification. |
+| `fl_alloc_empty[NumRegClasses_renameable]` | `NumRegClasses_renameable` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
+| `fl_alloc_count[NumRegClasses_renameable]` | `ceil(log2(NumPhysRegs_max + 1)) × NumRegClasses_renameable` | Per-class free register count. Always valid — not gated by any request. Used by `canRenameBundle()` for bundle-level admission control. See FreeList block spec Section 3.1.3 for full specification. |
 
 ###### gem5 Function Call Mapping
 
@@ -1128,7 +1134,7 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 |--------|-------|-------------|
 | `rob_insert_ack[InsertWidth]` | InsertWidth | Per-instruction insertion acknowledged. Array index `i` corresponds to `rob_insert_req_valid[i]`. |
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries |
-| `rob_is_full` | 1 | ROB is full (per thread or total) |
+| `rob_is_full` | MaxThreads | Per-thread ROB fullness. `rob_is_full[tid] = 1` when thread `tid` cannot insert more instructions. Per-thread vector allows per-partition fullness tracking across SMT threads. |
 | `rob_is_empty` | 1 | ROB is empty (simple structural check — `rob->isEmpty(tid)`). Used by Rename for ROB capacity hazard checking. **Do not confuse with `bc_rob_empty`** (Section 3.2.1), which is the four-way conjunction signal (`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`) used for `SerializeStall` exit detection. The simple `rob_is_empty` is insufficient for `SerializeStall` exit because it does not account for in-flight store writebacks. |
 
 ##### Rename → ROB (squash recovery read)
@@ -1148,6 +1154,7 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 | `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | Previous physical register (for `rmap_set_req`) |
 | `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | Allocated physical register (for `freeingInProgress`) |
 | `rob_squash_walk_done` | 1 | Walk complete (all entries from start to tail processed) |
+| `rob_squash_walk_abort` | 1 | Abort current walk. Asserted when a superseding squash targets an earlier seqNum while a walk is in progress. See ROB block spec §2.7.2 for superseding squash behavior. |
 
 > **Note on ROB walk interface purpose:** This interface is required for the
 > ROB-based squash recovery algorithm (Section 3.3.14). In gem5, squash recovery
@@ -1900,6 +1907,7 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `rob_find_seqnum` | SeqNumWidth | Sequence number to find |
 | `rob_clear_can_commit_req` | 1 | Clear `canCommit` flag on head instruction (used when non-speculative instruction at ROB head has not yet executed) |
 | `rob_clear_can_commit_thread` | ThreadIdWidth | Thread ID for clear canCommit |
+| `rob_clear_can_commit_seqnum` | SeqNumWidth | Sequence number of the entry to clear (always the head instruction's seqnum — ROB block spec §2.6.3 mandates head_ptr short-circuit, bypassing associative lookup) |
 
 ##### ROB → Commit (response)
 | Signal | Width | Description |
@@ -1913,6 +1921,10 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `rob_find_inst` | DynInstWidth | Found instruction |
 | `rob_can_commit` | 1 | Some head is committable |
 | `rob_free_entries` | log2(ROBSize+1) | Free ROB entries (per thread) |
+| `rob_youngest_seqnum` | SeqNumWidth | Sequence number of the youngest (most recently inserted) instruction per thread. Used by Commit for squash validation (`squashedSeqNum <= rob_youngest_seqnum`). See ROB block spec §2.2 for ownership rationale. |
+| `rob_entries_changed` | MaxThreads | Per-thread pulsed signal asserted for one cycle when `count[tid]` changes (insert, retire, squash completion). Used by Commit to gate `checkEmptyROB` and broadcast free-entry counts to IEW. See ROB block spec §2.10 for capture requirement. |
+| `rob_head_ready_per_thread[MaxThreads]` | MaxThreads | Per-thread head readiness vector. Replaces global `rob_head_ready` for SMT thread selection. See ROB block spec §2.3.1 for the global pointer elimination rationale. |
+| `rob_head_valid_per_thread[MaxThreads]` | MaxThreads | Per-thread head validity vector. Replaces global `rob_head_valid` for SMT thread selection. |
 
 ###### gem5 Function Call Mapping
 
@@ -2123,13 +2135,13 @@ via the vectorized `cmt_fl_free_req_*` interface) when drain is active.
 > larger than 64 entries. The checkpoint mechanism is implementation-specific and
 > not part of gem5's O3 model (gem5 uses the history buffer approach exclusively).
 > A hardware implementation using checkpointing needs: (1) a checkpoint save
-> interface (`rmap_checkpoint_save_valid`, `rmap_checkpoint_id`) triggered at
+> interface (`rmap_ckpt_save_valid`, `rmap_ckpt_save_id`) triggered at
 > branch prediction points, (2) a checkpoint restore interface
-> (`rmap_checkpoint_restore_valid`, `rmap_checkpoint_id`) triggered on squash,
+> (`rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`) triggered on squash,
 > which bulk-restores the rename map from the checkpoint SRAM, and (3) a
 > parallel `freeingInProgress` walk of the ROB (between the checkpoint and the
 > squash point) to identify squashed physical registers for delayed reclamation.
-> The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register
+> The checkpoint SRAM holds `NumArchRegs × NumRegClasses_renameable` physical register
 > mappings per checkpoint. The RenameMap checkpoint signals are defined in
 > Section 3.3.22b. The FreeList checkpoint signals (`fl_ckpt_save_valid`,
 > `fl_ckpt_save_id`, `fl_ckpt_restore_valid`, `fl_ckpt_restore_id`,
@@ -2610,34 +2622,35 @@ following hardware signals:
 ##### Rename → RenameMap (checkpoint save)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_checkpoint_save_valid` | 1 | Save current rename map state to checkpoint SRAM |
-| `rmap_checkpoint_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to save into |
-| `rmap_checkpoint_tid` | ThreadIdWidth | Thread ID |
+| `rmap_ckpt_save_valid` | 1 | Save current rename map state to checkpoint SRAM |
+| `rmap_ckpt_save_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID to save into |
+| `rmap_ckpt_tid` | ThreadIdWidth | Thread ID |
 
 ##### RenameMap → Rename (checkpoint save acknowledgment)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_checkpoint_save_ack` | 1 | Checkpoint save complete |
-| `rmap_checkpoint_save_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was saved |
+| `rmap_ckpt_save_done` | 1 | Checkpoint save complete |
+| `rmap_ckpt_save_done_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID that was saved |
 
 ##### Rename → RenameMap (checkpoint restore)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_checkpoint_restore_valid` | 1 | Restore rename map from checkpoint SRAM |
-| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to restore from |
-| `rmap_checkpoint_restore_tid` | ThreadIdWidth | Thread ID |
+| `rmap_ckpt_restore_valid` | 1 | Restore rename map from checkpoint SRAM |
+| `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID to restore from |
+| `rmap_ckpt_restore_tid` | ThreadIdWidth | Thread ID |
 
 ##### RenameMap → Rename (checkpoint restore acknowledgment)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_checkpoint_restore_ack` | 1 | Checkpoint restore complete |
-| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was restored |
+| `rmap_ckpt_restore_done` | 1 | Checkpoint restore complete |
+| `rmap_ckpt_restore_done_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID that was restored |
 
-> **Design parameter: `MaxCheckpoints`** — maximum number of rename map
+> **Design parameter: `NumCheckpoints`** — number of rename map
 > checkpoints per thread. Must be at least as large as the maximum number of
 > in-flight branch predictions. Typical values: 32–128 (one per predicted
-> branch). Each checkpoint holds `NumArchRegs × NumRegClasses` physical
-> register mappings. The checkpoint SRAM is indexed by `rmap_checkpoint_id`.
+> branch). Each checkpoint holds `NumArchRegs × NumRegClasses_renameable` physical
+> register mappings plus FreeList state (head, tail, count per class).
+> The checkpoint SRAM is indexed by `rmap_ckpt_save_id`.
 >
 > **Checkpoint save trigger:** Checkpoints are saved at branch prediction
 > points (each predicted branch allocates a checkpoint slot). The checkpoint
@@ -3310,7 +3323,7 @@ This parameter must be defined alongside `MaxWidth`, `ROBSize`, `IQSize`, etc.
 >    most real O3 processors (e.g., ARM Cortex-A series, Intel P6-family) because
 >    it bounds squash recovery latency to `checkpoint_interval + SquashWidth`
 >    cycles regardless of ROB size. The checkpoint SRAM area is modest: one
->    checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings
+>    checkpoint holds `NumArchRegs × NumRegClasses_renameable` physical register mappings
 >    (typically 200–400 entries × log2(NumPhysRegs) bits each). With per-branch
 >    checkpointing, squash recovery completes in `SquashWidth` cycles (just the
 >    `freeingInProgress` walk). See Section 3.3.14 for the `freeingInProgress`
@@ -3709,7 +3722,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | Execute | RegFile | `exec_to_regfile` + `rf_to_exec` | `cpu->getReg/setReg()` | Bidirectional |
 | WB (IEW) | ROB | `wb_to_rob` | Implicit via shared `DynInstPtr` in gem5; explicit interface required for HW (Section 3.3.22) | Forward |
 | Fetch | BAC | `bac_resteer` | `bacResteer()` — Fetch-initiated redirect (decoupled mode); defined in BAC block spec Section 3.6, top-level spec Section 3.3.22a | Bidirectional |
-| Rename | RenameMap | `rmap_checkpoint` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
+| Rename | RenameMap | `rmap_ckpt` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
 | IQ | Scoreboard | `iq_to_scoreboard` | IQ dispatch-time readiness query (Section 3.3.6) | Bidirectional |
 | CPU Control | Scoreboard | `cpu_to_scoreboard_reset` | `sb_reset_valid` — Scoreboard reset for runtime reset or power-up initialization (Section 3.3.3) | Forward |
 | Commit | ROB | `commit_to_rob` + `rob_to_commit` | `rob->readHeadInst/retireHead/squash()` | Bidirectional |
@@ -3823,7 +3836,7 @@ spec to address them.
 - **Changes:**
   1. Added Section 3.3.22a (Fetch → BAC: `bac_resteer`) with full signal table, protocol description, and timing diagram. Cross-referenced BAC block spec Section 3.6.
   2. Added Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface) with full signal tables for save and restore operations, design parameter `MaxCheckpoints`, and trigger conditions.
-  3. Updated Summary of Interfaces (Section 7) to include three previously missing entries: Fetch→BAC (`bac_resteer`), Rename→RenameMap (`rmap_checkpoint`), and IQ→Scoreboard (`iq_to_scoreboard`).
+  3. Updated Summary of Interfaces (Section 7) to include three previously missing entries: Fetch→BAC (`bac_resteer`), Rename→RenameMap (`rmap_ckpt`), and IQ→Scoreboard (`iq_to_scoreboard`).
   4. Added `MaxCheckpoints` parameter to Design Parameter Summary (Section 5.7).
 
 ### B.3 Kimi Review Issues

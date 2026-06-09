@@ -260,7 +260,7 @@ gem5 source: [commit.cc:1160-1247](file:///home/cp/gem5/src/cpu/o3/commit.cc#L11
 
 #### 2.3.3 Normal Commit
 
-For a successfully executed, fault-free instruction. Steps 1–6 execute
+For a successfully executed, fault-free instruction. Steps 1–2 and 4–6 execute
 inside `commitHead()` ([commit.cc:1110-1292](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1110-L1292));
 steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
 ([commit.cc:986-1098](file:///home/cp/gem5/src/cpu/o3/commit.cc#L986-L1098)):
@@ -360,7 +360,7 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
 
     gem5 source: [commit.cc:1035](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1035).
 
-12. **`lastCommittedSeqNum` update**: `lastCommittedSeqNum[tid] = head_inst->seqNum`
+12. **`lastCommitedSeqNum` update**: `lastCommitedSeqNum[tid] = head_inst->seqNum`
     records the sequence number of the last committed instruction. Used by
     `squashAll()` to determine the squash boundary when the ROB is empty
     ([commit.cc:1038](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1038)).
@@ -376,7 +376,7 @@ steps 7–15 execute in `commitInsts()` after `commitHead()` returns `true`
     `cpu->commitDrained(tid)` is invoked, and `drainImminent` is set to `true`.
     This ensures the pipeline drains at a clean instruction boundary
     ([commit.cc:1045-1056](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1045-L1056)).
-    The full drain sequence — including the `squashAfter` call, `lastCommittedSeqNum`
+    The full drain sequence — including the `squashAfter` call, `lastCommitedSeqNum`
     fallback in `squashAll()`, and `bc_rob_empty` assertion — is documented in
     Section 2.4.4 ("`rob_empty` vs `rob_head_seqnum` during drain"). The drain
     state variables (`drainPending`, `drainImminent`) are listed in Section 2.11.
@@ -558,9 +558,9 @@ gem5 source: [commit.cc:786-845](file:///home/cp/gem5/src/cpu/o3/commit.cc#L786-
 
 The `squashAll(tid)` helper performs the common squash operations:
 
-1. Determines `squashed_inst`: if ROB is empty, uses `lastCommittedSeqNum[tid]`;
+1. Determines `squashed_inst`: if ROB is empty, uses `lastCommitedSeqNum[tid]`;
    otherwise `rob->readHeadInst(tid)->seqNum - 1`.
-2. Sets `youngestSeqNum[tid] = lastCommittedSeqNum[tid]`.
+2. Sets `youngestSeqNum[tid] = lastCommitedSeqNum[tid]`.
 3. Calls `rob->squash(squashed_inst, tid)`.
 4. Sets `doneSeqNum`, `squash = true`, `robSquashing = true` on backward bus.
 5. Clears `mispredictInst` and `squashInst` (set by caller if needed).
@@ -570,19 +570,19 @@ The `squashAll(tid)` helper performs the common squash operations:
 draining (Section 2.3.3 step 14), the ROB may become empty after the last
 instruction commits. In this state, `rob->readHeadInst(tid)` is invalid
 (there is no head instruction), so `squashAll()` uses
-`lastCommittedSeqNum[tid]` as the fallback squash boundary. This is correct
-because `lastCommittedSeqNum[tid]` was updated to the last committed
+`lastCommitedSeqNum[tid]` as the fallback squash boundary. This is correct
+because `lastCommitedSeqNum[tid]` was updated to the last committed
 instruction's seqNum in the same cycle (Section 2.3.3 step 12), and the
 drain's `squashAfter()` call occurs after the commit. The
 `bc_rob_empty[tid]` signal (Section 2.7) is asserted when the ROB empties
 during drain, which signals Rename to exit `SerializeStall` if it was
 waiting for the ROB to drain. The drain sequence is:
 
-1. Last instruction commits → `lastCommittedSeqNum[tid]` updated.
+1. Last instruction commits → `lastCommitedSeqNum[tid]` updated.
 2. `drainPending` check triggers `squashAfter(tid, head_inst)`.
 3. `commitStatus[tid] = SquashAfterPending`.
 4. Next cycle: `squashFromSquashAfter()` calls `squashAll()`, which uses
-   `lastCommittedSeqNum[tid]` (ROB is now empty).
+   `lastCommitedSeqNum[tid]` (ROB is now empty).
 5. `bc_rob_empty[tid]` asserts (four-way conjunction satisfied).
 6. Rename exits `SerializeStall` (if applicable).
 
@@ -1216,15 +1216,10 @@ different physical register.
 
 **Critical implementation note:** The FreeList must NOT combinationally
 propagate the freed register to a Rename allocation within the same cycle
-N. The free must be registered. This is satisfied by two mechanisms
-depending on the reclamation path:
-- **Commit-time frees** (normal path): The `cmt_fl_free_req_valid` signal
-  and physical register number are computed combinationally in cycle N but
-  the FreeList entry only becomes available at the start of cycle N+1
-  (registered write port on the FreeList).
-- **FIP drain frees** (squash recovery path): The freed register is written
-  to the FIP buffer in cycle N and only becomes available for drain to the
-  FreeList in cycle N+1 or later (registered write port on the FIP buffer).
+N. The free must be registered. This is naturally satisfied by the FIP
+buffer's registered write port — the freed register is written to the FIP
+in cycle N and only becomes available for drain to the FreeList in cycle
+N+1 or later.
 
 **Buffer structure:** The `freeingInProgress` buffer is a per-thread FIFO
 owned by Commit. Each entry is a `PhysRegIdWidth`-wide physical register
@@ -1399,7 +1394,7 @@ independently: `bc_interrupt_pending[tid]` is gated by the global
 | `drainPending` | Global | Set by `drain()` to request pipeline drain at the next instruction boundary. | [commit.hh:405](file:///home/cp/gem5/src/cpu/o3/commit.hh#L405) |
 | `drainImminent` | Global | Set after `squashAfter` is issued for drain. Indicates interrupts are disabled and pipeline is being flushed. Cleared by `drainResume()`. | [commit.hh:412](file:///home/cp/gem5/src/cpu/o3/commit.hh#L412) |
 | `youngestSeqNum[MaxThreads]` | Per-thread | Sequence number of the youngest valid instruction in the ROB. Updated on ROB insertion and squash. Used for IEW squash age guard. **Dual-writer note:** Both Commit (on squash, Section 2.4.3) and Rename (on ROB insertion) write this variable. The canonical ownership and arbitration protocol is documented in Section 7.5. | [commit.hh:428](file:///home/cp/gem5/src/cpu/o3/commit.hh#L428) |
-| `lastCommittedSeqNum[MaxThreads]` | Per-thread | Sequence number of the last committed instruction. Updated on each commit. Used by `squashAll()` when ROB is empty. | [commit.hh:431](file:///home/cp/gem5/src/cpu/o3/commit.hh#L431) |
+| `lastCommitedSeqNum[MaxThreads]` | Per-thread | Sequence number of the last committed instruction. Updated on each commit. Used by `squashAll()` when ROB is empty. | [commit.hh:431](file:///home/cp/gem5/src/cpu/o3/commit.hh#L431) |
 | `squash_in_progress[MaxThreads]` | Per-thread | Derived from `commitStatus[tid] == ROBSquashing`. True while the ROB is actively squashing (between squash initiation and `rob->isDoneSquashing(tid)` returning true). Used as the drain condition for `freeingInProgress` buffer (Section 2.9) — when false, the squash is confirmed complete and Commit can drain buffered physical registers to the FreeList. In gem5, the equivalent check is `fromCommit->commitInfo[tid].robSquashing` read by Rename; this spec internalizes it as a Commit-local flag since Commit itself produces `robSquashing`. | Derived from `commitStatus[tid]` at [commit.hh:108](file:///home/cp/gem5/src/cpu/o3/commit.hh#L108) |
 | `noSquashFromTC[MaxThreads]` | Per-thread | Temporarily set to `true` during trap execution and interrupt processing to prevent state updates from triggering TC squashes. Cleared after the critical section. | `thread[tid]->noSquashFromTC` at [commit.cc:691,1210,1223](file:///home/cp/gem5/src/cpu/o3/commit.cc#L691) |
 | `committedStores[MaxThreads]` | Per-thread | Per-thread flip-flop: set when a store or atomic instruction commits ([commit.cc:1287-1288](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1287-L1288)); cleared at the start of each tick ([commit.cc:613](file:///home/cp/gem5/src/cpu/o3/commit.cc#L613)). Participates in the `emptyROB` four-way conjunction (Section 2.7) to prevent a race where the ROB empties on the same cycle a store commits. Not an interface signal — internal to Commit. Affects `bc_rob_empty` output. | [commit.hh:437](file:///home/cp/gem5/src/cpu/o3/commit.hh#L437) |
@@ -1453,7 +1448,7 @@ define the initialization values:
 | `squashAfterInst[tid]` | `NULL` | No buffered squashAfter ([commit.cc:141](file:///home/cp/gem5/src/cpu/o3/commit.cc#L141)). In hardware, stored as `squashAfterSeqNum[tid]` (64-bit) + `squashAfterPC[tid]` (ISA-dependent) — see Section 2.6 holding register specification. |
 | `pc[tid]` | ISA-specific reset PC | From `params.isa[0]->newPCState()` ([commit.cc:142](file:///home/cp/gem5/src/cpu/o3/commit.cc#L142)) |
 | `youngestSeqNum[tid]` | `0` | No instructions in ROB ([commit.cc:143](file:///home/cp/gem5/src/cpu/o3/commit.cc#L143)) |
-| `lastCommittedSeqNum[tid]` | `0` | No committed instructions ([commit.cc:144](file:///home/cp/gem5/src/cpu/o3/commit.cc#L144)) |
+| `lastCommitedSeqNum[tid]` | `0` | No committed instructions ([commit.cc:144](file:///home/cp/gem5/src/cpu/o3/commit.cc#L144)) |
 | `trapInFlight[tid]` | `false` | No trap in flight ([commit.cc:145](file:///home/cp/gem5/src/cpu/o3/commit.cc#L145)) |
 | `committedStores[tid]` | `false` | No stores committed ([commit.cc:146](file:///home/cp/gem5/src/cpu/o3/commit.cc#L146)) |
 | `checkEmptyROB[tid]` | `false` | No empty ROB check pending ([commit.cc:147](file:///home/cp/gem5/src/cpu/o3/commit.cc#L147)) |
@@ -1539,26 +1534,34 @@ given thread, and the `cmt_map_is_commit` qualifier unambiguously identifies
 which source is active.
 
 **Top-level spec signal consistency note:** The following signals defined in
-this block spec are missing or have incorrect dimensions in the top-level spec
-(HW_Friendly_O3_Architecture_Spec.md) and should be added in a future update:
+this block spec were missing or had incorrect dimensions in the top-level spec
+(HW_Friendly_O3_Architecture_Spec.md). All items below have been resolved in
+the top-level spec:
 
-| Signal | Block Spec Section | Top-Level Spec Section | Gap (Resolved) |
-|--------|-------------------|----------------------|-----|
-| `rob_clear_can_commit_req` | 3.2.1 | 3.3.12 | **Resolved:** Added to Commit → ROB table |
-| `rob_clear_can_commit_thread` | 3.2.1 | 3.3.12 | **Resolved:** Added to Commit → ROB table |
-| `cmt_map_set_req_valid` | 3.3.1 | 3.3.13 | **Resolved:** Width updated to `[commitWidth × MaxDestRegs]` |
-| `cmt_map_arch_reg` | 3.3.1 | 3.3.13 | **Resolved:** Width updated to `RegIdWidth × commitWidth × MaxDestRegs` |
-| `cmt_map_phys_reg` | 3.3.1 | 3.3.13 | **Resolved:** Width updated to `PhysRegIdWidth × commitWidth × MaxDestRegs` |
-| `bc_non_spec_seqnum` | 3.5.4 | 3.2.1 (IEW) | **Resolved:** Present in IEW section |
-| `bc_strictly_ordered_load` | 3.5.4 | 3.2.1 (IEW) | **Resolved:** Present in IEW section |
-| `bc_strictly_ordered` | 3.5.4 | 3.2.1 (IEW) | **Resolved:** Present in IEW section |
-| `cmt_fip_write_valid` | 3.4.2 | 3.3.14 | **Resolved:** Added to Rename → Commit (FIP buffer population) table |
-| `cmt_fip_write_phys_reg` | 3.4.2 | 3.3.14 | **Resolved:** Added to Rename → Commit (FIP buffer population) table |
-| `cmt_fip_write_thread` | 3.4.2 | 3.3.14 | **Resolved:** Added to Rename → Commit (FIP buffer population) table |
-| `bc_squash_inst` | 3.5.1 | 3.2.1 (Fetch) | **Resolved:** Description updated — now correctly states `bc_squash_inst` is set for all IEW-originated squashes including branch mispredicts, with guidance to prefer `bc_mispredict_inst` for branch-specific handling. |
-| `cmt_map_is_commit` | 3.3.1 | 3.3.13 | **Resolved:** Granularity now explicitly specified as a global cycle qualifier (1 bit for all slots), not per-slot. |
-| Top-level spec Section 2.7 | 7.1 | 2.7 | **Resolved:** Reclamation description updated to reflect direct Commit→FreeList deviation. |
-| Top-level spec Section 3.3.14 | 2.9, 7.3 | 3.3.14 | **Resolved:** FIP buffer location now definitively specified as physically located in Commit, not ambiguous. |
+| Signal | Block Spec Section | Top-Level Spec Section | Status | Resolution |
+|--------|-------------------|----------------------|--------|------------|
+| `rob_clear_can_commit_req` | 3.2.1 | 3.3.12 | **[Resolved]** | Added to Commit → ROB table |
+| `rob_clear_can_commit_thread` | 3.2.1 | 3.3.12 | **[Resolved]** | Added to Commit → ROB table |
+| `cmt_map_set_req_valid` | 3.3.1 | 3.3.13 | **[Resolved]** | Width updated to `[commitWidth × MaxDestRegs]` |
+| `cmt_map_arch_reg` | 3.3.1 | 3.3.13 | **[Resolved]** | Width updated to `RegIdWidth × commitWidth × MaxDestRegs` |
+| `cmt_map_phys_reg` | 3.3.1 | 3.3.13 | **[Resolved]** | Width updated to `PhysRegIdWidth × commitWidth × MaxDestRegs` |
+| `bc_non_spec_seqnum` | 3.5.4 | 3.2.1 (IEW) | **[Resolved]** | Present in IEW section |
+| `bc_strictly_ordered_load` | 3.5.4 | 3.2.1 (IEW) | **[Resolved]** | Present in IEW section |
+| `bc_strictly_ordered` | 3.5.4 | 3.2.1 (IEW) | **[Resolved]** | Present in IEW section |
+| `cmt_fip_write_valid` | 3.4.2 | 3.3.14 | **[Resolved]** | Added to Rename → Commit (FIP buffer population) table |
+| `cmt_fip_write_phys_reg` | 3.4.2 | 3.3.14 | **[Resolved]** | Added to Rename → Commit (FIP buffer population) table |
+| `cmt_fip_write_thread` | 3.4.2 | 3.3.14 | **[Resolved]** | Added to Rename → Commit (FIP buffer population) table |
+| `bc_squash_inst` | 3.5.1 | 3.2.1 (Fetch) | **[Resolved]** | Description updated — now correctly states `bc_squash_inst` is set for all IEW-originated squashes including branch mispredicts |
+| `cmt_map_is_commit` | 3.3.1 | 3.3.13 | **[Resolved]** | Granularity now explicitly specified as a global cycle qualifier (1 bit for all slots) |
+| Top-level spec Section 2.7 | 7.1 | 2.7 | **[Resolved]** | Reclamation description updated to reflect direct Commit→FreeList deviation |
+| Top-level spec Section 3.3.14 | 2.9, 7.3 | 3.3.14 | **[Resolved]** | FIP buffer location now definitively specified as physically located in Commit |
+
+> **Note:** The above gaps were all resolved in the top-level spec. This table
+> is retained for historical reference. The ROB block spec's signal consistency
+> table (ROB_Block_Spec.md §3, L909-923) tracks remaining Open gaps including
+> `rob_clear_can_commit_seqnum`, `rob_youngest_seqnum`, `rob_entries_changed`,
+> `rob_squash_walk_abort`, `rob_is_full` width mismatch, and the per-thread
+> head signals.
 ### 3.1 IEW → Commit Forward Bus: `iew_to_commit`
 
 Replaces gem5 `TimeBuffer<IEWStruct>`. Signal prefix: `ic_`.
@@ -1835,7 +1838,7 @@ backward bus signal to the Commit action that produces it, for quick lookup:
 | `branchTarget` | PCWidth | Actual target address of the branch |
 | `isUnconditional` | 1 | Branch is unconditional (always taken) |
 
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. **Note:** The top-level spec (Section 3.2.1) previously described this signal as "Instruction causing non-mispredict squash," implying it is NULL for branch mispredicts. This has been corrected — the top-level spec now describes `bc_squash_inst` as set for **all** IEW-originated squashes, consistent with the C++ code and this block spec. For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → Fetch/BAC | Combinational | Instruction for frontend re-steer after squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). Only minimal identification fields needed. **Note:** The top-level spec (Section 3.2.1) describes this signal as "Instruction causing non-mispredict squash," implying it is NULL for branch mispredicts. This is **incorrect** — the C++ code sets `squashInst` for all IEW-originated squashes, including branch mispredicts. For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. | `CommitComm.squashInst` at [commit.cc:532,581,835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836) |
 
 **`bc_squash_inst` field subset (SquashInfoWidth):**
 
@@ -1885,7 +1888,7 @@ When `valid = 0` (trap/TC squash), the frontend uses `bc_commit_pc` for re-steer
 
 | Signal | Width | Direction | Timing | Description | gem5 Source |
 |--------|-------|-----------|--------|-------------|-------------|
-| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW → Commit | Combinational (dedicated wire) | IEW/LSQ has stores pending writeback. Used in `emptyROB` four-way conjunction and `bc_non_spec_seqnum` guard. Must be a dedicated IEW→Commit wire, not on shared backward bus. **Timing:** Same-cycle combinational — no register at the IEW→Commit boundary. In gem5, `iewStage->hasStoresToWB(tid)` is a direct function call with no cycle delay; the hardware equivalent is a combinational point-to-point wire. **Naming note:** The top-level spec (Section 3.2.1) lists this as `bc_iew_has_stores_to_wb` in its backward bus IEW section, but the `bc_` prefix is misleading — this is a dedicated point-to-point wire, not a backward bus signal. This spec uses the plain `iew_has_stores_to_wb` naming. **Recommendation:** The top-level spec should either (a) use the plain name `iew_has_stores_to_wb` and note it as a dedicated wire (preferred, since it is not on the backward bus), or (b) add a prominent note that the `bc_` prefix is a naming convention artifact and the signal is a point-to-point wire, not a broadcast signal. | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — cross-stage pointer call |
+| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW → Commit | Combinational (dedicated wire) | IEW/LSQ has stores pending writeback. Used in `emptyROB` four-way conjunction and `bc_non_spec_seqnum` guard. Must be a dedicated IEW→Commit wire, not on shared backward bus. **Timing:** Same-cycle combinational — no register at the IEW→Commit boundary. In gem5, `iewStage->hasStoresToWB(tid)` is a direct function call with no cycle delay; the hardware equivalent is a combinational point-to-point wire. **Naming note [Resolved]:** The top-level spec (Section 3.2.1, L898) now uses the plain `iew_has_stores_to_wb` name (without `bc_` prefix), matching this spec's naming. The top-level spec notes "the `bc_` prefix is omitted to reflect its status as a dedicated point-to-point wire, not a backward bus broadcast signal." | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — cross-stage pointer call |
 
 ### 3.7 SMT Arbitration Signals
 
@@ -2677,7 +2680,7 @@ guard (Section 2.4.3). This is consistent with the gem5 behavior where
 `youngestSeqNum[tid]` is also updated during squash processing:
 - **IEW squash:** Set to `squashed_inst` (the seqNum boundary) at
   [commit.cc:818](file:///home/cp/gem5/src/cpu/o3/commit.cc#L818).
-- **squashAll:** Set to `lastCommittedSeqNum[tid]` at
+- **squashAll:** Set to `lastCommitedSeqNum[tid]` at
   [commit.cc:515](file:///home/cp/gem5/src/cpu/o3/commit.cc#L515).
 
 These squash-path updates remain Commit's responsibility.
@@ -2891,12 +2894,7 @@ section (`bc_non_spec_seqnum`, `bc_strictly_ordered_load`,
 
 **Change:** Added "Top-level spec signal consistency note" table at the start
 of Section 3, listing all 11 signals with their block spec section, top-level
-spec section, and the nature of the gap. **Resolved:** All 11 signal gaps have
-been corrected in the top-level spec: `rob_clear_can_commit_req` and
-`rob_clear_can_commit_thread` added to Section 3.3.12; `cmt_map_set_req_valid`,
-`cmt_map_arch_reg`, `cmt_map_phys_reg` widths corrected in Section 3.3.13;
-`cmt_fip_write_valid`, `cmt_fip_write_phys_reg`, `cmt_fip_write_thread` added
-to new Section 3.3.14 sub-table.
+spec section, and the nature of the gap.
 
 #### COMMIT-M4 (MINOR): `committedStores` not in Key State Variables table
 
@@ -2992,9 +2990,7 @@ description is wrong.
 note table (Section 3) documenting the semantic mismatch. Enhanced the signal
 description in Section 3.5.1 with a note explaining the discrepancy and
 clarifying that for branch mispredicts, both `bc_mispredict_inst` and
-`bc_squash_inst` are non-NULL. **Resolved:** The top-level spec (Section 3.2.1)
-has been corrected to describe `bc_squash_inst` as set for all IEW-originated
-squashes, consistent with this block spec and the C++ code.
+`bc_squash_inst` are non-NULL.
 
 #### COMMIT-S8 (SIGNIFICANT): Missing timing spec for WB→ROB `canCommit` visibility
 
@@ -3071,13 +3067,13 @@ priority ordering.
 
 **Issue (DS review):** The interaction between `rob_empty` and
 `rob_head_seqnum` during pipeline drain could be clarified — specifically,
-how `lastCommittedSeqNum` is used as a fallback when the ROB is empty.
+how `lastCommitedSeqNum` is used as a fallback when the ROB is empty.
 
 **C++ Validation:** In `squashAll()` at
 [commit.cc:509-510](file:///home/cp/gem5/src/cpu/o3/commit.cc#L509-L510),
-when the ROB is empty, `lastCommittedSeqNum[tid]` is used as the squash
+when the ROB is empty, `lastCommitedSeqNum[tid]` is used as the squash
 boundary instead of `rob->readHeadInst(tid)->seqNum - 1`. During drain, the
-last instruction commits (updating `lastCommittedSeqNum`), then
+last instruction commits (updating `lastCommitedSeqNum`), then
 `squashAfter()` is called, and on the next cycle `squashAll()` uses the
 fallback value since the ROB is now empty.
 
@@ -3085,7 +3081,7 @@ fallback value since the ROB is now empty.
 
 **Change:** Added "`rob_empty` vs `rob_head_seqnum` during drain" subsection
 in Section 2.4.4 with a 6-step drain sequence explaining how
-`lastCommittedSeqNum` is used as the fallback and how `bc_rob_empty` asserts
+`lastCommitedSeqNum` is used as the fallback and how `bc_rob_empty` asserts
 to signal Rename.
 
 #### COMMIT-S11 (SIGNIFICANT): `Idle` vs `Running` state simplification and incorrect transition
@@ -3286,7 +3282,7 @@ the current spec (from prior review rounds):
 
 **Validated:** Yes. The physical location was not explicitly stated.
 
-**Change:** Updated Section 2.9 buffer ownership bullet to explicitly state "physically located within the Commit block, not in Rename" with cross-reference to Section 3.4.2 and Section 7.3. **Resolved:** The top-level spec (Section 3.3.14) has been updated to definitively state the FIP buffer is physically located in Commit.
+**Change:** Updated Section 2.9 buffer ownership bullet to explicitly state "physically located within the Commit block, not in Rename" with cross-reference to Section 3.4.2 and Section 7.3.
 
 #### COMMIT-M15 (MINOR): `cmt_map_is_commit` width/granularity is unclear
 
@@ -3296,7 +3292,7 @@ the current spec (from prior review rounds):
 
 **Validated:** Yes. The granularity was not specified.
 
-**Change:** Added "Granularity" note to Section 3.3.1 `cmt_map_is_commit` signal description, clarifying it is a global cycle qualifier (1 bit for all slots), not per-slot. **Resolved:** The top-level spec (Section 3.3.13) has been updated to include the `cmt_map_is_commit` granularity note.
+**Change:** Added "Granularity" note to Section 3.3.1 `cmt_map_is_commit` signal description, clarifying it is a global cycle qualifier (1 bit for all slots), not per-slot.
 
 #### COMMIT-M16 (MINOR): `iew_has_stores_to_wb` timing not explicitly stated as same-cycle combinational
 
@@ -3306,7 +3302,7 @@ the current spec (from prior review rounds):
 
 **Validated:** Yes. The explicit timing statement was missing.
 
-**Change:** Added "Timing: Same-cycle combinational — no register at the IEW→Commit boundary" to Section 3.6 signal description. **Resolved:** The top-level spec (Section 3.2.1) has been updated to rename `bc_iew_has_stores_to_wb` to `iew_has_stores_to_wb` and note it is a dedicated wire.
+**Change:** Added "Timing: Same-cycle combinational — no register at the IEW→Commit boundary" to Section 3.6 signal description.
 
 #### COMMIT-M17 (MINOR): Interrupt check timing relative to commit loop not explicitly labeled
 
@@ -3664,10 +3660,7 @@ the top-level spec, confirmed by cross-referencing.
 **Change:** Added 3 entries to the Section 3 consistency table:
 `cmt_map_is_commit` granularity, top-level spec Section 2.7 outdated
 reclamation description, and top-level spec Section 3.3.14 FIP buffer
-location ambiguity. **Resolved:** All 3 gaps have been corrected in the
-top-level spec: `cmt_map_is_commit` granularity note added to Section 3.3.13;
-Section 2.7 reclamation description updated to reflect direct Commit→FreeList
-path; Section 3.3.14 FIP buffer location definitively stated as Commit.
+location ambiguity.
 
 #### COMMIT-M43 (MINOR): `iew_has_stores_to_wb` naming reconciliation recommendation missing
 
@@ -3681,10 +3674,7 @@ not a backward bus signal.
 
 **Change:** Added "Recommendation" to Section 3.6 signal description
 proposing two options: (a) use plain name (preferred) or (b) add prominent
-note about `bc_` prefix being a naming convention artifact. **Resolved:**
-The top-level spec (Section 3.2.1) has been updated to rename
-`bc_iew_has_stores_to_wb` to `iew_has_stores_to_wb` and note it is a
-dedicated wire (not a backward bus signal), adopting option (a).
+note about `bc_` prefix being a naming convention artifact.
 
 #### Issues Found to Be Already Addressed
 
@@ -3842,7 +3832,8 @@ Section 3.4:
 > 1. **RenameMap write:** Registered (1-cycle latency). The `setEntry`
 >    write is clocked at the rising edge of cycle N and becomes visible to
 >    Rename reads at the start of cycle N+1.
-> 2. **FreeList free:** The `cmt_fl_free_req_valid` signal and physical
+> 2. **FreeList free:** Combinationally propagated after the RenameMap write
+>    within the same cycle. The `cmt_fip_write_valid` signal and physical
 >    register number are computed combinationally from the commit results
 >    and asserted in cycle N, but the FreeList entry only becomes available
 >    for Rename allocation at the start of cycle N+1 (same as the RenameMap
@@ -3868,7 +3859,7 @@ Section 3.4:
 >   to the FIP buffer in cycle N and only becomes available for drain to the
 >   FreeList in cycle N+1 or later (registered write port on the FIP buffer).
 
-#### COMMIT-M46 (MINOR): `bc_rob_empty` is a pulse, not a level signal
+#### COMMIT-M43 (MINOR): `bc_rob_empty` is a pulse, not a level signal
 
 **Issue (GLM #4, Kimi #3, MM CMT-1):** The `bc_rob_empty[tid]` signal is
 asserted for exactly one cycle when the four-way conjunction

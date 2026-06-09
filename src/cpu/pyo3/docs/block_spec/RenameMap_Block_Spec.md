@@ -616,12 +616,12 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 >
 > **Pending top-level spec updates (cross-block action items):**
 >
-> 1. **Checkpoint signal naming (X-9):** The top-level spec §3.3.22b uses `rmap_checkpoint_*`/`ack`, while this spec and the FreeList spec use `rmap_ckpt_*`/`done`. Per cross-block observation X-9, the top-level spec should adopt `rmap_ckpt_*`/`done`.
-> 2. **Missing checkpoint response signals:** This spec adds `rmap_ckpt_save_done_id` and `rmap_ckpt_restore_done_id` (Section 3.1.2) that are not in the top-level spec §3.3.22b. These should be added.
-> 3. **Checkpoint signals missing from §3.3.1 tables:** The top-level spec §3.3.1 interface tables do not include checkpoint signals. They should be cross-referenced there for discoverability.
-> 4. **`NumRegClasses` → `NumRegClasses_renameable`:** The top-level spec uses `NumRegClasses` (=8) where `NumRegClasses_renameable` (=7) is correct in: §3.3.14 (checkpoint SRAM sizing), §3.3.22b (checkpoint sizing), §5.1 (checkpoint sizing), and §3.3.2 (`fl_alloc_empty[NumRegClasses]` should be `fl_alloc_empty[NumRegClasses_renameable]`).
-> 5. **Commit signal width:** The top-level spec §3.3.13 uses scalar width `1` for `cmt_map_set_req_valid`. It should be updated to `commitWidth × MaxDestRegs` to match this spec (Section 3.2.1) and the Commit block spec.
-> 6. **Checkpoint ID width formula:** The top-level spec §3.3.22b uses `log2(MaxCheckpoints+1)`. This should be reconciled to `ceil(log2(NumCheckpoints))` — the `+1` is unnecessary.
+> 1. **Checkpoint signal naming (X-9):** **[Resolved]** — The top-level spec §3.3.22b now uses `rmap_ckpt_*`/`done`, matching this spec and the FreeList spec.
+> 2. **Missing checkpoint response signals:** **[Resolved]** — `rmap_ckpt_save_done_id` and `rmap_ckpt_restore_done_id` have been added to the top-level spec §3.3.22b.
+> 3. **Checkpoint signals missing from §3.3.1 tables:** **[Resolved]** — A cross-reference note for checkpoint signal discoverability has been added to the top-level spec §3.3.1.
+> 4. **`NumRegClasses` → `NumRegClasses_renameable`:** **[Resolved]** — The top-level spec has been updated across all sections (§3.3.2, §3.3.14, §3.3.22b, §5.1) to use `NumRegClasses_renameable` (=7) for renameable-only contexts.
+> 5. **Commit signal width:** **[Resolved]** — The top-level spec §3.3.13 now uses `[commitWidth × MaxDestRegs]` for `cmt_map_set_req_valid` (L1953), matching this spec (Section 3.2.1) and the Commit block spec.
+> 6. **Checkpoint ID width formula:** **[Resolved]** — The top-level spec §3.3.22b now uses `ceil(log2(NumCheckpoints))`, consistent with this spec and the FreeList spec.
 
 ### 3.1 Rename ↔ RenameMap (Section 3.3.1 of Parent Spec)
 
@@ -637,7 +637,7 @@ All signal interfaces are defined in the parent spec (Sections 3.3.1, 3.3.13). T
 | `rmap_set_arch_reg[RmapSquashWidth × MaxDestRegs]` | `RegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Architectural register |
 | `rmap_set_phys_reg[RmapSquashWidth × MaxDestRegs]` | `PhysRegIdWidth × RmapSquashWidth × MaxDestRegs` | Rename → RenameMap | Combinational | Physical register to map to |
 | `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint save. Asserted for one cycle. The save operation begins in the same cycle and completes after `NumRegClasses_renameable` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptSaveWidth)` cycles (bandwidth-limited). |
-| `rmap_ckpt_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. **Note:** The top-level spec §3.3.22b uses `log2(MaxCheckpoints+1)` — the `+1` is unnecessary. See "Pending top-level spec updates" item 6 above. |
+| `rmap_ckpt_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into. Must be stable while `rmap_ckpt_save_valid` is asserted. **[Resolved]** The top-level spec §3.3.22b now uses `ceil(log2(NumCheckpoints))`, consistent with this spec. |
 | `rmap_ckpt_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID identifying which thread's rename map to checkpoint. Must be stable while `rmap_ckpt_save_valid` is asserted. Required for SMT configurations where multiple threads share the checkpoint SRAM. |
 | `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Request checkpoint restore. Asserted for one cycle. Rename is stalled until `rmap_ckpt_restore_done` is asserted. The restore operation completes after `NumRegClasses_renameable + 1` cycles (per-class banking) or `ceil((NumRegClasses_renameable × NumArchRegs) / CkptRestoreWidth)` cycles (bandwidth-limited). |
 | `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from. Must be stable while `rmap_ckpt_restore_valid` is asserted. |
