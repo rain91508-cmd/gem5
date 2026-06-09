@@ -465,26 +465,24 @@ spec Section 3.3.11.
 
 ### 3.0 Top-Level Spec Synchronization Notes
 
-The following inconsistencies exist between this block spec and the top-level
-spec. All are documented here for consolidated tracking; the block spec is the
-more detailed and up-to-date document in each case.
+The following inconsistencies previously existed between this block spec and the
+top-level spec. All have been resolved; the top-level spec has been updated to
+match this block spec.
 
-**Missing signals in top-level spec Section 3.3.11:** The following signals
-are defined in this block spec but not present in the top-level spec's
+**Signals added to top-level spec Section 3.3.11:** The following signals
+are defined in this block spec and have been added to the top-level spec's
 interface tables: `rf_read_data_valid`, `rf_write_byte_enable`,
 `rf_write_wide_phys_reg`, `rf_write_wide_byte_enable`, `rf_ecc_corrected`,
-`rf_ecc_uncorrectable`. These signals should be added to the top-level spec
-Section 3.3.11 in a future update to maintain consistency.
+`rf_ecc_uncorrectable`.
 
-**Parameter range mismatch:** The top-level spec Section 5.7 lists
-`RF_READ_LATENCY` as "0 or 1", while this block spec supports values
-0, 1, or 2 (see Section 4.1). The extended range accommodates high-frequency
-designs where a single SRAM read cannot complete within one clock cycle. The
-top-level spec Section 5.7 should be updated to reflect the range "0, 1, or 2"
-in a future update.
+**Parameter range updated:** The top-level spec Section 5.7 previously listed
+`RF_READ_LATENCY` as "0 or 1". It has been updated to reflect the range
+"0, 1, or 2" to match this block spec (see Section 4.1), which accommodates
+high-frequency designs where a single SRAM read cannot complete within one
+clock cycle.
 
-**Missing parameters in top-level spec Section 5.7:** The top-level spec is
-missing `RF_WRITE_LATENCY` (0 or 1; see Section 4.2), `rf_wide_endian`
+**Parameters added to top-level spec Section 5.7:** The top-level spec now
+includes `RF_WRITE_LATENCY` (0 or 1; see Section 4.2), `rf_wide_endian`
 (default `Little`; see Section 2.3), `CSR_READ_LATENCY` (0 or 1; see
 Section 5.3), `RF_BACKPRESSURE_MODE` (default `SINGLE_BIT`; see Section 3.1),
 and `RF_DEDUP_READS` (default `TRUE`; see Section 6.1) parameters that are
@@ -3203,7 +3201,7 @@ PhysRegFile's behavior; the hardware signals are derived from them.
 
 **Validated:** Yes. A mapping table provides a useful cross-reference.
 
-**Change:** Added Section 9.5 (Function-to-Signal Mapping) with a table
+**Change:** Added Section 9.4 (Function-to-Signal Mapping) with a table
 mapping each gem5 C++ method to its corresponding hardware signal
 interface and spec section.
 

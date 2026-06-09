@@ -358,7 +358,8 @@ The ROB locates the entry by sequence number (same associative lookup as WB→RO
 ```
 entry ← rob_entry[lookup(rob_clear_can_commit_seqnum)]
 entry.can_commit ← 0
-rob_clear_can_commit_ack ← 1
+// No ack signal — rob_clear_can_commit_ack is not implemented (Section 3.6).
+// Commit can verify by re-reading rob_head_ready in the next cycle.
 ```
 
 > **`rob_clear_can_commit_seqnum` source:** This signal is always the sequence number of the current head instruction for the specified thread — Commit only clears `can_commit` on non-speculative instructions at the ROB head. The seqnum is obtained from the `rob_head_inst` read in the same cycle (Section 2.6.1). Since the head instruction is known to Commit, the associative lookup is technically unnecessary (the entry is at `head_ptr[tid]`), but using the seqnum-based lookup interface maintains a uniform write mechanism consistent with WB→ROB updates. **Hardware implementations MUST use `head_ptr[tid]` directly when `rob_clear_can_commit_seqnum` matches the head entry's seqnum, bypassing the associative lookup.** Since clear canCommit always targets the head instruction, this short-circuit always applies — the full associative lookup hardware is never exercised for this operation. This saves area and improves timing on the clear-canCommit path.
@@ -418,6 +419,8 @@ squash_it[tid] ← (tail_ptr[tid] - 1) mod ROBSize
 The squash iterator starts at the last valid entry (youngest instruction), not at `tail_ptr` which points to the next free slot.
 
 > **Squash on empty ROB:** If the ROB is empty for the requested thread (`count[tid] == 0`), the squash request is a no-op — the ROB asserts `rob_squash_ack` immediately in the same cycle without entering `ROBSquashing` state. This matches gem5's `ROB::squash()` which returns early when `isEmpty(tid)` is true ([rob.cc:456-462](file:///home/cp/gem5/src/cpu/o3/rob.cc#L456-L462)).
+
+> **Squash source aggregation:** Squashes can originate from multiple pipeline sources — Decode (branch mispredict detected at decode time), IEW (branch mispredict or memory violation detected at execute time), and Commit (exception, interrupt, or trap). Regardless of the source, all squashes reach the ROB through the same Commit→ROB interface (`rob_squash_req`). The pipeline routes squash-causing events to Commit, which then initiates the ROB squash. The ROB does not distinguish between squash sources — it only processes the `rob_squash_seqnum` and `rob_squash_thread` provided by Commit.
 
 #### 2.7.2 Per-Cycle Squash Walk
 
@@ -551,7 +554,7 @@ For each received walk entry, Rename issues `rmap_set_req(archReg, prevPhysReg)`
 
 > **Intermediate rename map state during walk:** No agent reads the speculative rename map during the walk because: (a) Rename is stalled (`bc_rename_rob_squashing` asserted), (b) Commit only reads the commit rename map (not the speculative map), and (c) IEW does not query the rename map. Therefore, intermediate rename map state during the walk is not observable. The final rename map state is identical regardless of walk direction (older→newer vs. newer→older), as confirmed by the gem5 `Rename::doSquash()` implementation which walks newest→oldest but produces the same result as this spec's older→newer walk.
 
-> **ROB-Scoreboard interaction during squash recovery:** When the ROB walk restores rename map entries via `rmap_set_req`, the Scoreboard must be updated to mark the restored physical registers as ready. The `sb_set_req(entry.phys_dest_reg[d])` call in the per-entry recovery flow (below) handles this. The ordering between IQ wakeup (from WB→ROB updates) and Scoreboard updates during squash recovery is important: WB→ROB updates that set Scoreboard ready bits must not conflict with squash recovery's Scoreboard updates. Since Rename is stalled during squash recovery, no new instructions are dispatched to the IQ, so there is no IQ wakeup during the walk. The Scoreboard is updated only by the recovery walk and by in-flight WB completions for non-squashed instructions. See the Rename block spec for the detailed Scoreboard update protocol during squash.
+> **ROB-Scoreboard interaction during squash recovery:** When the ROB walk restores rename map entries via `rmap_set_req`, the Scoreboard must be updated to mark the restored physical registers as ready. The `sq_sb_set_req_valid` / `sq_sb_set_phys_reg` signals in the per-entry recovery flow (below) handle this — the pseudocode uses `sb_set_req()` as a shorthand for the Scoreboard's squash recovery setReg interface (`sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` / `sq_sb_set_phys_reg`, see Scoreboard block spec Section 3.4). The ordering between IQ wakeup (from WB→ROB updates) and Scoreboard updates during squash recovery is important: WB→ROB updates that set Scoreboard ready bits must not conflict with squash recovery's Scoreboard updates. Since Rename is stalled during squash recovery, no new instructions are dispatched to the IQ, so there is no IQ wakeup from newly-dispatched instructions during the walk. However, in-flight writeback completions for non-squashed instructions can still occur and may trigger IQ wakeup via the IQ's internal `regScoreboard` (independent of the main Scoreboard — see IQ block spec Section 2.16). The main Scoreboard is updated by the recovery walk (via `sq_sb_set_req_valid`, highest priority) and by in-flight WB completions (via `wb_sb_set_req_valid`, lowest priority); the Scoreboard's priority arbitration (see Scoreboard block spec Section 2.5) ensures squash recovery writes take precedence. See the Rename block spec for the detailed Scoreboard update protocol during squash.
 
 **Complete physical register lifecycle during squash recovery:**
 
@@ -577,6 +580,8 @@ for d in 0 .. entry.num_dests-1:
         // Step 3: Set scoreboard for squashed phys reg
         // (technically redundant for renameable regs, but required
         //  for non-serializing fixed-mapping misc regs)
+        // Maps to: sq_sb_set_req_valid[d] ← 1, sq_sb_set_phys_reg[d] ← phys_dest_reg[d]
+        // (see Scoreboard block spec Section 3.4)
         sb_set_req(entry.phys_dest_reg[d])
 ```
 
@@ -588,7 +593,7 @@ for d in 0 .. entry.num_dests-1:
 
 > **Critical latency concern:** Without rename map checkpointing, a full ROB walk takes `ceil(num_squashed / SquashWidth)` cycles. For a 256-entry ROB with `SquashWidth=8`, this is 32 cycles. Per the top-level spec (Section 5.1), **rename map checkpointing is mandatory for `ROBSize > 64`** (Option 3 hybrid approach: per-branch checkpoint + ROB walk for entries between checkpoint and squash point). With per-branch checkpointing, only the entries between the checkpoint and the squash point need walking, bounded by `SquashCheckpointInterval` entries. The `SquashCheckpointInterval` parameter in Section 6 defines this bound.
 >
-> **ROB's role in checkpointing:** The ROB **enforces** the `SquashCheckpointInterval` bound by providing the walk interface that reads entries between the checkpoint and the squash point. The ROB does **not** implement checkpointing logic — checkpoint creation, storage, and restoration are the responsibility of the Rename block. The ROB's `SquashCheckpointInterval` parameter constrains the maximum walk distance; the actual checkpoint placement is determined by Rename at branch prediction time. This separation of concerns means the ROB spec does not describe how checkpoints are created or stored — only how the ROB supports the walk-based recovery that complements checkpointing.
+> **ROB's role in checkpointing:** The ROB **enforces** the `SquashCheckpointInterval` bound by providing the walk interface that reads entries between the checkpoint and the squash point. The ROB does **not** implement checkpointing logic — checkpoint creation, storage, and restoration are the responsibility of the Rename block. The ROB's `SquashCheckpointInterval` parameter constrains the maximum walk distance; the actual checkpoint placement is determined by Rename at branch prediction time. This separation of concerns means the ROB spec does not describe how checkpoints are created or stored — only how the ROB supports the walk-based recovery that complements checkpointing. The checkpoint save/restore interface is defined in the top-level spec Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), which specifies the `rmap_checkpoint_save_*` and `rmap_checkpoint_restore_*` signals used by Rename to manage per-branch checkpoints.
 
 ### 2.9 SMT Partitioning
 
@@ -895,7 +900,7 @@ The `rob_free_entries` signal is also broadcast to IEW via the backward bus (`bc
 
 **Interaction with SMT policies:** Under Partitioned and Threshold policies, each thread has its own `rob_free_entries[tid]` based on `maxEntries[tid] - count[tid]`. Under Dynamic policy, all threads share the global free count `ROBSize - sum(count[tid'])`, and a thread can be stalled even if its own `count[tid] < maxEntries[tid]` because another thread has consumed the shared capacity.
 
-> **IQ wakeup vs. Scoreboard update ordering note:** When WB→ROB updates arrive (Section 2.5), the `wb_rob_update_dest_reg` and `wb_rob_update_set_completed` signals are also routed to the IQ for wakeup and to the Scoreboard for ready-bit updates. The ROB does not control the ordering of these side-channel updates — it merely stores the WB data. However, the IQ wakeup and Scoreboard update must be consistent: the Scoreboard must mark a physical register as ready before (or in the same cycle as) the IQ uses that readiness to wake a dependent instruction. This ordering is managed by the IEW/Scoreboard blocks, not by the ROB. The ROB's role is limited to storing the WB data and exposing `can_commit` for commit eligibility.
+> **IQ wakeup vs. Scoreboard update ordering note:** When WB→ROB updates arrive (Section 2.5), the `wb_rob_update_dest_reg` and `wb_rob_update_set_completed` signals are also routed to the IQ for wakeup and to the Scoreboard for ready-bit updates. The ROB does not control the ordering of these side-channel updates — it merely stores the WB data. The IQ uses its own internal `regScoreboard` for wakeup decisions (independent of the main Scoreboard — see IQ block spec Section 2.16, cross-block note X-15), so IQ wakeup and main Scoreboard updates are independent same-cycle events. The main Scoreboard update is consumed by Rename (for source readiness queries) and by the ROB (for commit eligibility), not by the IQ wakeup path. This ordering is managed by the IEW/Scoreboard blocks, not by the ROB. The ROB's role is limited to storing the WB data and exposing `can_commit` for commit eligibility.
 
 ---
 
@@ -912,8 +917,7 @@ and should be added in a future update:
 | `rob_clear_can_commit_thread` | 3.5 | 3.3.12 | Missing from Commit → ROB table |
 | `rob_youngest_seqnum` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
 | `rob_entries_changed` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
-| `rob_clear_can_commit_ack` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
-| `rob_squash_walk_abort` | 3.4 | 3.3.14 | Missing from ROB → Rename table |
+| `rob_squash_walk_abort` | 3.4 | 3.3.4 | Missing from ROB → Rename squash recovery walk response table |
 | `rob_is_full` width | 3.2 | 3.3.4 | Width mismatch: block spec defines `MaxThreads` (per-thread vector); top-level spec defines `1` |
 | `rob_head_ready_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
 | `rob_head_valid_per_thread[MaxThreads]` | 3.6 | 3.3.12 | Missing from ROB → Commit table |
@@ -1402,14 +1406,16 @@ and 3.6) are missing from the top-level spec's Commit ↔ ROB interface table
 spec. The gaps are documentation inconsistencies between the two specs, not
 C++ validation issues.
 
-**Validated:** Yes. 6 signals are missing from the top-level spec: 3 in the
+**Validated:** Yes. 5 signals are missing from the top-level spec: 3 in the
 Commit → ROB direction (`rob_clear_can_commit_req`, `rob_clear_can_commit_seqnum`,
-`rob_clear_can_commit_thread`) and 3 in the ROB → Commit direction
-(`rob_youngest_seqnum`, `rob_entries_changed`, `rob_clear_can_commit_ack`).
+`rob_clear_can_commit_thread`) and 2 in the ROB → Commit direction
+(`rob_youngest_seqnum`, `rob_entries_changed`). (`rob_clear_can_commit_ack` was
+originally listed but has been removed since it is not implemented — see XSC-2.)
 
 **Change:** Added "Top-level spec signal consistency note" table at the start
-of Section 3, listing all 6 signals with their block spec section, top-level
-spec section, and the nature of the gap.
+of Section 3, listing all signals with their block spec section, top-level
+spec section, and the nature of the gap. The table was subsequently updated
+to remove `rob_clear_can_commit_ack` (XSC-2).
 
 #### ROB-M4 (MINOR): `youngest_seqnum` dual-writer arbitration lacks C++ validation references
 
@@ -1526,7 +1532,7 @@ The following issues were identified during the second-pass review (GLM, Kimi, M
 | MM-9 | MM review | MemDepUnit `dependInsts` cross-reference | Already addressed in Section 4.0 "Fields not stored" note |
 | DS-A3 | DS review | `rob_entries_changed` metastability across clock domains | Invalid — ROB and Commit are synchronous, same clock domain |
 | X-8 | Cross-block | History buffer elimination | Already addressed — ROB entries carry `prev_phys_reg` per Section 4.0 |
-| X-13 | Cross-block | Top-level spec missing 10+ signals | Already documented in Section 3 gap table — top-level spec needs update |
+| X-13 | Cross-block | Top-level spec missing 9+ signals | Already documented in Section 3 gap table — top-level spec needs update |
 
 #### GLM-L2 (MINOR): Redundancy between entry format description and interface signal description
 
@@ -1978,7 +1984,7 @@ The following issues were identified in the fifth-pass comprehensive reviews and
 
 | Issue | Source | Description | Resolution |
 |-------|--------|-------------|------------|
-| ROB-DS-6 | DS | 9 signals missing from top-level spec interface tables | Already documented in Section 3 gap table (now 10 signals with `rob_is_full` width mismatch and 2 per-thread head signals) — this is a top-level spec issue |
+| ROB-DS-6 | DS | 9 signals missing from top-level spec interface tables | Already documented in Section 3 gap table (now 9 signals after removing `rob_clear_can_commit_ack` which is not implemented; includes `rob_is_full` width mismatch and 2 per-thread head signals) — this is a top-level spec issue |
 | ROB-DS-7 | DS | `rob_retire_count` semantics note conflicts with pseudocode | Already resolved (MM-10.3) ✅ |
 | ROB-F6 | GLM | `rob_clear_can_commit_seqnum` is unnecessary (always head) | Already addressed — spec mandates head_ptr short-circuit (GLM-4) |
 | ROB-F7 | GLM | Entry width minimization strategies are informal | Already documented as "implementation-specific optimizations" — appropriate level of specification |
@@ -2165,7 +2171,7 @@ The following issues were identified in the seventh-pass comprehensive reviews a
 
 | Issue | Source | Description | Resolution |
 |-------|--------|-------------|------------|
-| DS-R-C1 | DS | 10 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
+| DS-R-C1 | DS | 9 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
 | DS-R-C2 | DS | `rob_is_full` width mismatch with top-level spec | Already resolved (MM-10.10) — block spec is authoritative |
 | DS-R-M1 | DS | `can_commit` naming collision | Already addressed with ⚠️ warning callout in Section 2.4 |
 | DS-R-M2 | DS | `rob_clear_can_commit_ack` in signal table | Already addressed (ROB-DS-9) — width "0 (not implemented)" |
@@ -2233,7 +2239,7 @@ The following issues were identified in the eighth-pass comprehensive reviews an
 
 | Issue | Source | Description | Resolution |
 |-------|--------|-------------|------------|
-| DS-R-C1 | DS | 10 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
+| DS-R-C1 | DS | 9 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
 | DS-R-C2 | DS | `rob_is_full` width mismatch with top-level spec | Already resolved (MM-10.10) — block spec is authoritative |
 | DS-R-M1 | DS | `can_commit` naming collision between per-entry field and global signal | Already addressed with ⚠️ warning callout in Section 2.4 — renaming deferred |
 | DS-R-M2 | DS | `rob_clear_can_commit_ack` in signal table | Already addressed (ROB-DS-9) — width "0 (not implemented)" |
@@ -2243,7 +2249,7 @@ The following issues were identified in the eighth-pass comprehensive reviews an
 | DS-R-M7 | DS | `INSERT_FLAG_LATENCY` impact on NOP commit latency | Already addressed (ROB-7P-4) — NOP delay note |
 | DS-R-S3 | DS | Squash walk priority inversion concern | Already addressed in Section 2.11.0 note |
 | DS-R-S5 | DS | `rob_entries_changed` as pulse signal | Already addressed with capture requirement in Section 2.10 |
-| GLM-R-C1 | GLM | 10 signals missing from top-level spec interface tables | Same as DS-R-C1 — top-level spec issue |
+| GLM-R-C1 | GLM | 9 signals missing from top-level spec interface tables | Same as DS-R-C1 — top-level spec issue |
 | GLM-R-S1 | GLM | `rob_is_full` width mismatch | Same as DS-R-C2 — already resolved |
 | GLM-R-M1 | GLM | `can_commit` naming collision | Same as DS-R-M1 — already addressed |
 | GLM-R-M2 | GLM | `rob_clear_can_commit_ack` in signal table | Same as DS-R-M2 — already addressed |
@@ -2436,7 +2442,7 @@ The following issues were identified in the ninth-pass comprehensive reviews and
 
 | Issue | Source | Description | Resolution |
 |-------|--------|-------------|------------|
-| DS-R-C1 | DS | 10 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
+| DS-R-C1 | DS | 9 signals missing from top-level spec interface tables | Already documented in Section 3 gap table — top-level spec issue |
 | DS-R-C2 | DS | `rob_is_full` width mismatch with top-level spec | Already resolved (MM-10.10) — block spec is authoritative |
 | DS-R-M1 | DS | `can_commit` naming collision between per-entry field and global signal | Already addressed with ⚠️ warning callout in Section 2.4 — renaming deferred |
 | DS-R-M2 | DS | `rob_clear_can_commit_ack` in signal table | Already addressed (ROB-DS-9) — width "0 (not implemented)" |
@@ -2445,7 +2451,7 @@ The following issues were identified in the ninth-pass comprehensive reviews and
 | DS-R-M7 | DS | `INSERT_FLAG_LATENCY` impact on NOP commit latency | Already addressed (ROB-7P-4) — NOP delay note |
 | DS-R-S3 | DS | Squash walk priority inversion concern | Already addressed in Section 2.11.0 note |
 | DS-R-S5 | DS | `rob_entries_changed` as pulse signal | Already addressed with capture requirement in Section 2.10 |
-| GLM-R-C1 | GLM | 10 signals missing from top-level spec interface tables | Same as DS-R-C1 — top-level spec issue |
+| GLM-R-C1 | GLM | 9 signals missing from top-level spec interface tables | Same as DS-R-C1 — top-level spec issue |
 | GLM-R-S1 | GLM | `rob_is_full` width mismatch | Same as DS-R-C2 — already resolved |
 | GLM-R-M1 | GLM | `can_commit` naming collision | Same as DS-R-M1 — already addressed |
 | GLM-R-M2 | GLM | `rob_clear_can_commit_ack` in signal table | Same as DS-R-M2 — already addressed |
@@ -2464,3 +2470,71 @@ The following issues were identified in the ninth-pass comprehensive reviews and
 | Kimi-M7 | Kimi | ROB entry lifetime diagram | Already addressed (ROB-7P-11) — lifecycle table |
 | Kimi-M8 | Kimi | `freeingInProgress` drain protocol cross-reference | Already addressed (ROB-7P-10) |
 | Kimi-R14 | Kimi | `rob_squash_walk_abort` signal missing from top-level spec | Already documented in Section 3 gap table — top-level spec issue |
+
+### Cross-Spec Consistency Review Issue Resolutions
+
+The following issues were identified during a cross-spec consistency review that checked the ROB block spec against the top-level spec and other block specs.
+
+#### XSC-1 (MEDIUM): Gap table section reference error for `rob_squash_walk_abort`
+
+**Issue:** The Section 3 gap table listed `rob_squash_walk_abort` as missing from top-level spec Section 3.3.14, but Section 3.3.14 is "Commit ↔ FreeList Interface" — the correct section is 3.3.4 (Rename ↔ ROB Interface), which contains the ROB → Rename squash recovery walk response table.
+
+**Validated:** Yes. The top-level spec confirms Section 3.3.4 contains the walk response table at lines 1138–1147, and `rob_squash_walk_abort` is absent from it.
+
+**Change:** Corrected the gap table entry from "3.3.14" to "3.3.4" and updated the description from "Missing from ROB → Rename table" to "Missing from ROB → Rename squash recovery walk response table."
+
+#### XSC-2 (LOW): `rob_clear_can_commit_ack` in gap table despite being "not implemented"
+
+**Issue:** The Section 3 gap table lists `rob_clear_can_commit_ack` as missing from the top-level spec, but the signal is explicitly marked as "not implemented" (width 0) in Section 3.6. Including a not-implemented signal in the gap table is misleading — it implies the top-level spec should add a signal that the block spec itself says should not be wired.
+
+**Validated:** Yes. The signal is documented as "not implemented" at line 1010 and "implementations must not wire this signal."
+
+**Change:** Removed `rob_clear_can_commit_ack` from the Section 3 gap table. The signal remains in the Section 3.6 interface table with width "0 (not implemented)" for documentation purposes.
+
+#### XSC-3 (MEDIUM): `rob_clear_can_commit_ack ← 1` in pseudocode contradicts "not implemented" status
+
+**Issue:** Section 2.6.3 pseudocode includes `rob_clear_can_commit_ack ← 1`, but Section 3.6 states the signal is "not implemented." This is an internal contradiction — the pseudocode asserts a signal that should not exist.
+
+**Validated:** Yes. The pseudocode was written before the signal was marked as not implemented (MM-10.2, ROB-DS-9).
+
+**Change:** Replaced `rob_clear_can_commit_ack ← 1` in Section 2.6.3 pseudocode with a comment explaining that no ack signal is generated, and that Commit can verify the clear by re-reading `rob_head_ready` in the next cycle.
+
+#### XSC-4 (MEDIUM): IQ wakeup vs. Scoreboard ordering note misaligned with IQ spec
+
+**Issue:** Section 2.13 states "the Scoreboard must mark a physical register as ready before (or in the same cycle as) the IQ uses that readiness to wake a dependent instruction." This implies a causal dependency between the main Scoreboard update and IQ wakeup. However, the IQ spec (Section 2.16, cross-block note X-15) explicitly states that the IQ uses its own internal `regScoreboard` for wakeup decisions, independent of the main Scoreboard. IQ wakeup and main Scoreboard update are independent same-cycle events.
+
+**Validated:** Yes. The IQ spec's X-15 note is authoritative for IQ wakeup behavior. The ROB spec's claim was misleading.
+
+**Change:** Rewrote Section 2.13's "IQ wakeup vs. Scoreboard update ordering" note to: (1) state that the IQ uses its own internal `regScoreboard` for wakeup (independent of the main Scoreboard), (2) clarify that IQ wakeup and main Scoreboard updates are independent same-cycle events, (3) specify that the main Scoreboard update is consumed by Rename and the ROB (for commit eligibility), not by the IQ wakeup path, and (4) add a cross-reference to IQ block spec Section 2.16 (X-15).
+
+#### XSC-5 (LOW): "No IQ wakeup during the walk" claim is imprecise
+
+**Issue:** Section 2.8.3 states "no IQ wakeup during the walk" because Rename is stalled. This is correct for wakeup from newly-dispatched instructions, but in-flight writeback completions for non-squashed instructions can still trigger IQ wakeup during the walk (via the IQ's internal `regScoreboard`). The claim could be misinterpreted as meaning no writeback completions occur during the walk.
+
+**Validated:** Yes. The Scoreboard spec's priority arbitration (squash recovery > writeback) handles the potential conflict, but the ROB spec's phrasing was imprecise.
+
+**Change:** Updated Section 2.8.3's ROB-Scoreboard interaction note to specify "no IQ wakeup from newly-dispatched instructions during the walk" and added that in-flight writeback completions for non-squashed instructions can still occur and may trigger IQ wakeup via the IQ's internal `regScoreboard`. Added reference to the Scoreboard's priority arbitration (Section 2.5).
+
+#### XSC-6 (LOW): `sb_set_req` pseudocode notation does not match Scoreboard spec signal names
+
+**Issue:** Section 2.8.3's per-entry recovery flow pseudocode uses `sb_set_req(entry.phys_dest_reg[d])` as a generic function call, but the Scoreboard spec defines the actual hardware signals as `sq_sb_set_req_valid[SquashWidth × MaxDestRegs]` / `sq_sb_set_phys_reg` (Section 3.4). The notation mismatch could confuse hardware implementers mapping the pseudocode to the actual interface.
+
+**Validated:** Yes. The semantics are consistent but the notation differs.
+
+**Change:** Added inline comments to the pseudocode mapping `sb_set_req()` to the actual Scoreboard signals (`sq_sb_set_req_valid[d] ← 1`, `sq_sb_set_phys_reg[d] ← phys_dest_reg[d]`) with a cross-reference to Scoreboard block spec Section 3.4. Also updated the ROB-Scoreboard interaction note to use the actual signal names with a notation mapping explanation.
+
+#### XSC-7 (LOW): Missing cross-reference to top-level spec Section 3.3.22b (checkpoint interface)
+
+**Issue:** Section 2.8.3 documents the ROB's role in checkpointing but does not reference the top-level spec's Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface), which defines the actual checkpoint signal interface (`rmap_checkpoint_save_*` / `rmap_checkpoint_restore_*`). Since the ROB's walk interface is the complementary mechanism to checkpointing, a cross-reference would strengthen the connection.
+
+**Validated:** Yes. The checkpoint save/restore interface is defined in the top-level spec and is the mechanism by which Rename manages per-branch checkpoints that complement the ROB walk.
+
+**Change:** Added a cross-reference to top-level spec Section 3.3.22b in the "ROB's role in checkpointing" note, mentioning the `rmap_checkpoint_save_*` and `rmap_checkpoint_restore_*` signals.
+
+#### XSC-8 (LOW): Missing note on squash source aggregation
+
+**Issue:** Section 2.7.1 documents squash initiation from Commit but does not explain that squashes can originate from multiple pipeline sources (Decode mispredict, IEW mispredict, exceptions, interrupts) and are all routed through Commit to the ROB. An implementer familiar with gem5's multi-source squash paths might wonder how they map to the single `rob_squash_req` interface.
+
+**Validated:** Yes. In gem5, squashes originate from multiple sources but all reach the ROB through `ROB::squash()`. The hardware spec's single Commit→ROB interface is the correct aggregation point.
+
+**Change:** Added "Squash source aggregation" note to Section 2.7.1 explaining that all squash sources are routed through Commit, which then initiates the ROB squash via `rob_squash_req`.

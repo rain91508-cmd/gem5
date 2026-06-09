@@ -228,7 +228,7 @@ non-zero size:
    | Zero-size stores | `store_size == 0` | No data to forward |
    | Strictly-ordered stores | `strictlyOrdered()` | Bypass forwarding; must access memory |
    | Cache maintenance | `isCacheMaintenance()` | Carries no data; side-effect only |
-   | Cache block zero | `Request::CACHE_BLOCK_ZERO` | No data stored in SQ `_data[]`; zeroing occurs at D-cache level. Hardware must prohibit forwarding from these stores (see Section 8.12 for the deviation rationale; see point 9 below for the forwarding decision matrix entry). In gem5, these stores skip `memcpy` into `_data[]` ([lsq_unit.cc:1653](../../../../src/cpu/o3/lsq_unit.cc#L1653)) but do not set `_isAllZeros`, so the constructor-initialized zeros in `_data[]` could produce a coincidentally correct result — this is not a reliable forwarding source. |
+   | Cache block zero | `Request::CACHE_BLOCK_ZERO` | No data stored in SQ `_data[]`; zeroing occurs at D-cache level. Hardware must prohibit forwarding from these stores (see Section 8.12 for the full deviation rationale; see point 9 below for the forwarding decision matrix entry). |
    | Data prefetch loads | `isDataPrefetch()` on load | Prefetch loads skip the entire SQ scan |
 
 2. **Address range comparison** ([lsq_unit.cc:1429-1437](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1437)):
@@ -237,17 +237,8 @@ non-zero size:
    translation for forwarding comparisons.** Virtual address forwarding is
    prohibited — two different virtual addresses can map to the same physical
    address (aliasing), causing a forwarding miss that violates memory ordering.
-   gem5 uses virtual addresses for the comparison
-   (`request->mainReq()->getVaddr()` and
-   `store_it->instruction()->effAddr` respectively) because its simulation
-   model does not exhibit aliasing in typical workloads. A hardware
-   implementation must compare physical addresses to guarantee correctness.
-   **C++ field mapping:** In gem5, `effAddr` on `DynInst` is the **virtual**
-   effective address (set at [lsq.cc:811](../../../../src/cpu/o3/lsq.cc#L811)
-   from `request->getVaddr()`), while `physEffAddr` is the **physical**
-   address (set at [lsq.cc:859](../../../../src/cpu/o3/lsq.cc#L859) from
-   `request->getPaddr()`). The hardware CAM must use `physEffAddr` for the
-   comparison, not `effAddr`.
+   See Section 8.10 for the full deviation rationale and C++ field mapping
+   (`effAddr` vs. `physEffAddr`).
    - `store_has_lower_limit` = `req_s >= st_s`
    - `store_has_upper_limit` = `req_e <= st_e`
    - `lower_load_has_store_part` = `req_s < st_e`
@@ -315,7 +306,7 @@ per-load stall.
 4. **Forwarding latency:**
    [lsq_unit.cc:1546](../../../../src/cpu/o3/lsq_unit.cc#L1546).
    A hardware implementation with a CAM-based SQ can replicate this
-   as a same-cycle forwarding path. Note: the gem5 source contains a
+   as a same-cycle forwarding path. The gem5 source contains a
    `@todo` comment stating "1 cycle load-store forwarding latency" while
    scheduling at `curTick()` (0 cycles). A hardware implementation should
    treat this as a parameterizable forwarding latency
@@ -489,7 +480,7 @@ complete miss handling flow is:
 **Key properties of D-cache miss handling:**
 
 - The LSQ has no visibility into whether a load hit or missed — it treats
-  all responses identiously via the `recvTimingResp()` path.
+  all responses identically via the `recvTimingResp()` path.
 - The load occupies an LQ entry for the entire miss duration. With a full
   LQ, this can cause back-pressure on dispatch (Section 3.1 `lsq_insert_full`).
 - There is no miss status holding register (MSHR) interface between the LSQ
@@ -1642,30 +1633,27 @@ Source: Section 3.3.8 of the parent spec.
 
 ### 3.2 LSQ → IEW (Response / Status)
 
-> **⚠ Consistency Gap — LSQ → IEW signals missing from top-level spec:**
+> **⚠ Consistency Gap — LSQ → IEW signals previously missing from top-level spec (now resolved):**
 >
-> The top-level spec's Section 3.3.8 (LSQ → IEW response/status table) omits
-> ten signals that are defined in this block spec's Section 3.2. These
-> signals are all validated against the C++ source code (each maps to an
-> `iewStage->` call in `lsq_unit.cc` or `lsq.cc`) and are required for
-> correct hardware implementation:
+> The top-level spec's Section 3.3.8 (LSQ → IEW response/status table) previously
+> omitted ten signals that are defined in this block spec's Section 3.2. These
+> signals have now been added to the top-level spec. The signals are:
 >
-> | Missing Signal | C++ Source | Function |
-> |----------------|-----------|----------|
-> | `lsq_load_retry_valid` | `iewStage->retryMemInst()` at [lsq_unit.cc:1625](../../../../src/cpu/o3/lsq_unit.cc#L1625) | Load D-cache NAK (cache not blocked); IQ retry list |
-> | `lsq_load_retry_seqnum` | Same as above | SeqNum of load to retry |
-> | `lsq_load_block_valid` | `iewStage->blockMemInst()` at [lsq_unit.cc:1627](../../../../src/cpu/o3/lsq_unit.cc#L1627) | Load D-cache NAK (cache blocked); IQ blocked list |
-> | `lsq_load_block_seqnum` | Same as above | SeqNum of blocked load |
-> | `lsq_load_retry_ready` | `iewStage->cacheUnblocked()` at [lsq.cc:226](../../../../src/cpu/o3/lsq.cc#L226) | D-cache unblocked; move blocked→retry |
-> | `lsq_update_next_cycle` | `iewStage->updateLSQNextCycle = true` at [lsq_unit.cc:1183](../../../../src/cpu/o3/lsq_unit.cc#L1183) | SQ head popped; IEW must update LSQ state |
-> | `mdu_violation_valid` | Violation path via IEW→IQ→MemDepUnit | StoreSet predictor training trigger |
-> | `iew_has_stores_to_wb` | `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](../../../../src/cpu/o3/commit.cc#L887) | LSQ has stores pending writeback; consumed by Commit for `emptyROB` and non-speculative scheduling gates |
-> | `lsq_drain_done` | `LSQ::isDrained()` at [lsq.cc:192-208](../../../../src/cpu/o3/lsq.cc#L192-L208) | Per-thread drain status for checkpointing and state transitions |
-> | `lsq_squash_complete` | HW-only (gem5 squash is synchronous) | Per-thread squash walk completion handshake for multi-cycle squash |
+> | Signal | Function |
+> |--------|----------|
+> | `lsq_load_retry_valid` | Load D-cache NAK (cache not blocked); IQ retry list |
+> | `lsq_load_retry_seqnum` | SeqNum of load to retry |
+> | `lsq_load_block_valid` | Load D-cache NAK (cache blocked); IQ blocked list |
+> | `lsq_load_block_seqnum` | SeqNum of blocked load |
+> | `lsq_load_retry_ready` | D-cache unblocked; move blocked→retry |
+> | `lsq_update_next_cycle` | SQ head popped; IEW must update LSQ state |
+> | `mdu_violation_valid` | StoreSet predictor training trigger |
+> | `iew_has_stores_to_wb` | LSQ has stores pending writeback; consumed by Commit |
+> | `lsq_drain_done` | Per-thread drain status for checkpointing and state transitions |
+> | `lsq_squash_complete` | Per-thread squash walk completion handshake for multi-cycle squash |
 >
-> The top-level spec should be updated to include these signals for
-> consistency. In case of discrepancy, the tables in this section take
-> precedence (see authoritativeness note at the start of Section 3).
+> In case of discrepancy, the tables in this section take precedence
+> (see authoritativeness note at the start of Section 3).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -1727,31 +1715,30 @@ Source: Section 3.3.8 of the parent spec.
 
 Source: Section 3.3.9 of the parent spec.
 
-> **⚠ Consistency Gap — D-Cache interface signals missing from top-level spec:**
+> **⚠ Consistency Gap — D-Cache interface signals previously missing from top-level spec (now resolved):**
 >
-> The top-level spec's Section 3.3.9 omits four signals that are defined in
-> this block spec's Section 3.3. These signals are validated against the C++
-> source code and are required for correct hardware implementation:
+> The top-level spec's Section 3.3.9 previously omitted four signals that are
+> defined in this block spec's Section 3.3. These signals have now been added
+> to the top-level spec. The signals are:
 >
-> **LSQ → D-Cache request table (2 missing):**
+> **LSQ → D-Cache request table (2 previously missing):**
 >
-> | Missing Signal | C++ Source | Function |
-> |----------------|-----------|----------|
-> | `dcache_req_byte_enable` | Byte enable mask set by ISA for masked stores; derived from `dcache_req_size` for normal stores. In gem5, the `Packet` carries byte enables via `req->getByteEnable()` built during `buildPackets()`. | Partial-write byte masking; required for masked stores and sub-word stores |
-> | `dcache_req_tid` | Thread ID from `inst->threadId` used for per-thread port accounting in `cachePortBusy()` at [lsq.hh:926-936](../../../../src/cpu/o3/lsq.hh#L926-L936) and for response routing in SMT configurations. | Per-thread request identification and port arbitration |
+> | Signal | Function |
+> |--------|----------|
+> | `dcache_req_byte_enable` | Partial-write byte masking; required for masked stores and sub-word stores |
+> | `dcache_req_tid` | Per-thread request identification and port arbitration |
 >
-> **D-Cache → LSQ response table (2 missing):**
+> **D-Cache → LSQ response table (2 previously missing):**
 >
-> | Missing Signal | C++ Source | Function |
-> |----------------|-----------|----------|
-> | `dcache_req_retry` | `recvReqRetry()` callback at [lsq_unit.cc:1297](../../../../src/cpu/o3/lsq_unit.cc#L1297). Triggers `writebackBlockedStore()` for stores or `cacheUnblocked()` for loads. | Per-port retry grant; D-cache can now accept a previously NAK'd request |
-> | `dcache_resp_stall` | Replaces gem5's `recvRespThrottling` simulation artifact at [lsq.cc:1391](../../../../src/cpu/o3/lsq.cc#L1391). See Section 8.7. | Back-pressure from LSQ response buffer to D-cache |
+> | Signal | Function |
+> |--------|----------|
+> | `dcache_req_retry` | Per-port retry grant; D-cache can now accept a previously NAK'd request |
+> | `dcache_resp_stall` | Back-pressure from LSQ response buffer to D-cache |
 >
-> Note: `dcache_resp_retry` IS present in the top-level spec (Section 3.3.9
-> D-Cache → LSQ response table) and is not missing. The top-level spec should
-> be updated to include the four signals above for consistency. In case of
-> discrepancy, the tables in this section take precedence (see authoritativeness
-> note at the start of Section 3).
+> Note: `dcache_resp_retry` was already present in the top-level spec (Section 3.3.9
+> D-Cache → LSQ response table) and was not missing. In case of discrepancy,
+> the tables in this section take precedence (see authoritativeness note at the
+> start of Section 3).
 
 #### LSQ → D-Cache (request)
 
@@ -2059,7 +2046,7 @@ cycle N instead of N+1, reducing total latency by 1 cycle.
 | N+1 | DTLB response (hit) | `dtlb_resp_valid = 1`, `dtlb_resp_paddr = translated_addr` |
 | N+1 | `lsq_execute_resp_valid` asserted (address computed) | `lsq_execute_resp_valid = 1`, `lsq_execute_resp_is_load = 0` |
 | — | Store data written to SQ entry; store awaits commit | — |
-| N+K | Commit signals `canWB()` for this store | `lsq_commit_squash_valid = 0`, store marked `canWB` |
+| N+K | Commit signals `canWB()` for this store | Normal commit (no squash), `lsq_commit_store_seqnum` asserted, store marked `canWB` |
 | N+K | `writebackStores()` sends store to D-cache | `dcache_req_valid = 1`, `dcache_req_is_store = 1` |
 | N+K+1 | D-cache accepts store (ACK) | `dcache_resp_valid = 1`, `dcache_resp_is_store = 1` |
 
@@ -2428,9 +2415,9 @@ gem5 schedules forwarding at `curTick()` (zero additional cycles). This is a
 **combinational** path in the SQ CAM, as described in Section 2.2 point 4.
 A hardware implementation should replicate this as a same-cycle forwarding
 path from the SQ data array to the load result bus, gated by the address
-comparator and size/offset logic. Note that the gem5 source contains a
-`@todo` comment suggesting this may become a parameter in the future
-([lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545)).
+comparator and size/offset logic. The gem5 source contains a
+`@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545)
+suggesting this may become a parameter in the future.
 The spec treats forwarding latency as parameterizable. See Section 2.24.5
 for the full parameterization and `FORWARDING_LATENCY = 1` recommendation,
 and Section 7 for the design parameter definition.
@@ -2652,8 +2639,8 @@ were made.
 |-------|--------|----------|-----------|--------|
 | Block diagram does not show `iew_has_stores_to_wb` per-thread routing to Commit | DS M1, GLM M1 | MEDIUM | **Yes** — The C++ code confirms `iewStage->hasStoresToWB(tid)` is called from Commit at [commit.cc:887,1133,1189](../../../../src/cpu/o3/commit.cc#L887) via a cross-stage direct pointer call. The call chain is `IEW::hasStoresToWB()` → `LSQ::hasStoresToWB()` → `LSQUnit::hasStoresToWB()` → `storesToWB` counter ([lsq_unit.hh:359](../../../../src/cpu/o3/lsq_unit.hh#L359)). The block diagram listed `iew_has_stores_to_wb` among the LSQ→IEW response signals but did not show its routing to Commit or explain the per-thread nature of the signal. | Updated the block diagram in Section 1.2 to show `iew_has_stores_to_wb` with a dashed line and annotation indicating it is routed via IEW to Commit, with per-thread `storesToWB > 0` semantics. |
 | SC lifecycle not consolidated — behavior spread across Sections 2.7, 2.1.2, 3.1 | DS M2, GLM M2 | MEDIUM | **Yes** — The C++ code confirms SC stores are inserted identically to regular stores via `insertStore()` ([lsq_unit.cc:317-352](../../../../src/cpu/o3/lsq_unit.cc#L317-L352)), set `canWB = true` at execute time ([lsq_unit.cc:727-733](../../../../src/cpu/o3/lsq_unit.cc#L727-L733)), are skipped by `commitStores()` (since `canWB` is already true), and check the LL/SC reservation via `handleLockedWrite()` during writeback ([lsq_unit.cc:886-911](../../../../src/cpu/o3/lsq_unit.cc#L886-L911)). The spec documented these behaviors in separate sections (2.7, 2.1.2, 3.1) but lacked a consolidated SC lifecycle table. | Added "SC lifecycle table" to Section 2.7 comparing regular stores vs SC stores at each pipeline phase (Insert, Execute, Commit, Writeback) with C++ source references. |
-| 10 LSQ→IEW signals missing from top-level spec Section 3.3.8 | DS H1, GLM H1 | HIGH | **Yes** — All 10 signals (`mdu_violation_valid`, `lsq_load_retry_valid/seqnum`, `lsq_load_block_valid/seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `iew_has_stores_to_wb`, `lsq_drain_done`, `lsq_squash_complete`) map to verified `iewStage->` calls in the C++ source. The top-level spec's Section 3.3.8 omits them. | **ALREADY_ADDRESSED** — The block spec documents all 10 signals in Section 3.2 with a "⚠ Consistency Gap" note. The top-level spec should be updated separately. |
-| 4 D-Cache interface signals missing from top-level spec Section 3.3.9 | DS H2, GLM H2 | HIGH | **Yes** — `dcache_req_byte_enable`, `dcache_req_tid`, `dcache_req_retry`, and `dcache_resp_stall` are present in the block spec's Section 3.3 but missing from the top-level spec's Section 3.3.9. All map to verified C++ code paths. | **ALREADY_ADDRESSED** — The block spec documents all 4 signals in Section 3.3 with a "⚠ Consistency Gap" note. The top-level spec should be updated separately. |
+| 10 LSQ→IEW signals missing from top-level spec Section 3.3.8 | DS H1, GLM H1 | HIGH | **Yes** — All 10 signals (`mdu_violation_valid`, `lsq_load_retry_valid/seqnum`, `lsq_load_block_valid/seqnum`, `lsq_load_retry_ready`, `lsq_update_next_cycle`, `iew_has_stores_to_wb`, `lsq_drain_done`, `lsq_squash_complete`) map to verified `iewStage->` calls in the C++ source. | **RESOLVED** — The top-level spec has been updated to include all 10 signals in Section 3.3.8. The block spec's "⚠ Consistency Gap" note in Section 3.2 has been updated to reflect this. |
+| 4 D-Cache interface signals missing from top-level spec Section 3.3.9 | DS H2, GLM H2 | HIGH | **Yes** — `dcache_req_byte_enable`, `dcache_req_tid`, `dcache_req_retry`, and `dcache_resp_stall` are present in the block spec's Section 3.3 but were missing from the top-level spec's Section 3.3.9. All map to verified C++ code paths. | **RESOLVED** — The top-level spec has been updated to include all 4 signals in Section 3.3.9. The block spec's "⚠ Consistency Gap" note in Section 3.3 has been updated to reflect this. |
 | `lsq_execute_resp_valid` timing description incomplete in top-level spec | DS H3, GLM H3 | HIGH | **Yes** — The top-level spec states "asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid`" which is only correct for D-cache loads. The block spec's timing classification table (Section 3.2) correctly documents 6 timing classes. | **ALREADY_ADDRESSED** — The block spec's timing classification table in Section 3.2 is the authoritative reference per the authoritativeness note at the start of Section 3. |
 | `mdu_violation_valid` routing diagram could be more prominent | DS M3, GLM M3 | MEDIUM | **Yes** — The signal description in Section 3.2 already includes an ASCII routing diagram and states "This is a side-channel distinct from `lsq_store_violation`". | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |
 | `FORWARDING_LATENCY` default of 0 contradicts `@todo` comment | DS M4, GLM M4 | LOW | **Yes** — The gem5 source schedules forwarding at `curTick()` (0 cycles) but contains a `@todo` comment at [lsq_unit.cc:1543-1545](../../../../src/cpu/o3/lsq_unit.cc#L1543-L1545) stating "1 cycle load-store forwarding latency". The spec already documents this and recommends `FORWARDING_LATENCY = 1` for `SQSize ≥ 16`. | **ALREADY_ADDRESSED** — No additional change needed; the current documentation is adequate. |
@@ -2672,12 +2659,12 @@ were made.
 | SQ frees entries description incomplete (zero-size stores, data prefetch stores skip D-cache) | GLM §2.1 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:812-870](../../../../src/cpu/o3/lsq_unit.cc#L812-L870) shows `writebackStores()` skips stores with `STORE_NO_DATA` or `CACHE_BLOCK_ZERO` flags, calling `completeStore()` without sending to D-cache. The spec said "D-cache writeback completion" only. | Updated SQ entry description in Section 1 to say "D-cache writeback completion or skip". |
 | Rescheduled loads retain LQ slot | Kimi R3 | SIGNIFICANT | **Yes** — The C++ code at [lsq_unit.cc:1563-1588](../../../../src/cpu/o3/lsq_unit.cc#L1563-L1588) shows that partially-forwarded and strictly-ordered loads are rescheduled via `rescheduleMemInst()` but remain in the LQ with `effAddrValid = false` and `_valid = true`. The spec did not document this retention behavior. | Added paragraph to Section 2.1.1 explaining rescheduled load LQ slot retention with flag state. |
 | Forwarding uses virtual addresses in C++ — hardware MUST use physical | DS Critical, GLM Critical, Kimi R1 | CRITICAL | **Yes** — The C++ code at [lsq_unit.cc:1429-1431](../../../../src/cpu/o3/lsq_unit.cc#L1429-L1431) compares `effAddr` (virtual) for forwarding. Using virtual addresses in hardware would cause incorrect forwarding across different virtual pages mapping to the same physical page (homonym/synonym problem). | Added critical warning box to Forwarding Decision Matrix stating all address comparisons MUST use physical addresses, with explanation of C++ virtual address usage. |
-| `memAccPredicate` ordering: `initiateAcc()` called before predicate check | Kimi R5 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:621-623](../../../../src/cpu/o3/lsq_unit.cc#L621-L623) calls `initiateAcc()` first, then checks `readMemAccPredicate()`. If the predicate is false, the load returns early without creating an LSQRequest. The spec did not document this ordering. | Added paragraph to Section 2.2 documenting the `initiateAcc()` → `readMemAccPredicate()` ordering and its hardware implication. |
-| DTLB `markDelayed()` mechanism not documented | Kimi R6 | MEDIUM | **Yes** — The C++ code at [lsq.hh:466-475](../../../../src/cpu/o3/lsq.hh#L466-L475) shows `markDelayed()` sets the `Delayed` flag when a TLB miss occurs, keeping the LSQRequest in `Translation` state. The spec documented the state but not the flag mechanism. | Added paragraph to Section 2.2 documenting `markDelayed()` mapping to hardware "translation in progress" status bit. |
-| DTLB synchronous `finish()` callback vs. hardware registered output | GLM §3.4 | MEDIUM | **Yes** — In C++, `finish()` is called synchronously within the same tick for TLB hits. In hardware, the DTLB output is registered and arrives `DTLB_HIT_CYCLES` cycles later. The spec did not explicitly contrast these models. | Added paragraph to Section 2.2 explaining the C++ synchronous callback vs. hardware registered DTLB output timing. |
-| `M5PanicFault` is simulation artifact, not real fault | Kimi R8 | SIGNIFICANT | **Yes** — The C++ code at [lsq_unit.cc:563-566](../../../../src/cpu/o3/lsq_unit.cc#L563-L566) and [lsq_unit.cc:590-593](../../../../src/cpu/o3/lsq_unit.cc#L590-L593) returns `M5PanicFault` from `checkViolations()` when a memory ordering violation is detected. This is a simulation-only fault that triggers a pipeline squash — it is not a real architectural fault. | Added note to Section 2.15 documenting that `GenericISA::M5PanicFault` is a simulation artifact mapping to `lsq_store_violation` signal. |
-| `checkLoads = false` verification implication | GLM §7.3 | MEDIUM | **Yes** — When `LSQCheckLoads = false`, `checkViolations()` is not called for loads, disabling load-on-load violation detection. This is a verification risk that should be documented. | Added paragraph to Section 2.15 about verification planning when `checkLoads = false`. |
-| Multiple simultaneous violation arbitration | Kimi R10 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:554-556](../../../../src/cpu/o3/lsq_unit.cc#L554-L556) uses a single `memDepViolator` variable, so only one violation is captured per `checkViolations()` call. When multiple violations exist, the oldest store's violation wins because the scan walks from oldest to youngest. | Added paragraph to Section 2.15 documenting the oldest-store-wins arbitration rule. |
+| `memAccPredicate` ordering: `initiateAcc()` called before predicate check | Kimi R5 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:621-623](../../../../src/cpu/o3/lsq_unit.cc#L621-L623) calls `initiateAcc()` first, then checks `readMemAccPredicate()`. If the predicate is false, the load returns early without creating an LSQRequest. The spec did not document this ordering. | Added paragraph to Section 2.3 documenting the `initiateAcc()` → `readMemAccPredicate()` ordering and its hardware implication. |
+| DTLB `markDelayed()` mechanism not documented | Kimi R6 | MEDIUM | **Yes** — The C++ code at [lsq.hh:466-475](../../../../src/cpu/o3/lsq.hh#L466-L475) shows `markDelayed()` sets the `Delayed` flag when a TLB miss occurs, keeping the LSQRequest in `Translation` state. The spec documented the state but not the flag mechanism. | Added paragraph to Section 2.4 documenting `markDelayed()` mapping to hardware "translation in progress" status bit. |
+| DTLB synchronous `finish()` callback vs. hardware registered output | GLM §3.4 | MEDIUM | **Yes** — In C++, `finish()` is called synchronously within the same tick for TLB hits. In hardware, the DTLB output is registered and arrives `DTLB_HIT_CYCLES` cycles later. The spec did not explicitly contrast these models. | Added paragraph to Section 2.4 explaining the C++ synchronous callback vs. hardware registered DTLB output timing. |
+| `M5PanicFault` is simulation artifact, not real fault | Kimi R8 | SIGNIFICANT | **Yes** — The C++ code at [lsq_unit.cc:563-566](../../../../src/cpu/o3/lsq_unit.cc#L563-L566) and [lsq_unit.cc:590-593](../../../../src/cpu/o3/lsq_unit.cc#L590-L593) returns `M5PanicFault` from `checkViolations()` when a memory ordering violation is detected. This is a simulation-only fault that triggers a pipeline squash — it is not a real architectural fault. | Added note to Section 2.6 documenting that `GenericISA::M5PanicFault` is a simulation artifact mapping to `lsq_store_violation` signal. |
+| `checkLoads = false` verification implication | GLM §7.3 | MEDIUM | **Yes** — When `LSQCheckLoads = false`, `checkViolations()` is not called for loads, disabling load-on-load violation detection. This is a verification risk that should be documented. | Added paragraph to Section 2.6 about verification planning when `checkLoads = false`. |
+| Multiple simultaneous violation arbitration | Kimi R10 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:554-556](../../../../src/cpu/o3/lsq_unit.cc#L554-L556) uses a single `memDepViolator` variable, so only one violation is captured per `checkViolations()` call. When multiple violations exist, the oldest store's violation wins because the scan walks from oldest to youngest. | Added paragraph to Section 2.6 documenting the oldest-store-wins arbitration rule. |
 | SC must be at SQ head before writeback — rationale unclear | DS M2 | MEDIUM | **Yes** — The C++ code at [lsq_unit.cc:886-911](../../../../src/cpu/o3/lsq_unit.cc#L886-L911) shows SC writeback checks `handleLockedWrite()` which requires the SC to be the oldest uncompleted store. The spec stated the constraint but did not explain why. | Expanded explanation in Section 2.7 of why SC stores must be at SQ head before writeback. |
 | Squash wording: "must not issue new memory instructions" should be "any instructions" | GLM §2.16 | MEDIUM | **Yes** — The squash invalidates the program counter, so the IQ must not issue ANY instructions (not just memory instructions) for the squashed thread until the squash walk completes. | Changed wording in Section 2.16 and `lsq_squash_complete` signal description from "new memory instructions" to "**any** instructions" with rationale. |
 | SQ squash walk terminates (not skips) on `canWB = true` | Kimi R12 | SIGNIFICANT | **Yes** — The C++ code at [lsq_unit.cc:1029-1031](../../../../src/cpu/o3/lsq_unit.cc#L1029-L1031) uses `break` (not `continue`) when encountering `canWB = true` during the SQ squash walk, meaning the walk terminates immediately. | Added explicit statement in Section 2.16 that the walk terminates on `canWB = true`, confirmed by C++ `break`. |

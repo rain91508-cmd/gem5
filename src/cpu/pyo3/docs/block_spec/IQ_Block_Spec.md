@@ -932,8 +932,9 @@ The MemDepUnit uses a **proactive push/wakeup model** with an IQ-internal scoreb
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | MDU → IQ | Next cycle after wakeup event | Sequence numbers of woken instructions (one per wakeup port). The IQ sets `mem_deps_ready` for the identified instruction. |
 | `mdu_squash_done` | 1 | MDU → IQ | Squash cycle | Squash walk complete acknowledgment. Asserted by the MemDepUnit when its internal squash walk has finished. Used for multi-cycle squash handshake coordination. |
 | `mdu_drain_done` | 1 | MDU → IQ | Drain cycle | Drain complete acknowledgment. Asserted by the MemDepUnit when it has no remaining in-flight memory dependencies. Used for CPU drain/sleep transitions. |
+| `mdu_insert_full` | 1 | MDU → IQ | Dispatch cycle | MemDepEntry pool full. The IQ must stall dispatch of memory instructions when this signal is asserted. |
 
-> **Top-level spec note:** The `mdu_squash_done` and `mdu_drain_done` signals are block-spec additions not yet present in the top-level spec Section 3.3.15. They are defined in both the IQ block spec and the MemDepUnit block spec for completeness. The top-level spec should be updated to include them.
+> **Top-level spec note:** The `mdu_squash_done`, `mdu_drain_done`, and `mdu_insert_full` signals are now present in the top-level spec Section 3.3.15.
 
 ### 3.6 IQ → Backward Bus (Occupancy Signals)
 

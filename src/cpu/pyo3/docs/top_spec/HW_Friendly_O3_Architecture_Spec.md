@@ -1017,6 +1017,7 @@ for all destination registers across all instructions renamed in a cycle:
 | `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if class is empty. |
 | `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
 | `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
+| `fl_alloc_count[NumRegClasses]` | `ceil(log2(NumPhysRegs_max + 1)) × NumRegClasses` | Per-class free register count. Always valid — not gated by any request. Used by `canRenameBundle()` for bundle-level admission control. See FreeList block spec Section 3.1.3 for full specification. |
 
 ###### gem5 Function Call Mapping
 
@@ -1498,6 +1499,15 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 >    ([lsq_unit.cc:1627](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1627)),
 >    which moves all blocked instructions to the retry list.
 >
+> **Note on blocked store retry path:** The LSQ block spec identifies a fifth
+> path — **blocked store retry** — which is a store-specific mechanism distinct
+> from the load retry/block paths above. The store retry path uses
+> `writebackBlockedStore()` which is called from `writebackStores()` (when
+> `isStoreBlocked` is true) and from `recvRetry()`. Unlike the load paths which
+> go through the IQ's retry/blocked lists, the store retry path is handled
+> entirely within the LSQ via the `isStoreBlocked` flag and the `storeWBIt`
+> iterator. A hardware implementation must implement all five paths.
+>
 > **Note:** Memory ordering violations (store-to-load ordering detected at
 > execute) follow a completely different path: they trigger a **full pipeline
 > squash** via `squashDueToMemOrder()` at [iew.cc:1334-1337](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1334-L1337),
@@ -1533,6 +1543,8 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 | `lsq_commit_load_seqnum` | SeqNumWidth | Commit loads up to this seqNum |
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit stores up to this seqNum |
 | `lsq_writeback_req` | 1 | Request store writeback to D-cache |
+| `lsq_squash_seqnum` | SeqNumWidth | Sequence number for squash operation. All instructions with `seqNum > lsq_squash_seqnum` are invalidated in the LQ and SQ (subject to `canWB` survival for committed stores). |
+| `lsq_squash_thread` | ThreadIdWidth | Thread ID for the squash operation |
 
 > **HW Design Note on TSO single-store-in-flight constraint:** Under TSO
 > (Total Store Order) memory ordering, the LSQ must enforce that at most one
@@ -1565,20 +1577,28 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing:** For loads, this signal is asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (registered, not combinational — the response arrives asynchronously from the D-cache via `recvTimingResp()` at [lsq_unit.cc:91](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L91) which triggers `inst->completeAcc()` at [lsq_unit.cc:1116](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1116)). For stores, this is asserted in the same cycle as the request (combinational — stores only compute the effective address). Store-to-load forwarding (SQ hit) is also combinational. See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path:** For D-cache loads, asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (asynchronous from D-cache). For stores, asserted in the same cycle as the request (combinational — stores only compute the effective address). For store-to-load forwarding (SQ hit), asserted `DTLB_HIT_CYCLES + FORWARDING_LATENCY` cycles after request (physical address must be available before forwarding scan). `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5). See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
 | `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). Distinguishes response semantics: for loads, `lsq_execute_result` carries the loaded data (arriving asynchronously from D-cache via `completeAcc()`); for stores, `lsq_execute_result` is unused and only `lsq_execute_fault` is meaningful (the store computed its effective address but does not return data). AMOs follow the store path but also produce a load-like result (previous memory value) in `lsq_execute_result`. |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid only for loads and AMOs; unused for stores) |
 | `lsq_free_lq_entries` | log2(LQSize+1) | Available LQ entries |
 | `lsq_free_sq_entries` | log2(SQSize+1) | Available SQ entries |
 | `lsq_store_violation` | 1 | Memory ordering violation detected |
-| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. Calling `getMemDepViolator()` clears the violation flag, so this signal is a one-shot — valid for exactly one cycle per violation event. |
+| `lsq_store_violator_seqnum` | SeqNumWidth | Sequence number of the violating load instruction. Valid only when `lsq_store_violation = 1`. **One-shot signal:** Calling `getMemDepViolator()` clears the violation flag, so this signal is valid for exactly one cycle per violation event. The consumer (IEW) must capture the seqNum in the same cycle. **Hardware alternative:** A sticky-bit design where `lsq_store_violation` remains asserted until explicitly cleared by `lsq_store_violation_ack` from IEW is recommended for hardware implementations — it relaxes the timing constraint at the cost of one additional signal per thread. |
 | `lsq_forwarding_data` | DataWidth | Store-to-load forwarded data |
 | `lsq_forwarding_valid` | 1 | Forwarding data is valid |
 | `lsq_writeback_req_to_dcache` | 1 | Store writeback to D-cache port |
 | `lsq_writeback_addr` | AddrWidth | Store address |
 | `lsq_writeback_data` | DataWidth | Store data |
 | `lsq_writeback_size` | SizeWidth | Store size |
+| `lsq_load_retry_valid` | 1 | Load instruction should be retried next cycle (D-cache NAK, cache not blocked) |
+| `lsq_load_retry_seqnum` | SeqNumWidth | Sequence number of the load to retry |
+| `lsq_load_block_valid` | 1 | Load instruction is blocked indefinitely until D-cache unblocks |
+| `lsq_load_block_seqnum` | SeqNumWidth | Sequence number of the blocked load |
+| `lsq_load_retry_ready` | 1 | D-cache has unblocked; all blocked loads should be moved to the retry list |
+| `lsq_update_next_cycle` | 1 | LSQ internal state changed this cycle; IEW must update LSQ-related state on the next cycle |
+| `lsq_drain_done` | MaxThreads | Per-thread drain status. Asserted when both LQ and SQ are empty and no in-flight requests exist |
+| `lsq_squash_complete` | MaxThreads | Per-thread squash walk completion handshake for multi-cycle squash |
 
 ###### gem5 Function Call Mapping
 
@@ -1637,6 +1657,8 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `dcache_req_data` | DataWidth | Store data (for stores) |
 | `dcache_req_size` | SizeWidth | Access size |
 | `dcache_req_flags` | FlagsWidth | Request flags |
+| `dcache_req_byte_enable` | MaxDataBytes | Byte enable mask for partial writes. For normal stores, derived from `dcache_req_size`; for masked stores, independently set by ISA |
+| `dcache_req_tid` | ThreadIdWidth | Thread ID for per-thread port accounting and response routing in SMT configurations |
 
 ##### D-Cache → LSQ (response)
 | Signal | Width | Description |
@@ -1645,6 +1667,8 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `dcache_resp_data` | DataWidth | Load data |
 | `dcache_resp_fault` | FaultWidth | Fault encountered |
 | `dcache_resp_retry` | 1 | Retry request later |
+| `dcache_req_retry` | 1 | Per-port retry grant from D-cache. Indicates the D-cache can now accept a previously NAK'd request |
+| `dcache_resp_stall` | 1 | Back-pressure from LSQ response buffer to D-cache. Asserted when the LSQ's response buffer is full |
 
 > **Note on D-cache port model:** In gem5, the D-cache has **separate load and
 > store port counts** ([lsq.hh:926-936](file:///home/cp/gem5/src/cpu/o3/lsq.hh#L926-L936)):
@@ -1666,6 +1690,9 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > result writeback, and increases the load replay window. Store-to-load
 > forwarding (SQ hit) is combinational in gem5 — same-cycle at
 > [lsq_unit.cc:1543](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1543).
+> A hardware implementation should treat forwarding latency as parameterizable
+> via `FORWARDING_LATENCY` (0 or 1 cycle); `FORWARDING_LATENCY = 1` is
+> recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5 for rationale).
 
 ---
 
@@ -1750,7 +1777,7 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > **Note on dimensions:** The interface below uses `MaxWidth × MaxSrcRegs` for
 > read signals — each source operand of each issued instruction consumes one read
 > port. This matches the PhysRegFile block spec per-source-operand port model.
-> See [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/PhysRegFile_Block_Spec.md)
+> See [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/block_spec/PhysRegFile_Block_Spec.md)
 > Section 3 for the full per-operand decomposition and Section 6 for the per-class
 > port banking strategy.
 >
@@ -1769,7 +1796,7 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > extended `MaxDataWidth` data paths, (2) `WIDE_REGISTER_MODE = MULTI_BEAT` with
 > a beat-counting protocol over the `DataWidth` bus, or (3) `WIDE_REGISTER_MODE =
 > DEDICATED_PORT` with separate wide-register ports. See
-> [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/PhysRegFile_Block_Spec.md)
+> [PhysRegFile_Block_Spec.md](file:///home/cp/gem5/src/cpu/pyo3/docs/block_spec/PhysRegFile_Block_Spec.md)
 > Sections 2.3, 3.4, and 3.5 for the multi-beat protocol and Section 7 for
 > `WIDE_REGISTER_MODE`/`WideBeats` parameters.
 >
@@ -1785,6 +1812,9 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > | Signal | Width | Direction | Description |
 > |--------|-------|-----------|-------------|
 > | `rf_read_data[MaxWidth × MaxSrcRegs]` | (MaxWidth × MaxSrcRegs) × DataWidth | PhysRegFile → Execute | Read data for each accepted source operand |
+> | `rf_read_data_valid` | 1 | PhysRegFile → Execute | Read data valid (used when `RF_READ_LATENCY ≥ 1`; **omitted when `RF_READ_LATENCY = 0`**) |
+> | `rf_ecc_corrected` | 1 | PhysRegFile → Execute | Pulse: single-bit ECC error was corrected on the current read data |
+> | `rf_ecc_uncorrectable` | 1 | PhysRegFile → Execute | Pulse: uncorrectable (double-bit) ECC error detected on the current read data |
 >
 > ##### Writeback → PhysRegFile (write)
 > | Signal | Width | Direction | Description |
@@ -1793,13 +1823,16 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > | `rf_write_phys_reg[WritebackWidth]` | WritebackWidth × PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register per slot |
 > | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | Writeback → PhysRegFile | Data to write per slot |
 > | `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | Writeback → PhysRegFile | Register class per slot (for sub-file dispatch) |
+> | `rf_write_byte_enable[WritebackWidth]` | WritebackWidth × MaxDataWidth/8 | Writeback → PhysRegFile | Per-byte write enable mask per slot |
 >
 > ##### Writeback → PhysRegFile (wide register multi-beat write)
 > | Signal | Width | Direction | Description |
 > |--------|-------|-----------|-------------|
 > | `rf_write_wide_valid` | 1 | Writeback → PhysRegFile | Wide write in progress |
+> | `rf_write_wide_phys_reg` | PhysRegIdWidth | Writeback → PhysRegFile | Destination physical register for the wide write (held stable across all beats) |
 > | `rf_write_wide_beat` | log2(WideBeats) | Writeback → PhysRegFile | Beat index (0 to WideBeats-1) |
 > | `rf_write_wide_data` | DataWidth | Writeback → PhysRegFile | Beat data |
+> | `rf_write_wide_byte_enable` | DataWidth/8 | Writeback → PhysRegFile | Per-byte write enable mask for current beat |
 > | `rf_write_wide_last` | 1 | Writeback → PhysRegFile | Last beat indicator |
 >
 > Only used when `WIDE_REGISTER_MODE = MULTI_BEAT`.
@@ -1925,7 +1958,7 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 
 ---
 
-#### 3.3.14 Commit ↔ FreeList Interface
+#### 3.3.14 Commit → FreeList Interface
 
 > **Note on indirect reclamation in gem5:** In gem5, Commit does **not** call
 > `freeList->addReg()` directly. Instead, Commit signals `doneSeqNum` to the
@@ -2094,9 +2127,12 @@ via the vectorized `cmt_fl_free_req_*` interface) when drain is active.
 > parallel `freeingInProgress` walk of the ROB (between the checkpoint and the
 > squash point) to identify squashed physical registers for delayed reclamation.
 > The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register
-> mappings per checkpoint. These signals are not defined in this spec's interface
-> tables since they are internal to the Rename block and
-> implementation-specific.
+> mappings per checkpoint. The RenameMap checkpoint signals are defined in
+> Section 3.3.22b. The FreeList checkpoint signals (`fl_ckpt_save_valid`,
+> `fl_ckpt_save_id`, `fl_ckpt_restore_valid`, `fl_ckpt_restore_id`,
+> `fl_ckpt_restore_done`) are also defined in Section 3.3.22b — they must be
+> asserted simultaneously with the RenameMap checkpoint signals to ensure atomic
+> save/restore of both the rename map and FreeList state.
 
 ##### Commit → FreeList (reclamation request)
 
@@ -2192,8 +2228,9 @@ FreeList → Rename allocation response (Section 3.3.2).
 |--------|-------|-------------|
 | `mdu_wakeup_valid` | MDU_WakeupWidth | Per-port wakeup valid. The MemDepUnit pushes up to `MDU_WakeupWidth` wakeups per cycle. When asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. Instructions with both `regs_ready` and `mem_deps_ready` are eligible for select. See IQ block spec Section 3.5. |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.7). Maps to gem5 `iqPtr->addReadyMemInst(woken_inst_entry->inst)` at [mem_dep_unit.cc:611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611). |
-| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted by the MemDepUnit when its internal squash walk has finished. Used for multi-cycle squash handshake coordination between the IQ and MemDepUnit. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.7. |
-| `mdu_drain_done` | 1 | Drain complete acknowledgment. Asserted by the MemDepUnit when it has no remaining in-flight memory dependencies. Used for CPU drain/sleep transitions. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.7. |
+| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted by the MemDepUnit when its internal squash walk has finished. Used for multi-cycle squash handshake coordination between the IQ and MemDepUnit. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.2 and Section 5.6. |
+| `mdu_drain_done` | 1 | Drain complete acknowledgment. Asserted by the MemDepUnit when it has no remaining in-flight memory dependencies. Used for CPU drain/sleep transitions. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.2 and Appendix A.1. |
+| `mdu_insert_full` | 1 | MemDepEntry pool full. Asserted when the MemDepEntry pool has no free entries available. The IQ must stall dispatch of memory instructions when this signal is asserted. See MemDepUnit block spec Section 3.2 and Section 6 (`MDU_EntryPoolSize`). |
 
 > **Note on MemDepUnit ↔ StoreSet interface:** In gem5, `MemDepUnit` owns a `StoreSet depPred` ([mem_dep_unit.hh:244](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L244)) which is the actual memory dependence predictor. The StoreSet predictor maps load/store PCs to predicted dependency IDs (Store Set IDs), using a set-associative cache (`AssociativeCache<SSITEntry>`) for the SSIT and direct-indexed arrays for the LFST. Key StoreSet methods include `violation(Addr store_PC, Addr load_PC)`, `insertLoad(Addr load_PC, InstSeqNum)`, `insertStore(Addr store_PC, InstSeqNum, ThreadID)`, and `checkClear()`. For hardware, the SSIT is a direct-mapped or set-associative SRAM indexed by PC hash, with SSID tags and replacement policy. This internal interface is not exposed in the spec since it is entirely internal to the MemDepUnit block (see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) Sections 4.5, 9).
 
@@ -2329,6 +2366,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `dtlb_req_vaddr` | AddrWidth | Virtual address to translate |
 | `dtlb_req_tid` | ThreadIdWidth | Thread ID |
 | `dtlb_req_is_load` | 1 | 1=Load (Read), 0=Store (Write) |
+| `dtlb_req_tag` | ReqTagWidth | Request tag for matching response to request. Recommended encoding: LQ/SQ index as tag value |
 
 ##### DTLB → LSQ (response)
 | Signal | Width | Description |
@@ -2337,6 +2375,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `dtlb_resp_paddr` | AddrWidth | Translated physical address |
 | `dtlb_resp_fault` | FaultWidth | Translation fault (if any) |
 | `dtlb_resp_miss` | 1 | Translation miss — page table walk required. When asserted, the instruction must be stalled and re-issued after the walk completes. In gem5, this corresponds to `LSQRequest` being in the `Translation` state ([lsq.hh:258](file:///home/cp/gem5/src/cpu/o3/lsq.hh#L258)) with `isTranslationDelayed() == true` ([dyn_inst.hh:446-454](file:///home/cp/gem5/src/cpu/o3/dyn_inst.hh#L446-L454)). The LSQ detects this condition in `executeLoad`/`executeStore` at [lsq_unit.cc:632-633](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L632) and returns early without completing the access. When the page table walk finishes, the DTLB re-asserts `dtlb_resp_valid` with the translated address or a fault. |
+| `dtlb_resp_tag` | ReqTagWidth | Request tag echoed from `dtlb_req_tag` for response matching |
 
 ---
 
@@ -2359,6 +2398,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 |--------|-------|-------------|
 | `snoop_inv_valid` | 1 | Snoop invalidation request from another core |
 | `snoop_inv_addr` | AddrWidth | Address being invalidated |
+| `snoop_inv_is_resp` | 1 | 1 = snoop arrived as part of a D-cache response (`ReadRespWithInvalidate`); 0 = direct snoop request. When 1, `completeDataAccess()` must be called before `checkSnoop()` to prevent `ReExec` fault from being overwritten |
 
 ##### LSQ → D-Cache (snoop response)
 | Signal | Width | Description |
@@ -2594,6 +2634,21 @@ following hardware signals:
 > squash point is restored. The ROB is then walked from the checkpoint to the
 > squash point only for `freeingInProgress` register identification (see
 > Section 3.3.14 for the full protocol).
+
+##### Rename ↔ FreeList (checkpoint save/restore)
+
+> **Note:** The FreeList checkpoint signals must be asserted simultaneously with
+> the RenameMap checkpoint signals above to ensure atomic save/restore of both
+> the rename map and FreeList state. See FreeList block spec Section 2.11 for
+> the full checkpoint mechanism details.
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `fl_ckpt_save_valid` | 1 | Rename → FreeList | Request to save FreeList state into checkpoint slot |
+| `fl_ckpt_save_id` | `ceil(log2(NumCheckpoints))` | Rename → FreeList | Checkpoint slot ID to save into |
+| `fl_ckpt_restore_valid` | 1 | Rename → FreeList | Request to restore FreeList state from checkpoint slot |
+| `fl_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Rename → FreeList | Checkpoint slot ID to restore from |
+| `fl_ckpt_restore_done` | 1 | FreeList → Rename | Restore completed (asserted 1 cycle after `fl_ckpt_restore_valid` request) |
 
 #### 3.3.23 Commit ↔ Exception Handler / Interrupt Controller Interface — **OUT OF SCOPE**
 
@@ -3386,9 +3441,12 @@ before beginning RTL design.
 | `NumRegClasses` | Number of register classes (int, float, vec, etc.) | 4–8 | Section 5.5 |
 | `SquashWidth` | Instructions invalidated per cycle during squash | 4–8 | Section 5.1 |
 | `SquashCheckpointInterval` | Instructions between rename map checkpoints | Per-branch or 16–32 | Section 5.1 |
-| `FreeInProgressBufDepth` | Per-thread `freeingInProgress` buffer depth (max squashed phys regs held before safe free) | `ROBSize × 2` | Section 3.3.14 |
+| `FreeInProgressBufDepth` | Per-thread `freeingInProgress` buffer depth (max squashed phys regs held before safe free). Must be ≥ `ROBSize × MaxDestRegs` to guarantee no overflow for any ISA. A smaller depth (e.g., `ROBSize × 2`) is valid only when `MaxDestRegs ≤ 2` for all instructions; otherwise, walk throttling logic is required. | `ROBSize × MaxDestRegs` (worst-case safe) | Section 3.3.14 |
 | `FetchQueueDepth` | Per-thread fetch output buffer depth (Fetch→Decode) | 8–16 | Section 3.1.3 |
 | `DCACHE_HIT_CYCLES` | D-cache hit latency in cycles | 1–4 | Section 3.3.9 |
+| `DTLB_HIT_CYCLES` | DTLB hit latency in cycles (0=combinational, 1=registered) | 1 | Section 3.3.18 |
+| `FORWARDING_LATENCY` | Store-to-load forwarding latency in cycles (0=combinational, 1=registered). `1` recommended for `SQSize ≥ 16` | 1 | Section 3.3.8 |
+| `ReqTagWidth` | DTLB request tag width for response matching. `log2(LQSize + SQSize)` bits | 6–7 | Section 3.3.18 |
 | `IQ_WAKE_SELECT_CYCLES` | IQ wakeup+select latency (1=same cycle, 2=pipelined) | 1–2 | Section 3.3.5 |
 | `SeqNumWidth` | Sequence number bit width | 48–64 | Throughout |
 | `PCStateWidth` | PC state encoding width (ISA-specific) | 64–96 | Section 5.5 |
@@ -3401,9 +3459,14 @@ before beginning RTL design.
 | `WritebackWidth` | Maximum simultaneous writeback slots | 2–4 | Section 3.3.11 |
 | `DataWidth` | Scalar register data width (arch-width) | 64 | Section 3.3.11 |
 | `MaxDataWidth` | Widest register data width across all classes | 512–4096 | PhysRegFile block spec Section 7 |
-| `RF_READ_LATENCY` | Register file read latency in cycles (0=combinational, 1=registered) | 0 or 1 | PhysRegFile block spec Section 4.1 |
+| `RF_READ_LATENCY` | Register file read latency in cycles (0=combinational, 1=registered, 2=double-registered) | 0, 1, or 2 | PhysRegFile block spec Section 4.1 |
+| `RF_WRITE_LATENCY` | Register file write latency in cycles (0=same-cycle commit, 1=registered input) | 0 or 1 | PhysRegFile block spec Section 4.2 |
 | `WIDE_REGISTER_MODE` | Wide register transfer mode | `MULTI_BEAT`, `WIDE_BUS`, or `DEDICATED_PORT` | PhysRegFile block spec Section 2.3 |
 | `WideBeats` | Beats per wide register transfer (if `MULTI_BEAT`) | `ceil(MaxDataWidth / DataWidth)` | PhysRegFile block spec Section 2.3 |
+| `rf_wide_endian` | Byte ordering for multi-beat wide register transfers | `Little` (default) or `Big` | PhysRegFile block spec Section 2.3 |
+| `CSR_READ_LATENCY` | CSR file read latency in cycles (0=combinational, 1=registered) | 0 or 1 | PhysRegFile block spec Section 5.3 |
+| `RF_BACKPRESSURE_MODE` | Read backpressure granularity (`SINGLE_BIT` or `PER_CLASS`) | `SINGLE_BIT` | PhysRegFile block spec Section 3.1 |
+| `RF_DEDUP_READS` | Duplicate source-operand read port sharing (`TRUE` or `FALSE`) | `TRUE` | PhysRegFile block spec Section 6.1 |
 
 ---
 
