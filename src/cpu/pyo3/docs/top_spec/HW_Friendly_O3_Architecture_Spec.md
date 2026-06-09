@@ -1548,11 +1548,13 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 | `lsq_insert_store_inst` | DynInstWidth | Store instruction |
 | `lsq_insert_is_atomic` | 1 | Insert as atomic (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_store_cond`. |
 | `lsq_insert_is_store_cond` | 1 | Insert as store conditional (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_atomic`. In gem5, store conditionals are a subset of stores — both go to SQ via `insertStore()` — but store conditionals use `insertNonSpec()` for IQ insertion instead of `insert()`. |
+| `lsq_insert_thread` | ThreadIdWidth | Thread ID for the inserted instruction |
 | `lsq_execute_req_valid` | 1 | Request load/store execution |
 | `lsq_execute_is_load` | 1 | 1=Load execution, 0=Store execution (selects internal LSQ path: loads perform store-to-load forwarding check before D-cache; stores compute address and wait for commit) |
 | `lsq_execute_inst` | DynInstWidth | Instruction to execute |
 | `lsq_commit_load_seqnum` | SeqNumWidth | Commit loads up to this seqNum |
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit stores up to this seqNum |
+| `lsq_commit_thread` | ThreadIdWidth | Thread ID for commit operations |
 | `lsq_writeback_req` | 1 | Request store writeback to D-cache |
 | `lsq_squash_seqnum` | SeqNumWidth | Sequence number for squash operation. All instructions with `seqNum > lsq_squash_seqnum` are invalidated in the LQ and SQ (subject to `canWB` survival for committed stores). |
 | `lsq_squash_thread` | ThreadIdWidth | Thread ID for the squash operation |
@@ -1588,7 +1590,7 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path:** For D-cache loads, asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (asynchronous from D-cache). For stores, asserted in the same cycle as the request (combinational — stores only compute the effective address). For store-to-load forwarding (SQ hit), asserted `DTLB_HIT_CYCLES + FORWARDING_LATENCY` cycles after request (physical address must be available before forwarding scan). `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5). See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path** (6 timing classes; see LSQ block spec Section 3.2 for the authoritative timing classification table): (1) **Store-to-load forwarding (SQ hit):** combinational, `DTLB_HIT_CYCLES + FORWARDING_LATENCY` cycles after request. (2) **D-cache load (no SQ hit):** asynchronous, `DCACHE_HIT_CYCLES` cycles (hit) or variable (miss). (3) **Store execute:** combinational, 0 cycles (same cycle, address compute only). (4) **AMO execute:** combinational, 0 cycles (address compute) + asynchronous second response with old memory value via `recvTimingResp()`. (5) **Predicated-false load:** combinational, 0 cycles (no D-cache access). (6) **Load prefetch:** asynchronous, same as D-cache load. `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5). See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
 | `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). Distinguishes response semantics: for loads, `lsq_execute_result` carries the loaded data (arriving asynchronously from D-cache via `completeAcc()`); for stores, `lsq_execute_result` is unused and only `lsq_execute_fault` is meaningful (the store computed its effective address but does not return data). AMOs follow the store path but also produce a load-like result (previous memory value) in `lsq_execute_result`. |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid only for loads and AMOs; unused for stores) |
@@ -1610,6 +1612,7 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 | `lsq_update_next_cycle` | 1 | LSQ internal state changed this cycle; IEW must update LSQ-related state on the next cycle |
 | `lsq_drain_done` | MaxThreads | Per-thread drain status. Asserted when both LQ and SQ are empty and no in-flight requests exist |
 | `lsq_squash_complete` | MaxThreads | Per-thread squash walk completion handshake for multi-cycle squash |
+| `mdu_violation_valid` | 1 | Violation notification from LSQ to IEW for StoreSet predictor training. This is a side-channel distinct from `lsq_store_violation` (which triggers the pipeline squash via `bc_mem_violation`). The full routing path is: LSQ → IEW (this signal) → IQ → MemDepUnit (see Section 3.3.15 for the IQ→MemDepUnit segment). Valid for one cycle per violation event. See LSQ block spec Section 3.2 for the detailed routing diagram. |
 
 ###### gem5 Function Call Mapping
 
