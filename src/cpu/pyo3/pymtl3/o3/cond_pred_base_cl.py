@@ -1,6 +1,38 @@
 """Conditional predictor base class and _CheckpointSRAM utility.
 
 Spec reference: BPredUnit Block Spec Section 5.2
+
+_CheckpointSRAM — Circular buffer for predictor checkpoint storage.
+===================================================================
+
+State invariants
+----------------
+- head points to the oldest valid entry (or matches tail when empty).
+- tail points to the next free slot for allocation.
+- count == number of valid entries in [head, tail).
+- All entries outside [head, tail) are reset to entry_factory().
+
+Interface contract
+------------------
+alloc(data)          → idx    : allocate at tail, return index. Raises on full.
+read(idx)            → entry  : read entry at index (no side effects).
+release_head()                : release oldest entry (commit side).
+release_tail()                : release newest entry (squash side, single-entry).
+squash_to(hist_idx)           : invalidate from hist_idx to tail, set tail=hist_idx.
+invalidate_entry(idx)         : invalidate one entry and advance head as needed.
+is_full()            → bool   : SRAM is at capacity.
+is_empty()           → bool   : SRAM has zero valid entries.
+
+Usage contract (CL state-update discipline)
+-------------------------------------------
+This is a utility class used inside PyMTL3 CL Components. Mutating methods
+(alloc, release_head, release_tail, squash_to, invalidate_entry) MUST be
+called from @update_ff blocks of the hosting Component.
+
+Depth requirement (RTL-convertibility)
+---------------------------------------
+depth MUST be a power of 2 so that modulo wrapping becomes a simple AND mask
+in RTL (no hardware divider).  All existing callers use hist_depth=64.
 """
 
 import os
@@ -23,9 +55,21 @@ class _CheckpointSRAM:
     squash restores from it; commit releases it.
 
     Spec reference: Section 5.2 (Checkpoint Circular Buffer)
+
+    Fields:
+        head:     int — index of oldest valid entry.
+        tail:     int — index of next free slot.
+        count:    int — number of valid entries.
+        depth:    int — total capacity (must be a power of 2).
+        entries:  list — pre-allocated list created by entry_factory.
     """
 
     def __init__(self, depth, entry_factory):
+        # depth must be power of 2 for RTL convertibility (modulo → AND mask)
+        if depth & (depth - 1) != 0:
+            raise ValueError(
+                f"_CheckpointSRAM depth must be a power of 2, got {depth}"
+            )
         self.depth = depth
         self.entry_factory = entry_factory
         self.entries = [entry_factory() for _ in range(depth)]
@@ -33,11 +77,16 @@ class _CheckpointSRAM:
         self.tail = 0
         self.count = 0
 
-    def alloc(self, tid, data):
+    # ------------------------------------------------------------------
+    # Allocate / Read
+    # ------------------------------------------------------------------
+
+    def alloc(self, data):
         """Allocate a new checkpoint entry at tail.
 
         Returns the index where data was written.
         Raises RuntimeError if SRAM is full.
+        Must be called from @update_ff.
         """
         if self.count >= self.depth:
             raise RuntimeError("CheckpointSRAM is full")
@@ -48,11 +97,18 @@ class _CheckpointSRAM:
         return idx
 
     def read(self, idx):
-        """Read checkpoint entry at index."""
+        """Read checkpoint entry at index (no side effects)."""
         return self.entries[idx]
 
+    # ------------------------------------------------------------------
+    # Release (commit / squash)
+    # ------------------------------------------------------------------
+
     def release_head(self):
-        """Release oldest entry (commit side). Advances head pointer."""
+        """Release oldest entry (commit side). Advances head pointer.
+
+        Must be called from @update_ff.
+        """
         if self.count == 0:
             return
         self.entries[self.head] = self.entry_factory()
@@ -60,17 +116,57 @@ class _CheckpointSRAM:
         self.count -= 1
 
     def release_tail(self):
-        """Release newest entry (squash side). Decrements tail pointer."""
+        """Release newest entry (squash side, single-entry). Decrements tail.
+
+        Must be called from @update_ff.
+        """
         if self.count == 0:
             return
         self.tail = (self.tail - 1) % self.depth
         self.entries[self.tail] = self.entry_factory()
         self.count -= 1
 
+    def squash_to(self, hist_idx):
+        """Invalidate entries from hist_idx (inclusive) to tail (exclusive),
+        then set tail back to hist_idx.  Used for multi-entry squash.
+
+        Must be called from @update_ff.
+        """
+        invalidated = 0
+        idx = hist_idx
+        while idx != self.tail:
+            if self.entries[idx].get("valid", False):
+                self.entries[idx] = self.entry_factory()
+                invalidated += 1
+            idx = (idx + 1) % self.depth
+        self.tail = hist_idx
+        self.count -= invalidated
+
+    def invalidate_entry(self, idx):
+        """Invalidate a single checkpoint entry and advance head past any
+        newly-consecutive invalid entries.
+
+        Must be called from @update_ff.
+        """
+        if not self.entries[idx].get("valid", False):
+            return
+        self.entries[idx] = self.entry_factory()
+        self.count -= 1
+        # Advance head past invalidated entries
+        while (
+            self.count > 0
+            and not self.entries[self.head].get("valid", False)
+        ):
+            self.head = (self.head + 1) % self.depth
+
+    # ------------------------------------------------------------------
+    # Status queries (no side effects)
+    # ------------------------------------------------------------------
+
     def is_full(self):
-        """Check if SRAM is full."""
+        """Check if SRAM is at capacity."""
         return self.count >= self.depth
 
     def is_empty(self):
-        """Check if SRAM is empty."""
+        """Check if SRAM has zero valid entries."""
         return self.count == 0

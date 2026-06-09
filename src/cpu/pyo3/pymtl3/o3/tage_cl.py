@@ -226,7 +226,6 @@ class TAGECL(Component):
 
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -247,7 +246,6 @@ class TAGECL(Component):
 
         tid = req.cPred_placeholder_tid
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,

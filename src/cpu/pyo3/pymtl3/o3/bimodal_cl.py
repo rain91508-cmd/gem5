@@ -117,7 +117,6 @@ class BimodalCL(Component):
 
         # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -137,7 +136,6 @@ class BimodalCL(Component):
 
         tid = req.cPred_placeholder_tid
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,

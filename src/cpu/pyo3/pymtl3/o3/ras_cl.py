@@ -106,7 +106,7 @@ class RASCL(Component):
         ckpt_data["poped"] = False
         ckpt_data["saved_tos_addr"] = 0
 
-        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
+        hist_idx = s.ckpt_sram.alloc(ckpt_data)
 
         # Push the address
         s.stack[tid][s.tos[tid]] = addr
@@ -152,7 +152,7 @@ class RASCL(Component):
             saved_addr if s.checkpoint_with_addr else 0
         )
 
-        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
+        hist_idx = s.ckpt_sram.alloc(ckpt_data)
 
         # Pop: decrement tos, decrement used, read target
         s.tos[tid] = pop_idx
@@ -199,18 +199,7 @@ class RASCL(Component):
             s.stack[tid][restore_idx] = ckpt["saved_tos_addr"]
 
         # Invalidate this checkpoint and all subsequent ones (from hist_idx to ckpt_tail)
-        invalidated = 0
-        idx = hist_idx
-        while idx != s.ckpt_sram.tail:
-            entry = s.ckpt_sram.read(idx)
-            if entry["valid"]:
-                s.ckpt_sram.entries[idx] = _ckpt_entry()
-                invalidated += 1
-            idx = (idx + 1) % s.ckpt_sram.depth
-
-        # Set ckpt_tail = hist_idx, decrement ckpt_count
-        s.ckpt_sram.tail = hist_idx
-        s.ckpt_sram.count -= invalidated
+        s.ckpt_sram.squash_to(hist_idx)
 
     # ------------------------------------------------------------------
     # Commit (deferred — buffers for @update_ff processing)
@@ -232,13 +221,5 @@ class RASCL(Component):
         if not ckpt["valid"]:
             return
 
-        # Invalidate the checkpoint
-        s.ckpt_sram.entries[hist_idx] = _ckpt_entry()
-        s.ckpt_sram.count -= 1
-
-        # Advance head past invalidated entries
-        while (
-            s.ckpt_sram.count > 0
-            and not s.ckpt_sram.entries[s.ckpt_sram.head]["valid"]
-        ):
-            s.ckpt_sram.head = (s.ckpt_sram.head + 1) % s.ckpt_sram.depth
+        # Invalidate the checkpoint and advance head as needed
+        s.ckpt_sram.invalidate_entry(hist_idx)

@@ -3,6 +3,18 @@
 Set-associative BTB indexed by PC with LRU replacement policy.
 
 Spec reference: BPredUnit Block Spec Section 3.8.1
+
+State invariants:
+  - s.entries: list[list[dict]], fixed size num_sets × assoc.
+    Each entry has a "valid" flag; invalid entries have valid=False.
+    Within a set, at most one valid entry has a given tag.
+  - s.lru: list[list[int]], one per set, ordered MRU→LRU.
+    s.lru[set][0] is the MRU way, s.lru[set][-1] is the LRU way.
+    All ways 0..assoc-1 appear exactly once per set.
+  - All state mutation occurs exclusively in tick() (@update_ff).
+    Interface methods (_access, _lookup, _buffer_*) only read state or
+    buffer pending operations via _pending_* variables.
+  - num_sets MUST be a power of 2 (enforced by assert).
 """
 
 import math
@@ -43,10 +55,15 @@ class BTBCL(Component):
     """Branch Target Buffer — set-associative with LRU replacement.
 
     Operations:
-      - access: lookup with MRU update (combinational, @update_once)
+      - access: lookup with MRU update (buffered, processed in @update_ff)
       - lookup: lookup without MRU update (combinational)
       - update: install entry (buffered, processed in @update_ff)
-      - flush: invalidate all entries (combinational)
+      - flush: invalidate all entries (buffered, processed in @update_ff)
+      - record_mispredict: record BTB mispredict signal (buffered, @update_ff)
+      - record_incorrect_target: record wrong target (buffered, @update_ff)
+
+    All state mutation is deferred to tick() (@update_ff) for RTL
+    convertibility. Interface methods only buffer pending operations.
     """
 
     def construct(s, num_entries, assoc, tag_bits, inst_shift, num_threads):
@@ -55,7 +72,13 @@ class BTBCL(Component):
         s.num_sets = num_entries // assoc
         s.tag_bits = tag_bits
         s.inst_shift = inst_shift
+        # num_threads — reserved for future RTL multi-threading support
         s.num_threads = num_threads
+
+        # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)
+        assert s.num_sets > 0 and (s.num_sets & (s.num_sets - 1)) == 0, (
+            f"BTBCL: num_sets={s.num_sets} is not a power of 2"
+        )
 
         # Per-set storage: list of ways, each way is an entry dict
         s.entries = [
@@ -66,8 +89,12 @@ class BTBCL(Component):
         # lru[set] is a list of way indices ordered from MRU (index 0) to LRU (last)
         s.lru = [list(range(assoc)) for _ in range(s.num_sets)]
 
-        # Buffered update request (processed in @update_ff)
-        s._pending_update = None
+        # --- Pending operations (buffered, consumed in tick() @update_ff) ---
+        s._pending_update = None          # BTBUpdateReq — entry installation
+        s._pending_flush = False          # bool — invalidate all entries
+        s._pending_mru_update = None      # (set_idx, way) — from _access
+        s._pending_mispredict = None      # (pc, br_type) — from record_mispredict
+        s._pending_incorrect_target = None  # (pc, br_type) — from record_incorrect_target
 
         # --- Mispredict signals (Spec Section 3.8.1) ---
         s.mispredict_valid = False
@@ -81,14 +108,27 @@ class BTBCL(Component):
         s.access_req = CalleeIfcCL(method=s._access, Type=BTBAccessResp)
         s.lookup_req = CalleeIfcCL(method=s._lookup, Type=BTBLookupResp)
         s.update_req = CalleeIfcCL(method=s._buffer_update, Type=None)
-        s.flush_req = CalleeIfcCL(method=s._flush, Type=None)
+        s.flush_req = CalleeIfcCL(method=s._buffer_flush, Type=None)
+        s.mispredict_req = CalleeIfcCL(
+            method=s._buffer_mispredict, Type=None
+        )
+        s.incorrect_target_req = CalleeIfcCL(
+            method=s._buffer_incorrect_target, Type=None
+        )
 
     def _index(s, pc):
-        """Compute set index from PC."""
+        """Compute set index from PC.
+
+        Requires num_sets to be a power of 2 so that % maps to bitwise AND
+        in RTL (no hardware divider needed).
+        """
         return (pc >> s.inst_shift) % s.num_sets
 
     def _tag(s, pc):
-        """Compute tag from PC."""
+        """Compute tag from PC.
+
+        Requires num_sets to be a power of 2 (uses log2 for shift amount).
+        """
         return (pc >> s.inst_shift) >> int(math.log2(s.num_sets))
 
     def _find_way(s, set_idx, tag):
@@ -100,22 +140,34 @@ class BTBCL(Component):
         return -1
 
     def _mru_update(s, set_idx, way):
-        """Move the given way to the MRU position in the LRU list."""
+        """Move the given way to the MRU position in the LRU list.
+
+        Only called from tick() (@update_ff) — never mutates state outside
+        @update_ff.
+        """
         lru = s.lru[set_idx]
         if way in lru:
             lru.remove(way)
         lru.insert(0, way)
 
-    @update_once
+    # ------------------------------------------------------------------
+    # Interface methods (combinational — no state mutation)
+    # ------------------------------------------------------------------
+
     def _access(s, req):
-        """BTB access: lookup with MRU update. Returns BTBAccessResp."""
+        """BTB access: lookup with MRU update (buffered). Returns BTBAccessResp.
+
+        The MRU update is buffered in _pending_mru_update and applied in
+        tick() (@update_ff) for RTL convertibility.
+        """
         set_idx = s._index(req.btb_access_pc)
         tag = s._tag(req.btb_access_pc)
         way = s._find_way(set_idx, tag)
 
         if way >= 0:
             entry = s.entries[set_idx][way]
-            s._mru_update(set_idx, way)
+            # Buffer MRU update — processed in tick() @update_ff
+            s._pending_mru_update = (set_idx, way)
             return BTBAccessResp(
                 btb_access_hit=True,
                 btb_access_target=entry["target"],
@@ -128,7 +180,6 @@ class BTBCL(Component):
             )
         return BTBAccessResp(btb_access_hit=False)
 
-    @update_once
     def _lookup(s, req):
         """BTB lookup: lookup without MRU update. Returns BTBLookupResp."""
         set_idx = s._index(req.btb_lookup_pc)
@@ -136,17 +187,112 @@ class BTBCL(Component):
         way = s._find_way(set_idx, tag)
 
         if way >= 0:
-            entry = s.entries[set_idx][way]
             return BTBLookupResp(btb_lookup_hit=True)
         return BTBLookupResp(btb_lookup_hit=False)
 
+    # ------------------------------------------------------------------
+    # Buffer methods (called via CalleeIfcCL — set pending flags)
+    # ------------------------------------------------------------------
+
     def _buffer_update(s, req):
-        """Buffer an update request for @update_ff processing."""
+        """Buffer an update request for tick() processing."""
         s._pending_update = req
+
+    def _buffer_flush(s):
+        """Buffer a flush request for tick() processing."""
+        s._pending_flush = True
+
+    def _buffer_mispredict(s, pc, br_type):
+        """Buffer a mispredict record for tick() processing.
+
+        Spec Section 3.8.1: Called from BPredUnitCL at commit time when
+        btbHit=False for a taken branch.
+        """
+        s._pending_mispredict = (pc, br_type)
+
+    def _buffer_incorrect_target(s, pc, br_type):
+        """Buffer an incorrect target record for tick() processing.
+
+        Spec Section 2.11: Called from BPredUnitCL at commit time when BTB
+        hit but target was wrong.
+        """
+        s._pending_incorrect_target = (pc, br_type)
+
+    # ------------------------------------------------------------------
+    # Sequential logic (@update_ff) — all state mutation happens here
+    # ------------------------------------------------------------------
 
     @update_ff
     def tick(s):
-        """Process buffered update request (sequential logic)."""
+        """Process all buffered operations (sequential logic).
+
+        Priority: reset > flush > mispredict > incorrect_target
+                  > mru_update > update
+
+        - reset: clear all entries, LRU, pending state, and counters.
+        - flush: invalidate all entries and LRU; discard all other pending ops.
+        - mispredict/incorrect_target: set signal registers / increment counters.
+        - mru_update: apply MRU promotion from _access, BEFORE update so
+          that update sees the promoted LRU order for eviction.
+        - update: install or update a BTB entry; evict LRU way on miss.
+        """
+        if s.reset:
+            # Reset all entries and LRU order
+            for set_idx in range(s.num_sets):
+                for way in range(s.assoc):
+                    s.entries[set_idx][way] = _make_entry()
+                s.lru[set_idx] = list(range(s.assoc))
+
+            # Clear all pending state
+            s._pending_update = None
+            s._pending_flush = False
+            s._pending_mru_update = None
+            s._pending_mispredict = None
+            s._pending_incorrect_target = None
+
+            # Reset signals and counters
+            s.mispredict_valid = False
+            s.mispredict_pc = 0
+            s.mispredict_type = 0
+            s.incorrect_target_count = 0
+            return
+
+        # Flush: invalidate everything, discard all other pending ops
+        if s._pending_flush:
+            for set_idx in range(s.num_sets):
+                for way in range(s.assoc):
+                    s.entries[set_idx][way] = _make_entry()
+                s.lru[set_idx] = list(range(s.assoc))
+
+            s._pending_flush = False
+            s._pending_update = None
+            s._pending_mru_update = None
+            s._pending_mispredict = None
+            s._pending_incorrect_target = None
+            return
+
+        # Record mispredict signal
+        if s._pending_mispredict is not None:
+            pc, br_type = s._pending_mispredict
+            s._pending_mispredict = None
+            s.mispredict_valid = True
+            s.mispredict_pc = pc
+            s.mispredict_type = br_type
+
+        # Record incorrect target
+        if s._pending_incorrect_target is not None:
+            _, _ = s._pending_incorrect_target
+            s._pending_incorrect_target = None
+            s.incorrect_target_count += 1
+
+        # Apply MRU update from _access BEFORE processing update, so that
+        # update's eviction logic sees the post-access LRU order.
+        if s._pending_mru_update is not None:
+            set_idx, way = s._pending_mru_update
+            s._pending_mru_update = None
+            s._mru_update(set_idx, way)
+
+        # Process buffered entry update
         if s._pending_update is not None:
             req = s._pending_update
             s._pending_update = None
@@ -173,29 +319,3 @@ class BTBCL(Component):
                 "inst_size": req.btb_update_inst_size,
             }
             s._mru_update(set_idx, way)
-
-    def _flush(s):
-        """Invalidate all BTB entries."""
-        for set_idx in range(s.num_sets):
-            for way in range(s.assoc):
-                s.entries[set_idx][way] = _make_entry()
-            s.lru[set_idx] = list(range(s.assoc))
-
-    def record_mispredict(s, pc, br_type):
-        """Spec Section 3.8.1: Record a BTB mispredict.
-
-        Sets mispredict_valid, mispredict_pc, and mispredict_type.
-        Called from BPredUnitCL at commit time when btbHit=False for
-        a taken branch.
-        """
-        s.mispredict_valid = True
-        s.mispredict_pc = pc
-        s.mispredict_type = br_type
-
-    def record_incorrect_target(s, pc, br_type):
-        """Spec Section 2.11: Record a BTB incorrect target prediction.
-
-        Increments the incorrect_target_count counter. Called from
-        BPredUnitCL at commit time when BTB hit but target was wrong.
-        """
-        s.incorrect_target_count += 1

@@ -21,41 +21,41 @@ class TestCheckpointSRAMAlloc:
 
     def test_alloc_returns_incrementing_index(self):
         sram = make_sram()
-        idx0 = sram.alloc(tid=0, data={"valid": True, "tid": 0})
-        idx1 = sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        idx0 = sram.alloc(data={"valid": True, "tid": 0})
+        idx1 = sram.alloc(data={"valid": True, "tid": 0})
         assert idx0 == 0
         assert idx1 == 1
 
     def test_alloc_fills_entry_fields(self):
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0xFF})
+        sram.alloc(data={"valid": True, "tid": 0, "ghr": 0xFF})
         assert sram.entries[0] == {"valid": True, "tid": 0, "ghr": 0xFF}
 
     def test_alloc_count_increments(self):
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
         assert sram.count == 1
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
         assert sram.count == 2
 
     def test_alloc_wraps_around(self):
         """After filling and consuming all entries, alloc wraps around."""
         sram = make_sram(depth=4)
         for i in range(4):
-            sram.alloc(tid=0, data={"valid": True, "tid": 0})
+            sram.alloc(data={"valid": True, "tid": 0})
         # Consume all (release from head)
         for _ in range(4):
             sram.release_head()
         # Now alloc should wrap around
-        idx = sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        idx = sram.alloc(data={"valid": True, "tid": 0})
         assert idx == 0
 
     def test_alloc_raises_on_full(self):
         sram = make_sram(depth=4)
         for i in range(4):
-            sram.alloc(tid=0, data={"valid": True, "tid": 0})
+            sram.alloc(data={"valid": True, "tid": 0})
         with pytest.raises(RuntimeError):
-            sram.alloc(tid=0, data={"valid": True, "tid": 0})
+            sram.alloc(data={"valid": True, "tid": 0})
 
 
 class TestCheckpointSRAMConsume:
@@ -63,21 +63,21 @@ class TestCheckpointSRAMConsume:
 
     def test_consume_marks_entry_invalid(self):
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
         sram.release_head()
         assert sram.entries[0]["valid"] is False
 
     def test_consume_decrements_count(self):
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
         sram.release_head()
         assert sram.count == 1
 
     def test_consume_idempotent_on_invalid(self):
         """Releasing an already-invalid entry is safe."""
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0})
+        sram.alloc(data={"valid": True, "tid": 0})
         sram.release_head()
         # Entry is already invalid; releasing again should not crash
         # (but count should not go negative — this is a guard)
@@ -89,8 +89,8 @@ class TestCheckpointSRAMRelease:
     def test_release_tail_same_as_consume(self):
         """release_tail undoes the most recent alloc."""
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0xAA})
-        sram.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0xBB})
+        sram.alloc(data={"valid": True, "tid": 0, "ghr": 0xAA})
+        sram.alloc(data={"valid": True, "tid": 0, "ghr": 0xBB})
         sram.release_tail()
         assert sram.count == 1
         # The second entry is no longer valid
@@ -102,7 +102,7 @@ class TestCheckpointSRAMRead:
 
     def test_read_returns_correct_entry(self):
         sram = make_sram()
-        sram.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0xAA})
+        sram.alloc(data={"valid": True, "tid": 0, "ghr": 0xAA})
         entry = sram.read(0)
         assert entry["ghr"] == 0xAA
 
@@ -114,7 +114,7 @@ class TestCheckpointSRAMFull:
         sram = make_sram(depth=4)
         assert sram.is_full() is False
         for i in range(4):
-            sram.alloc(tid=0, data={"valid": True, "tid": 0})
+            sram.alloc(data={"valid": True, "tid": 0})
         assert sram.is_full() is True
 
     def test_is_empty_initially(self):

@@ -127,7 +127,6 @@ class GshareCL(Component):
 
         # Allocate checkpoint saving current GHR
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -147,7 +146,6 @@ class GshareCL(Component):
 
         tid = req.cPred_placeholder_tid
         chkpt_idx = s._chkpt.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,

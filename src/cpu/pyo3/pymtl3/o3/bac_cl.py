@@ -1,5 +1,6 @@
 import os
 import sys
+from dataclasses import dataclass
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -100,18 +101,17 @@ class SquashType:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class StallFlags:
-    """Per-thread stall flags.
+    """Per-thread stall flags. Spec reference: Section 2.9 Stall Sources.
 
-    Spec reference: Section 2.9 Stall Sources.
     fetch and bpu are dead code in C++ (Section 7.8) but retained
     for hardware back-pressure scenarios.
     """
 
-    def __init__(self):
-        self.fetch = False
-        self.bpu = False
-        self.drain = False
+    fetch: bool = False
+    bpu: bool = False
+    drain: bool = False
 
 
 class BACCL(Component):
@@ -127,7 +127,28 @@ class BACCL(Component):
       - placeholder_req
       - insert_req
 
-    Spec reference: BAC Block Spec Section 1–9.
+    State invariants:
+      - _reg_* is only written by @update_ff (registered state)
+      - _next_* is written by methods (next-state wires)
+      - Public accessors read from _next_* (same-cycle visibility)
+      - resteer_ack_output reads from _reg_pending_resteer_ack (1-cycle delay)
+      - Squashing is a one-cycle transient: set in cycle N, cleared in cycle N+1
+      - FTQFull implies ftq.is_full(tid) == True
+      - FTQLocked implies ftq.is_locked(tid) == True
+
+    Interface contract:
+      - tick_ifc: Called once per cycle per thread. Returns BACTickResp.
+      - updatepc: Called by Fetch for each instruction. Returns UpdatePCResp.
+      - update_predecode: Called by updatepc for branches. Returns UpdatePreDecodeResp.
+      - bac_resteer_from_fetch: Called by Fetch on redirect. Returns BACToFetchResteerResp.
+      - deactivate_thread_ifc: Called to deactivate a thread. No return value.
+      - get_resteer_ack(tid): Returns True one cycle after bac_resteer request.
+      - cycle_commit(): Call at end of simulated cycle in test harness.
+
+    All CalleeIfcCL interfaces have rdy()=True (always ready).
+    BAC processes all requests combinationally within a cycle.
+
+    Spec reference: BAC Block Spec Section 1-9.
     """
 
     def construct(
@@ -138,9 +159,6 @@ class BACCL(Component):
         min_inst_size=4,
         max_ft_per_cycle=1,
         max_taken_pred_per_cycle=1,
-        bpu_latency=1,
-        commit_width=8,
-        commit_latency=5,
     ):
         assert fetch_target_width % min_inst_size == 0, (
             f"fetchTargetWidth ({fetch_target_width}) must be a multiple of "
@@ -152,35 +170,52 @@ class BACCL(Component):
         s._min_inst_size = min_inst_size
         s._max_ft_per_cycle = max_ft_per_cycle
         s._max_taken_pred_per_cycle = max_taken_pred_per_cycle
-        s._bpu_latency = bpu_latency
 
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL()
+
+        # FTQ sub-component (Section 3.5)
+        # NOTE: BAC calls FTQ methods directly (s.ftq.insert(), etc.) instead of
+        # through CallerIfcCL/CalleeIfcCL. This is a known deviation from the CL
+        # modeling checklist (Item 4). FTQ CalleeIfcCL interfaces will be added
+        # in a future session when FTQ is the target block.
         s.ftq = FTQCL(ftq_entries=ftq_entries, max_threads=num_threads)
 
-        # --- Per-thread state (Section 2.8, 9.4) ---
-        s._bacPC = [0] * num_threads  # Per-thread PC register
-        s._bacStatus = [BACStatus.Idle] * num_threads  # Per-thread status
-        s._stalls = [StallFlags() for _ in range(num_threads)]
-        s._target_set = [False] * num_threads  # Multi-branch uOp target flag
+        # --- Per-thread registered state (Section 2.8, 9.4) ---
+        # _reg_* is only written by @update_ff (registered state).
+        s._reg_bacPC = [0] * num_threads  # Per-thread PC register
+        s._reg_bacStatus = [BACStatus.Idle] * num_threads  # Per-thread status
+        s._reg_stalls = [StallFlags() for _ in range(num_threads)]
+        s._reg_target_set = [False] * num_threads  # Multi-branch uOp target flag
         # Note: target_set is set in updatePreDecode Case 3 (multi-branch
         # microop) but not consumed in updatePC() for RISC-V, which has
         # no microcoded branches. Retained for ISA-agnostic HW compatibility.
-        s._ft_seq_counter = 0  # Global FT sequence number
+        s._reg_ft_seq_counter = 0  # Global FT sequence number
         # Per-thread pending bac_resteer_ack (Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
-        s._pending_resteer_ack = [False] * num_threads
+        s._reg_pending_resteer_ack = [False] * num_threads
         # Registered output for 1-cycle delayed ack (Section 3.6)
-        # Latched from _pending_resteer_ack at the start of tick()
-        s._resteer_ack_output = [False] * num_threads
+        # Latched from _reg_pending_resteer_ack at the start of tick()
+        s._reg_resteer_ack_output = [False] * num_threads
+
+        # --- Per-thread next-state wires (Checklist Item 1) ---
+        # All state mutations write to _next_*; @update_ff commits to _reg_*.
+        s._next_bacPC = [0] * num_threads
+        s._next_bacStatus = [BACStatus.Idle] * num_threads
+        s._next_stalls = [StallFlags() for _ in range(num_threads)]
+        s._next_target_set = [False] * num_threads
+        s._next_ft_seq_counter = 0
+        s._next_pending_resteer_ack = [False] * num_threads
+        s._next_resteer_ack_output = [False] * num_threads
 
         # --- BPU split interface callers (BAC -> BPU) ---
-        s.bpu_predict_req = CallerIfcCL(Type=None)
+        # Checklist Item 4c: Type annotation for interfaces that return data.
+        s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
         s.bpu_squash_req = CallerIfcCL(Type=None)
         s.bpu_squash_history = CallerIfcCL(Type=None)
-        s.bpu_btb_lookup = CallerIfcCL(Type=None)
-        s.bpu_placeholder_req = CallerIfcCL(Type=None)
+        s.bpu_btb_lookup = CallerIfcCL(Type=BPUBTBLookupResp)
+        s.bpu_placeholder_req = CallerIfcCL(Type=BPUPlaceholderResp)
         s.bpu_insert_req = CallerIfcCL(Type=None)
 
         # Wire BAC callers to BPU callees
@@ -191,41 +226,6 @@ class BACCL(Component):
         s.bpu_btb_lookup //= s.bpu.btb_lookup_req
         s.bpu_placeholder_req //= s.bpu.placeholder_req
         s.bpu_insert_req //= s.bpu.insert_req
-
-        # --- External interfaces ---
-        # BAC -> FTQ insert (CalleeIfcCL on FTQ side)
-        s.bac_to_ftq = CallerIfcCL(Type=None)
-
-        # Fetch -> BAC resteering (Section 3.6)
-        s.bac_resteer_from_fetch = CalleeIfcCL(
-            method=lambda req: None, rdy=lambda: True
-        )
-        s.bac_resteer_to_fetch = CallerIfcCL(Type=None)
-
-        # Backward control bus (Section 3.3)
-        s.backward_ctrl = CalleeIfcCL(
-            method=lambda req: None, rdy=lambda: True
-        )
-
-        # updatePC combinational interface (Section 3.7)
-        s.updatepc = CalleeIfcCL(
-            method=lambda req: UpdatePCResp(), rdy=lambda: True
-        )
-
-        # updatePreDecode interface (Section 2.5)
-        s.update_predecode = CalleeIfcCL(
-            method=lambda req: UpdatePreDecodeResp(), rdy=lambda: True
-        )
-
-        # Tick interface (Section 2.1)
-        s.tick_ifc = CalleeIfcCL(
-            method=lambda req: BACTickResp(), rdy=lambda: True
-        )
-
-        # deactivate_thread interface (Section 7.10)
-        s.deactivate_thread_ifc = CalleeIfcCL(
-            method=lambda tid: s.deactivate_thread(tid), rdy=lambda: True
-        )
 
         # ===================================================================
         # Core BAC methods
@@ -243,17 +243,20 @@ class BACCL(Component):
             status_change = False
             activity = False
 
-            # Phase 0: Latch registered resteer_ack output from pending.
-            # This implements the 1-cycle delay: ack becomes visible
-            # the cycle after the resteer request (Section 3.6).
-            s._resteer_ack_output[tid] = s._pending_resteer_ack[tid]
+            # Phase 0: Latch registered resteer_ack output from PREVIOUS cycle's pending.
+            # This implements the 1-cycle delay: ack becomes visible the cycle AFTER
+            # the resteer request (Section 3.6).
+            # Read from _reg_* (committed state from previous clock edge), not _next_*
+            # (working state of current cycle).
+            s._next_resteer_ack_output[tid] = s._reg_pending_resteer_ack[tid]
 
             # Phase 1: checkSignalsAndUpdate (Section 2.2)
             sc = s._check_signals_and_update(tid, tick_req)
             status_change = status_change or sc
 
             # Phase 2: generateFetchTargets (Section 2.3)
-            if s._bacStatus[tid] == BACStatus.Running:
+            # Read _next_bacStatus to see same-cycle transitions
+            if s._next_bacStatus[tid] == BACStatus.Running:
                 gen_status_change = s._generate_fetch_targets(tid)
                 status_change = status_change or gen_status_change
                 activity = True
@@ -273,11 +276,16 @@ class BACCL(Component):
             Spec reference: Section 2.2 Signal Checking and State Update.
             13-priority chain in strict order.
             Returns True if any status transition occurred.
+
+            Note: Reads _next_bacStatus for priority conditions so that
+            same-cycle state changes (e.g., from bac_resteer) are visible.
+            All writes go to _next_* variables.
             """
             if tick_req is None:
                 return False
 
-            old_status = s._bacStatus[tid]
+            # Read from next-state to include same-cycle changes
+            old_status = s._next_bacStatus[tid]
 
             # Priority 1: Commit squash (Section 3.3.1)
             if tick_req.bc_commit_squash[tid]:
@@ -313,7 +321,7 @@ class BACCL(Component):
                             bpu_squash_tid=tid,
                         )
                     )
-                return s._bacStatus[tid] != old_status
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 2: Commit doneSeqNum (non-exclusive, falls through)
             if (
@@ -367,7 +375,7 @@ class BACCL(Component):
                             bpu_squash_tid=tid,
                         )
                     )
-                return s._bacStatus[tid] != old_status
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 4: Fetch squash via bac_resteer (Section 3.6)
             # Note: bc_fetch_squash is omitted per Section 9.5;
@@ -378,62 +386,62 @@ class BACCL(Component):
             if tick_req.bc_drain_stall[tid]:
                 s._squash_bpu_histories(tid)
                 s.ftq.squash(tid)
-                s._bacStatus[tid] = BACStatus.Idle
-                return s._bacStatus[tid] != old_status
+                s._next_bacStatus[tid] = BACStatus.Idle
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 6: Fetch/BPU stall (dead code, Section 7.8)
             # checkStall(tid) — retained for HW back-pressure
             if s._check_stall(tid):
-                s._bacStatus[tid] = BACStatus.Blocked
-                return s._bacStatus[tid] != old_status
+                s._next_bacStatus[tid] = BACStatus.Blocked
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 7: FTQ not ready (not Idle)
-            if not s.ftq.is_ready(tid) and s._bacStatus[tid] != BACStatus.Idle:
-                s._bacStatus[tid] = BACStatus.Idle
-                return s._bacStatus[tid] != old_status
+            if not s.ftq.is_ready(tid) and s._next_bacStatus[tid] != BACStatus.Idle:
+                s._next_bacStatus[tid] = BACStatus.Idle
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 8: FTQ locked while Running
-            if s.ftq.is_locked(tid) and s._bacStatus[tid] == BACStatus.Running:
-                s._bacStatus[tid] = BACStatus.FTQLocked
-                return s._bacStatus[tid] != old_status
+            if s.ftq.is_locked(tid) and s._next_bacStatus[tid] == BACStatus.Running:
+                s._next_bacStatus[tid] = BACStatus.FTQLocked
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 9: FTQ unlocked while FTQLocked
             if (
                 not s.ftq.is_locked(tid)
-                and s._bacStatus[tid] == BACStatus.FTQLocked
+                and s._next_bacStatus[tid] == BACStatus.FTQLocked
             ):
-                s._bacStatus[tid] = BACStatus.Running
-                return s._bacStatus[tid] != old_status
+                s._next_bacStatus[tid] = BACStatus.Running
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 10: FTQ not full while FTQFull
             if (
                 not s.ftq.is_full(tid)
-                and s._bacStatus[tid] == BACStatus.FTQFull
+                and s._next_bacStatus[tid] == BACStatus.FTQFull
             ):
-                s._bacStatus[tid] = BACStatus.Running
-                return s._bacStatus[tid] != old_status
+                s._next_bacStatus[tid] = BACStatus.Running
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 11: Was Squashing -> Running (one-cycle transient)
-            if s._bacStatus[tid] == BACStatus.Squashing:
-                s._bacStatus[tid] = BACStatus.Running
+            if s._next_bacStatus[tid] == BACStatus.Squashing:
+                s._next_bacStatus[tid] = BACStatus.Running
                 # Clear pending_resteer_ack only when this transition fires
-                s._pending_resteer_ack[tid] = False
+                s._next_pending_resteer_ack[tid] = False
                 return True
 
             # Priority 12: FTQ full
             if s.ftq.is_full(tid):
-                s._bacStatus[tid] = BACStatus.FTQFull
-                return s._bacStatus[tid] != old_status
+                s._next_bacStatus[tid] = BACStatus.FTQFull
+                return s._next_bacStatus[tid] != old_status
 
             # Priority 13: FTQ ready + was Idle or Blocked -> Running
-            if s.ftq.is_ready(tid) and s._bacStatus[tid] in (
+            if s.ftq.is_ready(tid) and s._next_bacStatus[tid] in (
                 BACStatus.Idle,
                 BACStatus.Blocked,
             ):
-                s._bacStatus[tid] = BACStatus.Running
+                s._next_bacStatus[tid] = BACStatus.Running
                 return True
 
-            return s._bacStatus[tid] != old_status
+            return s._next_bacStatus[tid] != old_status
 
         s._check_signals_and_update = _check_signals_and_update
 
@@ -456,17 +464,27 @@ class BACCL(Component):
             num_ft = 0
             num_taken = 0
 
-            while (
-                num_ft < s._max_ft_per_cycle
-                and num_taken < s._max_taken_pred_per_cycle
-            ):
-                start_addr = s._bacPC[tid]
+            # Read PC from next-state to see same-cycle updates (e.g.,
+            # from bac_resteer or prior FT generation in this cycle).
+            pc = s._next_bacPC[tid]
+            # Read seq counter from next-state to accumulate increments
+            # within this cycle correctly.
+            seq = s._next_ft_seq_counter
+
+            # Outer loop: bounded by max_ft_per_cycle (Checklist Item 2)
+            for _ in range(s._max_ft_per_cycle):
+                if num_taken >= s._max_taken_pred_per_cycle:
+                    break
+
+                start_addr = pc
                 search_addr = start_addr
                 branch_found = False
                 btb_resp = None
 
                 # BTB scan loop (Section 2.3 inner loop)
-                while True:
+                # Bounded by fetch_target_width / min_inst_size (Checklist Item 2)
+                max_scan_steps = s._fetch_target_width // s._min_inst_size
+                for _ in range(max_scan_steps):
                     # BTB lookup at search_addr
                     btb_req = BPUBTBLookupReq(
                         bpu_btb_lookup_req_valid=True,
@@ -495,8 +513,9 @@ class BACCL(Component):
                 # Every fetch target gets a unique sequence number
                 # (Section 3.1: ftq_seqnum is global per-CPU monotonically
                 # increasing counter, assigned to every FT)
-                s._ft_seq_counter += 1
-                seq_num = s._ft_seq_counter
+                seq += 1
+                s._next_ft_seq_counter = seq
+                seq_num = seq
 
                 # Branch prediction if branch found
                 predict_taken = False
@@ -567,12 +586,13 @@ class BACCL(Component):
 
                 num_ft += 1
 
-                # Update bacPC
-                s._bacPC[tid] = next_pc
+                # Update bacPC (write to next-state)
+                pc = next_pc
+                s._next_bacPC[tid] = next_pc
 
                 # Check FTQ full (Section 2.3 mid-cycle handling)
                 if s.ftq.is_full(tid):
-                    s._bacStatus[tid] = BACStatus.FTQFull
+                    s._next_bacStatus[tid] = BACStatus.FTQFull
                     status_changed = True
                     break
 
@@ -615,8 +635,8 @@ class BACCL(Component):
             Sets Squashing status (one-cycle transient), redirects bacPC,
             flushes FTQ.
             """
-            s._bacStatus[tid] = BACStatus.Squashing
-            s._bacPC[tid] = new_pc
+            s._next_bacStatus[tid] = BACStatus.Squashing
+            s._next_bacPC[tid] = new_pc
             s.ftq.squash(tid)
 
         s._squash = _squash
@@ -641,7 +661,8 @@ class BACCL(Component):
             tid = req.bac_resteer_req_tid
 
             # Priority 4 guard: skip if already Squashing (Section 2.2)
-            if s._bacStatus[tid] == BACStatus.Squashing:
+            # Read from next-state to see same-cycle changes
+            if s._next_bacStatus[tid] == BACStatus.Squashing:
                 return BACToFetchResteerResp()
             new_pc = req.bac_resteer_req_pc
 
@@ -662,7 +683,7 @@ class BACCL(Component):
 
             # Defer ack to next cycle (Section 3.6 protocol)
             # ack is asserted when Squashing -> Running transition occurs
-            s._pending_resteer_ack[tid] = True
+            s._next_pending_resteer_ack[tid] = True
 
             return BACToFetchResteerResp(bac_resteer_ack=False)
 
@@ -674,9 +695,10 @@ class BACCL(Component):
 
             Per Section 3.6, ack is "Registered (1 cycle)" — it becomes
             visible one cycle after the resteer request, when tick()
-            latches _pending_resteer_ack into _resteer_ack_output.
+            latches _reg_pending_resteer_ack into _next_resteer_ack_output
+            and @update_ff commits it to _reg_resteer_ack_output.
             """
-            return s._resteer_ack_output[tid]
+            return s._next_resteer_ack_output[tid]
 
         s.get_resteer_ack = get_resteer_ack
 
@@ -688,14 +710,12 @@ class BACCL(Component):
             Called from bacResteer() after complex instruction completes,
             and from resetStage() during CPU initialization.
             """
-            s._bacStatus[tid] = BACStatus.Running
-            s._bacPC[tid] = committed_pc
-            s._stalls[tid].fetch = False
-            s._stalls[tid].drain = False
-            s._stalls[tid].bpu = False
-            s._target_set[tid] = False
-            s._pending_resteer_ack[tid] = False
-            s._resteer_ack_output[tid] = False
+            s._next_bacStatus[tid] = BACStatus.Running
+            s._next_bacPC[tid] = committed_pc
+            s._next_stalls[tid] = StallFlags()
+            s._next_target_set[tid] = False
+            s._next_pending_resteer_ack[tid] = False
+            s._next_resteer_ack_output[tid] = False
             s.ftq.reset_state(tid)
 
         s.clear_states = clear_states
@@ -706,14 +726,12 @@ class BACCL(Component):
 
             Spec reference: Section 7.10 deactivateThread().
             """
-            s._bacStatus[tid] = BACStatus.Idle
-            s._bacPC[tid] = 0
-            s._stalls[tid].fetch = False
-            s._stalls[tid].drain = False
-            s._stalls[tid].bpu = False
-            s._target_set[tid] = False
-            s._pending_resteer_ack[tid] = False
-            s._resteer_ack_output[tid] = False
+            s._next_bacStatus[tid] = BACStatus.Idle
+            s._next_bacPC[tid] = 0
+            s._next_stalls[tid] = StallFlags()
+            s._next_target_set[tid] = False
+            s._next_pending_resteer_ack[tid] = False
+            s._next_resteer_ack_output[tid] = False
             s.ftq.reset_state(tid)
 
         s.deactivate_thread = deactivate_thread
@@ -725,7 +743,7 @@ class BACCL(Component):
             Spec reference: Section 2.9 Stall Sources.
             Dead code in C++ (Section 7.8) — retained for HW.
             """
-            return s._stalls[tid].fetch or s._stalls[tid].bpu
+            return s._next_stalls[tid].fetch or s._next_stalls[tid].bpu
 
         s._check_stall = _check_stall
 
@@ -742,7 +760,7 @@ class BACCL(Component):
                     return False
             # Check all threads are Idle
             for tid in range(s._num_threads):
-                if s._bacStatus[tid] not in (BACStatus.Idle,):
+                if s._next_bacStatus[tid] not in (BACStatus.Idle,):
                     return False
             return True
 
@@ -756,7 +774,7 @@ class BACCL(Component):
             Active if any thread is Running or Squashing.
             """
             for tid in range(s._num_threads):
-                if s._bacStatus[tid] in (
+                if s._next_bacStatus[tid] in (
                     BACStatus.Running,
                     BACStatus.Squashing,
                 ):
@@ -954,18 +972,19 @@ class BACCL(Component):
                 hist_assigned = True
 
                 # Step 3: Fresh prediction for multi-branch uOp
-                s._ft_seq_counter += 1
+                # Read/increment from next-state to accumulate correctly
+                s._next_ft_seq_counter += 1
                 pred_req = BPUPredictReq(
                     bpu_predict_req_valid=True,
                     bpu_predict_pc=req.updatepd_inst_pc,
-                    bpu_predict_seqnum=s._ft_seq_counter,
+                    bpu_predict_seqnum=s._next_ft_seq_counter,
                     bpu_predict_tid=tid,
                 )
                 pred_resp = s.bpu_predict_req(pred_req)
                 if pred_resp is not None and pred_resp.bpu_predict_resp_valid:
                     taken = pred_resp.bpu_predict_taken
                     target = pred_resp.bpu_predict_target
-                    s._target_set[tid] = True
+                    s._next_target_set[tid] = True
 
             # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
             elif is_exit and not ft_entry.bpu_history_valid:
@@ -1030,51 +1049,153 @@ class BACCL(Component):
 
             Spec reference: Section 3.1 ftq_seqnum.
             Global per-CPU monotonically increasing counter.
+            Reads/writes _next_ft_seq_counter to accumulate correctly
+            within a cycle.
             """
-            seq = s._ft_seq_counter
-            s._ft_seq_counter += 1
+            seq = s._next_ft_seq_counter
+            s._next_ft_seq_counter += 1
             return seq
 
         s.get_and_increment_ft_seq = get_and_increment_ft_seq
 
         # --- Public accessors ---
         def get_status(tid):
-            """Get BAC thread status."""
-            return s._bacStatus[tid]
+            """Get BAC thread status (reads next-state for same-cycle visibility)."""
+            return s._next_bacStatus[tid]
 
         s.get_status = get_status
 
         def get_pc(tid):
-            """Get BAC PC for thread."""
-            return s._bacPC[tid]
+            """Get BAC PC for thread (reads next-state for same-cycle visibility)."""
+            return s._next_bacPC[tid]
 
         s.get_pc = get_pc
 
         def set_pc(tid, pc):
-            """Set BAC PC for thread (for initialization)."""
-            s._bacPC[tid] = pc
+            """Set BAC PC for thread (writes next-state; commit to see)."""
+            s._next_bacPC[tid] = pc
 
         s.set_pc = set_pc
 
         def set_status(tid, status):
-            """Set BAC thread status (for testing)."""
-            s._bacStatus[tid] = status
+            """Set BAC thread status (writes next-state; commit to see)."""
+            s._next_bacStatus[tid] = status
 
         s.set_status = set_status
 
+        # ===================================================================
+        # External CalleeIfcCL interfaces (Checklist Item 4)
+        # Wired to actual methods AFTER method definitions.
+        # ===================================================================
+
+        # Tick interface (Section 2.1)
+        s.tick_ifc = CalleeIfcCL(method=s.tick, rdy=lambda: True)
+
+        # updatePC combinational interface (Section 3.7)
+        s.updatepc = CalleeIfcCL(method=s.update_pc, rdy=lambda: True)
+
+        # updatePreDecode interface (Section 2.5)
+        s.update_predecode = CalleeIfcCL(
+            method=s._update_pre_decode, rdy=lambda: True
+        )
+
+        # Fetch -> BAC resteering (Section 3.6)
+        s.bac_resteer_from_fetch = CalleeIfcCL(
+            method=s.bac_resteer, rdy=lambda: True
+        )
+
+        # deactivate_thread interface (Section 7.10)
+        s.deactivate_thread_ifc = CalleeIfcCL(
+            method=s.deactivate_thread, rdy=lambda: True
+        )
+
+        # NOTE: s.backward_ctrl CalleeIfcCL removed — backward bus signals
+        # come through tick_req, not a separate interface.
+
+        # ===================================================================
+        # @update_once — Initialize next-state from registered state
+        # (Checklist Item 1)
+        # ===================================================================
+        @update_once
+        def up_init_next_state():
+            """Initialize next-state wires from registered state.
+
+            Runs at the start of each combinational phase, ensuring _next_*
+            reflects the committed state from the previous cycle before any
+            methods are called.
+            """
+            for tid in range(s._num_threads):
+                s._next_bacPC[tid] = s._reg_bacPC[tid]
+                s._next_bacStatus[tid] = s._reg_bacStatus[tid]
+                s._next_stalls[tid] = StallFlags(
+                    fetch=s._reg_stalls[tid].fetch,
+                    bpu=s._reg_stalls[tid].bpu,
+                    drain=s._reg_stalls[tid].drain,
+                )
+                s._next_target_set[tid] = s._reg_target_set[tid]
+                s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
+                s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
+            s._next_ft_seq_counter = s._reg_ft_seq_counter
+
+        # ===================================================================
+        # @update_ff — Next-state commit (Checklist Item 1)
+        # ===================================================================
         @update_ff
         def up_bac():
             if s.reset:
-                # Reset all per-thread state
+                # Reset all per-thread state (both registered and next-state)
                 for tid in range(s._num_threads):
-                    s._bacPC[tid] = 0
-                    s._bacStatus[tid] = BACStatus.Idle
-                    s._stalls[tid].fetch = False
-                    s._stalls[tid].drain = False
-                    s._stalls[tid].bpu = False
-                    s._target_set[tid] = False
-                    s._pending_resteer_ack[tid] = False
-                    s._resteer_ack_output[tid] = False
-                s._ft_seq_counter = 0
+                    s._reg_bacPC[tid] = 0
+                    s._next_bacPC[tid] = 0
+                    s._reg_bacStatus[tid] = BACStatus.Idle
+                    s._next_bacStatus[tid] = BACStatus.Idle
+                    s._reg_stalls[tid] = StallFlags()
+                    s._next_stalls[tid] = StallFlags()
+                    s._reg_target_set[tid] = False
+                    s._next_target_set[tid] = False
+                    s._reg_pending_resteer_ack[tid] = False
+                    s._next_pending_resteer_ack[tid] = False
+                    s._reg_resteer_ack_output[tid] = False
+                    s._next_resteer_ack_output[tid] = False
+                s._reg_ft_seq_counter = 0
+                s._next_ft_seq_counter = 0
             else:
-                pass
+                # Commit: copy _next_* to _reg_*
+                for tid in range(s._num_threads):
+                    s._reg_bacPC[tid] = s._next_bacPC[tid]
+                    s._reg_bacStatus[tid] = s._next_bacStatus[tid]
+                    s._reg_stalls[tid] = StallFlags(
+                        fetch=s._next_stalls[tid].fetch,
+                        bpu=s._next_stalls[tid].bpu,
+                        drain=s._next_stalls[tid].drain,
+                    )
+                    s._reg_target_set[tid] = s._next_target_set[tid]
+                    s._reg_pending_resteer_ack[tid] = s._next_pending_resteer_ack[tid]
+                    s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
+                s._reg_ft_seq_counter = s._next_ft_seq_counter
+
+        # ===================================================================
+        # Test-support methods for mock mode (non-PyMTL3 simulation)
+        # ===================================================================
+
+        def cycle_commit():
+            """Commit next-state to registered state for test harness.
+
+            In real PyMTL3 simulation, @update_ff handles this at the clock edge.
+            In the mock test harness, call this at the end of each simulated cycle
+            to advance the registered state.
+            """
+            for tid in range(s._num_threads):
+                s._reg_bacPC[tid] = s._next_bacPC[tid]
+                s._reg_bacStatus[tid] = s._next_bacStatus[tid]
+                s._reg_stalls[tid] = StallFlags(
+                    fetch=s._next_stalls[tid].fetch,
+                    bpu=s._next_stalls[tid].bpu,
+                    drain=s._next_stalls[tid].drain,
+                )
+                s._reg_target_set[tid] = s._next_target_set[tid]
+                s._reg_pending_resteer_ack[tid] = s._next_pending_resteer_ack[tid]
+                s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
+            s._reg_ft_seq_counter = s._next_ft_seq_counter
+
+        s.cycle_commit = cycle_commit

@@ -191,7 +191,6 @@ class SimpleIndirectPredictorCL(Component):
 
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s._ckpt_sram.alloc(
-            tid,
             {
                 "valid": True,
                 "tid": tid,

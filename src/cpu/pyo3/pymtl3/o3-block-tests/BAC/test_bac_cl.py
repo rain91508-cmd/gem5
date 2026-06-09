@@ -47,9 +47,9 @@ class TestBACConstruction:
         bac = make_bac()
         assert bac.get_status(0) == BACStatus.Idle
         assert bac.get_pc(0) == 0
-        assert bac._stalls[0].fetch is False
-        assert bac._stalls[0].drain is False
-        assert bac._stalls[0].bpu is False
+        assert bac._next_stalls[0].fetch is False
+        assert bac._next_stalls[0].drain is False
+        assert bac._next_stalls[0].bpu is False
 
     def test_bac_reset_state(self):
         """After reset: all threads Idle, PCs zeroed."""
@@ -57,8 +57,8 @@ class TestBACConstruction:
         bac.reset = True
         # Simulate reset by calling the update_ff logic manually
         for tid in range(bac._num_threads):
-            bac._bacPC[tid] = 0
-            bac._bacStatus[tid] = BACStatus.Idle
+            bac._next_bacPC[tid] = 0
+            bac._next_bacStatus[tid] = BACStatus.Idle
         assert bac.get_status(0) == BACStatus.Idle
         assert bac.get_pc(0) == 0
 
@@ -409,16 +409,16 @@ class TestClearStates:
         bac = make_bac()
         bac.set_status(0, BACStatus.FTQLocked)
         bac.set_pc(0, 0x1000)
-        bac._stalls[0].fetch = True
-        bac._stalls[0].drain = True
-        bac._target_set[0] = True
+        bac._next_stalls[0].fetch = True
+        bac._next_stalls[0].drain = True
+        bac._next_target_set[0] = True
 
         bac.clear_states(0, committed_pc=0x5000)
         assert bac.get_status(0) == BACStatus.Running
         assert bac.get_pc(0) == 0x5000
-        assert bac._stalls[0].fetch is False
-        assert bac._stalls[0].drain is False
-        assert bac._target_set[0] is False
+        assert bac._next_stalls[0].fetch is False
+        assert bac._next_stalls[0].drain is False
+        assert bac._next_target_set[0] is False
 
     def test_deactivate_thread(self):
         """deactivateThread clears state, sets Idle, flushes FTQ."""
@@ -590,13 +590,13 @@ class TestFTSeqCounter:
     def test_seq_counter_increments(self):
         """FT sequence counter increments on each call."""
         bac = make_bac()
-        assert bac._ft_seq_counter == 0
+        assert bac._next_ft_seq_counter == 0
         seq1 = bac.get_and_increment_ft_seq()
         assert seq1 == 0
-        assert bac._ft_seq_counter == 1
+        assert bac._next_ft_seq_counter == 1
         seq2 = bac.get_and_increment_ft_seq()
         assert seq2 == 1
-        assert bac._ft_seq_counter == 2
+        assert bac._next_ft_seq_counter == 2
 
 
 class TestGenerateFetchTargets:
@@ -816,12 +816,12 @@ class TestGenerateFetchTargets:
         )
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
-        initial_seq = bac._ft_seq_counter
+        initial_seq = bac._next_ft_seq_counter
 
         bac._generate_fetch_targets(0)
 
         # FT seq counter should have incremented for the predict call
-        assert bac._ft_seq_counter > initial_seq
+        assert bac._next_ft_seq_counter > initial_seq
 
 
 class TestUpdatePreDecode:
@@ -1053,12 +1053,15 @@ class TestBacResteerAck:
         )
         resp = bac.bac_resteer(req)
         assert resp.bac_resteer_ack is False
-        assert bac._pending_resteer_ack[0] is True
+        assert bac._next_pending_resteer_ack[0] is True
 
         # Before tick: get_resteer_ack should return False (1-cycle delay)
         assert bac.get_resteer_ack(0) is False
 
-        # Cycle N+1: tick() latches the ack output
+        # Commit cycle N
+        bac.cycle_commit()
+
+        # Cycle N+1: tick() latches the ack output from _reg_pending_resteer_ack
         tick_req = make_tick_req()
         bac.tick(0, tick_req)
         # After tick, the registered output is latched -> ack visible
@@ -1080,9 +1083,15 @@ class TestBacResteerAck:
         # Not visible immediately (1-cycle delay)
         assert bac.get_resteer_ack(0) is False
 
+        # Commit cycle N
+        bac.cycle_commit()
+
         # First tick: latches pending -> output becomes True
         bac.tick(0, make_tick_req())
         assert bac.get_resteer_ack(0) is True
+
+        # Commit cycle N+1
+        bac.cycle_commit()
 
         # Second tick: latches cleared pending -> output becomes False
         bac.tick(0, make_tick_req())
@@ -1092,7 +1101,7 @@ class TestBacResteerAck:
         """get_resteer_ack returns False when no resteer was requested."""
         bac = make_bac()
         assert bac.get_resteer_ack(0) is False
-        assert bac._pending_resteer_ack[0] is False
+        assert bac._next_pending_resteer_ack[0] is False
 
     def test_resteer_ack_cleared_by_clear_states(self):
         """clear_states() clears pending_resteer_ack and registered output."""
@@ -1107,6 +1116,9 @@ class TestBacResteerAck:
         bac.bac_resteer(req)
         # Not visible immediately (1-cycle delay)
         assert bac.get_resteer_ack(0) is False
+
+        # Commit cycle N
+        bac.cycle_commit()
 
         # Tick to make ack visible
         bac.tick(0, make_tick_req())
@@ -1129,6 +1141,9 @@ class TestBacResteerAck:
         # Not visible immediately (1-cycle delay)
         assert bac.get_resteer_ack(0) is False
 
+        # Commit cycle N
+        bac.cycle_commit()
+
         # Tick to make ack visible
         bac.tick(0, make_tick_req())
         assert bac.get_resteer_ack(0) is True
@@ -1142,7 +1157,7 @@ class TestBacResteerAck:
         req = make_resteer_req(bac_resteer_req_valid=False)
         resp = bac.bac_resteer(req)
         assert resp.bac_resteer_ack is False
-        assert bac._pending_resteer_ack[0] is False
+        assert bac._next_pending_resteer_ack[0] is False
 
     def test_resteer_guard_while_squashing(self):
         """bac_resteer is ignored when already Squashing (Priority 4 guard).
@@ -1166,7 +1181,7 @@ class TestBacResteerAck:
         assert bac.get_pc(0) == 0x1000
         assert bac.get_status(0) == BACStatus.Squashing
         assert resp.bac_resteer_ack is False
-        assert bac._pending_resteer_ack[0] is False
+        assert bac._next_pending_resteer_ack[0] is False
 
 
 class TestBPUSquashHistory:
@@ -2077,14 +2092,17 @@ class TestBACSpecGapsRound2:
             bac_resteer_req_tid=0,
         )
         bac.bac_resteer(req)
-        assert bac._pending_resteer_ack[0] is True
+        assert bac._next_pending_resteer_ack[0] is True
         assert bac.get_status(0) == BACStatus.Squashing
+
+        # Commit cycle N
+        bac.cycle_commit()
 
         # Tick: Squashing -> Running should clear the ack
         tick_req = make_tick_req()
         bac.tick(0, tick_req)
         assert bac.get_status(0) == BACStatus.Running
-        assert bac._pending_resteer_ack[0] is False
+        assert bac._next_pending_resteer_ack[0] is False
 
     def test_resteer_ack_not_cleared_if_squash_extends(self):
         """GAP M2: pending_resteer_ack remains True if Squashing persists.
@@ -2104,8 +2122,11 @@ class TestBACSpecGapsRound2:
             bac_resteer_req_tid=0,
         )
         bac.bac_resteer(req)
-        assert bac._pending_resteer_ack[0] is True
+        assert bac._next_pending_resteer_ack[0] is True
         assert bac.get_status(0) == BACStatus.Squashing
+
+        # Commit cycle N
+        bac.cycle_commit()
 
         # Tick with a commit squash that re-enters Squashing
         # This means priority 1 fires before priority 11,
@@ -2122,7 +2143,7 @@ class TestBACSpecGapsRound2:
         assert bac.get_status(0) == BACStatus.Squashing
         # The ack should NOT have been cleared because Squashing->Running
         # transition did not occur
-        assert bac._pending_resteer_ack[0] is True, (
+        assert bac._next_pending_resteer_ack[0] is True, (
             "pending_resteer_ack should remain True when Squashing->Running "
             "transition does not occur"
         )
@@ -2668,7 +2689,10 @@ class TestRound3MediumGaps:
         bac.bac_resteer(req)
         assert bac.get_resteer_ack(0) is False
 
-        # Cycle N+1: tick() latches the ack output
+        # Commit cycle N
+        bac.cycle_commit()
+
+        # Cycle N+1: tick() latches the ack output from _reg_pending_resteer_ack
         tick_req = make_tick_req()
         bac.tick(0, tick_req)
         assert bac.get_resteer_ack(0) is True, (
@@ -2693,9 +2717,15 @@ class TestRound3MediumGaps:
         )
         bac.bac_resteer(req)
 
+        # Commit cycle N
+        bac.cycle_commit()
+
         # Cycle N+1: ack becomes visible
         bac.tick(0, make_tick_req())
         assert bac.get_resteer_ack(0) is True
+
+        # Commit cycle N+1
+        bac.cycle_commit()
 
         # Cycle N+2: ack is cleared
         bac.tick(0, make_tick_req())

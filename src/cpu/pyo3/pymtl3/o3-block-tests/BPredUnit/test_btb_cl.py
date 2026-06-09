@@ -244,6 +244,7 @@ class TestBTBFlush:
 
         # Flush the BTB
         btb.flush_req()
+        btb.tick()  # Process flush in @update_ff
 
         # Both entries should now miss
         for pc in [0x1000, 0x5000]:
@@ -281,9 +282,10 @@ class TestBTBMispredict:
     """
 
     def test_record_mispredict_sets_signals(self):
-        """record_mispredict sets mispredict_valid, pc, type."""
+        """record_mispredict sets mispredict_valid, pc, type (deferred to @update_ff)."""
         btb = make_btb()
-        btb.record_mispredict(pc=0x100, br_type=DirectCond)
+        btb.mispredict_req(pc=0x100, br_type=DirectCond)
+        btb.tick()  # Process in @update_ff
         assert btb.mispredict_valid is True
         assert btb.mispredict_pc == 0x100
         assert btb.mispredict_type == DirectCond
@@ -307,8 +309,9 @@ class TestBTBIncorrectTarget:
     """
 
     def test_incorrect_target_increments_counter(self):
-        """record_incorrect_target increments the counter."""
+        """record_incorrect_target increments the counter (deferred to @update_ff)."""
         btb = make_btb()
         assert btb.incorrect_target_count == 0
-        btb.record_incorrect_target(pc=0x100, br_type=DirectCond)
+        btb.incorrect_target_req(pc=0x100, br_type=DirectCond)
+        btb.tick()  # Process in @update_ff
         assert btb.incorrect_target_count == 1
