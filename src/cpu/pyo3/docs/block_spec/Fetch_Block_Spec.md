@@ -2079,16 +2079,14 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > spec to avoid interface mismatches at the Fetch→Decode boundary.
 
 > **Cross-reference with top-level spec:** The top-level spec's `fd_insts`
-> table (Section 3.4.1) lists only a subset of the fields defined here
-> (10 of 19 fields). The additional fields in this block spec
+> table (Section 3.4.1) now includes all 19 fields defined here. Previously,
+> only 10 of 19 fields were listed; the additional fields
 > (`fd_inst_fault`, `fd_inst_not_an_inst`, `fd_inst_cur_macroop`,
 > `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`,
-> `fd_inst_micro_pc`, `fd_inst_pred_targ`, `fd_inst_fetch_tick`) are all
-> set by Fetch in the C++ code (`buildInst` at
-> [fetch.cc:1005-1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005-L1055))
-> and are necessary for correct pipeline operation. The top-level spec's
-table has been updated to include these fields. This block spec is the
-> authoritative source for the complete `fd_insts` field set.
+> `fd_inst_micro_pc`, `fd_inst_pred_targ`, `fd_inst_fetch_tick`) were
+> added from this block spec to complete the top-level interface documentation.
+> This block spec remains the authoritative source for the complete `fd_insts`
+> field set.
 
 ### 3.4 Fetch ↔ ITLB
 
@@ -2117,11 +2115,10 @@ table has been updated to include these fields. This block spec is the
 > page table walk).
 
 > **Cross-reference with top-level spec:** The top-level spec's Fetch ↔ ITLB
-> interface (Section 3.3.16) does not include the `itlb_resp_ready` signal.
-> This block spec adds it as an optional signal for clock gating — a hardware
+> interface (Section 3.3.16) now includes the `itlb_resp_ready` signal,
+> added from this block spec as an optional signal for clock gating — a hardware
 > implementation may omit it without affecting functional correctness (gem5
 > always accepts ITLB responses, discarding stale ones via the three-way check).
-> The top-level spec's table has been updated to include this signal.
 
 ### 3.5 Fetch ↔ I-Cache
 
@@ -2177,13 +2174,11 @@ table has been updated to include these fields. This block spec is the
 > accepts or NACKs in the same cycle.
 
 > **Cross-reference with top-level spec:** The top-level spec's Fetch ↔ I-Cache
-> interface (Section 3.3.17) does not include `icache_req_ready` in the
-> request table or `icache_resp_ready` in the response table. This block spec
-> adds `icache_req_ready` to model the valid/ready handshake protocol (maps to
-> `sendTimingReq()` returning true/false) and `icache_resp_ready` for Fetch-side
-> back-pressure on responses. The top-level spec's tables have been updated to
-include these signals. The valid/ready handshake protocol documented in this
-> section (Section 3.5) is the authoritative protocol specification.
+> interface (Section 3.3.17) now includes `icache_req_ready` in the
+> request table and `icache_resp_ready` in the response table, added from this
+> block spec to model the valid/ready handshake protocol. The valid/ready
+> handshake protocol documented in this section (Section 3.5) is the
+> authoritative protocol specification.
 
 ### 3.6 Backward Bus Signals Consumed by Fetch
 

@@ -1981,7 +1981,13 @@ position (not by sequence number), avoiding both the CAM search and the
 additional write port on the main FTQ SRAM. This small SRAM is written by
 BAC when the branch resolves and read by any consumer that needs the resolved
 direction. The main FTQ SRAM retains its 1-write-port + 1-read-port minimum
-configuration.
+configuration. **Cross-reference:** The BAC block spec (Section 3.4.2.1) defines
+an alternative approach that co-locates `actuallyTaken` with the FTQ metadata
+storage structure (written back by BAC at commit time), with a separate 1-bit
+SRAM as the recommended default within that approach. Both approaches are valid;
+the BPU-internal storage approach (recommended here) avoids the FTQ metadata
+write-back entirely, while the BAC co-location approach provides better locality
+for BAC's commit-time update path.
 
 **Impact:** The `forAllForward` and `forAllBackward` iteration operations
 become sequential SRAM reads bounded by `FTQSize`. BAC's `squashBpuHistories()`
@@ -2274,7 +2280,7 @@ The following C++ artifacts are **omitted** from the CL model:
 | `resteered` field | 2.1 | Omit. Dead code -- never set to `true` |
 | Probe points (`ppFTQInsert`, `ppQRemove`) | 3.7 | Omit. Squash reduces to single-cycle pointer reset |
 | `squashSanityCheck()` | 2.4 | Omit. Debug-only assertion |
-| `stats.locks` | 10 | Omit. C++ bug -- declared but never incremented |
+| `stats.locks` | 10 | Implement correctly. C++ bug -- declared but never incremented; lock frequency is a useful performance metric (see Section 10) |
 | `unlock()` functional logic | 2.6.2 | Implement as no-op. Per spec Section 2.6.2, the FTQ is not explicitly unlocked — lock resolves through `popHead()` failure path. Method exists as placeholder for interface compatibility but performs no state transition |
 | `ftq_next_reg` shadow register | 2.7 | Omit from CL model. Option B speculative prefetch not implemented. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is |
 | `gate_clock` | 9.4 | Omit from CL model. Clock gating is a power optimization not needed for functional correctness in CL simulation |
@@ -2701,7 +2707,7 @@ SRAM area.
 
 **Change:** Added a concrete numerical example table after the FTQ entry
 structure in Section 2.1, computing total entry size for RV64 (PCStateWidth=64)
-with FTQSize=8 and HistWidth=8: ~254 bits/entry, ~254 bytes total for 8
+with FTQSize=8 and HistPtrWidth=8: ~254 bits/entry, ~254 bytes total for 8
 entries. Also provided an x86 estimate (PCStateWidth≈96): ~348 bytes.
 
 ### 11.15 GLM-L2: Redundancy between Section 2.1 (entry format) and Section 3 (interface signals)
