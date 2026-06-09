@@ -1163,7 +1163,7 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit → BAC | `CommitComm.mispredictInst` | Non-null indicates branch mispredict. BAC calls corrective squash (`bpu_squash_type=Corrective`) with full target info. Null = trap/interrupt squash (simple squash, `bpu_squash_type=Simple`). |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → BAC | `CommitComm.doneSeqNum` | Latest retired/squashed seqNum. On squash: used as squash point for `bpu->squash()`. On normal commit: used for `bpu->update()` training. |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit → BAC | `CommitComm.branchTaken` | Actual branch direction (only valid with branch mispredict squash). Used for corrective squash's `actuallyTaken` parameter. |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → BAC | `CommitComm.squashInst` | Instruction causing non-mispredict squash (trap, TC write). BAC does not directly use this field — the squash is handled via `bc_commit_squash` + `bc_commit_pc`. |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → BAC | `CommitComm.squashInst` | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations), to `squashAfterInst` for squashAfter squashes, and to `NULL` for trap/TC squashes. BAC does not directly use this field — the squash is handled via `bc_commit_squash` + `bc_commit_pc`. |
 
 > **Note:** `bc_interrupt_pending`, `bc_clear_interrupt`, and `bc_trap_pending`
 > are **not consumed by BAC**. They are consumed by Fetch and Commit.

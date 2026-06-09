@@ -2193,7 +2193,7 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | Signal | Width | Source | Description |
 |--------|-------|--------|-------------|
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit (*C) | Corrected next PC after mispredict/squash |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit (*C) | Instruction causing non-mispredict squash (trap, TC write). Squashing instruction is **included** in the squash (`includeSquashInst = true`) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit (*C) | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations), to `squashAfterInst` for squashAfter squashes, and to `NULL` for trap/TC squashes. Squashing instruction is **included** in the squash (`includeSquashInst = true`). For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; prefer `bc_mispredict_inst` for branch-specific handling. |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |

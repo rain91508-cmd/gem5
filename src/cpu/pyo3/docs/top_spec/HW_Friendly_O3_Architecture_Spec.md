@@ -299,8 +299,10 @@ rename history for squash/commit recovery. Handles serializing instructions.
 ### 2.7 Commit
 **Function:** Commits instructions in program order from the ROB head. Handles
 precise exceptions, traps, interrupts by squashing younger instructions. Updates
-architectural RenameMap at commit (via `setEntry()`). Signals `doneSeqNum` to
-the Rename stage, which reclaims old physical registers back to FreeList.
+architectural RenameMap at commit (via `setEntry()`). Directly reclaims old
+physical registers to the FreeList via `cmt_fl_free_req` signals (see Section
+3.3.14 for the full `freeingInProgress` protocol — this deviates from gem5
+where Rename performs reclamation indirectly via `removeFromHistory()`).
 Signals committed sequence number (`doneSeqNum`) to IEW, which initiates store
 writeback to memory via `commitStores()` (see [iew.cc:1494](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494)).
 Triggers pipeline squashes.
@@ -760,7 +762,7 @@ with annotations showing their gem5 origin.
 | `bc_fetch_next_pc[MaxThreads]` | PCStateWidth | New PC after Fetch-initiated redirect. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `FetchComm.nextPC` |
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after mispredict/squash. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW. | `CommitComm.pc` (*F) |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (branch mispredict — `mispredictInst != null` indicates the squash is due to a branch mispredict; the mispredicting instruction is **excluded** from the squash: `includeSquashInst = false`). **Note:** Only branch-specific fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.mispredictInst` (*F) |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction causing non-mispredict squash (trap, TC write, `squashAfter` — `squashInst != null` indicates a non-branch squash; the squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally; for traps/TC writes, the faulting instruction itself is also squashed). **Note:** Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). The squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally (its identity is carried by `bc_mispredict_inst` instead); for traps/TC writes, the faulting instruction itself is also squashed. **Note:** For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum (consumed by Fetch and IEW; Rename uses separate `bc_rename_commit_seqnum`/`bc_rename_squash_seqnum` derived signals — see Rename section below) | `CommitComm.doneSeqNum` (*F, I, R) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Branch actually taken (only meaningful when accompanied by a branch mispredict squash) | `CommitComm.branchTaken` (*F) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Interrupt is pending | `CommitComm.interruptPending` (*F) |
@@ -893,7 +895,7 @@ and `IewComm`/`CommitComm`):
 > the shared bus adds unnecessary arbitration complexity and timing pressure.
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal for IEW | `CommitComm.squash` (*I) |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is in squash mode | `CommitComm.robSquashing` (*I) |
-| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The `bc_` prefix is retained in this table for historical consistency with the backward bus section organization, but the preferred naming in block specs is `iew_has_stores_to_wb` (see Commit block spec Section 3.6). | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
+| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The signal is listed in this backward bus section for organizational context, but the `bc_` prefix is omitted to reflect its status as a dedicated point-to-point wire, not a backward bus broadcast signal (see Commit block spec Section 3.6). | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Non-speculative instruction seqNum — triggers scheduling of non-speculative instructions held in the IQ. In gem5, this signal is asserted when **(a)** no instructions have been committed yet this cycle (`inst_num == 0` — where `inst_num` counts already-committed instructions in the current `commitInsts()` loop) **and (b)** there are no stores pending writeback (`!iewStage->hasStoresToWB(tid)`), at [commit.cc:1133](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1133). Both conditions must hold: condition (a) avoids live-lock (the non-speculative instruction itself is **not** committed — it is scheduled for execution via `scheduleNonSpec()` and the `commitHead()` function returns `false`), and condition (b) ensures memory ordering correctness — non-speculative instructions must not be scheduled for execution until all prior stores have completed writeback. **Note on dual guard reuse:** The same two-condition guard (no-commits-yet-this-cycle + no-stores-pending-WB) appears at [commit.cc:1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1189), but there it gates **fault handling** (whether to process a faulting instruction's exception), not non-speculative scheduling. The guard ensures fault processing does not proceed while stores from earlier committed instructions are still in flight to the D-cache. The two uses share the same condition pattern but serve distinct purposes. | `CommitComm.nonSpecSeqNum` (*I) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly ordered load to replay (narrower than full `DynInstWidth` — see Section 3.4.6 for sub-field breakdown: `bc_sol_inst_seqnum` + `bc_sol_inst_tid` + `bc_sol_inst_pc`) | `CommitComm.strictlyOrderedLoad` (*I) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
@@ -1896,6 +1898,8 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `rob_find_req` | 1 | Find instruction by seqNum |
 | `rob_find_thread` | ThreadIdWidth | Thread ID for find operation |
 | `rob_find_seqnum` | SeqNumWidth | Sequence number to find |
+| `rob_clear_can_commit_req` | 1 | Clear `canCommit` flag on head instruction (used when non-speculative instruction at ROB head has not yet executed) |
+| `rob_clear_can_commit_thread` | ThreadIdWidth | Thread ID for clear canCommit |
 
 ##### ROB → Commit (response)
 | Signal | Width | Description |
@@ -1946,10 +1950,10 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 ##### Commit → RenameMap (update committed mapping)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `cmt_map_set_req_valid` | 1 | Set committed mapping (one request per dest register) |
-| `cmt_map_arch_reg` | RegIdWidth | Architectural register (flattened index across all register classes) |
-| `cmt_map_phys_reg` | PhysRegIdWidth | Physical register (committed mapping) |
-| `cmt_map_is_commit` | 1 | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. See RenameMap block spec Section 3.2.1. |
+| `cmt_map_set_req_valid[commitWidth × MaxDestRegs]` | `commitWidth × MaxDestRegs` | Per-slot set committed mapping. Each slot corresponds to one destination register of one committing instruction. |
+| `cmt_map_arch_reg[commitWidth × MaxDestRegs]` | `RegIdWidth × commitWidth × MaxDestRegs` | Architectural register per slot (flattened index across all register classes) |
+| `cmt_map_phys_reg[commitWidth × MaxDestRegs]` | `PhysRegIdWidth × commitWidth × MaxDestRegs` | Physical register per slot (committed mapping) |
+| `cmt_map_is_commit` | 1 | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. **Granularity:** This is a **global cycle qualifier** (1 bit for all slots), not a per-slot signal. In any given cycle, either all `setEntry` operations are commit updates (Commit driving `cmt_map_set_req_valid`) or all are squash-recovery updates (Rename driving `rmap_set_*`), never both simultaneously for the same thread. See RenameMap block spec Section 3.2.1. |
 
 ##### RenameMap → Commit (response)
 | Signal | Width | Description |
@@ -2076,11 +2080,10 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > **Commit drains the buffer** (when squash is confirmed complete). This
 > deviation is a deliberate hardware simplification — it eliminates the need
 > for Rename to also drive `freeList->addReg()` signals, consolidating all
-> FreeList reclamation in Commit. The buffer can be physically located in either
-> Rename or Commit — the key constraint is that Rename writes entries and
-> Commit reads/drains them. A practical hardware choice is to locate the buffer
-> in Commit (since Commit drives the `cmt_fl_free_req` signals to the FreeList),
-> with Rename writing entries via the ROB walk response interface (Section 3.3.4). The mechanism
+> FreeList reclamation in Commit. The buffer is physically located in Commit
+> (since Commit drives the `cmt_fl_free_req` signals to the FreeList and
+> performs the drain), with Rename writing entries via the `cmt_fip_write_*`
+> interface (Section 3.3.4). The mechanism
 > works as a three-phase protocol: **Squash detect → Delayed hold → Safe free**.
 > 1. When a squash occurs, Rename walks the ROB (or history buffer) and
 >    identifies physical registers that were allocated to squashed instructions.
@@ -2149,6 +2152,17 @@ No response channel exists from FreeList back to Commit. Reclamation is a
 fire-and-forget operation: the FreeList unconditionally accepts all valid
 free requests. The `fl_alloc_resp_valid` channel is exclusively for the
 FreeList → Rename allocation response (Section 3.3.2).
+
+##### Rename → Commit (FIP buffer population)
+
+Rename writes squashed physical registers into the `freeingInProgress` buffer
+(located in Commit) during the ROB walk for squash recovery:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Per-slot FIP buffer write valid. Each slot corresponds to one destination register of one squashed instruction. |
+| `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to add to `freeingInProgress` buffer per slot. |
+| `cmt_fip_write_thread` | ThreadIdWidth | Thread ID for FIP buffer write |
 
 ---
 
