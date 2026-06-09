@@ -234,6 +234,7 @@ class BPredUnitCL(Component):
         # --- Performance counters ---
         s.perf_branches = 0
         s.perf_mispredicts = 0
+        s._pending_perf_branches = 0  # buffered for @update_ff
 
         # --- 2-cycle pipeline registers ---
         s._pipe_occupied = False
@@ -322,8 +323,8 @@ class BPredUnitCL(Component):
                 bpu_predict_req_ready=False,
             )
 
-        # Spec Section 3.6: Increment branch counter on every valid predict
-        s.perf_branches += 1
+        # Spec Section 3.6: Buffer branch counter increment for @update_ff
+        s._pending_perf_branches += 1
 
         # Step 1: BTB lookup
         btb_req = BTBAccessReq(
@@ -720,6 +721,10 @@ class BPredUnitCL(Component):
             s._do_squash_history(kwargs)
         s._pending_squash_history.clear()
 
+        # Flush buffered performance counters to state
+        s.perf_branches += s._pending_perf_branches
+        s._pending_perf_branches = 0
+
         # Process sub-component @update_ff
         s.btb.tick()
         s.cpred.apply_update_ff()
@@ -749,7 +754,9 @@ class BPredUnitCL(Component):
         tid = req.bpu_update_tid
         done_seqnum = req.bpu_update_done_seqnum
 
-        while s.hist_count > 0:
+        for _ in range(s.max_hist_depth):
+            if s.hist_count == 0:
+                break
             entry = s.hist_buf[s.hist_head]
             if not entry["valid"] or entry["seqnum"] > done_seqnum:
                 break
@@ -945,7 +952,9 @@ class BPredUnitCL(Component):
         squash_type = req.bpu_squash_type
 
         # Walk from tail backward, removing entries with seqnum > squash_seqnum
-        while s.hist_count > 0:
+        for _ in range(s.max_hist_depth):
+            if s.hist_count == 0:
+                break
             tail_idx = (s.hist_tail - 1) % s.max_hist_depth
             entry = s.hist_buf[tail_idx]
             if not entry["valid"] or entry["seqnum"] <= squash_seqnum:

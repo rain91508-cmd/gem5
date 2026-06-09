@@ -44,8 +44,6 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .params import O3Params as P
-
 
 class _CheckpointSRAM:
     """Circular buffer SRAM for predictor checkpoint storage.
@@ -55,6 +53,18 @@ class _CheckpointSRAM:
     squash restores from it; commit releases it.
 
     Spec reference: Section 5.2 (Checkpoint Circular Buffer)
+
+    Entry contract
+    --------------
+    entry_factory() MUST produce entries that support **key-based invalidity**:
+    either a dict with a ``"valid"`` key, or an object with a ``valid``
+    attribute.  Methods ``squash_to`` and ``invalidate_entry`` rely on this
+    convention to detect which entries are live.
+
+    Because entries are pre-allocated (fixed-size array), the ``"valid"``
+    flag distinguishes live entries from dead slots without requiring
+    Python ``None`` sentinels.  All callers (bimodal, gshare, tage,
+    indirect_pred, ras) follow this contract.
 
     Fields:
         head:     int — index of oldest valid entry.
@@ -97,8 +107,15 @@ class _CheckpointSRAM:
         return idx
 
     def read(self, idx):
-        """Read checkpoint entry at index (no side effects)."""
-        return self.entries[idx]
+        """Read checkpoint entry at index (no side effects).
+        
+        Returns a shallow copy so callers cannot mutate internal state
+        outside of @update_ff blocks.
+        """
+        entry = self.entries[idx]
+        if isinstance(entry, dict):
+            return entry.copy()
+        return entry
 
     # ------------------------------------------------------------------
     # Release (commit / squash)
@@ -119,6 +136,10 @@ class _CheckpointSRAM:
         """Release newest entry (squash side, single-entry). Decrements tail.
 
         Must be called from @update_ff.
+
+        Edge case: when tail wraps past head (tail == 0 after decrement
+        from 0), the entry at depth-1 is released.  This is correct:
+        the most-recently-allocated entry is always at (tail-1) % depth.
         """
         if self.count == 0:
             return
@@ -132,9 +153,15 @@ class _CheckpointSRAM:
 
         Must be called from @update_ff.
         """
+        # Iterate from hist_idx to tail (oldest→youngest within the
+        # invalidated span).  Order matters so we don't miss entries when
+        # head < hist_idx (cross-wrap case).
         invalidated = 0
         idx = hist_idx
-        while idx != self.tail:
+        # Bounded loop: max distance from hist_idx to tail is depth entries.
+        for _ in range(self.depth):
+            if idx == self.tail:
+                break
             if self.entries[idx].get("valid", False):
                 self.entries[idx] = self.entry_factory()
                 invalidated += 1
@@ -152,11 +179,14 @@ class _CheckpointSRAM:
             return
         self.entries[idx] = self.entry_factory()
         self.count -= 1
-        # Advance head past invalidated entries
-        while (
-            self.count > 0
-            and not self.entries[self.head].get("valid", False)
-        ):
+        # Advance head past invalidated entries (bounded loop).
+        # When count reaches 0, reset head to match tail (empty-state invariant).
+        for _ in range(self.depth):
+            if self.count == 0:
+                self.head = self.tail
+                break
+            if self.entries[self.head].get("valid", False):
+                break
             self.head = (self.head + 1) % self.depth
 
     # ------------------------------------------------------------------

@@ -108,7 +108,7 @@ class BimodalCL(Component):
         if not req.cPred_lookup_req_valid:
             return CPredLookupResp(
                 cPred_lookup_taken=False,
-                cPred_lookup_hist_idx=0,
+                cPred_lookup_hist_idx=-1,
             )
 
         tid = req.cPred_lookup_tid
@@ -132,7 +132,7 @@ class BimodalCL(Component):
     def _placeholder_req_method(s, req):
         """Combinational placeholder: allocate checkpoint without state change."""
         if not req.cPred_placeholder_valid:
-            return CPredPlaceholderResp(cPred_placeholder_hist_idx=0)
+            return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
 
         tid = req.cPred_placeholder_tid
         chkpt_idx = s._chkpt.alloc(

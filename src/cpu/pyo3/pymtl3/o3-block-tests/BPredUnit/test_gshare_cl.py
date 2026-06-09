@@ -90,7 +90,7 @@ class TestGshareLookup:
         )
         resp = g.lookup_req(req)
         assert resp.cPred_lookup_taken is False
-        assert resp.cPred_lookup_hist_idx == 0
+        assert resp.cPred_lookup_hist_idx == -1
 
 
 # ---------------------------------------------------------------------------

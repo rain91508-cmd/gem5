@@ -374,7 +374,7 @@ class TestSquash:
         )
 
         # Should have 2 history entries
-        assert bpu.hist_count[0] == 2
+        assert bpu.hist_count == 2
 
         # Simple squash: remove entries with seqnum > 1
         squash_req = BPUSquashReq(
@@ -387,7 +387,7 @@ class TestSquash:
         bpu.apply_update_ff()
 
         # Only the first entry should remain
-        assert bpu.hist_count[0] == 1
+        assert bpu.hist_count == 1
 
     def test_corrective_squash_corrects_mispredict(self):
         """Corrective squash sets mispredict, corrects predictors.
@@ -468,7 +468,7 @@ class TestUpdate:
             )
         )
 
-        assert bpu.hist_count[0] == 2
+        assert bpu.hist_count == 2
 
         # Update: commit entries with seqnum <= 1
         update_req = BPUUpdateReq(
@@ -480,7 +480,7 @@ class TestUpdate:
         bpu.apply_update_ff()
 
         # Only the second entry should remain
-        assert bpu.hist_count[0] == 1
+        assert bpu.hist_count == 1
 
 
 # ===========================================================================
@@ -537,7 +537,7 @@ class TestBTBLookupPlaceholder:
         resp = bpu.placeholder_req(req)
         assert isinstance(resp, BPUPlaceholderResp)
         # History buffer should NOT have grown
-        assert bpu.hist_count[0] == 0
+        assert bpu.hist_count == 0
         # The returned hist should be the cPred checkpoint index
         assert resp.bpu_placeholder_resp_hist >= 0
 
@@ -749,7 +749,7 @@ class TestInsertPredictorHistory:
             )
         )
         hist_ptr = resp.bpu_predict_hist_ptr
-        assert bpu.hist_count[0] == 1
+        assert bpu.hist_count == 1
 
         # Now insert with the same history pointer and valid=True
         insert_req = BPUInsertReq(
@@ -760,7 +760,7 @@ class TestInsertPredictorHistory:
         bpu.apply_update_ff()
 
         # The entry should still exist (not duplicated)
-        assert bpu.hist_count[0] == 1
+        assert bpu.hist_count == 1
         # The entry at hist_ptr should still be valid
         assert bpu.hist_buf[hist_ptr]["valid"] is True
 
@@ -771,7 +771,7 @@ class TestInsertPredictorHistory:
         entry should be allocated at the tail of the circular buffer.
         """
         bpu = make_bpu()
-        assert bpu.hist_count[0] == 0
+        assert bpu.hist_count == 0
 
         insert_req = BPUInsertReq(
             bpu_insert_history_valid=False,
@@ -781,8 +781,8 @@ class TestInsertPredictorHistory:
         bpu.apply_update_ff()
 
         # A new entry should have been allocated
-        assert bpu.hist_count[0] == 1
-        entry = bpu.hist_buf[bpu.hist_head[0]]
+        assert bpu.hist_count == 1
+        entry = bpu.hist_buf[bpu.hist_head]
         assert entry["valid"] is True
 
     def test_insert_with_valid_history_ptr_does_not_change_count(self):
@@ -803,7 +803,7 @@ class TestInsertPredictorHistory:
             )
         )
         hist_ptr = resp.bpu_predict_hist_ptr
-        count_before = bpu.hist_count[0]
+        count_before = bpu.hist_count
 
         insert_req = BPUInsertReq(
             bpu_insert_history_valid=True,
@@ -812,7 +812,7 @@ class TestInsertPredictorHistory:
         bpu.insert_req(insert_req)
         bpu.apply_update_ff()
 
-        assert bpu.hist_count[0] == count_before
+        assert bpu.hist_count == count_before
 
 
 # ===========================================================================
@@ -968,7 +968,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
-        assert bpu.hist_count[0] == 2  # buffer is full
+        assert bpu.hist_count == 2  # buffer is full
 
         # Third prediction should return hist_full
         resp = bpu.predict_req(
@@ -1361,7 +1361,7 @@ class TestBPUSquashHistory:
                 bpu_predict_tid=0,
             )
         )
-        assert bpu.hist_count[0] == 2
+        assert bpu.hist_count == 2
 
         # Squash only the second entry by anchor
         bpu.squash_history_req(
@@ -1371,7 +1371,7 @@ class TestBPUSquashHistory:
         bpu.apply_update_ff()
 
         # Only the first entry should remain
-        assert bpu.hist_count[0] == 1
+        assert bpu.hist_count == 1
 
 
 # ===========================================================================
@@ -1398,6 +1398,7 @@ class TestBPUPerfCounters:
                 bpu_predict_tid=0,
             )
         )
+        bpu.apply_update_ff()  # flush buffered perf counter
         assert bpu.perf_branches == 1
 
     def test_perf_mispredicts_increments_on_mispredict_commit(self):

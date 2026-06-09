@@ -177,15 +177,21 @@ class TAGECL(Component):
         return (pc >> s.inst_shift) & ((1 << s.tag_bits) - 1)
 
     def _fold_history(s, hist, hist_len, table_size):
-        """Fold history to table_size bits by XOR-ing chunks."""
+        """Fold history to table_size bits by XOR-ing chunks.
+        
+        Bounded iteration: chunk_bits >= 1 and hist_len <= max_hist,
+        so at most max_hist iterations.  Uses a for-loop with early
+        break instead of while for RTL convertibility.
+        """
+        chunk_bits = max(1, table_size.bit_length() - 1) if table_size > 1 else 1
         mask = table_size - 1
         result = 0
         remaining = hist & ((1 << hist_len) - 1)
-        while remaining:
+        for _ in range(s.max_hist):
+            if remaining == 0:
+                break
             result ^= remaining & mask
-            remaining >>= (
-                (table_size.bit_length() - 1) if table_size > 1 else 1
-            )
+            remaining >>= chunk_bits
         return result & mask
 
     # ------------------------------------------------------------------
@@ -197,7 +203,7 @@ class TAGECL(Component):
         if not req.cPred_lookup_req_valid:
             return CPredLookupResp(
                 cPred_lookup_taken=False,
-                cPred_lookup_hist_idx=0,
+                cPred_lookup_hist_idx=-1,
             )
 
         tid = req.cPred_lookup_tid
@@ -242,7 +248,7 @@ class TAGECL(Component):
     def _placeholder_req_method(s, req):
         """Combinational placeholder: allocate checkpoint without state change."""
         if not req.cPred_placeholder_valid:
-            return CPredPlaceholderResp(cPred_placeholder_hist_idx=0)
+            return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
 
         tid = req.cPred_placeholder_tid
         chkpt_idx = s._chkpt.alloc(
