@@ -1203,7 +1203,7 @@ in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if tim
 |--------|-------|-------------|
 | `iq_insert_valid[MaxWidth]` | MaxWidth | Per-slot insert valid. Up to MaxWidth instructions may be inserted per cycle. |
 | `iq_insert_inst[MaxWidth]` | DynInstWidth each | Per-slot instruction payload (see Section 3.4.7 for fields) |
-| `iq_insert_qualifier[MaxWidth]` | 2 each | Per-slot insert type qualifier: `00` = normal speculative, `01` = non-speculative, `10` = barrier (implies non-speculative + MemDepUnit barrier insertion). `11` = reserved. See note below on encoding rationale. |
+| `iq_insert_qualifier[MaxWidth]` | 2 each | Per-slot insert type qualifier: `00` = normal speculative, `01` = non-speculative, `10` = barrier (implies non-speculative + MemDepUnit barrier insertion). `11` = reserved — hardware must treat this encoding as a fatal error. See note below on encoding rationale. |
 | `iq_insert_size` | log2(MaxWidth+1) | Number of valid insert slots this cycle. **Optional** — derivable as `popcount(iq_insert_valid[])`. |
 | `iq_wakeup_valid[MaxWidth]` | MaxWidth | Per-slot wakeup valid. Up to MaxWidth producers may complete per cycle. |
 | `iq_wakeup_inst[MaxWidth]` | DynInstWidth each | Per-slot completed (producer) instruction (see Section 3.4.8 for fields) |
@@ -1228,6 +1228,7 @@ in the **next** cycle's `tick()` call, not in the same cycle). Set to `2` if tim
 | `iq_deferred_mem_inst` | DynInstWidth | Deferred mem instruction |
 | `iq_blocked_mem_valid` | 1 | Blocked memory instruction ready |
 | `iq_blocked_mem_inst` | DynInstWidth | Blocked mem instruction |
+| `iq_can_issue[MaxThreads]` | MaxThreads | **Optional.** Per-thread signal: at least one ready instruction is actually eligible for issue (i.e., `iq_has_ready && !bc_serialize_after_active[tid] && !all_gated_by_broadcast_wakeup`). Provides a more accurate indication of actual issue capability than `iq_has_ready` alone. See IQ block spec Section 3.2. |
 
 ###### gem5 Function Call Mapping
 
@@ -2180,6 +2181,8 @@ FreeList → Rename allocation response (Section 3.3.2).
 |--------|-------|-------------|
 | `mdu_wakeup_valid` | MDU_WakeupWidth | Per-port wakeup valid. The MemDepUnit pushes up to `MDU_WakeupWidth` wakeups per cycle. When asserted, the IQ sets `mem_deps_ready` for the instruction identified by `mdu_wakeup_seqnum[i]`. Instructions with both `regs_ready` and `mem_deps_ready` are eligible for select. See IQ block spec Section 3.5. |
 | `mdu_wakeup_seqnum` | SeqNumWidth × MDU_WakeupWidth | Sequence numbers of woken instructions (one per wakeup port, fields: see [MemDepUnit block spec](MemDepUnit_Block_Spec.md) Section 4.7.7). Maps to gem5 `iqPtr->addReadyMemInst(woken_inst_entry->inst)` at [mem_dep_unit.cc:611](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.cc#L611). |
+| `mdu_squash_done` | 1 | Squash walk complete acknowledgment. Asserted by the MemDepUnit when its internal squash walk has finished. Used for multi-cycle squash handshake coordination between the IQ and MemDepUnit. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.7. |
+| `mdu_drain_done` | 1 | Drain complete acknowledgment. Asserted by the MemDepUnit when it has no remaining in-flight memory dependencies. Used for CPU drain/sleep transitions. See IQ block spec Section 3.5 and MemDepUnit block spec Section 3.7. |
 
 > **Note on MemDepUnit ↔ StoreSet interface:** In gem5, `MemDepUnit` owns a `StoreSet depPred` ([mem_dep_unit.hh:244](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L244)) which is the actual memory dependence predictor. The StoreSet predictor maps load/store PCs to predicted dependency IDs (Store Set IDs), using a set-associative cache (`AssociativeCache<SSITEntry>`) for the SSIT and direct-indexed arrays for the LFST. Key StoreSet methods include `violation(Addr store_PC, Addr load_PC)`, `insertLoad(Addr load_PC, InstSeqNum)`, `insertStore(Addr store_PC, InstSeqNum, ThreadID)`, and `checkClear()`. For hardware, the SSIT is a direct-mapped or set-associative SRAM indexed by PC hash, with SSID tags and replacement policy. This internal interface is not exposed in the spec since it is entirely internal to the MemDepUnit block (see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) Sections 4.5, 9).
 
