@@ -2765,41 +2765,28 @@ explicit per-value breakdown (1/2/3 cycles for RF_READ_LATENCY 0/1/2) and
 cross-reference to Section 4.7. Added RF_READ_LATENCY=2 case to the
 Section 4.5 lock table.
 
-#### PRF-R2-M2 (MINOR): Missing signals in top-level spec Section 3.3.11
+#### PRF-R2-M2 (MINOR): Missing signals in top-level spec Section 3.3.11 [RESOLVED]
 
 **Issue:** (DS, GLM-S1, Kimi) The top-level spec Section 3.3.11 is missing
 signals defined in this block spec: `rf_read_data_valid`,
 `rf_write_byte_enable`, `rf_write_wide_phys_reg`,
 `rf_write_wide_byte_enable`.
 
-**C++ Validation:** The C++ source does not have explicit signal definitions.
-`rf_read_data_valid` corresponds to the registered output behavior when
-`RF_READ_LATENCY ≥ 1`. `rf_write_byte_enable` corresponds to the SRAM
-per-byte write strobe capability. `rf_write_wide_phys_reg` and
-`rf_write_wide_byte_enable` are part of the multi-beat write protocol.
-All are hardware-only concepts not present in gem5.
+**Resolution:** The top-level spec has since been updated and now includes
+all four signals in Section 3.3.11 (confirmed at top-level spec lines 1824,
+1835, 1841, 1844). The Section 3.0 synchronization notes correctly state
+this. No further change needed.
 
-**Validated:** Yes. The signals are genuinely missing from the top-level spec.
-
-**Change:** The block spec already had a consistency note (added in the
-previous review round). No additional block spec change needed; the
-top-level spec Section 3.3.11 should be updated in a future revision.
-
-#### PRF-R2-M3 (MINOR): RF_READ_LATENCY range inconsistency with top-level spec
+#### PRF-R2-M3 (MINOR): RF_READ_LATENCY range inconsistency with top-level spec [RESOLVED]
 
 **Issue:** (DS, GLM-S2) The top-level spec Section 5.7 lists
 `RF_READ_LATENCY` as "0 or 1", while this block spec supports 0, 1, or 2
 (added by PRF-M1 for high-frequency designs).
 
-**C++ Validation:** gem5's `getReg()` is a direct array access
-([regfile.hh:173](file:///home/cp/gem5/src/cpu/o3/regfile.hh#L173)) with no
-latency parameter. The extended range is a hardware-only addition.
-
-**Validated:** Yes. The top-level spec is out of date.
-
-**Change:** Added "Top-level spec parameter consistency note" at the start
-of Section 3, documenting the RF_READ_LATENCY range inconsistency and
-recommending the top-level spec be updated to "0, 1, or 2".
+**Resolution:** The top-level spec has since been updated to list
+`RF_READ_LATENCY` as "0, 1, or 2" (confirmed at top-level spec line 3489).
+Both specs are now consistent. The Section 3.0 synchronization notes
+correctly state this.
 
 #### PRF-R2-M4 (MINOR): No default recommendation for double-write enforcement
 

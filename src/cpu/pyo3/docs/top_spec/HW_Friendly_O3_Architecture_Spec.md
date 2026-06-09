@@ -631,11 +631,12 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request flag (gem5: `squash`) — valid flag for any IEW-initiated squash (branch mispredict or memory violation) |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation). Gem5: `mispredictInst` — discriminates between branch mispredict and memory violation squashes. **Note:** Only branch-specific fields are needed (see Section 3.4.5) — narrower than full `DynInstWidth`. |
+| `ic_squash_is_mispredict[MaxThreads]` | MaxThreads | Squash type discriminator: 1 = branch mispredict, 0 = memory violation. Required hardware encoding replacing the gem5 null-pointer convention on `ic_mispredict_inst` (see IEW block spec Section 3.3). |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (valid only when `ic_squash_is_mispredict = 1`; don't-care when 0). **Note:** Only branch-specific fields are needed (see Section 3.4.5) — narrower than full `DynInstWidth`. |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC state after mispredict (gem5: `pc`). **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum (gem5: `squashedSeqNum`) |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction in squash (gem5: `includeSquashInst`) |
-| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (gem5: `branchTaken`). **Only valid when `ic_mispredict_inst != null`** (i.e., branch mispredict squash). For memory violation squashes (`ic_mispredict_inst == null`), this signal is undefined/Don't-Care. |
+| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (gem5: `branchTaken`). **Only valid when `ic_squash_is_mispredict = 1`** (i.e., branch mispredict squash). For memory violation squashes (`ic_squash_is_mispredict = 0`), this signal is undefined/Don't-Care. |
 
 > **HW Deviation Note:** In gem5's `IEWStruct`, the squash mechanism uses two
 > separate fields: `squash[MaxThreads]` is the valid flag (set to `true` on both
@@ -655,7 +656,8 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 > are **dead code** — they are only ever cleared to `false`/`0` during thread
 > cleanup and never set to meaningful values. This spec omits these dead fields
 > and maps the squash valid flag to the single `ic_squash` signal, using
-> `ic_mispredict_inst != null` as the mispredict indicator.
+> `ic_squash_is_mispredict` as the explicit hardware-compatible mispredict indicator
+> (replacing gem5's null-pointer convention on `ic_mispredict_inst`).
 
 > **HW Design Note on squash signal flow:** IEW-originated squashes follow a
 > two-hop path through the pipeline in gem5. IEW writes squash information
@@ -2559,6 +2561,7 @@ following hardware signals:
 | `wb_rob_update_set_completed[MaxWidth]` | 1 | Mark instruction as execution-complete (gem5: `setExecuted()`) |
 | `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Mark instruction as commit-ready (gem5: `setCanCommit()`) |
 | `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()`. |
+| `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth × MaxMiscRegs | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. See IEW block spec Section 3.11. |
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |

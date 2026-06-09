@@ -377,6 +377,8 @@ The gem5 O3 CPU uses a **single global FUPool** shared across all hardware threa
 
 All interfaces are defined in the parent spec (Section 3.3.7). This section annotates them with FUPool-internal implementation details (data structure sourcing, timing rationale, and behavioral constraints) not present in the top-level spec. For signal definitions (name, width, direction, timing), the parent spec is authoritative; this section focuses on the FUPool's perspective on how each signal is produced or consumed.
 
+The FUPool's primary client is the IQ (Instruction Queue), which issues FU allocation requests at instruction select time and receives completion events. For the IQ-side interface description, see [IQ_Block_Spec.md](IQ_Block_Spec.md) Section 3.4.
+
 ### 3.1 IQ → FUPool: Allocation Request
 
 | Signal | Width | Direction | Timing | Description |
