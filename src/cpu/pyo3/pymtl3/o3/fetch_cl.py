@@ -70,13 +70,13 @@ class StallFlags:
 
 
 class FetchCL(Component):
-    """Fetch stage — orchestrates per-thread fetch operations.
+    """Fetch stage --- orchestrates per-thread fetch operations.
 
     Decoupled front-end mode only (Section 9.1 design choices).
     Per-thread fetch state machines (PerThreadFetchCL) with SMT arbitration.
     RoundRobin SMT policy only (initial implementation).
 
-    Spec reference: Fetch Block Spec Sections 1–9.
+    Spec reference: Fetch Block Spec Sections 1-9.
     """
 
     def construct(
@@ -115,7 +115,10 @@ class FetchCL(Component):
             for i in range(max_threads)
         ]
 
-        # --- Internal state ---
+        # ===================================================================
+        # Current-cycle state (latched in @update_ff)
+        # ===================================================================
+
         # Global instruction sequence number counter (Section 2.6)
         s._seq_num_counter = 1  # Starts at 1 per spec
         # Global instruction count for current cycle (Section 2.20)
@@ -128,54 +131,98 @@ class FetchCL(Component):
         s._priority_idx = 0
         # Global fetch status: Active/Inactive (Section 5.3)
         s._global_status = "Inactive"
-        # Per-thread pipelined prefetch flags (Section 2.20 step 5)
-        s._issue_pipelined_ifetch = [False] * max_threads
         # Rotating priority counter for drain (Section 2.7)
         s._drain_priority_counter = 0
         # Per-thread stall flags (Section 2.9)
         s._stalls = [StallFlags() for _ in range(max_threads)]
-        # Per-thread cached FTQ head entry (Section 2.1)
+        # Per-thread pipelined prefetch flags (Section 2.20 step 5)
+        s._issue_pipelined_ifetch = [False] * max_threads
+
+        # Per-thread cached state (latched from pending buffers in @update_ff)
         s._ftq_head = [None] * max_threads
-        # Per-thread cached backward ctrl snapshot (Section 2.2)
         s._bc_snapshot = [None] * max_threads
-        # Per-thread I-cache response buffer (Section 2.4)
         s._icache_resp_buf = [None] * max_threads
-        # Per-thread ITLB response buffer (Section 2.4)
         s._itlb_resp_buf = [None] * max_threads
-        # Per-thread BAC resteer ack buffer (Section 3.6)
         s._bac_resteer_ack_buf = [None] * max_threads
 
-        # --- Incoming interfaces (CalleeIfcCL) ---
+        # ===================================================================
+        # Next-cycle wire variables (written by tick(), latched in @update_ff)
+        # ===================================================================
+
+        s._next_seq_num_counter = s._seq_num_counter
+        s._next_num_inst = 0
+        s._next_wrote_to_time_buffer = False
+        s._next_priority_list = list(s._priority_list)
+        s._next_priority_idx = 0
+        s._next_global_status = s._global_status
+        s._next_drain_priority_counter = 0
+        s._next_stalls_decode = [False] * max_threads
+        s._next_stalls_drain = [False] * max_threads
+        s._next_issue_pipelined_ifetch = [False] * max_threads
+
+        # ===================================================================
+        # Pending buffer wires --- written by CalleeIfcCL methods,
+        # applied to state in @update_ff
+        # ===================================================================
+
+        s._pending_ftq_head = [None] * max_threads
+        s._pending_ftq_head_valid = [False] * max_threads
+        s._pending_icache_resp = [None] * max_threads
+        s._pending_icache_resp_valid = [False] * max_threads
+        s._pending_itlb_resp = [None] * max_threads
+        s._pending_itlb_resp_valid = [False] * max_threads
+        s._pending_bc = None
+        s._pending_bc_valid = False
+        s._pending_bac_resteer_ack = [None] * max_threads
+        s._pending_bac_resteer_ack_valid = [False] * max_threads
+
+        # ===================================================================
+        # CallerIfcCL request buffers --- written by tick(),
+        # dispatched in @update_once with rdy() check
+        # ===================================================================
+
+        s._caller_icache_req = None
+        s._caller_icache_req_valid = False
+        s._caller_itlb_req = None
+        s._caller_itlb_req_valid = False
+        s._caller_bac_resteer_req = None
+        s._caller_bac_resteer_req_valid = False
+        s._caller_fetch_to_decode_req = None
+        s._caller_fetch_to_decode_valid = False
+
+        # ===================================================================
+        # CalleeIfcCL --- incoming interfaces (buffer into pending wires)
+        # ===================================================================
 
         # FTQ -> Fetch (Section 3.2)
         def ftq_from_method(req):
-            """Receive FtqToFetchReq from FTQ.
+            """Receive FtqToFetchReq from FTQ.  Buffer into pending wires.
 
             Spec reference: Section 3.2 FTQ -> Fetch interface.
-            Caches the head entry for each thread.
             """
             if req is None:
                 return
             for tid in range(s._max_threads):
                 if req.ftq_head_valid and req.ftq_head_entry is not None:
-                    s._ftq_head[tid] = req.ftq_head_entry
+                    s._pending_ftq_head[tid] = req.ftq_head_entry
+                    s._pending_ftq_head_valid[tid] = True
                 else:
-                    s._ftq_head[tid] = None
+                    s._pending_ftq_head[tid] = None
+                    s._pending_ftq_head_valid[tid] = True
 
         s.ftq_from = CalleeIfcCL(method=ftq_from_method, rdy=lambda: True)
 
         # I-Cache -> Fetch (Section 3.3.17)
         def icache_resp_method(req):
-            """Receive ICacheToFetchResp from I-Cache.
+            """Receive ICacheToFetchResp from I-Cache.  Buffer into pending wires.
 
             Spec reference: Section 3.3.17 I-Cache -> Fetch interface.
-            Buffers response for per-thread processing.
             """
             if req is None or not req.icache_resp_valid:
                 return
-            # Route to all threads; per-thread logic checks mem_req_id
             for tid in range(s._max_threads):
-                s._icache_resp_buf[tid] = req
+                s._pending_icache_resp[tid] = req
+                s._pending_icache_resp_valid[tid] = True
 
         s.icache_resp = CalleeIfcCL(
             method=icache_resp_method, rdy=lambda: True
@@ -183,29 +230,28 @@ class FetchCL(Component):
 
         # ITLB -> Fetch (Section 3.3.16)
         def itlb_resp_method(req):
-            """Receive ITLBToFetchResp from ITLB.
+            """Receive ITLBToFetchResp from ITLB.  Buffer into pending wires.
 
             Spec reference: Section 3.3.16 ITLB -> Fetch interface.
-            Buffers response for per-thread processing.
             """
             if req is None or not req.itlb_resp_valid:
                 return
             for tid in range(s._max_threads):
-                s._itlb_resp_buf[tid] = req
+                s._pending_itlb_resp[tid] = req
+                s._pending_itlb_resp_valid[tid] = True
 
         s.itlb_resp = CalleeIfcCL(method=itlb_resp_method, rdy=lambda: True)
 
         # Backward control bus (Section 3.3)
         def backward_ctrl_method(req):
-            """Receive BackwardCtrlBus from backward bus.
+            """Receive BackwardCtrlBus from backward bus.  Buffer into pending wire.
 
             Spec reference: Section 3.3 Backward Control Bus.
-            Snapshots the bus for per-thread processing.
             """
             if req is None:
                 return
-            for tid in range(s._max_threads):
-                s._bc_snapshot[tid] = req
+            s._pending_bc = req
+            s._pending_bc_valid = True
 
         s.backward_ctrl = CalleeIfcCL(
             method=backward_ctrl_method, rdy=lambda: True
@@ -213,21 +259,23 @@ class FetchCL(Component):
 
         # BAC resteer ack (Section 3.6)
         def bac_resteer_from_bac_method(resp):
-            """Receive BACToFetchResteerResp (ack) from BAC.
+            """Receive BACToFetchResteerResp (ack) from BAC.  Buffer into pending wires.
 
             Spec reference: Section 3.6 Fetch -> BAC: bac_resteer.
-            Buffers ack for per-thread processing.
             """
             if resp is None:
                 return
             for tid in range(s._max_threads):
-                s._bac_resteer_ack_buf[tid] = resp
+                s._pending_bac_resteer_ack[tid] = resp
+                s._pending_bac_resteer_ack_valid[tid] = True
 
         s.bac_resteer_from_bac = CalleeIfcCL(
             method=bac_resteer_from_bac_method, rdy=lambda: True
         )
 
-        # --- Outgoing interfaces (CallerIfcCL) ---
+        # ===================================================================
+        # CallerIfcCL --- outgoing interfaces
+        # ===================================================================
 
         # Fetch -> Decode (Section 3.1.3)
         s.fetch_to_decode = CallerIfcCL(Type=None)
@@ -242,12 +290,15 @@ class FetchCL(Component):
         # Core Fetch methods
         # ===================================================================
 
-        # --- tick() — Section 2.20 ---
+        # --- tick() --- Section 2.20 ---
         def tick():
             """Main per-cycle Fetch operation.
 
             Spec reference: Section 2.20 Per-Cycle Tick Behavior.
-            Decoupled mode only.
+            Decoupled mode only.  Writes next-state into _next_* wires;
+            @update_ff latches them into state.  CallerIfcCL requests are
+            buffered into _caller_* wires; @update_once dispatches with
+            rdy() checks.
 
             Steps:
               1. Reset per-cycle state
@@ -259,11 +310,30 @@ class FetchCL(Component):
               7. Activity tracking
               8. Update global fetch status
             """
-            # Step 1: Reset per-cycle state (Section 2.20 step 1)
-            s._num_inst = 0
-            s._wrote_to_time_buffer = False
+            # Step 1: Reset per-cycle next-state (Section 2.20 step 1)
+            s._next_num_inst = 0
+            s._next_wrote_to_time_buffer = False
+            s._next_seq_num_counter = s._seq_num_counter
+            s._next_priority_list = list(s._priority_list)
+            s._next_priority_idx = s._priority_idx
+            s._next_drain_priority_counter = s._drain_priority_counter
+            s._next_global_status = s._global_status
             for tid in range(s._max_threads):
-                s._issue_pipelined_ifetch[tid] = False
+                s._next_stalls_decode[tid] = s._stalls[tid].decode
+                s._next_stalls_drain[tid] = s._stalls[tid].drain
+                s._next_issue_pipelined_ifetch[tid] = (
+                    s._issue_pipelined_ifetch[tid]
+                )
+
+            # Reset CallerIfcCL buffers for this cycle
+            s._caller_icache_req_valid = False
+            s._caller_itlb_req_valid = False
+            s._caller_bac_resteer_req_valid = False
+            s._caller_fetch_to_decode_valid = False
+            s._caller_icache_req = None
+            s._caller_itlb_req = None
+            s._caller_bac_resteer_req = None
+            s._caller_fetch_to_decode_req = None
 
             # Step 2: Check signals and update for each thread
             # (Section 2.20 step 2)
@@ -273,10 +343,6 @@ class FetchCL(Component):
 
                 # Process backward ctrl bus signals before per-thread
                 # signal check (Section 2.11 Squash Handling).
-                # Commit squash, decode squash, trap pending, and
-                # decode block/unblock are handled here at the
-                # FetchCL level, which then calls do_squash() or
-                # updates stall flags on the per-thread component.
                 if bc is not None:
                     # GAP-01: Commit squash (Priority 2)
                     # Spec reference: Section 2.11 Priority 2
@@ -296,9 +362,9 @@ class FetchCL(Component):
                     # GAP-03: Decode block/unblock (Priority 1)
                     # Spec reference: Section 2.11 Priority 1
                     if bc.bc_decode_block_to_fetch[tid]:
-                        s._stalls[tid].decode = True
+                        s._next_stalls_decode[tid] = True
                     if bc.bc_decode_unblock_to_fetch[tid]:
-                        s._stalls[tid].decode = False
+                        s._next_stalls_decode[tid] = False
 
                 # Build PerThreadFetchTickReq from cached state
                 tick_req = _build_per_thread_tick_req(tid)
@@ -307,11 +373,11 @@ class FetchCL(Component):
             # Step 3: Process interrupt handling (Section 2.20 step 3)
             _process_interrupts()
 
-            # Step 4: Fetch loop — SMT arbiter selects threads
+            # Step 4: Fetch loop --- SMT arbiter selects threads
             # (Section 2.20 step 4)
             num_fetching_threads = _count_fetching_threads()
             for _ in range(num_fetching_threads):
-                tid = s.get_fetching_thread()
+                tid = get_fetching_thread()
                 if tid == InvalidThreadID:
                     break
                 pt = s._per_thread[tid]
@@ -321,7 +387,7 @@ class FetchCL(Component):
 
             # Step 5: Pipelined I-cache accesses (Section 2.20 step 5)
             for tid in range(s._max_threads):
-                if s._issue_pipelined_ifetch[tid]:
+                if s._next_issue_pipelined_ifetch[tid]:
                     pt = s._per_thread[tid]
                     pt._pipeline_icache_accesses()
 
@@ -329,16 +395,16 @@ class FetchCL(Component):
             _drain_fetch_queues()
 
             # Step 7: Activity tracking (Section 2.20 step 7)
-            if s._wrote_to_time_buffer:
+            if s._next_wrote_to_time_buffer:
                 # Signal activity to time buffer
                 pass  # Placeholder for time buffer write
 
             # Step 8: Update global fetch status (Section 5.3)
-            s.update_fetch_status()
+            update_fetch_status()
 
         s.tick = tick
 
-        # --- get_fetching_thread() — Section 2.10 ---
+        # --- get_fetching_thread() --- Section 2.10 ---
         def get_fetching_thread():
             """SMT thread selection using RoundRobin policy.
 
@@ -349,15 +415,19 @@ class FetchCL(Component):
               - Rotate through priority_list
               - Return selected thread ID or InvalidThreadID
 
+            # Parallel scan: OK for small MaxThreads (<=16).
+            # remove() is O(N) but N = MaxThreads is bounded and small.
+            # For larger SMT widths, replace with circular pointer.
+
             Returns:
               Selected thread ID, or InvalidThreadID if no thread eligible.
             """
-            if not s._priority_list:
+            if not s._next_priority_list:
                 return InvalidThreadID
 
             # Filter eligible threads (Section 2.10 eligibility)
             eligible = []
-            for tid in s._priority_list:
+            for tid in s._next_priority_list:
                 pt = s._per_thread[tid]
                 status = pt.get_status()
                 if status in (
@@ -372,59 +442,60 @@ class FetchCL(Component):
 
             # RoundRobin: rotate through priority_list, find first eligible
             # (Section 2.10 RoundRobin)
-            start_idx = s._priority_idx % len(s._priority_list)
-            for offset in range(len(s._priority_list)):
-                idx = (start_idx + offset) % len(s._priority_list)
-                tid = s._priority_list[idx]
+            start_idx = s._next_priority_idx % len(s._next_priority_list)
+            for offset in range(len(s._next_priority_list)):
+                idx = (start_idx + offset) % len(s._next_priority_list)
+                tid = s._next_priority_list[idx]
                 if tid in eligible:
                     # Move selected thread to back of list (Section 2.10)
-                    s._priority_list.remove(tid)
-                    s._priority_list.append(tid)
-                    s._priority_idx = 0
+                    s._next_priority_list.remove(tid)
+                    s._next_priority_list.append(tid)
+                    s._next_priority_idx = 0
                     return tid
 
             return InvalidThreadID
 
         s.get_fetching_thread = get_fetching_thread
 
-        # --- get_and_increment_inst_seq() — Section 2.6 ---
+        # --- get_and_increment_inst_seq() --- Section 2.6 ---
         def get_and_increment_inst_seq():
             """Atomically read and increment global instruction sequence number.
 
             Spec reference: Section 2.6 Instruction Sequence Numbers.
-            Global per-CPU monotonically increasing counter.
+            Uses _next_seq_num_counter for combinational computation;
+            latched into _seq_num_counter in @update_ff.
 
             Returns:
-              The pre-increment value of _seq_num_counter.
+              The pre-increment value of _next_seq_num_counter.
             """
-            seq = s._seq_num_counter
-            s._seq_num_counter += 1
+            seq = s._next_seq_num_counter
+            s._next_seq_num_counter += 1
             return seq
 
         s.get_and_increment_inst_seq = get_and_increment_inst_seq
 
-        # --- drain_stall() — Section 2.9 ---
+        # --- drain_stall() --- Section 2.9 ---
         def drain_stall(tid):
             """Set stalls[tid].drain = true.
 
             Spec reference: Section 2.9 Stall Sources.
             """
-            s._stalls[tid].drain = True
+            s._next_stalls_drain[tid] = True
 
         s.drain_stall = drain_stall
 
-        # --- drain_resume() — Section 2.9 ---
+        # --- drain_resume() --- Section 2.9 ---
         def drain_resume():
             """Clear stalls[tid].drain for all threads.
 
             Spec reference: Section 2.9 Stall Sources.
             """
             for tid in range(s._max_threads):
-                s._stalls[tid].drain = False
+                s._next_stalls_drain[tid] = False
 
         s.drain_resume = drain_resume
 
-        # --- is_drained() — Section 2.9 ---
+        # --- is_drained() --- Section 2.9 ---
         def is_drained():
             """Check all threads drained.
 
@@ -437,13 +508,12 @@ class FetchCL(Component):
                 if not pt.is_drained():
                     return False
                 if s._stalls[tid].drain:
-                    # Still draining if stall flag is set but not yet empty
                     return False
             return True
 
         s.is_drained = is_drained
 
-        # --- wake_from_quiesce() — Section 7.10 ---
+        # --- wake_from_quiesce() --- Section 7.10 ---
         def wake_from_quiesce(tid):
             """Wake specific thread from quiescent state.
 
@@ -453,65 +523,61 @@ class FetchCL(Component):
             """
             pt = s._per_thread[tid]
             pt.wake_from_quiesce()
-            # Always add activated thread to priority_list
-            # (Spec normative requirement, Section 2.10)
-            if tid not in s._priority_list:
-                s._priority_list.append(tid)
+            if tid not in s._next_priority_list:
+                s._next_priority_list.append(tid)
 
         s.wake_from_quiesce = wake_from_quiesce
 
-        # --- clear_states() — Section 2.10 ---
+        # --- clear_states() --- Section 2.10 ---
         def clear_states(tid):
             """Reset per-thread state.
 
             Spec reference: Section 2.10 Fetch Reset (clearStates).
-            Called after complex instruction completes and during
-            resetStage().
             """
             pt = s._per_thread[tid]
             pt.clear_states()
-            s._stalls[tid].decode = False
-            s._stalls[tid].drain = False
+            s._next_stalls_decode[tid] = False
+            s._next_stalls_drain[tid] = False
             s._ftq_head[tid] = None
             s._icache_resp_buf[tid] = None
             s._itlb_resp_buf[tid] = None
             s._bac_resteer_ack_buf[tid] = None
-            s._issue_pipelined_ifetch[tid] = False
+            s._next_issue_pipelined_ifetch[tid] = False
 
         s.clear_states = clear_states
 
-        # --- reset_stage() — Section 2.10 ---
+        # --- reset_stage() --- Section 2.10 ---
         def reset_stage():
             """Full reset of Fetch stage.
 
             Spec reference: Section 2.10 Fetch Reset.
-            Resets all per-thread state and global counters.
             """
-            s._seq_num_counter = 1
-            s._num_inst = 0
-            s._wrote_to_time_buffer = False
-            s._priority_list = list(range(s._max_threads))
-            s._priority_idx = 0
-            s._global_status = "Inactive"
-            s._drain_priority_counter = 0
+            s._next_seq_num_counter = 1
+            s._next_num_inst = 0
+            s._next_wrote_to_time_buffer = False
+            s._next_priority_list = list(range(s._max_threads))
+            s._next_priority_idx = 0
+            s._next_global_status = "Inactive"
+            s._next_drain_priority_counter = 0
             for tid in range(s._max_threads):
                 s._per_thread[tid].reset_stage()
-                s._stalls[tid].decode = False
-                s._stalls[tid].drain = False
+                s._next_stalls_decode[tid] = False
+                s._next_stalls_drain[tid] = False
                 s._ftq_head[tid] = None
                 s._icache_resp_buf[tid] = None
                 s._itlb_resp_buf[tid] = None
                 s._bac_resteer_ack_buf[tid] = None
-                s._issue_pipelined_ifetch[tid] = False
+                s._next_issue_pipelined_ifetch[tid] = False
 
         s.reset_stage = reset_stage
 
-        # --- update_fetch_status() — Section 5.3 ---
+        # --- update_fetch_status() --- Section 5.3 ---
         def update_fetch_status():
             """Update global Active/Inactive status.
 
             Spec reference: Section 5.3 Global Stage Status.
             Active if any thread is Running or IcacheAccessComplete.
+            Writes to _next_global_status; latched in @update_ff.
             """
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
@@ -520,9 +586,9 @@ class FetchCL(Component):
                     FetchStatus.Running,
                     FetchStatus.IcacheAccessComplete,
                 ):
-                    s._global_status = "Active"
+                    s._next_global_status = "Active"
                     return
-            s._global_status = "Inactive"
+            s._next_global_status = "Inactive"
 
         s.update_fetch_status = update_fetch_status
 
@@ -535,8 +601,7 @@ class FetchCL(Component):
             """Build PerThreadFetchTickReq from cached state for thread tid.
 
             Spec reference: Section 8.8 Per-Thread Tick Request.
-            Assembles the current per-thread state into a request
-            object for PerThreadFetchCL.tick().
+            Uses _next_* stall flags for current-cycle combinational state.
             """
             pt = s._per_thread[tid]
             bc = s._bc_snapshot[tid]
@@ -553,17 +618,17 @@ class FetchCL(Component):
                 pt_interrupt_pending=(
                     bc.bc_interrupt_pending[tid] if bc is not None else False
                 ),
-                pt_stalls_decode=s._stalls[tid].decode,
-                pt_stalls_drain=s._stalls[tid].drain,
+                pt_stalls_decode=s._next_stalls_decode[tid],
+                pt_stalls_drain=s._next_stalls_drain[tid],
                 pt_fault_pending_valid=pt.get_fault_pending_valid(),
                 pt_fault_pending_data=pt.get_fault_pending_data(),
                 pt_resteering=pt.get_resteering(),
                 pt_cache_line_valid=pt.get_cache_line_valid(),
                 pt_cache_line_pc=pt.get_cache_line_pc(),
                 pt_predicted_branch=pt.get_predicted_branch(),
-                pt_num_inst=s._num_inst,
+                pt_num_inst=s._next_num_inst,
                 pt_fetch_queue_size=pt.get_fetch_queue_size(),
-                pt_issue_pipelined_ifetch=s._issue_pipelined_ifetch[tid],
+                pt_issue_pipelined_ifetch=s._next_issue_pipelined_ifetch[tid],
                 # FTQ head entry fields (Section 2.1)
                 pt_ftq_head_valid=(s._ftq_head[tid] is not None),
                 pt_ftq_start_pc=(
@@ -593,8 +658,8 @@ class FetchCL(Component):
             """Process PerThreadFetchTickResp from per-thread tick.
 
             Spec reference: Section 8.8 Per-Thread Tick Response.
-            Dispatches I-cache requests, ITLB requests, BAC resteering,
-            and FTQ operations based on the response.
+            Buffers CallerIfcCL requests into _caller_* wires;
+            @update_once dispatches them with rdy() checks.
             """
             if resp is None:
                 return
@@ -605,57 +670,55 @@ class FetchCL(Component):
 
             # Track pipelined ifetch flag (Section 2.20 step 5)
             if resp.pt_new_issue_pipelined_ifetch:
-                s._issue_pipelined_ifetch[tid] = True
+                s._next_issue_pipelined_ifetch[tid] = True
 
             # Track activity (Section 2.20 step 7)
             if resp.pt_activity:
-                s._wrote_to_time_buffer = True
+                s._next_wrote_to_time_buffer = True
 
-            # Dispatch I-cache request (Section 3.3.17)
+            # Buffer I-cache request for @update_once dispatch
+            # (Section 3.3.17)
             if resp.pt_icache_req_valid:
-                s.icache_req(
-                    FetchToICacheReq(
-                        icache_req_valid=True,
-                        icache_req_paddr=resp.pt_icache_req_paddr,
-                        icache_req_tid=tid,
-                    )
+                s._caller_icache_req = FetchToICacheReq(
+                    icache_req_valid=True,
+                    icache_req_paddr=resp.pt_icache_req_paddr,
+                    icache_req_tid=tid,
                 )
+                s._caller_icache_req_valid = True
 
-            # Dispatch ITLB request (Section 3.3.16)
+            # Buffer ITLB request for @update_once dispatch
+            # (Section 3.3.16)
             if resp.pt_itlb_req_valid:
-                s.itlb_req(
-                    FetchToITLBReq(
-                        itlb_req_valid=True,
-                        itlb_req_vaddr=resp.pt_itlb_req_vaddr,
-                        itlb_req_tid=tid,
-                    )
+                s._caller_itlb_req = FetchToITLBReq(
+                    itlb_req_valid=True,
+                    itlb_req_vaddr=resp.pt_itlb_req_vaddr,
+                    itlb_req_tid=tid,
                 )
+                s._caller_itlb_req_valid = True
 
-            # Dispatch BAC resteer request (Section 3.6)
+            # Buffer BAC resteer request for @update_once dispatch
+            # (Section 3.6)
             if resp.pt_bac_resteer_req_valid:
-                s.bac_resteer_to_bac(
-                    FetchToBACResteerReq(
-                        bac_resteer_req_valid=True,
-                        bac_resteer_req_pc=resp.pt_bac_resteer_req_pc,
-                        bac_resteer_req_tid=tid,
-                        bac_resteer_req_invalidate_ftq=(
-                            resp.pt_bac_resteer_req_invalidate_ftq
-                        ),
-                    )
+                s._caller_bac_resteer_req = FetchToBACResteerReq(
+                    bac_resteer_req_valid=True,
+                    bac_resteer_req_pc=resp.pt_bac_resteer_req_pc,
+                    bac_resteer_req_tid=tid,
+                    bac_resteer_req_invalidate_ftq=(
+                        resp.pt_bac_resteer_req_invalidate_ftq
+                    ),
                 )
+                s._caller_bac_resteer_req_valid = True
 
             # Update global instruction count (Section 2.6)
-            s._num_inst += resp.pt_new_num_inst
+            s._next_num_inst += resp.pt_new_num_inst
 
         s._process_per_thread_resp = _process_per_thread_resp
 
-        # --- _process_interrupts() — Section 2.20 step 3 ---
+        # --- _process_interrupts() --- Section 2.20 step 3 ---
         def _process_interrupts():
             """Process interrupt handling from backward_ctrl.
 
             Spec reference: Section 2.20 step 3, Section 3.3.
-            For each thread with a pending interrupt, signal the
-            per-thread state machine to handle it.
             """
             for tid in range(s._max_threads):
                 bc = s._bc_snapshot[tid]
@@ -679,8 +742,6 @@ class FetchCL(Component):
             """Count number of threads eligible for fetching.
 
             Spec reference: Section 2.10 SMT Fetch Policy.
-            Returns the number of threads in Running,
-            IcacheAccessComplete, or Idle status.
             """
             count = 0
             for tid in range(s._max_threads):
@@ -696,14 +757,13 @@ class FetchCL(Component):
 
         s._count_fetching_threads = _count_fetching_threads
 
-        # --- _drain_fetch_queues() — Section 2.7, 2.20 step 6 ---
+        # --- _drain_fetch_queues() --- Section 2.7, 2.20 step 6 ---
         def _drain_fetch_queues():
             """Drain per-thread fetchQueues into fetch_to_decode.
 
             Spec reference: Section 2.7 FetchQueue Drain, Section 2.20 step 6.
-            Up to decodeWidth instructions per cycle.
-            Round-robin across active, non-stalled threads with
-            rotating priority.
+            Buffers request into _caller_fetch_to_decode_*; dispatched in
+            @update_once with rdy() check.
             """
             total_drained = 0
             max_drain = s._decode_width
@@ -713,12 +773,12 @@ class FetchCL(Component):
             drainable_threads = []
             for offset in range(s._max_threads):
                 # Rotating priority (Section 2.7)
-                tid = (offset + s._drain_priority_counter) % s._max_threads
+                tid = (offset + s._next_drain_priority_counter) % s._max_threads
                 pt = s._per_thread[tid]
                 if (
                     pt.get_fetch_queue_size() > 0
-                    and not s._stalls[tid].drain
-                    and not s._stalls[tid].decode
+                    and not s._next_stalls_drain[tid]
+                    and not s._next_stalls_decode[tid]
                 ):
                     drainable_threads.append(tid)
 
@@ -735,26 +795,26 @@ class FetchCL(Component):
                     if total_drained >= max_drain:
                         break
                     # Assign global sequence number (Section 2.6)
-                    inst.fd_inst_seqnum = s.get_and_increment_inst_seq()
+                    inst.fd_inst_seqnum = get_and_increment_inst_seq()
                     valid_insts.append(inst)
                     valid_flags[total_drained] = True
                     total_drained += 1
-                    s._wrote_to_time_buffer = True
+                    s._next_wrote_to_time_buffer = True
 
             # Rotate drain priority counter (Section 2.7)
-            s._drain_priority_counter = (
-                s._drain_priority_counter + 1
+            s._next_drain_priority_counter = (
+                s._next_drain_priority_counter + 1
             ) % s._max_threads
 
-            # Send to decode if any instructions drained (Section 3.1.3)
+            # Buffer fetch_to_decode request for @update_once dispatch
+            # (Section 3.1.3)
             if total_drained > 0:
-                s.fetch_to_decode(
-                    FetchToDecodeReq(
-                        fd_valid=valid_flags,
-                        fd_insts=valid_insts,
-                        fd_size=total_drained,
-                    )
+                s._caller_fetch_to_decode_req = FetchToDecodeReq(
+                    fd_valid=valid_flags,
+                    fd_insts=valid_insts,
+                    fd_size=total_drained,
                 )
+                s._caller_fetch_to_decode_valid = True
 
         s._drain_fetch_queues = _drain_fetch_queues
 
@@ -765,7 +825,6 @@ class FetchCL(Component):
             Spec reference: Section 2.20 sequential state.
             Latches per-cycle state changes into registers.
             """
-            # Process per-thread state updates
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
                 pt.latch_state()
@@ -773,14 +832,42 @@ class FetchCL(Component):
         s._process_update_ff = _process_update_ff
 
         # ===================================================================
-        # @update_ff — sequential state updates
+        # @update_once --- dispatch buffered CallerIfcCL requests
+        # ===================================================================
+
+        @update_once
+        def up_dispatch():
+            """Dispatch buffered CallerIfcCL requests with rdy() checks."""
+            if s._caller_icache_req_valid and s.icache_req.rdy():
+                s.icache_req(s._caller_icache_req)
+                s._caller_icache_req_valid = False
+
+            if s._caller_itlb_req_valid and s.itlb_req.rdy():
+                s.itlb_req(s._caller_itlb_req)
+                s._caller_itlb_req_valid = False
+
+            if (
+                s._caller_bac_resteer_req_valid
+                and s.bac_resteer_to_bac.rdy()
+            ):
+                s.bac_resteer_to_bac(s._caller_bac_resteer_req)
+                s._caller_bac_resteer_req_valid = False
+
+            if (
+                s._caller_fetch_to_decode_valid
+                and s.fetch_to_decode.rdy()
+            ):
+                s.fetch_to_decode(s._caller_fetch_to_decode_req)
+                s._caller_fetch_to_decode_valid = False
+
+        # ===================================================================
+        # @update_ff --- sequential state updates
         # ===================================================================
 
         @update_ff
         def up_fetch():
             if s.reset:
                 # Reset all state (Section 2.10)
-                # Use plain Python assignment (=) for non-PyMTL-signal state
                 s._seq_num_counter = 1
                 s._num_inst = 0
                 s._wrote_to_time_buffer = False
@@ -797,5 +884,88 @@ class FetchCL(Component):
                     s._itlb_resp_buf[tid] = None
                     s._bac_resteer_ack_buf[tid] = None
                     s._issue_pipelined_ifetch[tid] = False
+
+                # Reset next-state wires
+                s._next_seq_num_counter = 1
+                s._next_num_inst = 0
+                s._next_wrote_to_time_buffer = False
+                s._next_priority_list = list(range(s._max_threads))
+                s._next_priority_idx = 0
+                s._next_global_status = "Inactive"
+                s._next_drain_priority_counter = 0
+                for tid in range(s._max_threads):
+                    s._next_stalls_decode[tid] = False
+                    s._next_stalls_drain[tid] = False
+                    s._next_issue_pipelined_ifetch[tid] = False
+
+                # Reset pending buffer wires
+                s._pending_bc_valid = False
+                s._pending_bc = None
+                for tid in range(s._max_threads):
+                    s._pending_ftq_head_valid[tid] = False
+                    s._pending_icache_resp_valid[tid] = False
+                    s._pending_itlb_resp_valid[tid] = False
+                    s._pending_bac_resteer_ack_valid[tid] = False
+                    s._pending_ftq_head[tid] = None
+                    s._pending_icache_resp[tid] = None
+                    s._pending_itlb_resp[tid] = None
+                    s._pending_bac_resteer_ack[tid] = None
+
+                # Reset CallerIfcCL buffers
+                s._caller_icache_req_valid = False
+                s._caller_itlb_req_valid = False
+                s._caller_bac_resteer_req_valid = False
+                s._caller_fetch_to_decode_valid = False
             else:
+                # --- Apply pending CalleeIfcCL buffers to state ---
+
+                # FTQ head entries (Section 3.2)
+                for tid in range(s._max_threads):
+                    if s._pending_ftq_head_valid[tid]:
+                        s._ftq_head[tid] = s._pending_ftq_head[tid]
+                        s._pending_ftq_head_valid[tid] = False
+
+                # I-Cache responses (Section 3.3.17)
+                for tid in range(s._max_threads):
+                    if s._pending_icache_resp_valid[tid]:
+                        s._icache_resp_buf[tid] = s._pending_icache_resp[tid]
+                        s._pending_icache_resp_valid[tid] = False
+
+                # ITLB responses (Section 3.3.16)
+                for tid in range(s._max_threads):
+                    if s._pending_itlb_resp_valid[tid]:
+                        s._itlb_resp_buf[tid] = s._pending_itlb_resp[tid]
+                        s._pending_itlb_resp_valid[tid] = False
+
+                # Backward control bus (Section 3.3)
+                if s._pending_bc_valid:
+                    for tid in range(s._max_threads):
+                        s._bc_snapshot[tid] = s._pending_bc
+                    s._pending_bc_valid = False
+
+                # BAC resteer ack (Section 3.6)
+                for tid in range(s._max_threads):
+                    if s._pending_bac_resteer_ack_valid[tid]:
+                        s._bac_resteer_ack_buf[tid] = (
+                            s._pending_bac_resteer_ack[tid]
+                        )
+                        s._pending_bac_resteer_ack_valid[tid] = False
+
+                # --- Latch next-state into current state ---
+
+                s._seq_num_counter = s._next_seq_num_counter
+                s._num_inst = s._next_num_inst
+                s._wrote_to_time_buffer = s._next_wrote_to_time_buffer
+                s._priority_list = list(s._next_priority_list)
+                s._priority_idx = s._next_priority_idx
+                s._global_status = s._next_global_status
+                s._drain_priority_counter = s._next_drain_priority_counter
+                for tid in range(s._max_threads):
+                    s._stalls[tid].decode = s._next_stalls_decode[tid]
+                    s._stalls[tid].drain = s._next_stalls_drain[tid]
+                    s._issue_pipelined_ifetch[tid] = (
+                        s._next_issue_pipelined_ifetch[tid]
+                    )
+
+                # Per-thread state latch (Section 2.20)
                 s._process_update_ff()
