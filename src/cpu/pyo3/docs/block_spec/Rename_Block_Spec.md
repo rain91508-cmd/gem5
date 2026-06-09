@@ -942,13 +942,37 @@ When a squash signal arrives (`bc_rename_squash[tid]`):
          map for `setEntry` operations.
        - Add `newPhysReg` to `freeingInProgress[tid]`.
      - Mark the squashed physical register as ready in the Scoreboard
-       (**unconditional** — applies to all dest regs, not just renamed ones):
-       `scoreboard->setReg(newPhysReg)` → `sq_sb_set_req_valid` /
-       `sq_sb_set_phys_reg`.
+       (`scoreboard->setReg(newPhysReg)` → `sq_sb_set_req_valid` /
+       `sq_sb_set_phys_reg`). In gem5 this is **unconditional** — called
+       for every squashed instruction's destination registers.
 
-   > **Note:** The `scoreboard->setReg()` call is made for **every** squashed instruction's destination registers (the caller always calls it), but the Scoreboard's internal `isAlwaysReady()` check (see Scoreboard block spec Section 2.3) short-circuits the write for serializing fixed-mapping registers (e.g., most misc registers on x86/RISC-V). The call is functionally meaningful only for:
-   > - **Non-serializing fixed-mapping registers** (misc regs where `isAlwaysReady() == false`, e.g., ARM `ID_PFR0_EL1`). Without this call, a subsequent instruction reading the register after the squash would see a stale not-ready state.
-   > - **Renameable registers** where the call is technically redundant (the physical register is unreachable until recycled and will be marked busy on next allocation), but harmless.
+   > **HW requirement — filter renameable registers:** A hardware
+   > implementation **must** filter `sq_sb_set_req_valid` to assert only
+   > for **non-serializing fixed-mapping registers** (registers where
+   > `!isAlwaysReady() && !isRenameable()`). Renameable registers do not
+   > need squash recovery `setReg` — the physical register is unreachable
+   > until recycled and will be marked busy on next allocation. For ISAs
+   > where all misc registers are serializing (x86, RISC-V), this filter
+   > eliminates all squash recovery Scoreboard writes. For ARM, only the
+   > non-serializing subset of misc registers requires the write. The
+   > filter must be applied at the producer (Rename side) by checking the
+   > register class before asserting `sq_sb_set_req_valid`. See Scoreboard
+   > block spec Section 3.4 for the full filtering specification and
+   > savings estimate.
+   >
+   > **Note on gem5 behavior:** In gem5, the `scoreboard->setReg()` call
+   > is made unconditionally for all squashed registers. The Scoreboard's
+   > internal `isAlwaysReady()` check (see Scoreboard block spec
+   > Section 2.3) short-circuits the write for serializing fixed-mapping
+   > registers (e.g., most misc registers on x86/RISC-V). The call is
+   > functionally meaningful only for:
+   > - **Non-serializing fixed-mapping registers** (misc regs where
+   >   `isAlwaysReady() == false`, e.g., ARM `ID_PFR0_EL1`). Without this
+   >   call, a subsequent instruction reading the register after the
+   >   squash would see a stale not-ready state.
+   > - **Renameable registers** where the call is technically redundant
+   >   (the physical register is unreachable until recycled and will be
+   >   marked busy on next allocation), but harmless in gem5.
 
    > **Cross-reference — ROB-Scoreboard interaction during squash recovery (X-14):**
    > During squash recovery, the ROB walk produces `new_phys_reg` entries that

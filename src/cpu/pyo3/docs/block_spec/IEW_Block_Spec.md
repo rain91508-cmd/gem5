@@ -2041,25 +2041,42 @@ are defined in the LSQ and top-level specs.
 
 | Signal | Width | Timing | Description |
 |--------|-------|--------|-------------|
-| `wb_sb_set_req_valid` | 1 | Writeback cycle (combinational) | Mark register as ready. Assert only when all writeback preconditions are met AND `pinnedWritesToComplete == 0`. The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it. See Section 2.4 for the gating flow. |
-| `wb_sb_set_phys_reg` | PhysRegIdWidth | Writeback cycle (combinational) | Physical register to set ready |
-| `wb_sb_set_pinned_writes_remaining` | log2(MaxPinnedWrites+1) | Writeback cycle (combinational) | Remaining pinned writes for the destination register after this writeback completes. Used by the Scoreboard to track when all pinned writes have completed and the register can be marked as ready. When `wb_sb_set_pinned_writes_remaining > 0`, the Scoreboard keeps the register in the "busy" state and decrements the counter; when it reaches 0, the register is marked ready. This is an alternative to the IEW-internal pinned-writes tracking described in Section 2.4 — the two approaches are functionally equivalent. The interface definition file `wb_scoreboard_ifc.py` uses this signal; the spec's Section 2.4.4 describes the IEW-internal approach where the check `pinnedWritesToComplete == 0` is performed before asserting `wb_sb_set_req_valid`. A hardware implementation may choose either approach. |
+| `wb_sb_set_req_valid` | `wbWidth × MaxDestRegs` | Writeback cycle (combinational) | Mark register as ready. Assert per-instruction per-destination when all writeback preconditions are met AND `pinnedWritesToComplete == 0`. The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it. See Section 2.4 for the gating flow. |
+| `wb_sb_set_phys_reg` | `wbWidth × MaxDestRegs × PhysRegIdWidth` | Writeback cycle (combinational) | Physical register to set ready |
 
-> **Recommended approach for hardware:** The **IEW-internal tracking** approach
-> (check `pinnedWritesToComplete == 0` before asserting `wb_sb_set_req_valid`)
-> is recommended for simplicity and consistency with gem5's behavior. The
-> pinned-write counter is decremented in `wakeDependents()`
-> ([inst_queue.cc:1127](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1127)),
+> **Width note — scalar vs. vectorized Scoreboard interface:** The IEW block
+> spec previously defined `wb_sb_set_req_valid` as width 1 (scalar, per-slot
+> semantics) and `wb_sb_set_phys_reg` as width `PhysRegIdWidth`. These have
+> been updated to **vectorized** widths (`wbWidth × MaxDestRegs` and
+> `wbWidth × MaxDestRegs × PhysRegIdWidth`) to match the Scoreboard block
+> spec §3.7 and the physical interface where all destination registers of
+> all writeback instructions are presented simultaneously. The scalar
+> convention described per-slot semantics; the vectorized convention
+> represents the full physical bundle.
+
+> **Design decision — pinned-writes tracking approach:** The pinned-writes
+> counter is tracked **IEW-internally** (approach (a)) — the check
+> `pinnedWritesToComplete == 0` is performed before asserting
+> `wb_sb_set_req_valid`, matching gem5 C++ behavior at
+> [iew.cc:1416](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1416). This is the
+> **required** approach per the Scoreboard block spec §3.7, which states:
+> "The Scoreboard only receives the gated `wb_sb_set_req_valid` signal —
+> the pinned-writes counter is not part of the Scoreboard interface."
+> Approach (b) (passing `wb_sb_set_pinned_writes_remaining` to the
+> Scoreboard for internal tracking) is **not recommended** — it adds
+> per-register counter state to the Scoreboard, increasing area and
+> complexity. Both block specs must use approach (a) consistently. The
+> `wb_sb_set_pinned_writes_remaining` signal has been **removed** from this
+> interface; hardware implementations that previously referenced it should
+> use approach (a) instead.
+
+> **Note on gem5 behavior:** In gem5, the pinned-write counter is
+> decremented in `wakeDependents()`
+> ([inst_queue.cc:1127](file:///home/cpu/gem5/src/cpu/o3/inst_queue.cc#L1127)),
 > which is called by the IQ/IEW — not by the Scoreboard. Keeping the counter
 > in the IEW writeback logic avoids the need for the Scoreboard to maintain
 > per-register pinned-write state and simplifies the Scoreboard to a simple
-> ready/busy bit array. If the `wb_sb_set_pinned_writes_remaining` signal is
-> used instead, the Scoreboard must implement per-register counters and
-> decrement logic, adding area and complexity to a structure that is otherwise
-> a simple bit vector. The IEW-internal approach is also more natural for
-> hardware: the writeback stage already has access to the instruction's
-> destination register metadata and can perform the check locally before
-> asserting the Scoreboard write.
+> ready/busy bit array.
 
 **Scoreboard write port arbitration priority** (Section 3.3.10):
 1. **Rename squash recovery `setReg`** (highest) — restores correct architectural state
@@ -2933,7 +2950,7 @@ This section documents the review issues that were validated against the C++ sou
 | **DS-9.1/GLM-9.1**: `fu_alloc_no_need` still present in interface definition file `iq_fu_pool_ifc.py:FUPoolToIQResp` (line 57). Block spec §7.12 and Section 3.7 say it is removed. | **Validated.** The Python interface definition file `iq_fu_pool_ifc.py` still contains `fu_alloc_no_need: bool = False`. The block spec correctly documents the removal. This is an interface definition file inconsistency, not a spec error. | No spec change needed. The interface definition file should be updated to remove `fu_alloc_no_need`. |
 | **DS-9.2/GLM-9.2**: `ic_squash_is_mispredict` not in interface definition file `iew_commit_ifc.py:IEWToCommitReq`. Block spec Section 3.3 defines this signal. | **Validated.** The Python interface definition file `iew_commit_ifc.py` does not include `ic_squash_is_mispredict`. The block spec correctly defines it. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `ic_squash_is_mispredict`. |
 | **DS-9.3/GLM-9.3**: `lsq_store_violator_seqnum` not in interface definition file `iew_lsq_ifc.py:LSQToIEWResp`. Block spec Section 3.8.2 defines this signal. | **Validated.** The Python interface definition file `iew_lsq_ifc.py` does not include `lsq_store_violator_seqnum`. The block spec correctly defines it. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `lsq_store_violator_seqnum`. |
-| **DS-9.4/GLM-9.4**: `wb_sb_set_pinned_writes_remaining` in interface definition file `wb_scoreboard_ifc.py:WBToScoreboardReq` but not documented in block spec Section 3.9. | **Validated.** The Python interface definition file includes `wb_sb_set_pinned_writes_remaining: int = 0`. The block spec Section 3.9 previously stated "The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it." The two approaches are functionally equivalent: (1) IEW-internal tracking with `pinnedWritesToComplete == 0` gate before `wb_sb_set_req_valid`, or (2) Scoreboard-internal tracking with `wb_sb_set_pinned_writes_remaining` signal. | Added `wb_sb_set_pinned_writes_remaining` signal to Section 3.9 with description explaining both design approaches and noting that a hardware implementation may choose either. |
+| **DS-9.4/GLM-9.4**: `wb_sb_set_pinned_writes_remaining` in interface definition file `wb_scoreboard_ifc.py:WBToScoreboardReq` but not documented in block spec Section 3.9. | **Validated.** The Python interface definition file includes `wb_sb_set_pinned_writes_remaining: int = 0`. The block spec Section 3.9 previously stated "The pinned-writes counter is internal to the IEW writeback logic — the Scoreboard does not receive it." The two approaches are functionally equivalent: (1) IEW-internal tracking with `pinnedWritesToComplete == 0` gate before `wb_sb_set_req_valid`, or (2) Scoreboard-internal tracking with `wb_sb_set_pinned_writes_remaining` signal. | **Round 9:** Added `wb_sb_set_pinned_writes_remaining` signal to Section 3.9 with description explaining both design approaches and noting that a hardware implementation may choose either. **(Superseded by cross-block consistency fix):** Signal has been **removed** from Section 3.9. Approach (a) (IEW-internal tracking) is now the **required** approach, consistent with the Scoreboard block spec §3.7 which states the pinned-writes counter is not part of the Scoreboard interface. Both block specs now consistently use approach (a). The interface definition file `wb_scoreboard_ifc.py` should also be updated to remove `wb_sb_set_pinned_writes_remaining`. |
 | **DS-9.5/GLM-9.5**: `fu_squash_valid`/`fu_squash_seqnum` not in interface definition file `iq_fu_pool_ifc.py:IQFUPoolReq`. Block spec Section 3.7 defines these signals. | **Validated.** The Python interface definition file does not include these signals. The block spec correctly defines them. This is an interface definition file inconsistency. | No spec change needed. The interface definition file should be updated to add `fu_squash_valid` and `fu_squash_seqnum`. |
 | **DS-9.6/GLM-9.6**: Dispatch `setCanCommit()` signal path ambiguity — does IEW drive `rob_insert_set_can_commit` directly or communicate back to Rename? | **Validated.** The previous spec wording implied IEW must signal Rename or the ROB. However, since Rename processes the instruction before IEW and already has the instruction type information (isAtomic, isStoreConditional, isBarrier, isNop, isNonSpeculative), Rename can set `rob_insert_set_can_commit` during ROB insertion without any additional signal from IEW. No IEW→Rename or IEW→ROB signal is required. | Updated the **Signal path for dispatch-time `setCanCommit()`** note in Section 2.1 to explicitly state that no additional IEW→Rename or IEW→ROB signal is required, and explain why Rename already has the information. |
 | **DS-9.7/GLM-9.7**: `sortInsts()` precondition not documented — `insts[tid]` queues must be empty at start of cycle. | **Validated.** The debug-only assertion at [iew.cc:784-787](file:///home/cp/gem5/src/cpu/o3/iew.cc#L784-L787) requires `insts[tid].empty()`. This precondition is guaranteed by the dispatch logic (every cycle, either `dispatchInsts()` or `emptyRenameInsts()` drains the queues). | Added **`sortInsts()` precondition** note to Section 3.1 documenting the empty-queue requirement and its guarantee mechanism. |

@@ -1059,25 +1059,25 @@ Source: [free_list.hh:L83](file:///home/cp/gem5/src/cpu/o3/free_list.hh#L83) (`S
 ##### Rename → Scoreboard (set busy)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_unset_req_valid` | 1 | Mark register as busy (not ready) |
-| `sb_unset_phys_reg` | PhysRegIdWidth | Physical register to unset |
+| `sb_unset_req_valid` | `MaxRenameWidth × MaxDestRegs` | Mark register as busy (not ready) per slot |
+| `sb_unset_phys_reg` | `MaxRenameWidth × MaxDestRegs × PhysRegIdWidth` | Physical register to unset per slot |
 
 ##### Rename → Scoreboard (query readiness)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_rename_query_valid` | 1 | Query register readiness at rename time (for source operand check) |
-| `sb_rename_query_phys_reg` | PhysRegIdWidth | Physical register to check |
+| `sb_rename_query_valid` | `MaxRenameWidth × MaxSrcRegs` | Query register readiness at rename time (for source operand check) |
+| `sb_rename_query_phys_reg` | `MaxRenameWidth × MaxSrcRegs × PhysRegIdWidth` | Physical register to check |
 
 ##### Scoreboard → Rename (readiness response)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_rename_query_ready` | 1 | Register is ready (maps to `scoreboard->getReg()` return value) |
+| `sb_rename_query_ready` | `MaxRenameWidth × MaxSrcRegs` | Register is ready (maps to `scoreboard->getReg()` return value) per query slot |
 
 ##### Rename → Scoreboard (squash recovery set ready)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sq_sb_set_req_valid` | 1 | Request to mark register as ready (squash recovery: Rename calls `scoreboard->setReg()` to restore prev phys reg readiness at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)). Vectorized to `SquashWidth × MaxDestRegs` slots in the block-level spec (see Rename block spec Section 3.5.4, Scoreboard block spec Section 3.4). |
-| `sq_sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), not `prevPhysReg`. |
+| `sq_sb_set_req_valid` | `SquashWidth × MaxDestRegs` | Request to mark register as ready (squash recovery: Rename calls `scoreboard->setReg()` to restore prev phys reg readiness at [rename.cc:976](file:///home/cp/gem5/src/cpu/o3/rename.cc#L976)). **HW requirement:** Must be filtered to assert only for non-serializing fixed-mapping registers (`!isAlwaysReady() && !isRenameable()`). See Scoreboard block spec Section 3.4. |
+| `sq_sb_set_phys_reg` | `SquashWidth × MaxDestRegs × PhysRegIdWidth` | Physical register to set ready — this is the squashed instruction's **`newPhysReg`** (the speculative mapping being rolled back), not `prevPhysReg`. |
 
 ###### gem5 Function Call Mapping
 
@@ -1092,6 +1092,11 @@ Source: [scoreboard.hh:L112](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L112)
 **`scoreboard->getReg(phys_reg)` → returns `bool`**
 
 Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L95-L97). Called by Rename (source readiness check) and IQ (operand readiness check). `getReg()` short-circuits for `isAlwaysReady()` registers (check at line 97), always returning `true` — see Section 2.12.
+
+##### CPU Control → Scoreboard (reset)
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sb_reset_valid` | 1 | Pulse-signaled reset. When asserted, all Scoreboard entries are set to ready on the next clock edge. Required for hardware implementations that support runtime reset or power-up initialization. The pipeline must be fully drained before asserting this signal. See Scoreboard block spec Section 2.7 for the reset protocol. |
 
 ---
 
@@ -1359,13 +1364,15 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 ##### IQ → Scoreboard (query at dispatch)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_query_valid` | 1 | Query register readiness (one-time at dispatch) |
-| `sb_query_phys_reg` | PhysRegIdWidth | Physical register to check |
+| `sb_query_valid` | `MaxDispatchWidth × MaxSrcRegs` | Query register readiness (one-time at dispatch) |
+| `sb_query_phys_reg` | `MaxDispatchWidth × MaxSrcRegs × PhysRegIdWidth` | Physical register to check |
 
 ##### Scoreboard → IQ (response)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `sb_query_ready` | 1 | Register is ready (available for reading) |
+| `sb_query_ready` | `MaxDispatchWidth × MaxSrcRegs` | Register is ready (available for reading) per query slot |
+
+> **Width note — scalar vs. vectorized:** The IQ block spec defines `sb_query_*` signals as scalar (one query at a time), matching the sequential `addToDependents()` usage pattern. This top-level spec uses vectorized widths (`MaxDispatchWidth × MaxSrcRegs`) representing the full physical bundle. The two conventions are compatible — scalar describes per-slot semantics, vectorized describes the full interface. For configurations with `MaxRenameWidth ≥ 8`, Rename-initiated propagation (forwarding ready bits from Rename) eliminates this interface entirely. See Scoreboard block spec Section 2.6 and IQ block spec Section 3.3 for the full analysis.
 
 ---
 
@@ -1393,6 +1400,7 @@ This section is the authoritative top-level reference for the FUPool interface. 
 | `fu_alloc_busy` | 1 | Combinational | FU exists but all are busy (gem5: `NoFreeFU = -1` at [fu_pool.hh:163](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L163)) |
 | `fu_op_latency` | LatencyWidth | Combinational | Operation latency for allocated FU (`maxOpLatencies[opClass]`, pool-level maximum). Valid when allocation succeeds. |
 | `fu_alloc_fu_pipelined` | 1 | Combinational | Per-FU pipelined flag for the allocated FU (`capabilityMatrix[fu_idx][opClass].pipelined`). Valid when allocation succeeds. The IQ uses this flag to determine whether to free the FU at issue time (pipelined) or at completion time (non-pipelined). This is a per-FU flag, not the pool-level `pipelined[opClass]` summary, allowing correct treatment of pipelined FUs in mixed pools. See FUPool block spec Sections 2.4 and 2.8. |
+| `fu_actual_latency` | LatencyWidth | Combinational | Per-FU, per-opClass operation latency for the allocated FU (`capabilityMatrix[fu_idx][opClass].opLatency`). This is the actual latency used by the FUPool's internal completion counter, which may be shorter than the pool-level `fu_op_latency`. The IQ can use this for tighter wakeup scheduling. Valid when allocation succeeds. See FUPool block spec Sections 3.2 and 7.12. |
 | `fu_complete_valid` | 1 | Combinational (same cycle as counter→0) | FU operation completed (latency counter reached 0) |
 | `fu_complete_fu_idx` | FUIdxWidth | Combinational | Index of completed FU |
 | `fu_complete_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of completed instruction (sourced from `completionSeqNum[fu_idx]` loaded at allocation) |
@@ -1671,10 +1679,11 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 > several micro-ops). The `getNumPinnedWritesToComplete()` counter tracks how
 > many remaining writeback events are pending for the instruction; the Scoreboard
 > is only updated when the **last** pinned write completes. A hardware
-> implementation must replicate this gating: the `sb_set_req_valid` signal should
-> only be asserted when the instruction's pinned-write counter reaches zero. This
-> may require an additional `sb_set_pinned_count` signal or a local counter per
-> instruction in the writeback logic.
+> implementation must replicate this gating: the `wb_sb_set_req_valid` signal
+> should only be asserted when the instruction's pinned-write counter reaches
+> zero. The pinned-writes counter is tracked **IEW-internally** — the Scoreboard
+> only receives the gated `wb_sb_set_req_valid` signal. See IEW block spec
+> Section 3.9 and Scoreboard block spec Section 3.7 for the full specification.
 >
 > **Note on pinned-writes two-step flow and timing dependency:** The pinned-write
 > counter is decremented in `InstructionQueue::wakeDependents()`
@@ -1727,10 +1736,12 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `wb_sb_set_req_valid` | 1 | Mark register as ready (assert only when `pinnedWritesToComplete == 0`, gated by the IEW writeback logic — see Scoreboard block spec Section 2.4 for the gating flow) |
-| `wb_sb_set_phys_reg` | PhysRegIdWidth | Physical register to set ready |
+| `wb_sb_set_req_valid` | `wbWidth × MaxDestRegs` | Mark register as ready per slot (assert only when `pinnedWritesToComplete == 0`, gated by the IEW writeback logic — see Scoreboard block spec Section 2.4 for the gating flow) |
+| `wb_sb_set_phys_reg` | `wbWidth × MaxDestRegs × PhysRegIdWidth` | Physical register to set ready per slot |
 
-> **Note on `wb_sb_set_pinned_writes_remaining`:** The pinned-writes remaining counter is **not** part of the Scoreboard interface. It is internal to the IEW writeback logic. The Scoreboard only receives the gated `wb_sb_set_req_valid` signal — the counter width and decrement logic are defined in the IEW block spec (Section 3.9). See the Scoreboard block spec (Section 3.7) for the rationale.
+> **Width note — scalar vs. vectorized:** The IEW block spec previously used scalar widths (width 1 / `PhysRegIdWidth`) and has been updated to vectorized widths (`wbWidth × MaxDestRegs` / `wbWidth × MaxDestRegs × PhysRegIdWidth`) to match this top-level spec and the physical interface where all destination registers of all writeback instructions are presented simultaneously.
+>
+> **Note on pinned-writes tracking approach:** The pinned-writes counter is tracked **IEW-internally** (approach (a)) — the check `pinnedWritesToComplete == 0` is performed before asserting `wb_sb_set_req_valid`, matching gem5 C++ behavior at [iew.cc:1416](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1416). This is the **required** approach per the Scoreboard block spec §3.7. Approach (b) (passing a `wb_sb_set_pinned_writes_remaining` signal to the Scoreboard for internal tracking) is **not recommended** — it adds per-register counter state to the Scoreboard, increasing area and complexity. All block specs now consistently use approach (a). See Scoreboard block spec Section 3.7 and IEW block spec Section 3.9 for the full specification.
 
 ---
 
@@ -3623,6 +3634,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | Fetch | BAC | `bac_resteer` | `bacResteer()` — Fetch-initiated redirect (decoupled mode); defined in BAC block spec Section 3.6, top-level spec Section 3.3.22a | Bidirectional |
 | Rename | RenameMap | `rmap_checkpoint` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
 | IQ | Scoreboard | `iq_to_scoreboard` | IQ dispatch-time readiness query (Section 3.3.6) | Bidirectional |
+| CPU Control | Scoreboard | `cpu_to_scoreboard_reset` | `sb_reset_valid` — Scoreboard reset for runtime reset or power-up initialization (Section 3.3.3) | Forward |
 | Commit | ROB | `commit_to_rob` + `rob_to_commit` | `rob->readHeadInst/retireHead/squash()` | Bidirectional |
 | Commit | RenameMap | `commit_to_rmap` + `rmap_to_commit` | `renameMap->setEntry()` (commit update) | Bidirectional |
 | Commit | FreeList | `commit_to_freelist` | `freeList->addReg()` (in gem5, called by Rename's `removeFromHistory()`; in this spec, called directly by Commit — see Section 3.3.14) | Forward |
