@@ -531,19 +531,19 @@ The interface is organized into four distinct groups: **Prediction** (BAC→BPU 
 > **Recommendation for decoupled mode:** In decoupled mode, BAC performs a standalone BTB lookup (Section 3.2) before triggering prediction. The `bpu_predict_is_branch` signal is therefore redundant — BAC already knows the BTB hit status from the standalone lookup. Hardware implementations targeting decoupled mode should remove `bpu_predict_is_branch` from the prediction response bundle and rely exclusively on the standalone BTB lookup channel for branch detection. The `bpu_predict_resp_branch_type` signal may still be retained if the prediction path produces a refined type (e.g., from the conditional predictor), but in most implementations the BTB-provided type is sufficient and this signal is also redundant.
 | `bpu_placeholder_resp_hist` | HistPtrWidth | No | Placeholder | History index returned by `branchPlaceholder()`. See Section 3.4 for full signal definition. | `branchPlaceholder()` output `bp_history` |
 
-> **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the three specification documents:
+> **Signal width naming — `HistWidth` vs `HistPtrWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the specification documents:
 >
 > | Term | Document | Description |
 > |------|----------|-------------|
-> | `HistWidth` | Top-level spec (Sections 3.1.1, 3.3.21) | Generic width of the BPU history encoding. No assumption about internal encoding. |
-> | `HistPtrWidth` | Block spec (this document) | Concrete width under the anchor/index encoding: `log2(MaxBPUHistoryDepth + 1)` bits. |
-> | `BPUHistIdxWidth` | BAC_Block_Spec.md | Same as `HistPtrWidth`. Deprecated in favor of `HistPtrWidth`. |
+> | `HistWidth` | Historical (top-level spec Sections 3.1.1, 3.3.21) | Generic width of the BPU history encoding. Deprecated — all specs now use `HistPtrWidth`. |
+> | `HistPtrWidth` | All specs (top-level, BPU block, BAC block, FTQ block) | Concrete width under the anchor/index encoding: `log2(MaxBPUHistoryDepth + 1)` bits. Canonical name. |
+> | `BPUHistIdxWidth` | BAC_Block_Spec.md (historical) | Same as `HistPtrWidth`. Deprecated in favor of `HistPtrWidth`. |
 >
-> Relationship: `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1) ≤ HistWidth`. The anchor/index encoding produces the minimal `HistWidth`.
+> Relationship: `HistPtrWidth = BPUHistIdxWidth = log2(MaxBPUHistoryDepth + 1)`. The anchor/index encoding produces the minimal width.
 >
-> **Signal name consistency:** The signals `ftq_bpred_hist` (top-level spec Section 3.1.1), `bpu_predict_hist` (top-level spec Section 3.3.21), and `bpu_predict_hist` (block spec Section 3.1.2) all carry the same logical value — a history anchor/index. The signal name `_hist` is retained from the top-level spec for consistency; the block spec simply documents its width as `HistPtrWidth` rather than the generic `HistWidth`.
+> **Signal name consistency:** The signals `ftq_bpred_hist` (top-level spec Section 3.1.1), `bpu_predict_hist` (top-level spec Section 3.3.21), and `bpu_predict_hist` (block spec Section 3.1.2) all carry the same logical value — a history anchor/index. The signal name `_hist` is retained from the top-level spec for consistency; the block spec simply documents its width as `HistPtrWidth`.
 >
-> **Canonical naming recommendation:** To reduce cross-spec confusion, `HistPtrWidth` is adopted as the canonical name across all specs (top-level, BPU block, BAC block), replacing `HistWidth` and `BPUHistIdxWidth`. Similarly, `bpu_predict_seqnum` is adopted over `bpu_predict_ftnum` since it matches the C++ `predict()` parameter and is more descriptive of the signal's purpose. `bpu_squash_target` is adopted over `bpu_squash_pc` since it carries the corrected target, not the squashed branch's own PC. `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` are adopted over the undifferentiated `bpu_predict_branch_type` to avoid request/response naming collision. All naming alignments have been applied to the top-level and BAC specs.
+> **Canonical naming:** To reduce cross-spec confusion, `HistPtrWidth` is adopted as the canonical name across all specs (top-level, BPU block, BAC block, FTQ block). All naming alignments have been applied.
 
 ### 3.2 BTB Lookup Signals
 
@@ -956,6 +956,7 @@ The following updates have been applied to align the top-level and BAC specs wit
 | 13 | BAC_Block_Spec.md, squash interface | Rename `bpu_squash_corr_target` to `bpu_squash_target` | Canonical naming: signal carries corrected target, not squashed branch's PC | **Applied** ✅ |
 | 14 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_ftnum` to `bpu_predict_seqnum` | Matches C++ `predict()` parameter; more descriptive of signal's purpose | **Applied** ✅ |
 | 15 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` | Align with top-level spec request/response naming convention | **Applied** ✅ |
+| 16 | FTQ_Block_Spec.md, all sections | Rename `HistWidth` to `HistPtrWidth` throughout active spec content | Canonical naming consistency across all specs; FTQ was the last holdout using `HistWidth` for the checkpoint index width | **Applied** ✅ |
 
 ### 3.10 Critical vs Non-Critical Path Summary
 

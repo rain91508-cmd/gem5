@@ -34,7 +34,6 @@ class O3Params:
     DataWidth = 64
     SizeWidth = 4
     FlagsWidth = 8
-    HistWidth = 64
     HistPtrWidth = 8
     SquashWidth = 8
     MaxPinnedWrites = 4
@@ -99,7 +98,6 @@ class O3Params:
     DefaultIPredType = "simple"  # "simple" or None
     IndirectTargetCacheEntries = 64
     IndirectGHRWidth = 12
-    IndirectPathHistWidth = 16
     IndirectTagBits = 8
     IndirectAssoc = 4  # Ways per set in target cache
 
