@@ -6,7 +6,7 @@ Orchestrates BTB, RAS, conditional predictor, and indirect predictor
 sub-components to provide a unified branch prediction interface.
 """
 
-import math
+from enum import IntEnum
 import os
 import sys
 
@@ -68,20 +68,22 @@ from .ras_cl import RASCL
 from .tage_cl import TAGECL
 
 # BranchType enum
-NoBranch = 0
-Return = 1
-CallDirect = 2
-CallIndirect = 3
-DirectCond = 4
-DirectUncond = 5
-IndirectCond = 6
-IndirectUncond = 7
+class BranchType(IntEnum):
+    NoBranch = 0
+    Return = 1
+    CallDirect = 2
+    CallIndirect = 3
+    DirectCond = 4
+    DirectUncond = 5
+    IndirectCond = 6
+    IndirectUncond = 7
 
 # TargetProvider enum
-NoTarget = 0
-BTB = 1
-RAS = 2
-Indirect = 3
+class TargetProvider(IntEnum):
+    NoTarget = 0
+    BTB = 1
+    RAS = 2
+    Indirect = 3
 
 
 def _make_hist_entry():
@@ -91,14 +93,14 @@ def _make_hist_entry():
         "seqnum": 0,
         "tid": 0,
         "pc": 0,
-        "type": NoBranch,
+        "type": BranchType.NoBranch,
         "call": False,
         "uncond": False,
         "predTaken": False,
         "actuallyTaken": False,
         "condPred": False,
         "btbHit": False,
-        "targetProvider": NoTarget,
+        "targetProvider": TargetProvider.NoTarget,
         "mispredict": False,
         "target": 0,
         "instSize": 4,
@@ -168,6 +170,11 @@ class BPredUnitCL(Component):
         s.max_hist_depth = max_hist_depth
         s.inst_shift = 2  # RISC-V
 
+        if max_hist_depth & (max_hist_depth - 1) != 0:
+            raise ValueError(
+                f"max_hist_depth must be power of 2 for modulo indexing, got {max_hist_depth}"
+            )
+
         # --- Sub-components ---
         s.btb = BTBCL(
             num_entries=btb_entries,
@@ -232,6 +239,7 @@ class BPredUnitCL(Component):
         s._pending_squash_history = []
 
         # --- Performance counters ---
+        # Performance counters: written but not yet exposed via interface. TODO: add read interface.
         s.perf_branches = 0
         s.perf_mispredicts = 0
         s._pending_perf_branches = 0  # buffered for @update_ff
@@ -264,6 +272,7 @@ class BPredUnitCL(Component):
 
     def _hist_alloc(s, tid):
         """Allocate a history entry at global tail. Returns index or -1 if full."""
+        # tid: reserved for per-thread history allocation (not yet implemented)
         if s.hist_count >= s.max_hist_depth:
             return -1
         idx = s.hist_tail
@@ -273,6 +282,7 @@ class BPredUnitCL(Component):
 
     def _hist_release_head(s, tid):
         """Release the oldest history entry (commit side)."""
+        # tid: reserved for per-thread history (not yet implemented)
         if s.hist_count == 0:
             return
         s.hist_buf[s.hist_head] = _make_hist_entry()
@@ -281,6 +291,7 @@ class BPredUnitCL(Component):
 
     def _hist_release_tail(s, tid):
         """Release the newest history entry (squash side)."""
+        # tid: reserved for per-thread history (not yet implemented)
         if s.hist_count == 0:
             return
         s.hist_tail = (s.hist_tail - 1) % s.max_hist_depth
@@ -418,7 +429,7 @@ class BPredUnitCL(Component):
         # Determine prediction
         pred_taken = False
         target = pc + 4  # fallthrough
-        target_provider = NoTarget
+        target_provider = TargetProvider.NoTarget
         ras_hist_idx = -1
         ind_hist_idx = -1
 
@@ -432,7 +443,7 @@ class BPredUnitCL(Component):
             # Default target from BTB
             if btb_hit:
                 target = btb_target
-                target_provider = BTB
+                target_provider = TargetProvider.BTB
 
             # Step 4: RAS operations
             if pred_taken and is_call:
@@ -458,7 +469,7 @@ class BPredUnitCL(Component):
                 ras_hist_idx = pop_resp.ras_pop_hist_idx
                 if not pop_resp.ras_pop_empty:
                     target = pop_resp.ras_pop_target
-                    target_provider = RAS
+                    target_provider = TargetProvider.RAS
 
             # Step 4c: Indirect predictor lookup
             if (
@@ -478,10 +489,10 @@ class BPredUnitCL(Component):
                 ind_hist_idx = ipred_resp.iPred_lookup_hist_idx
                 if ipred_resp.iPred_lookup_hit:
                     target = ipred_resp.iPred_lookup_target
-                    target_provider = Indirect
+                    target_provider = TargetProvider.Indirect
 
             # Step 6: No target forces not-taken
-            if target_provider == NoTarget:
+            if target_provider == TargetProvider.NoTarget:
                 pred_taken = False
                 target = pc + 4
 
@@ -520,7 +531,7 @@ class BPredUnitCL(Component):
                 "seqnum": seqnum,
                 "tid": tid,
                 "pc": pc,
-                "type": branch_type if branch_detected else NoBranch,
+                "type": branch_type if branch_detected else BranchType.NoBranch,
                 "call": is_call,
                 "uncond": is_uncond,
                 "predTaken": pred_taken,
@@ -646,6 +657,7 @@ class BPredUnitCL(Component):
 
     def _buffer_drain_complete(s, req):
         """Return True when all history buffers and checkpoint SRAMs are empty."""
+        # req intentionally unused: drain_complete is a signal-only interface
         # Check BPU history buffer (global)
         if s.hist_count != 0:
             return False
@@ -678,6 +690,11 @@ class BPredUnitCL(Component):
         For 2-cycle pipeline mode, this also advances the pipeline
         registers (Stage 1 → Stage 2).
         """
+        # Priority order for same-cycle operations:
+        # 1. squash — bulk squash from tail (highest priority, removes speculative entries)
+        # 2. update — commit from head
+        # 3. insert — allocate new entry (lowest priority)
+        # Rationale: squash must take effect before update to prevent committing squashed entries.
         # Advance 2-cycle pipeline if occupied
         if (
             s.bpu_latency == 2
@@ -754,6 +771,8 @@ class BPredUnitCL(Component):
         tid = req.bpu_update_tid
         done_seqnum = req.bpu_update_done_seqnum
 
+        # Walk head→tail (oldest→newest) because commit processes in-order
+        # Parallel scan: OK for small N (max_hist_depth typically <= 64)
         for _ in range(s.max_hist_depth):
             if s.hist_count == 0:
                 break
@@ -803,13 +822,13 @@ class BPredUnitCL(Component):
             # !requiresBTBHit, and for indirects when ipred is available
             if entry["actuallyTaken"] and not s.updateBTBAtSquash:
                 skip_btb_update = False
-                if not s.requiresBTBHit and entry["type"] == Return:
+                if not s.requiresBTBHit and entry["type"] == BranchType.Return:
                     skip_btb_update = True
                 if (
                     not s.requiresBTBHit
                     and s.ipred is not None
                     and entry["type"]
-                    in (IndirectCond, IndirectUncond, CallIndirect)
+                    in (BranchType.IndirectCond, BranchType.IndirectUncond, BranchType.CallIndirect)
                 ):
                     skip_btb_update = True
 
@@ -822,10 +841,10 @@ class BPredUnitCL(Component):
                             btb_update_target=entry["target"],
                             btb_update_type=entry["type"],
                             btb_update_is_call=entry["call"],
-                            btb_update_is_return=(entry["type"] == Return),
+                            btb_update_is_return=(entry["type"] == BranchType.Return),
                             btb_update_is_indirect=(
                                 entry["type"]
-                                in (IndirectCond, IndirectUncond, CallIndirect)
+                                in (BranchType.IndirectCond, BranchType.IndirectUncond, BranchType.CallIndirect)
                             ),
                             btb_update_is_uncond=entry["uncond"],
                             btb_update_inst_size=entry["instSize"],
@@ -861,14 +880,14 @@ class BPredUnitCL(Component):
                     "seqnum": 0,
                     "tid": tid,
                     "pc": 0,
-                    "type": NoBranch,
+                    "type": BranchType.NoBranch,
                     "call": False,
                     "uncond": False,
                     "predTaken": False,
                     "actuallyTaken": False,
                     "condPred": False,
                     "btbHit": False,
-                    "targetProvider": NoTarget,
+                    "targetProvider": TargetProvider.NoTarget,
                     "mispredict": False,
                     "target": 0,
                     "instSize": 4,
@@ -951,7 +970,8 @@ class BPredUnitCL(Component):
         squash_seqnum = req.bpu_squash_seqnum
         squash_type = req.bpu_squash_type
 
-        # Walk from tail backward, removing entries with seqnum > squash_seqnum
+        # Walk tail→head (youngest→oldest) because squash must remove the most recent speculative entries first
+        # Parallel scan: OK for small N (max_hist_depth typically <= 64)
         for _ in range(s.max_hist_depth):
             if s.hist_count == 0:
                 break
@@ -997,6 +1017,7 @@ class BPredUnitCL(Component):
         # Corrective squash: correct the mispredicted branch
         if squash_type == 1:
             # Find the entry at squash_seqnum
+            # Parallel scan: OK for small N (hist_count typically <= 64)
             idx = s.hist_head
             for _ in range(s.hist_count):
                 entry = s.hist_buf[idx]
@@ -1048,13 +1069,13 @@ class BPredUnitCL(Component):
                                 btb_update_target=req.bpu_squash_target,
                                 btb_update_type=entry["type"],
                                 btb_update_is_call=entry["call"],
-                                btb_update_is_return=(entry["type"] == Return),
+                                btb_update_is_return=(entry["type"] == BranchType.Return),
                                 btb_update_is_indirect=(
                                     entry["type"]
                                     in (
-                                        IndirectCond,
-                                        IndirectUncond,
-                                        CallIndirect,
+                                        BranchType.IndirectCond,
+                                        BranchType.IndirectUncond,
+                                        BranchType.CallIndirect,
                                     )
                                 ),
                                 btb_update_is_uncond=entry["uncond"],
@@ -1086,7 +1107,7 @@ class BPredUnitCL(Component):
                         ras_push_return_addr=entry["pc"] + 4,
                     )
                 )
-            elif entry["type"] == Return:
+            elif entry["type"] == BranchType.Return:
                 s.ras.pop_req(
                     RASPopReq(
                         ras_pop_valid=True,

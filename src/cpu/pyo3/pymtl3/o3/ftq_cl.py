@@ -22,18 +22,18 @@ class FTQEntry:
     """
 
     __slots__ = [
-        "seqnum",
-        "tid",
-        "start_pc",
-        "end_pc",
-        "pred_target",
-        "is_branch",
-        "branch_taken",
-        "bpred_hist",
-        "branch_type",
-        "valid",
-        "actually_taken",
-        "bpu_history_valid",
+        "seqnum",              # FTSeqNumWidth=16
+        "tid",                 # ThreadIdWidth (log2(MaxThreads))
+        "start_pc",            # AddrWidth=64
+        "end_pc",              # AddrWidth=64
+        "pred_target",         # AddrWidth=64
+        "is_branch",           # 1 bit
+        "branch_taken",        # 1 bit
+        "bpred_hist",          # HistPtrWidth=8
+        "branch_type",         # BranchTypeWidth=3
+        "valid",               # 1 bit
+        "actually_taken",      # 1 bit
+        "bpu_history_valid",   # 1 bit
     ]
 
     def __init__(self):
@@ -59,6 +59,28 @@ class FTQCL(Component):
     - Per-thread status tracking (Valid, Invalid, Locked)
     - Squash/lock/invalidate/reset operations
 
+    Interface contract:
+    - insert(tid, req) -> bool: BAC pushes fetch targets; fails if full or
+      thread status is INVALID.
+    - dequeue(tid) -> FTQEntry|None: Fetch pulls head entry for tid.
+    - peek_head(tid) -> FTQEntry|None: Non-consuming read of head entry.
+    - squash(tid): Invalidate all entries for tid, compact, set VALID.
+    - lock(tid) / unlock(tid): Halt/resume BAC for complex instructions.
+    - invalidate(tid): Set INVALID; prevents dequeue but keeps entries.
+    - reset_state(tid): Clear entries for tid, compact, unlock, set VALID.
+    - is_full(tid) -> bool: Back-pressure signal (global, tid unused).
+    - is_empty(tid) -> bool: True if no valid entries for tid.
+    - find_entry_by_seqnum(seqnum, tid) -> (idx, entry): For preDecode.
+    - for_all_backward(tid, func): Iterate tail-to-head for BPU rollback.
+
+    State invariants:
+    - 0 <= _head, _tail < _ftq_entries
+    - _count == number of valid entries in the circular buffer
+    - After any mutating operation, entries are compacted so that all valid
+      entries are contiguous from _head to _head+_count-1 (mod _ftq_entries).
+    - _ftq_status[tid] in {VALID, INVALID, LOCKED} for all tid
+    - ftq_entries is a power of 2 (required for modulo indexing)
+
     Spec reference: Section 3.5 BAC <-> FTQ Control.
     """
 
@@ -70,6 +92,11 @@ class FTQCL(Component):
     def construct(s, ftq_entries=P.FTQEntries, max_threads=P.MaxThreads):
         s._ftq_entries = ftq_entries
         s._max_threads = max_threads
+
+        if ftq_entries & (ftq_entries - 1) != 0:
+            raise ValueError(
+                f"ftq_entries must be a power of 2 for modulo indexing, got {ftq_entries}"
+            )
 
         # --- Circular buffer storage ---
         s._entries = [FTQEntry() for _ in range(ftq_entries)]
@@ -99,11 +126,16 @@ class FTQCL(Component):
         def _compact():
             """Remove invalid (gap) entries and re-pack the circular buffer.
 
+            WHY: The Fetch stage consumes entries sequentially from head.
+            Gaps from squashed entries would require Fetch to scan/skip,
+            so we compact to maintain sequential access from head.
+
             After clearing entries for a specific tid, the circular buffer
             may have gaps (invalid entries between valid ones).  This helper
             collects all remaining valid entries, writes them back starting
             at index 0, and updates head/tail/count accordingly.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             valid = []
             if s._count > 0:
                 idx = s._head
@@ -165,6 +197,7 @@ class FTQCL(Component):
 
             Returns the FTQEntry, or None if no entry for this tid.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             if s._count == 0:
                 return None
             # Scan from head for first entry matching tid
@@ -188,6 +221,7 @@ class FTQCL(Component):
 
             Returns the FTQEntry, or None if no entry for this tid.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             if s._count == 0:
                 return None
             idx = s._head
@@ -207,6 +241,7 @@ class FTQCL(Component):
             Clears entries for the specified tid only, then compacts.
             Sets ftq_status[tid] = Valid.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             for entry in s._entries:
                 if entry.valid and entry.tid == tid:
                     entry.valid = False
@@ -252,6 +287,7 @@ class FTQCL(Component):
             Clears entries for the specified tid only, then compacts.
             Unlocks and sets Valid status.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             for entry in s._entries:
                 if entry.valid and entry.tid == tid:
                     entry.valid = False
@@ -265,6 +301,7 @@ class FTQCL(Component):
 
             Spec reference: Section 3.5 ftq_is_full.
             """
+            # tid unused: FTQ fullness is global across all threads
             return s._count >= s._ftq_entries
 
         s.is_full = is_full
@@ -292,6 +329,7 @@ class FTQCL(Component):
 
             Spec reference: Section 3.5 ftq_is_empty.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             if s._count == 0:
                 return True
             idx = s._head
@@ -331,6 +369,7 @@ class FTQCL(Component):
             matching a pre-decoded branch.
             Returns (index, entry) or (None, None).
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             for i in range(s._ftq_entries):
                 entry = s._entries[i]
                 if entry.valid and entry.seqnum == seqnum and entry.tid == tid:
@@ -345,6 +384,7 @@ class FTQCL(Component):
             Spec reference: Section 2.7.1 squashBpuHistories() iterates
             in reverse order (tail-to-head) to revert BPU histories.
             """
+            # Parallel scan: OK for small FTQ (N<=64 entries)
             if s._count == 0:
                 return
             # Walk from tail-1 to head (reverse order)
@@ -383,6 +423,17 @@ class FTQCL(Component):
                 # Reset all state
                 for entry in s._entries:
                     entry.valid = False
+                    entry.seqnum = 0
+                    entry.tid = 0
+                    entry.start_pc = 0
+                    entry.end_pc = 0
+                    entry.pred_target = 0
+                    entry.is_branch = False
+                    entry.branch_taken = False
+                    entry.bpred_hist = 0
+                    entry.branch_type = 0
+                    entry.actually_taken = False
+                    entry.bpu_history_valid = False
                 s._head = 0
                 s._tail = 0
                 s._count = 0

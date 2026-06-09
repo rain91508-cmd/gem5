@@ -80,9 +80,20 @@ class _CheckpointSRAM:
             raise ValueError(
                 f"_CheckpointSRAM depth must be a power of 2, got {depth}"
             )
-        self.depth = depth
-        self.entry_factory = entry_factory
+        self.depth = depth          # constant — total capacity (power of 2)
+        self.entry_factory = entry_factory  # constant — factory for default entries
         self.entries = [entry_factory() for _ in range(depth)]
+        self.head = 0    # Bits( log2(depth) ), index of oldest valid entry
+        self.tail = 0    # Bits( log2(depth) ), index of next free slot
+        self.count = 0   # Bits( log2(depth)+1 ), number of valid entries [0, depth]
+
+    def reset(self):
+        """Restore all state to initial values.
+
+        Resets entries to factory defaults, and head/tail/count to zero.
+        Must be called from @update_ff.
+        """
+        self.entries = [self.entry_factory() for _ in range(self.depth)]
         self.head = 0
         self.tail = 0
         self.count = 0
@@ -156,9 +167,12 @@ class _CheckpointSRAM:
         # Iterate from hist_idx to tail (oldest→youngest within the
         # invalidated span).  Order matters so we don't miss entries when
         # head < hist_idx (cross-wrap case).
+        # We must iterate and clear valid flags rather than simply moving
+        # tail, because invalidate_entry()'s head-advancement logic relies
+        # on valid flags being cleared to correctly skip over dead entries.
         invalidated = 0
         idx = hist_idx
-        # Bounded loop: max distance from hist_idx to tail is depth entries.
+        # Parallel scan: OK for small N (depth=64)
         for _ in range(self.depth):
             if idx == self.tail:
                 break
@@ -181,6 +195,7 @@ class _CheckpointSRAM:
         self.count -= 1
         # Advance head past invalidated entries (bounded loop).
         # When count reaches 0, reset head to match tail (empty-state invariant).
+        # Parallel scan: OK for small N (depth=64)
         for _ in range(self.depth):
             if self.count == 0:
                 self.head = self.tail

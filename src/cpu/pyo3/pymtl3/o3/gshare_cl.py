@@ -43,6 +43,17 @@ class GshareCL(Component):
         Number of hardware threads.
     hist_depth : int
         Depth of the checkpoint SRAM.
+
+    Interface Contract
+    ------------------
+    - lookup_req: rdy when checkpoint SRAM is not full
+    - update_hist_req / train_req / squash_req: always rdy
+
+    State Invariants
+    ----------------
+    - counters[i] in [0, 3] for all i
+    - ghr[tid] always masked by _ghr_mask
+    - _pending_updates empty at cycle boundaries (after apply_update_ff)
     """
 
     def construct(
@@ -55,6 +66,8 @@ class GshareCL(Component):
     ):
         s.ghr_width = ghr_width
         s.num_counters = num_counters
+        if num_counters & (num_counters - 1) != 0:
+            raise ValueError(f"num_counters must be a power of 2, got {num_counters}")
         s.inst_shift = inst_shift
         s.num_threads = num_threads
         s.hist_depth = hist_depth
@@ -62,6 +75,7 @@ class GshareCL(Component):
         # --- Internal state ---
         s.counters = [0] * num_counters
         s.ghr = [0] * num_threads
+        # constant: GHR bitmask, never modified after construct
         s._ghr_mask = (1 << ghr_width) - 1
 
         # Checkpoint SRAM: each entry stores GHR snapshot
@@ -76,7 +90,7 @@ class GshareCL(Component):
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
             method=s._lookup_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
@@ -96,7 +110,7 @@ class GshareCL(Component):
         )
         s.placeholder_req = CalleeIfcCL(
             method=s._placeholder_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
 
@@ -141,6 +155,7 @@ class GshareCL(Component):
 
     def _placeholder_req_method(s, req):
         """Combinational placeholder: allocate checkpoint without state change."""
+        # Note: cPred_placeholder_pc and cPred_placeholder_uncond unused by gshare
         if not req.cPred_placeholder_valid:
             return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
 
@@ -187,6 +202,7 @@ class GshareCL(Component):
         at the clock edge.  In the mock environment, tests call this
         explicitly to flush pending operations.
         """
+        # Parallel scan: OK for small N (bounded by per-cycle operation count)
         for op_type, req in s._pending_updates:
             if op_type == "update_hist":
                 s._do_update_hist(req)
@@ -202,6 +218,7 @@ class GshareCL(Component):
 
     def _do_update_hist(s, req):
         """Speculative GHR update: ghr = (ghr << 1) | taken, masked to width."""
+        # Note: pc, uncond, target, idx unused by gshare; only tid and taken needed for GHR update
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
         s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
@@ -219,6 +236,7 @@ class GshareCL(Component):
           1. Train counter tables with ground-truth direction
           2. Release checkpoint from head
         """
+        # Note: cPred_train_target unused by gshare (target does not affect counter training)
         tid = req.cPred_train_tid
         hist_idx = req.cPred_train_hist_idx
 

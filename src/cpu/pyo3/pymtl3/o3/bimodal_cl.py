@@ -35,18 +35,45 @@ class BimodalCL(Component):
     Parameters
     ----------
     num_entries : int
-        Number of 2-bit saturating counters.
+        Number of 2-bit saturating counters.  Must be a power of 2.
     inst_shift : int
         Log2 of instruction size (PC >> inst_shift before indexing).
     num_threads : int
         Number of hardware threads.
     hist_depth : int
         Depth of the checkpoint SRAM.
+
+    Interface contract
+    ------------------
+    lookup_req(pc, tid)
+        Combinational read of the counter table.  Allocates a checkpoint
+        slot and returns (taken, hist_idx).  **rdy** when ``_chkpt`` is
+        not full; calling when full raises ``RuntimeError``.
+    placeholder_req(tid)
+        Allocates a checkpoint without reading the counter table.
+        **rdy** when ``_chkpt`` is not full.
+    update_hist_req(req)
+        No-op (bimodal has no GHR).  Always rdy.
+    train_req(req)
+        Buffers a training request for the next clock edge.  Always rdy.
+    squash_req(req)
+        Buffers a squash request for the next clock edge.  Always rdy.
+
+    State invariants
+    ----------------
+    - ``counters[i]`` is always in ``[0, 3]`` (2-bit saturating).
+    - ``_chkpt`` maintains FIFO order: alloc at head, release from head
+      (commit) or tail (squash).
+    - ``_pending_updates`` is empty at cycle boundaries (drained by
+      ``apply_update_ff``).
     """
 
     def construct(
         s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64
     ):
+        if num_entries & (num_entries - 1) != 0:
+            raise ValueError(f"num_entries must be a power of 2, got {num_entries}")
+
         s.num_entries = num_entries
         s.inst_shift = inst_shift
         s.num_threads = num_threads
@@ -67,7 +94,7 @@ class BimodalCL(Component):
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
             method=s._lookup_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
@@ -87,7 +114,7 @@ class BimodalCL(Component):
         )
         s.placeholder_req = CalleeIfcCL(
             method=s._placeholder_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
 
@@ -153,6 +180,7 @@ class BimodalCL(Component):
 
     def _update_hist_req_method(s, req):
         """No-op: bimodal has no GHR to update."""
+        # req intentionally unused: bimodal has no GHR
         pass
 
     def _train_req_method(s, req):
@@ -176,6 +204,7 @@ class BimodalCL(Component):
         at the clock edge.  In the mock environment, tests call this
         explicitly to flush pending operations.
         """
+        # Parallel scan: OK for small N (bounded by per-cycle operation count)
         for op_type, req in s._pending_updates:
             if op_type == "train":
                 s._do_train(req)
@@ -217,6 +246,7 @@ class BimodalCL(Component):
 
     def _do_squash(s, req):
         """Release checkpoint (no GHR to restore in bimodal)."""
+        # tid unused: bimodal has no per-thread GHR to restore
         hist_idx = req.cPred_squash_hist_idx
 
         # Release the checkpoint entry

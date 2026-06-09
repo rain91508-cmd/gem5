@@ -112,6 +112,7 @@ class StallFlags:
     fetch: bool = False
     bpu: bool = False
     drain: bool = False
+    # StallFlags: Reserved for future HW back-pressure. Not yet driven by any interface. OK to remain as constant False in CL.
 
 
 class BACCL(Component):
@@ -179,6 +180,7 @@ class BACCL(Component):
         # through CallerIfcCL/CalleeIfcCL. This is a known deviation from the CL
         # modeling checklist (Item 4). FTQ CalleeIfcCL interfaces will be added
         # in a future session when FTQ is the target block.
+        # TODO: Replace direct FTQ method calls with CallerIfcCL/CalleeIfcCL interfaces for RTL convertibility
         s.ftq = FTQCL(ftq_entries=ftq_entries, max_threads=num_threads)
 
         # --- Per-thread registered state (Section 2.8, 9.4) ---
@@ -232,6 +234,7 @@ class BACCL(Component):
         # ===================================================================
 
         # --- tick() — Section 2.1 ---
+        # Call-order contract: bac_resteer() must be called BEFORE tick() in the same cycle. bac_resteer sets Squashing status and redirects PC; tick's checkSignalsAndUpdate will then see the Squashing status (via _next_*) and transition to Running in the following cycle.
         def tick(tid, tick_req=None):
             """Per-cycle BAC tick for thread tid.
 
@@ -609,6 +612,7 @@ class BACCL(Component):
             bpu_squash_history for each entry with valid bpred_hist.
             Per Section 9.2, bulk squash (O(1)) is the target
             implementation, but this CL model uses per-entry iteration.
+            # Per-entry iteration: OK for small FTQ (N<=64), target O(1) bulk squash for RTL
             """
 
             def revert_entry(entry):
@@ -623,6 +627,7 @@ class BACCL(Component):
                     entry.bpred_hist = 0
                     entry.bpu_history_valid = False
 
+            # Reverse (tail-to-head) order is required because younger FTQ entries may reference history anchors that are supersets of older entries; reverting youngest-first prevents corrupting anchors that older entries still depend on.
             s.ftq.for_all_backward(tid, revert_entry)
 
         s._squash_bpu_histories = _squash_bpu_histories
@@ -754,6 +759,7 @@ class BACCL(Component):
             Returns True when no pending operations remain.
             """
             # Check BPU drain status
+            # TODO: Replace direct s.bpu.drain_complete_req() call with CallerIfcCL interface
             if hasattr(s.bpu, "drain_complete_req"):
                 resp = s.bpu.drain_complete_req(None)
                 if resp is not None and not resp:

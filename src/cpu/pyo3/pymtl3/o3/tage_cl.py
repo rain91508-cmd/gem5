@@ -41,9 +41,9 @@ class TAGECL(Component):
     max_hist : int
         Maximum history length (for the longest tagged table).
     base_size : int
-        Number of entries in the base (bimodal) table.
+        Number of entries in the base (bimodal) table.  Must be a power of 2.
     tagged_size : int
-        Number of entries per tagged table.
+        Number of entries per tagged table.  Must be a power of 2.
     tag_bits : int
         Width of the tag field in tagged entries.
     useful_bits : int
@@ -56,6 +56,25 @@ class TAGECL(Component):
         Depth of the checkpoint SRAM.
     speculative_hist_update : bool
         Whether to speculatively update GHR on update_hist.
+
+    Interface Contract
+    ------------------
+    - lookup_req / placeholder_req: combinational; rdy deasserted when
+      checkpoint SRAM is full (cannot allocate a new checkpoint).
+    - update_hist_req / train_req / squash_req: buffered and applied
+      at the next clock edge via apply_update_ff; always ready.
+    - Every lookup or placeholder allocation must be paired with exactly
+      one train (commit or squash) to release the checkpoint.
+
+    State Invariants
+    ----------------
+    - base_table[i] ∈ [0, 3]  (2-bit saturating counters)
+    - tagged_tables[t][i]["counter"] ∈ [0, 3]
+    - tagged_tables[t][i]["useful"] ∈ [0, 2^useful_bits - 1]
+    - ghr[tid] ∈ [0, 2^max_hist - 1]
+    - path_hist[tid] ∈ [0, 2^max_hist - 1]
+    - _chkpt entries are released in FIFO order (head for commit,
+      tail for corrective squash)
     """
 
     def construct(
@@ -82,21 +101,26 @@ class TAGECL(Component):
         s.hist_depth = hist_depth
         s.speculative_hist_update = speculative_hist_update
 
+        if base_size & (base_size - 1) != 0:
+            raise ValueError(f"base_size must be a power of 2, got {base_size}")
+        if tagged_size & (tagged_size - 1) != 0:
+            raise ValueError(f"tagged_size must be a power of 2, got {tagged_size}")
+
         # Compute geometric history lengths for tagged tables
         # Table i has history length: min_hist * (max_hist/min_hist)^(i/(num_tables-1))
         # Simplified: linearly interpolate in log-space, or just use
         # hist_len[i] = int(max_hist ** ((i + 1) / num_tables))
-        s._hist_lengths = []
+        s._hist_lengths = []  # constant: never modified after construct
         for i in range(num_tables):
             s._hist_lengths.append(int(max_hist ** ((i + 1) / num_tables)))
 
         # GHR width = max_hist
-        s._ghr_width = max_hist
-        s._ghr_mask = (1 << max_hist) - 1
+        s._ghr_width = max_hist  # constant: never modified after construct
+        s._ghr_mask = (1 << max_hist) - 1  # constant: never modified after construct
 
         # Path history width
-        s._path_hist_width = max_hist
-        s._path_hist_mask = (1 << max_hist) - 1
+        s._path_hist_width = max_hist  # constant: never modified after construct
+        s._path_hist_mask = (1 << max_hist) - 1  # constant: never modified after construct
 
         # --- Internal state ---
         # Base table: 2-bit saturating counters
@@ -132,7 +156,7 @@ class TAGECL(Component):
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
             method=s._lookup_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
@@ -152,7 +176,7 @@ class TAGECL(Component):
         )
         s.placeholder_req = CalleeIfcCL(
             method=s._placeholder_req_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
 
@@ -187,6 +211,7 @@ class TAGECL(Component):
         mask = table_size - 1
         result = 0
         remaining = hist & ((1 << hist_len) - 1)
+        # Parallel scan: OK for small N (max_hist typically <= 64)
         for _ in range(s.max_hist):
             if remaining == 0:
                 break
@@ -247,6 +272,7 @@ class TAGECL(Component):
 
     def _placeholder_req_method(s, req):
         """Combinational placeholder: allocate checkpoint without state change."""
+        # Note: cPred_placeholder_pc and cPred_placeholder_uncond unused by TAGE
         if not req.cPred_placeholder_valid:
             return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
 
@@ -270,6 +296,7 @@ class TAGECL(Component):
 
     def _update_hist_req_method(s, req):
         """Buffer a speculative GHR/path_hist update for @update_ff."""
+        # Note: cPred_update_hist_idx, target, uncond unused by TAGE update_hist
         if req.cPred_update_hist_valid:
             s._pending_updates.append(("update_hist", req))
 
@@ -295,6 +322,7 @@ class TAGECL(Component):
         explicitly to flush pending operations.
         """
         for op_type, req in s._pending_updates:
+            # Parallel scan: OK for small N (bounded by per-cycle operation count)
             if op_type == "update_hist":
                 s._do_update_hist(req)
             elif op_type == "train":
@@ -335,6 +363,7 @@ class TAGECL(Component):
           1. Train counter tables with ground-truth direction
           2. Release checkpoint from head
         """
+        # Note: cPred_train_target unused by TAGE (direction-only predictor)
         tid = req.cPred_train_tid
         pc = req.cPred_train_pc
         taken = req.cPred_train_taken
@@ -370,6 +399,7 @@ class TAGECL(Component):
                 s.base_table[base_idx] = max(counter - 1, 0)
 
             # Train tagged tables: update counter and useful bits for matching entries
+            # Order doesn't matter: all tagged tables are updated independently
             for t in range(s.num_tables):
                 idx = s._compute_tagged_index(pc, tid, t)
                 entry = s.tagged_tables[t][idx]

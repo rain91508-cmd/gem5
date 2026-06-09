@@ -1,5 +1,6 @@
 import os
 import sys
+from enum import IntEnum
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -53,6 +54,11 @@ from .per_thread_fetch_cl import (
 InvalidThreadID = -1  # Sentinel for no eligible thread (Section 2.10)
 
 
+class FetchGlobalStatus(IntEnum):
+    Inactive = 0
+    Active = 1
+
+
 # ---------------------------------------------------------------------------
 # Stall flags per thread (Section 2.9)
 # ---------------------------------------------------------------------------
@@ -98,8 +104,8 @@ class FetchCL(Component):
         s._cache_blk_size = cache_blk_size
         s._inst_size = inst_size
         s._decode_width = decode_width
-        s._max_ft_per_cycle = max_ft_per_cycle
-        s._max_taken_pred_per_cycle = max_taken_pred_per_cycle
+        s._max_ft_per_cycle = max_ft_per_cycle  # RESERVED for future fetch-width gating; not yet implemented
+        s._max_taken_pred_per_cycle = max_taken_pred_per_cycle  # RESERVED for future fetch-width gating; not yet implemented
 
         # --- Instantiate sub-components ---
         # PerThreadFetchCL: per-thread fetch state machines (Section 2.8)
@@ -130,7 +136,7 @@ class FetchCL(Component):
         # Current priority index (Section 2.10)
         s._priority_idx = 0
         # Global fetch status: Active/Inactive (Section 5.3)
-        s._global_status = "Inactive"
+        s._global_status = FetchGlobalStatus.Inactive
         # Rotating priority counter for drain (Section 2.7)
         s._drain_priority_counter = 0
         # Per-thread stall flags (Section 2.9)
@@ -278,13 +284,13 @@ class FetchCL(Component):
         # ===================================================================
 
         # Fetch -> Decode (Section 3.1.3)
-        s.fetch_to_decode = CallerIfcCL(Type=None)
+        s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Section 3.3.17)
-        s.icache_req = CallerIfcCL(Type=None)
+        s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
         # Fetch -> ITLB (Section 3.3.16)
-        s.itlb_req = CallerIfcCL(Type=None)
+        s.itlb_req = CallerIfcCL(Type=FetchToITLBReq)
         # Fetch -> BAC resteer (Section 3.6)
-        s.bac_resteer_to_bac = CallerIfcCL(Type=None)
+        s.bac_resteer_to_bac = CallerIfcCL(Type=FetchToBACResteerReq)
 
         # ===================================================================
         # Core Fetch methods
@@ -337,6 +343,7 @@ class FetchCL(Component):
 
             # Step 2: Check signals and update for each thread
             # (Section 2.20 step 2)
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
                 bc = s._bc_snapshot[tid]
@@ -386,6 +393,7 @@ class FetchCL(Component):
                 _process_per_thread_resp(tid, resp)
 
             # Step 5: Pipelined I-cache accesses (Section 2.20 step 5)
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 if s._next_issue_pipelined_ifetch[tid]:
                     pt = s._per_thread[tid]
@@ -490,6 +498,7 @@ class FetchCL(Component):
 
             Spec reference: Section 2.9 Stall Sources.
             """
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 s._next_stalls_drain[tid] = False
 
@@ -503,6 +512,7 @@ class FetchCL(Component):
             Returns True when all threads have empty fetch queues
             and no pending I-cache requests.
             """
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
                 if not pt.is_drained():
@@ -557,7 +567,7 @@ class FetchCL(Component):
             s._next_wrote_to_time_buffer = False
             s._next_priority_list = list(range(s._max_threads))
             s._next_priority_idx = 0
-            s._next_global_status = "Inactive"
+            s._next_global_status = FetchGlobalStatus.Inactive
             s._next_drain_priority_counter = 0
             for tid in range(s._max_threads):
                 s._per_thread[tid].reset_stage()
@@ -579,6 +589,7 @@ class FetchCL(Component):
             Active if any thread is Running or IcacheAccessComplete.
             Writes to _next_global_status; latched in @update_ff.
             """
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
                 status = pt.get_status()
@@ -586,9 +597,9 @@ class FetchCL(Component):
                     FetchStatus.Running,
                     FetchStatus.IcacheAccessComplete,
                 ):
-                    s._next_global_status = "Active"
+                    s._next_global_status = FetchGlobalStatus.Active
                     return
-            s._next_global_status = "Inactive"
+            s._next_global_status = FetchGlobalStatus.Inactive
 
         s.update_fetch_status = update_fetch_status
 
@@ -720,6 +731,7 @@ class FetchCL(Component):
 
             Spec reference: Section 2.20 step 3, Section 3.3.
             """
+            # Parallel scan: OK for small MaxThreads (<=8)
             for tid in range(s._max_threads):
                 bc = s._bc_snapshot[tid]
                 if bc is None:
@@ -743,6 +755,7 @@ class FetchCL(Component):
 
             Spec reference: Section 2.10 SMT Fetch Policy.
             """
+            # Parallel scan: OK for small MaxThreads (<=8)
             count = 0
             for tid in range(s._max_threads):
                 pt = s._per_thread[tid]
@@ -873,13 +886,14 @@ class FetchCL(Component):
                 s._wrote_to_time_buffer = False
                 s._priority_list = list(range(s._max_threads))
                 s._priority_idx = 0
-                s._global_status = "Inactive"
+                s._global_status = FetchGlobalStatus.Inactive
                 s._drain_priority_counter = 0
                 for tid in range(s._max_threads):
                     s._per_thread[tid].reset_stage()
                     s._stalls[tid].decode = False
                     s._stalls[tid].drain = False
                     s._ftq_head[tid] = None
+                    s._bc_snapshot[tid] = None
                     s._icache_resp_buf[tid] = None
                     s._itlb_resp_buf[tid] = None
                     s._bac_resteer_ack_buf[tid] = None
@@ -891,7 +905,7 @@ class FetchCL(Component):
                 s._next_wrote_to_time_buffer = False
                 s._next_priority_list = list(range(s._max_threads))
                 s._next_priority_idx = 0
-                s._next_global_status = "Inactive"
+                s._next_global_status = FetchGlobalStatus.Inactive
                 s._next_drain_priority_counter = 0
                 for tid in range(s._max_threads):
                     s._next_stalls_decode[tid] = False
@@ -916,6 +930,10 @@ class FetchCL(Component):
                 s._caller_itlb_req_valid = False
                 s._caller_bac_resteer_req_valid = False
                 s._caller_fetch_to_decode_valid = False
+                s._caller_icache_req = None
+                s._caller_itlb_req = None
+                s._caller_bac_resteer_req = None
+                s._caller_fetch_to_decode_req = None
             else:
                 # --- Apply pending CalleeIfcCL buffers to state ---
 

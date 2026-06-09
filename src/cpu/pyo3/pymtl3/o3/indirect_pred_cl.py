@@ -6,6 +6,25 @@ Set-associative target cache indexed by PC ^ GHR ^ path_history.
 GHR: per-thread global history register.
 Path history: compressed sequence of previous indirect branch targets.
 Checkpoint: saves GHR and path_hist at lookup time.
+
+Interface Contract
+------------------
+- lookup_req   : combinational; returns hit/miss + target + checkpoint index
+- spec_update  : buffered (@update_ff); speculatively updates GHR & path_hist
+- correct_req  : buffered (@update_ff); restores from checkpoint, applies
+                 correct direction/target, installs target in cache
+- squash_req   : buffered (@update_ff); restores from checkpoint, releases it
+- commit_req   : buffered (@update_ff); releases checkpoint (no restore)
+
+State Invariants
+----------------
+1. ghr[tid] and path_hist[tid] always reflect the most recent *committed or
+   corrected* speculative state for thread tid.
+2. Every lookup allocates a checkpoint; every correct/squash/commit releases
+   one.  The checkpoint SRAM head/tail pointers must stay consistent.
+3. num_sets must be a power of 2 (enforced by assertion in construct).
+4. Target cache index = ((pc >> inst_shift) ^ ghr ^ path_hist) & index_mask,
+   which requires AND-mask indexing — hence the power-of-2 constraint.
 """
 
 import os
@@ -83,11 +102,12 @@ class SimpleIndirectPredictorCL(Component):
 
         # Derived parameters
         s.num_sets = num_entries // assoc
-        s.log2_num_sets = 0
-        n = s.num_sets
-        while n > 1:
-            s.log2_num_sets += 1
-            n >>= 1
+        if s.num_sets & (s.num_sets - 1) != 0:
+            raise ValueError(
+                f"num_sets ({s.num_sets}) must be a power of 2 for AND-mask indexing. "
+                f"Adjust num_entries ({num_entries}) or assoc ({assoc})."
+            )
+        s.log2_num_sets = (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
 
         s._index_mask = s.num_sets - 1
         s._tag_mask = (1 << tag_bits) - 1
@@ -240,6 +260,7 @@ class SimpleIndirectPredictorCL(Component):
         at the clock edge. In the mock environment, tests call this
         explicitly to flush pending operations.
         """
+        # Parallel scan: OK for small N (bounded by per-cycle operation count)
         for op_type, req in s._pending_updates:
             if op_type == "spec_update":
                 s._do_spec_update(req)
@@ -280,11 +301,11 @@ class SimpleIndirectPredictorCL(Component):
 
         CRITICAL ORDER:
         1. Read checkpoint values (ckpt_ghr, ckpt_path_hist)
-        2. Restore GHR and path_hist from checkpoint
-        3. Release checkpoint
-        4. If taken: update GHR with correct direction, update path_hist
-           with correct target
-        5. Install correct target in target cache using CURRENT
+        2. Release checkpoint
+        3. Compute final GHR and path_hist from checkpoint values
+           (avoids multi-phase dependency: compute from ckpt values,
+            not intermediate writes)
+        4. Install correct target in target cache using CURRENT
            (post-restore, post-update) GHR and path_hist
         """
         tid = req.iPred_correct_tid
@@ -295,22 +316,25 @@ class SimpleIndirectPredictorCL(Component):
         ckpt_ghr = ckpt["ghr"]
         ckpt_path_hist = ckpt["path_hist"]
 
-        # Step 2: Restore GHR and path_hist from checkpoint
-        s.ghr[tid] = ckpt_ghr
-        s.path_hist[tid] = ckpt_path_hist
-
-        # Step 3: Release checkpoint
+        # Step 2: Release checkpoint
         s._ckpt_sram.release_tail()
 
-        # Step 4: If taken, update GHR and path_hist with correct values
+        # Step 3: Compute final GHR and path_hist from checkpoint values
+        # (avoids multi-phase dependency: compute from ckpt values, not intermediate writes)
         if req.iPred_correct_taken:
-            s.ghr[tid] = ((s.ghr[tid] << 1) | 1) & s._ghr_mask
-            s.path_hist[tid] = (
-                (s.path_hist[tid] << s.log2_num_sets)
+            final_ghr = ((ckpt_ghr << 1) | 1) & s._ghr_mask
+            final_path_hist = (
+                (ckpt_path_hist << s.log2_num_sets)
                 | (req.iPred_correct_target & s._path_mask)
             ) & s._path_hist_mask
+        else:
+            final_ghr = ckpt_ghr
+            final_path_hist = ckpt_path_hist
 
-        # Step 5: Install correct target in target cache using CURRENT
+        s.ghr[tid] = final_ghr
+        s.path_hist[tid] = final_path_hist
+
+        # Step 4: Install correct target in target cache using CURRENT
         # (post-restore, post-update) GHR and path_hist
         pc = req.iPred_correct_pc
         set_idx = s._compute_index(pc, tid)

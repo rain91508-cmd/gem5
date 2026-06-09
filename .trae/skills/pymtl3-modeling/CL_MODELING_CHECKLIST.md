@@ -20,7 +20,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - Variables that don't persist across cycles should be modeled as wires, not state
 
 - [ ] **PyMTL3 Component Does not directly define tick function**
-  - if a tick function exist, it should be broken into sequential and combinational parts. And use update_once/update/update_ff blocks to implement the related logic.
+  - if a tick function exist, it should be broken into sequential and combinational parts. And use update_once/update/update_ff blocks to implement the related logic. And it should not be considered as a interface function, as tick is supposed to be called by framework, not other components.
 
 ## 2. Algorithmic Complexity
 
