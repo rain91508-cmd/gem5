@@ -362,8 +362,7 @@ Handles squashing (removes younger instructions). Manages SMT partitioning.
 ### 2.9 IQ — Instruction Queue
 **Function:** Holds dispatched instructions awaiting operand readiness. Maintains
 a dependency graph tracking producer-consumer relationships between physical
-registers. Maintains an internal scoreboard (`regScoreboard`) that shadows the
-main Scoreboard to track register readiness within the IQ — this avoids querying
+registers. Maintains an internal scoreboard (`regScoreboard`) — a separate structure from the main Scoreboard that receives the same update events — to track register readiness within the IQ — this avoids querying
 the main Scoreboard on the critical scheduling path. Schedules ready instructions
 to FUs (age-ordered priority queues per op-class). Handles non-speculative
 instructions, barriers, and memory replay.
@@ -1329,8 +1328,8 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 > **Note on timing:** This interface initializes source operand readiness for each instruction as it is dispatched into the IQ. This is an **intentional deviation from gem5** for hardware efficiency.
 >
 > **What gem5 actually does:** In gem5, the IQ has its own internal `regScoreboard`
-> ([inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)) — a shadow copy
-> that mirrors the main Scoreboard. At insert time, the IQ performs a **two-level
+> ([inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)) — a separate structure
+> from the main Scoreboard that receives the same update events. At insert time, the IQ performs a **two-level
 > check** ([inst_queue.cc:1466-1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1466-L1475)):
 > 1. First checks the instruction's own `_readySrcIdx` bits (set by Rename
 >    querying the main Scoreboard at [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113))
@@ -1368,7 +1367,7 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 > reclaimed and eventually re-allocated, at which point `addToProducers()` will
 > set them busy again); (2) the main Scoreboard's squash recovery `setReg` calls
 > (Section 3.3.3) restore correct readiness state for non-squashed producers.
-> The IQ's `regScoreboard` is a **write-through** shadow: it is updated on the
+> The IQ's `regScoreboard` is a **separate structure** from the main Scoreboard that receives the same update events: it is updated on the
 > same events as the main Scoreboard (producer dispatch clears, writeback sets),
 > so squash recovery of the main Scoreboard does not require a separate IQ-side
 > recovery pass.
@@ -1400,7 +1399,7 @@ This section is the authoritative top-level reference for the FUPool interface. 
 | `fu_alloc_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of the requesting instruction. Stored in the FUPool's per-FU `completionSeqNum` register at allocation time for later completion signaling. |
 | `fu_free_req_valid` | 1 | Combinational | Free a functional unit (appended to `unitsToBeFreed`; actual free at end of cycle via `processFreeUnits()`). All frees are deferred to end-of-cycle — the deferred-free behavior is an implicit design invariant of this interface. |
 | `fu_free_fu_idx` | FUIdxWidth | Combinational | FU index to free |
-| `fu_squash_valid` | 1 | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. |
+| `fu_squash_valid` | 1 | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. **Safe only for full pipeline flushes** — for per-thread squashes in SMT, the IQ must not assert this signal (see squash note below). |
 | `fu_squash_seqnum` | SeqNumWidth | Combinational | Squash all instructions younger than this sequence number. The FUPool compares against `completionSeqNum[fu_idx]` for each active FU. |
 
 ##### FUPool → IQ (response)
@@ -1428,7 +1427,7 @@ This section is the authoritative top-level reference for the FUPool interface. 
 
 > **Note on `fu_complete_free_fu` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. In hardware, `fu_complete_free_fu` is an **indicative signal** derived from the per-FU `completionPipelined[fu_idx]` register (stored at allocation time from `fu_alloc_fu_pipelined`), not the pool-level `pipelined[opClass]` flag. For **non-pipelined FUs** (`completionPipelined[fu_idx] == false`), `fu_complete_free_fu = 1` — the FUPool is freeing the FU as part of the completion process; the IQ must **not** issue a separate `fu_free_req_valid`. For **pipelined FUs** (`completionPipelined[fu_idx] == true`), `fu_complete_free_fu = 0` — the FU was already freed at issue time via `fu_free_req_valid`; no additional free action is needed. This per-FU derivation replaces gem5's pool-level `pipelined[opClass]` flag, eliminating the conservative treatment of pipelined FUs in mixed pools. See FUPool block spec Sections 2.4, 2.8, and 3.5.
 
-> **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. See FUPool block spec Sections 3.4 and 7.8.
+> **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. **SMT limitation:** Because sequence numbers are globally unique across all threads, `fu_squash_valid` frees ALL FUs with `completionSeqNum > fu_squash_seqnum` regardless of thread — it is safe only for **full pipeline flushes** where all threads are squashed. For per-thread squashes in SMT systems, the IQ must not assert `fu_squash_valid` and must instead ignore completions for squashed instructions (matching gem5's C++ behavior). See FUPool block spec Sections 2.9, 3.4, and 7.8.
 
 ###### gem5 Function Call Mapping
 

@@ -19,6 +19,9 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 - [ ] **Temporary variables are set to `None`/`0` after consumption**
   - Variables that don't persist across cycles should be modeled as wires, not state
 
+- [ ] **PyMTL3 Component Does not directly define tick function**
+  - if a tick function exist, it should be broken into sequential and combinational parts. And use update_once/update/update_ff blocks to implement the related logic.
+
 ## 2. Algorithmic Complexity
 
 - [ ] **No O(N) operations on the common-case path**
