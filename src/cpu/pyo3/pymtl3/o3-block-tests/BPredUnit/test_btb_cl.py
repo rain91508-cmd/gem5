@@ -8,6 +8,7 @@ Red-Green-Refactor cycle is followed strictly.
 
 import pytest
 from o3.btb_cl import BTBCL
+from o3.bpred_unit_cl import BranchType
 from o3.interfaces.bpu_btb_ifc import (
     BTBAccessReq,
     BTBAccessResp,
@@ -63,7 +64,7 @@ class TestBTBAccess:
         )
         btb.update_req(update_req)
         # Process the buffered update (simulate @update_ff)
-        btb.tick()
+        btb.seq_process_pending()
 
         # Now access should hit
         access_req = BTBAccessReq(
@@ -92,7 +93,7 @@ class TestBTBAccess:
             btb_update_inst_size=4,
         )
         btb.update_req(update_req)
-        btb.tick()
+        btb.seq_process_pending()
 
         access_req = BTBAccessReq(
             btb_access_req_valid=True,
@@ -121,7 +122,7 @@ class TestBTBAccess:
             btb_update_type=1,
         )
         btb.update_req(update_req)
-        btb.tick()
+        btb.seq_process_pending()
 
         # Access a different PC
         access_req = BTBAccessReq(
@@ -161,7 +162,7 @@ class TestBTBUpdate:
         assert resp.btb_access_hit is False
 
         # After tick(), the entry should be visible
-        btb.tick()
+        btb.seq_process_pending()
         resp = btb.access_req(access_req)
         assert resp.btb_access_hit is True
         assert resp.btb_access_target == 0x2000
@@ -193,7 +194,7 @@ class TestBTBLookup:
             btb_update_type=1,
         )
         btb.update_req(update_req)
-        btb.tick()
+        btb.seq_process_pending()
 
         # Lookup should hit
         lookup_req = BTBLookupReq(
@@ -229,7 +230,7 @@ class TestBTBFlush:
                 btb_update_type=1,
             )
             btb.update_req(update_req)
-            btb.tick()
+            btb.seq_process_pending()
 
         # Verify both entries are present before flush
         for pc in [0x1000, 0x5000]:
@@ -244,7 +245,7 @@ class TestBTBFlush:
 
         # Flush the BTB
         btb.flush_req()
-        btb.tick()  # Process flush in @update_ff
+        btb.seq_process_pending()  # Process flush in @update_ff
 
         # Both entries should now miss
         for pc in [0x1000, 0x5000]:
@@ -258,15 +259,6 @@ class TestBTBFlush:
             assert resp.btb_access_hit is False
 
 
-# BranchType enum values (matching bpred_unit_cl.py)
-NoBranch = 0
-Return = 1
-CallDirect = 2
-CallIndirect = 3
-DirectCond = 4
-DirectUncond = 5
-IndirectCond = 6
-IndirectUncond = 7
 
 
 # ===========================================================================
@@ -284,11 +276,11 @@ class TestBTBMispredict:
     def test_record_mispredict_sets_signals(self):
         """record_mispredict sets mispredict_valid, pc, type (deferred to @update_ff)."""
         btb = make_btb()
-        btb.mispredict_req(pc=0x100, br_type=DirectCond)
-        btb.tick()  # Process in @update_ff
+        btb.mispredict_req(pc=0x100, br_type=BranchType.DirectCond)
+        btb.seq_process_pending()  # Process in @update_ff
         assert btb.mispredict_valid is True
         assert btb.mispredict_pc == 0x100
-        assert btb.mispredict_type == DirectCond
+        assert btb.mispredict_type == BranchType.DirectCond
 
     def test_mispredict_initially_invalid(self):
         """mispredict signals are initially invalid."""
@@ -312,6 +304,6 @@ class TestBTBIncorrectTarget:
         """record_incorrect_target increments the counter (deferred to @update_ff)."""
         btb = make_btb()
         assert btb.incorrect_target_count == 0
-        btb.incorrect_target_req(pc=0x100, br_type=DirectCond)
-        btb.tick()  # Process in @update_ff
+        btb.incorrect_target_req(pc=0x100, br_type=BranchType.DirectCond)
+        btb.seq_process_pending()  # Process in @update_ff
         assert btb.incorrect_target_count == 1

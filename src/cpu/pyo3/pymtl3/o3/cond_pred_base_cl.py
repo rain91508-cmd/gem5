@@ -72,6 +72,13 @@ class _CheckpointSRAM:
         count:    int — number of valid entries.
         depth:    int — total capacity (must be a power of 2).
         entries:  list — pre-allocated list created by entry_factory.
+
+    CL state-update discipline
+    --------------------------
+    alloc() is called from combinational CalleeIfcCL methods (accepted
+    exception — see alloc() docstring for rationale).  All other mutating
+    methods (release_head, release_tail, squash_to, invalidate_entry,
+    reset) MUST be called from @update_ff blocks.
     """
 
     def __init__(self, depth, entry_factory):
@@ -107,7 +114,26 @@ class _CheckpointSRAM:
 
         Returns the index where data was written.
         Raises RuntimeError if SRAM is full.
-        Must be called from @update_ff.
+
+        CL state-update discipline exception:
+        alloc() is called from combinational CalleeIfcCL methods
+        (lookup_req, placeholder_req) because the caller needs the
+        checkpoint index immediately in the combinational response.
+        This is an accepted exception to the "all state mutation in
+        @update_ff" rule because:
+
+        1. _CheckpointSRAM is a private utility within the component,
+           not a cross-component interface.
+        2. The allocation index must be available combinationally for
+           the predictor to return it to the caller in the same cycle.
+        3. Adding one cycle of latency (buffer-then-alloc in @update_ff)
+           would break the single-cycle prediction pipeline.
+        4. The checkpoint SRAM state is consistent at cycle boundaries
+           because release operations (release_head, release_tail) are
+           called from @update_ff blocks.
+
+        All other mutating methods (release_head, release_tail, squash_to,
+        invalidate_entry, reset) MUST be called from @update_ff blocks.
         """
         if self.count >= self.depth:
             raise RuntimeError("CheckpointSRAM is full")

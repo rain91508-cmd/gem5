@@ -7,7 +7,7 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
-from o3.bpred_unit_cl import BPredUnitCL
+from o3.bpred_unit_cl import BPredUnitCL, BranchType, TargetProvider
 from o3.interfaces.bpu_btb_ifc import BTBAccessReq
 from o3.interfaces.bpu_btb_lookup_ifc import (
     BPUBTBLookupReq,
@@ -118,21 +118,6 @@ def install_btb_entry(
     bpu.btb.lru[set_idx].append(lru_way)
 
 
-# BranchType enum values
-NoBranch = 0
-Return = 1
-CallDirect = 2
-CallIndirect = 3
-DirectCond = 4
-DirectUncond = 5
-IndirectCond = 6
-IndirectUncond = 7
-
-# TargetProvider enum values
-NoTarget = 0
-BTB = 1
-RAS = 2
-Indirect = 3
 
 
 # ===========================================================================
@@ -171,7 +156,7 @@ class TestBasicPrediction:
         """
         bpu = make_bpu()
         # Install a conditional direct branch in the BTB
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         # Set the gshare counter to taken (>=2)
         # Index = ((pc >> 2) ^ ghr) % num_counters; ghr=0 initially
         idx = (0x1000 >> 2) % bpu.cpred.num_counters
@@ -205,7 +190,7 @@ class TestRAS:
         bpu = make_bpu()
         # Install a direct call in the BTB
         install_btb_entry(
-            bpu, pc=0x1000, target=0x2000, br_type=CallDirect, is_call=True
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.CallDirect, is_call=True
         )
         # Set counter to taken
         idx = (0x1000 >> 2) % bpu.cpred.num_counters
@@ -234,7 +219,7 @@ class TestRAS:
         bpu = make_bpu()
         # First, push a return address via a call
         install_btb_entry(
-            bpu, pc=0x1000, target=0x2000, br_type=CallDirect, is_call=True
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.CallDirect, is_call=True
         )
         idx = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx] = 2
@@ -248,7 +233,7 @@ class TestRAS:
 
         # Now predict a return at the target
         install_btb_entry(
-            bpu, pc=0x2000, target=0x0, br_type=Return, is_return=True
+            bpu, pc=0x2000, target=0x0, br_type=BranchType.Return, is_return=True
         )
         idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx2] = 2
@@ -283,7 +268,7 @@ class TestTargetPriority:
         bpu = make_bpu()
         # Push a return address via a call
         install_btb_entry(
-            bpu, pc=0x1000, target=0x2000, br_type=CallDirect, is_call=True
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.CallDirect, is_call=True
         )
         idx = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx] = 2
@@ -298,7 +283,7 @@ class TestTargetPriority:
 
         # Return: BTB says target=0x9999, but RAS has 0x1004
         install_btb_entry(
-            bpu, pc=0x2000, target=0x9999, br_type=Return, is_return=True
+            bpu, pc=0x2000, target=0x9999, br_type=BranchType.Return, is_return=True
         )
         idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx2] = 2
@@ -348,7 +333,7 @@ class TestSquash:
         """
         bpu = make_bpu()
         # Predict branch 1
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
         bpu.predict_req(
@@ -361,7 +346,7 @@ class TestSquash:
         )
 
         # Predict branch 2
-        install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond)
         idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx2] = 2
         bpu.predict_req(
@@ -396,7 +381,7 @@ class TestSquash:
         The history entry should be marked as mispredict with the correct target.
         """
         bpu = make_bpu()
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
         resp = bpu.predict_req(
@@ -444,7 +429,7 @@ class TestUpdate:
         The first entry should be committed and released.
         """
         bpu = make_bpu()
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
         bpu.predict_req(
@@ -456,7 +441,7 @@ class TestUpdate:
             )
         )
 
-        install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond)
         idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx2] = 2
         bpu.predict_req(
@@ -502,7 +487,7 @@ class TestBTBLookupPlaceholder:
             bpu,
             pc=0x1000,
             target=0x2000,
-            br_type=DirectCond,
+            br_type=BranchType.DirectCond,
             is_call=False,
             is_return=False,
         )
@@ -513,7 +498,7 @@ class TestBTBLookupPlaceholder:
         resp = bpu.btb_lookup_req(req)
         assert isinstance(resp, BPUBTBLookupResp)
         assert resp.bpu_btb_lookup_resp_valid is True
-        assert resp.bpu_btb_lookup_inst_type == DirectCond
+        assert resp.bpu_btb_lookup_inst_type == BranchType.DirectCond
         assert resp.bpu_btb_lookup_is_call is False
         assert resp.bpu_btb_lookup_is_return is False
         assert resp.bpu_btb_lookup_inst_size == 4
@@ -640,7 +625,7 @@ class TestBTBUpdateAtSquash:
         BTB update at squash only happens when actually taken.
         """
         bpu = make_bpu(updateBTBAtSquash=True)
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
 
@@ -915,7 +900,7 @@ class TestDrainComplete:
             bpu,
             pc=0x1000,
             target=0x2000,
-            br_type=IndirectCond,
+            br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
@@ -1022,7 +1007,7 @@ class TestHistFullBackPressure:
         bpu = make_bpu(max_hist_depth=1)
         # Fill the buffer with a call (which pushes RAS)
         install_btb_entry(
-            bpu, pc=0x1000, target=0x2000, br_type=CallDirect, is_call=True
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.CallDirect, is_call=True
         )
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
@@ -1075,7 +1060,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         bpu = make_bpu(requiresBTBHit=False, updateBTBAtSquash=False)
         # First push via a call so RAS has something
         install_btb_entry(
-            bpu, pc=0x500, target=0x1000, br_type=CallDirect, is_call=True
+            bpu, pc=0x500, target=0x1000, br_type=BranchType.CallDirect, is_call=True
         )
         idx_call = (0x500 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx_call] = 2
@@ -1090,7 +1075,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # Install a return in the BTB and predict it
         install_btb_entry(
-            bpu, pc=0x1000, target=0x0, br_type=Return, is_return=True
+            bpu, pc=0x1000, target=0x0, br_type=BranchType.Return, is_return=True
         )
         idx_ret = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx_ret] = 2
@@ -1140,7 +1125,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             bpu,
             pc=0x1000,
             target=0x2000,
-            br_type=IndirectCond,
+            br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
@@ -1184,7 +1169,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         still update the BTB.
         """
         bpu = make_bpu(requiresBTBHit=False, updateBTBAtSquash=False)
-        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=DirectCond)
+        install_btb_entry(bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond)
         idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx1] = 2
         bpu.predict_req(

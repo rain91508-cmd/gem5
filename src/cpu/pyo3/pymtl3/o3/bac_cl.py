@@ -138,16 +138,29 @@ class BACCL(Component):
       - FTQLocked implies ftq.is_locked(tid) == True
 
     Interface contract:
-      - tick_ifc: Called once per cycle per thread. Returns BACTickResp.
+      - tick_req_ifc: Buffer a single BACTickReq (covers all threads)
+        for processing during sim_tick(). Call before sim_tick().
+        Processed by @update_once up_tick.
+      - _tick_resp[tid]: Per-thread BACTickResp after sim_tick().
       - updatepc: Called by Fetch for each instruction. Returns UpdatePCResp.
       - update_predecode: Called by updatepc for branches. Returns UpdatePreDecodeResp.
       - bac_resteer_from_fetch: Called by Fetch on redirect. Returns BACToFetchResteerResp.
       - deactivate_thread_ifc: Called to deactivate a thread. No return value.
       - get_resteer_ack(tid): Returns True one cycle after bac_resteer request.
-      - cycle_commit(): Call at end of simulated cycle in test harness.
+      - sim_tick(): Drive one cycle via framework (up_tick then up_bac).
+      - sim_reset(): Reset state for one cycle via framework.
 
     All CalleeIfcCL interfaces have rdy()=True (always ready).
     BAC processes all requests combinationally within a cycle.
+
+    Architectural note — direct sub-component calls
+    ------------------------------------------------
+    This component directly calls FTQ methods (e.g., ``s._ftq.insert()``,
+    ``s._ftq.squash()``) instead of going through CallerIfcCL/CalleeIfcCL
+    interfaces. This is an accepted pattern for CL simulation where the
+    parent has full ownership of sub-components. For RTL conversion,
+    these direct calls must be replaced with proper CallerIfcCL/CalleeIfcCL
+    connections.
 
     Spec reference: BAC Block Spec Section 1-9.
     """
@@ -210,6 +223,12 @@ class BACCL(Component):
         s._next_pending_resteer_ack = [False] * num_threads
         s._next_resteer_ack_output = [False] * num_threads
 
+        # --- Per-thread buffered tick requests (written by tick_req_ifc, consumed by @update_once) ---
+        s._pending_tick_req = [None] * num_threads
+
+        # --- Per-thread tick response (written by @update_once up_tick, readable after sim_tick) ---
+        s._tick_resp = [BACTickResp() for _ in range(num_threads)]
+
         # --- BPU split interface callers (BAC -> BPU) ---
         # Checklist Item 4c: Type annotation for interfaces that return data.
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
@@ -230,47 +249,85 @@ class BACCL(Component):
         s.bpu_insert_req //= s.bpu.insert_req
 
         # ===================================================================
+        # @update_once — Initialize next-state from registered state
+        # (Runs during sim_reset to re-initialize _next_* from _reg_*)
+        # ===================================================================
+        @update_once
+        def up_init_next_state():
+            """Copy registered state to next-state wires.
+
+            Called by sim_reset() to re-initialize _next_* from _reg_*
+            after reset clears _reg_*.
+
+            NOTE: sim_tick() does NOT call this because bac_resteer
+            writes to _next_* before sim_tick(), and up_init_next_state
+            would overwrite those writes.
+            """
+            for tid in range(s._num_threads):
+                s._next_bacPC[tid] = s._reg_bacPC[tid]
+                s._next_bacStatus[tid] = s._reg_bacStatus[tid]
+                s._next_stalls[tid] = StallFlags(
+                    fetch=s._reg_stalls[tid].fetch,
+                    bpu=s._reg_stalls[tid].bpu,
+                    drain=s._reg_stalls[tid].drain,
+                )
+                s._next_target_set[tid] = s._reg_target_set[tid]
+                s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
+                s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
+            s._next_ft_seq_counter = s._reg_ft_seq_counter
+
+        # ===================================================================
         # Core BAC methods
         # ===================================================================
 
         # --- tick() — Section 2.1 ---
-        # Call-order contract: bac_resteer() must be called BEFORE tick() in the same cycle. bac_resteer sets Squashing status and redirects PC; tick's checkSignalsAndUpdate will then see the Squashing status (via _next_*) and transition to Running in the following cycle.
-        def tick(tid, tick_req=None):
-            """Per-cycle BAC tick for thread tid.
+        # Call-order contract: bac_resteer() must be called BEFORE sim_tick() in the same cycle. bac_resteer sets Squashing status and redirects PC; up_tick's checkSignalsAndUpdate will then see the Squashing status (via _next_*) and transition to Running in the following cycle.
+        @update_once
+        def up_tick():
+            """Per-cycle BAC tick logic (replaces tick() method).
 
             Spec reference: Section 2.1 Per-Cycle Tick Behavior.
             Decoupled mode only.
 
-            Returns BACTickResp(status_change, activity).
+            Processes buffered tick requests for all threads:
+            Phase 0: Latch resteer_ack output (1-cycle delay).
+            Phase 1: checkSignalsAndUpdate (if tick_req buffered).
+            Phase 2: generateFetchTargets (if Running).
+            Phase 3: updateBACStatus (if status_change).
+
+            Results written to _tick_resp[tid].
             """
-            status_change = False
-            activity = False
+            for tid in range(s._num_threads):
+                tick_req = s._pending_tick_req[tid]
+                s._pending_tick_req[tid] = None  # Clear after consumption
 
-            # Phase 0: Latch registered resteer_ack output from PREVIOUS cycle's pending.
-            # This implements the 1-cycle delay: ack becomes visible the cycle AFTER
-            # the resteer request (Section 3.6).
-            # Read from _reg_* (committed state from previous clock edge), not _next_*
-            # (working state of current cycle).
-            s._next_resteer_ack_output[tid] = s._reg_pending_resteer_ack[tid]
+                status_change = False
+                activity = False
 
-            # Phase 1: checkSignalsAndUpdate (Section 2.2)
-            sc = s._check_signals_and_update(tid, tick_req)
-            status_change = status_change or sc
+                # Phase 0: Latch registered resteer_ack output from PREVIOUS cycle's pending.
+                # This implements the 1-cycle delay: ack becomes visible the cycle AFTER
+                # the resteer request (Section 3.6).
+                # Read from _reg_* (committed state from previous clock edge), not _next_*
+                # (working state of current cycle).
+                s._next_resteer_ack_output[tid] = s._reg_pending_resteer_ack[tid]
 
-            # Phase 2: generateFetchTargets (Section 2.3)
-            # Read _next_bacStatus to see same-cycle transitions
-            if s._next_bacStatus[tid] == BACStatus.Running:
-                gen_status_change = s._generate_fetch_targets(tid)
-                status_change = status_change or gen_status_change
-                activity = True
+                # Phase 1: checkSignalsAndUpdate (Section 2.2)
+                if tick_req is not None:
+                    sc = s._check_signals_and_update(tid, tick_req)
+                    status_change = status_change or sc
 
-            # Phase 3: updateBACStatus (Section 2.1)
-            if status_change:
-                s.update_bac_status()
+                # Phase 2: generateFetchTargets (Section 2.3)
+                # Read _next_bacStatus to see same-cycle transitions
+                if s._next_bacStatus[tid] == BACStatus.Running:
+                    gen_status_change = s._generate_fetch_targets(tid)
+                    status_change = status_change or gen_status_change
+                    activity = True
 
-            return BACTickResp(status_change=status_change, activity=activity)
+                # Phase 3: updateBACStatus (Section 2.1)
+                if status_change:
+                    s.update_bac_status()
 
-        s.tick = tick
+                s._tick_resp[tid] = BACTickResp(status_change=status_change, activity=activity)
 
         # --- checkSignalsAndUpdate() — Section 2.2 ---
         def _check_signals_and_update(tid, tick_req):
@@ -1094,8 +1151,17 @@ class BACCL(Component):
         # Wired to actual methods AFTER method definitions.
         # ===================================================================
 
-        # Tick interface (Section 2.1)
-        s.tick_ifc = CalleeIfcCL(method=s.tick, rdy=lambda: True)
+        # Tick request interface (Section 2.1) — buffers tick_req for @update_once up_tick
+        def _receive_tick_req(req):
+            """Buffer tick request for @update_once processing.
+
+            The caller provides a single BACTickReq covering all threads.
+            Stored for up_tick() to process during sim_tick().
+            """
+            for tid in range(s._num_threads):
+                s._pending_tick_req[tid] = req
+
+        s.tick_req_ifc = CalleeIfcCL(method=_receive_tick_req, rdy=lambda: True, Type=BACTickReq)
 
         # updatePC combinational interface (Section 3.7)
         s.updatepc = CalleeIfcCL(method=s.update_pc, rdy=lambda: True)
@@ -1117,31 +1183,6 @@ class BACCL(Component):
 
         # NOTE: s.backward_ctrl CalleeIfcCL removed — backward bus signals
         # come through tick_req, not a separate interface.
-
-        # ===================================================================
-        # @update_once — Initialize next-state from registered state
-        # (Checklist Item 1)
-        # ===================================================================
-        @update_once
-        def up_init_next_state():
-            """Initialize next-state wires from registered state.
-
-            Runs at the start of each combinational phase, ensuring _next_*
-            reflects the committed state from the previous cycle before any
-            methods are called.
-            """
-            for tid in range(s._num_threads):
-                s._next_bacPC[tid] = s._reg_bacPC[tid]
-                s._next_bacStatus[tid] = s._reg_bacStatus[tid]
-                s._next_stalls[tid] = StallFlags(
-                    fetch=s._reg_stalls[tid].fetch,
-                    bpu=s._reg_stalls[tid].bpu,
-                    drain=s._reg_stalls[tid].drain,
-                )
-                s._next_target_set[tid] = s._reg_target_set[tid]
-                s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
-                s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
-            s._next_ft_seq_counter = s._reg_ft_seq_counter
 
         # ===================================================================
         # @update_ff — Next-state commit (Checklist Item 1)
@@ -1180,28 +1221,9 @@ class BACCL(Component):
                     s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
                 s._reg_ft_seq_counter = s._next_ft_seq_counter
 
-        # ===================================================================
-        # Test-support methods for mock mode (non-PyMTL3 simulation)
-        # ===================================================================
+        # Expose update blocks for mock sim_tick/sim_reset
+        s.up_init_next_state = up_init_next_state
+        s.up_tick = up_tick
+        s.up_bac = up_bac
 
-        def cycle_commit():
-            """Commit next-state to registered state for test harness.
 
-            In real PyMTL3 simulation, @update_ff handles this at the clock edge.
-            In the mock test harness, call this at the end of each simulated cycle
-            to advance the registered state.
-            """
-            for tid in range(s._num_threads):
-                s._reg_bacPC[tid] = s._next_bacPC[tid]
-                s._reg_bacStatus[tid] = s._next_bacStatus[tid]
-                s._reg_stalls[tid] = StallFlags(
-                    fetch=s._next_stalls[tid].fetch,
-                    bpu=s._next_stalls[tid].bpu,
-                    drain=s._next_stalls[tid].drain,
-                )
-                s._reg_target_set[tid] = s._next_target_set[tid]
-                s._reg_pending_resteer_ack[tid] = s._next_pending_resteer_ack[tid]
-                s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
-            s._reg_ft_seq_counter = s._next_ft_seq_counter
-
-        s.cycle_commit = cycle_commit

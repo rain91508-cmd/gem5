@@ -175,4 +175,4 @@ def tick_ftq(ftq):
     1. Process pending state updates (insert, popHead, squash, etc.)
     2. Update head register (resolve SRAM read bubble)
     """
-    ftq._process_update_ff()
+    ftq.up_ftq()

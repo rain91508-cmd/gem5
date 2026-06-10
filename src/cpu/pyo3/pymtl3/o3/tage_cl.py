@@ -62,9 +62,16 @@ class TAGECL(Component):
     - lookup_req / placeholder_req: combinational; rdy deasserted when
       checkpoint SRAM is full (cannot allocate a new checkpoint).
     - update_hist_req / train_req / squash_req: buffered and applied
-      at the next clock edge via apply_update_ff; always ready.
+      at the next clock edge via the @update_ff block (up_tage);
+      always ready.
     - Every lookup or placeholder allocation must be paired with exactly
       one train (commit or squash) to release the checkpoint.
+    - sim_reset(): set s.reset=True, call up_tage(), set s.reset=False
+      to reset all predictor state.
+    - sim_tick(): call up_tage() to advance one cycle (process pending
+      update_hist / train / squash operations).
+    - apply_update_ff(): compatibility wrapper that calls up_tage();
+      existing tests may continue to use this.
 
     State Invariants
     ----------------
@@ -151,6 +158,10 @@ class TAGECL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
+        # RTL convertibility note: _pending_updates uses dynamic Python list
+        # with .append()/.clear(). For RTL conversion, replace with a
+        # fixed-size array + valid flags (max per-cycle ops bounded by
+        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -179,6 +190,56 @@ class TAGECL(Component):
             rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
+
+        # ------------------------------------------------------------------
+        # @update_ff block — all state mutation happens here
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_tage():
+            """Process all buffered operations (sequential logic).
+
+            On reset (s.reset): clear all predictor state.
+            On normal cycle: process pending update_hist / train / squash
+            operations, then clear the pending buffer.
+            """
+            if s.reset:
+                # Reset base table to all zeros
+                for i in range(s.base_size):
+                    s.base_table[i] = 0
+
+                # Reset tagged tables to default entries
+                for t in range(s.num_tables):
+                    for i in range(s.tagged_size):
+                        s.tagged_tables[t][i] = {
+                            "tag": 0,
+                            "counter": 0,
+                            "useful": 0,
+                        }
+
+                # Reset GHR and path history
+                for tid in range(s.num_threads):
+                    s.ghr[tid] = 0
+                    s.path_hist[tid] = 0
+
+                # Reset checkpoint SRAM
+                s._chkpt.reset()
+
+                # Clear pending operations
+                s._pending_updates.clear()
+                return
+
+            # Normal cycle: process all pending operations
+            for op_type, req in s._pending_updates:
+                if op_type == "update_hist":
+                    s._do_update_hist(req)
+                elif op_type == "train":
+                    s._do_train(req)
+                elif op_type == "squash":
+                    s._do_squash(req)
+            s._pending_updates.clear()
+
+        s.up_tage = up_tage
 
     # ------------------------------------------------------------------
     # Index and tag computation
@@ -315,21 +376,13 @@ class TAGECL(Component):
     # ------------------------------------------------------------------
 
     def apply_update_ff(s):
-        """Apply all buffered @update_ff operations.
+        """Compatibility wrapper: delegates to the @update_ff block up_tage.
 
-        In the real PyMTL3 runtime, @update_ff is invoked automatically
-        at the clock edge.  In the mock environment, tests call this
-        explicitly to flush pending operations.
+        Prefer using sim_tick() / sim_reset() which invoke up_tage()
+        directly.  This method exists so that existing tests that call
+        apply_update_ff() explicitly continue to work.
         """
-        for op_type, req in s._pending_updates:
-            # Parallel scan: OK for small N (bounded by per-cycle operation count)
-            if op_type == "update_hist":
-                s._do_update_hist(req)
-            elif op_type == "train":
-                s._do_train(req)
-            elif op_type == "squash":
-                s._do_squash(req)
-        s._pending_updates.clear()
+        s.up_tage()
 
     # ------------------------------------------------------------------
     # @update_ff implementations

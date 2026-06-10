@@ -16,10 +16,12 @@ _mock_pymtl3 = types.ModuleType("pymtl3")
 
 
 def _update_once(func):
+    func._is_update_once = True
     return func
 
 
 def _update_ff(func):
+    func._is_update_ff = True
     return func
 
 
@@ -31,9 +33,48 @@ class _Component:
     def __init__(self, **kwargs):
         self.reset = False
         self.construct(**kwargs)
+        # Collect update blocks
+        self._update_once_blocks = []
+        self._update_ff_blocks = []
+        for name in dir(self):
+            attr = getattr(self, name, None)
+            if callable(attr):
+                if hasattr(attr, '_is_update_once'):
+                    self._update_once_blocks.append(attr)
+                elif hasattr(attr, '_is_update_ff'):
+                    self._update_ff_blocks.append(attr)
 
     def construct(s, **kwargs):
         raise NotImplementedError("Subclasses must implement construct()")
+
+    def sim_reset(self):
+        """Simulate reset for one cycle (matches PyMTL3 framework behavior).
+
+        Sets reset=True, runs @update_once blocks then @update_ff, then
+        sets reset=False.
+        """
+        self.reset = True
+        if hasattr(self, 'up_dispatch') and callable(self.up_dispatch):
+            self.up_dispatch()
+        if hasattr(self, 'up_tick') and callable(self.up_tick):
+            self.up_tick()
+        if hasattr(self, 'up_fetch') and callable(self.up_fetch):
+            self.up_fetch()
+        self.reset = False
+
+    def sim_tick(self):
+        """Advance one cycle (matches PyMTL3 framework sim_tick behavior).
+
+        Execution order per pymtl3 skill:
+        1. @update_once blocks (interface logic, combinational)
+        2. @update_ff blocks (sequential logic, clock edge)
+        """
+        if hasattr(self, 'up_dispatch') and callable(self.up_dispatch):
+            self.up_dispatch()
+        if hasattr(self, 'up_tick') and callable(self.up_tick):
+            self.up_tick()
+        if hasattr(self, 'up_fetch') and callable(self.up_fetch):
+            self.up_fetch()
 
 
 class _CalleeIfcCL:
@@ -114,6 +155,11 @@ _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
 _o3_dir = os.path.abspath(_o3_dir)
 if _o3_dir not in sys.path:
     sys.path.insert(0, _o3_dir)
+
+# Add Fetch directory to sys.path so test files can import from conftest
+_fetch_dir = os.path.dirname(os.path.abspath(__file__))
+if _fetch_dir not in sys.path:
+    sys.path.insert(0, _fetch_dir)
 
 _mock_o3 = types.ModuleType("o3")
 _mock_o3.__path__ = [os.path.join(_o3_dir, "o3")]

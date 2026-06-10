@@ -82,6 +82,19 @@ class FetchCL(Component):
     Per-thread fetch state machines (PerThreadFetchCL) with SMT arbitration.
     RoundRobin SMT policy only (initial implementation).
 
+    Interface contract:
+      - sim_tick(): Drive one cycle via framework (up_dispatch → up_tick → up_fetch).
+      - sim_reset(): Reset state for one cycle via framework.
+
+    Architectural note — direct sub-component calls
+    ------------------------------------------------
+    This component directly calls PerThreadFetchCL methods (e.g.,
+    ``pt.tick()``, ``pt.do_squash()``) instead of going through
+    CallerIfcCL/CalleeIfcCL interfaces. This is an accepted pattern
+    for CL simulation where the parent has full ownership of
+    sub-components. For RTL conversion, these direct calls must be
+    replaced with proper CallerIfcCL/CalleeIfcCL connections.
+
     Spec reference: Fetch Block Spec Sections 1-9.
     """
 
@@ -296,11 +309,12 @@ class FetchCL(Component):
         # Core Fetch methods
         # ===================================================================
 
-        # --- tick() --- Section 2.20 ---
-        def tick():
-            """Main per-cycle Fetch operation.
+        # --- _process_cycle() --- Section 2.20 ---
+        def _process_cycle():
+            """Internal per-cycle Fetch operation.
 
             Spec reference: Section 2.20 Per-Cycle Tick Behavior.
+            Called by @update_once up_tick during sim_tick().
             Decoupled mode only.  Writes next-state into _next_* wires;
             @update_ff latches them into state.  CallerIfcCL requests are
             buffered into _caller_* wires; @update_once dispatches with
@@ -410,7 +424,19 @@ class FetchCL(Component):
             # Step 8: Update global fetch status (Section 5.3)
             update_fetch_status()
 
-        s.tick = tick
+        # ===================================================================
+        # @update_once --- per-cycle tick logic
+        # ===================================================================
+
+        @update_once
+        def up_tick():
+            """Per-cycle Fetch tick logic (replaces tick() method).
+
+            Spec reference: Section 2.20 Per-Cycle Tick Behavior.
+            Delegates to _process_cycle() for the main tick logic.
+            Called by sim_tick() after up_dispatch().
+            """
+            _process_cycle()
 
         # --- get_fetching_thread() --- Section 2.10 ---
         def get_fetching_thread():
@@ -987,3 +1013,8 @@ class FetchCL(Component):
 
                 # Per-thread state latch (Section 2.20)
                 s._process_update_ff()
+
+        # Expose update blocks for mock sim_tick/sim_reset
+        s.up_dispatch = up_dispatch
+        s.up_tick = up_tick
+        s.up_fetch = up_fetch

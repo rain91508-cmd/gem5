@@ -16,6 +16,15 @@ Interface Contract
 - squash_req   : buffered (@update_ff); restores from checkpoint, releases it
 - commit_req   : buffered (@update_ff); releases checkpoint (no restore)
 
+Simulation Interface
+--------------------
+- sim_reset()  : sets reset=True, invokes @update_ff (up_ipred) to clear all
+                 state, then sets reset=False
+- sim_tick()   : invokes @update_ff (up_ipred) to process buffered operations
+                 (spec_update, correct, squash, commit)
+- apply_update_ff() : compatibility wrapper that calls s.up_ipred() for
+                 existing test harnesses
+
 State Invariants
 ----------------
 1. ghr[tid] and path_hist[tid] always reflect the most recent *committed or
@@ -138,6 +147,10 @@ class SimpleIndirectPredictorCL(Component):
         )
 
         # Buffered operations for @update_ff
+        # RTL convertibility note: _pending_updates uses dynamic Python list
+        # with .append()/.clear(). For RTL conversion, replace with a
+        # fixed-size array + valid flags (max per-cycle ops bounded by
+        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -166,6 +179,50 @@ class SimpleIndirectPredictorCL(Component):
             rdy=lambda: True,
             Type=IPredCommitReq,
         )
+
+        # ------------------------------------------------------------------
+        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_ipred():
+            if s.reset:
+                # Reset target cache
+                for set_idx in range(s.num_sets):
+                    for way_idx in range(s.assoc):
+                        s.target_cache[set_idx][way_idx] = {
+                            "valid": False,
+                            "tag": 0,
+                            "target": 0,
+                        }
+                # Reset LRU
+                for set_idx in range(s.num_sets):
+                    for way_idx in range(s.assoc):
+                        s.lru[set_idx][way_idx] = 0
+                # Reset per-thread GHR and path history
+                for tid in range(s.num_threads):
+                    s.ghr[tid] = 0
+                    s.path_hist[tid] = 0
+                # Reset checkpoint SRAM
+                s._ckpt_sram.reset()
+                # Clear pending updates
+                s._pending_updates.clear()
+            else:
+                # Process all buffered operations
+                for op_type, req in s._pending_updates:
+                    if op_type == "spec_update":
+                        s._do_spec_update(req)
+                    elif op_type == "correct":
+                        s._do_correct(req)
+                    elif op_type == "squash":
+                        s._do_squash(req)
+                    elif op_type == "commit":
+                        s._do_commit(req)
+                s._pending_updates.clear()
+
+        # Expose for test harness (mock environment calls this directly;
+        # real PyMTL3 runtime invokes @update_ff automatically)
+        s.up_ipred = up_ipred
 
     # ------------------------------------------------------------------
     # Index / tag computation
@@ -254,23 +311,13 @@ class SimpleIndirectPredictorCL(Component):
     # ------------------------------------------------------------------
 
     def apply_update_ff(s):
-        """Apply all buffered @update_ff operations.
+        """Compatibility wrapper: delegates to the @update_ff block.
 
         In the real PyMTL3 runtime, @update_ff is invoked automatically
-        at the clock edge. In the mock environment, tests call this
-        explicitly to flush pending operations.
+        at the clock edge via sim_tick(). In the mock environment, tests
+        may call this explicitly — it simply forwards to s.up_ipred().
         """
-        # Parallel scan: OK for small N (bounded by per-cycle operation count)
-        for op_type, req in s._pending_updates:
-            if op_type == "spec_update":
-                s._do_spec_update(req)
-            elif op_type == "correct":
-                s._do_correct(req)
-            elif op_type == "squash":
-                s._do_squash(req)
-            elif op_type == "commit":
-                s._do_commit(req)
-        s._pending_updates.clear()
+        s.up_ipred()
 
     # ------------------------------------------------------------------
     # @update_ff implementations

@@ -68,9 +68,10 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 5. Data Types
 
-- [ ] **All message types use `@dataclass` or `__slots__`**
+- [ ] **All message types use `@dataclass`**
   - No plain dicts or tuples passed across interfaces
   - Optional fields use explicit `Optional[T]` with `None` default
+  - If message is defined using `__slots__`, convert it to `@dataclass`
 
 - [ ] **Bit widths are explicit or derivable**
   - Every `int` field should have a documented range

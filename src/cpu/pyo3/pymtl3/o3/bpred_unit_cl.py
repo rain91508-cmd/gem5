@@ -139,6 +139,16 @@ class BPredUnitCL(Component):
         If True, BTB is updated at squash time; otherwise at commit.
     speculativeHistUpdate : bool
         If True, conditional predictor history is updated speculatively.
+
+    Architectural note — direct sub-component calls
+    ------------------------------------------------
+    This component directly calls sub-component methods (e.g.,
+    ``s.btb.access_req()``, ``s.cpred.lookup_req()``) instead of
+    going through CallerIfcCL/CalleeIfcCL interfaces. This is an
+    accepted pattern for CL simulation where the parent has full
+    ownership of sub-components. For RTL conversion, these direct
+    calls must be replaced with proper CallerIfcCL/CalleeIfcCL
+    connections to enable signal-level inter-component communication.
     """
 
     def construct(
@@ -233,6 +243,10 @@ class BPredUnitCL(Component):
         s.hist_count = 0
 
         # --- Buffered operations for @update_ff ---
+        # RTL convertibility note: these use dynamic Python lists with
+        # .append()/.clear(). For RTL conversion, replace with fixed-size
+        # arrays + valid flags (max per-cycle ops bounded by
+        # fetch_width * max_threads).
         s._pending_updates = []
         s._pending_squashes = []
         s._pending_inserts = []
@@ -743,7 +757,7 @@ class BPredUnitCL(Component):
         s._pending_perf_branches = 0
 
         # Process sub-component @update_ff
-        s.btb.tick()
+        s.btb.seq_process_pending()
         s.cpred.apply_update_ff()
         # Process RAS deferred squash/commit buffers
         for req in s.ras._squash_buf:

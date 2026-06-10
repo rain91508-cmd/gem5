@@ -185,6 +185,7 @@ class TestResetClearStates:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
+        pt.latch_state()  # Commit next-cycle queue to current state
         pt.clear_states()
         assert pt.get_fetch_queue_size() == 1
 
@@ -303,6 +304,7 @@ class TestDoSquash:
         pt._status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
+        pt.latch_state()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 2
         pt.do_squash(0x2000, 0)
         assert pt.get_fetch_queue_size() == 0
@@ -367,6 +369,7 @@ class TestBuildInstAndDrain:
         """PT-64: build_inst() pushes to fetchQueue (Section 2.5 step 6)."""
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
+        pt.latch_state()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 1
 
     def test_pt65_build_inst_with_fault(self):
@@ -387,6 +390,7 @@ class TestBuildInstAndDrain:
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         pt.build_inst(pc=0x1008, next_pc=0x100C)
+        pt.latch_state()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(2)
         assert len(result) == 2
         assert pt.get_fetch_queue_size() == 1
@@ -396,6 +400,7 @@ class TestBuildInstAndDrain:
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
+        pt.latch_state()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(10)
         assert len(result) == 2
         assert pt.get_fetch_queue_size() == 0
@@ -405,6 +410,7 @@ class TestBuildInstAndDrain:
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
+        pt.latch_state()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(2)
         assert result[0].fd_inst_pc == 0x1000
         assert result[1].fd_inst_pc == 0x1004
@@ -427,6 +433,7 @@ class TestIsDrained:
         """PT-71: Not drained when fetchQueue has entries."""
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
+        pt.latch_state()
         assert pt.is_drained() is False
 
     def test_pt72_not_drained_with_fault_pending(self):
@@ -980,8 +987,10 @@ class TestSquashHandling:
             itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=42),
         )
         pt._finish_translation(itlb_resp)
+        pt.latch_state()
         assert pt.get_fetch_queue_size() == 1
-        assert pt._fetch_queue[-1].fd_inst_fault == 42
+        fault_insts = pt.drain_fetch_queue(1)
+        assert fault_insts[0].fd_inst_fault == 42
         assert pt._next_status == FetchStatus.TrapPending
 
     def test_pt210_squashing_to_ftq_wait(self):
@@ -1103,8 +1112,10 @@ class TestFinishTranslation:
             itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=7),
         )
         pt._finish_translation(itlb_resp)
+        pt.latch_state()
         assert pt.get_fetch_queue_size() == 1
-        assert pt._fetch_queue[-1].fd_inst_fault == 7
+        fault_insts = pt.drain_fetch_queue(1)
+        assert fault_insts[0].fd_inst_fault == 7
         assert pt._next_status == FetchStatus.TrapPending
 
     def test_pt234_itlb_success_issues_icache_req(self):

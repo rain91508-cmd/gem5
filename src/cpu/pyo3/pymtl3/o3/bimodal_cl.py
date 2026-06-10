@@ -59,13 +59,21 @@ class BimodalCL(Component):
     squash_req(req)
         Buffers a squash request for the next clock edge.  Always rdy.
 
+    Clock-edge contract
+    -------------------
+    ``sim_tick()`` / ``sim_reset()`` drive the ``@update_ff`` block
+    (``up_bimodal``) which processes all buffered state mutations.
+    On reset: counters zeroed, checkpoint SRAM reset, pending updates
+    cleared.  On normal cycle: pending train/squash operations applied,
+    then buffer cleared.
+
     State invariants
     ----------------
     - ``counters[i]`` is always in ``[0, 3]`` (2-bit saturating).
     - ``_chkpt`` maintains FIFO order: alloc at head, release from head
       (commit) or tail (squash).
     - ``_pending_updates`` is empty at cycle boundaries (drained by
-      ``apply_update_ff``).
+      ``up_bimodal`` / ``apply_update_ff``).
     """
 
     def construct(
@@ -89,6 +97,10 @@ class BimodalCL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
+        # RTL convertibility note: _pending_updates uses dynamic Python list
+        # with .append()/.clear(). For RTL conversion, replace with a
+        # fixed-size array + valid flags (max per-cycle ops bounded by
+        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -117,6 +129,30 @@ class BimodalCL(Component):
             rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
+
+        # ------------------------------------------------------------------
+        # @update_ff — sequential state updates driven by sim_tick()
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_bimodal():
+            if s.reset:
+                # Reset all state
+                s.counters = [0] * s.num_entries
+                s._chkpt.reset()
+                s._pending_updates.clear()
+            else:
+                # Process all buffered operations
+                for op_type, req in s._pending_updates:
+                    if op_type == "train":
+                        s._do_train(req)
+                    elif op_type == "squash":
+                        s._do_squash(req)
+                s._pending_updates.clear()
+
+        # Expose for test harness (mock environment calls this directly;
+        # real PyMTL3 runtime invokes @update_ff automatically)
+        s.up_bimodal = up_bimodal
 
     # ------------------------------------------------------------------
     # Index computation
@@ -198,19 +234,14 @@ class BimodalCL(Component):
     # ------------------------------------------------------------------
 
     def apply_update_ff(s):
-        """Apply all buffered @update_ff operations.
+        """Compatibility wrapper — delegates to the @update_ff block.
 
-        In the real PyMTL3 runtime, @update_ff is invoked automatically
-        at the clock edge.  In the mock environment, tests call this
-        explicitly to flush pending operations.
+        Prefer using ``sim_tick()`` / ``sim_reset()`` which invoke
+        ``s.up_bimodal()`` automatically.  This method exists so that
+        existing test code calling ``apply_update_ff()`` continues to
+        work.
         """
-        # Parallel scan: OK for small N (bounded by per-cycle operation count)
-        for op_type, req in s._pending_updates:
-            if op_type == "train":
-                s._do_train(req)
-            elif op_type == "squash":
-                s._do_squash(req)
-        s._pending_updates.clear()
+        s.up_bimodal()
 
     # ------------------------------------------------------------------
     # @update_ff implementations

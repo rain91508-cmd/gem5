@@ -48,12 +48,14 @@ class GshareCL(Component):
     ------------------
     - lookup_req: rdy when checkpoint SRAM is not full
     - update_hist_req / train_req / squash_req: always rdy
+    - sim_tick() drives the @update_ff block (up_gshare) which commits
+      all buffered state mutations; sim_reset() drives it with s.reset=True
 
     State Invariants
     ----------------
     - counters[i] in [0, 3] for all i
     - ghr[tid] always masked by _ghr_mask
-    - _pending_updates empty at cycle boundaries (after apply_update_ff)
+    - _pending_updates empty at cycle boundaries (after up_gshare)
     """
 
     def construct(
@@ -85,6 +87,10 @@ class GshareCL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
+        # RTL convertibility note: _pending_updates uses dynamic Python list
+        # with .append()/.clear(). For RTL conversion, replace with a
+        # fixed-size array + valid flags (max per-cycle ops bounded by
+        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -113,6 +119,43 @@ class GshareCL(Component):
             rdy=lambda: not s._chkpt.is_full(),
             Type=CPredPlaceholderReq,
         )
+
+        # ------------------------------------------------------------------
+        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_gshare():
+            """Process all buffered operations (sequential logic).
+
+            On reset (s.reset): clear counters, GHR, checkpoints, and
+            pending updates.
+            On normal cycle: process all pending update_hist, train, and
+            squash operations, then clear the pending buffer.
+            """
+            if s.reset:
+                # Reset all counters to zero
+                for i in range(s.num_counters):
+                    s.counters[i] = 0
+                # Reset all GHRs to zero
+                for tid in range(s.num_threads):
+                    s.ghr[tid] = 0
+                # Reset checkpoint SRAM
+                s._chkpt.reset()
+                # Clear pending updates
+                s._pending_updates.clear()
+            else:
+                # Process all pending operations in order
+                for op_type, req in s._pending_updates:
+                    if op_type == "update_hist":
+                        s._do_update_hist(req)
+                    elif op_type == "train":
+                        s._do_train(req)
+                    elif op_type == "squash":
+                        s._do_squash(req)
+                s._pending_updates.clear()
+
+        s.up_gshare = up_gshare
 
     # ------------------------------------------------------------------
     # Index computation
@@ -196,21 +239,13 @@ class GshareCL(Component):
     # ------------------------------------------------------------------
 
     def apply_update_ff(s):
-        """Apply all buffered @update_ff operations.
+        """Compatibility wrapper: delegates to the @update_ff block.
 
         In the real PyMTL3 runtime, @update_ff is invoked automatically
-        at the clock edge.  In the mock environment, tests call this
-        explicitly to flush pending operations.
+        by sim_tick() at the clock edge.  In the mock environment, tests
+        may call this method explicitly to flush pending operations.
         """
-        # Parallel scan: OK for small N (bounded by per-cycle operation count)
-        for op_type, req in s._pending_updates:
-            if op_type == "update_hist":
-                s._do_update_hist(req)
-            elif op_type == "train":
-                s._do_train(req)
-            elif op_type == "squash":
-                s._do_squash(req)
-        s._pending_updates.clear()
+        s.up_gshare()
 
     # ------------------------------------------------------------------
     # @update_ff implementations

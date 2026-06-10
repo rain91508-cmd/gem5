@@ -441,3 +441,7 @@ class FTQCL(Component):
                     s._ftq_status[tid] = FTQCL.VALID
             else:
                 pass
+
+        # Expose for test harness (mock environment calls this directly;
+        # real PyMTL3 runtime invokes @update_ff automatically)
+        s.up_ftq = up_ftq

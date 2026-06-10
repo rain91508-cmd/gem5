@@ -18,10 +18,12 @@ _mock_pymtl3 = types.ModuleType("pymtl3")
 
 
 def _update_once(func):
+    func._is_update_once = True
     return func
 
 
 def _update_ff(func):
+    func._is_update_ff = True
     return func
 
 
@@ -33,9 +35,55 @@ class _Component:
     def __init__(self, **kwargs):
         self.reset = False
         self.construct(**kwargs)
+        # Collect update blocks
+        self._update_once_blocks = []
+        self._update_ff_blocks = []
+        for name in dir(self):
+            attr = getattr(self, name, None)
+            if callable(attr):
+                if hasattr(attr, '_is_update_once'):
+                    self._update_once_blocks.append(attr)
+                elif hasattr(attr, '_is_update_ff'):
+                    self._update_ff_blocks.append(attr)
 
     def construct(s, **kwargs):
         raise NotImplementedError("Subclasses must implement construct()")
+
+    def sim_reset(self):
+        """Simulate reset for one cycle (matches PyMTL3 framework behavior).
+
+        Sets reset=True, runs @update_once blocks then @update_ff, then
+        sets reset=False.
+        """
+        self.reset = True
+        # Run @update_once blocks (init next-state from reg)
+        if hasattr(self, 'up_init_next_state') and callable(self.up_init_next_state):
+            self.up_init_next_state()
+        # Run @update_once tick processing
+        if hasattr(self, 'up_tick') and callable(self.up_tick):
+            self.up_tick()
+        # Run @update_ff (sees reset=True, clears all state)
+        if hasattr(self, 'up_bac') and callable(self.up_bac):
+            self.up_bac()
+        self.reset = False
+
+    def sim_tick(self):
+        """Advance one cycle (matches PyMTL3 framework sim_tick behavior).
+
+        Execution order per pymtl3 skill:
+        1. @update_once blocks (interface logic, combinational)
+        2. @update_ff blocks (sequential logic, clock edge)
+
+        NOTE: Does NOT call up_init_next_state() because bac_resteer
+        writes to _next_* before sim_tick(), and up_init_next_state
+        would overwrite those writes.
+        """
+        # Run @update_once blocks (NOT up_init_next_state)
+        if hasattr(self, 'up_tick') and callable(self.up_tick):
+            self.up_tick()
+        # Run @update_ff blocks
+        if hasattr(self, 'up_bac') and callable(self.up_bac):
+            self.up_bac()
 
 
 class _CalleeIfcCL:
@@ -137,7 +185,7 @@ import pytest
 def make_bac(**kwargs):
     """Construct a BACCL instance with default parameters.
 
-    Returns the BACCL object with reset=False (ready for testing).
+    Returns the BACCL object after sim_reset() (ready for testing).
     """
     from o3.bac_cl import BACCL
 
@@ -150,7 +198,7 @@ def make_bac(**kwargs):
     }
     defaults.update(kwargs)
     bac = BACCL(**defaults)
-    bac.reset = False
+    bac.sim_reset()
     return bac
 
 
