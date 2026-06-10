@@ -30,7 +30,7 @@ class BPUPredictReq:
     bpu_predict_req_valid: bool = False  # request valid
     bpu_predict_pc: int = 0  # PC to predict, AddrWidth=64
     bpu_predict_seqnum: int = 0  # sequence number, SeqNumWidth=48
-    bpu_predict_tid: int = 0  # thread ID
+    bpu_predict_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

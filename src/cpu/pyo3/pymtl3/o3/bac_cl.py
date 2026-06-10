@@ -1,6 +1,7 @@
 import os
 import sys
 from dataclasses import dataclass
+from enum import IntEnum
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -9,10 +10,7 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import *
 
 from .bpred_unit_cl import BPredUnitCL
-from .ftq_cl import (
-    FTQCL,
-    FTQEntry,
-)
+from .ftq_cl import FTQCL
 from .interfaces.bac_ctrl_ifc import (
     BACTickReq,
     BACTickResp,
@@ -30,7 +28,7 @@ from .interfaces.bpu_predict_ifc import (
     BPUPredictReq,
     BPUPredictResp,
 )
-from .interfaces.bpu_squash_ifc import BPUSquashReq
+from .interfaces.bpu_squash_ifc import BPUSquashHistoryReq, BPUSquashReq
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .interfaces.fetch_bac_ifc import (
     BACToFetchResteerResp,
@@ -55,8 +53,8 @@ from .params import O3Params as P
 # ---------------------------------------------------------------------------
 
 
-class BACStatus:
-    """BAC per-thread status enum.
+class BACStatus(IntEnum):
+    """BAC per-thread status enum (3 bits).
 
     Spec reference: Section 2.8.1 Thread Status Enum.
     ThreadStatusMax sentinel omitted per Section 9.3.
@@ -75,7 +73,13 @@ class BACStatus:
 # ---------------------------------------------------------------------------
 
 
-class BranchType:
+class BranchType(IntEnum):
+    """Branch type classification for BPU prediction and pre-decode (3 bits).
+
+    Values match BPredUnitCL. Used in BTB lookup responses and
+    pre-decode reconciliation (Section 2.5).
+    """
+
     NoBranch = 0
     Return = 1
     CallDirect = 2
@@ -91,7 +95,9 @@ class BranchType:
 # ---------------------------------------------------------------------------
 
 
-class SquashType:
+class SquashType(IntEnum):
+    """Squash type enum (1 bit). Spec reference: Section 3.4.3."""
+
     Simple = 0  # History-only rollback (trap, interrupt, non-control)
     Corrective = 1  # Direction + target correction (branch mispredict)
 
@@ -153,14 +159,11 @@ class BACCL(Component):
     All CalleeIfcCL interfaces have rdy()=True (always ready).
     BAC processes all requests combinationally within a cycle.
 
-    Architectural note — direct sub-component calls
-    ------------------------------------------------
-    This component directly calls FTQ methods (e.g., ``s._ftq.insert()``,
-    ``s._ftq.squash()``) instead of going through CallerIfcCL/CalleeIfcCL
-    interfaces. This is an accepted pattern for CL simulation where the
-    parent has full ownership of sub-components. For RTL conversion,
-    these direct calls must be replaced with proper CallerIfcCL/CalleeIfcCL
-    connections.
+    Sub-component interfaces
+    -----------------------
+    BAC communicates with FTQ and BPU through CallerIfcCL/CalleeIfcCL
+    interfaces. All FTQ and BPU method calls are routed through these
+    interfaces for RTL convertibility (Checklist Item 4).
 
     Spec reference: BAC Block Spec Section 1-9.
     """
@@ -178,6 +181,10 @@ class BACCL(Component):
             f"fetchTargetWidth ({fetch_target_width}) must be a multiple of "
             f"minInstSize ({min_inst_size})"
         )
+        assert max_ft_per_cycle <= 1, (
+            f"max_ft_per_cycle must be <= 1: FTQ insert buffer holds only "
+            f"one entry per tid per cycle; values > 1 silently drop targets"
+        )
         s._num_threads = num_threads
         s._ftq_entries = ftq_entries
         s._fetch_target_width = fetch_target_width
@@ -188,12 +195,7 @@ class BACCL(Component):
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL()
 
-        # FTQ sub-component (Section 3.5)
-        # NOTE: BAC calls FTQ methods directly (s.ftq.insert(), etc.) instead of
-        # through CallerIfcCL/CalleeIfcCL. This is a known deviation from the CL
-        # modeling checklist (Item 4). FTQ CalleeIfcCL interfaces will be added
-        # in a future session when FTQ is the target block.
-        # TODO: Replace direct FTQ method calls with CallerIfcCL/CalleeIfcCL interfaces for RTL convertibility
+        # FTQ sub-component — all calls routed through CallerIfcCL interfaces (Checklist Item 4)
         s.ftq = FTQCL(ftq_entries=ftq_entries, max_threads=num_threads)
 
         # --- Per-thread registered state (Section 2.8, 9.4) ---
@@ -201,10 +203,18 @@ class BACCL(Component):
         s._reg_bacPC = [0] * num_threads  # Per-thread PC register
         s._reg_bacStatus = [BACStatus.Idle] * num_threads  # Per-thread status
         s._reg_stalls = [StallFlags() for _ in range(num_threads)]
+        # NOTE: _reg_stalls/_next_stalls are never modified from default
+        # StallFlags() in the current CL model. All three sub-fields (fetch,
+        # bpu, drain) remain False permanently. Retained as state for future
+        # HW back-pressure implementation (Section 2.9). If back-pressure is
+        # not needed, these can be replaced with constants.
         s._reg_target_set = [False] * num_threads  # Multi-branch uOp target flag
-        # Note: target_set is set in updatePreDecode Case 3 (multi-branch
-        # microop) but not consumed in updatePC() for RISC-V, which has
-        # no microcoded branches. Retained for ISA-agnostic HW compatibility.
+        # NOTE: target_set is written to True in updatePreDecode Case 3
+        # (multi-branch uOp) but never consumed by any logic.
+        # In RISC-V (no microcoded branches), this flag has no effect.
+        # Retained for ISA-agnostic HW compatibility — future ISAs or
+        # HW implementations may consume it in updatePC(). If no consumer
+        # is planned, this can be removed.
         s._reg_ft_seq_counter = 0  # Global FT sequence number
         # Per-thread pending bac_resteer_ack (Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
@@ -247,6 +257,44 @@ class BACCL(Component):
         s.bpu_btb_lookup //= s.bpu.btb_lookup_req
         s.bpu_placeholder_req //= s.bpu.placeholder_req
         s.bpu_insert_req //= s.bpu.insert_req
+
+        # --- FTQ split interface callers (BAC -> FTQ) ---
+        s.ftq_insert = CallerIfcCL(Type=None)
+        s.ftq_read_head = CallerIfcCL(Type=None)  # Returns ReadHeadResp
+        s.ftq_squash = CallerIfcCL(Type=None)
+        s.ftq_invalidate = CallerIfcCL(Type=None)
+        s.ftq_lock = CallerIfcCL(Type=None)
+        s.ftq_reset_state = CallerIfcCL(Type=None)
+        s.ftq_is_full = CallerIfcCL(Type=None)   # Returns bool
+        s.ftq_is_ready = CallerIfcCL(Type=None)   # Returns bool
+        s.ftq_is_locked = CallerIfcCL(Type=None)  # Returns bool
+        s.ftq_find_entry_by_seqnum = CallerIfcCL(Type=None)  # Returns (idx, entry)
+        s.ftq_get_entries_backward = CallerIfcCL(Type=None)  # Returns list
+        s.ftq_update_actually_taken = CallerIfcCL(Type=None)
+        s.ftq_clear_bpu_history = CallerIfcCL(Type=None)
+        s.ftq_set_placeholder_hist = CallerIfcCL(Type=None)
+
+        # Wire BAC FTQ callers to FTQ callees
+        s.ftq_insert //= s.ftq.bac_to_ftq
+        s.ftq_read_head //= s.ftq.read_head_ifc
+        s.ftq_squash //= s.ftq.squash_ifc
+        s.ftq_invalidate //= s.ftq.invalidate_ifc
+        s.ftq_lock //= s.ftq.lock_ifc
+        s.ftq_reset_state //= s.ftq.reset_state_ifc
+        s.ftq_is_full //= s.ftq.is_full_ifc
+        s.ftq_is_ready //= s.ftq.is_ready_ifc
+        s.ftq_is_locked //= s.ftq.is_locked_ifc
+        s.ftq_find_entry_by_seqnum //= s.ftq.find_entry_by_seqnum_ifc
+        s.ftq_get_entries_backward //= s.ftq.get_entries_backward_ifc
+        s.ftq_update_actually_taken //= s.ftq.update_actually_taken_ifc
+        s.ftq_clear_bpu_history //= s.ftq.clear_bpu_history_ifc
+        s.ftq_set_placeholder_hist //= s.ftq.set_placeholder_hist_ifc
+
+        # BPU drain complete caller
+        s.bpu_drain_complete = CallerIfcCL(Type=None)
+
+        # Wire BPU drain complete
+        s.bpu_drain_complete //= s.bpu.drain_complete_req
 
         # ===================================================================
         # @update_once — Initialize next-state from registered state
@@ -398,9 +446,10 @@ class BACCL(Component):
                 )
                 # Write actuallyTaken to FTQ entry (Section 3.4.2.1)
                 done_seq = tick_req.bc_done_seqnum[tid]
-                _, ft_entry = s.ftq.find_entry_by_seqnum(done_seq, tid)
+                # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
+                _, ft_entry = s.ftq_find_entry_by_seqnum(done_seq, tid)
                 if ft_entry is not None:
-                    ft_entry.actually_taken = tick_req.bc_branch_taken[tid]
+                    s.ftq_update_actually_taken(done_seq, tid, tick_req.bc_branch_taken[tid])
                 # Does NOT return — falls through to lower priorities
 
             # Priority 3: Decode squash (Section 3.3.2)
@@ -445,7 +494,7 @@ class BACCL(Component):
             # Priority 5: Drain stall (Section 2.9)
             if tick_req.bc_drain_stall[tid]:
                 s._squash_bpu_histories(tid)
-                s.ftq.squash(tid)
+                s.ftq_squash(tid)
                 s._next_bacStatus[tid] = BACStatus.Idle
                 return s._next_bacStatus[tid] != old_status
 
@@ -456,18 +505,18 @@ class BACCL(Component):
                 return s._next_bacStatus[tid] != old_status
 
             # Priority 7: FTQ not ready (not Idle)
-            if not s.ftq.is_ready(tid) and s._next_bacStatus[tid] != BACStatus.Idle:
+            if not s.ftq_is_ready(tid) and s._next_bacStatus[tid] != BACStatus.Idle:
                 s._next_bacStatus[tid] = BACStatus.Idle
                 return s._next_bacStatus[tid] != old_status
 
             # Priority 8: FTQ locked while Running
-            if s.ftq.is_locked(tid) and s._next_bacStatus[tid] == BACStatus.Running:
+            if s.ftq_is_locked(tid) and s._next_bacStatus[tid] == BACStatus.Running:
                 s._next_bacStatus[tid] = BACStatus.FTQLocked
                 return s._next_bacStatus[tid] != old_status
 
             # Priority 9: FTQ unlocked while FTQLocked
             if (
-                not s.ftq.is_locked(tid)
+                not s.ftq_is_locked(tid)
                 and s._next_bacStatus[tid] == BACStatus.FTQLocked
             ):
                 s._next_bacStatus[tid] = BACStatus.Running
@@ -475,26 +524,31 @@ class BACCL(Component):
 
             # Priority 10: FTQ not full while FTQFull
             if (
-                not s.ftq.is_full()
+                not s.ftq_is_full()
                 and s._next_bacStatus[tid] == BACStatus.FTQFull
             ):
                 s._next_bacStatus[tid] = BACStatus.Running
                 return s._next_bacStatus[tid] != old_status
 
             # Priority 11: Was Squashing -> Running (one-cycle transient)
-            if s._next_bacStatus[tid] == BACStatus.Squashing:
+            # Must gate on _reg_bacStatus (committed state) to guarantee
+            # the Squashing transient persists through at least one @update_ff
+            # commit before transitioning. Using _next_bacStatus would allow
+            # bac_resteer + tick_req in the same cycle to skip Squashing
+            # entirely, losing the resteer_ack signal (Section 3.6).
+            if s._reg_bacStatus[tid] == BACStatus.Squashing:
                 s._next_bacStatus[tid] = BACStatus.Running
                 # Clear pending_resteer_ack only when this transition fires
                 s._next_pending_resteer_ack[tid] = False
                 return True
 
             # Priority 12: FTQ full
-            if s.ftq.is_full():
+            if s.ftq_is_full():
                 s._next_bacStatus[tid] = BACStatus.FTQFull
                 return s._next_bacStatus[tid] != old_status
 
             # Priority 13: FTQ ready + was Idle or Blocked -> Running
-            if s.ftq.is_ready(tid) and s._next_bacStatus[tid] in (
+            if s.ftq_is_ready(tid) and s._next_bacStatus[tid] in (
                 BACStatus.Idle,
                 BACStatus.Blocked,
             ):
@@ -533,6 +587,9 @@ class BACCL(Component):
 
             # Outer loop: bounded by max_ft_per_cycle (Checklist Item 2)
             for _ in range(s._max_ft_per_cycle):
+                # Limit taken predictions per cycle: each taken prediction
+                # consumes a redirect port; hardware has max_taken_pred_per_cycle
+                # such ports (Section 2.3).
                 if num_taken >= s._max_taken_pred_per_cycle:
                     break
 
@@ -561,13 +618,17 @@ class BACCL(Component):
                         branch_found = True
                         break
 
-                    # Check fetch target width boundary
+                    # A single FTQ entry covers exactly fetch_target_width bytes;
+                    # scanning beyond would span two FT entries, which is not
+                    # allowed (Section 2.3: one FT per BTB scan pass).
                     if (search_addr - start_addr) >= s._fetch_target_width:
                         break
 
                     search_addr += s._min_inst_size
 
-                # Set end PC
+                # end_pc semantics differ by case:
+                #   branch_found: end_pc = branch instruction PC (exit point of this FT)
+                #   no branch:    end_pc = last scanned address (FT spans full scan range)
                 end_pc = search_addr
 
                 # Every fetch target gets a unique sequence number
@@ -639,7 +700,7 @@ class BACCL(Component):
 
                 # Insert into FTQ (buffered — always returns True;
                 # actual validation happens in @update_ff)
-                s.ftq.insert(tid, ftq_req)
+                s.ftq_insert(ftq_req)
 
                 num_ft += 1
 
@@ -648,7 +709,7 @@ class BACCL(Component):
                 s._next_bacPC[tid] = next_pc
 
                 # Check FTQ full (Section 2.3 mid-cycle handling)
-                if s.ftq.is_full():
+                if s.ftq_is_full():
                     s._next_bacStatus[tid] = BACStatus.FTQFull
                     status_changed = True
                     break
@@ -667,22 +728,22 @@ class BACCL(Component):
             Per Section 9.2, bulk squash (O(1)) is the target
             implementation, but this CL model uses per-entry iteration.
             # Per-entry iteration: OK for small FTQ (N<=64), target O(1) bulk squash for RTL
+
+            Refactored from callback pattern (for_all_backward) to
+            explicit iteration via get_entries_backward, eliminating
+            the cross-component callback violation (Checklist Item 4.2).
             """
-
-            def revert_entry(entry):
-                if entry.bpu_history_valid:
-                    # Call BPU squash_history for this entry
-                    # (Section 3.4.5: bpu_squash_history_valid/anchor)
-                    s.bpu_squash_history(
-                        squash_history_valid=True,
-                        squash_history_anchor=entry.bpred_hist,
-                        squash_history_tid=tid,
-                    )
-                    entry.bpred_hist = 0
-                    entry.bpu_history_valid = False
-
             # Reverse (tail-to-head) order is required because younger FTQ entries may reference history anchors that are supersets of older entries; reverting youngest-first prevents corrupting anchors that older entries still depend on.
-            s.ftq.for_all_backward(tid, revert_entry)
+            for entry in s.ftq_get_entries_backward(tid):
+                if entry.bpu_history_valid:
+                    s.bpu_squash_history(
+                        BPUSquashHistoryReq(
+                            squash_history_valid=True,
+                            squash_history_anchor=entry.bpred_hist,
+                            squash_history_tid=tid,
+                        )
+                    )
+                    s.ftq_clear_bpu_history(entry.seqnum, tid)
 
         s._squash_bpu_histories = _squash_bpu_histories
 
@@ -696,7 +757,7 @@ class BACCL(Component):
             """
             s._next_bacStatus[tid] = BACStatus.Squashing
             s._next_bacPC[tid] = new_pc
-            s.ftq.squash(tid)
+            s.ftq_squash(tid)
 
         s._squash = _squash
 
@@ -738,7 +799,7 @@ class BACCL(Component):
             # After squash clears entries, invalidate prevents Fetch
             # from consuming until clearStates() is called.
             if req.bac_resteer_req_invalidate_ftq:
-                s.ftq.invalidate(tid)
+                s.ftq_invalidate(tid)
 
             # Defer ack to next cycle (Section 3.6 protocol)
             # ack is asserted when Squashing -> Running transition occurs
@@ -775,7 +836,7 @@ class BACCL(Component):
             s._next_target_set[tid] = False
             s._next_pending_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
-            s.ftq.reset_state(tid)
+            s.ftq_reset_state(tid)
 
         s.clear_states = clear_states
 
@@ -791,7 +852,7 @@ class BACCL(Component):
             s._next_target_set[tid] = False
             s._next_pending_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
-            s.ftq.reset_state(tid)
+            s.ftq_reset_state(tid)
 
         s.deactivate_thread = deactivate_thread
 
@@ -812,12 +873,10 @@ class BACCL(Component):
 
             Returns True when no pending operations remain.
             """
-            # Check BPU drain status
-            # TODO: Replace direct s.bpu.drain_complete_req() call with CallerIfcCL interface
-            if hasattr(s.bpu, "drain_complete_req"):
-                resp = s.bpu.drain_complete_req(None)
-                if resp is not None and not resp:
-                    return False
+            # Check BPU drain status via CallerIfcCL interface
+            resp = s.bpu_drain_complete(None)
+            if resp is not None and not resp:
+                return False
             # Check all threads are Idle
             for tid in range(s._num_threads):
                 if s._next_bacStatus[tid] not in (BACStatus.Idle,):
@@ -892,13 +951,14 @@ class BACCL(Component):
             if req.updatepc_ft_ptr != 0:
                 # Check if this instruction is the exit of the current FT
                 # or if FTQ became invalid
-                ft_entry = s.ftq.read_head(tid).head_entry
+                # O(N) _count_for_tid scan inside read_head — Parallel scan: OK for small FTQ (N<=64)
+                ft_entry = s.ftq_read_head(tid).head_entry
                 if ft_entry is not None:
                     is_exit = req.updatepc_inst_pc == ft_entry.end_pc and (
                         not req.updatepc_inst_is_microop
                         or req.updatepc_inst_is_last_microop
                     )
-                    if is_exit or not s.ftq.is_ready(tid):
+                    if is_exit or not s.ftq_is_ready(tid):
                         ft_consumed = True
 
             return UpdatePCResp(
@@ -933,16 +993,19 @@ class BACCL(Component):
 
             # Find the FTQ entry for this branch
             # Use seqnum-based lookup (Section 3.4.2.1), fall back to read_head
+            # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
             if req.updatepd_seqnum != 0:
-                _, ft_entry = s.ftq.find_entry_by_seqnum(
+                _, ft_entry = s.ftq_find_entry_by_seqnum(
                     req.updatepd_seqnum, tid
                 )
             else:
                 ft_entry = None
             if ft_entry is None:
-                head_resp = s.ftq.read_head(tid)
+                # O(N) _count_for_tid scan inside read_head — Parallel scan: OK for small FTQ (N<=64)
+                head_resp = s.ftq_read_head(tid)
                 if head_resp.head_valid and head_resp.head_entry is not None:
-                    _, ft_entry = s.ftq.find_entry_by_seqnum(
+                    # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
+                    _, ft_entry = s.ftq_find_entry_by_seqnum(
                         head_resp.head_entry.ft_seqnum, tid
                     )
             if ft_entry is None or not ft_entry.valid:
@@ -960,7 +1023,7 @@ class BACCL(Component):
                 placeholder_resp = s.bpu_placeholder_req(placeholder_req)
                 # Store placeholder history in FTQ entry if available
                 if placeholder_resp is not None:
-                    _store_placeholder_hist(ft_entry, placeholder_resp)
+                    _store_placeholder_hist(ft_entry, placeholder_resp, tid)
                 taken = False  # Placeholder assumes not-taken
                 hist_assigned = True
                 return UpdatePreDecodeResp(
@@ -991,8 +1054,7 @@ class BACCL(Component):
                 target = ft_entry.pred_target
                 hist_assigned = True
                 # Clear bpred_hist after pop (prevent stale references)
-                ft_entry.bpred_hist = 0
-                ft_entry.bpu_history_valid = False
+                s.ftq_clear_bpu_history(ft_entry.seqnum, tid)
 
             # --- Case 2: Type mismatch (Section 2.5 Case 2) ---
             # Exit branch with valid history BUT BTB type differs from
@@ -1004,7 +1066,7 @@ class BACCL(Component):
             ):
                 # Type mismatch detected: squash histories and lock FTQ
                 s._squash_bpu_histories(tid)
-                s.ftq.lock(tid)
+                s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
                 # Create placeholder for the branch
@@ -1019,7 +1081,7 @@ class BACCL(Component):
                     bpu_placeholder_tid=tid,
                 )
                 placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp)
+                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
 
             # --- Case 3: Multi-branch microcoded (Section 2.5 Case 3) ---
             # Must be checked before Case 4 to prevent misrouting.
@@ -1031,7 +1093,7 @@ class BACCL(Component):
                 s._squash_bpu_histories(tid)
 
                 # Step 2: Lock FTQ
-                s.ftq.lock(tid)
+                s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
 
@@ -1063,7 +1125,7 @@ class BACCL(Component):
                     bpu_placeholder_tid=tid,
                 )
                 placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp)
+                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
                 taken = False
                 hist_assigned = True
 
@@ -1080,7 +1142,7 @@ class BACCL(Component):
                     bpu_placeholder_tid=tid,
                 )
                 placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp)
+                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
                 taken = False
                 hist_assigned = True
 
@@ -1091,7 +1153,7 @@ class BACCL(Component):
                 updatepd_hist_assigned=hist_assigned,
             )
 
-        def _store_placeholder_hist(ft_entry, placeholder_resp):
+        def _store_placeholder_hist(ft_entry, placeholder_resp, tid):
             """Store placeholder response history index in FTQ entry.
 
             Spec reference: Section 2.5 — placeholder allocates a BPU
@@ -1099,10 +1161,10 @@ class BACCL(Component):
             squash/update operations.
             """
             if ft_entry is not None and placeholder_resp is not None:
-                ft_entry.bpred_hist = (
-                    placeholder_resp.bpu_placeholder_resp_hist
+                s.ftq_set_placeholder_hist(
+                    ft_entry.seqnum, tid,
+                    placeholder_resp.bpu_placeholder_resp_hist,
                 )
-                ft_entry.bpu_history_valid = True
 
         s._update_pre_decode = _update_pre_decode
         s._store_placeholder_hist = _store_placeholder_hist
@@ -1165,16 +1227,16 @@ class BACCL(Component):
         s.tick_req_ifc = CalleeIfcCL(method=_receive_tick_req, rdy=lambda: True, Type=BACTickReq)
 
         # updatePC combinational interface (Section 3.7)
-        s.updatepc = CalleeIfcCL(method=s.update_pc, rdy=lambda: True)
+        s.updatepc = CalleeIfcCL(method=s.update_pc, rdy=lambda: True, Type=UpdatePCResp)
 
         # updatePreDecode interface (Section 2.5)
         s.update_predecode = CalleeIfcCL(
-            method=s._update_pre_decode, rdy=lambda: True
+            method=s._update_pre_decode, rdy=lambda: True, Type=UpdatePreDecodeResp
         )
 
         # Fetch -> BAC resteering (Section 3.6)
         s.bac_resteer_from_fetch = CalleeIfcCL(
-            method=s.bac_resteer, rdy=lambda: True
+            method=s.bac_resteer, rdy=lambda: True, Type=BACToFetchResteerResp
         )
 
         # deactivate_thread interface (Section 7.10)
@@ -1205,6 +1267,8 @@ class BACCL(Component):
                     s._next_pending_resteer_ack[tid] = False
                     s._reg_resteer_ack_output[tid] = False
                     s._next_resteer_ack_output[tid] = False
+                    s._pending_tick_req[tid] = None
+                    s._tick_resp[tid] = BACTickResp()
                 s._reg_ft_seq_counter = 0
                 s._next_ft_seq_counter = 0
             else:

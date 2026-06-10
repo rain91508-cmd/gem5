@@ -11,6 +11,7 @@ from pymtl3 import *
 from .interfaces.ftq_ctrl_ifc import FTQInsertReq
 from .interfaces.ftq_pop_head_ifc import PopHeadReq, PopHeadResp
 from .interfaces.ftq_read_head_ifc import FTQHeadEntry, ReadHeadResp
+from .interfaces.ftq_iter_ifc import IterEntryResp
 from .interfaces.ftq_fetch_ifc import FtqToFetchReq
 from .params import O3Params as P
 
@@ -221,6 +222,60 @@ class FTQCL(Component):
             return True
 
         s.is_head_ready_ifc = CalleeIfcCL(method=lambda tid: s.is_head_ready(tid), rdy=is_head_ready_rdy)
+
+        def find_entry_by_seqnum_rdy():
+            return True  # Combinational lookup, always ready
+
+        s.find_entry_by_seqnum_ifc = CalleeIfcCL(
+            method=lambda seqnum, tid: s.find_entry_by_seqnum(seqnum, tid),
+            rdy=find_entry_by_seqnum_rdy,
+        )
+
+        def is_ready_rdy():
+            return True
+
+        s.is_ready_ifc = CalleeIfcCL(
+            method=lambda tid: s.is_ready(tid), rdy=is_ready_rdy
+        )
+
+        def is_locked_rdy():
+            return True
+
+        s.is_locked_ifc = CalleeIfcCL(
+            method=lambda tid: s.is_locked(tid), rdy=is_locked_rdy
+        )
+
+        def get_entries_backward_rdy():
+            return True
+
+        s.get_entries_backward_ifc = CalleeIfcCL(
+            method=lambda tid: s.get_entries_backward(tid),
+            rdy=get_entries_backward_rdy,
+        )
+
+        def update_actually_taken_rdy():
+            return True
+
+        s.update_actually_taken_ifc = CalleeIfcCL(
+            method=lambda seqnum, tid, value: s.update_actually_taken(seqnum, tid, value),
+            rdy=update_actually_taken_rdy,
+        )
+
+        def clear_bpu_history_rdy():
+            return True
+
+        s.clear_bpu_history_ifc = CalleeIfcCL(
+            method=lambda seqnum, tid: s.clear_bpu_history(seqnum, tid),
+            rdy=clear_bpu_history_rdy,
+        )
+
+        def set_placeholder_hist_rdy():
+            return True
+
+        s.set_placeholder_hist_ifc = CalleeIfcCL(
+            method=lambda seqnum, tid, hist_ptr: s.set_placeholder_hist(seqnum, tid, hist_ptr),
+            rdy=set_placeholder_hist_rdy,
+        )
 
         # ----------------------------------------------------------------
         # Internal helpers
@@ -612,6 +667,83 @@ class FTQCL(Component):
                 idx = (idx - 1) % s._ftq_entries
 
         s.for_all_backward = for_all_backward
+
+        def get_entries_backward(tid):
+            """Return list of valid FTQEntry objects for tid in tail-to-head order.
+
+            Spec reference: Section 2.7.1 squashBpuHistories() iterates
+            in reverse order (tail-to-head) to revert BPU histories.
+
+            This method replaces for_all_backward() for cross-component
+            use: the caller drives the iteration instead of passing a
+            callback, eliminating cross-component callback patterns.
+
+            Iteration order: tail->head (youngest-to-oldest).
+            Returns list of FTQEntry references (may be empty).
+
+            Parallel scan: OK for small FTQ (N<=64 entries).
+            """
+            result = []
+            if s._count == 0:
+                return result
+            idx = (s._tail - 1) % s._ftq_entries
+            seen_valid = 0
+            for _ in range(s._ftq_entries):
+                entry = s._entries[idx]
+                if entry.valid:
+                    seen_valid += 1
+                    if entry.tid == tid:
+                        result.append(entry)
+                    if seen_valid >= s._count:
+                        break
+                if idx == s._head:
+                    break
+                idx = (idx - 1) % s._ftq_entries
+            return result
+
+        s.get_entries_backward = get_entries_backward
+
+        def update_actually_taken(seqnum, tid, value):
+            """Update the actually_taken field of an FTQ entry.
+
+            Spec reference: Section 3.4.2.1 commit writes actuallyTaken.
+            Combinational (immediate) update for CL simulation.
+            For RTL conversion, this must be buffered through @update_ff.
+            """
+            _, entry = s.find_entry_by_seqnum(seqnum, tid)
+            if entry is not None:
+                entry.actually_taken = value
+
+        s.update_actually_taken = update_actually_taken
+
+        def clear_bpu_history(seqnum, tid):
+            """Clear BPU history fields (bpred_hist, bpu_history_valid) of an FTQ entry.
+
+            Spec reference: Section 2.7.1 squashBpuHistories clears anchors.
+            Combinational (immediate) update for CL simulation.
+            For RTL conversion, this must be buffered through @update_ff.
+            """
+            _, entry = s.find_entry_by_seqnum(seqnum, tid)
+            if entry is not None:
+                entry.bpred_hist = 0
+                entry.bpu_history_valid = False
+
+        s.clear_bpu_history = clear_bpu_history
+
+        def set_placeholder_hist(seqnum, tid, hist_ptr):
+            """Set BPU history anchor in FTQ entry from placeholder response.
+
+            Spec reference: Section 2.5 — placeholder allocates a BPU
+            history entry that must be anchored to the FTQ.
+            Combinational (immediate) update for CL simulation.
+            For RTL conversion, this must be buffered through @update_ff.
+            """
+            _, entry = s.find_entry_by_seqnum(seqnum, tid)
+            if entry is not None:
+                entry.bpred_hist = hist_ptr
+                entry.bpu_history_valid = True
+
+        s.set_placeholder_hist = set_placeholder_hist
 
         def get_all_entries(tid):
             """Return list of all valid entries for a thread (head-to-tail).

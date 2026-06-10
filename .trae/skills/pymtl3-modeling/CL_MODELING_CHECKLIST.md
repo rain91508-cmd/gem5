@@ -60,8 +60,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - All interfaces have proper `rdy()` methods
 
 - [ ] **Callback or function pointer patterns are intentional**
-  - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface
-  - No action needed in CL unless the callback is used across component boundaries
+  - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface. No action needed in CL.  
 
 - [ ] **Handshake-only interfaces (`Type=None`) are truly data-less**
   - If data is passed implicitly, make it explicit in the interface type

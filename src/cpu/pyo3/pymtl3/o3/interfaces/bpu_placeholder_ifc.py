@@ -28,7 +28,7 @@ class BPUPlaceholderReq:
     bpu_placeholder_valid: bool = False  # placeholder request valid
     bpu_placeholder_pc: int = 0  # PC, AddrWidth=64
     bpu_placeholder_is_uncond: bool = False  # unconditional branch
-    bpu_placeholder_tid: int = 0  # thread ID
+    bpu_placeholder_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

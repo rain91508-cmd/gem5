@@ -28,7 +28,7 @@ class BPUInsertReq:
     bpu_insert_history_valid: bool = False  # history entry is valid
     bpu_insert_history_ptr: int = 0  # history pointer, HistPtrWidth=8
     bpu_insert_history_tid: int = (
-        0  # thread ID for per-thread history tracking
+        0  # ThreadIdWidth=log2(MaxThreads)
     )
 
     def to_dict(self) -> Dict[str, Any]:

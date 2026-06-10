@@ -100,7 +100,7 @@ class FTQStatusResp:
     ftq_is_empty: List[bool] = field(
         default_factory=lambda: [True] * P.MaxThreads
     )  # FTQ is empty
-    ftq_entry_count: int = 0  # Number of entries currently in FTQ
+    ftq_entry_count: int = 0  # max FTQEntries
 
     def to_dict(self) -> Dict[str, Any]:
         return {

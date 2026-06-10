@@ -62,7 +62,7 @@ from .interfaces.bpu_ras_ifc import (
     RASPushReq,
     RASSquashReq,
 )
-from .interfaces.bpu_squash_ifc import BPUSquashReq
+from .interfaces.bpu_squash_ifc import BPUSquashHistoryReq, BPUSquashReq
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .ras_cl import RASCL
 from .tage_cl import TAGECL
@@ -665,9 +665,9 @@ class BPredUnitCL(Component):
         """Buffer an insert request for @update_ff processing."""
         s._pending_inserts.append(req)
 
-    def _buffer_squash_history(s, **kwargs):
+    def _buffer_squash_history(s, req):
         """Buffer a squash_history request for @update_ff processing."""
-        s._pending_squash_history.append(kwargs)
+        s._pending_squash_history.append(req)
 
     def _buffer_drain_complete(s, req):
         """Return True when all history buffers and checkpoint SRAMs are empty."""
@@ -910,15 +910,15 @@ class BPredUnitCL(Component):
                     "rasHistIdx": -1,
                 }
 
-    def _do_squash_history(s, kwargs):
+    def _do_squash_history(s, req):
         """Spec Section 3.3: Single-entry squash by anchor index.
 
         Squashes a single history entry identified by anchor (hist_ptr).
         Calls squash on RAS, iPred, and cPred for that entry, then
         releases it and updates hist_count/hist_tail.
         """
-        valid = kwargs.get("squash_history_valid", False)
-        anchor = kwargs.get("squash_history_anchor", -1)
+        valid = req.squash_history_valid
+        anchor = req.squash_history_anchor
 
         if not valid or anchor < 0 or anchor >= s.max_hist_depth:
             return

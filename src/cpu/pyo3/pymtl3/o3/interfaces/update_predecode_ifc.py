@@ -40,7 +40,7 @@ class UpdatePreDecodeReq:
         False  # Microop is the last in its macroop
     )
     updatepd_inst_size: int = 4  # Instruction size in bytes (RISC-V: 4)
-    updatepd_ft_idx: int = 0  # Current FTQ entry index
+    updatepd_ft_idx: int = 0  # FTQPtrWidth=log2(FTQEntries)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

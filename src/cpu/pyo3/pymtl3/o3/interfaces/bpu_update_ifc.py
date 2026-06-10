@@ -30,7 +30,7 @@ class BPUUpdateReq:
     bpu_update_done_seqnum: int = (
         0  # completed sequence number, SeqNumWidth=48
     )
-    bpu_update_tid: int = 0  # thread ID
+    bpu_update_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

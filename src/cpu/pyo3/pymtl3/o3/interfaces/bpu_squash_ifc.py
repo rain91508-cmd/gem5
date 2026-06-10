@@ -55,3 +55,31 @@ class BPUSquashReq:
             bpu_squash_target=d.get("bpu_squash_target", 0),
             bpu_squash_taken=d.get("bpu_squash_taken", False),
         )
+
+
+@dataclass
+class BPUSquashHistoryReq:
+    """BPU squash_history request (Section 3.4.5).
+
+    Reverts a single BPU history entry identified by anchor index.
+    Used by BAC's squashBpuHistories() to rollback speculative history.
+    """
+
+    squash_history_valid: bool = False  # squash history valid
+    squash_history_anchor: int = 0  # history anchor index, HistPtrWidth=8
+    squash_history_tid: int = 0  # thread ID, ThreadIdWidth
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "squash_history_valid": bool(self.squash_history_valid),
+            "squash_history_anchor": self.squash_history_anchor & 0xFF,
+            "squash_history_tid": self.squash_history_tid,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "BPUSquashHistoryReq":
+        return cls(
+            squash_history_valid=d.get("squash_history_valid", False),
+            squash_history_anchor=d.get("squash_history_anchor", 0),
+            squash_history_tid=d.get("squash_history_tid", 0),
+        )

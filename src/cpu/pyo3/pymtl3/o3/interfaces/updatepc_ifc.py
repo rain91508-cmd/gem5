@@ -43,10 +43,10 @@ class UpdatePCReq:
     updatepc_inst_branch_type: int = (
         0  # Branch type from pre-decode, BranchTypeWidth=3
     )
-    updatepc_inst_size: int = 4  # Instruction size in bytes (RISC-V: 4)
+    updatepc_inst_size: int = 4  # InstSizeWidth (2 or 4 bytes)
     updatepc_fetch_pc: int = 0  # Current fetch PC (in/out), PCStateWidth=64
     updatepc_ft_ptr: int = 0  # Current FTQ entry pointer (0 = no active FT)
-    updatepc_tid: int = 0  # Thread ID
+    updatepc_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
     updatepc_is_call: bool = False  # Branch is a call
     updatepc_is_return: bool = False  # Branch is a return
     updatepc_is_uncond: bool = False  # Branch is unconditional

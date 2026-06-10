@@ -28,7 +28,7 @@ class BPUBTBLookupReq:
 
     bpu_btb_lookup_req_valid: bool = False  # lookup request valid
     bpu_btb_lookup_pc: int = 0  # PC to look up, AddrWidth=64
-    bpu_btb_lookup_tid: int = 0  # thread ID
+    bpu_btb_lookup_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
