@@ -134,7 +134,7 @@ class BACCL(Component):
       - Public accessors read from _next_* (same-cycle visibility)
       - resteer_ack_output reads from _reg_pending_resteer_ack (1-cycle delay)
       - Squashing is a one-cycle transient: set in cycle N, cleared in cycle N+1
-      - FTQFull implies ftq.is_full(tid) == True
+      - FTQFull implies ftq.is_full() == True
       - FTQLocked implies ftq.is_locked(tid) == True
 
     Interface contract:
@@ -475,7 +475,7 @@ class BACCL(Component):
 
             # Priority 10: FTQ not full while FTQFull
             if (
-                not s.ftq.is_full(tid)
+                not s.ftq.is_full()
                 and s._next_bacStatus[tid] == BACStatus.FTQFull
             ):
                 s._next_bacStatus[tid] = BACStatus.Running
@@ -489,7 +489,7 @@ class BACCL(Component):
                 return True
 
             # Priority 12: FTQ full
-            if s.ftq.is_full(tid):
+            if s.ftq.is_full():
                 s._next_bacStatus[tid] = BACStatus.FTQFull
                 return s._next_bacStatus[tid] != old_status
 
@@ -637,12 +637,9 @@ class BACCL(Component):
                     ftq_bpu_history_valid=bpu_hist_valid,
                 )
 
-                # Insert into FTQ
-                success = s.ftq.insert(tid, ftq_req)
-                if not success:
-                    # FTQ full — this shouldn't happen since we check isFull
-                    # in checkSignalsAndUpdate, but handle gracefully
-                    break
+                # Insert into FTQ (buffered — always returns True;
+                # actual validation happens in @update_ff)
+                s.ftq.insert(tid, ftq_req)
 
                 num_ft += 1
 
@@ -651,7 +648,7 @@ class BACCL(Component):
                 s._next_bacPC[tid] = next_pc
 
                 # Check FTQ full (Section 2.3 mid-cycle handling)
-                if s.ftq.is_full(tid):
+                if s.ftq.is_full():
                     s._next_bacStatus[tid] = BACStatus.FTQFull
                     status_changed = True
                     break
@@ -895,7 +892,7 @@ class BACCL(Component):
             if req.updatepc_ft_ptr != 0:
                 # Check if this instruction is the exit of the current FT
                 # or if FTQ became invalid
-                ft_entry = s.ftq.peek_head(tid)
+                ft_entry = s.ftq.read_head(tid).head_entry
                 if ft_entry is not None:
                     is_exit = req.updatepc_inst_pc == ft_entry.end_pc and (
                         not req.updatepc_inst_is_microop
@@ -935,7 +932,7 @@ class BACCL(Component):
             hist_assigned = False
 
             # Find the FTQ entry for this branch
-            # Use seqnum-based lookup (Section 3.4.2.1), fall back to peek_head
+            # Use seqnum-based lookup (Section 3.4.2.1), fall back to read_head
             if req.updatepd_seqnum != 0:
                 _, ft_entry = s.ftq.find_entry_by_seqnum(
                     req.updatepd_seqnum, tid
@@ -943,7 +940,11 @@ class BACCL(Component):
             else:
                 ft_entry = None
             if ft_entry is None:
-                ft_entry = s.ftq.peek_head(tid)
+                head_resp = s.ftq.read_head(tid)
+                if head_resp.head_valid and head_resp.head_entry is not None:
+                    _, ft_entry = s.ftq.find_entry_by_seqnum(
+                        head_resp.head_entry.ft_seqnum, tid
+                    )
             if ft_entry is None or not ft_entry.valid:
                 # No FTQ entry — create placeholder (Section 2.5 no history)
                 placeholder_req = BPUPlaceholderReq(

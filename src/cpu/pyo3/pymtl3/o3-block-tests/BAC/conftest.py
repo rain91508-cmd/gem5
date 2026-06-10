@@ -62,6 +62,9 @@ class _Component:
         # Run @update_once tick processing
         if hasattr(self, 'up_tick') and callable(self.up_tick):
             self.up_tick()
+        # Run @update_ff on sub-components (FTQ processes buffered ops)
+        if hasattr(self, 'ftq') and hasattr(self.ftq, 'up_ftq') and callable(self.ftq.up_ftq):
+            self.ftq.up_ftq()
         # Run @update_ff (sees reset=True, clears all state)
         if hasattr(self, 'up_bac') and callable(self.up_bac):
             self.up_bac()
@@ -70,14 +73,19 @@ class _Component:
     def sim_tick(self):
         """Advance one cycle (matches PyMTL3 framework sim_tick behavior).
 
-        Execution order per pymtl3 skill:
-        1. @update_once blocks (interface logic, combinational)
-        2. @update_ff blocks (sequential logic, clock edge)
+        Execution order:
+        1. @update_ff on sub-components (FTQ processes buffered ops from
+           previous cycle — runs at clock edge before combinational logic)
+        2. @update_once blocks (interface logic, combinational)
+        3. @update_ff blocks (sequential logic, clock edge)
 
         NOTE: Does NOT call up_init_next_state() because bac_resteer
         writes to _next_* before sim_tick(), and up_init_next_state
         would overwrite those writes.
         """
+        # Run @update_ff on sub-components first (FTQ processes buffered ops)
+        if hasattr(self, 'ftq') and hasattr(self.ftq, 'up_ftq') and callable(self.ftq.up_ftq):
+            self.ftq.up_ftq()
         # Run @update_once blocks (NOT up_init_next_state)
         if hasattr(self, 'up_tick') and callable(self.up_tick):
             self.up_tick()
@@ -234,6 +242,11 @@ def make_ftq_insert_req(**kwargs):
         kwargs["ftq_bpu_history_valid"] = bpred_hist != 0
 
     return FTQInsertReq(**kwargs)
+
+
+def tick_ftq(ftq):
+    """Advance FTQ by one cycle (processes pending operations)."""
+    ftq.up_ftq()
 
 
 def make_resteer_req(**kwargs):

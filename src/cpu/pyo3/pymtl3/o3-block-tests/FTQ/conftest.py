@@ -171,8 +171,8 @@ def make_read_head_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle.
 
-    Simulates the @update_ff behavior:
-    1. Process pending state updates (insert, popHead, squash, etc.)
-    2. Update head register (resolve SRAM read bubble)
+    Simulates the @update_ff behavior by calling up_ftq(),
+    which processes pending state updates (insert, popHead, squash, etc.)
+    and updates head registers (resolve SRAM read bubble).
     """
     ftq.up_ftq()
