@@ -33,7 +33,7 @@ class FTQInsertReq:
 
     ftq_entry_valid: bool = False  # Fetch target entry is valid this cycle
     ftq_seqnum: int = 0  # Fetch target sequence number, FTSeqNumWidth=16
-    ftq_tid: int = 0  # Thread ID
+    ftq_tid: int = 0  # Thread ID, ThreadIdWidth=log2(MaxThreads)
     ftq_start_pc: int = 0  # Start PC of the basic block, AddrWidth=64
     ftq_end_pc: int = 0  # End PC of the basic block, AddrWidth=64
     ftq_pred_target: int = (

@@ -45,7 +45,7 @@ class FTQHeadEntry:
     )
     start_pc: int = 0  # Start PC of the basic block, PCStateWidth=64
     end_pc: int = 0  # End PC of the basic block, PCStateWidth=64
-    pred_target: int = 0  # Predicted target PC (valid when is_branch=1)
+    pred_target: int = 0  # Predicted target PC, PCStateWidth=64 (valid when is_branch=1)
     is_branch: bool = False  # Basic block ends with a branch (BTB hit)
     branch_taken: bool = False  # Branch predicted taken
     bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8

@@ -7,6 +7,7 @@ from typing import (
 
 from .types import (
     _u8,
+    _u16,
     _u64,
 )
 
