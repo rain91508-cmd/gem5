@@ -630,10 +630,10 @@ whose timing classification differs:
 
 | BPU Operation | gem5 Method | Timing Classification | Notes |
 |---------------|-------------|-----------------------|-------|
-| History squash | `bpu->squashHistory()` | **Registered** (non-critical) | Called during branch type mismatch ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815)) and multi-branch microcoded paths ([bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840)). Rolls back speculative history — multi-cycle OK. |
+| History squash | `squashBpuHistories()` / `squash_to()` | **Registered** (non-critical) | Called during branch type mismatch ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815)) and multi-branch microcoded paths ([bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840)). Bulk rollback via `squash_to(oldest_anchor)` across all 4 BPU SRAMs — multi-cycle OK. |
 | Fresh prediction | `bpu->predict()` | **Registered** (non-critical) | Called in multi-branch microcoded path ([bac.cc:849](file:///home/cp/gem5/src/cpu/o3/bac.cc#L849)) and BTB-miss branch path (Case 4). **Must be registered in hardware** — the FTQ is already locked when the multi-branch path is taken (line 846), so BAC is halted in `FTQLocked` state and cannot generate new fetch targets. The prediction result is consumed only after the FTQ is unlocked via `bacResteer()`/`clearStates()`, which occurs at least one cycle later. This means the prediction can be pipelined without stalling Fetch. In gem5 C++, the call is synchronous within `updatePreDecode()`, but hardware should register this operation to avoid adding the full BPU prediction latency to the Fetch stage's combinational critical path. |
 
-In hardware, all three operations (`squashHistory`, `predict`) can be
+In hardware, both operations (`squashBpuHistories` / `squash_to`, `predict`) can be
 registered and pipelined — none need to complete within the same Fetch cycle.
 The `predict()` call in both the multi-branch and BTB-miss paths is
 particularly important to register: since the FTQ is locked and BAC is halted,
@@ -789,7 +789,7 @@ This must be called **before** flushing the FTQ to ensure predictor history
 is reverted before the FTQ entries are cleared.
 
 > **Cross-reference to BPU spec:** BAC's `squashBpuHistories()` orchestrates
-> the bulk `squash_to()` across all five storage structures. The BPU spec
+> the bulk `squash_to()` across the four BPU storage structures (hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint). The FTQ is handled separately by `ftq->squash()`. The BPU spec
 > defines the internal behavior of `squash_to()` for each sub-predictor
 > (restoring state from the checkpoint at `oldest_anchor`). The BAC spec
 > defines the iteration order (finding `oldest_anchor` from the FTQ) and the
@@ -811,9 +811,10 @@ is reverted before the FTQ entries are cleared.
 > maintains a "committed tail" pointer that tracks the boundary between
 > committed and speculative checkpoints. The protocol is:
 > - **Advanced on `bpu->update()` (commit):** When a branch is committed,
->   the committed tail pointer advances to the checkpoint entry with
->   `bb_idx == bpu_update_bb_idx`, effectively marking all entries up to
->   that point as committed.
+>   the BPU resolves `doneSeqNum` (from `bpu_update_done_seqnum`) to its
+>   corresponding `bb_idx` via internal lookup (seqNum-indexed SRAM or
+>   linked-list walk). The committed tail pointer advances to that `bb_idx`,
+>   effectively marking all entries up to that point as committed.
 > - **Reset on bulk squash:** On squash, the BPU's speculative tail pointer
 >   is reset to the committed tail pointer value, discarding all speculative
 >   entries younger than the committed tail in a single operation.
@@ -858,7 +859,7 @@ When a **Commit or Decode squash signal** arrives, BAC follows this sequence:
 
 ```
 1. squashBpuHistories(tid)     — Bulk squash all speculative BPU histories
-                                  via squash_to(oldest_anchor) across all 5 SRAMs
+                                  via squash_to(oldest_anchor) across all 4 BPU SRAMs
 2. squash(corrected_pc, tid)   — Flush FTQ, redirect bacPC, set status=Squashing
 3. bpu->squash(...)            — Revert BPU hist_buf entries
                                   — Simple squash: bpu->squash(bb_idx, tid)
@@ -1397,7 +1398,7 @@ by sequence number.
 | Signal | Width | Direction | Description | hist_buf Field |
 |--------|-------|-----------|-------------|----------------------|
 | `bpu_update_valid` | 1 | BAC → BPU | Update predictor with resolved branch | `bpu->update(doneSeqNum, tid)` triggers `commitBranch()` |
-| `bpu_update_seqnum` | SeqNumWidth | BAC → BPU | Sequence number of resolved branch | `seqNum` |
+| `bpu_update_done_seqnum` | SeqNumWidth | BAC → BPU | Sequence number up to which all branches are committed | `seqNum` |
 | `bpu_update_tid` | ThreadIdWidth | BAC → BPU | Thread ID | `tid` |
 | `bpu_update_pc` | AddrWidth | BAC → BPU | PC of the branch | `pc` |
 | `bpu_update_actually_taken` | 1 | BAC → BPU | Actual branch direction (resolved) | `actuallyTaken` |
@@ -1436,7 +1437,7 @@ by sequence number.
 > | Signal | Width | Direction | Description |
 > |--------|-------|-----------|-------------|
 > | `bpu_update_valid` | 1 | BAC → BPU | Update predictor with resolved branch |
-> | `bpu_update_seqnum` | SeqNumWidth | BAC → BPU | Sequence number for SRAM lookup |
+> | `bpu_update_done_seqnum` | SeqNumWidth | BAC → BPU | Sequence number up to which all branches are committed |
 > | `bpu_update_tid` | ThreadIdWidth | BAC → BPU | Thread ID |
 >
 > The BPU internally looks up the matching entry in its checkpoint SRAM by
@@ -1447,13 +1448,13 @@ by sequence number.
 > and simplifies the FTQ metadata storage requirement.
 >>
 > **Option A commit semantics:** The BPU internally commits all checkpoint
-> entries with `seqNum <= bpu_update_seqnum` by walking the checkpoint FIFO
+> entries with `SeqNum <= bpu_update_done_seqnum` by walking the checkpoint FIFO
 > from back to front, matching gem5's `update()` behavior which iterates
 > `predHist` and commits all entries with `seqNum <= doneSeqNum`. This means
 > a single `bpu_update_valid` assertion may commit multiple entries (not just
 > one). The BPU's checkpoint SRAM must support this multi-entry commit, either
 > by advancing the committed tail pointer to the entry with `seqNum ==
-> bpu_update_seqnum` (discarding all younger entries), or by iterating
+> bpu_update_done_seqnum` (discarding all younger entries), or by iterating
 > internally.
 >
 > **Alternative — Option B (explicit field bundle, 16 signals):** For
@@ -1508,9 +1509,9 @@ storage).
 | BTB hit | `btbHit` | 1 | Mandatory | Required by `commitBranch()` and `updateBTB()` to determine whether the BTB should be updated at commit. |
 | Target provider | `targetProvider` | TargetProviderWidth (2) | Mandatory | Required by `commitBranch()` to train the indirect predictor when the target was provided by the BTB or indirect predictor. |
 | Predicted target | `target` | PCStateWidth | Mandatory | Required by `commitBranch()` for indirect predictor training and by `updateBTB()` for BTB target update. |
-| Conditional history | `bpHistory` | BasicBlockIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Required by `commitBranch()` and `squashHistory()` to restore/update conditional predictor state. |
-| Indirect history | `indirectHistory` | BasicBlockIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Required by `commitBranch()` and `squashHistory()` to restore/update indirect predictor state. |
-| RAS history | `rasHistory` | BasicBlockIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Required by `squashHistory()` to restore RAS state on squash. |
+| Conditional history | `bpHistory` | BasicBlockIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update conditional predictor state. |
+| Indirect history | `indirectHistory` | BasicBlockIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update indirect predictor state. |
+| RAS history | `rasHistory` | BasicBlockIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Required by `squash_to()` to restore RAS state on squash. |
 | BPU history valid | `bb_idx != 0` | 1 | Mandatory | Valid bit indicating whether this FTQ entry has an attached BPU history checkpoint (`bb_idx`). Written to `1` by BAC at FTQ enqueue (when `predict()` allocates a `bb_idx`). Cleared to `0` by `updatePreDecode()` when the hist_buf entry is reconciled, and by `squashBpuHistories()` when the history is reverted. Used by `squashBpuHistories()` to skip entries without history, and by the FTQ's `popHead()` failure detection (Failure Case 1: history valid but not yet reconciled). |
 | Conditional prediction | `condPred` | 1 | Optional | Used only for statistics in the current gem5 implementation. May be omitted to save storage. |
 | Mispredict | `mispredict` | 1 | Optional | Populated at squash time for statistics only. Not used in functional BPU state recovery. |
@@ -2887,7 +2888,7 @@ BACCL
 | `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`, `bpu_predict_seqnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
 | `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum`, `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
-| `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` (bulk `squash_to()` across all 5 SRAMs) | 2.7.1 |
+| `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` (bulk `squash_to()` across all 4 BPU SRAMs) | 2.7.1 |
 | `squash(new_pc, tid)` | `ftq_squash_valid`, `bacPC` update | 2.7.2 |
 | `bacResteer(new_pc, tid)` (Fetch → BAC) | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq` → `bac_resteer_ack` | 3.6 |
 | `clearStates(tid)` | `ftq_reset_valid`, `bacPC` update, stall clears | 2.10 |
@@ -3375,11 +3376,11 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 ### A.32 MM: `squashBpuHistories()` cross-reference to BPU spec not explicit
 
-**Issue:** The BAC spec says "BPU history valid" is cleared by `squashBpuHistories()` but does not explicitly state that this is the same function the BPU spec describes for iterating backward over FTQ entries.
+**Issue:** The BAC spec says "BPU history valid" is cleared by `squashBpuHistories()` but does not explicitly cross-reference the BPU spec's definition of the underlying squash operations.
 
-**Validation:** **VALID.** The spec's Section 2.7.1 documented the iteration order and the per-entry `bpu->squashHistory()` calls, but did not explicitly cross-reference the BPU spec's definition of `squashHistory()`. This could lead to confusion about whether BAC's `squashBpuHistories()` and the BPU spec's backward iteration are the same operation.
+**Validation:** **VALID (historical).** Under the old scheme, Section 2.7.1 documented backward iteration and per-entry `bpu->squashHistory()` calls. Under the new scheme, `squashBpuHistories()` uses forward iteration to find `oldest_anchor` and then bulk `squash_to()` across all 4 BPU SRAMs. The BPU spec defines the internal behavior of `squash_to()` for each sub-predictor; the BAC spec defines the orchestration (finding `oldest_anchor` and ordering with `ftq->squash()`).
 
-**Change:** Added a "Cross-reference to BPU spec" callout to Section 2.7.1 explicitly stating that BAC's `squashBpuHistories()` is the same operation as the BPU spec's backward iteration, clarifying the division of authority (BPU spec defines per-entry `squashHistory()` behavior; BAC spec defines iteration order and ordering invariant).
+**Change:** Updated Section 2.7.1 to describe the new forward-iteration + bulk `squash_to()` approach. Added a "Cross-reference to BPU spec" callout clarifying the division of authority (BPU spec defines `squash_to()` internals; BAC spec defines `oldest_anchor` identification and ordering invariant). Removed references to per-entry `squashHistory()` from the production path.
 
 ### A.33 MM: Priority 2 non-exclusivity hardware ordering constraint not documented
 
@@ -3419,7 +3420,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Validation:** **VALID.** The C++ code at [bpred_unit.cc](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc) shows `update(doneSeqNum, tid)` iterates `predHist` from the back, committing all entries with `seqNum <= doneSeqNum` — multiple entries per call, not just one. The Option A description should clarify this.
 
-**Change:** Added "Option A commit semantics" paragraph to Section 3.4.2, documenting that the BPU internally commits all checkpoint entries with `seqNum <= bpu_update_seqnum`, matching gem5's `update()` behavior.
+**Change:** Added "Option A commit semantics" paragraph to Section 3.4.2, documenting that the BPU internally commits all checkpoint entries with `SeqNum <= bpu_update_done_seqnum`, matching gem5's `update()` behavior.
 
 ### A.38 DS/GLM-R4: Multi-cycle BPU `target_set` flag deferral
 
@@ -3505,7 +3506,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The bulk squash optimization mandates a "committed tail" pointer but does not specify the pointer's maintenance protocol (when advanced, when reset, width, storage).
 
-**Validation:** **VALID.** The spec's Section 2.7.1 mentions the committed tail pointer conceptually but does not specify its maintenance protocol. The BPU's `update()` method (which processes `bpu_update_seqnum`) is the natural point to advance the committed tail, and squash is the point to reset the speculative tail to the committed tail.
+**Validation:** **VALID.** The spec's Section 2.7.1 mentions the committed tail pointer conceptually but does not specify its maintenance protocol. The BPU's `update()` method (which processes `bpu_update_done_seqnum`) is the natural point to advance the committed tail, and squash is the point to reset the speculative tail to the committed tail.
 
 **Change:** Added a "Committed tail pointer maintenance protocol" subsection to the bulk squash note in Section 2.7.1 specifying: (a) advanced on `bpu->update()` (commit), (b) reset on bulk squash, (c) width = `log2(MaxBPUHistoryDepth+1)` bits, (d) storage = single register in BPU checkpoint SRAM controller.
 

@@ -70,9 +70,9 @@ Each predicted branch allocates an entry in the `hist_buf` (the hardware equival
 | `call` | 1 bit | Instruction is a call |
 | `uncond` | 1 bit | Instruction is unconditional control flow |
 | `mispredict` | 1 bit | Branch was mispredicted (set at squash, read at commit for statistics) |
-| `condHistIdx` | `log2(CondHistDepth)` bits | Conditional predictor checkpoint index (allocated by `cPred->lookup()`) |
-| `rasHistIdx` | `log2(RASHistDepth)` bits | RAS checkpoint index (allocated by `ras->push()`/`pop()`, invalid sentinel if not call/return) |
-| `indHistIdx` | `log2(IndHistDepth)` bits | Indirect predictor checkpoint index (allocated by `iPred->lookup()`, invalid sentinel if not indirect) |
+| `condHistIdx` | `BasicBlockIdxWidth` bits | Conditional predictor checkpoint index (allocated by `cPred->lookup()`). Same `bb_idx` as the unified StorageManager entry. |
+| `rasHistIdx` | `BasicBlockIdxWidth` bits | RAS checkpoint index (allocated by `ras->push()`/`pop()`, invalid sentinel if not call/return). Same `bb_idx` as the unified StorageManager entry. |
+| `indHistIdx` | `BasicBlockIdxWidth` bits | Indirect predictor checkpoint index (allocated by `iPred->lookup()`, invalid sentinel if not indirect). Same `bb_idx` as the unified StorageManager entry. |
 
 **Fields moved to ROB (accessed via `bb_idx` at commit/squash time):**
 
@@ -772,24 +772,24 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `cPred_lookup_pc` | AddrWidth | BPU→cPred | **Yes** | PC of conditional branch | `lookup()` parameter |
 | `cPred_lookup_tid` | ThreadIdWidth | BPU→cPred | **Yes** | Thread ID | `lookup()` parameter |
 | `cPred_lookup_taken` | 1 | cPred→BPU | **Yes** | Predicted direction (1=taken, 0=not-taken) | `lookup()` return |
-| `cPred_lookup_bb_idx` | `log2(CondHistDepth)` | cPred→BPU | **Yes** | Checkpoint index for this prediction (allocated by cPred) | `lookup()` output `bp_history` → index |
+| `cPred_lookup_bb_idx` | `BasicBlockIdxWidth` | cPred→BPU | **Yes** | Checkpoint index for this prediction (allocated by cPred) | `lookup()` output `bp_history` → index |
 | `cPred_update_hist_valid` | 1 | BPU→cPred | **Yes** | Speculative history update request | `cPred->updateHistories(tid, pc, uncond, taken, target, inst, bpHistory)` |
 | `cPred_update_hist_pc` | AddrWidth | BPU→cPred | **Yes** | Branch PC | `updateHistories()` parameter |
 | `cPred_update_hist_tid` | ThreadIdWidth | BPU→cPred | **Yes** | Thread ID | `updateHistories()` parameter |
 | `cPred_update_hist_uncond` | 1 | BPU→cPred | No | Whether branch is unconditional | `updateHistories()` parameter |
 | `cPred_update_hist_taken` | 1 | BPU→cPred | **Yes** | Predicted direction | `updateHistories()` parameter |
 | `cPred_update_hist_target` | AddrWidth | BPU→cPred | No | Predicted target (for TAGE path history) | `updateHistories()` parameter |
-| `cPred_update_bb_idx` | `log2(CondHistDepth)` | BPU→cPred | **Yes** | Checkpoint index to update | `updateHistories()` parameter |
+| `cPred_update_bb_idx` | `BasicBlockIdxWidth` | BPU→cPred | **Yes** | Checkpoint index to update | `updateHistories()` parameter |
 | `cPred_train_valid` | 1 | BPU→cPred | No | Train counter tables with resolved direction | `cPred->update(tid, pc, taken, bpHistory, squashed, inst, target)` |
 | `cPred_train_pc` | AddrWidth | BPU→cPred | No | Branch PC | `update()` parameter |
 | `cPred_train_tid` | ThreadIdWidth | BPU→cPred | No | Thread ID | `update()` parameter |
 | `cPred_train_taken` | 1 | BPU→cPred | No | Actual resolved direction | `update()` parameter |
-| `cPred_train_bb_idx` | `log2(CondHistDepth)` | BPU→cPred | No | Checkpoint index to consume | `update()` parameter → index |
+| `cPred_train_bb_idx` | `BasicBlockIdxWidth` | BPU→cPred | No | Checkpoint index to consume | `update()` parameter → index |
 | `cPred_train_squashed` | 1 | BPU→cPred | No | Whether this is a corrective squash update | `update()` parameter |
 | `cPred_train_target` | AddrWidth | BPU→cPred | No | Resolved target (used when `squashed=true`) | `update()` parameter |
 | `cPred_squash_valid` | 1 | BPU→cPred | No | Restore speculative history from checkpoint | `cPred->squash(tid, bpHistory)` |
 | `cPred_squash_tid` | ThreadIdWidth | BPU→cPred | No | Thread ID | `squash()` parameter |
-| `cPred_squash_bb_idx` | `log2(CondHistDepth)` | BPU→cPred | No | Checkpoint index to restore and release | `squash()` parameter → index |
+| `cPred_squash_bb_idx` | `BasicBlockIdxWidth` | BPU→cPred | No | Checkpoint index to restore and release | `squash()` parameter → index |
 
 > **Placeholder signals (`cPred_placeholder_*`) — ~~Eliminated in Hardware~~:** In the linked-list hardware model, `branchPlaceholder()` is eliminated — merged into `predict_req` (see Section 2.8 and [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). The `cPred_placeholder_*` signals are therefore not needed in hardware. The C++ signal definitions are documented below for reference:
 >
@@ -799,7 +799,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 > | `cPred_placeholder_pc` | AddrWidth | BPU→cPred | No | PC of the branch | `branchPlaceholder()` parameter |
 > | `cPred_placeholder_tid` | ThreadIdWidth | BPU→cPred | No | Thread ID | `branchPlaceholder()` parameter |
 > | `cPred_placeholder_uncond` | 1 | BPU→cPred | No | Whether the branch is unconditional | `branchPlaceholder()` parameter |
-> | `cPred_placeholder_bb_idx` | `log2(CondHistDepth)` | cPred→BPU | No | Checkpoint index allocated by placeholder | `branchPlaceholder()` output → index |
+> | `cPred_placeholder_bb_idx` | `BasicBlockIdxWidth` | cPred→BPU | No | Checkpoint index allocated by placeholder | `branchPlaceholder()` output → index |
 >
 > **`cPred_placeholder_*` constraint (C++ reference only):** The `branchPlaceholder()` method must **not** modify any internal predictor state (no counter table writes, no history register updates). It only allocates a checkpoint index. This is used by the decoupled frontend when a branch is pre-decoded but was not detected by the BTB. The default C++ implementation panics; concrete predictors that support the decoupled frontend (e.g., TAGE, LTAGE, LocalBP) must override this method. In the linked-list hardware model, this constraint is irrelevant because `branchPlaceholder()` is eliminated — `updatePreDecode` calls `predict()` directly for BTB-miss branches, which allocates a full `hist_buf` entry and all checkpoint SRAMs at the same `bb_idx`.
 
@@ -807,7 +807,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **`cPred_train_squashed` semantics:** When `squashed=false` (commit), the conditional predictor trains its counter tables with the ground-truth direction and releases the checkpoint. When `squashed=true` (corrective squash), it restores speculative history from the checkpoint and replays the correct direction, but does **not** train counter tables (the branch may be on the wrong path). After either case, the checkpoint is released.
 
-> **Checkpoint index width:** `log2(CondHistDepth)` where `CondHistDepth` equals `MaxBPUHistoryDepth` (the shared history buffer depth, Section 5.2). The conditional predictor maintains its own checkpoint SRAM of this depth, storing `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth == MaxBPUHistoryDepth` — the conditional predictor's checkpoint SRAM has the same depth as the BPU's per-thread history circular buffer because each prediction allocates exactly one entry in both structures. The index width `log2(CondHistDepth)` is therefore identical to `log2(MaxBPUHistoryDepth)`, which equals `BasicBlockIdxWidth - 1` (since `BasicBlockIdxWidth = log2(MaxBPUHistoryDepth + 1)` includes the +1 for the count register encoding).
+> **Checkpoint index width:** `BasicBlockIdxWidth` for all sub-predictor checkpoint indices. Under the unified StorageManager scheme (Frontend spec Section 2.2), all five structures (FTQ, hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint) share the same depth `N = MaxBPUHistoryDepth + 1` and are indexed by the same `bb_idx`. Each sub-predictor maintains its own checkpoint SRAM of depth `N`, storing the checkpoint payload at the same `bb_idx` that was allocated by `StorageManager.alloc(tid)`. The conditional predictor's checkpoint SRAM stores `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth = RASHistDepth = IndHistDepth = N = MaxBPUHistoryDepth + 1` — all sub-predictor checkpoint SRAMs have the same depth as the unified StorageManager because each prediction allocates exactly one entry in all five structures at the same `bb_idx`. The index width for all checkpoint SRAMs is therefore `log2(N) = log2(MaxBPUHistoryDepth + 1) = BasicBlockIdxWidth`.
 
 > **Timing:** `lookup` is on the critical path (single-cycle SRAM read). `updateHistories` is combinational (register write, no SRAM access). `train`, `squash`, and `placeholder` are non-critical and may be registered. See Section 4.1 for the prediction path timing.
 
@@ -828,7 +828,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_lookup_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `lookup()` parameter |
 | `iPred_lookup_hit` | 1 | iPred→BPU | **Yes** | Indirect predictor hit | `lookup()` return != nullptr |
 | `iPred_lookup_target` | AddrWidth | iPred→BPU | **Yes** | Predicted indirect target (valid only on hit) | `lookup()` return |
-| `iPred_lookup_bb_idx` | `log2(IndHistDepth)` | iPred→BPU | **Yes** | Checkpoint index allocated by lookup | `lookup()` output `i_history` → index |
+| `iPred_lookup_bb_idx` | `BasicBlockIdxWidth` | iPred→BPU | **Yes** | Checkpoint index allocated by lookup | `lookup()` output `i_history` → index |
 | `iPred_spec_update_valid` | 1 | BPU→iPred | **Yes** | Speculative history update (GHR + path history) | `iPred->update(tid, sn, pc, squash=false, taken, target, br_type, i_history)` |
 | `iPred_spec_update_pc` | AddrWidth | BPU→iPred | **Yes** | Branch PC | `update()` parameter |
 | `iPred_spec_update_tid` | ThreadIdWidth | BPU→iPred | **Yes** | Thread ID | `update()` parameter |
@@ -836,7 +836,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_spec_update_taken` | 1 | BPU→iPred | **Yes** | Predicted direction | `update()` parameter |
 | `iPred_spec_update_target` | AddrWidth | BPU→iPred | **Yes** | Predicted target | `update()` parameter |
 | `iPred_spec_update_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
-| `iPred_spec_update_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | **Yes** | Checkpoint index to update | `update()` parameter → index |
+| `iPred_spec_update_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | **Yes** | Checkpoint index to update | `update()` parameter → index |
 | `iPred_correct_valid` | 1 | BPU→iPred | No | Corrective squash — restore history and record correct target | `iPred->update(tid, sn, pc, squash=true, actually_taken, corr_target, br_type, i_history)` |
 | `iPred_correct_pc` | AddrWidth | BPU→iPred | No | Branch PC | `update()` parameter |
 | `iPred_correct_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `update()` parameter |
@@ -844,15 +844,15 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_correct_taken` | 1 | BPU→iPred | No | Actual resolved direction | `update()` parameter |
 | `iPred_correct_target` | AddrWidth | BPU→iPred | No | Correct target PC | `update()` parameter |
 | `iPred_correct_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
-| `iPred_correct_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | No | Checkpoint index to restore and correct | `update()` parameter → index |
+| `iPred_correct_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to restore and correct | `update()` parameter → index |
 | `iPred_squash_valid` | 1 | BPU→iPred | No | Restore speculative history from checkpoint (wrong-path branch) | `iPred->squash(tid, sn, i_history)` |
 | `iPred_squash_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `squash()` parameter |
 | `iPred_squash_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `squash()` parameter |
-| `iPred_squash_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | No | Checkpoint index to restore and release | `squash()` parameter → index |
+| `iPred_squash_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to restore and release | `squash()` parameter → index |
 | `iPred_commit_valid` | 1 | BPU→iPred | No | Commit — release checkpoint | `iPred->commit(tid, sn, i_history)` |
 | `iPred_commit_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `commit()` parameter |
 | `iPred_commit_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `commit()` parameter |
-| `iPred_commit_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | No | Checkpoint index to release | `commit()` parameter → index |
+| `iPred_commit_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to release | `commit()` parameter → index |
 
 > **Gating condition:** The indirect predictor is only consulted when `iPred != nullptr && predTaken && branch_detected && inst->isIndirectCtrl() && !inst->isReturn()`. In hardware, the BPredUnit orchestration logic gates `iPred_lookup_req_valid` with these conditions. When the indirect predictor is absent (`iPred = nullptr`), all `iPred_*` signals are eliminated.
 
@@ -876,20 +876,20 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `ras_push_valid` | 1 | BPU→RAS | **Yes** | Push return address (call instruction) | `ras->push(tid, return_addr, rasHistory)` |
 | `ras_push_tid` | ThreadIdWidth | BPU→RAS | **Yes** | Thread ID | `push()` parameter |
 | `ras_push_return_addr` | AddrWidth | BPU→RAS | **Yes** | Return address to push | `push()` parameter |
-| `ras_push_bb_idx` | `log2(RASHistDepth)` | RAS→BPU | **Yes** | Checkpoint index allocated by push | `push()` output `ras_history` → index |
+| `ras_push_bb_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by push | `push()` output `ras_history` → index |
 | `ras_pop_valid` | 1 | BPU→RAS | **Yes** | Pop top entry (return instruction) | `ras->pop(tid, rasHistory)` |
 | `ras_pop_tid` | ThreadIdWidth | BPU→RAS | **Yes** | Thread ID | `pop()` parameter |
 | `ras_pop_target` | AddrWidth | RAS→BPU | **Yes** | Predicted return address (top of stack) | `pop()` return |
 | `ras_pop_empty` | 1 | RAS→BPU | **Yes** | RAS is empty — no valid return target | `pop()` checks `usedEntries == 0` |
-| `ras_pop_bb_idx` | `log2(RASHistDepth)` | RAS→BPU | **Yes** | Checkpoint index allocated by pop | `pop()` output `ras_history` → index |
+| `ras_pop_bb_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by pop | `pop()` output `ras_history` → index |
 | `ras_squash_valid` | 1 | BPU→RAS | No | Restore RAS from checkpoint | `ras->squash(tid, rasHistory)` |
 | `ras_squash_tid` | ThreadIdWidth | BPU→RAS | No | Thread ID | `squash()` parameter |
-| `ras_squash_bb_idx` | `log2(RASHistDepth)` | BPU→RAS | No | Checkpoint index to restore and release | `squash()` parameter → index |
+| `ras_squash_bb_idx` | `BasicBlockIdxWidth` | BPU→RAS | No | Checkpoint index to restore and release | `squash()` parameter → index |
 | `ras_commit_valid` | 1 | BPU→RAS | No | Commit — finalize RAS state, release checkpoint | `ras->commit(tid, mispredict, brType, rasHistory)` |
 | `ras_commit_tid` | ThreadIdWidth | BPU→RAS | No | Thread ID | `commit()` parameter |
 | `ras_commit_mispredict` | 1 | BPU→RAS | No | Whether the branch was mispredicted | `commit()` parameter |
 | `ras_commit_br_type` | BranchTypeWidth | BPU→RAS | No | Branch type | `commit()` parameter |
-| `ras_commit_bb_idx` | `log2(RASHistDepth)` | BPU→RAS | No | Checkpoint index to release | `commit()` parameter → index |
+| `ras_commit_bb_idx` | `BasicBlockIdxWidth` | BPU→RAS | No | Checkpoint index to release | `commit()` parameter → index |
 
 > **Push/pop activation:** `ras_push_valid` is asserted when the branch is a call (`isCall()`) and `branch_detected` is true. `ras_pop_valid` is asserted when the branch is a return (`isReturn()`) and `branch_detected` is true. When `requiresBTBHit=true`, `branch_detected` equals `btbHit`; when `false`, `branch_detected` is always true (predecoding identifies the branch).
 
@@ -1199,9 +1199,9 @@ The hardware model replaces gem5's `std::deque<PredictorHistory*>` and heap-allo
 ```
 hist_buf[N]:
   data[N]  : type(3) + call(1) + uncond(1) + mispredict(1) +
-             condHistIdx(log2(CondHistDepth)) +
-             rasHistIdx(log2(RASHistDepth)) +
-             indHistIdx(log2(IndHistDepth))
+             condHistIdx(BasicBlockIdxWidth) +
+             rasHistIdx(BasicBlockIdxWidth) +
+             indHistIdx(BasicBlockIdxWidth)
   next[N]  : log2(N) bits — link to next entry in program order
   valid[N] : 1 bit
 
@@ -1362,9 +1362,9 @@ The fixed-width encoding ensures that each `hist_buf` entry has a uniform size, 
 | `call` | 1 bit | Is call |
 | `uncond` | 1 bit | Is unconditional |
 | `mispredict` | 1 bit | Was mispredicted |
-| `condHistIdx` | `log2(CondHistDepth)` bits | Conditional predictor checkpoint index |
-| `rasHistIdx` | `log2(RASHistDepth)` bits | RAS checkpoint index |
-| `indHistIdx` | `log2(IndHistDepth)` bits | Indirect predictor checkpoint index |
+| `condHistIdx` | `BasicBlockIdxWidth` bits | Conditional predictor checkpoint index |
+| `rasHistIdx` | `BasicBlockIdxWidth` bits | RAS checkpoint index |
+| `indHistIdx` | `BasicBlockIdxWidth` bits | Indirect predictor checkpoint index |
 
 ### 7.3 Dynamic Allocation Eliminated
 
@@ -2022,13 +2022,13 @@ This section documents each review issue, whether it was validated against the C
 
 **Change:** Added a "Decoupled vs. coupled mode latency absorption" note in Section 4.1 after the parent spec reference, explicitly stating that multi-cycle BPU latency is only absorbable in decoupled mode and that coupled mode requires single-cycle BPU timing.
 
-### REV6-5: CondHistDepth == MaxBPUHistoryDepth relationship not explicit
+### REV6-5: Sub-predictor checkpoint index width inconsistency
 
-**Issue:** The conditional predictor interface table (Section 3.8.2) lists `cPred_lookup_bb_idx` as `log2(CondHistDepth)` bits, but the relationship between `CondHistDepth` and `MaxBPUHistoryDepth` is not stated explicitly. (Identified by Kimi review Section 3.6, action item B2.)
+**Issue:** The conditional predictor interface table (Section 3.8.2) and hist_buf entry table (Section 2.2) used `log2(CondHistDepth)`, `log2(RASHistDepth)`, and `log2(IndHistDepth)` for checkpoint indices, but the Frontend spec specifies that all five structures share the same `bb_idx` and unified StorageManager depth. This created a potential width mismatch (`BasicBlockIdxWidth` vs `BasicBlockIdxWidth - 1`).
 
-**Validation:** ✅ Validated. The C++ code uses a shared `predHist` deque ([bpred_unit.hh:429](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L429)) that holds entries for all sub-predictors. Each prediction allocates one entry in both the BPU's history buffer and the conditional predictor's checkpoint SRAM, so their depths must match. The spec's Section 3.8.2 already states `CondHistDepth == MaxBPUHistoryDepth` but the relationship and its implications for index width were not fully explained.
+**Validation:** ✅ Validated. The unified StorageManager scheme requires all five structures (FTQ, hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint) to have the same depth `N = MaxBPUHistoryDepth + 1` and use the same `bb_idx` index. Sub-predictor checkpoint SRAMs are separate physical structures but indexed by the same `bb_idx`.
 
-**Change:** Expanded the "Checkpoint index width" note in Section 3.8.2 to explicitly state `CondHistDepth == MaxBPUHistoryDepth`, explain why (each prediction allocates one entry in both structures), and derive the relationship between `log2(CondHistDepth)` and `BasicBlockIdxWidth`.
+**Change:** Updated all checkpoint index widths in Section 2.2 and Section 3.8 to `BasicBlockIdxWidth`. Rewrote the "Checkpoint index width" note in Section 3.8.2 to explicitly state that `CondHistDepth = RASHistDepth = IndHistDepth = N = MaxBPUHistoryDepth + 1`, aligning all sub-predictor checkpoint SRAM depths with the unified StorageManager.
 
 ### REV6-6: Forward reference from Section 2.1 to Section 3.8.5
 

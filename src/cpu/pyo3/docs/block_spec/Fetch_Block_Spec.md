@@ -1008,11 +1008,12 @@ This method:
 **Recovery flow on `bacResteer()`:** When BAC receives the resteer signal
 (in cycle N+1), it executes:
 1. `squashBpuHistories(tid)` — bulk `squash_to(oldest_anchor)` across all
-   five linked-list SRAMs (hist_buf, cPred checkpoint, RAS checkpoint,
-   iPred checkpoint). This is O(1) for prediction restart: the tail pointer
-   is updated in one cycle, and sub-predictor state is restored from a
-   single checkpoint read at `oldest_anchor`. The background FSM frees
-   entries over multiple cycles.
+   four BPU SRAMs (hist_buf, cPred checkpoint, RAS checkpoint,
+   iPred checkpoint). The FTQ is handled separately by `ftq->squash()`.
+   This is O(1) for prediction restart: the tail pointer is updated in
+   one cycle, and sub-predictor state is restored from a single checkpoint
+   read at `oldest_anchor`. The background FSM frees entries over multiple
+   cycles.
 2. `ftq.squash(tid)` — resets the FTQ linked list for this thread.
 3. **No** `bpu.squash()` call — for popHead-failure resteers, the BPU
    entries haven't been moved to hist_buf yet (they are still anchored in
@@ -1957,7 +1958,7 @@ Cycle N:     Fetch detects PC out of FTQ range or popHead() failure
              FTQ invalidated for this thread
 Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
              BAC: squashBpuHistories(tid) → bulk squash_to(oldest_anchor)
-                  across all 5 linked-list SRAMs (O(1) tail pointer update)
+                  across all 4 BPU SRAMs (O(1) tail pointer update)
              BAC: ftq.squash(tid) → reset FTQ linked list
              BAC resumes generateFetchTargets() from corrected PC
              (Background FSM begins freeing entries from oldest_anchor)
@@ -2048,7 +2049,7 @@ spec Section 3.4 for the full signal table and handshake protocol.
 entry has `bpu_history_valid = True`, the BPU history for that entry has not
 yet been reconciled via `updatePreDecode()`. The pop fails, Fetch calls
 `bacResteer()`, and BAC performs a bulk `squash_to(oldest_anchor)` across all
-five linked-list SRAMs (see Section 2.9 recovery flow and Frontend Block Spec
+four BPU SRAMs (see Section 2.9 recovery flow and Frontend Block Spec
 Section 3.5.2). This is O(1) for prediction restart — the tail pointer is
 updated in one cycle, and the background FSM frees entries over multiple
 cycles. No per-entry `bpu->squash()` call is needed since the BPU entries
