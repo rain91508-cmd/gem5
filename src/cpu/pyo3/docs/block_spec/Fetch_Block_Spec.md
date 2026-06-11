@@ -208,6 +208,13 @@ directly and handles prediction.
 > (advancing the head pointer and clearing the valid bit). On squash, the
 > FTQ is cleared via `ftq.squash(tid)` which resets the linked list for
 > that thread.
+>
+> The `bb_idx` (BasicBlockIdxWidth bits, typically 8) serves as the universal
+> checkpoint index across all five storage structures. It is allocated at
+> prediction time by `hist_buf.alloc(tid)` and is carried through the pipeline:
+> FTQ entry stores `bb_idx`, ROB entry stores `bb_idx`, and commit/squash
+> signals carry `bb_idx`. This eliminates the need for seqnum-based comparisons
+> in BPU operations.
 
 ### 2.2 I-Cache Access Flow
 
@@ -1994,7 +2001,9 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, taken, bb_idx / bb_idx) |
+| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, branch_taken, bpu_history_valid, seqnum, bb_idx) |
+| `bpu_history_valid` | 1 bit | FTQ → Fetch | Indicates whether BPU history is anchored at this FTQ entry. When True, popHead fails and triggers bacResteer. |
+| `seqnum` | SeqNumWidth | FTQ → Fetch | Sequence number of the fetch target (for pipeline tracking) |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -2479,6 +2488,11 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 >   program order via `insert_after()`. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
 >
+> Note: `updatePreDecode()` is not a standalone interface. It is invoked
+> internally by `updatePC()` when the pre-decoded instruction is a branch.
+> The Frontend spec lists `updatePC / updatePreDecode` as a combined
+> Fetch → BAC interface.
+>
 > **Critical path budget:** The `bac->updatePC()` combinational path includes:
 > (1) instruction classification (branch/non-branch), (2) BTB tag match and
 > way selection, (3) target PC generation. For a typical high-frequency design
@@ -2677,6 +2691,18 @@ and the pipeline register delay from the source to Fetch's read point.
 > A hardware implementation must replicate these pipeline register delays
 > explicitly. The `drainStall()` and `drainResume()` signals are the only
 > same-cycle signals — they bypass the TimeBuffer entirely.
+
+### 4.6 BAC-FTQ-Fetch Pipeline Timing (Decoupled Mode)
+
+| Cycle | BAC | FTQ | Fetch |
+|-------|-----|-----|-------|
+| N | `generateFetchTargets()` → `predict()` → insert into FTQ | Enqueue | — |
+| N+1 | `generateFetchTargets()` (next FT) | — | `readHead()` → I-cache access |
+| N+2 | — | — | Pre-decode → `updatePC()` → `updatePreDecode()` |
+| N+3 | — | `popHead()` | Next FT |
+
+This timing assumes a 1-cycle BPU latency and no I-cache miss. I-cache miss
+adds variable latency between cycles N+1 and N+2.
 
 ---
 

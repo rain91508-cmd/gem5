@@ -29,7 +29,7 @@ handling that span block boundaries.
 │  │      │  squash/lock     │     │  pop_head        │     │ │
 │  └──┬───┘                  └─────┘                  └──┬──┘ │
 │     │                                                  │    │
-│     │ predict/update/squash/placeholder                │    │
+│     │ predict/update/squash                    │    │
 │     │                                                  │    │
 │  ┌──┴──────────┐                              updatePC│    │
 │  │  BPredUnit  │ ←────────────────────────────────────┘    │
@@ -325,8 +325,8 @@ BAC.generateFetchTargets():
                type, call, uncond, mispredict=False,
                condHistIdx, rasHistIdx, indHistIdx
   3. FTQ entry created:
-       bb_idx = bb_idx
-       bpu_history_valid = True
+       ft_entry.bb_idx = bb_idx
+       ft_entry.bpu_history_valid = True
   4. FTQ.insert(tid, entry)
 ```
 
@@ -348,6 +348,13 @@ Fetch processes instructions → calls BAC.updatePC() → BAC.updatePreDecode():
     ftq.lock(tid)
     predict() for corrected branch → new bb_idx
     insert_after(pred_idx, new_bb_idx) into hist_buf linked list
+
+  Case 3 — Multi-branch microcoded (exit branch is one of multiple branches in a microcoded instruction):
+    squashBpuHistories(tid) → squash_to(oldest_bb_idx)
+    ftq.lock(tid)
+    predict() for non-last microop branches → new bb_idx
+    insert_after(pred_idx, new_bb_idx) into hist_buf linked list
+    (Non-last microop branches have no history entry — they are internal to the microcoded sequence)
 
   Case 4 — BTB miss branch (branch not detected during generateFetchTargets):
     predict(pc, seqnum, tid) → new bb_idx
@@ -478,10 +485,10 @@ GHR state.
               └────────┬────────┘
                        │
               ┌────────┴────────┐
-              │  FTQ entry       │  bb_idx = bb_idx
+              │  FTQ entry       │  ft_entry.bb_idx = bb_idx
               │  (pc, target,    │  bpu_history_valid = True
               │   is_branch,     │
-              │   bb_idx)    │
+              │   bb_idx)        │
               └────────┬────────┘
                        │
           ┌────────────┼────────────┐
