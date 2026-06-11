@@ -269,10 +269,12 @@ class BACCL(Component):
         s.ftq_is_ready = CallerIfcCL(Type=None)   # Returns bool
         s.ftq_is_locked = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_find_entry_by_seqnum = CallerIfcCL(Type=None)  # Returns (idx, entry)
-        s.ftq_get_entries_backward = CallerIfcCL(Type=None)  # Returns list
         s.ftq_update_actually_taken = CallerIfcCL(Type=None)
         s.ftq_clear_bpu_history = CallerIfcCL(Type=None)
         s.ftq_set_placeholder_hist = CallerIfcCL(Type=None)
+        # NOTE: _squash_bpu_histories uses for_all_backward callback pattern,
+        # which is valid in CL per Checklist Item 4.2. RTL conversion will
+        # inline per-caller or add an iterator interface.
 
         # Wire BAC FTQ callers to FTQ callees
         s.ftq_insert //= s.ftq.bac_to_ftq
@@ -285,7 +287,6 @@ class BACCL(Component):
         s.ftq_is_ready //= s.ftq.is_ready_ifc
         s.ftq_is_locked //= s.ftq.is_locked_ifc
         s.ftq_find_entry_by_seqnum //= s.ftq.find_entry_by_seqnum_ifc
-        s.ftq_get_entries_backward //= s.ftq.get_entries_backward_ifc
         s.ftq_update_actually_taken //= s.ftq.update_actually_taken_ifc
         s.ftq_clear_bpu_history //= s.ftq.clear_bpu_history_ifc
         s.ftq_set_placeholder_hist //= s.ftq.set_placeholder_hist_ifc
@@ -729,13 +730,15 @@ class BACCL(Component):
             implementation, but this CL model uses per-entry iteration.
             # Per-entry iteration: OK for small FTQ (N<=64), target O(1) bulk squash for RTL
 
-            Refactored from callback pattern (for_all_backward) to
-            explicit iteration via get_entries_backward, eliminating
-            the cross-component callback violation (Checklist Item 4.2).
+            Uses for_all_backward callback pattern, which is valid in CL
+            per Checklist Item 4.2. RTL conversion will inline per-caller
+            or add an iterator interface.
             """
-            # Reverse (tail-to-head) order is required because younger FTQ entries may reference history anchors that are supersets of older entries; reverting youngest-first prevents corrupting anchors that older entries still depend on.
-            for entry in s.ftq_get_entries_backward(tid):
+
+            def revert_entry(entry):
                 if entry.bpu_history_valid:
+                    # Call BPU squash_history for this entry
+                    # (Section 3.4.5: bpu_squash_history_valid/anchor)
                     s.bpu_squash_history(
                         BPUSquashHistoryReq(
                             squash_history_valid=True,
@@ -743,7 +746,11 @@ class BACCL(Component):
                             squash_history_tid=tid,
                         )
                     )
-                    s.ftq_clear_bpu_history(entry.seqnum, tid)
+                    entry.bpred_hist = 0
+                    entry.bpu_history_valid = False
+
+            # Reverse (tail-to-head) order is required because younger FTQ entries may reference history anchors that are supersets of older entries; reverting youngest-first prevents corrupting anchors that older entries still depend on.
+            s.ftq.for_all_backward(tid, revert_entry)
 
         s._squash_bpu_histories = _squash_bpu_histories
 

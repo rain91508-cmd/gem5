@@ -11,7 +11,6 @@ from pymtl3 import *
 from .interfaces.ftq_ctrl_ifc import FTQInsertReq
 from .interfaces.ftq_pop_head_ifc import PopHeadReq, PopHeadResp
 from .interfaces.ftq_read_head_ifc import FTQHeadEntry, ReadHeadResp
-from .interfaces.ftq_iter_ifc import IterEntryResp
 from .interfaces.ftq_fetch_ifc import FtqToFetchReq
 from .params import O3Params as P
 
@@ -243,14 +242,6 @@ class FTQCL(Component):
 
         s.is_locked_ifc = CalleeIfcCL(
             method=lambda tid: s.is_locked(tid), rdy=is_locked_rdy
-        )
-
-        def get_entries_backward_rdy():
-            return True
-
-        s.get_entries_backward_ifc = CalleeIfcCL(
-            method=lambda tid: s.get_entries_backward(tid),
-            rdy=get_entries_backward_rdy,
         )
 
         def update_actually_taken_rdy():
@@ -667,41 +658,6 @@ class FTQCL(Component):
                 idx = (idx - 1) % s._ftq_entries
 
         s.for_all_backward = for_all_backward
-
-        def get_entries_backward(tid):
-            """Return list of valid FTQEntry objects for tid in tail-to-head order.
-
-            Spec reference: Section 2.7.1 squashBpuHistories() iterates
-            in reverse order (tail-to-head) to revert BPU histories.
-
-            This method replaces for_all_backward() for cross-component
-            use: the caller drives the iteration instead of passing a
-            callback, eliminating cross-component callback patterns.
-
-            Iteration order: tail->head (youngest-to-oldest).
-            Returns list of FTQEntry references (may be empty).
-
-            Parallel scan: OK for small FTQ (N<=64 entries).
-            """
-            result = []
-            if s._count == 0:
-                return result
-            idx = (s._tail - 1) % s._ftq_entries
-            seen_valid = 0
-            for _ in range(s._ftq_entries):
-                entry = s._entries[idx]
-                if entry.valid:
-                    seen_valid += 1
-                    if entry.tid == tid:
-                        result.append(entry)
-                    if seen_valid >= s._count:
-                        break
-                if idx == s._head:
-                    break
-                idx = (idx - 1) % s._ftq_entries
-            return result
-
-        s.get_entries_backward = get_entries_backward
 
         def update_actually_taken(seqnum, tid, value):
             """Update the actually_taken field of an FTQ entry.
