@@ -1957,7 +1957,7 @@ class TestBPU2CyclePipeline:
 
 **Spec Section:** 2.8 — "branchPlaceholder() does not allocate a PredictorHistory — the history object is created separately and may be inserted via insertPredictorHistory() later."
 
-**Current behavior:** `_placeholder()` in bpred_unit_cl.py calls `_hist_alloc()` and populates `hist_buf[hist_idx]`, then returns the BPU history index. This is incorrect — the spec says placeholder should only allocate a cPred checkpoint and return its index, without touching the BPU history buffer.
+**Current behavior:** `_placeholder()` in bpred_unit_cl.py calls `_hist_alloc()` and populates `hist_buf[bb_idx]`, then returns the BPU history index. This is incorrect — the spec says placeholder should only allocate a cPred checkpoint and return its index, without touching the BPU history buffer.
 
 **Fix:** Remove `_hist_alloc()` and `hist_buf` population from `_placeholder()`. Return the cPred checkpoint index from `cpred.placeholder_req()` directly as `bpu_placeholder_resp_hist`.
 

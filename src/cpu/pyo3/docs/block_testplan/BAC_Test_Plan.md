@@ -227,7 +227,7 @@ Gaps identified during second round of spec-vs-implementation review.
 | 14.15 | `test_bpu_squash_checks_valid` | BPU _do_squash checks bpu_squash_valid | 3.4.3 | BPU-VALID |
 | 14.16 | `test_ftq_entry_has_actually_taken` | FTQEntry has actually_taken field | 3.4.2.1 | FTQ-FIELD |
 | 14.17 | `test_ftq_entry_has_bpu_history_valid` | FTQEntry has bpu_history_valid field | 3.4.2.1 | FTQ-FIELD |
-| 14.18 | `test_squash_histories_uses_bpu_history_valid` | squashBpuHistories uses bpu_history_valid not bpred_hist!=0 | 2.7.1 | FTQ-FIELD |
+| 14.18 | `test_squash_histories_uses_bpu_history_valid` | squashBpuHistories uses bpu_history_valid not bb_idx!=0 | 2.7.1 | FTQ-FIELD |
 
 ### Group 15: Spec Cross-Check Round 3 Gap Fixes
 
