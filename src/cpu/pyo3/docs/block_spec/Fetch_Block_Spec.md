@@ -1,6 +1,7 @@
 # Fetch Block — Detailed Specification
 
 > **Parent document:** [HW_Friendly_O3_Architecture_Spec.md](HW_Friendly_O3_Architecture_Spec.md)
+> **Related specs:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md) (frontend subsystem overview, StorageManager, squash flow), [BAC_Block_Spec.md](BAC_Block_Spec.md) (BAC stage, fetch target generation, pre-decode reconciliation), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md) (BPU sub-predictor architecture, prediction/squash algorithms), [FTQ_Block_Spec.md](FTQ_Block_Spec.md) (FTQ entry structure, popHead semantics)
 >
 > This document provides a hardware-implementation-friendly block-level
 > specification for the **Fetch** stage of the O3 CPU. It expands on the
@@ -1827,12 +1828,17 @@ Branch prediction interacts with fetch bandwidth in two ways:
    - `maxFTPerCycle` (default 1): Maximum fetch targets consumed from the FTQ
      per cycle. When a fetch target is exhausted and `popHead()` succeeds,
      the next target is only consumed if `num_ft < maxFTPerCycle`.
-     **Note:** This is a Fetch-side consumption limit, distinct from any
-     BAC-side prediction throughput limit. The BAC block spec may define its
-     own `maxFTPerCycle` parameter controlling prediction output rate — the
-     Fetch-side limit governs how many FTQ entries Fetch can consume per cycle,
-     while the BAC-side limit governs how many entries BAC can produce per cycle.
-     The effective throughput is min(Fetch-side, BAC-side).
+     **Note:** This is a Fetch-side consumption limit, distinct from the
+     BAC-side prediction throughput limit. The BAC block spec (Section 6)
+     defines its own `maxFTPerCycle` parameter controlling prediction output
+     rate — the Fetch-side limit governs how many FTQ entries Fetch can
+     consume per cycle, while the BAC-side limit governs how many entries
+     BAC can produce per cycle. The effective throughput is
+     min(Fetch-side, BAC-side). Both parameters share the same Python
+     configuration name (`BaseO3CPU.py:maxFTPerCycle`) but serve different
+     roles; a hardware implementation should use distinct signal names
+     (e.g., `maxFTConsumedPerCycle` for Fetch, `maxFTProducedPerCycle`
+     for BAC) to avoid confusion.
    - `maxTakenPredPerCycle` (default 1): Maximum taken predictions consumed
      per cycle. When a predicted-taken branch exhausts a fetch target, the
      next target is only consumed if `num_taken < maxTakenPredPerCycle`.
@@ -2097,6 +2103,13 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Fetch |
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register indices (allocated from `staticInst` at Fetch; flattened at Rename) | Fetch |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP (derived from `staticInst->isNop()`) | Fetch |
+| `fd_inst_pred_taken` | 1 | Predicted branch direction (1=taken, 0=not-taken). Set by BAC/BPU prediction. | Fetch |
+| `fd_inst_is_branch` | 1 | Whether this instruction is a control flow instruction (branch/jump/call/return). | Fetch |
+| `fd_inst_is_call` | 1 | Whether this instruction is a call (function entry). | Fetch |
+| `fd_inst_is_return` | 1 | Whether this instruction is a return (function exit). | Fetch |
+| `fd_inst_is_uncond` | 1 | Whether this instruction is an unconditional control transfer. | Fetch |
+| `fd_inst_branch_type` | BranchTypeWidth (3) | Encoded branch type (NotBranch=0, Conditional=1, Unconditional=2, Call=3, Return=4, Indirect=5). | Fetch |
+| `fd_inst_size` | InstSizeWidth (8) | Instruction size in bytes. Optional — derivable from opcode for fixed-width ISAs. | Fetch |
 | `fd_inst_fault` | FaultWidth | Fault encountered during fetch/translation (embedded in instruction; `NoFault` for normal instructions). See Section 2.13 for fault communication design. | Fetch |
 | `fd_inst_not_an_inst` | 1 | Instruction is a fault-carrying NOP, not a real instruction (`instruction->notAnInst`) | Fetch |
 | `fd_inst_cur_macroop` | MacroopIdWidth | Parent macro-op identifier (null/0 if not a micro-op) | Fetch |
@@ -2133,14 +2146,15 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > spec to avoid interface mismatches at the Fetch→Decode boundary.
 
 > **Cross-reference with top-level spec:** The top-level spec's `fd_insts`
-> table (Section 3.4.1) now includes all 19 fields defined here. Previously,
-> only 10 of 19 fields were listed; the additional fields
-> (`fd_inst_fault`, `fd_inst_not_an_inst`, `fd_inst_cur_macroop`,
-> `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`,
-> `fd_inst_micro_pc`, `fd_inst_pred_targ`, `fd_inst_fetch_tick`) were
-> added from this block spec to complete the top-level interface documentation.
-> This block spec remains the authoritative source for the complete `fd_insts`
-> field set.
+> table (Section 3.4.1) now includes the union of fields from both specs.
+> This block spec is the authoritative source for the complete `fd_insts`
+> field set. The top-level spec previously listed only 10 of the fields
+> defined here; it has been updated to include all fields from this table
+> plus the branch-type fields (`fd_inst_pred_taken`, `fd_inst_is_branch`,
+> `fd_inst_is_call`, `fd_inst_is_return`, `fd_inst_is_uncond`,
+> `fd_inst_branch_type`, `fd_inst_size`) and the micro-op/fault fields
+> (`fd_inst_not_an_inst`, `fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`,
+> `fd_inst_is_last_microop`, `fd_inst_micro_pc`, `fd_inst_pred_targ`).
 
 ### 3.4 Fetch ↔ ITLB
 
@@ -2961,7 +2975,7 @@ implementation and resolve ambiguities in the gem5 C++ model.
 | Parameter | Choice | Rationale |
 |-----------|--------|-----------|
 | FSM update phase | **Single-phase** (mandatory, FETCH-N1) | State transitions registered at end of cycle. `IcacheAccessComplete` is a transient state resolving to `Running` at next cycle boundary. |
-| FSM states | **11 states** (omit `Fetching`) | `Fetching` is dead code in gem5 (never assigned or compared). The 11 active states are: `Running`, `Idle`, `IcacheWaitResponse`, `IcacheWaitRetry`, `Blocked`, `Squashing`, `ItlbWait`, `Quiesced`, `FtqWait`, `NoGoodAddr`, `IcacheAccessComplete` (transient). |
+| FSM states | **12 states** (omit `Fetching`) | `Fetching` is dead code in gem5 (never assigned or compared). The 12 active states are: `Running`, `Idle`, `IcacheWaitResponse`, `IcacheWaitRetry`, `Blocked`, `Squashing`, `ItlbWait`, `TrapPending`, `QuiescePending`, `FtqWait`, `NoGoodAddr`, `IcacheAccessComplete` (transient). See Section 5.1 for the complete FSM diagram and state encoding table. |
 | `wakeFromQuiesce(tid)` | **Accepts `tid` parameter** | Required for SMT. Sets `fetchStatus[tid] = Running`. gem5 hardcodes thread 0 (bug). |
 | `priorityList.push_back(tid)` | **Always add activated thread** | Normative requirement. Failure to add results in indefinite thread starvation. |
 | Micro-op ROM | **Synchronous 1-cycle read** | Adds 1 cycle to micro-op sequence start. `inRom` flag and `romPC` counter managed by dedicated micro-op sequencer state machine. |
@@ -3599,6 +3613,10 @@ fields are all set by Fetch and needed for correct pipeline operation.
 **Change:** Added a cross-reference note in Section 3.3 documenting the
 discrepancy with the top-level spec, listing the missing fields, and stating
 that this block spec is the authoritative source for the complete field set.
+The top-level spec's `fd_insts` table (Section 3.4.1) has since been updated
+to include the 6 previously missing fields (`fd_inst_not_an_inst`,
+`fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`,
+`fd_inst_micro_pc`, `fd_inst_pred_targ`).
 
 ### MINOR FETCH-M17: Missing `itlb_resp_ready` signal in ITLB interface
 
@@ -3843,17 +3861,15 @@ squash recovery.
 Fetch. The block spec correctly identifies this gap in §3.3's cross-reference
 note.
 
-**Validation:** ALREADY_ADDRESSED. The block spec Section 3.3 already documents
-this gap with a cross-reference note identifying the 9 missing fields and
-stating that the block spec is the authoritative source for the complete field
-set. All 19 fields are confirmed present in `buildInst()` at
-[fetch.cc:1005-1055](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005-L1055).
-This is a top-level spec issue, not a block spec issue — the block spec
-correctly identifies the gap and provides the complete field set.
+**Validation:** RESOLVED. The top-level spec's `fd_insts` table (Section 3.4.1)
+has been updated to include the union of fields from both the original top-level
+spec and this block spec. The 6 previously missing fields (`fd_inst_not_an_inst`,
+`fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`,
+`fd_inst_micro_pc`, `fd_inst_pred_targ`) have been added. This block spec
+remains the authoritative source for the complete field set.
 
-**Change:** No change to the block spec. The cross-reference note in Section
-3.3 already addresses this. The top-level spec has been updated to include
-all 19 fields (Section 3.4.1).
+**Change:** Updated the cross-reference note in Section 3.3 to reflect that
+the top-level spec now includes the complete union of fields.
 
 ### LOW FETCH-R2: Fetch buffer sizing example
 

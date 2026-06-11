@@ -294,6 +294,12 @@ predict() → alloc() → hist_idx
     │               ├── Case 1 (normal match): hist_idx already in hist_buf
     │               │       → clear bpred_hist from FTQ entry
     │               │
+    │               ├── Case 2 (type mismatch): squashBpuHistories + lock FTQ + predict()
+    │               │       → insert_after(pred_idx) into hist_buf linked list
+    │               │
+    │               ├── Case 3 (multi-branch microcoded): squashBpuHistories + lock FTQ + predict()
+    │               │       → for non-last microops with no history
+    │               │
     │               └── Case 4 (BTB miss branch): predict() allocates new hist_idx
     │                       → insert_after(pred_idx) into hist_buf linked list
     │

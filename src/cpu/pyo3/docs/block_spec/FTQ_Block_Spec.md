@@ -2045,13 +2045,11 @@ position (not by sequence number), avoiding both the CAM search and the
 additional write port on the main FTQ SRAM. This small SRAM is written by
 BAC when the branch resolves and read by any consumer that needs the resolved
 direction. The main FTQ SRAM retains its 1-write-port + 1-read-port minimum
-configuration. **Cross-reference:** The BAC block spec (Section 3.4.2.1) defines
-an alternative approach that co-locates `actuallyTaken` with the FTQ metadata
-storage structure (written back by BAC at commit time), with a separate 1-bit
-SRAM as the recommended default within that approach. Both approaches are valid;
-the BPU-internal storage approach (recommended here) avoids the FTQ metadata
-write-back entirely, while the BAC co-location approach provides better locality
-for BAC's commit-time update path.
+configuration. **Cross-reference:** The BAC block spec (Section 3.4.2.1) now
+recommends the BPU-internal storage approach as the default (aligned with this
+spec and the gem5 C++ implementation), and documents the FTQ metadata
+co-location approach as an alternative for implementations that prefer to
+co-locate BPU state with FTQ entries.
 
 **Impact:** The `forAllForward` and `forAllBackward` iteration operations
 walk the linked list following `next` pointers, bounded by `count[tid]`.
@@ -3769,4 +3767,4 @@ to `FtqToFetchReq`.
 
 **Validation against C++ code:** In gem5 C++, `FetchTarget::bpuHistory` is a `PredictorHistory*` pointer ([ftq.hh:114](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L114)). In hardware, this is replaced by a checkpoint index. `params.py` defines `HistPtrWidth = 8` for this index width, while `HistWidth = 64` refers to the full branch history register width. The spec's `HistWidth` parameter corresponds to `HistPtrWidth`, not the 64-bit width.
 
-**Change:** Added a "Recommendation" paragraph to the `HistWidth` vs. `HistPtrWidth` naming clarification note in Section 6, recommending that implementers consider renaming the parameter to `HistPtrWidth` in their RTL code for consistency with the BAC and BPredUnit block specs, while the spec retains `HistWidth` for backward compatibility with the top-level spec's parameter naming.
+**Change:** Renamed `HistWidth` to `HistPtrWidth` throughout the active spec content (Sections 2–9). All four specs (top-level, BAC, BPredUnit, and this FTQ spec) now use `HistPtrWidth` as the canonical name. This appendix entry retains the historical `HistWidth` naming for reference only.

@@ -2904,10 +2904,16 @@ creation time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_is_uncond` | 1 | Whether this instruction is an unconditional control transfer. | Fetch |
 | `fd_inst_branch_type` | BranchTypeWidth (3) | Encoded branch type (NotBranch=0, Conditional=1, Unconditional=2, Call=3, Return=4, Indirect=5). | Fetch |
 | `fd_inst_fault` | FaultWidth | Embedded fault object (NoFault if no fault). Primary fault communication mechanism. | Fetch |
+| `fd_inst_not_an_inst` | 1 | Instruction is a fault-carrying NOP, not a real instruction (`instruction->notAnInst`) | Fetch |
+| `fd_inst_cur_macroop` | MacroopIdWidth | Parent macro-op identifier (null/0 if not a micro-op) | Fetch |
+| `fd_inst_is_delayed_commit` | 1 | Instruction has delayed commit semantics (gates interrupt handling) | Fetch |
+| `fd_inst_is_last_microop` | 1 | Instruction is the last micro-op of a macro-op sequence | Fetch |
+| `fd_inst_micro_pc` | MicroPCWidth | Micro-op PC within a macro-op sequence | Fetch |
+| `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs to the faulting PC) | Fetch |
 | `fd_inst_fetch_tick` | TickWidth (48-64) | Cycle counter at fetch time. Optional -- may omit if no performance monitoring. | Fetch |
 | `fd_inst_size` | InstSizeWidth (8) | Instruction size in bytes. Optional -- derivable from opcode. | Fetch |
 
-**Note:** The fields above were added from the Fetch block spec (Section 3.3) to complete the top-level interface documentation. Previously, only 10 of 19 fields were listed. The Fetch block spec is the authoritative source for the complete field set.
+**Note:** The Fetch block spec (Section 3.3) is the authoritative source for the complete `fd_insts` field set. The table above includes the union of fields from both the original top-level spec and the Fetch block spec. Fields `fd_inst_not_an_inst`, `fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`, `fd_inst_micro_pc`, and `fd_inst_pred_targ` were added from the Fetch block spec to complete the interface documentation.
 
 #### 3.4.2 Decode → Rename: `dr_insts` DynInst Fields
 

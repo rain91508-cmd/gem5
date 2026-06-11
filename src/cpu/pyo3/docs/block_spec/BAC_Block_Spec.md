@@ -1,6 +1,7 @@
 # BAC (Branch and Address Calculation) — Detailed Block-Level Specification
 
 > **Parent spec:** `HW_Friendly_O3_Architecture_Spec.md` (top-level architecture spec)
+> **Related specs:** `Frontend_Block_Spec.md` (frontend subsystem overview, StorageManager, squash flow), `Fetch_Block_Spec.md` (Fetch stage consuming FTQ entries, bacResteer), `BPredUnit_Block_Spec.md` (BPU sub-predictor architecture, squash_to()), `FTQ_Block_Spec.md` (FTQ entry structure, popHead semantics)
 > **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`
 
 ---
@@ -1447,7 +1448,7 @@ storage).
 |-------|------------------------|--------------|----------------|-----------|
 | PC | `pc` | AddrWidth | Mandatory | Identifies the branch for predictor indexing and BTB update. |
 | Predicted taken | `predTaken` | 1 | Mandatory | Required by `commitBranch()` to determine whether the conditional predictor counter should be incremented or decremented. |
-| Actually taken | `actuallyTaken` | 1 | Mandatory (if using FTQ metadata storage) | Populated at commit time by Commit's `branchTaken` signal. Required by `commitBranch()` for counter update and by corrective squash for RAS correction. Not available at FTQ insertion time; must be written back when Commit resolves the branch. **Alternative:** The FTQ block spec (Section 7.1) recommends storing `actuallyTaken` in the BPU's internal checkpoint SRAM (indexed by `hist_idx`) instead of the FTQ metadata, matching the gem5 C++ implementation where it lives in hist_buf and is never written back to the FTQ entry. If the BPU-internal storage approach is used, this field is omitted from the FTQ metadata and the write-back protocol below does not apply. Both approaches are valid; the choice depends on whether BPU state is co-located with FTQ entries (this spec's approach) or kept internal to the BPU (FTQ spec's approach). |
+| Actually taken | `actuallyTaken` | 1 | **Omit from FTQ metadata** | The FTQ block spec (Section 7.1) and the gem5 C++ implementation store `actuallyTaken` in the BPU's internal checkpoint SRAM (indexed by `hist_idx`), not in the FTQ metadata. The BPredUnit block spec (Section 2.2) and Frontend Block Spec (Section 3.4) confirm that `actuallyTaken` is read from the ROB entry at commit/squash time via `hist_idx`. This approach avoids a hidden third SRAM write port on the FTQ and eliminates the need for seqNum-based CAM lookup. **This is the recommended default for hardware implementations.** The FTQ metadata co-location approach (with write-back protocol) is documented below as an alternative for implementations that prefer to co-locate BPU state with FTQ entries. |
 | Branch type | `type` | BranchTypeWidth (3) | Mandatory | Determines which predictor subcomponents to update (conditional, indirect, RAS). Derived from BTB entry at prediction time. |
 | Is call | `call` | 1 | Mandatory | Required for RAS push/pop decisions during commit and corrective squash. |
 | Is unconditional | `uncond` | 1 | Mandatory | Required by `commitBranch()` to skip conditional predictor update for unconditional branches. |
@@ -1465,16 +1466,25 @@ storage).
 | Instruction size | `instSize` | `log2(MaxInstSize+1)` bits | Mandatory (variable-width ISA) / Omit (fixed-width ISA) | HW-only field — does not exist in C++ hist_buf. Needed for corrective squash return address computation (`pc + instSize`). For fixed-width ISAs (RISC-V, ARM), `instSize` is a compile-time constant and this field can be omitted. For variable-width ISAs (x86), the instruction size extracted at prediction time must be stored here. |
 | Static instruction | `inst` | N/A | Not storable | Full `StaticInstPtr` cannot be stored in hardware. Branch type, call/return/uncond flags, and instruction size are stored as compact fields (the `instSize` field above replaces the `inst->size()` access). See also BTB compact descriptor (Section 3.4.4) for call/return/uncond flag derivation. |
 
-> **Total mandatory metadata width per FTQ entry (variable-width ISA):**
-> `AddrWidth + 1 + 1 + 3 + 1 + 1 + 1 + 2 + log2(MaxInstSize+1) + PCStateWidth + 3 × HistPtrWidth + 1`
-> ≈ `2 × 64 + 11 + t + 3 × log2(MaxBPUHistoryDepth+1)` bits for a 64-bit ISA + `t` = instruction size width.
-> For `MaxBPUHistoryDepth=128`, this is approximately 160 bits per entry (with `log2(MaxInstSize+1)` = 4 bits for x86, MaxInstSize=15).
+> **Total mandatory metadata width per FTQ entry (variable-width ISA, default configuration):**
+> `AddrWidth + 1 + 3 + 1 + 1 + 1 + 2 + log2(MaxInstSize+1) + PCStateWidth + 3 × HistPtrWidth + 1`
+> (excludes `actuallyTaken` — stored in BPU checkpoint SRAM by default)
+> ≈ `2 × 64 + 10 + t + 3 × log2(MaxBPUHistoryDepth+1)` bits for a 64-bit ISA + `t` = instruction size width.
+> For `MaxBPUHistoryDepth=128`, this is approximately 159 bits per entry (with `log2(MaxInstSize+1)` = 4 bits for x86, MaxInstSize=15).
 >
 > **For fixed-width ISA (RISC-V/ARM):** `instSize` is a compile-time constant (e.g., 4 bytes) and is omitted. Width reduces to:
-> `AddrWidth + 1 + 1 + 3 + 1 + 1 + 1 + 2 + PCStateWidth + 3 × HistPtrWidth + 1`
-> ≈ 156 bits per entry for `MaxBPUHistoryDepth=128`.
+> `AddrWidth + 1 + 3 + 1 + 1 + 1 + 2 + PCStateWidth + 3 × HistPtrWidth + 1`
+> ≈ 155 bits per entry for `MaxBPUHistoryDepth=128`.
+>
+> **If using the alternative FTQ metadata co-location approach** (include `actuallyTaken` in FTQ entry):
+> Add 1 bit to the widths above (≈ 160 bits for variable-width ISA, ≈ 156 bits for fixed-width ISA).
 
-> **`actuallyTaken` write-back:** The `actuallyTaken` field is not known at
+> **`actuallyTaken` write-back (alternative approach):** The recommended
+> default is to store `actuallyTaken` in the BPU's internal checkpoint SRAM
+> (see above). The following write-back protocol applies **only** if an
+> implementation chooses the alternative FTQ metadata co-location approach.
+>
+> In the alternative approach, the `actuallyTaken` field is not known at
 > FTQ insertion time (prediction occurs before branch resolution). It must be
 > written back into the FTQ metadata when Commit broadcasts the resolved
 > branch outcome via `bc_branch_taken`. **The write-back is performed by BAC**
@@ -2343,7 +2353,7 @@ do not modify the global history).
 | `cacheBlkSize` | Cache block size in bytes. Used for address alignment checks. | 64 | `cpu->cacheLineSize()` |
 | `fetchTargetWidth` | Maximum width of a fetch target in bytes. Determines BTB scan bandwidth per cycle (`fetchTargetWidth / minInstSize` addresses scanned). | 32–64 | `params.fetchTargetWidth` |
 | `minInstSize` | Minimum instruction size in bytes. Determines BTB search granularity. For x86: 1. For fixed-size ISAs (ARM, RISC-V): 4. | ISA-dependent | `params.minInstSize` |
-| `maxFTPerCycle` | Maximum fetch targets created and inserted into FTQ per cycle. | 1–4 (default: 4, `BaseO3CPU.py:maxFTPerCycle`) | `params.maxFTPerCycle` |
+| `maxFTPerCycle` | Maximum fetch targets created and inserted into FTQ per cycle (BAC-side production limit). Distinct from the Fetch-side consumption limit of the same name — see [Fetch_Block_Spec.md](Fetch_Block_Spec.md) Section 2.15. The effective throughput is min(BAC-side, Fetch-side). | 1–4 (default: 4, `BaseO3CPU.py:maxFTPerCycle`) | `params.maxFTPerCycle` |
 | `maxTakenPredPerCycle` | Maximum taken branch predictions per cycle. Limits taken-branch FT generation per cycle. | 1–2 (default: 1, `BaseO3CPU.py:maxTakenPredPerCycle`) | `params.maxTakenPredPerCycle` |
 | `numThreads` | Number of hardware threads. | 1–4 | `params.numThreads` |
 | `MaxThreads` | Compile-time maximum thread count (array sizing). | 4–8 | `limits.hh` |
