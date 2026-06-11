@@ -108,7 +108,7 @@ containers.
 |---|-----------|---------|-----------------|---------|
 | 1 | **FTQ** | seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch |
 | 2 | **hist_buf** | type, call, uncond, mispredict, condHistIdx, rasHistIdx, indHistIdx | `std::deque<PredictorHistory*>` (`predHist`) | Branch prediction metadata for commit training and squash |
-| 3 | **cPred Checkpoint** | ghr snapshot | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
+| 3 | **cPred Checkpoint** | ghr snapshot + table indices (predictor-specific; see BPredUnit_Block_Spec.md Section 5.3) | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
 | 4 | **RAS Checkpoint** | tos, used, pushed, poped, saved_tos_addr | `void* rasHistory` (heap object) | RAS stack pointer checkpoint |
 | 5 | **iPred Checkpoint** | ghr, path_hist | `void* indirectHistory` (heap object) | Indirect predictor history checkpoint |
 
@@ -319,13 +319,13 @@ predict() → alloc() → bb_idx
     │               │       → clear bb_idx from FTQ entry
     │               │
     │               ├── Case 2 (type mismatch): squashBpuHistories + lock FTQ + predict()
-    │               │       → insert_after(pred_idx) into hist_buf linked list
+    │               │       → insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
     │               │
     │               ├── Case 3 (multi-branch microcoded): squashBpuHistories + lock FTQ + predict()
     │               │       → for non-last microops with no history
     │               │
     │               └── Case 4 (BTB miss branch): predict() allocates new bb_idx
-    │                       → insert_after(pred_idx) into hist_buf linked list
+    │                       → insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
     │
     └── bb_idx flows through pipeline:
             FTQ entry → ROB entry → commit/squash signal
@@ -371,18 +371,18 @@ Fetch processes instructions → calls BAC.updatePC() → BAC.updatePreDecode():
     squashBpuHistories(tid) → squash_to(oldest_bb_idx)
     ftq.lock(tid)
     predict() for corrected branch → new bb_idx
-    insert_after(pred_idx, new_bb_idx) into hist_buf linked list
+    insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
 
   Case 3 — Multi-branch microcoded (exit branch is one of multiple branches in a microcoded instruction):
     squashBpuHistories(tid) → squash_to(oldest_bb_idx)
     ftq.lock(tid)
     predict() for non-last microop branches → new bb_idx
-    insert_after(pred_idx, new_bb_idx) into hist_buf linked list
+    insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
     (Non-last microop branches have no history entry — they are internal to the microcoded sequence)
 
   Case 4 — BTB miss branch (branch not detected during generateFetchTargets):
     predict(pc, tid) → new bb_idx
-    insert_after(ft_entry.bb_idx, new_bb_idx) into hist_buf linked list
+    insert_after(tid, new_bb_idx, ft_entry.bb_idx) into hist_buf linked list
     ft_entry.bb_idx = 0
     ft_entry.bpu_history_valid = False
 ```

@@ -753,7 +753,7 @@ counter (`cpu->getAndIncrementInstSeq()`). Each call returns a unique 64-bit
   before the instruction is known to be on the correct path. Squashed
   instructions retain their sequence numbers; the `doneSeqNum` signal from
   Commit tells downstream stages which sequence numbers are the latest
-  non-squashed.
+  non-squashed. (This is the legacy gem5 mechanism. In the v2.0 scheme, `bb_idx` replaces `doneSeqNum` for BPU operations; seqnum is retained only for ROB-based instruction tracking, which is outside the BPU scope.)
 - **Width**: 64 bits in gem5 (`uint64_t`). A hardware implementation should
   size this to at least 48 bits to avoid wrapping in reasonable time.
 
@@ -1011,13 +1011,13 @@ This method:
 (in cycle N+1), it executes:
 1. `squashBpuHistories(tid)` — bulk `squash_to(oldest_anchor)` across all
    four BPU SRAMs (hist_buf, cPred checkpoint, RAS checkpoint,
-   iPred checkpoint). The FTQ is handled separately by `ftq->squash()`.
+   iPred checkpoint). **This does NOT modify FTQ entries** — FTQ cleanup is performed separately by the caller via `ftq->squash(tid)` or `ftq->lock(tid)`, depending on the squash type (see Frontend spec Section 3.5.2).
    This is O(1) for prediction restart: the tail pointer is updated in
    one cycle, and sub-predictor state is restored from a single checkpoint
    read at `oldest_anchor`. The background FSM frees entries over multiple
    cycles.
 2. `ftq.squash(tid)` — resets the FTQ linked list for this thread.
-3. **No** `bpu.squash()` call — for popHead-failure resteers, the `hist_buf` entry was allocated during `predict()` but has not yet been reconciled by `updatePreDecode()`; `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` on the four BPU-internal StorageManagers. The FTQ only holds a `bb_idx` reference and a `bpu_history_valid` flag.
+3. **No** corrective `bpu.squash()` call — for popHead-failure resteers, the mispredict is not yet confirmed (the history was allocated but not reconciled), so no corrective training is needed. `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` to restore BPU state, but this is a speculative rewind, not a corrective squash.
 4. BAC resumes `generateFetchTargets()` from the corrected PC.
 
 See the Frontend Block Spec Sections 3.5.2 and 5.3 for the full squash
@@ -2013,7 +2013,7 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 |--------|-------|-------------|
 | `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, branch_taken, bpu_history_valid, seqnum, bb_idx) |
 | `bpu_history_valid` | 1 bit | FTQ → Fetch | Indicates whether BPU history is anchored at this FTQ entry. When True, popHead fails and triggers bacResteer. |
-| `seqnum` | SeqNumWidth | FTQ → Fetch | Sequence number of the fetch target (for pipeline tracking) |
+| `seqnum` | SeqNumWidth | FTQ → Fetch | Sequence number of the fetch target (pass-through only; for pipeline tracking and ROB ordering. NOT used for BPU interactions — `bb_idx` replaces seqnum for all BPU operations). |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -2143,7 +2143,6 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_is_call` | 1 | Whether this instruction is a call (function entry). | Fetch |
 | `fd_inst_is_return` | 1 | Whether this instruction is a return (function exit). | Fetch |
 | `fd_inst_is_uncond` | 1 | Whether this instruction is an unconditional control transfer. | Fetch |
-| `fd_inst_branch_type` | BranchTypeWidth (3) | Encoded branch type (NotBranch=0, Conditional=1, Unconditional=2, Call=3, Return=4, Indirect=5). | Fetch |
 | `fd_inst_bb_idx` | BasicBlockIdxWidth (8) | BPU checkpoint index (`bb_idx`) allocated at prediction time. Set by Fetch from the FTQ entry's `bb_idx` at instruction creation. Carried through the pipeline to the ROB entry, where Commit uses it for BPU training (`release_head()`) and squash identification. Replaces `doneSeqNum`-based BPU lookup. | Fetch |
 | `fd_inst_size` | InstSizeWidth (8) | Instruction size in bytes. Optional — derivable from opcode for fixed-width ISAs. | Fetch |
 | `fd_inst_fault` | FaultWidth | Fault encountered during fetch/translation (embedded in instruction; `NoFault` for normal instructions). See Section 2.13 for fault communication design. | Fetch |
@@ -2188,7 +2187,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > defined here; it has been updated to include all fields from this table
 > plus the branch-type fields (`fd_inst_pred_taken`, `fd_inst_is_branch`,
 > `fd_inst_is_call`, `fd_inst_is_return`, `fd_inst_is_uncond`,
-> `fd_inst_branch_type`, `fd_inst_size`) and the micro-op/fault fields
+> `fd_inst_size`) and the micro-op/fault fields
 > (`fd_inst_not_an_inst`, `fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`,
 > `fd_inst_is_last_microop`, `fd_inst_micro_pc`, `fd_inst_pred_targ`).
 
@@ -2294,7 +2293,7 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit (*C) | Corrected next PC after mispredict/squash |
 | `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit (*C) | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations), to `squashAfterInst` for squashAfter squashes, and to `NULL` for trap/TC squashes. Squashing instruction is **included** in the squash (`includeSquashInst = true`). For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; prefer `bc_mispredict_inst` for branch-specific handling. |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | **Legacy — retained only for ROB-based `removeInstsUntil()` (if at all).** Latest retired/squashed seqNum. BPU squash/recovery now uses `bc_done_bb_idx`; `doneSeqNum` is no longer used for BPU operations. |
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | **Eliminated from hardware model.** The `removeInstsUntil(seqnum)` call is replaced by `bb_idx`-based ROB cleanup. A hardware implementation should not implement this signal. Retained in this table only for gem5 C++ reference. |
 | `bc_done_bb_idx[MaxThreads]` | BasicBlockIdxWidth | Commit (*C) | BPU checkpoint index (`bb_idx`) from the ROB entry for BPU commit/squash identification. Replaces legacy `bc_done_seqnum` for BPU operations. |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem (syscall emulation) mode, this signal is ignored and can be tied to 0). **C++ limitation:** gem5 hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841), reading only thread 0's interrupt status. The per-thread array `[MaxThreads]` in this spec is a **deliberate SMT improvement** — a hardware implementation should read `bc_interrupt_pending[tid]` for each thread independently, matching the per-thread semantics of all other Commit→Fetch signals. **Per-thread `delayedCommit` interaction:** The per-thread `bc_interrupt_pending[tid]` signal must be gated by the per-thread `delayedCommit[tid]` flag — when `delayedCommit[tid]` is true, the interrupt for that thread must be suppressed (see Section 2.5, step 7). This ensures that interrupts are not taken in the middle of a micro-op sequence. |
@@ -2302,7 +2301,7 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Commit (*C) | Trap is pending; sets `fetchStatus[tid] = TrapPending` |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected squash (redirects Fetch) |
 | `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode (*D) | Decode squash-causing instruction |
-| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | **Legacy — retained only for ROB-based `removeInstsUntil()` (if at all).** SeqNum of decode-squashed instruction. Fetch reads this in `squashFromDecode()` at [fetch.cc:959](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L959) to call `cpu->removeInstsUntil()`. BPU squash/recovery now uses `bc_decode_bb_idx_to_fetch`; `doneSeqNum` is no longer used for BPU operations. **Shared consumer:** BAC also reads this at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355), but now uses `bc_decode_bb_idx_to_fetch` for BPU operations. This signal is consumed by **both** Fetch and BAC — it is a pass-through on the backward bus that both stages read. |
+| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | **Eliminated from hardware model.** The `removeInstsUntil(seqnum)` call is replaced by `bb_idx`-based ROB cleanup. A hardware implementation should not implement this signal. Retained in this table only for gem5 C++ reference. |
 | `bc_decode_bb_idx_to_fetch[MaxThreads]` | BasicBlockIdxWidth | Decode (*D) | BPU checkpoint index (`bb_idx`) for BPU squash. Replaces legacy `bc_decode_done_seqnum_to_fetch` for BPU operations. **Shared consumer:** Fetch reads this in `squashFromDecode()` for BPU squash identification; BAC reads this for BPU history restoration. This signal is consumed by **both** Fetch and BAC — it is a pass-through on the backward bus that both stages read. |
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (*D) | Corrected PC from decode mispredict |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to stop draining fetchQueue |
@@ -2435,7 +2434,7 @@ instead of allocating a lightweight placeholder. The `predict()` call:
 3. Skips RAS/iPred (not a call/return/indirect)
 4. Returns not-taken
 5. Inserts the new `bb_idx` into the hist_buf linked list via
-   `insert_after(pred_idx)` to maintain program order
+   `insert_after(tid, new_bb_idx, pred_idx)` to maintain program order
 
 This eliminates one interface and one code path. The cost is identical to the
 placeholder approach since the BTB miss is fast and RAS/iPred are skipped.
@@ -2454,7 +2453,7 @@ See the Frontend Block Spec Sections 3.3 (Case 4) and 7.4 for details.
 > **[New scheme]** In the hardware model, the placeholder is replaced by a
 > direct `predict()` call — the `predict_req` unified interface handles all
 > BPU interactions uniformly. The full interface signature is:
-> `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, is_branch, resp_branch_type)`.
+> `predict_req(tid, pc) → (taken, target, bb_idx, is_branch)`.
 > This unified interface replaces `placeholder_req`, `insert_req`, and standalone
 > `btb_lookup_req`. All prediction results — including BTB-miss branches —
 > flow through `predict_req`, which allocates a `bb_idx` in the hist_buf
@@ -2490,28 +2489,27 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > `updatePC()` calls `updatePreDecode()` which performs pre-decode
 > reconciliation (see Frontend Block Spec Section 3.3 and BAC Block Spec
 > Section 2.5). In the hardware model:
-> - **Case 1 (normal match):** The FTQ entry's `bb_idx` already has a `hist_buf` entry allocated during `predict()`. `updatePreDecode()` clears `bb_idx` and sets `bpu_history_valid = False`.
+> - **Case 1 (normal match):** The FTQ entry's `bb_idx` already has a `hist_buf` entry allocated during `predict()`. `updatePreDecode()` clears `bb_idx` and sets `bpu_history_valid = False` → popHead() succeeds.
 > - **Case 2 (type mismatch):** The branch type from pre-decode disagrees
 >   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
 >   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
->   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption.
+>   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage.
 >   A fresh `predict()` call allocates a new `bb_idx` for the corrected
->   branch type, and `insert_after(pred_idx)` inserts it into the hist_buf
->   linked list in program order. The FTQ remains locked until `bacResteer()`
->   resets the BAC stage via `clearStates()`.
+>   branch type, and `insert_after(tid, new_bb_idx, pred_idx)` inserts it into the hist_buf
+>   linked list in program order.
 > - **Case 3 (multi-branch microcoded):** A microcoded instruction has
 >   multiple branch micro-ops, but only the last micro-op's branch was
 >   predicted. `updatePreDecode()` calls `squashBpuHistories(tid)` (BPU state
 >   ONLY — restores the four BPU-internal StorageManagers) and locks the FTQ
->   via `ftq->lock(tid)` (FTQ cleanup is a separate caller operation), then calls `predict()` for the
->   non-last micro-op branch that has no history entry. The prediction's
+>   via `ftq->lock(tid)` — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage, then calls `predict()` for the
+>   non-last micro-op branch that has no history entry. The new `bb_idx` is inserted into the hist_buf linked list via `insert_after(tid, new_bb_idx, pred_idx)`. The prediction's
 >   taken result sets an internal `target_set` flag, and the FTQ remains
 >   locked until the complex instruction completes and `bacResteer()` is
 >   called.
 > - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict()`
 >   directly (instead of gem5's `branchPlaceholder()`). The `predict()` call
 >   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
->   program order via `insert_after()`. See Section 3.8 and the Frontend
+>   program order via `insert_after()`. After insertion, the FTQ entry's `bb_idx` is cleared (`ft_entry.bb_idx = 0`) and `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
 >
 > Note: `updatePreDecode()` is not a standalone interface. It is invoked
