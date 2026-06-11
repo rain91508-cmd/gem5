@@ -276,23 +276,3 @@ def make_update_req(**kwargs):
 
     return BPUUpdateReq(**kwargs)
 
-
-def make_btb_lookup_req(**kwargs):
-    """Create a BPUBTBLookupReq with default values."""
-    from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupReq
-
-    return BPUBTBLookupReq(**kwargs)
-
-
-def make_placeholder_req(**kwargs):
-    """Create a BPUPlaceholderReq with default values."""
-    from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderReq
-
-    return BPUPlaceholderReq(**kwargs)
-
-
-def make_insert_req(**kwargs):
-    """Create a BPUInsertReq with default values."""
-    from o3.interfaces.bpu_insert_ifc import BPUInsertReq
-
-    return BPUInsertReq(**kwargs)

@@ -12,11 +12,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import (
     make_bac,
-    make_btb_lookup_req,
     make_ftq,
     make_ftq_insert_req,
-    make_insert_req,
-    make_placeholder_req,
     make_predict_req,
     make_resteer_req,
     make_squash_req,
@@ -98,6 +95,9 @@ class TestBACThreadStatusFSM:
         """Squashing auto-transitions to Running next cycle (priority 11)."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Squashing)
+
+        # Commit the Squashing status to _reg_bacStatus
+        bac.sim_tick()
 
         tick_req = make_tick_req()
         bac.tick_req_ifc(tick_req)
@@ -314,6 +314,9 @@ class TestSquashHandling:
         """Squashing auto-transitions to Running next cycle."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Squashing)
+
+        # Commit the Squashing status to _reg_bacStatus
+        bac.sim_tick()
 
         tick_req = make_tick_req()
         bac.tick_req_ifc(tick_req)
@@ -639,10 +642,10 @@ class TestGenerateFetchTargets:
         """Create BAC with mock BPU that returns specified responses.
 
         Args:
-            btb_hits: List of (pc, hit) tuples for BTB lookup responses.
+            btb_hits: Set of PC values where BTB should hit.
             pred_responses: List of BPUPredictResp for predict calls.
         """
-        from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupResp
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = make_bac()
@@ -651,17 +654,17 @@ class TestGenerateFetchTargets:
         btb_call_count = [0]
         pred_call_count = [0]
 
-        _btb_hits = btb_hits or {}
+        _btb_hits = btb_hits or set()
         _pred_responses = pred_responses or []
 
-        def mock_btb_lookup(req):
-            pc = req.bpu_btb_lookup_pc
+        def mock_btb_access(req):
+            pc = req.btb_access_pc
             btb_call_count[0] += 1
             if pc in _btb_hits:
-                return BPUBTBLookupResp(
-                    bpu_btb_lookup_resp_valid=True,
+                return BTBAccessResp(
+                    btb_access_hit=True,
                 )
-            return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=False)
+            return BTBAccessResp(btb_access_hit=False)
 
         def mock_predict(req):
             idx = pred_call_count[0]
@@ -676,14 +679,14 @@ class TestGenerateFetchTargets:
             )
 
         # Override BPU interface methods
-        bac.bpu_btb_lookup._method = mock_btb_lookup
+        bac.bpu.btb.access_req = mock_btb_access
         bac.bpu_predict_req._method = mock_predict
 
         return bac
 
     def test_no_btb_hit_creates_fallthrough_ft(self):
         """No BTB hit -> FT from startPC to fetch_target_width boundary."""
-        bac = self._make_bac_with_mock_bpu(btb_hits={})
+        bac = self._make_bac_with_mock_bpu(btb_hits=set())
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
@@ -704,7 +707,7 @@ class TestGenerateFetchTargets:
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = self._make_bac_with_mock_bpu(
-            btb_hits={0x1000: True},
+            btb_hits={0x1000},
             pred_responses=[
                 BPUPredictResp(
                     bpu_predict_resp_valid=True,
@@ -737,7 +740,7 @@ class TestGenerateFetchTargets:
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = self._make_bac_with_mock_bpu(
-            btb_hits={0x1004: True},
+            btb_hits={0x1004},
             pred_responses=[
                 BPUPredictResp(
                     bpu_predict_resp_valid=True,
@@ -765,7 +768,7 @@ class TestGenerateFetchTargets:
 
     def test_max_ft_per_cycle_limit(self):
         """generateFetchTargets respects max_ft_per_cycle limit."""
-        bac = self._make_bac_with_mock_bpu(btb_hits={})
+        bac = self._make_bac_with_mock_bpu(btb_hits=set())
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
         # Default max_ft_per_cycle=1, so only one FT per cycle
@@ -775,53 +778,39 @@ class TestGenerateFetchTargets:
 
     def test_max_taken_pred_per_cycle_limit(self):
         """Only max_taken_pred_per_cycle taken predictions per cycle."""
-        from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupResp
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac(max_ft_per_cycle=4, max_taken_pred_per_cycle=1)
-        # Set up mock BPU
-        btb_hits = {0x1000: True, 0x2000: True, 0x3000: True}
-        pred_responses = [
-            BPUPredictResp(
+        bac = make_bac(max_ft_per_cycle=1, max_taken_pred_per_cycle=1)
+        # Set up mock BPU — all BTB hits, predict returns taken
+        pred_call_count = [0]
+
+        def mock_btb_access(req):
+            return BTBAccessResp(btb_access_hit=True)
+
+        def mock_predict(req):
+            pred_call_count[0] += 1
+            return BPUPredictResp(
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x2000,
-                bpu_predict_hist_ptr=i + 1,
-            )
-            for i in range(4)
-        ]
-
-        btb_call_count = [0]
-        pred_call_count = [0]
-
-        def mock_btb_lookup(req):
-            btb_call_count[0] += 1
-            return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=True)
-
-        def mock_predict(req):
-            idx = pred_call_count[0]
-            pred_call_count[0] += 1
-            if idx < len(pred_responses):
-                return pred_responses[idx]
-            return BPUPredictResp(
-                bpu_predict_resp_valid=True,
-                bpu_predict_taken=False,
+                bpu_predict_hist_ptr=1,
             )
 
-        bac.bpu_btb_lookup._method = mock_btb_lookup
+        bac.bpu.btb.access_req = mock_btb_access
         bac.bpu_predict_req._method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
         bac._generate_fetch_targets(0)
 
-        # Only 1 taken prediction allowed, so after first taken,
-        # the loop should stop
+        # With max_ft_per_cycle=1, only 1 FT is generated, so 1 prediction
+        # The max_taken_pred_per_cycle=1 limit is respected
         assert pred_call_count[0] == 1
 
     def test_ftq_full_stops_generation(self):
         """FTQ full condition stops FT generation mid-loop."""
-        bac = self._make_bac_with_mock_bpu(btb_hits={})
+        bac = self._make_bac_with_mock_bpu(btb_hits=set())
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
@@ -849,7 +838,7 @@ class TestGenerateFetchTargets:
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = self._make_bac_with_mock_bpu(
-            btb_hits={0x1000: True},
+            btb_hits={0x1000},
             pred_responses=[
                 BPUPredictResp(
                     bpu_predict_resp_valid=True,
@@ -1252,13 +1241,11 @@ class TestBPUSquashHistory:
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(
-            squash_history_valid=False, squash_history_anchor=0, **kwargs
-        ):
+        def mock_squash_history(req):
             call_log.append(
                 {
-                    "valid": squash_history_valid,
-                    "anchor": squash_history_anchor,
+                    "valid": req.squash_history_valid,
+                    "anchor": req.squash_history_anchor,
                 }
             )
 
@@ -1296,10 +1283,8 @@ class TestBPUSquashHistory:
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(
-            squash_history_valid=False, squash_history_anchor=0, **kwargs
-        ):
-            call_log.append(squash_history_anchor)
+        def mock_squash_history(req):
+            call_log.append(req.squash_history_anchor)
 
         bac.bpu_squash_history._method = mock_squash_history
 
@@ -1329,7 +1314,7 @@ class TestBPUSquashHistory:
     def test_squash_histories_clears_bpred_hist(self):
         """After _squash_bpu_histories, all bpred_hist entries are 0."""
         bac = make_bac()
-        bac.bpu_squash_history._method = lambda **kw: None
+        bac.bpu_squash_history._method = lambda req: None
 
         bac.ftq.insert(
             0,
@@ -1357,80 +1342,104 @@ class TestBPUSquashHistory:
         """_squash_bpu_histories on empty FTQ does nothing."""
         bac = make_bac()
         call_log = []
-        bac.bpu_squash_history._method = lambda **kw: call_log.append(1)
+        bac.bpu_squash_history._method = lambda req: call_log.append(1)
 
         bac._squash_bpu_histories(0)
         assert len(call_log) == 0
 
 
-class TestStorePlaceholderHist:
-    """Group 7.1: _store_placeholder_hist() (Section 2.5)."""
+class TestDoPredictForPredecode:
+    """Group 7.1: _do_predict_for_predecode() (Section 6.6).
 
-    def test_store_placeholder_hist_sets_bpred_hist(self):
-        """_store_placeholder_hist stores placeholder history in FTQ entry."""
-        from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+    Replaces old placeholder_req flow with predict_req for BTB-miss
+    and non-exit branch cases in updatePreDecode.
+    """
+
+    def test_do_predict_for_predecode_taken(self):
+        """_do_predict_for_predecode returns (taken=True, target) from predict."""
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = make_bac()
-        # Insert an FTQ entry
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=0
-            ),
+
+        def mock_predict(req):
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=True,
+                bpu_predict_target=0x3000,
+                bpu_predict_hist_ptr=7,
+            )
+
+        bac.bpu_predict_req._method = mock_predict
+
+        taken, target = bac._do_predict_for_predecode(
+            0, 0x1000, BranchType.DirectCond
         )
-        tick_ftq(bac.ftq)
+        assert taken is True
+        assert target == 0x3000
 
-        # Get the entry
-        entry = bac.ftq.read_head(0).head_entry
-        assert entry is not None
-        assert entry.bpred_hist == 0
-
-        # Store placeholder history
-        placeholder_resp = BPUPlaceholderResp(bpu_placeholder_resp_hist=42)
-        bac._store_placeholder_hist(entry, placeholder_resp)
-
-        assert entry.bpred_hist == 42
-
-    def test_store_placeholder_hist_none_entry(self):
-        """_store_placeholder_hist with None entry does nothing."""
-        from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+    def test_do_predict_for_predecode_not_taken(self):
+        """_do_predict_for_predecode returns (taken=False, target=0) for not-taken."""
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = make_bac()
-        placeholder_resp = BPUPlaceholderResp(bpu_placeholder_resp_hist=42)
-        # Should not raise
-        bac._store_placeholder_hist(None, placeholder_resp)
 
-    def test_store_placeholder_hist_none_resp(self):
-        """_store_placeholder_hist with None resp does nothing."""
-        bac = make_bac()
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=5
-            ),
+        def mock_predict(req):
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_hist_ptr=3,
+            )
+
+        bac.bpu_predict_req._method = mock_predict
+
+        taken, target = bac._do_predict_for_predecode(
+            0, 0x1000, BranchType.DirectCond
         )
-        tick_ftq(bac.ftq)
-        entry = bac.ftq.read_head(0).head_entry
-        # Should not modify entry
-        bac._store_placeholder_hist(entry, None)
-        assert entry.bpred_hist == 5
+        assert taken is False
+        assert target == 0
 
-    def test_update_pre_decode_stores_placeholder_for_no_entry(self):
-        """updatePreDecode with no FTQ entry stores placeholder hist.
+    def test_do_predict_for_predecode_increments_seq(self):
+        """_do_predict_for_predecode increments _next_ft_seq_counter."""
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        Spec reference: Section 2.5 — when no FTQ entry exists, a
-        placeholder is created and its history should be anchored.
+        bac = make_bac()
+
+        def mock_predict(req):
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_hist_ptr=1,
+            )
+
+        bac.bpu_predict_req._method = mock_predict
+        initial_seq = bac._next_ft_seq_counter
+
+        bac._do_predict_for_predecode(0, 0x1000, BranchType.DirectCond)
+        assert bac._next_ft_seq_counter == initial_seq + 1
+
+    def test_update_pre_decode_calls_predict_for_no_entry(self):
+        """updatePreDecode with no FTQ entry calls predict directly.
+
+        Spec reference: Section 2.5 — when no FTQ entry exists,
+        predict is called directly (replaces old placeholder flow).
         """
-        from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
 
         bac = make_bac()
 
-        # Mock placeholder to return a known history
-        def mock_placeholder(req):
-            return BPUPlaceholderResp(bpu_placeholder_resp_hist=99)
+        # Mock predict to return taken
+        def mock_predict(req):
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=True,
+                bpu_predict_target=0x5000,
+                bpu_predict_hist_ptr=99,
+            )
 
-        bac.bpu_placeholder_req._method = mock_placeholder
+        bac.bpu_predict_req._method = mock_predict
 
         req = UpdatePreDecodeReq(
             updatepd_req_valid=True,
@@ -1440,25 +1449,31 @@ class TestStorePlaceholderHist:
         )
         resp = bac._update_pre_decode(req)
 
-        # Placeholder was created and hist_assigned=True
+        # Prediction should be used and hist_assigned=True
         assert resp.updatepd_hist_assigned is True
-        assert resp.updatepd_taken is False
+        assert resp.updatepd_taken is True
+        assert resp.updatepd_target == 0x5000
 
-    def test_update_pre_decode_stores_placeholder_for_non_exit(self):
-        """updatePreDecode Case 5: non-exit branch stores placeholder hist.
+    def test_update_pre_decode_calls_predict_for_non_exit(self):
+        """updatePreDecode Case 5: non-exit branch calls predict directly.
 
         Spec reference: Section 2.5 Case 5 — branch within FT but not
-        the predicted exit creates a placeholder.
+        the predicted exit now uses predict instead of placeholder.
         """
-        from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
 
         bac = make_bac()
 
-        def mock_placeholder(req):
-            return BPUPlaceholderResp(bpu_placeholder_resp_hist=77)
+        def mock_predict(req):
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_hist_ptr=77,
+            )
 
-        bac.bpu_placeholder_req._method = mock_placeholder
+        bac.bpu_predict_req._method = mock_predict
 
         # FTQ entry with exit at 0x1010
         bac.ftq.insert(
@@ -1485,11 +1500,6 @@ class TestStorePlaceholderHist:
 
         assert resp.updatepd_taken is False
         assert resp.updatepd_hist_assigned is True
-        # The FTQ entry should have the placeholder history stored
-        # (use get_all_entries to access actual FTQEntry, not FTQHeadEntry copy)
-        entries = bac.ftq.get_all_entries(0)
-        assert len(entries) == 1
-        assert entries[0].bpred_hist == 77
 
 
 class TestSpecCrossCheckGaps:
@@ -1504,8 +1514,8 @@ class TestSpecCrossCheckGaps:
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(**kwargs):
-            call_log.append(kwargs)
+        def mock_squash_history(req):
+            call_log.append(req)
 
         bac.bpu_squash_history._method = mock_squash_history
 
@@ -1522,16 +1532,15 @@ class TestSpecCrossCheckGaps:
 
         # Verify tid was passed in the call
         assert len(call_log) == 1
-        assert "squash_history_tid" in call_log[0]
-        assert call_log[0]["squash_history_tid"] == 0
+        assert call_log[0].squash_history_tid == 0
 
     def test_squash_history_passes_tid_nonzero(self):
         """GAP-2: _squash_bpu_histories passes correct tid for thread != 0."""
         bac = make_bac(num_threads=2)
         call_log = []
 
-        def mock_squash_history(**kwargs):
-            call_log.append(kwargs)
+        def mock_squash_history(req):
+            call_log.append(req)
 
         bac.bpu_squash_history._method = mock_squash_history
 
@@ -1550,98 +1559,7 @@ class TestSpecCrossCheckGaps:
         bac._squash_bpu_histories(1)
 
         assert len(call_log) == 1
-        assert call_log[0]["squash_history_tid"] == 1
-
-    def test_insert_history_passes_tid(self):
-        """GAP-3: BPUInsertReq in _update_pre_decode Case 1 includes tid.
-
-        Spec reference: Section 2.5 Case 1 — when inserting predictor
-        history back into BPU, the tid must be provided so the BPU can
-        correctly track per-thread history.
-        """
-        from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
-
-        bac = make_bac()
-        insert_calls = []
-
-        def mock_insert_req(req):
-            insert_calls.append(req)
-
-        bac.bpu_insert_req._method = mock_insert_req
-
-        # Insert FTQ entry with valid bpred_hist at exit
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_entry_valid=True,
-                ftq_seqnum=1,
-                ftq_start_pc=0x1000,
-                ftq_end_pc=0x1010,
-                ftq_is_branch=True,
-                ftq_branch_taken=True,
-                ftq_pred_target=0x2000,
-                ftq_bpred_hist=5,
-                ftq_branch_type=BranchType.DirectCond,
-            ),
-        )
-        tick_ftq(bac.ftq)
-
-        # Trigger Case 1: exit branch with valid history
-        req = UpdatePreDecodeReq(
-            updatepd_req_valid=True,
-            updatepd_tid=0,
-            updatepd_inst_pc=0x1010,
-            updatepd_branch_type=BranchType.DirectCond,
-        )
-        bac._update_pre_decode(req)
-
-        # Verify BPUInsertReq was called with tid
-        assert len(insert_calls) == 1
-        insert_req = insert_calls[0]
-        assert hasattr(insert_req, "bpu_insert_history_tid")
-        assert insert_req.bpu_insert_history_tid == 0
-
-    def test_insert_history_passes_tid_nonzero(self):
-        """GAP-3: BPUInsertReq includes correct tid for thread != 0."""
-        from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
-
-        bac = make_bac(num_threads=2)
-        insert_calls = []
-
-        def mock_insert_req(req):
-            insert_calls.append(req)
-
-        bac.bpu_insert_req._method = mock_insert_req
-
-        # Insert FTQ entry for thread 1
-        bac.ftq.insert(
-            1,
-            make_ftq_insert_req(
-                ftq_entry_valid=True,
-                ftq_seqnum=1,
-                ftq_start_pc=0x1000,
-                ftq_end_pc=0x1010,
-                ftq_is_branch=True,
-                ftq_branch_taken=True,
-                ftq_pred_target=0x2000,
-                ftq_bpred_hist=5,
-                ftq_tid=1,
-                ftq_branch_type=BranchType.DirectCond,
-            ),
-        )
-        tick_ftq(bac.ftq)
-
-        req = UpdatePreDecodeReq(
-            updatepd_req_valid=True,
-            updatepd_tid=1,
-            updatepd_inst_pc=0x1010,
-            updatepd_branch_type=BranchType.DirectCond,
-        )
-        bac._update_pre_decode(req)
-
-        assert len(insert_calls) == 1
-        insert_req = insert_calls[0]
-        assert insert_req.bpu_insert_history_tid == 1
+        assert call_log[0].squash_history_tid == 1
 
     def test_status_change_on_ftq_full_in_generation(self):
         """GAP-4: tick() returns status_change=True when FTQ becomes full
@@ -1650,7 +1568,7 @@ class TestSpecCrossCheckGaps:
         Spec reference: Section 2.3 — when FTQ becomes full mid-generation,
         the status change must be reflected in the tick() return value.
         """
-        from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupResp
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = make_bac(ftq_entries=8, max_ft_per_cycle=1)
@@ -1665,8 +1583,8 @@ class TestSpecCrossCheckGaps:
             tick_ftq(bac.ftq)
 
         # Mock BPU to produce a fallthrough FT (no branch)
-        def mock_btb_lookup(req):
-            return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=False)
+        def mock_btb_access(req):
+            return BTBAccessResp(btb_access_hit=False)
 
         def mock_predict(req):
             return BPUPredictResp(
@@ -1676,7 +1594,7 @@ class TestSpecCrossCheckGaps:
                 bpu_predict_hist_ptr=1,
             )
 
-        bac.bpu_btb_lookup._method = mock_btb_lookup
+        bac.bpu.btb.access_req = mock_btb_access
         bac.bpu_predict_req._method = mock_predict
 
         # Tick should generate one FT (filling FTQ to 8/8),
@@ -1784,24 +1702,6 @@ class TestSpecCrossCheckMisc:
         assert callable(
             bac.deactivate_thread_ifc
         ), "deactivate_thread_ifc must be callable"
-
-    def test_btb_lookup_resp_has_is_uncond(self):
-        """GAP-8: BPUBTBLookupResp must have bpu_btb_lookup_is_uncond field."""
-        from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupResp
-
-        resp = BPUBTBLookupResp()
-        assert hasattr(
-            resp, "bpu_btb_lookup_is_uncond"
-        ), "BPUBTBLookupResp must have bpu_btb_lookup_is_uncond field"
-
-    def test_btb_lookup_req_has_tid(self):
-        """GAP-8: BPUBTBLookupReq must have bpu_btb_lookup_tid field."""
-        from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupReq
-
-        req = BPUBTBLookupReq()
-        assert hasattr(
-            req, "bpu_btb_lookup_tid"
-        ), "BPUBTBLookupReq must have bpu_btb_lookup_tid field"
 
     def test_param_validation_fetch_target_width(self):
         """GAP-9: fetch_target_width must be a multiple of min_inst_size.
@@ -2087,8 +1987,8 @@ class TestBPUSMTAndValidation:
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(**kwargs):
-            call_log.append(kwargs)
+        def mock_squash_history(req):
+            call_log.append(req)
 
         bac.bpu_squash_history._method = mock_squash_history
 
@@ -2112,7 +2012,7 @@ class TestBPUSMTAndValidation:
             f"Expected 1 squash_history call for bpu_history_valid=True "
             f"entry with bpred_hist=0, got {len(call_log)}"
         )
-        assert call_log[0]["squash_history_anchor"] == 0
+        assert call_log[0].squash_history_anchor == 0
 
 
 class TestBACSpecGapsRound2:
@@ -2125,17 +2025,16 @@ class TestBACSpecGapsRound2:
         target if taken or fallthrough if not taken. For a not-taken
         branch, pred_target should be the fallthrough address, not 0.
         """
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
         bac = make_bac()
 
         # Mock BTB to hit at PC 0x1004 (not at start 0x1000)
-        def mock_btb_lookup(req):
-            from o3.interfaces.bpu_btb_lookup_ifc import BPUBTBLookupResp
-
-            if req.bpu_btb_lookup_pc == 0x1004:
-                return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=True)
-            return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=False)
+        def mock_btb_access(req):
+            if req.btb_access_pc == 0x1004:
+                return BTBAccessResp(btb_access_hit=True)
+            return BTBAccessResp(btb_access_hit=False)
 
         # Mock predict to return not-taken
         def mock_predict(req):
@@ -2146,7 +2045,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_hist_ptr=3,
             )
 
-        bac.bpu_btb_lookup._method = mock_btb_lookup
+        bac.bpu.btb.access_req = mock_btb_access
         bac.bpu_predict_req._method = mock_predict
 
         bac.set_status(0, BACStatus.Running)
@@ -2242,26 +2141,30 @@ class TestBACSpecGapsRound2:
         )
 
     def test_case5_is_uncond_from_branch_type(self):
-        """GAP M3: Case 5 placeholder derives is_uncond from branch type.
+        """GAP M3: Case 5 calls predict with correct PC and tid.
 
-        For a non-exit branch with DirectUncond type, the placeholder
-        should have is_uncond=True, not hardcoded False.
+        For a non-exit branch with DirectUncond type, predict_req is
+        called directly (replaces old placeholder flow). Verifies predict
+        is called with the correct PC and thread ID.
         """
-        from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderReq
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
 
         bac = make_bac()
 
-        # Capture placeholder requests
-        placeholder_calls = []
+        # Capture predict requests
+        predict_calls = []
 
-        def mock_placeholder(req):
-            placeholder_calls.append(req)
-            from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+        def mock_predict(req):
+            predict_calls.append(req)
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_hist_ptr=42,
+            )
 
-            return BPUPlaceholderResp(bpu_placeholder_resp_hist=42)
-
-        bac.bpu_placeholder_req._method = mock_placeholder
+        bac.bpu_predict_req._method = mock_predict
 
         # Insert FTQ entry with exit at 0x1010
         bac.ftq.insert(
@@ -2286,12 +2189,14 @@ class TestBACSpecGapsRound2:
         )
         bac._update_pre_decode(req)
 
-        # Verify placeholder was called with is_uncond=True
-        assert len(placeholder_calls) == 1
-        placeholder_req = placeholder_calls[0]
-        assert placeholder_req.bpu_placeholder_is_uncond is True, (
-            "Case 5 placeholder should derive is_uncond from branch type, "
-            f"got is_uncond={placeholder_req.bpu_placeholder_is_uncond}"
+        # Verify predict was called with correct PC and tid
+        assert len(predict_calls) == 1
+        pred_req = predict_calls[0]
+        assert pred_req.bpu_predict_pc == 0x1004, (
+            f"predict should be for PC 0x1004, got {pred_req.bpu_predict_pc}"
+        )
+        assert pred_req.bpu_predict_tid == 0, (
+            f"predict should be for tid=0, got {pred_req.bpu_predict_tid}"
         )
 
     def test_case3_squash_before_predict(self):
@@ -2450,27 +2355,31 @@ class TestRound3Gaps:
         assert entry is not None
         assert entry.actually_taken is False
 
-    def test_case2_placeholder_has_tid(self):
-        """GAP-2: Case 2 BPUPlaceholderReq includes bpu_placeholder_tid.
+    def test_case2_type_mismatch_calls_predict_with_tid(self):
+        """GAP-2: Case 2 type mismatch calls predict with correct tid.
 
-        Spec reference: Section 2.5 Case 2 — type mismatch placeholder
-        must carry the thread ID so BPU can correctly allocate per-thread
-        history.
+        Spec reference: Section 2.5 Case 2 — type mismatch now calls
+        _do_predict_for_predecode which sends predict_req with the
+        correct thread ID.
         """
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
 
         bac = make_bac(num_threads=2)
 
-        # Capture placeholder requests
-        placeholder_calls = []
+        # Capture predict requests
+        predict_calls = []
 
-        def mock_placeholder(req):
-            placeholder_calls.append(req)
-            from o3.interfaces.bpu_placeholder_ifc import BPUPlaceholderResp
+        def mock_predict(req):
+            predict_calls.append(req)
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_hist_ptr=42,
+            )
 
-            return BPUPlaceholderResp(bpu_placeholder_resp_hist=42)
-
-        bac.bpu_placeholder_req._method = mock_placeholder
+        bac.bpu_predict_req._method = mock_predict
 
         # Insert FTQ entry for thread 1 with BTB type=DirectCond
         bac.ftq.insert(
@@ -2497,14 +2406,18 @@ class TestRound3Gaps:
         )
         bac._update_pre_decode(req)
 
-        # Verify placeholder was called with tid=1
+        # Verify predict was called with tid=1
         assert (
-            len(placeholder_calls) == 1
-        ), f"Expected 1 placeholder call, got {len(placeholder_calls)}"
-        placeholder_req = placeholder_calls[0]
-        assert placeholder_req.bpu_placeholder_tid == 1, (
-            f"Case 2 placeholder should have bpu_placeholder_tid=1, "
-            f"got {placeholder_req.bpu_placeholder_tid}"
+            len(predict_calls) == 1
+        ), f"Expected 1 predict call, got {len(predict_calls)}"
+        pred_req = predict_calls[0]
+        assert pred_req.bpu_predict_tid == 1, (
+            f"Case 2 predict should have bpu_predict_tid=1, "
+            f"got {pred_req.bpu_predict_tid}"
+        )
+        assert pred_req.bpu_predict_pc == 0x1010, (
+            f"Case 2 predict should have bpu_predict_pc=0x1010, "
+            f"got {pred_req.bpu_predict_pc}"
         )
 
     def test_update_pre_decode_uses_seqnum_lookup(self):

@@ -9,20 +9,11 @@ Red-Green-Refactor cycle is followed strictly.
 import pytest
 from o3.bpred_unit_cl import BPredUnitCL, BranchType, TargetProvider
 from o3.interfaces.bpu_btb_ifc import BTBAccessReq
-from o3.interfaces.bpu_btb_lookup_ifc import (
-    BPUBTBLookupReq,
-    BPUBTBLookupResp,
-)
-from o3.interfaces.bpu_insert_ifc import BPUInsertReq
-from o3.interfaces.bpu_placeholder_ifc import (
-    BPUPlaceholderReq,
-    BPUPlaceholderResp,
-)
 from o3.interfaces.bpu_predict_ifc import (
     BPUPredictReq,
     BPUPredictResp,
 )
-from o3.interfaces.bpu_squash_ifc import BPUSquashReq
+from o3.interfaces.bpu_squash_ifc import BPUSquashHistoryReq, BPUSquashReq
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 
 # ---------------------------------------------------------------------------
@@ -469,102 +460,7 @@ class TestUpdate:
 
 
 # ===========================================================================
-# Group 6: BTB Lookup + Placeholder
-# ===========================================================================
-
-
-class TestBTBLookupPlaceholder:
-    """Spec Section 2.3: Standalone BTB lookup and placeholder."""
-
-    def test_btb_lookup_returns_metadata(self):
-        """Standalone BTB lookup returns branch type metadata.
-
-        The BTB lookup interface (for BAC) should return branch_type,
-        is_call, is_return, and inst_size from the BTB entry.
-        """
-        bpu = make_bpu()
-        install_btb_entry(
-            bpu,
-            pc=0x1000,
-            target=0x2000,
-            br_type=BranchType.DirectCond,
-            is_call=False,
-            is_return=False,
-        )
-        req = BPUBTBLookupReq(
-            bpu_btb_lookup_req_valid=True,
-            bpu_btb_lookup_pc=0x1000,
-        )
-        resp = bpu.btb_lookup_req(req)
-        assert isinstance(resp, BPUBTBLookupResp)
-        assert resp.bpu_btb_lookup_resp_valid is True
-        assert resp.bpu_btb_lookup_inst_type == BranchType.DirectCond
-        assert resp.bpu_btb_lookup_is_call is False
-        assert resp.bpu_btb_lookup_is_return is False
-        assert resp.bpu_btb_lookup_inst_size == 4
-
-    def test_placeholder_does_not_allocate_history(self):
-        """Placeholder does NOT allocate a PredictorHistory entry (Spec 2.8).
-
-        Spec Section 2.8: "branchPlaceholder() does not allocate a
-        PredictorHistory — the history object is created separately and
-        may be inserted via insertPredictorHistory() later."
-
-        The placeholder only allocates a cPred checkpoint and returns
-        its index. The BPU history buffer count should NOT increase.
-        """
-        bpu = make_bpu()
-        req = BPUPlaceholderReq(
-            bpu_placeholder_valid=True,
-            bpu_placeholder_pc=0x1000,
-            bpu_placeholder_is_uncond=False,
-        )
-        resp = bpu.placeholder_req(req)
-        assert isinstance(resp, BPUPlaceholderResp)
-        # History buffer should NOT have grown
-        assert bpu.hist_count == 0
-        # The returned hist should be the cPred checkpoint index
-        assert resp.bpu_placeholder_resp_hist >= 0
-
-    def test_placeholder_returns_cpred_checkpoint_index(self):
-        """Placeholder returns the cPred checkpoint index, not BPU hist index.
-
-        Spec Section 2.8: "The function returns the conditional predictor's
-        history checkpoint via the bp_history output parameter."
-
-        The returned index should match what cpred.placeholder_req() returns.
-        """
-        bpu = make_bpu()
-        # Call cpred.placeholder_req directly to get the expected index
-        from o3.interfaces.bpu_cpred_ifc import CPredPlaceholderReq
-
-        cpred_resp = bpu.cpred.placeholder_req(
-            CPredPlaceholderReq(
-                cPred_placeholder_valid=True,
-                cPred_placeholder_pc=0x1000,
-                cPred_placeholder_tid=0,
-                cPred_placeholder_uncond=False,
-            )
-        )
-        expected_idx = cpred_resp.cPred_placeholder_hist_idx
-
-        # Reset the cpred checkpoint to test through BPU interface
-        bpu.cpred._chkpt.release_tail()
-
-        # Now call through BPU placeholder interface
-        resp = bpu.placeholder_req(
-            BPUPlaceholderReq(
-                bpu_placeholder_valid=True,
-                bpu_placeholder_pc=0x1000,
-                bpu_placeholder_is_uncond=False,
-            )
-        )
-        # The returned index should be a valid cPred checkpoint index
-        assert resp.bpu_placeholder_resp_hist >= 0
-
-
-# ===========================================================================
-# Group 7: BTB Update at Corrective Squash (Gap #1)
+# Group 6: BTB Update at Corrective Squash (Gap #1)
 # ===========================================================================
 
 
@@ -703,105 +599,7 @@ class TestBTBUpdateAtSquash:
 
 
 # ===========================================================================
-# Group 8: Insert Predictor History (Gap #2)
-# ===========================================================================
-
-
-class TestInsertPredictorHistory:
-    """Spec Section 2.9: insertPredictorHistory.
-
-    The insert interface allows the pipeline to push a history entry into
-    the BPU's circular buffer. If bpu_insert_history_valid is True, the
-    entry uses bpu_insert_history_ptr as the hist_ptr index. Otherwise,
-    a new entry is allocated at the tail.
-    """
-
-    def test_insert_with_valid_history_ptr(self):
-        """Insert with valid history pointer writes to that index.
-
-        When bpu_insert_history_valid=True and bpu_insert_history_ptr
-        points to an existing entry, the insert should update that
-        entry in the history buffer.
-        """
-        bpu = make_bpu()
-        # First, predict to allocate an entry
-        resp = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
-                bpu_predict_tid=0,
-            )
-        )
-        hist_ptr = resp.bpu_predict_hist_ptr
-        assert bpu.hist_count == 1
-
-        # Now insert with the same history pointer and valid=True
-        insert_req = BPUInsertReq(
-            bpu_insert_history_valid=True,
-            bpu_insert_history_ptr=hist_ptr,
-        )
-        bpu.insert_req(insert_req)
-        bpu.apply_update_ff()
-
-        # The entry should still exist (not duplicated)
-        assert bpu.hist_count == 1
-        # The entry at hist_ptr should still be valid
-        assert bpu.hist_buf[hist_ptr]["valid"] is True
-
-    def test_insert_without_valid_history_ptr_allocates_new(self):
-        """Insert with history_valid=False allocates a new entry at tail.
-
-        When bpu_insert_history_valid=False, a new PredictorHistory
-        entry should be allocated at the tail of the circular buffer.
-        """
-        bpu = make_bpu()
-        assert bpu.hist_count == 0
-
-        insert_req = BPUInsertReq(
-            bpu_insert_history_valid=False,
-            bpu_insert_history_ptr=0,
-        )
-        bpu.insert_req(insert_req)
-        bpu.apply_update_ff()
-
-        # A new entry should have been allocated
-        assert bpu.hist_count == 1
-        entry = bpu.hist_buf[bpu.hist_head]
-        assert entry["valid"] is True
-
-    def test_insert_with_valid_history_ptr_does_not_change_count(self):
-        """Insert with valid history pointer does not change hist_count.
-
-        When inserting with a valid history pointer, we are updating an
-        existing entry, not allocating a new one. hist_count should
-        remain unchanged.
-        """
-        bpu = make_bpu()
-        # Predict to create an entry
-        resp = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
-                bpu_predict_tid=0,
-            )
-        )
-        hist_ptr = resp.bpu_predict_hist_ptr
-        count_before = bpu.hist_count
-
-        insert_req = BPUInsertReq(
-            bpu_insert_history_valid=True,
-            bpu_insert_history_ptr=hist_ptr,
-        )
-        bpu.insert_req(insert_req)
-        bpu.apply_update_ff()
-
-        assert bpu.hist_count == count_before
-
-
-# ===========================================================================
-# Group 9: drain_complete (Gap #3)
+# Group 7: drain_complete (Gap #3)
 # ===========================================================================
 
 
@@ -917,7 +715,7 @@ class TestDrainComplete:
 
 
 # ===========================================================================
-# Group 10: bpu_hist_full back-pressure (Gap #10)
+# Group 8: bpu_hist_full back-pressure (Gap #10)
 # ===========================================================================
 
 
@@ -1036,7 +834,7 @@ class TestHistFullBackPressure:
 
 
 # ===========================================================================
-# Group 11: Skip BTB update for returns/indirects when !requiresBTBHit (Gap #6)
+# Group 9: Skip BTB update for returns/indirects when !requiresBTBHit (Gap #6)
 # ===========================================================================
 
 
@@ -1205,7 +1003,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
 
 # ===========================================================================
-# Group 12: 2-cycle BPU pipeline mode (Gap #9)
+# Group 10: 2-cycle BPU pipeline mode (Gap #9)
 # ===========================================================================
 
 
@@ -1314,7 +1112,7 @@ class TestBPU2CyclePipeline:
 
 
 # ===========================================================================
-# Group 13: Squash history by anchor (Gap R2)
+# Group 11: Squash history by anchor (Gap R2)
 # ===========================================================================
 
 
@@ -1350,8 +1148,10 @@ class TestBPUSquashHistory:
 
         # Squash only the second entry by anchor
         bpu.squash_history_req(
-            squash_history_valid=True,
-            squash_history_anchor=resp2.bpu_predict_hist_ptr,
+            BPUSquashHistoryReq(
+                squash_history_valid=True,
+                squash_history_anchor=resp2.bpu_predict_hist_ptr,
+            )
         )
         bpu.apply_update_ff()
 
@@ -1360,7 +1160,7 @@ class TestBPUSquashHistory:
 
 
 # ===========================================================================
-# Group 14: Performance counters (Gap R3)
+# Group 12: Performance counters (Gap R3)
 # ===========================================================================
 
 

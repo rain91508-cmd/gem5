@@ -15,14 +15,9 @@ from .interfaces.bac_ctrl_ifc import (
     BACTickReq,
     BACTickResp,
 )
-from .interfaces.bpu_btb_lookup_ifc import (
-    BPUBTBLookupReq,
-    BPUBTBLookupResp,
-)
-from .interfaces.bpu_insert_ifc import BPUInsertReq
-from .interfaces.bpu_placeholder_ifc import (
-    BPUPlaceholderReq,
-    BPUPlaceholderResp,
+from .interfaces.bpu_btb_ifc import (
+    BTBAccessReq,
+    BTBAccessResp,
 )
 from .interfaces.bpu_predict_ifc import (
     BPUPredictReq,
@@ -36,7 +31,6 @@ from .interfaces.fetch_bac_ifc import (
 )
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
-    FTQStatusResp,
 )
 from .interfaces.update_predecode_ifc import (
     UpdatePreDecodeReq,
@@ -240,23 +234,19 @@ class BACCL(Component):
         s._tick_resp = [BACTickResp() for _ in range(num_threads)]
 
         # --- BPU split interface callers (BAC -> BPU) ---
-        # Checklist Item 4c: Type annotation for interfaces that return data.
+        # Spec Section 6.6: placeholder_req, insert_req, and standalone
+        # btb_lookup_req are eliminated — merged into predict_req.
+        # BAC accesses BTB directly via s.bpu.btb for branch scanning.
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
         s.bpu_squash_req = CallerIfcCL(Type=None)
         s.bpu_squash_history = CallerIfcCL(Type=None)
-        s.bpu_btb_lookup = CallerIfcCL(Type=BPUBTBLookupResp)
-        s.bpu_placeholder_req = CallerIfcCL(Type=BPUPlaceholderResp)
-        s.bpu_insert_req = CallerIfcCL(Type=None)
 
         # Wire BAC callers to BPU callees
         s.bpu_predict_req //= s.bpu.predict_req
         s.bpu_update_req //= s.bpu.update_req
         s.bpu_squash_req //= s.bpu.squash_req
         s.bpu_squash_history //= s.bpu.squash_history_req
-        s.bpu_btb_lookup //= s.bpu.btb_lookup_req
-        s.bpu_placeholder_req //= s.bpu.placeholder_req
-        s.bpu_insert_req //= s.bpu.insert_req
 
         # --- FTQ split interface callers (BAC -> FTQ) ---
         s.ftq_insert = CallerIfcCL(Type=None)
@@ -601,19 +591,21 @@ class BACCL(Component):
 
                 # BTB scan loop (Section 2.3 inner loop)
                 # Bounded by fetch_target_width / min_inst_size (Checklist Item 2)
+                # Spec Section 6.6: BAC accesses BTB directly via s.bpu.btb
+                # (standalone btb_lookup_req eliminated, merged into predict_req)
                 max_scan_steps = s._fetch_target_width // s._min_inst_size
                 for _ in range(max_scan_steps):
-                    # BTB lookup at search_addr
-                    btb_req = BPUBTBLookupReq(
-                        bpu_btb_lookup_req_valid=True,
-                        bpu_btb_lookup_pc=search_addr,
-                        bpu_btb_lookup_tid=tid,
+                    # BTB lookup at search_addr via direct sub-component access
+                    btb_req = BTBAccessReq(
+                        btb_access_req_valid=True,
+                        btb_access_pc=search_addr,
+                        btb_access_tid=tid,
                     )
-                    btb_resp = s.bpu_btb_lookup(btb_req)
+                    btb_resp = s.bpu.btb.access_req(btb_req)
 
                     if (
                         btb_resp is not None
-                        and btb_resp.bpu_btb_lookup_resp_valid
+                        and btb_resp.btb_access_hit
                     ):
                         # BTB hit -> branch found
                         branch_found = True
@@ -692,7 +684,7 @@ class BACCL(Component):
                         pred_resp.bpu_predict_hist_ptr if bpu_hist_valid else 0
                     ),
                     ftq_branch_type=(
-                        btb_resp.bpu_btb_lookup_inst_type
+                        btb_resp.btb_access_type
                         if branch_found and btb_resp is not None
                         else 0
                     ),
@@ -982,11 +974,14 @@ class BACCL(Component):
             """Reconcile pre-decoded branch with BPU prediction in FTQ.
 
             Spec reference: Section 2.5 Pre-Decode Reconciliation.
+            Spec Section 6.6: placeholder_req and insert_req eliminated.
+            All cases now use predict_req for BTB-miss/non-exit branches.
+
             Cases (in spec order):
               1. Normal match: exit branch with valid history
               2. Type mismatch: exit branch but BTB type != pre-decoded type
               3. Multi-branch microcoded: non-last microop needs fresh prediction
-              4. No history at exit: BTB miss, create placeholder
+              4. No history at exit: BTB miss, predict directly
               5. Non-exit branch: branch within FT but not the predicted exit
             """
             if not req.updatepd_req_valid:
@@ -1016,22 +1011,11 @@ class BACCL(Component):
                         head_resp.head_entry.ft_seqnum, tid
                     )
             if ft_entry is None or not ft_entry.valid:
-                # No FTQ entry — create placeholder (Section 2.5 no history)
-                placeholder_req = BPUPlaceholderReq(
-                    bpu_placeholder_valid=True,
-                    bpu_placeholder_pc=req.updatepd_inst_pc,
-                    bpu_placeholder_is_uncond=(
-                        req.updatepd_branch_type == BranchType.DirectUncond
-                        or req.updatepd_branch_type
-                        == BranchType.IndirectUncond
-                    ),
-                    bpu_placeholder_tid=tid,
+                # No FTQ entry — predict directly (Section 2.5 no history)
+                # Spec Section 6.6: use predict_req instead of placeholder_req
+                taken, target = _do_predict_for_predecode(
+                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                # Store placeholder history in FTQ entry if available
-                if placeholder_resp is not None:
-                    _store_placeholder_hist(ft_entry, placeholder_resp, tid)
-                taken = False  # Placeholder assumes not-taken
                 hist_assigned = True
                 return UpdatePreDecodeResp(
                     updatepd_taken=taken,
@@ -1044,23 +1028,18 @@ class BACCL(Component):
             is_exit = req.updatepd_inst_pc == ft_entry.end_pc
 
             # --- Case 1: Normal match (Section 2.5 Case 1) ---
-            # Exit branch with valid history AND BTB type matches pre-decoded type
+            # Exit branch with valid history AND BTB type matches pre-decoded type.
+            # Spec Section 6.6: insert_req eliminated — hist_buf entry already
+            # exists from predict() time. Just clear FTQ's bb_idx/bpu_history_valid.
             if (
                 is_exit
                 and ft_entry.bpu_history_valid
                 and ft_entry.branch_type == req.updatepd_branch_type
             ):
-                # Pop history from FTQ, insert into BPU main history
-                insert_req = BPUInsertReq(
-                    bpu_insert_history_valid=True,
-                    bpu_insert_history_ptr=ft_entry.bpred_hist,
-                    bpu_insert_history_tid=tid,
-                )
-                s.bpu_insert_req(insert_req)
                 taken = ft_entry.branch_taken
                 target = ft_entry.pred_target
                 hist_assigned = True
-                # Clear bpred_hist after pop (prevent stale references)
+                # Clear bpred_hist after consumption (prevent stale references)
                 s.ftq_clear_bpu_history(ft_entry.seqnum, tid)
 
             # --- Case 2: Type mismatch (Section 2.5 Case 2) ---
@@ -1076,25 +1055,15 @@ class BACCL(Component):
                 s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
-                # Create placeholder for the branch
-                placeholder_req = BPUPlaceholderReq(
-                    bpu_placeholder_valid=True,
-                    bpu_placeholder_pc=req.updatepd_inst_pc,
-                    bpu_placeholder_is_uncond=(
-                        req.updatepd_branch_type == BranchType.DirectUncond
-                        or req.updatepd_branch_type
-                        == BranchType.IndirectUncond
-                    ),
-                    bpu_placeholder_tid=tid,
+                # Fresh prediction for the branch (replaces placeholder_req)
+                taken, target = _do_predict_for_predecode(
+                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
 
             # --- Case 3: Multi-branch microcoded (Section 2.5 Case 3) ---
             # Must be checked before Case 4 to prevent misrouting.
             # A non-last microop at the exit with no history needs
             # a fresh prediction and FTQ lock.
-            # Spec order: squashBpuHistories, lock FTQ, then fresh prediction.
             elif req.updatepd_is_microop and not req.updatepd_is_last_microop:
                 # Step 1: squashBpuHistories
                 s._squash_bpu_histories(tid)
@@ -1105,52 +1074,26 @@ class BACCL(Component):
                 hist_assigned = True
 
                 # Step 3: Fresh prediction for multi-branch uOp
-                # Read/increment from next-state to accumulate correctly
-                s._next_ft_seq_counter += 1
-                pred_req = BPUPredictReq(
-                    bpu_predict_req_valid=True,
-                    bpu_predict_pc=req.updatepd_inst_pc,
-                    bpu_predict_seqnum=s._next_ft_seq_counter,
-                    bpu_predict_tid=tid,
+                taken, target = _do_predict_for_predecode(
+                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                pred_resp = s.bpu_predict_req(pred_req)
-                if pred_resp is not None and pred_resp.bpu_predict_resp_valid:
-                    taken = pred_resp.bpu_predict_taken
-                    target = pred_resp.bpu_predict_target
-                    s._next_target_set[tid] = True
+                s._next_target_set[tid] = True
 
             # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
             elif is_exit and not ft_entry.bpu_history_valid:
-                placeholder_req = BPUPlaceholderReq(
-                    bpu_placeholder_valid=True,
-                    bpu_placeholder_pc=req.updatepd_inst_pc,
-                    bpu_placeholder_is_uncond=(
-                        req.updatepd_branch_type == BranchType.DirectUncond
-                        or req.updatepd_branch_type
-                        == BranchType.IndirectUncond
-                    ),
-                    bpu_placeholder_tid=tid,
+                # Spec Section 6.6: use predict_req for BTB-miss branches
+                taken, target = _do_predict_for_predecode(
+                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
-                taken = False
                 hist_assigned = True
 
             # --- Case 5: Non-exit branch (Section 2.5 Case 5) ---
             elif not is_exit:
                 # Branch within FT but not the predicted exit
-                placeholder_req = BPUPlaceholderReq(
-                    bpu_placeholder_valid=True,
-                    bpu_placeholder_pc=req.updatepd_inst_pc,
-                    bpu_placeholder_is_uncond=(
-                        req.updatepd_branch_type
-                        in (BranchType.DirectUncond, BranchType.IndirectUncond)
-                    ),
-                    bpu_placeholder_tid=tid,
+                # Spec Section 6.6: use predict_req for non-exit branches
+                taken, target = _do_predict_for_predecode(
+                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                placeholder_resp = s.bpu_placeholder_req(placeholder_req)
-                _store_placeholder_hist(ft_entry, placeholder_resp, tid)
-                taken = False
                 hist_assigned = True
 
             return UpdatePreDecodeResp(
@@ -1160,21 +1103,26 @@ class BACCL(Component):
                 updatepd_hist_assigned=hist_assigned,
             )
 
-        def _store_placeholder_hist(ft_entry, placeholder_resp, tid):
-            """Store placeholder response history index in FTQ entry.
+        def _do_predict_for_predecode(tid, pc, branch_type):
+            """Helper: call predict_req for updatePreDecode cases.
 
-            Spec reference: Section 2.5 — placeholder allocates a BPU
-            history entry that must be anchored to the FTQ for later
-            squash/update operations.
+            Spec Section 6.6: replaces placeholder_req + insert_req.
+            Returns (taken, target) tuple.
             """
-            if ft_entry is not None and placeholder_resp is not None:
-                s.ftq_set_placeholder_hist(
-                    ft_entry.seqnum, tid,
-                    placeholder_resp.bpu_placeholder_resp_hist,
-                )
+            s._next_ft_seq_counter += 1
+            pred_req = BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=pc,
+                bpu_predict_seqnum=s._next_ft_seq_counter,
+                bpu_predict_tid=tid,
+            )
+            pred_resp = s.bpu_predict_req(pred_req)
+            if pred_resp is not None and pred_resp.bpu_predict_resp_valid:
+                return pred_resp.bpu_predict_taken, pred_resp.bpu_predict_target
+            return False, 0
 
         s._update_pre_decode = _update_pre_decode
-        s._store_placeholder_hist = _store_placeholder_hist
+        s._do_predict_for_predecode = _do_predict_for_predecode
 
         # --- getAndIncrementFTSeq() — Section 3.1 ---
         def get_and_increment_ft_seq():

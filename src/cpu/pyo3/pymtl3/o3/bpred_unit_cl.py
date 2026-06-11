@@ -249,7 +249,6 @@ class BPredUnitCL(Component):
         # fetch_width * max_threads).
         s._pending_updates = []
         s._pending_squashes = []
-        s._pending_inserts = []
         s._pending_squash_history = []
 
         # --- Performance counters ---
@@ -263,16 +262,11 @@ class BPredUnitCL(Component):
         s._pipe_resp = BPUPredictResp()  # pipeline stage 2 register
 
         # --- Interface ports ---
+        # Spec Section 6.6: placeholder_req, insert_req, and standalone
+        # btb_lookup_req are eliminated — merged into predict_req.
         s.predict_req = CalleeIfcCL(method=s._predict, Type=BPUPredictResp)
         s.update_req = CalleeIfcCL(method=s._buffer_update, Type=None)
         s.squash_req = CalleeIfcCL(method=s._buffer_squash, Type=None)
-        s.btb_lookup_req = CalleeIfcCL(
-            method=s._btb_lookup, Type=BPUBTBLookupResp
-        )
-        s.placeholder_req = CalleeIfcCL(
-            method=s._placeholder, Type=BPUPlaceholderResp
-        )
-        s.insert_req = CalleeIfcCL(method=s._buffer_insert, Type=None)
         s.drain_complete_req = CalleeIfcCL(
             method=s._buffer_drain_complete, Type=None
         )
@@ -587,67 +581,11 @@ class BPredUnitCL(Component):
         return resp
 
     # ------------------------------------------------------------------
-    # btb_lookup (combinational — for BAC)
+    # btb_lookup (combinational — for BAC BTB scan, via direct sub-component access)
     # ------------------------------------------------------------------
-
-    def _btb_lookup(s, req):
-        """Standalone BTB lookup for BAC. Returns branch metadata."""
-        if not req.bpu_btb_lookup_req_valid:
-            return BPUBTBLookupResp()
-
-        pc = req.bpu_btb_lookup_pc
-        tid = req.bpu_btb_lookup_tid
-        btb_req = BTBAccessReq(
-            btb_access_req_valid=True,
-            btb_access_pc=pc,
-            btb_access_tid=tid,
-        )
-        btb_resp = s.btb.access_req(btb_req)
-
-        if btb_resp.btb_access_hit:
-            return BPUBTBLookupResp(
-                bpu_btb_lookup_resp_valid=True,
-                bpu_btb_lookup_inst_type=btb_resp.btb_access_type,
-                bpu_btb_lookup_is_call=btb_resp.btb_access_is_call,
-                bpu_btb_lookup_is_return=btb_resp.btb_access_is_return,
-                bpu_btb_lookup_inst_size=btb_resp.btb_access_inst_size,
-                bpu_btb_lookup_is_uncond=btb_resp.btb_access_is_uncond,
-            )
-        return BPUBTBLookupResp(bpu_btb_lookup_resp_valid=False)
-
-    # ------------------------------------------------------------------
-    # placeholder (combinational)
-    # ------------------------------------------------------------------
-
-    def _placeholder(s, req):
-        """Spec Section 2.8: Allocate cPred checkpoint without prediction.
-
-        branchPlaceholder() does NOT allocate a PredictorHistory — the
-        history object is created separately and may be inserted via
-        insertPredictorHistory() later. This function only delegates to
-        the conditional predictor's placeholder method and returns the
-        cPred checkpoint index.
-        """
-        if not req.bpu_placeholder_valid:
-            return BPUPlaceholderResp()
-
-        pc = req.bpu_placeholder_pc
-        tid = req.bpu_placeholder_tid
-
-        # Allocate conditional predictor checkpoint only
-        cpred_resp = s.cpred.placeholder_req(
-            CPredPlaceholderReq(
-                cPred_placeholder_valid=True,
-                cPred_placeholder_pc=pc,
-                cPred_placeholder_tid=tid,
-                cPred_placeholder_uncond=req.bpu_placeholder_is_uncond,
-            )
-        )
-
-        # Return the cPred checkpoint index (NOT a BPU history index)
-        return BPUPlaceholderResp(
-            bpu_placeholder_resp_hist=cpred_resp.cPred_placeholder_hist_idx,
-        )
+    # Spec Section 6.6: standalone btb_lookup_req is eliminated.
+    # BAC accesses BTB directly via s.bpu.btb for branch scanning.
+    # The unified predict_req handles BTB lookup internally during prediction.
 
     # ------------------------------------------------------------------
     # Buffered operations (for @update_ff processing)
@@ -660,10 +598,6 @@ class BPredUnitCL(Component):
     def _buffer_squash(s, req):
         """Buffer a squash request for @update_ff processing."""
         s._pending_squashes.append(req)
-
-    def _buffer_insert(s, req):
-        """Buffer an insert request for @update_ff processing."""
-        s._pending_inserts.append(req)
 
     def _buffer_squash_history(s, req):
         """Buffer a squash_history request for @update_ff processing."""
@@ -741,11 +675,6 @@ class BPredUnitCL(Component):
         for req in s._pending_updates:
             s._do_update(req)
         s._pending_updates.clear()
-
-        # Process inserts
-        for req in s._pending_inserts:
-            s._do_insert(req)
-        s._pending_inserts.clear()
 
         # Process squash_history requests
         for kwargs in s._pending_squash_history:
@@ -871,44 +800,6 @@ class BPredUnitCL(Component):
 
             # Release history entry
             s._hist_release_head(tid)
-
-    def _do_insert(s, req):
-        """Spec Section 2.9: insertPredictorHistory.
-
-        If bpu_insert_history_valid is True, the entry at
-        bpu_insert_history_ptr already exists — just mark it valid.
-        Otherwise, allocate a new entry at the tail.
-        """
-        tid = req.bpu_insert_history_tid
-        if req.bpu_insert_history_valid:
-            # Use the provided history pointer — entry already exists
-            hist_ptr = req.bpu_insert_history_ptr
-            if 0 <= hist_ptr < s.max_hist_depth:
-                s.hist_buf[hist_ptr]["valid"] = True
-        else:
-            # Allocate a new entry at the tail
-            hist_idx = s._hist_alloc(tid)
-            if hist_idx >= 0:
-                s.hist_buf[hist_idx] = {
-                    "valid": True,
-                    "seqnum": 0,
-                    "tid": tid,
-                    "pc": 0,
-                    "type": BranchType.NoBranch,
-                    "call": False,
-                    "uncond": False,
-                    "predTaken": False,
-                    "actuallyTaken": False,
-                    "condPred": False,
-                    "btbHit": False,
-                    "targetProvider": TargetProvider.NoTarget,
-                    "mispredict": False,
-                    "target": 0,
-                    "instSize": 4,
-                    "condHistIdx": -1,
-                    "indHistIdx": -1,
-                    "rasHistIdx": -1,
-                }
 
     def _do_squash_history(s, req):
         """Spec Section 3.3: Single-entry squash by anchor index.
