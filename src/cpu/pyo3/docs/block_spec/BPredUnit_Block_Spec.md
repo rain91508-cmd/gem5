@@ -236,25 +236,24 @@ predict(tid, pc, seqnum, branch_type):
 
 ### 2.4 `update()` — Commit-Time Update
 
-Called by BAC when branches commit. Walks the per-thread `hist_buf` linked list from `head[tid]`, committing all entries with `seqnum <= done_sn`. The `seqnum` and per-branch data (`pc`, `actuallyTaken`, `target`) are read from the ROB entry using `bb_idx`.
+Called by BAC when branches commit. Walks the per-thread `hist_buf` linked list from `head[tid]`, committing all entries up to and including `bb_idx`. The per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry using `bb_idx`.
 
 **Hardware interface:**
 ```
-update_req(done_seqnum, tid)
+update_req(bb_idx, tid)
 ```
-The `done_seqnum` is the sequence number up to which all branches have been committed. The BPU walks the linked list from `head[tid]` forward, reading each `hist_buf` entry and its corresponding ROB entry.
+The `bb_idx` (BasicBlockIdxWidth) is the basic block index from the ROB entry up to which all branches have been committed. The BPU walks the linked list from `head[tid]` forward, committing entries up to and including the entry at `bb_idx`.
 
 **Algorithm:**
 
 ```
-update(done_sn, tid):
+update(bb_idx, tid):
     curr_idx ← head[tid]
     while curr_idx != INVALID:
         entry ← hist_buf[curr_idx]
-        rob_entry ← ROB[curr_idx]   // ROB indexed by bb_idx
-        if rob_entry.seqnum > done_sn:
-            break                    // stop at first uncommitted entry
-        commitBranch(tid, curr_idx, entry, rob_entry)
+        commitBranch(tid, curr_idx, entry)
+        if curr_idx == bb_idx:
+            break                    // committed up to and including bb_idx
         curr_idx ← next[curr_idx]
 ```
 
@@ -273,7 +272,7 @@ update(done_sn, tid):
 1. **Walk from head via linked list** — Instead of walking `predHist` from back comparing `seqnum`, the hardware walks the linked list from `head[tid]` forward. Program order is implicit in the `next` pointers.
 2. **ROB provides per-branch data** — `pc`, `actuallyTaken`, `target` are read from the ROB entry indexed by `bb_idx`. No need to store these in `hist_buf`.
 3. **No `delete`** — `release_head()` clears the valid bit and advances the head pointer. The entry is logically freed; stale data is harmless since `valid=0` prevents access.
-4. **No seqNum comparison** — The commit walk stops when `rob_entry.seqnum > done_sn`. Since entries are in program order, all entries before this point are committed.
+4. **No seqNum comparison** — The commit walk stops when the current entry's index equals `bb_idx`. Since entries are in program order, all entries from head up to and including `bb_idx` are committed.
 
 ### 2.5 `squash()` — Squash Recovery
 
@@ -292,11 +291,17 @@ IEW detects misprediction
       ├─ isControl() == true  (branch mispredict):
       │   bpu->squash(doneSeqNum, pc, branchTaken, tid, true)
       │   → Corrective squash (bpu_squash_type=1)
+      │   → **HW note:** `doneSeqNum` is replaced by `bb_idx` via the `bpu_squash_bb_idx` signal.
+      │     The C++ parameter name `doneSeqNum` is retained here for cross-reference
+      │     with the gem5 source code only.
       │   → Sets hist.mispredict = true in hist_buf entry
       │   → Corrects cPred, iPred, RAS
       └─ isControl() == false (non-branch mispredict):
           bpu->squash(doneSeqNum, tid)
           → Simple squash (bpu_squash_type=0)
+          → **HW note:** `doneSeqNum` is replaced by `bb_idx` via the `bpu_squash_bb_idx` signal.
+            The C++ parameter name `doneSeqNum` is retained here for cross-reference
+            with the gem5 source code only.
           → No correction applied to the squashed branch
 ```
 
@@ -554,8 +559,8 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 | `bpu_predict_seqnum` | SeqNumWidth | **Yes** | Prediction | Instruction sequence number for history tracking. **Naming note:** The BAC spec previously referred to this signal as `bpu_predict_ftnum` (fetch target number); it has been renamed to `bpu_predict_seqnum` to match the C++ `predict()` parameter and align with the top-level spec. | `predict()` parameter |
 | `bpu_predict_tid` | ThreadIdWidth | **Yes** | Prediction | Thread ID | `predict()` parameter |
 | `bpu_predict_req_branch_type` | BranchTypeWidth | **Yes** | Prediction | Branch type from predecoding (used when `requiresBTBHit=false` to identify branches without BTB). This is the **request** direction signal, carrying predecode information **into** the BPU. Distinct from the response signal `bpu_predict_resp_branch_type` (Section 3.1.2) which carries BTB-derived information **out of** the BPU. **Priority when both sources disagree:** When `requiresBTBHit=true`, the BTB-derived branch type (response) is authoritative — the predecoded type is ignored. When `requiresBTBHit=false`, the predecoded type (request) is authoritative — it drives sub-predictor activation directly. The two sources are mutually exclusive by the `requiresBTBHit` configuration; a hardware implementation must ensure that only one source controls sub-predictor activation at any time. | `getBranchType(inst)` |
-| `bpu_update_valid` | 1 | No | Update | Commit branches up to this sequence number | `update()` |
-| `bpu_update_done_seqnum` | SeqNumWidth | No | Update | Sequence number up to which all branches are committed | `update()` parameter `done_sn` |
+| `bpu_update_valid` | 1 | No | Update | Commit branches up to this basic block index | `update()` |
+| `bpu_update_bb_idx` | BasicBlockIdxWidth | No | Update | Basic block index from the ROB entry up to which all branches are committed. Replaces `done_seqnum` — the linked-list walk stops when the current entry's index equals `bb_idx`. | `update()` parameter (replaces `done_sn`) |
 | `bpu_update_tid` | ThreadIdWidth | No | Update | Thread ID | `update()` parameter |
 | `bpu_squash_valid` | 1 | No | Squash | Squash predictor state | `squash()` |
 | `bpu_squash_type` | 1 | No | Squash | Squash type: `0` = simple squash (no correction), `1` = corrective squash (with direction and target correction). Distinguishes the two squash types. | `squash()` overload selection |
@@ -564,10 +569,10 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 | `bpu_squash_target` | AddrWidth | No | Squash | Correct target PC after squash (valid only when `bpu_squash_type=1`) | `squash()` parameter `corr_target` |
 | `bpu_squash_taken` | 1 | No | Squash | Actual branch direction at squash (valid only when `bpu_squash_type=1`). Required for RAS correction: determines whether to push (call taken) or pop (return taken) the RAS. | `squash()` parameter `actually_taken` |
 | `bpu_squash_from_commit` | 1 | No | Squash | Whether the squash originates from commit (vs. decode). **[Optional — HW may omit]** Used for statistics only (`earlyResteers` at [bpred_unit.cc:506-508](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L506-L508)); has no functional effect on the correction logic. Per-source squash statistics can be tracked externally by BAC based on which stage initiated the squash. | `squash()` parameter `from_commit` |
-| `bpu_squash_history_valid` | 1 | No | Squash | Bulk squash FTQ-anchored histories. Carries `oldest_anchor` for `squash_to()`. Replaces per-entry `squashHistory()` calls. | `squashBpuHistories()` |
-| `bpu_squash_history_anchor` | BasicBlockIdxWidth | No | Squash | Oldest FTQ anchor with `bpu_history_valid=True`. All 4 BPU SRAMs are squashed to this index via `squash_to()`. | `squashBpuHistories()` parameter |
+| `bpu_squash_bulk_valid` | 1 | No | Squash | Bulk squash FTQ-anchored histories. Carries `oldest_anchor` for `squash_to()`. Replaces per-entry `squashHistory()` calls. Distinct from the eliminated per-entry `squashHistory()` signals in Section 3.3. | `squashBpuHistories()` |
+| `bpu_squash_bulk_anchor` | BasicBlockIdxWidth | No | Squash | Oldest FTQ anchor with `bpu_history_valid=True`. All 4 BPU SRAMs are squashed to this index via `squash_to()`. Distinct from the eliminated per-entry `squashHistory()` signals in Section 3.3. | `squashBpuHistories()` parameter |
 
-> **Design note — seqnum vs bb_idx:** Under the new scheme, `bb_idx` is the primary index for BPU operations. The `seqnum` field is retained on the predict and update interfaces for compatibility with the pipeline's sequence-number tracking (used by the indirect predictor's internal tracking and the commit walk stopping condition). Future revisions may replace seqnum with bb_idx end-to-end once the backward bus carries bb_idx directly.
+> **Design note — seqnum vs bb_idx:** Under the new scheme, `bb_idx` is the primary index for BPU commit and squash operations. The update interface now uses `bb_idx` (via `bpu_update_bb_idx`) instead of `done_seqnum` — the linked-list walk stops when the current entry's index equals `bb_idx`, with no seqnum comparison. The `seqnum` parameter on `predict_req` is retained for pipeline tracking (used by the indirect predictor's internal tracking) but is NOT used for BPU commit/squash identification.
 
 #### 3.1.2 BPredUnit → BAC (Response)
 
@@ -628,7 +633,7 @@ The C++ signal definitions are documented below for reference:
 
 ### 3.3 Squash History Signals — ~~Replaced in Hardware (Bulk Operation)~~
 
-> **Note:** The bulk `squashBpuHistories()` operation uses the signals defined in Section 3.1.1 (Squash group): `bpu_squash_history_valid` and `bpu_squash_history_anchor`. The per-entry iteration pattern that previously used separate per-entry signals is eliminated.
+> **Note:** The bulk `squashBpuHistories()` operation uses the signals defined in Section 3.1.1 (Squash group): `bpu_squash_bulk_valid` and `bpu_squash_bulk_anchor`. These are distinct from the eliminated per-entry `squashHistory()` signals documented in the table below. The per-entry iteration pattern that previously used separate per-entry signals is eliminated.
 
 The C++ signal definitions are documented below for reference:
 
@@ -968,13 +973,13 @@ The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface 
 
 #### 3.9.1 Batch Update Model vs. Per-Instruction Update
 
-**Top-level spec (Section 3.3.21):** Formerly defined a per-instruction update interface with signals `bpu_update_valid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` — implying one update per committed branch. **Now updated** to use the batch commit model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid`.
+**Top-level spec (Section 3.3.21):** Formerly defined a per-instruction update interface with signals `bpu_update_valid`, `bpu_update_pc`, `bpu_update_taken`, `bpu_update_target`, `bpu_update_is_uncond` — implying one update per committed branch. **Now updated** to use the batch commit model: `bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid`.
 
 **C++ code:** The `BPredUnit::update()` method ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106), [bpred_unit.cc:336-353](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L336-L353)) uses a **batch commit** model: `update(done_sn, tid)` commits **all** outstanding history entries with `seqNum <= done_sn` in a single call. It walks `predHist` from back to front, calling `commitBranch()` on each entry.
 
-**HW approach (linked-list scheme):** The BPU walks the `hist_buf` linked list from `head[tid]` forward. For each entry, it reads the ROB entry at `bb_idx` to get `seqnum`, `pc`, `actuallyTaken`, and `target`. The walk stops when `rob_entry.seqnum > done_sn`. This eliminates seqNum-based CAM lookup — the linked list provides program order implicitly.
+**HW approach (linked-list scheme):** The BPU walks the `hist_buf` linked list from `head[tid]` forward, committing entries up to and including the entry at `bb_idx`. No seqnum comparison is needed — the walk stops when the current entry's index equals `bb_idx`. This eliminates seqNum-based CAM lookup — the linked list provides program order implicitly.
 
-**Reconciliation:** The block spec faithfully captures the batch model with `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` (Section 3.1.1). The per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry indexed by `bb_idx`, not carried on the update interface.
+**Reconciliation:** The block spec faithfully captures the batch model with `bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid` (Section 3.1.1). The per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry indexed by `bb_idx`, not carried on the update interface.
 
 #### 3.9.2 Two Squash Types (Simple vs. Corrective)
 
@@ -1018,12 +1023,12 @@ The block spec's update and squash signals include fields that were formerly abs
 | `bpu_squash_from_commit` | `bpu_squash_from_commit` | Same (added to top-level spec, marked optional) |
 | `bpu_update_valid` | `bpu_update_valid` | Same |
 | `bpu_update_tid` | `bpu_update_tid` | Same |
-| ~~`bpu_update_pc`~~ | `bpu_update_done_seqnum` | Top-level spec formerly showed per-instruction PC; now uses batch `done_sn` model consistent with C++ code |
-| ~~`bpu_update_taken`~~ | (omitted in minimal interface, N/A in batch model) | Batch model commits everything up to `done_sn` without per-entry `taken` signal |
-| ~~`bpu_update_target`~~ | (omitted in minimal interface) | Batch model uses seqNum-based lookup into history SRAM |
-| ~~`bpu_update_is_uncond`~~ | (omitted in minimal interface) | Batch model uses seqNum-based lookup into history SRAM |
+| ~~`bpu_update_pc`~~ | `bpu_update_bb_idx` | Top-level spec formerly showed per-instruction PC; now uses batch `bb_idx` model consistent with HW linked-list walk |
+| ~~`bpu_update_taken`~~ | (omitted in minimal interface, N/A in batch model) | Batch model commits everything up to `bb_idx` without per-entry `taken` signal |
+| ~~`bpu_update_target`~~ | (omitted in minimal interface) | Batch model reads per-branch data from ROB entry indexed by `bb_idx` |
+| ~~`bpu_update_is_uncond`~~ | (omitted in minimal interface) | Batch model reads per-branch data from ROB entry indexed by `bb_idx` |
 | `bpu_predict_hist_ptr` (BasicBlockIdxWidth) | `bpu_predict_hist_ptr` (BasicBlockIdxWidth) | Same signal (formerly `bpu_predict_hist` with `HistWidth` in top-level spec; renamed for consistency) |
-| `bpu_placeholder_resp_hist` | `bpu_placeholder_resp_hist` | Same (added to top-level spec) |
+| `bpu_placeholder_resp_hist` | Obsolete — `branchPlaceholder()` merged into `predict_req`; `bb_idx` returned via `bpu_predict_hist_ptr` |
 
 #### 3.9.4 Cross-Spec Update Tracker
 
@@ -1032,14 +1037,14 @@ The following updates have been applied to align the top-level and BAC specs wit
 | # | Top-Level Spec Location | Required Change | Rationale | Status |
 |---|------------------------|-----------------|-----------|--------|
 | 1 | Section 3.1.1, PredictorHistory field table | Remove `resteered` field | Dead code in C++ — never set to `true` ([bpred_unit.hh:285, 343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) | **Applied** ✅ |
-| 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) | **Applied** ✅ |
+| 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit; HW uses `bb_idx` instead of `done_sn` ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) | **Applied** ✅ |
 | 3 | Section 3.3.21, squash interface | Add `bpu_squash_type`, `bpu_squash_taken`; rename `bpu_squash_pc` to `bpu_squash_target` | C++ has two `squash()` overloads with different semantics ([bpred_unit.hh:114](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L114), [bpred_unit.hh:127-128](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L127-L128)) | **Applied** ✅ |
 | 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode | **Applied** ✅ |
 | 5 | Section 3.3.21, prediction response | Add `bpu_hist_full` back-pressure signal | Essential for HW correctness — prevents checkpoint buffer overflow | **Applied** ✅ |
 | 6 | Section 3.3.21, signal naming | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` | Avoid request/response naming collision | **Applied** ✅ |
 | 7 | BAC_Block_Spec.md Section 3.4.2 | Remove `bpu_update_resteered` signal | `resteered` is dead code | **Applied** ✅ |
 | 8 | Section 3.3.21, squash interface | Add `bpu_squash_from_commit` signal (mark as `[Optional — HW may omit]`) | Statistics attribution only; no functional effect | **Applied** ✅ |
-| 9 | Section 3.3.21, prediction response | Add `bpu_placeholder_resp_hist` signal | Required for decoupled frontend `branchPlaceholder()` flow | **Applied** ✅ |
+| 9 | Section 3.3.21, prediction response | ~~Add `bpu_placeholder_resp_hist` signal~~ Obsolete — `branchPlaceholder()` merged into `predict_req`; `bb_idx` returned via `bpu_predict_hist_ptr` | `branchPlaceholder()` eliminated; no separate placeholder response needed | **Obsolete** ❌ |
 | 10 | Section 3.3.21, prediction interface | Add `bpu_predict_req_ready` signal (mark as `[Optional — multi-cycle BPU only]`) | Pipeline back-pressure for multi-cycle BPU configurations | **Applied** ✅ |
 | 11 | Section 3.1.1, PredictorHistory field table | Add `instSize` field; mark `inst`/StaticInstPtr as "Not stored in HW" | HW cannot store `StaticInstPtr`; size must be extracted at prediction time | **Applied** ✅ |
 | 12 | Section 3.3.21, signal width naming | Adopt `BasicBlockIdxWidth` as canonical name, replacing `HistWidth` | `BasicBlockIdxWidth` is the concrete width under anchor/index encoding; `HistWidth` is generic | **Applied** ✅ |
@@ -1119,7 +1124,7 @@ In the 2-cycle case, the FTQ absorbs the one-cycle prediction latency. BAC can i
 The `update()` / `commitBranch()` path operates at commit bandwidth and is fully off the critical path. It can be registered without performance impact:
 
 ```
-Cycle M:     Commit asserts bpu_update_valid, bpu_update_done_seqnum, bpu_update_tid
+Cycle M:     Commit asserts bpu_update_valid, bpu_update_bb_idx, bpu_update_tid
              ↓ registered (1+ cycles)
 Cycle M+K:   BPredUnit walks hist_buf linked list from head[tid], trains cPred, iPred, RAS, BTB
 ```
@@ -1129,7 +1134,7 @@ The update latency `K` is implementation-defined. Multiple outstanding updates m
 **Per-entry `commitBranch()` operation ordering and timing** ([bpred_unit.cc:356-398](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L356-L398)):
 
 ```
-For each committed entry (seqNum <= done_sn), walked back-to-front:
+For each committed entry (up to bb_idx), walked head-forward (oldest to newest):
   Step 1: Statistics update (combinational)
           - committed count, mispredict count, BTB-miss vs predictor attribution
   Step 2: cPred->update(pc, actuallyTaken, bpHistory, squash=false)
@@ -1474,7 +1479,7 @@ BPredUnitCL
 │              btb_ways=4, ras_depth=32, ipred_type=None,
 │              bpu_latency=1)
 ├── CalleeIfcCL: predict_req(tid, pc, seqnum, branch_type) -> (taken, target, bb_idx, is_branch, resp_branch_type)
-├── CalleeIfcCL: update_req(done_seqnum, tid)
+├── CalleeIfcCL: update_req(bb_idx, tid)
 ├── CalleeIfcCL: squash_req(bb_idx, tid, type, target, taken)
 ├── CalleeIfcCL: squash_history_req(tid, oldest_anchor)
 ├── CalleeIfcCL: drainComplete() -> bool
