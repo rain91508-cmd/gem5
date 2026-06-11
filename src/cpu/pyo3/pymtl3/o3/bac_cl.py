@@ -1,3 +1,27 @@
+"""BACCL — Branch Address Calculator (CL implementation).
+
+Spec reference: BAC Block Spec Sections 1-9
+
+Generates fetch addresses using branch prediction. Decoupled front-end
+mode only. Wires to BPredUnitCL via split CL interfaces (predict_req,
+update_req, squash_req, squash_history_req) and FTQ via CallerIfcCL
+interfaces.
+
+Interface Contract:
+  - tick_req_ifc: Buffer a single BACTickReq covering all threads
+  - updatepc: Called by Fetch for each instruction
+  - update_predecode: Called by updatepc for branches
+  - bac_resteer_from_fetch: Called by Fetch on redirect
+  - deactivate_thread_ifc: Called to deactivate a thread
+  - get_resteer_ack(tid): Returns True one cycle after bac_resteer
+
+State Invariants:
+  - _reg_* is only written by @update_ff (registered state)
+  - _next_* is written by methods (next-state wires)
+  - Squashing is a one-cycle transient: set in cycle N, cleared in N+1
+  - FTQFull implies ftq.is_full() == True
+"""
+
 import os
 import sys
 from dataclasses import dataclass

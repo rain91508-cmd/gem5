@@ -1843,9 +1843,9 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate for thread 0
-        idx0 = bpu._hist_alloc(0)
+        idx0 = bpu._hist_alloc()
         # Allocate for thread 1
-        idx1 = bpu._hist_alloc(1)
+        idx1 = bpu._hist_alloc()
 
         # Both should succeed
         assert idx0 >= 0, "hist_alloc for tid=0 should succeed"
@@ -1869,7 +1869,7 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate a history entry manually
-        idx = bpu._hist_alloc(0)
+        idx = bpu._hist_alloc()
         assert idx >= 0
         bpu.hist_buf[idx] = {
             "valid": True,
@@ -1915,7 +1915,7 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate a history entry manually
-        idx = bpu._hist_alloc(0)
+        idx = bpu._hist_alloc()
         assert idx >= 0
         bpu.hist_buf[idx] = {
             "valid": True,

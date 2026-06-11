@@ -1,3 +1,22 @@
+"""FetchCL — Fetch stage orchestrator (CL implementation).
+
+Spec reference: Fetch Block Spec Sections 1-9
+
+Orchestrates per-thread fetch state machines (PerThreadFetchCL) with
+SMT round-robin arbitration. Decoupled front-end mode only.
+
+Interface Contract:
+  - sim_tick():  Drive one cycle (up_dispatch → up_tick → up_fetch)
+  - sim_reset(): Reset state for one cycle
+  - CalleeIfcCL: ftq_from, icache_resp, itlb_resp, backward_ctrl, bac_resteer_from_bac
+  - CallerIfcCL: fetch_to_decode, icache_req, itlb_req, bac_resteer_to_bac
+
+State Invariants:
+  - _seq_num_counter monotonically increasing (starts at 1)
+  - _priority_list contains exactly max_threads entries
+  - _global_status in {Active, Inactive}
+"""
+
 import os
 import sys
 from enum import IntEnum

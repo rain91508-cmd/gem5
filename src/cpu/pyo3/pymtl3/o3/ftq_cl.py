@@ -1,3 +1,28 @@
+"""FTQCL — Fetch Target Queue (CL implementation).
+
+Spec reference: FTQ Block Spec Sections 2.1-2.10, 3.1-3.6
+
+Circular buffer with insert/pop/squash operations, per-thread head
+registers for combinational read, SRAM read bubble after pop, and
+per-thread status tracking (Valid/Invalid/Locked).
+
+Interface Contract:
+  - insert(tid, req) -> bool:  BAC pushes fetch targets (buffered)
+  - pop_head(req) -> PopHeadResp: Fetch requests pop (combinational)
+  - read_head(tid) -> ReadHeadResp: Combinational head read
+  - squash(tid):  Invalidate all entries, compact, set VALID
+  - lock(tid)/unlock(): Lock/unlock FTQ for complex instructions
+  - invalidate(tid): Set INVALID if non-empty
+  - reset_state(tid): Clear entries, compact, unlock, set VALID
+  - is_full() -> bool:  Back-pressure signal (global)
+  - for_all_backward(tid, func): Iterate tail-to-head for BPU rollback
+
+State Invariants:
+  - ftq_entries is power of 2 (required for modulo indexing)
+  - 0 <= _head, _tail < _ftq_entries
+  - After squash/reset_state, entries are compacted contiguous from _head
+"""
+
 import os
 import sys
 
@@ -278,8 +303,13 @@ class FTQCL(Component):
             Amortized O(1) per entry: each entry is visited at most once
             as the head advances past it. Called after pops that invalidate
             the head entry, avoiding full O(N) compaction on the common path.
+
+            Bounded loop: OK for small FTQ (N<=64 entries).
             """
-            while s._count > 0 and not s._entries[s._head].valid:
+            # Parallel scan: OK for small FTQ (N<=64)
+            for _ in range(s._ftq_entries):
+                if s._count == 0 or s._entries[s._head].valid:
+                    break
                 s._head = (s._head + 1) % s._ftq_entries
 
         s._advance_head = _advance_head

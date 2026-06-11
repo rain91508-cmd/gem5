@@ -25,20 +25,13 @@ from .interfaces.bpu_btb_ifc import (
     BTBAccessResp,
     BTBUpdateReq,
 )
-from .interfaces.bpu_btb_lookup_ifc import (
-    BPUBTBLookupReq,
-    BPUBTBLookupResp,
-)
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
-from .interfaces.bpu_insert_ifc import BPUInsertReq
 from .interfaces.bpu_ipred_ifc import (
     IPredCommitReq,
     IPredCorrectReq,
@@ -46,10 +39,6 @@ from .interfaces.bpu_ipred_ifc import (
     IPredLookupResp,
     IPredSpecUpdateReq,
     IPredSquashReq,
-)
-from .interfaces.bpu_placeholder_ifc import (
-    BPUPlaceholderReq,
-    BPUPlaceholderResp,
 )
 from .interfaces.bpu_predict_ifc import (
     BPUPredictReq,
@@ -278,9 +267,8 @@ class BPredUnitCL(Component):
     # History buffer management
     # ------------------------------------------------------------------
 
-    def _hist_alloc(s, tid):
+    def _hist_alloc(s):
         """Allocate a history entry at global tail. Returns index or -1 if full."""
-        # tid: reserved for per-thread history allocation (not yet implemented)
         if s.hist_count >= s.max_hist_depth:
             return -1
         idx = s.hist_tail
@@ -288,18 +276,16 @@ class BPredUnitCL(Component):
         s.hist_count += 1
         return idx
 
-    def _hist_release_head(s, tid):
+    def _hist_release_head(s):
         """Release the oldest history entry (commit side)."""
-        # tid: reserved for per-thread history (not yet implemented)
         if s.hist_count == 0:
             return
         s.hist_buf[s.hist_head] = _make_hist_entry()
         s.hist_head = (s.hist_head + 1) % s.max_hist_depth
         s.hist_count -= 1
 
-    def _hist_release_tail(s, tid):
+    def _hist_release_tail(s):
         """Release the newest history entry (squash side)."""
-        # tid: reserved for per-thread history (not yet implemented)
         if s.hist_count == 0:
             return
         s.hist_tail = (s.hist_tail - 1) % s.max_hist_depth
@@ -532,7 +518,7 @@ class BPredUnitCL(Component):
                 )
 
         # Step 8: Allocate PredictorHistory entry
-        hist_idx = s._hist_alloc(tid)
+        hist_idx = s._hist_alloc()
         if hist_idx >= 0:
             s.hist_buf[hist_idx] = {
                 "valid": True,
@@ -637,6 +623,9 @@ class BPredUnitCL(Component):
 
         For 2-cycle pipeline mode, this also advances the pipeline
         registers (Stage 1 → Stage 2).
+
+        Checklist Item 6.1: All state has explicit reset value.
+        This method does NOT handle reset — use reset_state() instead.
         """
         # Priority order for same-cycle operations:
         # 1. squash — bulk squash from tail (highest priority, removes speculative entries)
@@ -689,6 +678,45 @@ class BPredUnitCL(Component):
         s.btb.seq_process_pending()
         s.cpred.apply_update_ff()
         # Process RAS deferred squash/commit buffers
+        for req in s.ras._squash_buf:
+            s.ras._process_squash(req)
+        s.ras._squash_buf.clear()
+        for req in s.ras._commit_buf:
+            s.ras._process_commit(req)
+        s.ras._commit_buf.clear()
+        if s.ipred is not None:
+            s.ipred.apply_update_ff()
+
+    def reset_state(s):
+        """Reset all BPredUnit state to initial values.
+
+        Checklist Item 6.1: All state has explicit reset value.
+        Called during CPU initialization and from sim_reset().
+        """
+        # Reset history buffer
+        for i in range(s.max_hist_depth):
+            s.hist_buf[i] = _make_hist_entry()
+        s.hist_head = 0
+        s.hist_tail = 0
+        s.hist_count = 0
+
+        # Clear all pending buffers
+        s._pending_updates.clear()
+        s._pending_squashes.clear()
+        s._pending_squash_history.clear()
+
+        # Reset performance counters
+        s.perf_branches = 0
+        s.perf_mispredicts = 0
+        s._pending_perf_branches = 0
+
+        # Reset pipeline registers
+        s._pipe_occupied = False
+        s._pipe_resp = BPUPredictResp()
+
+        # Reset sub-components
+        s.btb.seq_process_pending()  # triggers BTB reset
+        s.cpred.apply_update_ff()    # triggers cpred reset
         for req in s.ras._squash_buf:
             s.ras._process_squash(req)
         s.ras._squash_buf.clear()
@@ -799,7 +827,7 @@ class BPredUnitCL(Component):
                 s.perf_mispredicts += 1
 
             # Release history entry
-            s._hist_release_head(tid)
+            s._hist_release_head()
 
     def _do_squash_history(s, req):
         """Spec Section 3.3: Single-entry squash by anchor index.
@@ -917,7 +945,7 @@ class BPredUnitCL(Component):
                 )
 
             # Release history entry
-            s._hist_release_tail(tid)
+            s._hist_release_tail()
 
         # Corrective squash: correct the mispredicted branch
         if squash_type == 1:

@@ -122,7 +122,7 @@ class StorageManager:
         Prefers entries not exceeding this thread's soft quota when
         contention exists (Section 2.2.4).
         """
-        # Simple priority encoder: find first free entry
+        # Parallel scan: OK for small depth (<=64 entries)
         for i in range(self.depth):
             if not self.valid[i]:
                 return i

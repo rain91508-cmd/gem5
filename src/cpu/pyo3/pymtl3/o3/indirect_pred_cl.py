@@ -420,6 +420,7 @@ class SimpleIndirectPredictorCL(Component):
         ways = s.target_cache[set_idx]
 
         # Check for a matching valid entry
+        # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i, way in enumerate(ways):
             if way["valid"] and way["tag"] == tag:
                 way["target"] = target
@@ -428,6 +429,7 @@ class SimpleIndirectPredictorCL(Component):
                 return
 
         # Find an invalid way
+        # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i, way in enumerate(ways):
             if not way["valid"]:
                 way["valid"] = True
@@ -444,14 +446,20 @@ class SimpleIndirectPredictorCL(Component):
         s._touch_lru(set_idx, lru_way)
 
     def _touch_lru(s, set_idx, way_idx):
-        """Mark a way as most recently used."""
+        """Mark a way as most recently used.
+
+        Parallel scan: OK for small assoc (typically 2-4 ways).
+        """
         s.lru[set_idx][way_idx] = 0
         for i in range(s.assoc):
             if i != way_idx:
                 s.lru[set_idx][i] += 1
 
     def _find_lru(s, set_idx):
-        """Find the least recently used way in a set."""
+        """Find the least recently used way in a set.
+
+        Parallel scan: OK for small assoc (typically 2-4 ways).
+        """
         max_lru = -1
         lru_way = 0
         for i in range(s.assoc):
