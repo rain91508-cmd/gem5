@@ -438,10 +438,10 @@ arithmetic or circular buffer wrapping is needed.
   `readHead()` or `popHead()` — both return `nullptr`/no-op. BAC must
   complete the full recovery sequence (`squashBpuHistories()` →
   `ftq->squash(tid)`) before the FTQ returns to `Valid` state. This
-  guarantees that `squashBpuHistories()` — which clears
-  `bpu_history_valid` on all entries — **always runs before the next
-  `popHead()` attempt**. The `bpu_history_valid` flag will be `0` on all
-  entries when the FTQ next becomes ready for consumption.
+  guarantees that `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` on
+  the four BPU-internal StorageManagers (hist_buf, cPred, RAS, iPred) to restore BPU
+  state. FTQ cleanup (including clearing `bpu_history_valid` flags) is performed
+  separately by `ftq->squash(tid)`, which BAC calls after `squashBpuHistories()` returns.
 - **HW optimization — making Failure Case 1 structurally impossible:** In
   gem5, this failure case arises because the BPU processes history
   asynchronously relative to Fetch's consumption. In hardware, this can be
@@ -796,10 +796,10 @@ reconciliation:
 | 3 — Multi-branch microcoded | Multiple branches in one instruction | `squashBpuHistories()` + `ftq.lock(tid)`, fresh `predict()` follows |
 | 4 — BTB miss branch | Branch not detected during generateFetchTargets | Fresh `predict()` allocates new bb_idx, `insert_after()` into hist_buf, original FTQ entry's `bb_idx` cleared, `bpu_history_valid` set to False |
 
-Before calling `ftq->lock(tid)`, BAC calls `squashBpuHistories()` to detach
-all BPU history entries from FTQ entries. This ensures that `popHead()` will
-not hit Failure Case 1 (`bpu_history_valid` still set) — it will instead hit Failure
-Case 2 (locked).
+Before calling `ftq->lock(tid)`, BAC calls `squashBpuHistories()` to restore BPU
+speculative state via bulk `squash_to()`. `ftq->lock(tid)` then locks the FTQ.
+The `bpu_history_valid` flags on FTQ entries are cleared only when `ftq->squash(tid)`
+or `StorageManager.reset(tid)` is called, not by `squashBpuHistories()` itself.
 
 **Lock semantics:**
 - The head fetch target remains **valid and accessible** via `readHead()`.
@@ -1681,8 +1681,9 @@ later triggers the recovery by calling `popHead()` on the locked FTQ.
 | Fetch-initiated invalidate→squash | popHead failure / PC out-of-range | 1 cycle (Fetch→BAC round-trip) | 3 cycles |
 | Lock→squash | BAC lock + Fetch popHead | 1 cycle (popHead→BAC squash) | 3 cycles + K (lock duration) |
 
-Note: All latencies add O(FTQSize) cycles in hardware for `squashBpuHistories()`
-backward iteration.
+Note: The O(FTQSize) component is background `StorageManager` cleanup latency
+(off the critical path). `squashBpuHistories()` itself contributes O(1) cycles
+for forward anchor detection plus `squash_to()`.
 
 ### 4.4 Enqueue/Dequeue Bandwidth
 
@@ -2357,17 +2358,19 @@ procedure popHead(tid) -> bool:
     assert(count[tid] > 0)
     entry = &data[head[tid]]
 
-    // FAILURE CASE 1: bpu_history_valid still set
-    if entry.bpu_history_valid:
-        ftqStatus[tid] = Invalid
-        return false                       // entry NOT removed
-
-    ret_val = true
-
-    // FAILURE CASE 2: FTQ locked
+    // FAILURE CASE 1: FTQ locked (tested first because bpu_history_valid
+    // may still be set after squashBpuHistories(); Locked takes priority)
     if ftqStatus[tid] == Locked:
         ftqStatus[tid] = Invalid
         ret_val = false                    // entry IS removed (fall-through)
+
+    // FAILURE CASE 2: bpu_history_valid still set
+    else if entry.bpu_history_valid:
+        ftqStatus[tid] = Invalid
+        return false                       // entry NOT removed
+
+    else:
+        ret_val = true
 
     // Remove entry via StorageManager.release_head(tid)
     probe_FTQRemove(entry)
