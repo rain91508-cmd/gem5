@@ -58,8 +58,8 @@ Processes squash signals to redirect the frontend.
 > uses five instances of a unified linked-list `StorageManager` (see
 > [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 2.2):
 > FTQ, hist_buf, cPred checkpoint, RAS checkpoint, and iPred checkpoint.
-> A single `hist_idx` (allocated at `predict()` time) is the universal index
-> across all five SRAMs. Squash is O(1) via `squash_to(tid, hist_idx)` —
+> A single `bb_idx` (allocated at `predict()` time) is the universal index
+> across all five SRAMs. Squash is O(1) via `squash_to(tid, bb_idx)` —
 > tail pointer update in one cycle, with a background FSM freeing entries
 > over multiple cycles. Commit walks the hist_buf linked list from
 > `head[tid]` in program order, processing up to `commitWidth` entries per
@@ -130,9 +130,9 @@ fetch. Supports squash, lock, and invalidate operations.
 > **Note on linked-list StorageManager:** In the hardware model, the FTQ is one
 > of five `StorageManager` instances in the frontend (see
 > [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 2.1).
-> Each FTQ entry carries a `bpred_hist` field — the `hist_idx` that links to
+> Each FTQ entry carries a `bb_idx` field — the `bb_idx` that links to
 > the corresponding hist_buf entry and sub-predictor checkpoints. Squash is
-> O(1) via `squash_to(tid, hist_idx)` — tail pointer update in one cycle,
+> O(1) via `squash_to(tid, bb_idx)` — tail pointer update in one cycle,
 > with a background FSM freeing entries over multiple cycles.
 
 > **Note on `popHead()` failure semantics:** The FTQ's `popHead()` method at
@@ -482,7 +482,7 @@ history on resolution. Used by BAC stage.
 > speculative history is stored across four `StorageManager` instances:
 > hist_buf (prediction metadata), cPred checkpoint (GHR snapshot), RAS
 > checkpoint (tos/used), and iPred checkpoint (GHR+path_hist). All four
-> share the same `hist_idx` index space. The BTB is a separate structure
+> share the same `bb_idx` index space. The BTB is a separate structure
 > (not checkpointed). See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
 > Sections 2.1, 4.1, and 4.2.
 
@@ -508,7 +508,7 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | `ftq_pred_target` | PCStateWidth | Predicted target PC. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97), not a raw `Addr`. Valid for all entries. For branch entries, carries the predicted target PC. For non-branch entries, carries the next sequential PC (`end_pc`). The 'Only valid when ftq_is_branch == 1' constraint applied to an earlier design where non-branch entries did not populate this field; the current design always populates it (see FTQ block spec Section 2.1). Requires fixed-width encoding for HW — see Section 5.5. |
 | `ftq_is_branch` | 1 | Basic block ends with a branch |
 | `ftq_branch_taken` | 1 | Branch predicted taken |
-| `ftq_bpred_hist` | HistPtrWidth | Branch prediction `hist_idx` — universal index across all 5 frontend StorageManager instances (FTQ, hist_buf, cPred ckpt, RAS ckpt, iPred ckpt). Allocated at `predict()` time. |
+| `ftq_bb_idx` | BasicBlockIdxWidth | Branch prediction `bb_idx` — universal index across all 5 frontend StorageManager instances (FTQ, hist_buf, cPred ckpt, RAS ckpt, iPred ckpt). Allocated at `predict()` time. |
 
 > **HW Design Note — hist_buf Entry (Linked-List StorageManager):** In the
 > hardware model, gem5's heap-allocated `PredictorHistory` objects are replaced
@@ -528,9 +528,9 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > | `call` | 1 | Whether the instruction was a call |
 > | `uncond` | 1 | Whether the instruction was unconditional control flow |
 > | `mispredict` | 1 | Whether the branch was mispredicted (set at squash resolution) |
-> | `condHistIdx` | HistPtrWidth | Index into cPred checkpoint SRAM for GHR restore |
-> | `rasHistIdx` | HistPtrWidth | Index into RAS checkpoint SRAM for tos/used restore |
-> | `indHistIdx` | HistPtrWidth | Index into iPred checkpoint SRAM for GHR+path_hist restore |
+> | `condHistIdx` | BasicBlockIdxWidth | Index into cPred checkpoint SRAM for GHR restore |
+> | `rasHistIdx` | BasicBlockIdxWidth | Index into RAS checkpoint SRAM for tos/used restore |
+> | `indHistIdx` | BasicBlockIdxWidth | Index into iPred checkpoint SRAM for GHR+path_hist restore |
 >
 > **Fields removed from hist_buf (now read from ROB entry at commit/squash):**
 >
@@ -546,11 +546,11 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 > | `target` | Read from ROB entry at commit/squash time |
 > | `bpHistory` / `indirectHistory` / `rasHistory` | Replaced by checkpoint indices (`condHistIdx`, `indHistIdx`, `rasHistIdx`) into separate checkpoint SRAMs |
 >
-> The `ftq_bpred_hist` signal carries a `hist_idx` — a universal index across
+> The `ftq_bb_idx` signal carries a `bb_idx` — a universal index across
 > all five StorageManager instances (FTQ, hist_buf, cPred ckpt, RAS ckpt,
-> iPred ckpt). The `hist_idx` is allocated at `predict()` time and flows
+> iPred ckpt). The `bb_idx` is allocated at `predict()` time and flows
 > through the pipeline: FTQ entry → ROB entry → commit/squash signal.
-> Width: `HistPtrWidth = log2(MaxBPUHistoryDepth+1)`.
+> Width: `BasicBlockIdxWidth = log2(MaxBPUHistoryDepth+1)`.
 
 #### 3.1.2 FTQ → Fetch: `ftq_to_fetch`
 | Signal | Width | Description |
@@ -2521,7 +2521,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 ##### BAC → BPredUnit (prediction request)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bpu_predict_req_valid` | 1 | Request branch prediction (unified: BTB lookup + cPred + RAS + iPred). Returns `hist_idx`. |
+| `bpu_predict_req_valid` | 1 | Request branch prediction (unified: BTB lookup + cPred + RAS + iPred). Returns `bb_idx`. |
 | `bpu_predict_pc` | AddrWidth | PC to predict |
 | `bpu_predict_tid` | ThreadIdWidth | Thread ID |
 | `bpu_predict_seqnum` | SeqNumWidth | Sequence number for this prediction (allocates hist_buf entry + checkpoints) |
@@ -2530,8 +2530,8 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 ##### BAC → BPredUnit (squash — corrective)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bpu_squash_valid` | 1 | Corrective squash: carries `hist_idx` of mispredicted branch |
-| `bpu_squash_hist_idx` | HistPtrWidth | `hist_idx` of the mispredicted branch entry in hist_buf |
+| `bpu_squash_valid` | 1 | Corrective squash: carries `bb_idx` of mispredicted branch |
+| `bpu_squash_bb_idx` | BasicBlockIdxWidth | `bb_idx` of the mispredicted branch entry in hist_buf |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
 | `bpu_squash_target` | PCStateWidth | Corrected target PC after squash |
 | `bpu_squash_taken` | 1 | Actual branch direction for RAS correction |
@@ -2541,7 +2541,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_squash_history_valid` | 1 | Bulk squash of FTQ-anchored speculative histories |
-| `bpu_squash_history_oldest_anchor` | HistPtrWidth | `hist_idx` of the oldest FTQ-anchored bpu_history. All sub-predictors and hist_buf execute `squash_to(tid, oldest_anchor)` — O(1) tail pointer update. |
+| `bpu_squash_history_oldest_anchor` | BasicBlockIdxWidth | `bb_idx` of the oldest FTQ-anchored bpu_history. All sub-predictors and hist_buf execute `squash_to(tid, oldest_anchor)` — O(1) tail pointer update. |
 
 ##### BAC → BPredUnit (update — multi-cycle linked-list commit walk)
 | Signal | Width | Description |
@@ -2554,7 +2554,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 > walks the deque comparing seqnums, the hardware model walks the hist_buf
 > linked list from `head[tid]` in program order. Each cycle processes up to
 > `commitWidth` entries. For each entry, the BPU reads the ROB entry (via
-> `hist_idx`) to get `pc`, `actuallyTaken`, and `target`, then trains
+> `bb_idx`) to get `pc`, `actuallyTaken`, and `target`, then trains
 > sub-predictors and releases checkpoints via `release_head(tid)`. See
 > [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 3.4.
 
@@ -2566,7 +2566,7 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `bpu_predict_target` | PCStateWidth | Predicted target PC |
 | `bpu_predict_is_branch` | 1 | BTB hit — instruction is a branch |
 | `bpu_predict_resp_branch_type` | BranchTypeWidth | Branch type from BTB (response direction) |
-| `bpu_predict_hist_idx` | HistPtrWidth | Universal `hist_idx` — index across all 5 StorageManager instances (hist_buf, cPred ckpt, RAS ckpt, iPred ckpt, FTQ). Allocated at `predict()` time. |
+| `bpu_predict_bb_idx` | BasicBlockIdxWidth | Universal `bb_idx` — index across all 5 StorageManager instances (hist_buf, cPred ckpt, RAS ckpt, iPred ckpt, FTQ). Allocated at `predict()` time. |
 | `bpu_hist_full` | 1 | hist_buf / checkpoint SRAM full — BAC must not assert `bpu_predict_req_valid` until deasserted |
 | `bpu_predict_req_ready` | 1 | BPU ready to accept new prediction request. `[Optional — multi-cycle BPU only]` |
 
@@ -2578,13 +2578,13 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `bpu_placeholder_*` | Eliminated. `updatePreDecode` calls `predict()` directly for BTB-miss branches instead of a separate lightweight placeholder. |
 | `bpu_insert_history_*` | Eliminated. hist_buf entries are allocated at `predict()` time via `StorageManager.alloc()`, not inserted later. |
 
-> **Note on `HistPtrWidth`:** The `bpu_predict_hist_idx`, `bpu_squash_hist_idx`,
-> and `bpu_squash_history_oldest_anchor` signals carry `hist_idx` values —
+> **Note on `BasicBlockIdxWidth`:** The `bpu_predict_bb_idx`, `bpu_squash_bb_idx`,
+> and `bpu_squash_history_oldest_anchor` signals carry `bb_idx` values —
 > universal indices across all five StorageManager instances. In hardware,
 > these are indices into fixed-depth SRAMs managed by the linked-list
 > `StorageManager`, not full history structures. The width is
 > `log2(MaxBPUHistoryDepth+1)`. See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
-> Section 3.1 for the full `hist_idx` lifecycle.
+> Section 3.1 for the full `bb_idx` lifecycle.
 
 #### 3.3.22 WB → ROB Interface
 
@@ -3293,7 +3293,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
 | Rename→ROB insert | `rob_insert_*` | **Combinational** (same-cycle) | Must take effect in same cycle for commit to see the ROB state. **Timing concern:** If Rename inserts and Commit reads the ROB head in the same cycle, a read-after-write hazard may arise. A hardware implementation may use a half-cycle boundary (Rename writes in first phase, Commit reads in second phase) or register the insertion (visible to Commit next cycle) with a corresponding adjustment to the structural hazard check. |
 | Commit→RenameMap | `cmt_rmap_set_*` | **Combinational** (same-cycle) | Architectural state update must be visible for next fetch/rename cycle |
 | Commit→FreeList | `cmt_fl_free_*` | **Combinational** (same-cycle) | PhysReg reclamation must be visible to Rename in next cycle |
-| BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU) | BPU lookup latency may span multiple cycles; pipeline accordingly. `hist_idx` allocated at `predict()` time, flows through pipeline. |
+| BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU) | BPU lookup latency may span multiple cycles; pipeline accordingly. `bb_idx` allocated at `predict()` time, flows through pipeline. |
 
 > **Note on timing closure:** The IQ wakeup (CAM match) + select (arbitration)
 > path is the dominant critical path in O3 processors. If timing cannot close
@@ -3302,7 +3302,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
 > for back-to-back dependent instructions.
 
 1. **BAC** generates fetch targets using BPredUnit (unified `predict_req` — BTB
-   lookup + cPred + RAS + iPred), allocates `hist_idx` across all 5
+   lookup + cPred + RAS + iPred), allocates `bb_idx` across all 5
    StorageManager instances, places fetch targets in the FTQ.
 2. **Fetch** reads FTQ entries, accesses I-cache, creates DynInst entries,
    outputs to Decode via `fetch_to_decode`.
@@ -3434,18 +3434,18 @@ processors.
 
 ### 5.3 FTQ History Encoding
 
-As noted in Section 3.1.1, the `ftq_bpred_hist` signal carries a `hist_idx` —
+As noted in Section 3.1.1, the `ftq_bb_idx` signal carries a `bb_idx` —
 a universal index across all five frontend `StorageManager` instances (FTQ,
 hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint). This replaces
 gem5's `PredictorHistory` object, which contains branch predictor metadata
 including opaque pointers to sub-predictor state (`bpHistory`, `indirectHistory`,
 `rasHistory`).
 
-**This spec's chosen approach — linked-list `hist_idx`.** The `hist_idx` is
+**This spec's chosen approach — linked-list `bb_idx`.** The `bb_idx` is
 allocated at `predict()` time and flows through the pipeline: FTQ entry →
 ROB entry → commit/squash signal. All five StorageManager instances share the
-same index space, synchronized at the same `hist_idx`. On squash,
-`squash_to(tid, hist_idx)` updates the tail pointer in one cycle (O(1)
+same index space, synchronized at the same `bb_idx`. On squash,
+`squash_to(tid, bb_idx)` updates the tail pointer in one cycle (O(1)
 restart), and a background FSM frees entries over multiple cycles. On commit,
 the linked list is walked from `head[tid]` in program order, processing up to
 `commitWidth` entries per cycle. This approach:
@@ -3455,7 +3455,7 @@ the linked list is walked from `head[tid]` in program order, processing up to
 - Supports middle insertion for placeholder entries (via `insert_after()`)
 
 See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Sections 2.2
-and 3.1 for the full `StorageManager` specification and `hist_idx` lifecycle.
+and 3.1 for the full `StorageManager` specification and `bb_idx` lifecycle.
 
 ### 5.4 Register File Port Arbitration
 
@@ -3495,7 +3495,7 @@ carefully designed for timing closure:
 | **Wakeup→Select** | WB writes result → IQ CAM matches dest against consumer src regs → ready bits set → select arbiter picks oldest ready per op-class | CAM match + priority arbiter | (1) Pipeline wakeup and select across 2 cycles (adds 1 cycle of issue latency); (2) Bank the IQ by op-class for parallel CAM; (3) Use age-ordered pickers with prefix-sum instead of full priority arbiter |
 | **Store→Load Forwarding** | Load address computed → SQ CAM for address match → size/offset overlap check → forwarding mux | SQ content-addressable memory (CAM) | (1) Partition SQ into sub-banks searched in parallel; (2) Limit forwarding to most recent N stores; (3) Use bloom filters for fast negative match |
 | **Rename** | Read map table → allocate free physical registers → check scoreboard readiness → check structural hazards (ROB/IQ/LSQ occupancy) → write map table | Map table read + free list allocation + structural hazard comparison | (1) Pre-compute hazard checks from previous cycle's occupancy values; (2) Pipeline rename across 2 cycles (rename + dispatch); (3) Use register cache to reduce map table port pressure |
-| **BPU Lookup** | BAC provides PC → unified `predict_req` (BTB + cPred + RAS + iPred) → returns `hist_idx` + target | BTB address translation + RAM access | (1) Decoupled front-end with FTQ absorbing BPU latency; (2) Override BTB with next-line predictor for faster access; (3) Use smaller L0 BTB with single-cycle access |
+| **BPU Lookup** | BAC provides PC → unified `predict_req` (BTB + cPred + RAS + iPred) → returns `bb_idx` + target | BTB address translation + RAM access | (1) Decoupled front-end with FTQ absorbing BPU latency; (2) Override BTB with next-line predictor for faster access; (3) Use smaller L0 BTB with single-cycle access |
 | **Forward Bus Squash** | IEW detects mispredict → squash sent to Commit forward bus → Commit writes backward bus → all stages receive | Broadcast fan-out across all pipeline stages | (1) Fan out squash directly from IEW to backward bus (bypass Commit); (2) Use dedicated global squash wire instead of shared bus; (3) Pipeline squash propagation across 2 cycles |
 
 > **Note on timing budget allocation:** In a typical 1 GHz design (1 ns cycle
@@ -3566,15 +3566,15 @@ Squashes can originate from Decode (control mispredict), IEW (branch mispredict
 at execute, memory ordering violation), or Commit (trap, interrupt).
 
 > **Note on frontend squash flow:** In the hardware model, frontend squashes
-> use the linked-list `StorageManager`'s `squash_to(tid, hist_idx)` operation:
+> use the linked-list `StorageManager`'s `squash_to(tid, bb_idx)` operation:
 > the tail pointer is updated in **one cycle** (O(1) restart), and a background
-> FSM frees entries from the old tail to `hist_idx` over multiple cycles.
+> FSM frees entries from the old tail to `bb_idx` over multiple cycles.
 > For FTQ-anchored squashes (`squashBpuHistories`), all five StorageManager
 > instances (FTQ, hist_buf, cPred ckpt, RAS ckpt, iPred ckpt) execute
 > `squash_to(tid, oldest_anchor)` simultaneously. For corrective squashes
-> (commit/decode mispredict), the `hist_idx` of the mispredicted branch is
+> (commit/decode mispredict), the `bb_idx` of the mispredicted branch is
 > carried in the squash signal, and the BPU corrects that entry then squashes
-> all younger entries via `squash_to(tid, hist_idx)`. See
+> all younger entries via `squash_to(tid, bb_idx)`. See
 > [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Sections 3.5
 > and 7.2 for the full flow and rationale.
 
@@ -3770,9 +3770,9 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 
 > **Note on linked-list StorageManager:** In the hardware model, the FTQ is
 > one of five `StorageManager` instances in the frontend. All five share the
-> same `hist_idx` index space. The `ftq_bpred_hist` field in each FTQ entry
-> carries the `hist_idx` that links to the corresponding hist_buf entry and
-> sub-predictor checkpoints. Squash is O(1) via `squash_to(tid, hist_idx)`.
+> same `bb_idx` index space. The `ftq_bb_idx` field in each FTQ entry
+> carries the `bb_idx` that links to the corresponding hist_buf entry and
+> sub-predictor checkpoints. Squash is O(1) via `squash_to(tid, bb_idx)`.
 > See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) for the
 > full frontend subsystem specification.
 
@@ -3816,7 +3816,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | LSQ | DTLB | `dtlb_req` + `dtlb_resp` | `LSQRequest` translation (async callback) | Bidirectional |
 | D-Cache | LSQ | `snoop_inv` + `snoop_resp` | `checkSnoop()` snoop invalidation path | Bidirectional |
 | D-Cache | LSQ | `dcache_load_ports_free` + `dcache_store_ports_free` | `cacheLoadPorts` / `cacheStorePorts` port availability | Forward |
-| BAC | BPredUnit | `bpu_predict` + `bpu_update` + `bpu_squash` + `bpu_squash_history` | `bpu->predict()` (unified: BTB + cPred + RAS + iPred), `bpu->update()` (multi-cycle linked-list commit walk), `bpu->squash()` (corrective, carries `hist_idx`), `bpu->squashHistory()` (bulk FTQ-anchored, carries `oldest_anchor`). Eliminated vs. gem5: `BTBValid()` (merged into predict), `branchPlaceholder()` (replaced by predict), `insertPredictorHistory()` (allocated at predict time). | Bidirectional |
+| BAC | BPredUnit | `bpu_predict` + `bpu_update` + `bpu_squash` + `bpu_squash_history` | `bpu->predict()` (unified: BTB + cPred + RAS + iPred), `bpu->update()` (multi-cycle linked-list commit walk), `bpu->squash()` (corrective, carries `bb_idx`), `bpu->squashHistory()` (bulk FTQ-anchored, carries `oldest_anchor`). Eliminated vs. gem5: `BTBValid()` (merged into predict), `branchPlaceholder()` (replaced by predict), `insertPredictorHistory()` (allocated at predict time). | Bidirectional |
 | IEW | BAC | Via `backward_control` | Redirect signals | Backward |
 | Commit | Exception Handler | (out of scope) | `generateTrapEvent()` / `handleInterrupt()` — ISA-specific, see Section 3.3.23 | Forward |
 | D-Cache | Coherence Controller | (out of scope) | L2/memory bus interface — coherence-protocol-specific, see Section 3.3.24 | Bidirectional |

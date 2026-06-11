@@ -946,7 +946,7 @@ wait states are accounted for by their respective stat counters in
 > `bac->updatePC()` calls `updatePreDecode()` for branch instructions. For
 > BTB-miss branches discovered during pre-decode, `updatePreDecode()` calls
 > `predict()` directly (instead of the gem5 `branchPlaceholder()` pattern).
-> The `predict()` call allocates a `hist_idx` in the linked-list hist_buf
+> The `predict()` call allocates a `bb_idx` in the linked-list hist_buf
 > and inserts it in program order via `insert_after()`. See the Frontend
 > Block Spec Section 3.3 for the full pre-decode reconciliation flow.
 
@@ -976,6 +976,19 @@ This method:
    Maps to the top-level spec signal `bc_fetch_next_pc[MaxThreads]`
    (Section 3.2.1).
 3. Invalidates the FTQ for this thread, flushing stale fetch targets.
+
+> **`ftq_invalidate` vs `ftq.squash(tid)`:** These are two distinct operations
+> that serve complementary roles in the squash flow. `ftq_invalidate` is an
+> **immediate Fetch-side action** that sets the FTQ state to `Invalid`,
+> preventing further consumption of FTQ entries by Fetch (providing immediate
+> back-pressure). `ftq.squash(tid)` is the **subsequent BAC-side action** that
+> actually clears the FTQ entries and reverts BPU histories via
+> `squashBpuHistories()`. Both are needed: `ftq_invalidate` provides immediate
+> back-pressure so Fetch stops consuming stale targets, while `ftq.squash(tid)`
+> performs the actual cleanup. The sequence is: Fetch asserts `ftq_invalidate`
+> in the same cycle as `bacResteer()`, then BAC processes the squash signal
+> (arriving 1 cycle later via the backward bus) and calls `ftq.squash(tid)` as
+> part of its squash handling.
 
 **Trigger conditions:**
 - PC falls outside the current fetch target range (decoupled mode).
@@ -1981,7 +1994,7 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, taken, bpred_hist / hist_idx) |
+| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, taken, bb_idx / bb_idx) |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -2020,7 +2033,7 @@ spec Section 3.4 for the full signal table and handshake protocol.
 | `pop_head_resp_valid` | 1 | FTQ → Fetch | Pop completed |
 | `pop_head_resp_success` | 1 | FTQ → Fetch | Pop succeeded (true) or failed (false) |
 | `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Failure reason code (0: bpu_history_valid, 1: Locked) |
-| `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty; idempotent if already `Invalid`. Two use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. Combinational — takes effect immediately. See FTQ block spec Section 2.5 for full semantics. |
+| `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty; idempotent if already `Invalid`. Two use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. Combinational — takes effect immediately. **Note:** `ftq_invalidate` is distinct from `ftq.squash(tid)`: `ftq_invalidate` is an immediate Fetch-side action that sets the FTQ state to `Invalid` (preventing further consumption), while `ftq.squash(tid)` is the subsequent BAC-side action that actually clears the FTQ entries. Both are needed — `ftq_invalidate` provides immediate back-pressure, `ftq.squash(tid)` performs the actual cleanup. See Section 2.9 for the full sequence. See FTQ block spec Section 2.5 for full semantics. |
 
 **`popHead()` failure (reason 0: `bpu_history_valid`):** When the FTQ head
 entry has `bpu_history_valid = True`, the BPU history for that entry has not
@@ -2393,10 +2406,10 @@ BTB-miss branch during pre-decode reconciliation, it calls `predict()` directly
 instead of allocating a lightweight placeholder. The `predict()` call:
 
 1. Performs a full BTB lookup (returns miss — the BTB was already checked)
-2. Allocates a cPred checkpoint at a new `hist_idx`
+2. Allocates a cPred checkpoint at a new `bb_idx`
 3. Skips RAS/iPred (not a call/return/indirect)
 4. Returns not-taken
-5. Inserts the new `hist_idx` into the hist_buf linked list via
+5. Inserts the new `bb_idx` into the hist_buf linked list via
    `insert_after(pred_idx)` to maintain program order
 
 This eliminates one interface and one code path. The cost is identical to the
@@ -2439,13 +2452,30 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 >
 > **`updatePC()` → `updatePreDecode()` flow:** For branch instructions,
 > `updatePC()` calls `updatePreDecode()` which performs pre-decode
-> reconciliation (see Frontend Block Spec Section 3.3). In the hardware model:
-> - **Case 1 (normal match):** The FTQ entry's `bpred_hist` (now called
->   `hist_idx`) already has a hist_buf entry allocated during `predict()`.
->   `updatePreDecode()` clears `bpred_hist` and sets `bpu_history_valid = False`.
+> reconciliation (see Frontend Block Spec Section 3.3 and BAC Block Spec
+> Section 2.5). In the hardware model:
+> - **Case 1 (normal match):** The FTQ entry's `bb_idx` (now called
+>   `bb_idx`) already has a hist_buf entry allocated during `predict()`.
+>   `updatePreDecode()` clears `bb_idx` and sets `bpu_history_valid = False`.
+> - **Case 2 (type mismatch):** The branch type from pre-decode disagrees
+>   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
+>   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
+>   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption.
+>   A fresh `predict()` call allocates a new `bb_idx` for the corrected
+>   branch type, and `insert_after(pred_idx)` inserts it into the hist_buf
+>   linked list in program order. The FTQ remains locked until `bacResteer()`
+>   resets the BAC stage via `clearStates()`.
+> - **Case 3 (multi-branch microcoded):** A microcoded instruction has
+>   multiple branch micro-ops, but only the last micro-op's branch was
+>   predicted. `updatePreDecode()` calls `squashBpuHistories(tid)` and locks
+>   the FTQ via `ftq->lock(tid)`, then calls `predict()` for the
+>   non-last micro-op branch that has no history entry. The prediction's
+>   taken result sets an internal `target_set` flag, and the FTQ remains
+>   locked until the complex instruction completes and `bacResteer()` is
+>   called.
 > - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict()`
 >   directly (instead of gem5's `branchPlaceholder()`). The `predict()` call
->   allocates a new `hist_idx` in the hist_buf linked list and inserts it in
+>   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
 >   program order via `insert_after()`. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
 >
@@ -3005,7 +3035,7 @@ The following gem5 features are **omitted** from the PyMTL3 CL model:
 ```
 FetchCL
 ├── PerThreadFetchCL[numThreads]     # Per-thread fetch state machine
-│   ├── fetchFSM: 11-state FSM       # Single-phase update
+│   ├── fetchFSM: 12-state FSM       # Single-phase update
 │   ├── fetchBuffer: register file    # cacheBlkSize bytes, full-line buffering
 │   ├── fetchQueue: register file     # Configurable depth (default 32)
 │   ├── cacheBlocked: bool           # Per-thread I-cache miss flag

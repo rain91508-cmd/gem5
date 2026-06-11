@@ -61,6 +61,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 - [ ] **Callback or function pointer patterns are intentional**
   - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface. No action needed in CL.  
+  - if callback is used in interface function, the callback function may access or change state in both caller and callee component. it's not allowed, and need to break the callback functionality into caller and callee component.
 
 - [ ] **Handshake-only interfaces (`Type=None`) are truly data-less**
   - If data is passed implicitly, make it explicit in the interface type
