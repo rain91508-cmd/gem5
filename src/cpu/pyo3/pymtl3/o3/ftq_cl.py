@@ -11,7 +11,7 @@ Interface Contract:
   - pop_head(req) -> PopHeadResp: Fetch requests pop (combinational)
   - read_head(tid) -> ReadHeadResp: Combinational head read
   - squash(tid):  Invalidate all entries, set VALID
-  - lock(tid)/unlock(): Lock/unlock FTQ for complex instructions
+  - lock(tid): Lock FTQ for complex instructions
   - invalidate(tid): Set INVALID if non-empty
   - reset_state(tid): Clear entries, unlock, set VALID
   - is_full() -> bool:  Back-pressure signal (global)
@@ -94,8 +94,10 @@ class FTQCL(Component):
           FTQ->INVALID
     - read_head(tid) -> ReadHeadResp: Combinational read from head register.
     - squash(tid): Invalidate all entries for tid, set VALID.
-    - lock(tid) / unlock(): Lock/unlock FTQ for complex instructions.
-      unlock() is a no-op per spec Section 2.6.2.
+    - lock(tid): Lock FTQ for complex instructions.
+      Per spec Section 2.6.2, FTQ is not explicitly unlocked; lock resolves
+      through popHead() failure path (popHead on locked FTQ sets INVALID,
+      then BAC calls squash() to restore VALID).
     - invalidate(tid): Set INVALID if non-empty; prevents dequeue.
     - reset_state(tid): Clear entries for tid, unlock, set VALID.
     - is_full() -> bool: Back-pressure signal (global).
@@ -167,6 +169,7 @@ class FTQCL(Component):
         s._pending_invalidate = [False] * max_threads       # per-tid flag
         s._pending_lock = [False] * max_threads             # per-tid flag
         s._pending_reset_state = [False] * max_threads      # per-tid flag
+        s._pending_clear_bpu_history = []                   # list of (bb_idx, tid) tuples
 
         # --- External interfaces ---
         def bac_to_ftq_method(req):
@@ -401,17 +404,6 @@ class FTQCL(Component):
 
         s.lock = lock
 
-        def unlock():
-            """unlock() is a no-op per spec Section 2.6.2.
-
-            The FTQ is not explicitly unlocked. The lock resolves through
-            the popHead() failure path: popHead on locked FTQ sets INVALID,
-            then BAC calls squash() to restore VALID.
-            """
-            pass
-
-        s.unlock = unlock
-
         def invalidate(tid):
             """Buffer an invalidate request for processing in @update_ff.
 
@@ -537,22 +529,14 @@ class FTQCL(Component):
         s.get_oldest_bpu_anchor = get_oldest_bpu_anchor
 
         def clear_bpu_history(bb_idx, tid):
-            """Clear BPU history fields (bpu_history_valid) of an FTQ entry.
+            """Buffer a clear_bpu_history request for processing in @update_ff.
 
             Spec reference: Section 2.7.1 squashBpuHistories clears anchors.
             Uses bb_idx field value for lookup (BPU hist_buf index).
-            Combinational (immediate) update for CL simulation.
-            For RTL conversion, this must be buffered through @update_ff.
+            The request is buffered and processed in @update_ff to maintain
+            CL state discipline (all state mutations in @update_ff).
             """
-            if s._sm.is_empty(tid):
-                return
-            curr = s._sm.head[tid]
-            while curr != StorageManager.INVALID:
-                entry = s._sm.get_by_index(curr)
-                if entry.get("bb_idx") == bb_idx and entry.get("tid") == tid:
-                    entry["bpu_history_valid"] = False
-                    return
-                curr = s._sm.next_ptr[curr]
+            s._pending_clear_bpu_history.append((bb_idx, tid))
 
         s.clear_bpu_history = clear_bpu_history
 
@@ -625,6 +609,7 @@ class FTQCL(Component):
                     s._pending_invalidate[tid] = False
                     s._pending_lock[tid] = False
                     s._pending_reset_state[tid] = False
+                s._pending_clear_bpu_history = []
             else:
                 # --- Resolve SRAM read bubble from previous cycle ---
                 # If sram_read_pending was set, read the next head entry
@@ -745,6 +730,20 @@ class FTQCL(Component):
                         s._head_reg[tid] = None
                         s._sram_read_pending[tid] = False
 
+                # --- Phase 4: Process clear_bpu_history buffer ---
+                # Walk linked list for each buffered (bb_idx, tid) pair and
+                # set bpu_history_valid=False on the matching entry.
+                for bb_idx, tid in s._pending_clear_bpu_history:
+                    if s._sm.is_empty(tid):
+                        continue
+                    curr = s._sm.head[tid]
+                    while curr != StorageManager.INVALID:
+                        entry = s._sm.get_by_index(curr)
+                        if entry.get("bb_idx") == bb_idx and entry.get("tid") == tid:
+                            entry["bpu_history_valid"] = False
+                            break
+                        curr = s._sm.next_ptr[curr]
+
                 # --- Clear pending operation valid flags ---
                 for tid in range(s._max_threads):
                     s._pending_inserts_valid[tid] = False
@@ -757,6 +756,7 @@ class FTQCL(Component):
                     s._pending_invalidate[tid] = False
                     s._pending_lock[tid] = False
                     s._pending_reset_state[tid] = False
+                s._pending_clear_bpu_history = []
 
         # Expose for test harness (mock environment calls this directly;
         # real PyMTL3 runtime invokes @update_ff automatically)

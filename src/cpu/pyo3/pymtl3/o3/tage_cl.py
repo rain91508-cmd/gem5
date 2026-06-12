@@ -375,6 +375,10 @@ class TAGECL(Component):
     # @update_ff implementations
     # ------------------------------------------------------------------
 
+    def checkpoint_count(s, tid):
+        """Return the number of checkpoint entries for thread tid."""
+        return s._chkpt.count[tid]
+
     def _do_update_hist(s, req):
         """Speculative GHR and path history update."""
         tid = req.cPred_update_hist_tid

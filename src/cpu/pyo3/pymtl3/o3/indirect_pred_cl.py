@@ -225,6 +225,10 @@ class SimpleIndirectPredictorCL(Component):
         # real PyMTL3 runtime invokes @update_ff automatically)
         s.up_ipred = up_ipred
 
+    def checkpoint_count(s, tid):
+        """Return the number of checkpoint entries for thread tid."""
+        return s._ckpt_sram.count[tid]
+
     # ------------------------------------------------------------------
     # Index / tag computation
     # ------------------------------------------------------------------

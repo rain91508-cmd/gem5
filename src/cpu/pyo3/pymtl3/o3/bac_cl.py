@@ -23,7 +23,6 @@ State Invariants:
 
 import os
 import sys
-from dataclasses import dataclass
 from enum import IntEnum
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
@@ -83,9 +82,8 @@ class BACStatus(IntEnum):
     Idle = 0
     Running = 1
     Squashing = 2
-    Blocked = 3  # Unreachable in current C++ (Section 7.8); retained for HW
-    FTQFull = 4
-    FTQLocked = 5
+    FTQFull = 3
+    FTQLocked = 4
 
 
 # ---------------------------------------------------------------------------
@@ -121,24 +119,6 @@ class SquashType(IntEnum):
     Simple = 0  # History-only rollback (trap, interrupt, non-control)
     Corrective = 1  # Direction + target correction (branch mispredict)
 
-
-# ---------------------------------------------------------------------------
-# Stall flags per thread (Section 2.9)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class StallFlags:
-    """Per-thread stall flags. Spec reference: Section 2.9 Stall Sources.
-
-    fetch and bpu are dead code in C++ (Section 7.8) but retained
-    for hardware back-pressure scenarios.
-    """
-
-    fetch: bool = False
-    bpu: bool = False
-    drain: bool = False
-    # StallFlags: Reserved for future HW back-pressure. Not yet driven by any interface. OK to remain as constant False in CL.
 
 
 class BACCL(Component):
@@ -220,19 +200,6 @@ class BACCL(Component):
         # _reg_* is only written by @update_ff (registered state).
         s._reg_bacPC = [0] * num_threads  # Per-thread PC register
         s._reg_bacStatus = [BACStatus.Idle] * num_threads  # Per-thread status
-        s._reg_stalls = [StallFlags() for _ in range(num_threads)]
-        # NOTE: _reg_stalls/_next_stalls are never modified from default
-        # StallFlags() in the current CL model. All three sub-fields (fetch,
-        # bpu, drain) remain False permanently. Retained as state for future
-        # HW back-pressure implementation (Section 2.9). If back-pressure is
-        # not needed, these can be replaced with constants.
-        s._reg_target_set = [False] * num_threads  # Multi-branch uOp target flag
-        # NOTE: target_set is written to True in updatePreDecode Case 3
-        # (multi-branch uOp) but never consumed by any logic.
-        # In RISC-V (no microcoded branches), this flag has no effect.
-        # Retained for ISA-agnostic HW compatibility — future ISAs or
-        # HW implementations may consume it in updatePC(). If no consumer
-        # is planned, this can be removed.
         # Per-thread pending bac_resteer_ack (Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
         s._reg_pending_resteer_ack = [False] * num_threads
@@ -244,8 +211,6 @@ class BACCL(Component):
         # All state mutations write to _next_*; @update_ff commits to _reg_*.
         s._next_bacPC = [0] * num_threads
         s._next_bacStatus = [BACStatus.Idle] * num_threads
-        s._next_stalls = [StallFlags() for _ in range(num_threads)]
-        s._next_target_set = [False] * num_threads
         s._next_pending_resteer_ack = [False] * num_threads
         s._next_resteer_ack_output = [False] * num_threads
 
@@ -322,12 +287,6 @@ class BACCL(Component):
             for tid in range(s._num_threads):
                 s._next_bacPC[tid] = s._reg_bacPC[tid]
                 s._next_bacStatus[tid] = s._reg_bacStatus[tid]
-                s._next_stalls[tid] = StallFlags(
-                    fetch=s._reg_stalls[tid].fetch,
-                    bpu=s._reg_stalls[tid].bpu,
-                    drain=s._reg_stalls[tid].drain,
-                )
-                s._next_target_set[tid] = s._reg_target_set[tid]
                 s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
                 s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
 
@@ -499,12 +458,6 @@ class BACCL(Component):
                 s._next_bacStatus[tid] = BACStatus.Idle
                 return s._next_bacStatus[tid] != old_status
 
-            # Priority 6: Fetch/BPU stall (dead code, Section 7.8)
-            # checkStall(tid) — retained for HW back-pressure
-            if s._check_stall(tid):
-                s._next_bacStatus[tid] = BACStatus.Blocked
-                return s._next_bacStatus[tid] != old_status
-
             # Priority 7: FTQ not ready (not Idle)
             if not s.ftq_is_ready(tid) and s._next_bacStatus[tid] != BACStatus.Idle:
                 s._next_bacStatus[tid] = BACStatus.Idle
@@ -548,11 +501,8 @@ class BACCL(Component):
                 s._next_bacStatus[tid] = BACStatus.FTQFull
                 return s._next_bacStatus[tid] != old_status
 
-            # Priority 13: FTQ ready + was Idle or Blocked -> Running
-            if s.ftq_is_ready(tid) and s._next_bacStatus[tid] in (
-                BACStatus.Idle,
-                BACStatus.Blocked,
-            ):
+            # Priority 13: FTQ ready + was Idle -> Running
+            if s.ftq_is_ready(tid) and s._next_bacStatus[tid] == BACStatus.Idle:
                 s._next_bacStatus[tid] = BACStatus.Running
                 return True
 
@@ -825,8 +775,6 @@ class BACCL(Component):
             """
             s._next_bacStatus[tid] = BACStatus.Running
             s._next_bacPC[tid] = committed_pc
-            s._next_stalls[tid] = StallFlags()
-            s._next_target_set[tid] = False
             s._next_pending_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
             s.ftq_reset_state(tid)
@@ -841,24 +789,11 @@ class BACCL(Component):
             """
             s._next_bacStatus[tid] = BACStatus.Idle
             s._next_bacPC[tid] = 0
-            s._next_stalls[tid] = StallFlags()
-            s._next_target_set[tid] = False
             s._next_pending_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
             s.ftq_reset_state(tid)
 
         s.deactivate_thread = deactivate_thread
-
-        # --- checkStall() — Section 2.9 ---
-        def _check_stall(tid):
-            """Check if BAC should stall due to Fetch or BPU back-pressure.
-
-            Spec reference: Section 2.9 Stall Sources.
-            Dead code in C++ (Section 7.8) — retained for HW.
-            """
-            return s._next_stalls[tid].fetch or s._next_stalls[tid].bpu
-
-        s._check_stall = _check_stall
 
         # --- drainComplete() — Section 2.9 ---
         def drain_complete():
@@ -1069,7 +1004,6 @@ class BACCL(Component):
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
-                s._next_target_set[tid] = True
 
             # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
             elif is_exit and not ft_entry.get("bpu_history_valid", False):
@@ -1190,10 +1124,6 @@ class BACCL(Component):
                     s._next_bacPC[tid] = 0
                     s._reg_bacStatus[tid] = BACStatus.Idle
                     s._next_bacStatus[tid] = BACStatus.Idle
-                    s._reg_stalls[tid] = StallFlags()
-                    s._next_stalls[tid] = StallFlags()
-                    s._reg_target_set[tid] = False
-                    s._next_target_set[tid] = False
                     s._reg_pending_resteer_ack[tid] = False
                     s._next_pending_resteer_ack[tid] = False
                     s._reg_resteer_ack_output[tid] = False
@@ -1205,12 +1135,6 @@ class BACCL(Component):
                 for tid in range(s._num_threads):
                     s._reg_bacPC[tid] = s._next_bacPC[tid]
                     s._reg_bacStatus[tid] = s._next_bacStatus[tid]
-                    s._reg_stalls[tid] = StallFlags(
-                        fetch=s._next_stalls[tid].fetch,
-                        bpu=s._next_stalls[tid].bpu,
-                        drain=s._next_stalls[tid].drain,
-                    )
-                    s._reg_target_set[tid] = s._next_target_set[tid]
                     s._reg_pending_resteer_ack[tid] = s._next_pending_resteer_ack[tid]
                     s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
 

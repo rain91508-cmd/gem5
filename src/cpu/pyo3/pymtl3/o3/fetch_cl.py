@@ -126,18 +126,13 @@ class FetchCL(Component):
         cache_blk_size=64,
         inst_size=P.InstSizeBytes,
         decode_width=P.MaxWidth,
-        max_ft_per_cycle=2,
-        max_taken_pred_per_cycle=2,
     ):
         s._fetch_width = fetch_width
         s._max_threads = max_threads
         s._fetch_queue_size = fetch_queue_size
-        s._fetch_buffer_size = fetch_buffer_size
         s._cache_blk_size = cache_blk_size
         s._inst_size = inst_size
         s._decode_width = decode_width
-        s._max_ft_per_cycle = max_ft_per_cycle  # RESERVED for future fetch-width gating; not yet implemented
-        s._max_taken_pred_per_cycle = max_taken_pred_per_cycle  # RESERVED for future fetch-width gating; not yet implemented
 
         # --- Instantiate sub-components ---
         # PerThreadFetchCL: per-thread fetch state machines (Section 2.8)
@@ -702,8 +697,6 @@ class FetchCL(Component):
                     if s._ftq_head[tid] is not None
                     else False
                 ),
-                # I-cache retry signal (Section 2.2 step 5)
-                pt_icache_retry=False,
             )
             return req
 

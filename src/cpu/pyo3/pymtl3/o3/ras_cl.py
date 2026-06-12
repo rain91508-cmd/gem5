@@ -86,6 +86,10 @@ class RASCL(Component):
         s.squash_req = CalleeIfcCL(method=s._do_squash, Type=RASSquashReq)
         s.commit_req = CalleeIfcCL(method=s._do_commit, Type=RASCommitReq)
 
+    def checkpoint_count(s, tid):
+        """Return the number of checkpoint entries for thread tid."""
+        return s.ckpt_sram.count[tid]
+
     # ------------------------------------------------------------------
     # Push (combinational — @update_once semantics)
     # ------------------------------------------------------------------

@@ -81,7 +81,6 @@ class PerThreadFetchCL(Component):
         s._tid = tid
         s._fetch_width = fetch_width
         s._fetch_queue_size = fetch_queue_size
-        s._fetch_buffer_size = fetch_buffer_size
         s._cache_blk_size = cache_blk_size
         s._inst_size = inst_size
         s._num_insts = fetch_buffer_size // inst_size
@@ -224,13 +223,6 @@ class PerThreadFetchCL(Component):
         # Phase 1: Process backward bus signals
         # Spec reference: Section 2.11 Squash Handling
         status_changed = s._check_signals_and_update(tick_req)
-
-        # Check for I-cache retry (Section 2.2 step 5)
-        if (
-            tick_req.pt_icache_retry
-            and s._status == FetchStatus.IcacheWaitRetry
-        ):
-            s.process_icache_retry()
 
         # Phase 2: Fetch if in appropriate state
         # Spec reference: Section 2.4 Fetch Loop, Section 2.8
@@ -678,22 +670,6 @@ class PerThreadFetchCL(Component):
         if icache_resp.icache_resp_retry:
             s._cache_blocked = True
             s._next_cache_blocked = True
-
-    # ==================================================================
-    # I-cache retry handling --- Section 2.12
-    # ==================================================================
-
-    def process_icache_retry(s):
-        """Handle I-cache retry signal.
-
-        Spec reference: Section 2.2 step 5.
-        Called when the I-cache signals a retry (recvReqRetry).
-        """
-        if s._status != FetchStatus.IcacheWaitRetry:
-            return
-        s._cache_blocked = False
-        s._next_cache_blocked = False
-        s._next_status = FetchStatus.IcacheWaitResponse
 
     def _pipeline_icache_accesses(s):
         """Issue next I-cache request if buffer boundary crossed.

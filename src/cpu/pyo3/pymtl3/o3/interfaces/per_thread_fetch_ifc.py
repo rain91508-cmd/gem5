@@ -50,8 +50,6 @@ class PerThreadFetchTickReq:
     pt_ftq_start_pc: int = 0
     pt_ftq_end_pc: int = 0
     pt_ftq_predicted_taken: bool = False
-    # I-cache retry signal (Section 2.2 step 5)
-    pt_icache_retry: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -79,7 +77,6 @@ class PerThreadFetchTickReq:
             "pt_ftq_start_pc": _u64(self.pt_ftq_start_pc),
             "pt_ftq_end_pc": _u64(self.pt_ftq_end_pc),
             "pt_ftq_predicted_taken": bool(self.pt_ftq_predicted_taken),
-            "pt_icache_retry": bool(self.pt_icache_retry),
         }
 
     @classmethod
@@ -111,7 +108,6 @@ class PerThreadFetchTickReq:
             pt_ftq_start_pc=d.get("pt_ftq_start_pc", 0),
             pt_ftq_end_pc=d.get("pt_ftq_end_pc", 0),
             pt_ftq_predicted_taken=d.get("pt_ftq_predicted_taken", False),
-            pt_icache_retry=d.get("pt_icache_retry", False),
         )
 
 

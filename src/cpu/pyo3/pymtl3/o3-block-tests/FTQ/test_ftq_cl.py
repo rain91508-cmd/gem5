@@ -855,8 +855,8 @@ class TestInvalidateOperations:
 # =====================================================================
 
 
-class TestLockUnlockOperations:
-    """Group 7: FTQ lock/unlock operations."""
+class TestLockOperations:
+    """Group 7: FTQ lock operations."""
 
     def test_lock_sets_locked(self):
         """Lock sets FTQ status to LOCKED."""
@@ -886,34 +886,6 @@ class TestLockUnlockOperations:
         ftq.lock(0)
         tick_ftq(ftq)
         assert ftq.is_ready(0) is True
-
-    def test_unlock_is_noop(self):
-        """unlock() is a no-op per spec Section 2.6.2.
-
-        The FTQ is not explicitly unlocked. The lock resolves through
-        the popHead() failure path: popHead on locked FTQ sets INVALID,
-        then BAC calls squash() to restore VALID.
-        Spec reference: Section 2.6.2.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        tick_ftq(ftq)
-        ftq.lock(0)
-        tick_ftq(ftq)
-        assert ftq.is_locked(0) is True
-
-        # unlock is a no-op per spec
-        ftq.unlock()
-        # Status should remain LOCKED (unlock does nothing)
-        assert ftq.is_locked(0) is True
-        assert ftq.get_status(0) == FTQCL.LOCKED
-
-    def test_unlock_not_locked_noop(self):
-        """Unlock when not locked is a no-op."""
-        ftq = make_ftq()
-        ftq.unlock()
-        assert ftq.get_status(0) == FTQCL.VALID
-        assert ftq.is_locked(0) is False
 
     def test_lock_pop_head_failure(self):
         """pop_head when LOCKED fails with fail_reason=1."""

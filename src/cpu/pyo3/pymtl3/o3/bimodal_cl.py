@@ -223,6 +223,10 @@ class BimodalCL(Component):
     # @update_ff implementations
     # ------------------------------------------------------------------
 
+    def checkpoint_count(s, tid):
+        """Return the number of checkpoint entries for thread tid."""
+        return s._chkpt.count[tid]
+
     def _do_train(s, req):
         """Train counter table and consume checkpoint.
 

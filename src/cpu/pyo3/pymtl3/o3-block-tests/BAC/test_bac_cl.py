@@ -45,9 +45,6 @@ class TestBACConstruction:
         bac = make_bac()
         assert bac.get_status(0) == BACStatus.Idle
         assert bac.get_pc(0) == 0
-        assert bac._next_stalls[0].fetch is False
-        assert bac._next_stalls[0].drain is False
-        assert bac._next_stalls[0].bpu is False
 
     def test_bac_reset_state(self):
         """After reset: all threads Idle, PCs zeroed."""
@@ -446,16 +443,10 @@ class TestClearStates:
         bac = make_bac()
         bac.set_status(0, BACStatus.FTQLocked)
         bac.set_pc(0, 0x1000)
-        bac._next_stalls[0].fetch = True
-        bac._next_stalls[0].drain = True
-        bac._next_target_set[0] = True
 
         bac.clear_states(0, committed_pc=0x5000)
         assert bac.get_status(0) == BACStatus.Running
         assert bac.get_pc(0) == 0x5000
-        assert bac._next_stalls[0].fetch is False
-        assert bac._next_stalls[0].drain is False
-        assert bac._next_target_set[0] is False
 
     def test_deactivate_thread(self):
         """deactivateThread clears state, sets Idle, flushes FTQ."""

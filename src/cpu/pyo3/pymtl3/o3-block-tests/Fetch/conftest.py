@@ -190,8 +190,6 @@ def make_fetch(**kwargs):
         "cache_blk_size": 64,
         "inst_size": 4,
         "decode_width": 8,
-        "max_ft_per_cycle": 2,
-        "max_taken_pred_per_cycle": 2,
     }
     defaults.update(kwargs)
     fetch = FetchCL(**defaults)

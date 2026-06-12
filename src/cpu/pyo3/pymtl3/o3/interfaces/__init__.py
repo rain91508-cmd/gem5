@@ -7,10 +7,6 @@ from .bpu_btb_ifc import (
     BTBLookupResp,
     BTBUpdateReq,
 )
-from .bpu_btb_lookup_ifc import (
-    BPUBTBLookupReq,
-    BPUBTBLookupResp,
-)
 from .bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,

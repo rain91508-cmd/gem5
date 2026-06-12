@@ -567,18 +567,18 @@ class BPredUnitCL(Component):
 
         # Check cpred checkpoint SRAM (per-thread)
         for tid in range(s.num_threads):
-            if not s.cpred._chkpt.is_empty(tid):
+            if s.cpred.checkpoint_count(tid) > 0:
                 return False
 
         # Check RAS checkpoint SRAM (per-thread)
         for tid in range(s.num_threads):
-            if not s.ras.ckpt_sram.is_empty(tid):
+            if s.ras.checkpoint_count(tid) > 0:
                 return False
 
         # Check ipred checkpoint SRAM (if exists, per-thread)
         if s.ipred is not None:
             for tid in range(s.num_threads):
-                if not s.ipred._ckpt_sram.is_empty(tid):
+                if s.ipred.checkpoint_count(tid) > 0:
                     return False
 
         return True

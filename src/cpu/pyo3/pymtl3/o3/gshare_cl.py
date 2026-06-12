@@ -229,6 +229,10 @@ class GshareCL(Component):
     # @update_ff implementations
     # ------------------------------------------------------------------
 
+    def checkpoint_count(s, tid):
+        """Return the number of checkpoint entries for thread tid."""
+        return s._chkpt.count[tid]
+
     def _do_update_hist(s, req):
         """Speculative GHR update: ghr = (ghr << 1) | taken, masked to width."""
         # Note: pc, uncond, target, idx unused by gshare; only tid and taken needed for GHR update
