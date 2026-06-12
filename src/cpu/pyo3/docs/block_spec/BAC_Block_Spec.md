@@ -43,7 +43,7 @@ and Fetch) to redirect the frontend and recover branch predictor state.
    squash: revert speculative BPU histories in the FTQ, flush the FTQ, redirect
    `bacPC` to the corrected address.
 5. **BPU training** — Forward resolved branch outcomes (from Commit's
-   `doneSeqNum`) to the BPredUnit for predictor state updates.
+   `bb_idx`, carried from the ROB entry) to the BPredUnit for predictor state updates.
 6. **FTQ back-pressure management** — Monitor FTQ full/locked status and gate
    prediction output accordingly, transitioning between `Running`, `FTQFull`,
    and `FTQLocked` states.
@@ -191,14 +191,14 @@ for each active thread tid:
 > ordering. The function checks:
 >
 > 1. **Commit squash** (`fromCommit->commitInfo[tid].squash`): If
->    mispredict on control instruction, calls `bpu->squash(doneSeqNum, pc,
->    branchTaken, tid, true)` (corrective). Otherwise calls
->    `bpu->squash(doneSeqNum, tid)` (simple). Returns `true`.
-> 2. **Commit doneSeqNum** (no squash): Calls `bpu->update(doneSeqNum, tid)`
+>    mispredict on control instruction, calls `bpu->squash(bb_idx,
+>    actually_taken, target, tid, true)` (corrective). Otherwise calls
+>    `bpu->squash(bb_idx, tid)` (simple). Returns `true`.
+> 2. **Commit doneSeqNum** (no squash): Calls `bpu->update(bb_idx, tid)`
 >    for training. Does **not** return early — falls through to decode check.
 > 3. **Decode squash** (`fromDecode->decodeInfo[tid].squash`): If
->    `branchMispredict`, calls `bpu->squash(doneSeqNum, nextPC, branchTaken,
->    tid, false)` (corrective). Otherwise calls `bpu->squash(doneSeqNum, tid)`
+>    `branchMispredict`, calls `bpu->squash(bb_idx, actually_taken, target,
+>    tid, false)` (corrective). Otherwise calls `bpu->squash(bb_idx, tid)`
 >    (simple). Returns `true`.
 > 4. **Fetch squash** (`fromFetch->fetchInfo[tid].squash`): No `bpu->squash()`
 >    call — Fetch-initiated redirects are not mispredicts. Returns `true`.
@@ -246,9 +246,9 @@ evaluated in strict priority order:
 
 | Priority | Condition | New Status | Action |
 |----------|-----------|------------|--------|
-| 1 | Commit squash (`bc_commit_squash`) | `Squashing` | `squashBpuHistories(tid)` + `squash(corrected_pc, tid)`. If mispredicting control instruction: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, pc, taken, tid, true)` with direction and target correction. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)` (history-only rollback). |
-| 2 | Commit `doneSeqNum` (no squash) | (no change) | **Update (training):** `bpu->update(doneSeqNum, tid)` — train BPU with resolved branch. **Non-exclusive:** does not return early; falls through to lower-priority checks. |
-| 3 | Decode squash (`bc_decode_squash_to_fetch`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. If `branchMispredict`: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(doneSeqNum, next_pc, taken, tid, false)`. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(doneSeqNum, tid)`. |
+| 1 | Commit squash (`bc_commit_squash`) | `Squashing` | `squashBpuHistories(tid)` + `squash(corrected_pc, tid)`. If mispredicting control instruction: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(bb_idx, actually_taken, target, tid, true)` with direction and target correction. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(bb_idx, tid)` (history-only rollback). The `bb_idx` is carried from the ROB entry via the commit/squash signal (see Section 3.3.1). |
+| 2 | Commit `doneSeqNum` (no squash) | (no change) | **Update (training):** `bpu->update(bb_idx, tid)` — train BPU with resolved branch. The `bb_idx` is carried from the ROB entry via the commit signal. Commit walks from `hist_buf.head[tid]` via linked list using `release_head(tid)` (see Frontend spec Section 3.4). **Non-exclusive:** does not return early; falls through to lower-priority checks. |
+| 3 | Decode squash (`bc_decode_squash_to_fetch`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. If `branchMispredict`: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(bb_idx, actually_taken, target, tid, false)`. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(bb_idx, tid)`. |
 | 4 | Fetch squash (`bc_fetch_squash`, `bacStatus[tid] != Squashing`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The BPU hist_buf is NOT modified; only FTQ-anchored speculative histories are rolled back via `squashBpuHistories()`. This is a behavioral difference from Commit/Decode squashes (priorities 1 and 3), which **do** call `bpu->squash()`. Hardware implementers should note that Fetch squash only reverts FTQ-anchored speculative histories, not the BPU's hist_buf. The `!= Squashing` guard (`bac.cc:362`) prevents a second Fetch squash from being processed while BAC is already in the one-cycle `Squashing` transient, handling the stale-target window of the time buffer. See Section 2.7.3 for full details. |
 | 5 | Drain stall (`stalls[tid].drain`) | `Idle` | `squashBpuHistories(tid)` + `ftq->squash(tid)`. |
 | 6 | Fetch/BPU stall (`checkStall(tid)`) | `Blocked` | BAC pauses fetch target generation. **Unreachable in current C++** — `stalls[tid].fetch` and `stalls[tid].bpu` are never set to `true` (see Section 7.8). Retained for hardware back-pressure scenarios. |
@@ -263,11 +263,11 @@ evaluated in strict priority order:
 > **Note on priority exclusivity:** Priorities 1 (commit squash), 3 (decode
 > squash), and 4 (fetch squash) are **exclusive** — each calls `squash()` and
 > returns immediately from `checkAndUpdateBPUSignals()`, preventing lower
-> priorities from firing. Priority 2 (commit `doneSeqNum`) is **non-exclusive**
+> priorities from firing. Priority 2 (commit `bb_idx` update) is **non-exclusive**
 > — it calls `bpu->update()` but does **not** return early. This means in a
-> single cycle, a commit `doneSeqNum` training update can co-occur with a
+> single cycle, a commit `bb_idx` training update can co-occur with a
 > decode squash (priority 3) or fetch squash (priority 4). This is safe: the
-> `doneSeqNum` training updates committed predictor state, while the squash
+> `bb_idx` training updates committed predictor state, while the squash
 > reverts speculative state — they target different parts of the BPU.
 >
 > **Hardware ordering constraint:** When priority 2 co-occurs with a squash,
@@ -277,11 +277,10 @@ evaluated in strict priority order:
 > point. In gem5, this ordering is guaranteed naturally: `bpu->update()` looks
 > up by `seqNum` and the squash trims only entries with `seqNum > squash_seqNum`;
 > the trained entry's `seqNum` is the commit `doneSeqNum`, which is always older
-> than the squash point. In hardware, the BPU must ensure the update is
-> committed to the predictor tables before the squash's speculative rollback
-> is applied — either by processing `bpu_update_*` in an earlier pipeline
-> stage than `bpu_squash_*`, or by using the `seqNum` ordering invariant to
-> guarantee the update entry is not affected by the squash.
+> than the squash point. **In the new scheme**, `bb_idx` replaces seqnum: the
+> update entry at `bb_idx` is always older (closer to the linked-list head)
+> than the squash point, guaranteeing it is not affected by the `squash_to()`
+> operation.
 
 > **Non-control mispredict handling:** When Commit signals a squash with
 > `mispredictInst != nullptr` but `mispredictInst->isControl() == false`
@@ -318,24 +317,6 @@ evaluated in strict priority order:
 > arrive simultaneously (drain occurs after the ROB empties; traps occur while
 > the ROB has entries), but the priority ordering handles the corner case
 > correctly.
-
-> **Unified Squash Type Taxonomy:** All squash events in the BAC are classified
-> into the following six types, as defined in the Frontend spec:
->
-> | # | Type | Trigger | FTQ Action | BPU Action | Corrective? |
-> |---|------|---------|------------|------------|-------------|
-> | 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `bpu.squash(bb_idx)` | Yes |
-> | 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `bpu.squash(bb_idx)` | Yes |
-> | 3 | Fetch resteer | Fetch | `squashBpuHistories` + `ftq.squash` | None | No |
-> | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
-> | 5 | PreDecode type mismatch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
-> | 6 | PreDecode multi-branch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
->
-> Types 1–4 go through the `checkSignalsAndUpdate()` priority chain (priorities
-> 1, 3, 4, and 5 respectively). Types 5–6 are handled through
-> `updatePreDecode()` which calls `squashBpuHistories()` + `ftq->lock()`
-> directly. When both paths are active in the same cycle, the
-> `checkSignalsAndUpdate()` path takes priority.
 
 ### 2.3 Fetch Target Generation (`generateFetchTargets`)
 
@@ -562,20 +543,6 @@ fetch target (`ft->bb_idx`). The hist_buf entry is allocated at the same
 thread's hist_buf list. No separate insertion step is needed — the entry is
 already in program order within the linked list.
 
-> **StorageManager Operations Reference:** The linked-list `StorageManager` is
-> the underlying data structure for FTQ, hist_buf, and all BPU checkpoint
-> SRAMs. The following seven operations are defined in the Frontend spec:
->
-> | Operation | Description |
-> |-----------|-------------|
-> | `alloc(tid) → index` | Allocate new entry at tail |
-> | `insert_after(tid, new_idx, pred_idx)` | Insert new entry after predecessor |
-> | `get_oldest(tid) → payload` | Read head entry (O(1)) |
-> | `get_by_index(idx) → payload` | Direct indexed read (O(1)) |
-> | `release_head(tid)` | Release oldest entry (commit side) |
-> | `squash_to(tid, bb_idx)` | Bulk squash entries younger than `bb_idx` |
-> | `reset(tid)` | Full reset of all entries for a thread |
-
 > **Branch type input:** The BPU `predict()` method requires a `StaticInstPtr`
 > to determine branch type (call, return, conditional, unconditional). In
 > decoupled mode, this is obtained from the BTB via `BTBGetInst()`. When
@@ -630,10 +597,10 @@ whose timing classification differs:
 
 | BPU Operation | gem5 Method | Timing Classification | Notes |
 |---------------|-------------|-----------------------|-------|
-| History squash | `squashBpuHistories()` / `squash_to()` | **Registered** (non-critical) | Called during branch type mismatch ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815)) and multi-branch microcoded paths ([bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840)). Bulk rollback via `squash_to(oldest_anchor)` across all 4 BPU SRAMs — multi-cycle OK. |
+| History squash | `bpu->squashHistory()` | **Registered** (non-critical) | Called during branch type mismatch ([bac.cc:815](file:///home/cp/gem5/src/cpu/o3/bac.cc#L815)) and multi-branch microcoded paths ([bac.cc:840](file:///home/cp/gem5/src/cpu/o3/bac.cc#L840)). Rolls back speculative history — multi-cycle OK. |
 | Fresh prediction | `bpu->predict()` | **Registered** (non-critical) | Called in multi-branch microcoded path ([bac.cc:849](file:///home/cp/gem5/src/cpu/o3/bac.cc#L849)) and BTB-miss branch path (Case 4). **Must be registered in hardware** — the FTQ is already locked when the multi-branch path is taken (line 846), so BAC is halted in `FTQLocked` state and cannot generate new fetch targets. The prediction result is consumed only after the FTQ is unlocked via `bacResteer()`/`clearStates()`, which occurs at least one cycle later. This means the prediction can be pipelined without stalling Fetch. In gem5 C++, the call is synchronous within `updatePreDecode()`, but hardware should register this operation to avoid adding the full BPU prediction latency to the Fetch stage's combinational critical path. |
 
-In hardware, both operations (`squashBpuHistories` / `squash_to`, `predict`) can be
+In hardware, all three operations (`squashHistory`, `predict`) can be
 registered and pipelined — none need to complete within the same Fetch cycle.
 The `predict()` call in both the multi-branch and BTB-miss paths is
 particularly important to register: since the FTQ is locked and BAC is halted,
@@ -660,7 +627,8 @@ the FTQ is unlocked.
 > (`bpu->squash()` with `actuallyTaken` correction), which reverts the
 > speculative state and corrects the predictor. If the branch is indeed
 > not-taken (the prediction was correct), the entry is committed normally
-> via `bpu->update()` when the branch's `doneSeqNum` is broadcast by Commit.
+> via `bpu->update()` when the branch's `bb_idx` is reached at the head of
+> the commit linked list (or via `doneSeqNum` in gem5 C++).
 > The `takenOnlyHistory=true` mode ensures that not-taken predictions do not
 > modify the global history register, so incorrect predictions do not corrupt
 > the direction predictor's indexing state.
@@ -789,7 +757,7 @@ This must be called **before** flushing the FTQ to ensure predictor history
 is reverted before the FTQ entries are cleared.
 
 > **Cross-reference to BPU spec:** BAC's `squashBpuHistories()` orchestrates
-> the bulk `squash_to()` across the four BPU storage structures (hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint). The FTQ is handled separately by `ftq->squash()`. The BPU spec
+> the bulk `squash_to()` across all five storage structures. The BPU spec
 > defines the internal behavior of `squash_to()` for each sub-predictor
 > (restoring state from the checkpoint at `oldest_anchor`). The BAC spec
 > defines the iteration order (finding `oldest_anchor` from the FTQ) and the
@@ -811,10 +779,9 @@ is reverted before the FTQ entries are cleared.
 > maintains a "committed tail" pointer that tracks the boundary between
 > committed and speculative checkpoints. The protocol is:
 > - **Advanced on `bpu->update()` (commit):** When a branch is committed,
->   the BPU resolves `doneSeqNum` (from `bpu_update_done_seqnum`) to its
->   corresponding `bb_idx` via internal lookup (seqNum-indexed SRAM or
->   linked-list walk). The committed tail pointer advances to that `bb_idx`,
->   effectively marking all entries up to that point as committed.
+>   the committed tail pointer advances to the checkpoint entry with
+>   `bb_idx == bpu_update_bb_idx`, effectively marking all entries up to
+>   that point as committed.
 > - **Reset on bulk squash:** On squash, the BPU's speculative tail pointer
 >   is reset to the committed tail pointer value, discarding all speculative
 >   entries younger than the committed tail in a single operation.
@@ -859,7 +826,7 @@ When a **Commit or Decode squash signal** arrives, BAC follows this sequence:
 
 ```
 1. squashBpuHistories(tid)     — Bulk squash all speculative BPU histories
-                                  via squash_to(oldest_anchor) across all 4 BPU SRAMs
+                                  via squash_to(oldest_anchor) across all 5 SRAMs
 2. squash(corrected_pc, tid)   — Flush FTQ, redirect bacPC, set status=Squashing
 3. bpu->squash(...)            — Revert BPU hist_buf entries
                                   — Simple squash: bpu->squash(bb_idx, tid)
@@ -1047,11 +1014,11 @@ Only the `bpu->squash()` / `bpu->update()` calls have effect.
 
 | Priority | Condition | BPU Action | Return |
 |----------|-----------|------------|--------|
-| 1 | Commit squash + mispredict on control | `bpu->squash(doneSeqNum, pc, branchTaken, tid, true)` (corrective) | `true` |
-| 1 | Commit squash, non-control or trap | `bpu->squash(doneSeqNum, tid)` (simple) | `true` |
-| 2 | Commit `doneSeqNum` (no squash) | `bpu->update(doneSeqNum, tid)` (training) | Does **not** return — falls through |
-| 3 | Decode squash + `branchMispredict` | `bpu->squash(doneSeqNum, nextPC, branchTaken, tid, false)` (corrective) | `true` |
-| 3 | Decode squash, no mispredict | `bpu->squash(doneSeqNum, tid)` (simple) | `true` |
+| 1 | Commit squash + mispredict on control | `bpu->squash(bb_idx, actually_taken, target, tid, true)` (corrective) | `true` |
+| 1 | Commit squash, non-control or trap | `bpu->squash(bb_idx, tid)` (simple) | `true` |
+| 2 | Commit `doneSeqNum` (no squash) | `bpu->update(bb_idx, tid)` (training) | Does **not** return — falls through |
+| 3 | Decode squash + `branchMispredict` | `bpu->squash(bb_idx, actually_taken, target, tid, false)` (corrective) | `true` |
+| 3 | Decode squash, no mispredict | `bpu->squash(bb_idx, tid)` (simple) | `true` |
 | 4 | Fetch squash | No `bpu->squash()` call | `true` |
 | — | No squash | — | `false` |
 
@@ -1184,18 +1151,8 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 | `bc_commit_squash[MaxThreads]` | MaxThreads | Commit → BAC | `CommitComm.squash` | Triggers FTQ squash + BPU history revert + PC redirect. Highest-priority check. |
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit → BAC | `CommitComm.pc` | Corrected PC after mispredict/trap. Used as redirect target in `squash()`. |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit → BAC | `CommitComm.mispredictInst` | Non-null indicates branch mispredict. BAC calls corrective squash (`bpu_squash_type=Corrective`) with full target info. Null = trap/interrupt squash (simple squash, `bpu_squash_type=Simple`). |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → BAC | `CommitComm.doneSeqNum` | Latest retired/squashed seqNum. On squash: used as squash point for `bpu->squash()`. On normal commit: used for `bpu->update()` training. |
-
-> **HW Design Note — seqnum-to-bb_idx translation on the backward bus:**
-> The backward bus carries `bc_done_seqnum` from Commit/Decode, but BPU
-> operations (`bpu->squash()`, `bpu->update()`) now use `bb_idx` as the
-> universal checkpoint index. BAC must translate `bc_done_seqnum` to `bb_idx`
-> for these operations. The translation is done via the ROB entry, which stores
-> both `seqnum` and `bb_idx` — BAC looks up the ROB entry by `seqnum` and
-> reads out the corresponding `bb_idx`. Under the new scheme, the backward bus
-> should ideally carry `bb_idx` directly (stored in the ROB entry alongside
-> `seqnum`), eliminating the need for this translation step. This is the
-> recommended direction for hardware implementations.
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit → BAC | `CommitComm.doneSeqNum` | Latest retired/squashed seqNum. On squash: identifies the squash point. On normal commit: identifies the committed branch. **Legacy (gem5 C++):** used for seqnum-based `bpu->squash()` and `bpu->update()` lookups. **New scheme (hardware):** superseded by `bc_done_bb_idx` for BPU operations; retained for non-BPU pipeline coordination. |
+| `bc_done_bb_idx[MaxThreads]` | BasicBlockIdxWidth | Commit → BAC | ROB entry `bb_idx` field | **New scheme signal.** Universal checkpoint index carried from FTQ entry → ROB entry → commit/squash signal. On squash: used as `bb_idx` parameter for `bpu->squash()` (direct SRAM access, no seqnum comparison). On normal commit: used as `bb_idx` parameter for `bpu->update()` (direct SRAM access). Eliminates seqnum-based lookup in the BPU. See Frontend spec Section 3.1 for the `bb_idx` lifecycle. |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit → BAC | `CommitComm.branchTaken` | Actual branch direction (only valid with branch mispredict squash). Used for corrective squash's `actuallyTaken` parameter. |
 | `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit → BAC | `CommitComm.squashInst` | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations), to `squashAfterInst` for squashAfter squashes, and to `NULL` for trap/TC squashes. BAC does not directly use this field — the squash is handled via `bc_commit_squash` + `bc_commit_pc`. |
 
@@ -1234,7 +1191,8 @@ delays `fetchToBacDelay`, `decodeToFetchDelay`, `commitToFetchDelay`).
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode → BAC | `DecodeComm.nextPC` | Corrected PC from decode-detected mispredict. Used as redirect target. |
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode → BAC | `DecodeComm.branchMispredict` | If set, BAC calls corrective squash (`bpu_squash_type=Corrective`) with direction correction. If not set, BAC calls simple squash (`bpu_squash_type=Simple`, history-only rollback). |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode → BAC | `DecodeComm.branchTaken` | Actual branch direction (only meaningful when `branchMispredict` is set). |
-| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode → BAC | `DecodeComm.doneSeqNum` | Sequence number of decode-squashed instruction. Used as squash point for `bpu->squash()`. |
+| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode → BAC | `DecodeComm.doneSeqNum` | Sequence number of decode-squashed instruction. **Legacy (gem5 C++):** used as squash point for seqnum-based `bpu->squash()`. **New scheme (hardware):** superseded by `bc_decode_done_bb_idx_to_fetch` for BPU operations. |
+| `bc_decode_done_bb_idx_to_fetch[MaxThreads]` | BasicBlockIdxWidth | Decode → BAC | ROB/IQ entry `bb_idx` field | **New scheme signal.** Universal checkpoint index for decode-squashed instruction. Used as `bb_idx` parameter for `bpu->squash()` (direct SRAM access, no seqnum comparison). |
 
 > **Note:** `bc_decode_squash_inst_to_fetch` carries the full squash-causing
 > instruction from Decode. BAC does **not** read this signal directly — it is
@@ -1276,7 +1234,8 @@ direction predictor, RAS, and history register management.
   fetch address and must complete within one cycle (or be pipelined with
   the FTQ absorbing the latency).
 - **Non-critical path (update/squash):** `bpu_update_*`, `bpu_squash_*`,
-  `bpu_squash_history_*` signals are training/recovery operations. They can be registered
+  `bpu_squash_history_*`, `bpu_insert_history_*`, and `bpu_placeholder_*`
+  signals are training/recovery operations. They can be registered
   (multi-cycle) without affecting performance.
 
 **Signal timing classification summary:**
@@ -1391,14 +1350,15 @@ occupancy and reducing the chance of FTQ underflow at Fetch.
 
 The update interface trains the BPU with resolved branch outcomes. In gem5,
 `bpu->update(doneSeqNum, tid)` looks up the hist_buf entry by
-sequence number and commits it. In hardware, the full hist_buf
-fields must be provided explicitly to avoid a content-addressable lookup
-by sequence number.
+sequence number and commits it. In the new hardware scheme, the `bb_idx`
+(universal checkpoint index) replaces seqnum for direct SRAM access, and
+commit walks from `hist_buf.head[tid]` via the linked list using
+`release_head(tid)` (see Frontend spec Section 3.4).
 
 | Signal | Width | Direction | Description | hist_buf Field |
 |--------|-------|-----------|-------------|----------------------|
-| `bpu_update_valid` | 1 | BAC → BPU | Update predictor with resolved branch | `bpu->update(doneSeqNum, tid)` triggers `commitBranch()` |
-| `bpu_update_done_seqnum` | SeqNumWidth | BAC → BPU | Sequence number up to which all branches are committed | `seqNum` |
+| `bpu_update_valid` | 1 | BAC → BPU | Update predictor with resolved branch | `bpu->update(bb_idx, tid)` triggers `commitBranch()` |
+| `bpu_update_seqnum` | SeqNumWidth | BAC → BPU | Sequence number of resolved branch (**legacy — gem5 C++ only**; new scheme uses `bpu_update_bb_idx` of width `BasicBlockIdxWidth`) | `seqNum` |
 | `bpu_update_tid` | ThreadIdWidth | BAC → BPU | Thread ID | `tid` |
 | `bpu_update_pc` | AddrWidth | BAC → BPU | PC of the branch | `pc` |
 | `bpu_update_actually_taken` | 1 | BAC → BPU | Actual branch direction (resolved) | `actuallyTaken` |
@@ -1422,109 +1382,139 @@ by sequence number.
 > storage structure (Section 3.4.2.1) to avoid implementing dead functionality
 > in hardware.
 
-> **Note on seqNum matching:** In gem5, `update(doneSeqNum, tid)` iterates
+> **Note on seqNum matching (gem5 C++ behavior):** In gem5, `update(doneSeqNum, tid)` iterates
 > `predHist` from the back, committing all entries with
 > `seqNum <= doneSeqNum`. This assumes sequence numbers are monotonically
-> assigned and that the history queue is ordered by seqNum. A hardware
-> implementation using explicit signals (rather than seqNum-based lookup)
-> must ensure the same ordering invariant, or use a FIFO-based commit
-> pointer.
+> assigned and that the history queue is ordered by seqNum. **In the new
+> hardware scheme**, seqnum comparison is eliminated: commit walks from
+> `hist_buf.head[tid]` via the linked list using `release_head(tid)`, and
+> the `bb_idx` provides direct SRAM access to the hist_buf entry and
+> checkpoint SRAMs. No seqnum comparison is needed.
 
-> **Mandatory hardware interface — Option A (seqNum-indexed SRAM):**
-> The BPU maintains a seqNum-indexed checkpoint SRAM (storing all hist_buf
+> **Mandatory hardware interface — Option A (bb_idx-indexed SRAM, new scheme):**
+> The BPU maintains a `bb_idx`-indexed checkpoint SRAM (storing all hist_buf
 > fields internally). The update interface simplifies to just 3 signals:
 >
 > | Signal | Width | Direction | Description |
 > |--------|-------|-----------|-------------|
 > | `bpu_update_valid` | 1 | BAC → BPU | Update predictor with resolved branch |
-> | `bpu_update_done_seqnum` | SeqNumWidth | BAC → BPU | Sequence number up to which all branches are committed |
+> | `bpu_update_bb_idx` | BasicBlockIdxWidth | BAC → BPU | Universal checkpoint index for direct SRAM access |
 > | `bpu_update_tid` | ThreadIdWidth | BAC → BPU | Thread ID |
 >
-> The BPU internally looks up the matching entry in its checkpoint SRAM by
-> `seqNum` and reads all hist_buf fields from SRAM. This eliminates
+> The BPU internally accesses the hist_buf entry at `bb_idx` in its checkpoint
+> SRAM and reads all fields directly. The `pc`, `actuallyTaken`, and `target`
+> are read from the ROB entry (also indexed by `bb_idx`). This eliminates
 > the need for BAC to drive 16 explicit signals and avoids duplicating metadata
 > storage in the FTQ. **Option A is the mandatory default** for hardware
 > implementations because it significantly reduces inter-block signal count
 > and simplifies the FTQ metadata storage requirement.
->>
-> **Option A commit semantics:** The BPU internally commits all checkpoint
-> entries with `SeqNum <= bpu_update_done_seqnum` by walking the checkpoint FIFO
-> from back to front, matching gem5's `update()` behavior which iterates
-> `predHist` and commits all entries with `seqNum <= doneSeqNum`. This means
-> a single `bpu_update_valid` assertion may commit multiple entries (not just
-> one). The BPU's checkpoint SRAM must support this multi-entry commit, either
-> by advancing the committed tail pointer to the entry with `seqNum ==
-> bpu_update_done_seqnum` (discarding all younger entries), or by iterating
-> internally.
 >
+> **Option A commit semantics (new scheme):** Commit walks from
+> `hist_buf.head[tid]` via the linked list, processing up to `commitWidth`
+> entries per cycle. For each entry, the BPU reads `pc`, `actuallyTaken`,
+> and `target` from the ROB via `bb_idx`, trains the sub-predictors, and
+> calls `release_head(tid)` to advance the head pointer. This replaces
+> gem5's seqnum-based iteration with a direct linked-list walk. Multiple
+> entries may be committed in a single cycle (up to `commitWidth`), each
+> accessed by its `bb_idx` from the head of the linked list.
+>
+> **Legacy — Option A with seqnum (gem5 C++ compatible):** For implementations
+> that must match the gem5 C++ model exactly, `bpu_update_seqnum`
+> (SeqNumWidth) replaces `bpu_update_bb_idx`. The BPU internally commits all
+> checkpoint entries with `seqNum <= bpu_update_seqnum` by walking the
+> checkpoint FIFO from back to front. This is **not recommended** for new
+> hardware implementations — the `bb_idx`-indexed approach is simpler and
+> eliminates the seqnum comparison logic.
+
 > **Alternative — Option B (explicit field bundle, 16 signals):** For
-> implementations where the BPU checkpoint SRAM cannot be indexed by seqNum,
+> implementations where the BPU checkpoint SRAM cannot be indexed by `bb_idx`,
 > the full hist_buf field set must be provided explicitly via the
 > 16-signal `bpu_update_*` bundle listed in the table above. This option
 > requires the FTQ to store all hist_buf fields as compact metadata
 > (see Section 3.4.2.1) and BAC to drive all 16 signals on each update.
+> **Note:** In the new scheme, many of these fields are available from the
+> ROB (via `bb_idx`) or consumed at prediction time (not stored), making
+> Option B largely unnecessary. See Section 3.4.2.1 for the new scheme's
+> field classification.
 
-> **Signal provenance — where does BAC obtain `bpu_update_*` values?** The
-> `bpu_update_*` signals carry hist_buf fields that were populated
-> during prediction time. In gem5, `bpu->update(doneSeqNum, tid)` uses the
-> `doneSeqNum` to look up the matching entry in `predHist` (the BPU's main
-> history queue). In hardware, the full field set must be provided explicitly.
-> **Recommended approach:** Store the relevant hist_buf fields
-> as compact metadata alongside each FTQ entry (see Section 3.4.2.1 for the
-> metadata storage structure definition). When Commit broadcasts `doneSeqNum`,
-> BAC reads the matching FTQ entry and drives the `bpu_update_*` signals from
-> the stored metadata. If the FTQ does not store all fields, an alternative
-> is to extend the BPU's hist_buf checkpoint SRAM to be
-> index-addressable by `seqNum`, eliminating content-addressable search while
-> keeping storage centralized in the BPU.
+> **Signal provenance — where does BAC obtain `bpu_update_*` values?** In the
+> new scheme, the `bb_idx` provides direct access to all needed state:
+> - **hist_buf[bb_idx]** → `type`, `call`, `uncond`, `condHistIdx`, `rasHistIdx`, `indHistIdx`
+> - **ROB[bb_idx]** → `pc`, `actuallyTaken`, `target`
+> - **Consumed at prediction time** (not stored): `predTaken`, `condPred`, `btbHit`, `targetProvider`, `instSize`
+>
+> In gem5, `bpu->update(doneSeqNum, tid)` uses the `doneSeqNum` to look up
+> the matching entry in `predHist` (the BPU's main history queue). In hardware,
+> the `bb_idx` provides direct SRAM access — no content-addressable search
+> is needed. The BPU reads `pc`, `actuallyTaken`, and `target` from the ROB
+> entry at commit time, and reads the hist_buf entry fields from its internal
+> checkpoint SRAM indexed by `bb_idx`.
 
 #### 3.4.2.1 FTQ Metadata Storage Structure
 
 > **Scope note:** This section describes the FTQ metadata layout for **Option B**
 > (explicit field bundle co-located with each FTQ entry). For **Option A**
-> (seqNum-indexed SRAM, the mandatory default), BPU metadata is stored
+> (`bb_idx`-indexed SRAM, the mandatory default), BPU metadata is stored
 > internally in the BPU's checkpoint SRAMs (conditional predictor, indirect
 > predictor, RAS, and direction history) and is **not** co-located with the FTQ
 > entry. Option A uses `bb_idx` to index into the BPU's internal SRAMs at
 > update/squash time, avoiding the per-entry metadata overhead described below.
 > Option B is provided as an alternative for implementations that prefer to
-> avoid seqNum-based CAM lookup by making all BPU metadata directly available
+> avoid `bb_idx`-based SRAM access by making all BPU metadata directly available
 > from the FTQ entry.
+
+> **New scheme field classification (Frontend spec Section 2.1):** In the new
+> scheme, fields are distributed across three locations, not co-located in the
+> FTQ:
+>
+> | Location | Fields | Access Method |
+> |----------|--------|---------------|
+> | **FTQ entry** | `ft_seqnum`, `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid` | Direct (FTQ's own payload) |
+> | **hist_buf[bb_idx]** | `type` (3), `call` (1), `uncond` (1), `mispredict` (1), `condHistIdx`, `rasHistIdx`, `indHistIdx` | Via `bb_idx` (separate StorageManager) |
+> | **ROB[bb_idx]** | `pc`, `actuallyTaken`, `target`, `seqNum` | Via `bb_idx` (ROB entry) |
+> | **Consumed at prediction time** | `predTaken`, `condPred`, `btbHit`, `targetProvider`, `instSize`, `tid` | Not stored — used immediately and discarded |
 
 The following table defines the hist_buf fields that must be stored
 as compact metadata alongside each FTQ entry to enable explicit `bpu_update_*`
-signal generation without seqNum-based CAM lookup. Fields are classified as
-**Mandatory** (required for correct BPU update/squash operation) or
+signal generation without `bb_idx`-based SRAM access. Fields are classified as
+**Mandatory** (required for correct BPU update/squash operation),
+**Accessed from ROB via bb_idx** (not stored in FTQ metadata per new scheme),
+**Consumed at prediction time** (not stored per new scheme), or
 **Optional** (used for statistics or optimization; may be omitted to save
 storage).
 
 | Field | hist_buf Member | Width (bits) | Classification | Rationale |
 |-------|------------------------|--------------|----------------|-----------|
-| PC | `pc` | AddrWidth | Mandatory | Identifies the branch for predictor indexing and BTB update. |
-| Predicted taken | `predTaken` | 1 | Mandatory | Required by `commitBranch()` to determine whether the conditional predictor counter should be incremented or decremented. |
-| Actually taken | `actuallyTaken` | 1 | **Omit from FTQ metadata** | The FTQ block spec (Section 7.1) and the gem5 C++ implementation store `actuallyTaken` in the BPU's internal checkpoint SRAM (indexed by `bb_idx`), not in the FTQ metadata. The BPredUnit block spec (Section 2.2) and Frontend Block Spec (Section 3.4) confirm that `actuallyTaken` is read from the ROB entry at commit/squash time via `bb_idx`. This approach avoids a hidden third SRAM write port on the FTQ and eliminates the need for seqNum-based CAM lookup. **This is the recommended default for hardware implementations.** The FTQ metadata co-location approach (with write-back protocol) is documented below as an alternative for implementations that prefer to co-locate BPU state with FTQ entries. |
-| Branch type | `type` | BranchTypeWidth (3) | Mandatory | Determines which predictor subcomponents to update (conditional, indirect, RAS). Derived from BTB entry at prediction time. |
-| Is call | `call` | 1 | Mandatory | Required for RAS push/pop decisions during commit and corrective squash. |
-| Is unconditional | `uncond` | 1 | Mandatory | Required by `commitBranch()` to skip conditional predictor update for unconditional branches. |
-| BTB hit | `btbHit` | 1 | Mandatory | Required by `commitBranch()` and `updateBTB()` to determine whether the BTB should be updated at commit. |
-| Target provider | `targetProvider` | TargetProviderWidth (2) | Mandatory | Required by `commitBranch()` to train the indirect predictor when the target was provided by the BTB or indirect predictor. |
-| Predicted target | `target` | PCStateWidth | Mandatory | Required by `commitBranch()` for indirect predictor training and by `updateBTB()` for BTB target update. |
-| Conditional history | `bpHistory` | BasicBlockIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update conditional predictor state. |
-| Indirect history | `indirectHistory` | BasicBlockIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update indirect predictor state. |
-| RAS history | `rasHistory` | BasicBlockIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Required by `squash_to()` to restore RAS state on squash. |
+| PC | `pc` | AddrWidth | **Accessed from ROB via bb_idx** | In the new scheme, `pc` is stored in the ROB entry (indexed by `bb_idx`), not in FTQ metadata. The BPU reads `pc` from the ROB at commit/squash time. **Option B only:** store in FTQ metadata if ROB access is not available. |
+| Predicted taken | `predTaken` | 1 | **Consumed at prediction time** | In the new scheme, `predTaken` is consumed at prediction time and not stored. The conditional predictor counter update at commit uses `actuallyTaken` from the ROB, not `predTaken`. **Option B only:** store if needed for counter increment/decrement logic. |
+| Actually taken | `actuallyTaken` | 1 | **Accessed from ROB via bb_idx** | In the new scheme, `actuallyTaken` is stored in the ROB entry (indexed by `bb_idx`), not in FTQ metadata. The BPU reads `actuallyTaken` from the ROB at commit/squash time. This avoids a hidden third SRAM write port on the FTQ and eliminates the need for seqNum-based CAM lookup. **This is the recommended default for hardware implementations.** |
+| Branch type | `type` | BranchTypeWidth (3) | Mandatory | Determines which predictor subcomponents to update (conditional, indirect, RAS). Stored in hist_buf[bb_idx] in the new scheme. Derived from BTB entry at prediction time. |
+| Is call | `call` | 1 | Mandatory | Required for RAS push/pop decisions during commit and corrective squash. Stored in hist_buf[bb_idx] in the new scheme. |
+| Is unconditional | `uncond` | 1 | Mandatory | Required by `commitBranch()` to skip conditional predictor update for unconditional branches. Stored in hist_buf[bb_idx] in the new scheme. |
+| BTB hit | `btbHit` | 1 | **Consumed at prediction time** | In the new scheme, `btbHit` is consumed at prediction time and not stored. The BTB update decision at commit can be made from the BTB's own tag match. **Option B only:** store if needed for `updateBTB()` gating. |
+| Target provider | `targetProvider` | TargetProviderWidth (2) | **Consumed at prediction time** | In the new scheme, `targetProvider` is consumed at prediction time and not stored. **Option B only:** store if needed for indirect predictor training. |
+| Predicted target | `target` | PCStateWidth | **Accessed from ROB via bb_idx** | In the new scheme, `target` is stored in the ROB entry (indexed by `bb_idx`), not in FTQ metadata. The BPU reads `target` from the ROB at commit/squash time. **Option B only:** store in FTQ metadata if ROB access is not available. |
+| Conditional history | `bpHistory` | BasicBlockIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Stored in hist_buf[bb_idx] as `condHistIdx` in the new scheme. Required by `commitBranch()` and `squashHistory()` to restore/update conditional predictor state. |
+| Indirect history | `indirectHistory` | BasicBlockIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Stored in hist_buf[bb_idx] as `indHistIdx` in the new scheme. Required by `commitBranch()` and `squashHistory()` to restore/update indirect predictor state. |
+| RAS history | `rasHistory` | BasicBlockIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Stored in hist_buf[bb_idx] as `rasHistIdx` in the new scheme. Required by `squashHistory()` to restore RAS state on squash. |
 | BPU history valid | `bb_idx != 0` | 1 | Mandatory | Valid bit indicating whether this FTQ entry has an attached BPU history checkpoint (`bb_idx`). Written to `1` by BAC at FTQ enqueue (when `predict()` allocates a `bb_idx`). Cleared to `0` by `updatePreDecode()` when the hist_buf entry is reconciled, and by `squashBpuHistories()` when the history is reverted. Used by `squashBpuHistories()` to skip entries without history, and by the FTQ's `popHead()` failure detection (Failure Case 1: history valid but not yet reconciled). |
-| Conditional prediction | `condPred` | 1 | Optional | Used only for statistics in the current gem5 implementation. May be omitted to save storage. |
-| Mispredict | `mispredict` | 1 | Optional | Populated at squash time for statistics only. Not used in functional BPU state recovery. |
+| Conditional prediction | `condPred` | 1 | **Consumed at prediction time** | In the new scheme, `condPred` is consumed at prediction time and not stored. **Option B only:** store for statistics. |
+| Mispredict | `mispredict` | 1 | Optional | Populated at squash time for statistics only. Not used in functional BPU state recovery. Stored in hist_buf[bb_idx] in the new scheme. |
 | Thread ID | `tid` | ThreadIdWidth | **Omit** | Implicit from FTQ's per-thread `head`/`tail` pointers in the linked-list `StorageManager`. No per-entry `tid` field needed. |
-| Sequence number | `seqNum` | SeqNumWidth | Optional | Assigned at pre-decode time (not at prediction time). Stored in the FTQ entry's own `ftq_seqnum` field; does not need duplication in metadata. |
-| Instruction size | `instSize` | `log2(MaxInstSize+1)` bits | Mandatory (variable-width ISA) / Omit (fixed-width ISA) | HW-only field — does not exist in C++ hist_buf. Needed for corrective squash return address computation (`pc + instSize`). For fixed-width ISAs (RISC-V, ARM), `instSize` is a compile-time constant and this field can be omitted. For variable-width ISAs (x86), the instruction size extracted at prediction time must be stored here. |
-| Static instruction | `inst` | N/A | Not storable | Full `StaticInstPtr` cannot be stored in hardware. Branch type, call/return/uncond flags, and instruction size are stored as compact fields (the `instSize` field above replaces the `inst->size()` access). See also BTB compact descriptor (Section 3.4.4) for call/return/uncond flag derivation. |
+| Sequence number | `seqNum` | SeqNumWidth | Optional | Assigned at pre-decode time (not at prediction time). Stored in the FTQ entry's own `ftq_seqnum` field; does not need duplication in metadata. In the new scheme, also stored in the ROB entry (accessed via `bb_idx`). |
+| Instruction size | `instSize` | `log2(MaxInstSize+1)` bits | **Consumed at prediction time** | In the new scheme, `instSize` is consumed at prediction time (for return address computation) and not stored in hist_buf or FTQ metadata. For fixed-width ISAs (RISC-V, ARM), `instSize` is a compile-time constant. For variable-width ISAs (x86), the instruction size from the BTB compact descriptor is used at prediction time. **Option B only:** store if needed for corrective squash return address computation. |
 
-> **Total mandatory metadata width per FTQ entry (variable-width ISA, default configuration):**
+> **Total mandatory metadata width per FTQ entry (Option B, variable-width ISA):**
 > `AddrWidth + 1 + 3 + 1 + 1 + 1 + 2 + log2(MaxInstSize+1) + PCStateWidth + 3 × BasicBlockIdxWidth + 1`
-> (excludes `actuallyTaken` — stored in BPU checkpoint SRAM by default)
+> (excludes `actuallyTaken`, `pc`, `target` — accessed from ROB via `bb_idx` in the new scheme)
 > ≈ `2 × 64 + 10 + t + 3 × log2(MaxBPUHistoryDepth+1)` bits for a 64-bit ISA + `t` = instruction size width.
 > For `MaxBPUHistoryDepth=128`, this is approximately 159 bits per entry (with `log2(MaxInstSize+1)` = 4 bits for x86, MaxInstSize=15).
+>
+> **New scheme FTQ entry width (Option A, recommended default):**
+> In the new scheme with Option A (`bb_idx`-indexed SRAM), the FTQ only stores its own payload:
+> `FTSeqNumWidth + 2 × PCStateWidth + 1 + 1 + BasicBlockIdxWidth + 1`
+> ≈ `48 + 2 × 64 + 1 + 1 + 8 + 1` = 187 bits per entry for a 64-bit ISA with `MaxBPUHistoryDepth=128`.
+> The hist_buf and checkpoint metadata are stored in the BPU's internal SRAMs, not in the FTQ.
 >
 > **For fixed-width ISA (RISC-V/ARM):** `instSize` is a compile-time constant (e.g., 4 bytes) and is omitted. Width reduces to:
 > `AddrWidth + 1 + 3 + 1 + 1 + 1 + 2 + PCStateWidth + 3 × BasicBlockIdxWidth + 1`
@@ -1533,20 +1523,24 @@ storage).
 > **If using the alternative FTQ metadata co-location approach** (include `actuallyTaken` in FTQ entry):
 > Add 1 bit to the widths above (≈ 160 bits for variable-width ISA, ≈ 156 bits for fixed-width ISA).
 
-> **`actuallyTaken` write-back (alternative approach):** The recommended
-> default is to store `actuallyTaken` in the BPU's internal checkpoint SRAM
-> (see above). The following write-back protocol applies **only** if an
-> implementation chooses the alternative FTQ metadata co-location approach.
+> **`actuallyTaken` access (new scheme — ROB via bb_idx):** In the new scheme,
+> `actuallyTaken` is stored in the ROB entry (indexed by `bb_idx`), not in FTQ
+> metadata or BPU checkpoint SRAM. The BPU reads `actuallyTaken` from the ROB at
+> commit/squash time via `bb_idx`. This eliminates the write-back protocol
+> entirely — no FTQ metadata update is needed for `actuallyTaken`.
+>
+> **`actuallyTaken` write-back (alternative approach, Option B only):** The
+> following write-back protocol applies **only** if an implementation chooses
+> the alternative FTQ metadata co-location approach (Option B) instead of the
+> new scheme's ROB-based access.
 >
 > In the alternative approach, the `actuallyTaken` field is not known at
 > FTQ insertion time (prediction occurs before branch resolution). It must be
 > written back into the FTQ metadata when Commit broadcasts the resolved
 > branch outcome via `bc_branch_taken`. **The write-back is performed by BAC**
 > — BAC receives the backward bus signal from Commit, identifies the matching
-> FTQ entry by `bc_done_seqnum`, and writes the `actuallyTaken` value into
-> the FTQ metadata SRAM. The FTQ metadata SRAM must support a
-> single-field write port for this update, or the field can be stored in a
-> separate small SRAM indexed by FTQ entry position.
+> FTQ entry by `bc_done_bb_idx` (new scheme) or `bc_done_seqnum` (legacy),
+> and writes the `actuallyTaken` value into the FTQ metadata SRAM.
 >
 > **Write-back protocol:**
 > 1. **When:** Commit broadcasts `bc_commit_squash` with `bc_branch_taken`
@@ -1556,15 +1550,16 @@ storage).
 >    implicitly `predTaken` (the prediction was correct), but the BPU's
 >    `update()` method does not require `actuallyTaken` for training — it
 >    reads the value from its internal hist_buf entry.
-> 2. **Which FTQ entry:** The FTQ entry to update is identified by matching
->    `bc_done_seqnum` (from Commit) against the FTQ entry's `ftq_seqnum`
->    field. In hardware, this requires either a CAM lookup on `ftq_seqnum`
->    or a sequential scan of FTQ entries. **Recommended approach:** A small
->    associative array (8–16 entries, indexed by `ftq_seqnum` lower bits)
->    updated at FTQ insertion time. This provides O(1) lookup with minimal
->    area cost (~0.5 KB for a 32-entry CAM). The associative array maps
->    `ftq_seqnum → entry_index`, enabling direct SRAM indexing for the
->    `actuallyTaken` write-back.
+> 2. **Which FTQ entry:** In the new scheme, the FTQ entry is identified by
+>    `bc_done_bb_idx` (direct index, O(1) lookup). In the legacy approach,
+>    the FTQ entry is identified by matching `bc_done_seqnum` (from Commit)
+>    against the FTQ entry's `ftq_seqnum` field, which requires either a CAM
+>    lookup on `ftq_seqnum` or a sequential scan of FTQ entries.
+>    **Recommended approach (legacy):** A small associative array (8–16 entries,
+>    indexed by `ftq_seqnum` lower bits) updated at FTQ insertion time. This
+>    provides O(1) lookup with minimal area cost (~0.5 KB for a 32-entry CAM).
+>    The associative array maps `ftq_seqnum → entry_index`, enabling direct
+>    SRAM indexing for the `actuallyTaken` write-back.
 > 3. **Write port requirement:** Only the `actuallyTaken` field (1 bit) is
 >    written; all other metadata fields remain unchanged. The FTQ metadata
 >    SRAM must support a single-bit write-enable for this field. If the FTQ
@@ -1669,14 +1664,11 @@ overloads in gem5:
 > interface is retained for the BAC's decoupled-mode BTB scan phase (Phase 1 of
 > `generateFetchTargets()`), which is separate from the unified `predict_req`.
 > The Frontend spec's "eliminated" standalone BTB lookup refers to the BPU's
-> internal `btb_lookup_req` that was previously a separate call from `predict()`.
-> That interface IS eliminated and merged into `predict_req` so that a single
-> prediction request performs both BTB lookup and direction/target prediction.
-> The BAC's BTB scan interface (`bpu_btb_lookup_*`) is a DIFFERENT operation:
-> it probes the BTB for multiple consecutive PCs during
-> `generateFetchTargets()` to locate branches BEFORE invoking the full
-> prediction pipeline. This scan is a BAC-internal optimization and remains as
-> a standalone interface. In other words:
+> internal BTB lookup that was previously a separate call from `predict()` —
+> this is now merged into `predict_req` so that a single prediction request
+> performs both BTB lookup and direction/target prediction. The BAC's BTB scan
+> is a different use case (pre-scan of consecutive PCs to locate branches
+> before prediction) and remains as a standalone interface. In other words:
 > - **BPU-internal BTB lookup** (formerly separate from `predict()`): eliminated,
 >   now part of `predict_req`.
 > - **BAC BTB scan** (Phase 1 of `generateFetchTargets()`): retained as a
@@ -1715,7 +1707,9 @@ naming and structural differences:
 | `bpu_btb_get_inst_branch_type`, `bpu_btb_get_inst_is_call`, `bpu_btb_get_inst_is_return`, `bpu_btb_get_inst_is_uncond`, `bpu_btb_get_inst_is_microop`, `bpu_btb_get_inst_is_last_microop`, `bpu_btb_get_inst_size` | `bpu_btb_lookup_inst_type` (single BranchTypeWidth) | Parent spec condenses all BTB-instruction metadata into one signal; block spec decomposes into individual wires for hardware clarity |
 | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` (4 signals) | `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_is_branch`, `bpu_predict_resp_branch_type`, `bpu_predict_hist_ptr` (6 signals) | Block spec omits `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` from the response because in decoupled mode these are already known from the BTB hit that triggered the prediction; in coupled mode they are available from pre-decode. The block spec adds `bpu_predict_req_branch_type` as a request-side input. Parent spec now uses `bpu_predict_resp_branch_type` (renamed from `bpu_predict_branch_type`). |
 | `bpu_squash_*` full corrective squash bundle (7 signals) | `bpu_squash_valid`, `bpu_squash_type`, `bpu_squash_tid`, `bpu_squash_bb_idx`, `bpu_squash_target`, `bpu_squash_taken`, `bpu_squash_from_commit` (7 signals) | **Now aligned.** Parent spec formerly had a simplified 4-signal interface (`bpu_squash_pc` instead of `bpu_squash_target`, no `bpu_squash_type`/`bpu_squash_taken`/`bpu_squash_from_commit`). Updated to match block spec's decomposed interface. `bpu_squash_seqnum` renamed to `bpu_squash_bb_idx` (BasicBlockIdxWidth) per Frontend spec's new scheme using `bb_idx` as the squash identifier instead of `seqnum`. |
-| `bpu_update_*` full hist_buf bundle (16 signals, Option B) | `bpu_update_valid`, `bpu_update_done_seqnum`, `bpu_update_tid` (3 signals, batch model) | **Now aligned.** Parent spec formerly used per-instruction update signals (`bpu_update_pc`, `_taken`, `_target`, `_is_uncond`); updated to batch commit model matching C++ `update(done_sn, tid)`. Block spec's Option B (16 signals) remains as an alternative for implementations that want to avoid seqNum-based CAM lookup. |
+| `bpu_update_*` full hist_buf bundle (16 signals, Option B) | `bpu_update_valid`, `bpu_update_done_seqnum`, `bpu_update_tid` (3 signals, batch model) | **Partially aligned.** Parent spec formerly used per-instruction update signals; updated to batch commit model. Block spec's Option A now uses `bpu_update_bb_idx` (BasicBlockIdxWidth) instead of `bpu_update_seqnum` (SeqNumWidth) per the new scheme. Option B (16 signals) remains as an alternative for implementations that want to avoid `bb_idx`-based SRAM access. In the new scheme, many Option B fields are accessed from the ROB via `bb_idx` or consumed at prediction time (see Section 3.4.2.1). |
+| `bc_done_bb_idx` (BasicBlockIdxWidth) | New signal | **New scheme signal.** Universal checkpoint index carried from FTQ entry → ROB entry → commit/squash signal. Replaces `bc_done_seqnum` for BPU operations. See Section 3.3.1. |
+| `bc_decode_done_bb_idx_to_fetch` (BasicBlockIdxWidth) | New signal | **New scheme signal.** Universal checkpoint index for decode-squashed instruction. Replaces `bc_decode_done_seqnum_to_fetch` for BPU operations. See Section 3.3.2. |
 | `bpu_squash_history_anchor` (BasicBlockIdxWidth) | `bpu_squash_history_anchor` (BasicBlockIdxWidth) | Same signal, same width name. Naming consistent. |
 | `ftq_bb_idx` (BasicBlockIdxWidth) | `ftq_bb_idx` (BasicBlockIdxWidth) | **Now aligned.** Parent spec formerly used `HistWidth`; updated to `BasicBlockIdxWidth`. Block spec uses `ftq_bb_idx` for clarity. |
 | `bac_to_ftq` (Section 3.1) | `bac_to_ftq` (Section 3.1.1) | Identical interface; block spec adds timing classification and `ftq_is_*` combinational control signals. `ftq_tid` removed — per-thread `head`/`tail` pointers in the linked-list `StorageManager` make it redundant. |
@@ -2438,9 +2432,9 @@ do not modify the global history).
 | `MaxThreads` | Compile-time maximum thread count (array sizing). | 4–8 | `limits.hh` |
 | `BasicBlockIdxWidth` | Width of BPU history pointer/index signals (`bpu_predict_hist_ptr`, `bpu_squash_history_anchor`, `bpu_update_*_hist`). Aligned with parent spec and BPredUnit spec naming (previously `BPUHistIdxWidth`). | `log2(MaxBPUHistoryDepth+1)` | N/A |
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries. | 32–128 | Section 3.3.21 of parent spec |
-| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc` (Option B only)) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
+| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc` (Option B only), `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
 | `FTSeqNumWidth` | Fetch target sequence number bit width. | 32–48 | N/A |
-| `SeqNumWidth` | Instruction sequence number bit width. Used for `bpu_predict_seqnum`, `bpu_update_done_seqnum`, `ftq_seqnum`, and all backward bus `*_done_seqnum` signals. No longer used for `bpu_squash_*` (replaced by `bpu_squash_bb_idx` of width `BasicBlockIdxWidth`). Equal to `FTSeqNumWidth` in the current implementation (both are 64-bit `InstSeqNum` in gem5). | 32–64 | `cpu_inst_seq.hh` |
+| `SeqNumWidth` | Instruction sequence number bit width. Used for `bpu_predict_seqnum`, `ftq_seqnum`, and all backward bus `*_done_seqnum` signals. **No longer used for `bpu_update_*` in the new scheme** (replaced by `bpu_update_bb_idx` of width `BasicBlockIdxWidth`). No longer used for `bpu_squash_*` (replaced by `bpu_squash_bb_idx` of width `BasicBlockIdxWidth`). Equal to `FTSeqNumWidth` in the current implementation (both are 64-bit `InstSeqNum` in gem5). | 32–64 | `cpu_inst_seq.hh` |
 | `BranchTypeWidth` | Width of branch type encoding. 3 bits for 8 branch types (NoBranch, Return, CallDirect, CallIndirect, DirectCond, DirectUncond, IndirectCond, IndirectUncond). | 3 | `BranchPredictor.py` |
 | `TargetProviderWidth` | Width of target provider encoding. 2 bits for 4 providers (NoTarget, BTB, RAS, Indirect). | 2 | `BranchPredictor.py` |
 | `SquashTypeWidth` | Width of squash type encoding. 1 bit (0=Simple, 1=Corrective). | 1 | N/A |
@@ -2770,7 +2764,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 
 | Design Choice | Selection | Rationale |
 |---------------|-----------|-----------|
-| **BPU update interface** | Option A: seqNum-indexed SRAM (3 signals) | Minimal interface (`bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid`). BPU internally looks up by seqNum. The parallel comparator array is shared with squash restore. Matches C++ `update(done_sn, tid)` directly. No FTQ metadata needed for update path |
+| **BPU update interface** | Option A: bb_idx-indexed SRAM (3 signals) | Minimal interface (`bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid`). BPU internally looks up by `bb_idx` for direct SRAM access. Commit walks from `hist_buf.head[tid]` via linked list using `release_head(tid)`. Matches new hardware scheme (Frontend spec Section 3.4). No FTQ metadata needed for update path. **Legacy (gem5 C++):** `bpu_update_done_seqnum` (SeqNumWidth) replaces `bpu_update_bb_idx` for seqnum-based lookup |
 | **SquashBpuHistories** | Bulk squash (O(1)) | Reset BPU checkpoint SRAM tail pointer to squash point. Mandatory default per spec for synthesizable implementations. Avoids O(FTQSize) combinational depth |
 | **Backward bus** | Combinational | Squash signals bypass pipeline register stages. Reduces redirect latency by 1-5 cycles. `commitToFetchDelay=0`, `decodeToFetchDelay=0`, `fetchToBacDelay=0`. Recommended by spec (Section 4) |
 | **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bb_idx`. ~50-60 bits/entry. No hist_buf metadata needed (BPU stores internally). `actuallyTaken` written back at commit time via separate 1-bit SRAM |
@@ -2837,8 +2831,8 @@ BACCL
 ├── CalleeIfcCL: tick(tid) -> (status_change, activity)
 ├── CalleeIfcCL: generateFetchTargets(tid)
 ├── CalleeIfcCL: checkSignalsAndUpdate(tid) -> (status_change)
-├── CalleeIfcCL: squashBpuHistories(tid, oldest_anchor)
-├── CalleeIfcCL: squash(tid, bb_idx, actually_taken, target, from_commit)
+├── CalleeIfcCL: squashBpuHistories(tid)
+├── CalleeIfcCL: squash(tid, new_pc)
 ├── CalleeIfcCL: updatePreDecode(tid, ftq_idx, predecode_info)
 ├── CalleeIfcCL: updatePC(tid) -> (next_pc, target_set)
 ├── CalleeIfcCL: bacResteer(tid, new_pc)
@@ -2872,7 +2866,7 @@ BACCL
 5. **BPredUnitCL** connected via `CalleeIfcCL` interfaces; all components are CL, use `//=` for connections
 6. **Combinational backward bus**: delay parameters are 0; squash signals are available same-cycle
 7. **Bulk squash**: `squashBpuHistories()` resets BPU checkpoint tail pointer in O(1), no iterative walk
-8. **Option A update**: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` only; BPU handles seqNum-based lookup internally
+8. **Option A update**: `bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid` only; BPU reads hist_buf[bb_idx] and ROB[bb_idx] internally. **Legacy (gem5 C++):** `bpu_update_done_seqnum` replaces `bpu_update_bb_idx` for seqnum-based lookup
 9. **SMT arbitration**: Round-robin thread selection in `@update_once`; per-thread state managed independently in `@update_ff`
 
 ---
@@ -2888,7 +2882,7 @@ BACCL
 | `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`, `bpu_predict_seqnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
 | `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum`, `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
-| `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` (bulk `squash_to()` across all 4 BPU SRAMs) | 2.7.1 |
+| `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` (bulk `squash_to()` across all 5 SRAMs) | 2.7.1 |
 | `squash(new_pc, tid)` | `ftq_squash_valid`, `bacPC` update | 2.7.2 |
 | `bacResteer(new_pc, tid)` (Fetch → BAC) | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq` → `bac_resteer_ack` | 3.6 |
 | `clearStates(tid)` | `ftq_reset_valid`, `bacPC` update, stall clears | 2.10 |
@@ -3015,10 +3009,11 @@ spec.
 **Validation:** **VALID.** The spec already had a cross-reference table in
 Section 3.4.6, but it was missing several naming differences:
 `bpu_squash_history_anchor` (previously `BPUHistIdxWidth`, now aligned to `BasicBlockIdxWidth`),
+`bpu_insert_history_ptr` (previously `BPUHistIdxWidth`, now aligned to `BasicBlockIdxWidth`),
 `bpu_placeholder_resp_hist` (now present in parent spec), and the
 `bac_resteer_*` vs `bc_fetch_squash`/`bc_fetch_next_pc` mapping.
 
-**Change:** Added missing rows to the cross-reference table in
+**Change:** Added four missing rows to the cross-reference table in
 Section 3.4.6 documenting these naming inconsistencies.
 
 ### A.8 MINOR BAC-M4: Coupled-mode `checkAndUpdateBPUSignals()` behavior needs separate section
@@ -3376,11 +3371,11 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 ### A.32 MM: `squashBpuHistories()` cross-reference to BPU spec not explicit
 
-**Issue:** The BAC spec says "BPU history valid" is cleared by `squashBpuHistories()` but does not explicitly cross-reference the BPU spec's definition of the underlying squash operations.
+**Issue:** The BAC spec says "BPU history valid" is cleared by `squashBpuHistories()` but does not explicitly state that this is the same function the BPU spec describes for iterating backward over FTQ entries.
 
-**Validation:** **VALID (historical).** Under the old scheme, Section 2.7.1 documented backward iteration and per-entry `bpu->squashHistory()` calls. Under the new scheme, `squashBpuHistories()` uses forward iteration to find `oldest_anchor` and then bulk `squash_to()` across all 4 BPU SRAMs. The BPU spec defines the internal behavior of `squash_to()` for each sub-predictor; the BAC spec defines the orchestration (finding `oldest_anchor` and ordering with `ftq->squash()`).
+**Validation:** **VALID.** The spec's Section 2.7.1 documented the iteration order and the per-entry `bpu->squashHistory()` calls, but did not explicitly cross-reference the BPU spec's definition of `squashHistory()`. This could lead to confusion about whether BAC's `squashBpuHistories()` and the BPU spec's backward iteration are the same operation.
 
-**Change:** Updated Section 2.7.1 to describe the new forward-iteration + bulk `squash_to()` approach. Added a "Cross-reference to BPU spec" callout clarifying the division of authority (BPU spec defines `squash_to()` internals; BAC spec defines `oldest_anchor` identification and ordering invariant). Removed references to per-entry `squashHistory()` from the production path.
+**Change:** Added a "Cross-reference to BPU spec" callout to Section 2.7.1 explicitly stating that BAC's `squashBpuHistories()` is the same operation as the BPU spec's backward iteration, clarifying the division of authority (BPU spec defines per-entry `squashHistory()` behavior; BAC spec defines iteration order and ordering invariant).
 
 ### A.33 MM: Priority 2 non-exclusivity hardware ordering constraint not documented
 
@@ -3420,7 +3415,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Validation:** **VALID.** The C++ code at [bpred_unit.cc](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc) shows `update(doneSeqNum, tid)` iterates `predHist` from the back, committing all entries with `seqNum <= doneSeqNum` — multiple entries per call, not just one. The Option A description should clarify this.
 
-**Change:** Added "Option A commit semantics" paragraph to Section 3.4.2, documenting that the BPU internally commits all checkpoint entries with `SeqNum <= bpu_update_done_seqnum`, matching gem5's `update()` behavior.
+**Change:** Added "Option A commit semantics" paragraph to Section 3.4.2, documenting that the BPU internally commits all checkpoint entries with `seqNum <= bpu_update_seqnum`, matching gem5's `update()` behavior.
 
 ### A.38 DS/GLM-R4: Multi-cycle BPU `target_set` flag deferral
 
@@ -3506,7 +3501,7 @@ The sequential if/else-if chain in C++ naturally resolves to priority-based sema
 
 **Issue:** The bulk squash optimization mandates a "committed tail" pointer but does not specify the pointer's maintenance protocol (when advanced, when reset, width, storage).
 
-**Validation:** **VALID.** The spec's Section 2.7.1 mentions the committed tail pointer conceptually but does not specify its maintenance protocol. The BPU's `update()` method (which processes `bpu_update_done_seqnum`) is the natural point to advance the committed tail, and squash is the point to reset the speculative tail to the committed tail.
+**Validation:** **VALID.** The spec's Section 2.7.1 mentions the committed tail pointer conceptually but does not specify its maintenance protocol. The BPU's `update()` method (which processes `bpu_update_seqnum`) is the natural point to advance the committed tail, and squash is the point to reset the speculative tail to the committed tail.
 
 **Change:** Added a "Committed tail pointer maintenance protocol" subsection to the bulk squash note in Section 2.7.1 specifying: (a) advanced on `bpu->update()` (commit), (b) reset on bulk squash, (c) width = `log2(MaxBPUHistoryDepth+1)` bits, (d) storage = single register in BPU checkpoint SRAM controller.
 

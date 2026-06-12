@@ -29,7 +29,7 @@ handling that span block boundaries.
 │  │      │  squash/lock     │     │  pop_head        │     │ │
 │  └──┬───┘                  └─────┘                  └──┬──┘ │
 │     │                                                  │    │
-│     │ predict/update/squash                    │    │
+│     │ predict/update/squash/placeholder                │    │
 │     │                                                  │    │
 │  ┌──┴──────────┐                              updatePC│    │
 │  │  BPredUnit  │ ←────────────────────────────────────┘    │
@@ -47,7 +47,7 @@ handling that span block boundaries.
 │                                                              │
 │  Backward Control Bus (from Commit, Decode, IEW)             │
 │  ─────────────────────────────────────────────────────────→  │
-│       squash signals, bb_idx, mispredict info            │
+│       squash signals, doneSeqNum, mispredict info            │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -284,30 +284,6 @@ A single `bb_idx` (BasicBlockIdxWidth bits, typically 8) is the universal index
 across all five storage structures. It is allocated at prediction time and
 carried through the pipeline to enable O(1) squash and commit operations.
 
-**How `bb_idx` flows through the O3 pipeline:**
-
-```
-BAC.predict() → bb_idx allocated
-    │
-    ├── 1. Stored in FTQ entry (ft_entry.bb_idx)
-    │       Consumed by Fetch during pre-decode reconciliation
-    │
-    ├── 2. After updatePreDecode, bb_idx is carried alongside the DynInst
-    │       through Decode → Rename → IEW → ROB
-    │       The ROB entry stores bb_idx for each branch instruction
-    │
-    └── 3. At commit or squash:
-            ROB provides bb_idx to Commit
-            Commit sends bb_idx to BAC via backward bus
-            BAC forwards bb_idx to BPU for training or squash
-```
-
-**Key property**: `bb_idx` travels with the instruction through the entire O3
-pipeline, from prediction to commit. It replaces `seqnum` for all BPU
-interactions — no seqnum comparison is ever needed to find the corresponding
-BPU history entry. The `seqnum` continues to exist for ROB ordering and
-pipeline management, but the BPU never uses it.
-
 ```
 predict() → alloc() → bb_idx
     │
@@ -319,13 +295,13 @@ predict() → alloc() → bb_idx
     │               │       → clear bb_idx from FTQ entry
     │               │
     │               ├── Case 2 (type mismatch): squashBpuHistories + lock FTQ + predict()
-    │               │       → insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
+    │               │       → insert_after(pred_idx) into hist_buf linked list
     │               │
     │               ├── Case 3 (multi-branch microcoded): squashBpuHistories + lock FTQ + predict()
     │               │       → for non-last microops with no history
     │               │
     │               └── Case 4 (BTB miss branch): predict() allocates new bb_idx
-    │                       → insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
+    │                       → insert_after(pred_idx) into hist_buf linked list
     │
     └── bb_idx flows through pipeline:
             FTQ entry → ROB entry → commit/squash signal
@@ -337,7 +313,7 @@ predict() → alloc() → bb_idx
 BAC.generateFetchTargets():
   1. BTB scan: search for branches within fetch target width
   2. If branch found:
-       BPU.predict(pc, tid) → bb_idx
+       BPU.predict(pc, seqnum, tid) → bb_idx
          ├── hist_buf.alloc(tid) → bb_idx  (Phase 0: allocate index first)
          ├── BTB.lookup(pc, tid) → branch_type, target
          ├── cPred.lookup(pc, tid) → taken/not-taken, allocates cPred checkpoint at bb_idx
@@ -349,8 +325,8 @@ BAC.generateFetchTargets():
                type, call, uncond, mispredict=False,
                condHistIdx, rasHistIdx, indHistIdx
   3. FTQ entry created:
-       ft_entry.bb_idx = bb_idx
-       ft_entry.bpu_history_valid = True
+       bb_idx = bb_idx
+       bpu_history_valid = True
   4. FTQ.insert(tid, entry)
 ```
 
@@ -371,18 +347,11 @@ Fetch processes instructions → calls BAC.updatePC() → BAC.updatePreDecode():
     squashBpuHistories(tid) → squash_to(oldest_bb_idx)
     ftq.lock(tid)
     predict() for corrected branch → new bb_idx
-    insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
-
-  Case 3 — Multi-branch microcoded (exit branch is one of multiple branches in a microcoded instruction):
-    squashBpuHistories(tid) → squash_to(oldest_bb_idx)
-    ftq.lock(tid)
-    predict() for non-last microop branches → new bb_idx
-    insert_after(tid, new_bb_idx, pred_idx) into hist_buf linked list
-    (Non-last microop branches have no history entry — they are internal to the microcoded sequence)
+    insert_after(pred_idx, new_bb_idx) into hist_buf linked list
 
   Case 4 — BTB miss branch (branch not detected during generateFetchTargets):
-    predict(pc, tid) → new bb_idx
-    insert_after(tid, new_bb_idx, ft_entry.bb_idx) into hist_buf linked list
+    predict(pc, seqnum, tid) → new bb_idx
+    insert_after(ft_entry.bb_idx, new_bb_idx) into hist_buf linked list
     ft_entry.bb_idx = 0
     ft_entry.bpu_history_valid = False
 ```
@@ -390,10 +359,10 @@ Fetch processes instructions → calls BAC.updatePC() → BAC.updatePreDecode():
 ### 3.4 Commit Flow
 
 ```
-Commit signals bb_idx to BAC → BAC calls BPU.update(bb_idx, tid):
+Commit signals doneSeqNum to BAC → BAC calls BPU.update(doneSeqNum, tid):
 
-  For each committed branch (up to commitWidth per cycle):
-    1. Read hist_buf[bb_idx] → type, call, uncond, condHistIdx, rasHistIdx, indHistIdx
+  For each entry from hist_buf.head[tid] with seqnum <= doneSeqNum:
+    1. Read hist_buf[head] → type, call, uncond, condHistIdx, rasHistIdx, indHistIdx
     2. Read ROB entry → pc, actuallyTaken, target
     3. cPred.train(pc, actuallyTaken, condHistIdx, squashed=False)
          → Updates counter tables (NOT GHR — GHR was already updated speculatively)
@@ -403,14 +372,10 @@ Commit signals bb_idx to BAC → BAC calls BPU.update(bb_idx, tid):
     5. RAS.commit(rasHistIdx)
          → Releases RAS checkpoint
     6. BTB.update(pc, target, type)  (if actuallyTaken and !updateBTBAtSquash)
-    7. // Release from linked list head up to and including bb_idx
-       while hist_buf.head[tid] != bb_idx:
-           hist_buf.release_head(tid)  // skip already-freed entries
-       hist_buf.release_head(tid)      // release bb_idx itself
+    7. hist_buf.release_head(tid)
+         → Advances head pointer, clears valid bit
 
-  Multi-cycle: process up to commitWidth branches per cycle.
-  doneSeqNum is NOT used by the BPU — bb_idx carried through the ROB
-  replaces all seqnum-based lookup.
+  Multi-cycle: process up to commitWidth entries per cycle.
 ```
 
 ### 3.5 Squash Flow
@@ -419,8 +384,8 @@ Commit signals bb_idx to BAC → BAC calls BPU.update(bb_idx, tid):
 
 | # | Trigger | Source | FTQ Action | BPU Action | Corrective? |
 |---|---------|--------|-----------|------------|:---:|
-| 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, pc, taken, tid)` | Yes |
-| 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, pc, taken, tid)` | Yes |
+| 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(doneSeqNum, pc, taken, tid)` | Yes |
+| 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `squash(doneSeqNum, pc, taken, tid)` | Yes |
 | 3 | Fetch resteer (popHead fail) | Fetch | `squashBpuHistories` + `ftq.squash` | None (FTQ-anchored only) | No |
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
 | 5 | PreDecode type mismatch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
@@ -513,10 +478,10 @@ GHR state.
               └────────┬────────┘
                        │
               ┌────────┴────────┐
-              │  FTQ entry       │  ft_entry.bb_idx = bb_idx
+              │  FTQ entry       │  bb_idx = bb_idx
               │  (pc, target,    │  bpu_history_valid = True
               │   is_branch,     │
-              │   bb_idx)        │
+              │   bb_idx)    │
               └────────┬────────┘
                        │
           ┌────────────┼────────────┐
@@ -597,16 +562,16 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | N+2 | — | — | Pre-decode → `updatePC()` → `updatePreDecode()` | — |
 | N+3 | — | `popHead()` | Next FT | — |
 | ... | ... | ... | ... | ... |
-| N+K | `checkSignalsAndUpdate()` → `update(bb_idx)` | — | — | Commit walk: train predictors, release checkpoints |
+| N+K | `checkSignalsAndUpdate()` → `update(doneSeqNum)` | — | — | Commit walk: train predictors, release checkpoints |
 
 ### 5.2 Commit Squash (Mispredict)
 
 | Cycle | Action |
 |-------|--------|
-| N | Commit signals squash with `bb_idx`, `pc`, `taken` |
+| N | Commit signals squash with `doneSeqNum`, `pc`, `taken` |
 | N | BAC: `squashBpuHistories(tid)` → bulk `squash_to(oldest_anchor)` for all 4 BPU SRAMs |
 | N | BAC: `ftq.squash(tid)` → clear FTQ |
-| N | BAC: `bpu.squash(bb_idx, pc, taken, tid)` → correct mispredicted entry, squash younger |
+| N | BAC: `bpu.squash(doneSeqNum, pc, taken, tid)` → correct mispredicted entry, squash younger |
 | N+1 | BAC resumes `generateFetchTargets()` from corrected PC |
 | N+1... | Background FSM frees entries from `oldest_anchor` to old tail |
 
@@ -631,7 +596,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | Interface | Direction | Trigger | Purpose |
 |-----------|-----------|---------|---------|
 | `predict_req` | BAC → BPU | `generateFetchTargets()`, `updatePreDecode` Cases 2/3/4 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
-| `update_req` | BAC → BPU | Commit (no squash) | Train predictors, release checkpoints. Carries `bb_idx`. Multi-cycle. |
+| `update_req` | BAC → BPU | Commit `doneSeqNum` (no squash) | Train predictors, release checkpoints. Multi-cycle. |
 | `squash_req` | BAC → BPU | Commit/decode mispredict | Corrective squash: carries `bb_idx`. |
 | `squash_history_req` | BAC → BPU | `squashBpuHistories()` | Bulk squash FTQ-anchored histories. Carries `oldest_anchor`. |
 
@@ -661,9 +626,9 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 | Signal | Source | Purpose |
 |--------|--------|---------|
-| `commitInfo[tid].squash` | Commit | Mispredict or pipeline flush. Carries `bb_idx`. |
-| `commitInfo[tid].bb_idx` | Commit | `bb_idx` of branches to train (no squash) |
-| `decodeInfo[tid].squash` | Decode | Early mispredict detection. Carries `bb_idx`. |
+| `commitInfo[tid].squash` | Commit | Mispredict or pipeline flush |
+| `commitInfo[tid].doneSeqNum` | Commit | Branches to train (no squash) |
+| `decodeInfo[tid].squash` | Decode | Early mispredict detection |
 | `stalls[tid].drain` | CPU | Drain for checkpoint/shutdown |
 
 ### 6.6 Eliminated Interfaces (vs. gem5 C++)
@@ -673,7 +638,6 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | `placeholder_req` | Merged into `predict_req`. `updatePreDecode` calls `predict()` for BTB-miss branches instead of a separate lightweight placeholder. |
 | `insert_req` | Eliminated. hist_buf entries are allocated at `predict()` time, not inserted later. |
 | `btb_lookup_req` (standalone) | Merged into `predict_req`. BTB lookup is part of the unified prediction pipeline. |
-| `doneSeqNum` (commit signal) | Replaced by `bb_idx`. The ROB carries `bb_idx` alongside each instruction. Commit and squash signals use `bb_idx` directly — no seqnum comparison needed. See Section 7.3. |
 
 ---
 
@@ -765,32 +729,3 @@ order within the linked list.
 - **FTQ detailed spec:** [FTQ_Block_Spec.md](FTQ_Block_Spec.md) — Entry structure, popHead failure cases, lock/invalidate/squash semantics, SRAM sizing.
 - **Fetch detailed spec:** [Fetch_Block_Spec.md](Fetch_Block_Spec.md) — I-cache access, pre-decode, instruction extraction, fetch queue, state machine.
 - **Top-level spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md) — Pipeline overview, interface signal definitions, global parameters.
-
----
-
-## 10. Changelog
-
-### v2.0 — Linked-List Storage Manager & `bb_idx` (vs. gem5 C++ / v1.0)
-
-This version represents a major architectural revision of the frontend
-speculative state management. The following table summarizes all changes
-relative to the gem5 C++ model (and the previous v1.0 spec based on it).
-
-| # | Change | gem5 C++ / v1.0 | v2.0 (Current) | Rationale |
-|---|--------|----------------|----------------|---------|
-| 1 | **Storage management** | Heap-allocated `void*` pointers, `std::deque`, `std::list` | Fixed-depth SRAM with linked-list `StorageManager` (5 instances: FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt) | Synthesizable hardware; no dynamic allocation |
-| 2 | **Universal index** | Separate `void*` pointers per sub-predictor (`bpHistory`, `rasHistory`, `indirectHistory`) | Single `bb_idx` (BasicBlockIdxWidth) across all 5 StorageManager instances | O(1) direct access; eliminates multi-level indirection |
-| 3 | **Squash** | O(N) per-entry iteration (`squashBpuHistories` walks FTQ, `squash` walks deque comparing seqnum) | O(1) `squash_to(tid, bb_idx)` — tail pointer update in 1 cycle; background FSM frees entries | Prediction restart in 1 cycle after squash |
-| 4 | **Commit** | Walk deque from back comparing `seqnum <= doneSeqNum` | Direct `bb_idx` from ROB; walk linked list from head; multi-cycle | No seqnum comparison; bounded by commitWidth per cycle |
-| 5 | **`doneSeqNum`** | Commit/squash signals carry `doneSeqNum`; BPU compares seqnum to find entries | **Eliminated from BPU interface.** `bb_idx` carried through pipeline (FTQ → DynInst → ROB → commit/squash signal) | No CAM or scan needed |
-| 6 | **`seqnum` in BPU** | `PredictorHistory.seqNum` used for matching during squash/update | **Removed from hist_buf.** `seqnum` still exists for ROB ordering but BPU never uses it | BPU only needs `bb_idx` |
-| 7 | **`placeholder_req`** | Separate lightweight interface for BTB-miss branches | **Eliminated.** `updatePreDecode` calls `predict()` directly | One less interface; `insert_after()` places entry in correct program order |
-| 8 | **`insert_req`** | Separate interface to insert PredictorHistory into predHist | **Eliminated.** hist_buf entries allocated at `predict()` time | No two-step allocation |
-| 9 | **`btb_lookup_req` (standalone)** | Separate BTB probe interface for BAC's BTB scan | **Merged into `predict_req`.** BTB lookup is part of unified prediction pipeline | One less interface |
-| 10 | **PredictorHistory struct** | 15+ fields including `seqNum`, `pc`, `inst`, `predTaken`, `actuallyTaken`, `btbHit`, `targetProvider`, `target` | Slimmed to 7 fields: `type`, `call`, `uncond`, `mispredict`, `condHistIdx`, `rasHistIdx`, `indHistIdx` | `pc`/`actuallyTaken`/`target` from ROB; other fields are debug-only or derived |
-| 11 | **Thread identification** | `tid` field in every FTQ/hist_buf entry | Per-thread `head[tid]`/`tail[tid]` pointers; no `tid` field in entries | Eliminates tid comparison on every access |
-| 12 | **FTQ compaction** | `_compact()` and `_advance_head()` needed after squash/pop | **Removed.** Linked list has no gaps; pop just advances `head[tid]` | Simpler hardware |
-| 13 | **`branch_type` in FTQ** | Stored in FTQ entry | **Removed from FTQ.** Stored in hist_buf (BPU internal), accessed via `bb_idx` | FTQ only needs `is_branch` (1 bit) |
-| 14 | **Checkpoint allocation** | Sub-predictors allocate independently at different times | All sub-predictors allocate at same `bb_idx` during `predict()`; non-participating predictors write empty entry | Synchronized indexing; no holes |
-| 15 | **Corrective squash ordering** | Squash younger entries, then correct mispredicted entry | `squash_to` first (restores GHR to checkpoint), then corrective train replays correct direction | Prevents corrective GHR replay from being undone |
-| 16 | **`squashBpuHistories` scope** | Restores BPU state AND clears FTQ entries | Restores BPU state only; FTQ cleanup (`ftq.squash` or `ftq.lock`) performed by caller | Separation of concerns; FTQ action depends on squash type |

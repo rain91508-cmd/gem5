@@ -209,12 +209,16 @@ directly and handles prediction.
 > FTQ is cleared via `ftq.squash(tid)` which resets the linked list for
 > that thread.
 >
-> The `bb_idx` (BasicBlockIdxWidth bits, typically 8) serves as the universal
-> checkpoint index across all five storage structures. It is allocated at
-> prediction time by `hist_buf.alloc(tid)` and is carried through the pipeline:
-> FTQ entry stores `bb_idx`, ROB entry stores `bb_idx`, and commit/squash
-> signals carry `bb_idx`. This eliminates the need for seqnum-based comparisons
-> in BPU operations.
+> **Key FTQ entry fields in the new scheme:** Each FTQ entry carries a
+> `bb_idx` (BasicBlockIdxWidth, typically 8 bits) — the universal checkpoint
+> index across all five StorageManager structures. This index is allocated at
+> prediction time and enables O(1) squash via `squash_to(tid, bb_idx)` instead
+> of per-entry seqnum comparison. The `bpu_history_valid` flag (1 bit) indicates
+> whether the `bb_idx` checkpoint is still attached (not yet reconciled by
+> `updatePreDecode()`). When `bpu_history_valid = True` on the head entry,
+> `popHead()` fails, triggering `bacResteer()`. See Frontend Block Spec
+> Section 3.1 for the `bb_idx` lifecycle and Section 3.5.2 for the
+> `squashBpuHistories()` bulk squash mechanism.
 
 ### 2.2 I-Cache Access Flow
 
@@ -1008,12 +1012,11 @@ This method:
 **Recovery flow on `bacResteer()`:** When BAC receives the resteer signal
 (in cycle N+1), it executes:
 1. `squashBpuHistories(tid)` — bulk `squash_to(oldest_anchor)` across all
-   four BPU SRAMs (hist_buf, cPred checkpoint, RAS checkpoint,
-   iPred checkpoint). The FTQ is handled separately by `ftq->squash()`.
-   This is O(1) for prediction restart: the tail pointer is updated in
-   one cycle, and sub-predictor state is restored from a single checkpoint
-   read at `oldest_anchor`. The background FSM frees entries over multiple
-   cycles.
+   five linked-list SRAMs (hist_buf, cPred checkpoint, RAS checkpoint,
+   iPred checkpoint). This is O(1) for prediction restart: the tail pointer
+   is updated in one cycle, and sub-predictor state is restored from a
+   single checkpoint read at `oldest_anchor`. The background FSM frees
+   entries over multiple cycles.
 2. `ftq.squash(tid)` — resets the FTQ linked list for this thread.
 3. **No** `bpu.squash()` call — for popHead-failure resteers, the BPU
    entries haven't been moved to hist_buf yet (they are still anchored in
@@ -1424,6 +1427,15 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
 
 6. **Loop termination**: The outer loop also checks `!ftq->isReady(tid) ||
    !curFT` in decoupled mode, breaking if the FTQ has no more valid entries.
+
+7. **`bb_idx` extraction**: When a fetch target is consumed via `readHead()`,
+   the FTQ entry's `bb_idx` and `bpu_history_valid` fields are read. The
+   `bb_idx` is carried into each `DynInst` created from this fetch target
+   (via `fd_inst_bb_idx`, Section 3.3) so it can reach the ROB for O(1)
+   squash and commit operations. The `bpu_history_valid` flag indicates
+   whether the BPU history for this entry has been reconciled via
+   `updatePreDecode()` — if still `True` when `popHead()` is called, the
+   pop fails (Section 3.1a).
 
 > **Coupled mode behavior:** In coupled mode (`decoupledFrontEnd = false`),
 > `curFT` is still initialized via `ftq->readHead(tid)` at
@@ -1958,7 +1970,7 @@ Cycle N:     Fetch detects PC out of FTQ range or popHead() failure
              FTQ invalidated for this thread
 Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
              BAC: squashBpuHistories(tid) → bulk squash_to(oldest_anchor)
-                  across all 4 BPU SRAMs (O(1) tail pointer update)
+                  across all 5 linked-list SRAMs (O(1) tail pointer update)
              BAC: ftq.squash(tid) → reset FTQ linked list
              BAC resumes generateFetchTargets() from corrected PC
              (Background FSM begins freeing entries from oldest_anchor)
@@ -2002,9 +2014,7 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, branch_taken, bpu_history_valid, seqnum, bb_idx) |
-| `bpu_history_valid` | 1 bit | FTQ → Fetch | Indicates whether BPU history is anchored at this FTQ entry. When True, popHead fails and triggers bacResteer. |
-| `seqnum` | SeqNumWidth | FTQ → Fetch | Sequence number of the fetch target (for pipeline tracking) |
+| `ftq_head_entry` | Struct | Single FTQ head entry (ft_seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid). See FTQ Block Spec Section 2.1 for field definitions. |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -2049,7 +2059,7 @@ spec Section 3.4 for the full signal table and handshake protocol.
 entry has `bpu_history_valid = True`, the BPU history for that entry has not
 yet been reconciled via `updatePreDecode()`. The pop fails, Fetch calls
 `bacResteer()`, and BAC performs a bulk `squash_to(oldest_anchor)` across all
-four BPU SRAMs (see Section 2.9 recovery flow and Frontend Block Spec
+five linked-list SRAMs (see Section 2.9 recovery flow and Frontend Block Spec
 Section 3.5.2). This is O(1) for prediction restart — the tail pointer is
 updated in one cycle, and the background FSM frees entries over multiple
 cycles. No per-entry `bpu->squash()` call is needed since the BPU entries
@@ -2140,6 +2150,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_is_last_microop` | 1 | Instruction is the last micro-op of a macro-op sequence | Fetch |
 | `fd_inst_micro_pc` | MicroPCWidth | Micro-op PC within a macro-op sequence | Fetch |
 | `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs to the faulting PC) | Fetch |
+| `fd_inst_bb_idx` | BasicBlockIdxWidth (8) | Basic block checkpoint index from the FTQ entry. Carried through the pipeline (FTQ → DynInst → ROB) to enable O(1) squash and commit operations via `StorageManager.squash_to(tid, bb_idx)` and direct `hist_buf[bb_idx]` access. Replaces gem5's `PredictorHistory*` raw pointer. Set from the FTQ head entry's `bb_idx` field when the instruction belongs to a fetch target with BPU history. Zero if no BPU history is attached. See Frontend Block Spec Section 3.1 for the `bb_idx` lifecycle. | Fetch |
 | `fd_inst_fetch_tick` | TickWidth | Cycle timestamp when instruction was fetched. **Statistics-only** — used for profiling/latency tracking in gem5 (`instruction->fetchTick = curTick()` at [fetch.cc:1282](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1282)); no downstream pipeline stage reads this field for functional operation. A hardware implementation may omit this field unless performance monitoring is required. | Fetch |
 
 > **Recommended DynInst field widths for hardware:** Several field width types
@@ -2156,6 +2167,7 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > | `MicroPCWidth` | 8 | Micro-op PC within macro-op; x86 micro-op ROM typically ≤ 256 entries |
 > | `TickWidth` | 48–64 | Cycle counter for `fetchTick`; can be omitted if no performance monitoring |
 > | `RegIdWidth` | 12–16 | Architectural register index (≤ 256 regs for most ISAs) |
+> | `BasicBlockIdxWidth` | 8 | Universal checkpoint index across all 5 StorageManager SRAMs; supports up to 256 entries per structure |
 
 > **Cross-reference with Decode spec:** The `dr_insts` field set on the
 > `decode_to_rename` interface (Decode Block Spec, Section 4.2) mirrors
@@ -2177,7 +2189,8 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 > `fd_inst_is_call`, `fd_inst_is_return`, `fd_inst_is_uncond`,
 > `fd_inst_branch_type`, `fd_inst_size`) and the micro-op/fault fields
 > (`fd_inst_not_an_inst`, `fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`,
-> `fd_inst_is_last_microop`, `fd_inst_micro_pc`, `fd_inst_pred_targ`).
+> `fd_inst_is_last_microop`, `fd_inst_micro_pc`, `fd_inst_pred_targ`)
+> and the new-scheme field (`fd_inst_bb_idx`).
 
 ### 3.4 Fetch ↔ ITLB
 
@@ -2428,14 +2441,19 @@ See the Frontend Block Spec Sections 3.3 (Case 4) and 7.4 for details.
 
 > In gem5, `bac->updatePC()` is called per instruction during the fetch loop.
 > For branch instructions, BAC checks the BTB. If the BTB has no entry for
-> the branch (BTB miss), BAC creates a dummy `PredictorHistory` and calls
+> the branch (BTB miss), BAC creates a dummy `PredictorHistory` (the gem5 C++
+> equivalent of a `hist_buf` entry in the hardware model) and calls
 > `bpu->branchPlaceholder()` to allocate a placeholder in the BPU's
 > speculative history, assuming the branch is not-taken. If the branch turns
 > out to be taken, the normal squash mechanism will correct the history.
 > For non-branch instructions, `bac->updatePC()` simply advances the PC
 > via `staticInst->advancePC()` without interacting with the BPU.
-> In the hardware model, the placeholder is replaced by a direct `predict()`
-> call — the `predict_req` interface handles all BPU interactions uniformly.
+> In the hardware model, the `PredictorHistory` / `branchPlaceholder()`
+> pattern is eliminated — `predict()` is called directly, allocating a
+> `bb_idx` in the `hist_buf` linked-list StorageManager. The `predict_req`
+> interface handles all BPU interactions uniformly. See Frontend Block Spec
+> Section 6.6 for the eliminated interfaces and Section 7.4 for the
+> rationale.
 
 ### 3.9 Internal Interface: Fetch → BAC (`bac->updatePC()`)
 
@@ -2464,9 +2482,10 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > `updatePC()` calls `updatePreDecode()` which performs pre-decode
 > reconciliation (see Frontend Block Spec Section 3.3 and BAC Block Spec
 > Section 2.5). In the hardware model:
-> - **Case 1 (normal match):** The FTQ entry's `bb_idx` (now called
->   `bb_idx`) already has a hist_buf entry allocated during `predict()`.
->   `updatePreDecode()` clears `bb_idx` and sets `bpu_history_valid = False`.
+> - **Case 1 (normal match):** The FTQ entry's `bb_idx` already has a
+>   hist_buf entry allocated during `predict()`.
+>   `updatePreDecode()` clears `bb_idx` (sets to 0) and sets
+>   `bpu_history_valid = False`. The popHead() succeeds.
 > - **Case 2 (type mismatch):** The branch type from pre-decode disagrees
 >   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
 >   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
@@ -2488,11 +2507,6 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 >   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
 >   program order via `insert_after()`. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
->
-> Note: `updatePreDecode()` is not a standalone interface. It is invoked
-> internally by `updatePC()` when the pre-decoded instruction is a branch.
-> The Frontend spec lists `updatePC / updatePreDecode` as a combined
-> Fetch → BAC interface.
 >
 > **Critical path budget:** The `bac->updatePC()` combinational path includes:
 > (1) instruction classification (branch/non-branch), (2) BTB tag match and
@@ -2692,18 +2706,6 @@ and the pipeline register delay from the source to Fetch's read point.
 > A hardware implementation must replicate these pipeline register delays
 > explicitly. The `drainStall()` and `drainResume()` signals are the only
 > same-cycle signals — they bypass the TimeBuffer entirely.
-
-### 4.6 BAC-FTQ-Fetch Pipeline Timing (Decoupled Mode)
-
-| Cycle | BAC | FTQ | Fetch |
-|-------|-----|-----|-------|
-| N | `generateFetchTargets()` → `predict()` → insert into FTQ | Enqueue | — |
-| N+1 | `generateFetchTargets()` (next FT) | — | `readHead()` → I-cache access |
-| N+2 | — | — | Pre-decode → `updatePC()` → `updatePreDecode()` |
-| N+3 | — | `popHead()` | Next FT |
-
-This timing assumes a 1-cycle BPU latency and no I-cache miss. I-cache miss
-adds variable latency between cycles N+1 and N+2.
 
 ---
 
@@ -2948,7 +2950,7 @@ On CPU reset or thread activation, the following state must be initialized:
 |--------|------|-------------------------------|
 | Per-instruction valid | `FetchStruct.size` (single int) counts valid instructions. | `fd_valid[MaxWidth]` per-instruction valid bits — more natural for hardware multiplexing (Section 3.2). |
 | `fd_size` / `fd_fetch_fault` / `fd_fault_seqnum` signals | In gem5, `fd_size` is `FetchStruct.size` and fault sideband fields (`fetchFault`/`fetchFaultSN`) are dead code (Section 7.1). Faults are embedded in `DynInst` objects (`instruction->fault`) with no sideband signals. | `fd_size` is **optional** — derivable from `fd_valid[]` popcount; retained for top-level spec consistency but may be omitted. `fd_fetch_fault`/`fd_fault_seqnum` are **optional** sideband fault signals; the embedded-fault approach (via `fd_inst_fault`) is the primary mechanism. A hardware implementation must choose one fault convention, not both (Section 2.13). |
-| FTQ interface model | `ftq->readHead(tid)` returns a single `FetchTargetPtr` per call. The inner loop processes one entry at a time, bounded by `maxFTPerCycle`. FTQ storage is `std::list<FetchTargetPtr>` per thread ([ftq.hh:261](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L261)). | Single-entry head read with pop-and-reload loop. **Deviation from top-level spec** (Section 3.1.2), which defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in parallel. The top-level spec's array model represents a wider read port; gem5 uses iterative single-entry reads. A hardware implementation may choose either approach depending on bandwidth requirements. In the hardware model, FTQ storage uses a linked-list StorageManager (Frontend Block Spec Section 2.2) instead of `std::list`. |
+| FTQ interface model | `ftq->readHead(tid)` returns a single `FetchTargetPtr` per call. The inner loop processes one entry at a time, bounded by `maxFTPerCycle`. FTQ storage is `std::list<FetchTargetPtr>` per thread ([ftq.hh:261](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L261)). FTQ entries carry `PredictorHistory*` raw pointers (`bpuHistory` field) for BPU history tracking. | Single-entry head read with pop-and-reload loop. **Deviation from top-level spec** (Section 3.1.2), which defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in parallel. The top-level spec's array model represents a wider read port; gem5 uses iterative single-entry reads. A hardware implementation may choose either approach depending on bandwidth requirements. In the hardware model, FTQ storage uses a linked-list StorageManager (Frontend Block Spec Section 2.2) instead of `std::list`. FTQ entries carry `bb_idx` (BasicBlockIdxWidth) and `bpu_history_valid` (1 bit) instead of `PredictorHistory*` raw pointers. The `bb_idx` is carried through the DynInst (`fd_inst_bb_idx`) to the ROB, enabling O(1) squash and commit via `squash_to(tid, bb_idx)` instead of seqnum-based per-entry walks. |
 | fetchQueue buffering | `std::deque<DynInstPtr>` with no hard size limit (bounded by `fetchQueueSize` parameter). | Sized FIFO buffer with explicit depth (`FetchQueueDepth`). Minimum `2 × MaxWidth`. |
 | TimeBuffer communication | gem5 uses `TimeBuffer` with `getWire(delay)` for pipeline register modeling. | Direct register / valid-ready handshake between stages. |
 | Single outstanding miss | Global `bool cacheBlocked` across all threads. | **Mandatory SMT deviation:** Must be replaced with per-thread `cacheBlocked[tid]` flag or counter-based credit system. See Section 2.2 for the full recommendation. |
@@ -3014,6 +3016,7 @@ implementation and resolve ambiguities in the gem5 C++ model.
 | `fd_valid[MaxWidth]` | Included | Per-instruction valid bits — primary mechanism for identifying valid slots. |
 | Fault communication | **Embedded fault** (`fd_inst_fault`) only | Sideband signals `fd_fetch_fault`/`fd_fault_seqnum` are omitted. Faults carried in instruction data via `fd_inst_fault`. No redundant sideband wiring. |
 | `fd_inst_fetch_tick` | **Omitted** | Statistics-only field (48-64 bits per instruction). No downstream stage uses it for functional operation. Saves significant bandwidth. |
+| `fd_inst_bb_idx` | **Included** | Universal checkpoint index (8 bits) carried from FTQ entry through DynInst to ROB. Enables O(1) squash and commit via `squash_to(tid, bb_idx)` and direct `hist_buf[bb_idx]` access. Replaces gem5's `PredictorHistory*` raw pointer. Essential for the new unified StorageManager scheme. |
 | `fetchQueue` depth | **Configurable** (default 32 entries per thread) | Register file for depths ≤ 32; SRAM for depths > 32. Minimum `2 × MaxWidth`. Dual-port (1 enqueue + 1 dequeue per thread per cycle). |
 | `fetchQueue` drain priority | **Rotating priority** | Low cost (counter + mux), high fairness. Prevents indefinite starvation without LFSR overhead. |
 
@@ -3075,8 +3078,8 @@ FetchCL
 ├── MicroOpROMCL                      # Synchronous 1-cycle ROM (x86 only; omitted for RISC-V)
 ├── updatePCPipelineReg               # Pipeline register for 2-cycle updatePC()
 └── Interfaces:
-    ├── ftq_to_fetch (CalleeIfcCL)    # FTQ entry consumption (multi-entry parallel read)
-    ├── fetch_to_decode (CallerIfcCL) # fd_valid[] + fd_insts[] + fd_size
+    ├── ftq_to_fetch (CalleeIfcCL)    # FTQ entry consumption (multi-entry parallel read, includes bb_idx + bpu_history_valid)
+    ├── fetch_to_decode (CallerIfcCL) # fd_valid[] + fd_insts[] (incl. bb_idx) + fd_size
     ├── itlb_req/resp (CallerIfcCL/CalleeIfcCL) # ITLB translation
     ├── icache_req/resp (CallerIfcCL/CalleeIfcCL) # I-cache access
     ├── bac_resteer (CallerIfcCL)     # Dedicated resteer bundle with ack
