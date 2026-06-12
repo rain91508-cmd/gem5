@@ -384,8 +384,8 @@ Commit signals doneSeqNum to BAC → BAC calls BPU.update(doneSeqNum, tid):
 
 | # | Trigger | Source | FTQ Action | BPU Action | Corrective? |
 |---|---------|--------|-----------|------------|:---:|
-| 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(doneSeqNum, pc, taken, tid)` | Yes |
-| 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `squash(doneSeqNum, pc, taken, tid)` | Yes |
+| 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, actually_taken, target, tid, from_commit)` | Yes |
+| 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, actually_taken, target, tid, from_commit)` | Yes |
 | 3 | Fetch resteer (popHead fail) | Fetch | `squashBpuHistories` + `ftq.squash` | None (FTQ-anchored only) | No |
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
 | 5 | PreDecode type mismatch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
@@ -607,6 +607,8 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | `bac_to_ftq` (insert) | BAC → FTQ | Enqueue fetch target |
 | `squash` | BAC → FTQ | Clear all entries for thread |
 | `lock` | BAC → FTQ | Lock FTQ for complex instruction handling |
+| `invalidate` | Fetch → FTQ | Block Fetch consumption (transition to Invalid) |
+| `clear_head_history` | BAC → FTQ | Clear bb_idx and bpu_history_valid on head entry (updatePreDecode normal match) |
 
 ### 6.3 FTQ → Fetch
 
@@ -614,6 +616,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 |-----------|-----------|---------|
 | `ftq_to_fetch` (read_head) | FTQ → Fetch | Combinational read of head entry |
 | `pop_head` | Fetch → FTQ | Dequeue head entry after consumption |
+| `invalidate` | Fetch → FTQ | Block Fetch consumption after popHead failure or PC out-of-range |
 
 ### 6.4 Fetch → BAC
 

@@ -10,7 +10,7 @@
 
 The BPredUnit is the central branch prediction engine consumed by the BAC (Branch and Address Calculation) stage. It predicts both branch **direction** (taken/not-taken) and branch **target** (next PC), and maintains speculative predictor history that is updated speculatively on prediction, corrected on squash, and committed when instructions retire.
 
-The BPredUnit is **not** a pipeline stage — it is a shared resource accessed by BAC (prediction, squash, update) and Fetch (via `updatePC` / `updatePreDecode`). In the linked-list hardware model, placeholder insertion and standalone BTB lookup are eliminated — merged into `predict_req` (see [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). Its prediction latency sits on the **fetch critical path** because the predicted next-PC determines the following cycle's fetch address. All other operations (update, squash) are off the critical path and may be registered.
+The BPredUnit is **not** a pipeline stage — it is a shared resource accessed by BAC (prediction, squash, update) and Fetch (via `updatePC` / `updatePreDecode`). In the linked-list hardware model, placeholder insertion and standalone BTB lookup are eliminated — merged into `predict_req` (see [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). The hardware implementation targets **decoupled mode only** — coupled mode is not supported (see [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). Its prediction latency sits on the **fetch critical path** because the predicted next-PC determines the following cycle's fetch address. All other operations (update, squash) are off the critical path and may be registered.
 
 The block encapsulates four sub-predictors:
 
@@ -143,6 +143,8 @@ This is the primary prediction function. It is called by BAC when generating fet
 ```
 predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, is_branch, resp_branch_type)
 ```
+In the decoupled-mode-only HW implementation, the response is simplified to `(taken, target, bb_idx)` — `is_branch` and `resp_branch_type` are eliminated (BAC tracks these internally). The full signature above is retained for C++ reference.
+
 This single interface replaces gem5's three separate interfaces (`predict()`, `branchPlaceholder()`, `insertPredictorHistory()`). BTB lookup is integrated into the prediction pipeline. The `bb_idx` is allocated at prediction time and carried through the pipeline (FTQ → ROB → commit/squash signals). See the [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 3.1 for the complete pointer lifecycle.
 
 **Algorithm (pseudocode):**
@@ -239,6 +241,9 @@ predict(tid, pc, seqnum, branch_type):
 
     return (taken=predTaken, target=target, bb_idx=bb_idx,
             is_branch=btbHit, resp_branch_type=branch_type_from_btb)
+    // Note: is_branch and resp_branch_type are eliminated in the HW interface
+    // (decoupled mode only). BAC tracks BTB hit status and branch type internally.
+    // The HW predict_req response returns only: taken, target, bb_idx.
 ```
 
 **Key changes from gem5 C++:**
@@ -602,15 +607,15 @@ Update and squash are separate operations with different semantics: update train
 | `bpu_predict_resp_valid` | 1 | **Yes** | Prediction | Prediction result valid | `predict()` return |
 | `bpu_predict_taken` | 1 | **Yes** | Prediction | Branch predicted taken | `predict()` return |
 | `bpu_predict_target` | AddrWidth | **Yes** | Prediction | Predicted target PC | `predict()` output via `pc` parameter |
-| `bpu_predict_is_branch` | 1 | **Yes** | Prediction | BTB hit — instruction is a branch. **[Optional for decoupled mode]** In decoupled mode, this signal may be omitted if BAC tracks BTB hit status internally. Retained for coupled-mode compatibility. | `btbHit` field |
-| `bpu_predict_resp_branch_type` | BranchTypeWidth | **Yes** | Prediction | Type of branch (BTB-derived). This is the **response** direction signal, carrying BTB-derived information **out of** the BPU. Distinct from the request signal `bpu_predict_req_branch_type` (Section 3.1.1) which carries predecode information **into** the BPU. **Priority when both sources disagree:** See `bpu_predict_req_branch_type` in Section 3.1.1 — the two sources are mutually exclusive by the `requiresBTBHit` configuration. **[Optional for decoupled mode]** In decoupled mode, this signal may be omitted if BAC tracks BTB hit status internally. | `type` field (3 bits) |
+| `bpu_predict_is_branch` | 1 | **Yes** | Prediction | BTB hit — instruction is a branch. **[Eliminated in HW — decoupled mode only]** In the linked-list hardware model (decoupled mode only), this signal is eliminated — BTB hit status is implicit in the prediction response. BAC tracks branch detection internally via the unified `predict_req` flow. Retained in the signal table for C++ reference only. | `btbHit` field |
+| `bpu_predict_resp_branch_type` | BranchTypeWidth | **Yes** | Prediction | Type of branch (BTB-derived). This is the **response** direction signal, carrying BTB-derived information **out of** the BPU. Distinct from the request signal `bpu_predict_req_branch_type` (Section 3.1.1) which carries predecode information **into** the BPU. **Priority when both sources disagree:** See `bpu_predict_req_branch_type` in Section 3.1.1 — the two sources are mutually exclusive by the `requiresBTBHit` configuration. **[Eliminated in HW — decoupled mode only]** In the linked-list hardware model (decoupled mode only), this signal is eliminated — branch type is tracked internally by BAC. Retained in the signal table for C++ reference only. | `type` field (3 bits) |
 | `bpu_predict_hist` | BasicBlockIdxWidth | **Yes** | Prediction | History anchor/index for rollback (see Section 5.2 for BasicBlockIdxWidth definition) | History pointer/index |
 | `bpu_hist_full` | 1 | **Yes** | Back-pressure | History checkpoint buffer full; BAC must not assert `bpu_predict_req_valid` until deasserted. See Section 5.2 for overflow handling. When `bpu_hist_full` is asserted, the BPU cannot allocate a new checkpoint entry for the prediction. BAC must stall entirely — it cannot consume the prediction response because the BPU does not produce one until a checkpoint entry is available. The prediction pipeline is blocked from request to response: no partial result is buffered. This differs from a credit-based interface where the request could be accepted and the response delayed; here, the full condition prevents the request from being processed at all. | (implicit; gem5 deque is unbounded) |
 | `bpu_predict_req_ready` | 1 | **Yes** | Back-pressure | BPU ready to accept a new prediction request. **[Optional — needed only for multi-cycle BPU]** Deasserted when the BPU's internal prediction pipeline is occupied (e.g., processing a prior multi-cycle prediction). For single-cycle BPU configurations, this signal can be tied to `1'b1` (always ready). This signal covers the **pipeline hazard** (BPU busy); `bpu_hist_full` covers the **structural hazard** (no checkpoint entries available). BAC must not assert `bpu_predict_req_valid` when either `bpu_hist_full` or `!bpu_predict_req_ready`. **Cross-reference:** The BAC_Block_Spec.md (Section 3.4.1) formally defines this signal in the BAC→BPU interface table with handshake protocol description. | (implicit; gem5 uses synchronous calls) |
 
-> **BTB-derived fields in prediction response:** The `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` signals are BTB-derived information returned inline with the prediction result. In the linked-list hardware model, BTB lookup is integrated into `predict_req` — the standalone BTB lookup channel (Section 3.2) is eliminated. BAC's `generateFetchTargets()` scan loop uses the integrated BTB lookup within `predict_req` for branch detection. A hardware implementation may choose to omit `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` from the prediction response bundle in decoupled mode, since BAC already knows the BTB hit status from the prediction response itself. The block spec retains them for compatibility with the top-level spec's interface definition.
+> **BTB-derived fields in prediction response:** The `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` signals are BTB-derived information returned inline with the prediction result. In the linked-list hardware model (decoupled mode only), BTB lookup is integrated into `predict_req` — the standalone BTB lookup channel (Section 3.2) is eliminated. BAC's `generateFetchTargets()` scan loop uses the integrated BTB lookup within `predict_req` for branch detection. Since the hardware implementation targets decoupled mode only, these signals are **eliminated** — BAC tracks BTB hit status and branch type internally. They are retained in the signal table for C++ reference only.
 >
-> **Recommendation for decoupled mode:** In decoupled mode, the standalone BTB lookup is eliminated. The `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` signals in the prediction response provide the BTB hit status and branch type. Hardware implementations targeting decoupled mode may retain these signals for the scan loop or omit them if BAC tracks BTB hit status internally.
+> **Decoupled-mode-only implementation:** The hardware implementation uses decoupled mode only (per [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). Coupled mode is not supported. The `bpu_predict_is_branch` and `bpu_predict_resp_branch_type` signals are therefore eliminated from the hardware interface — they served the coupled-mode `updatePC()` path where Fetch needed BTB hit information directly from the BPU. In decoupled mode, BAC manages branch detection internally and does not expose these signals.
 
 > **Signal width naming — `HistWidth` vs `BasicBlockIdxWidth` vs `BPUHistIdxWidth`:** These three terms refer to the same signal width concept across the specification documents:
 >
@@ -1109,7 +1114,7 @@ Cycle N (or N+1): bpu_predict_resp_valid, bpu_predict_taken, bpu_predict_target
 - **Pipelined implementation:** If sub-predictor lookups cannot close in one cycle, the response is registered (available in cycle N+1). The FTQ absorbs this latency — BAC generates a fetch target one cycle later, but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch.
 - Per Section 4 of the parent spec: "BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU)".
 
-> **Decoupled vs. coupled mode latency absorption:** The FTQ absorbs multi-cycle BPU latency in **decoupled mode** only. In decoupled mode, BAC generates a fetch target one cycle later but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch. In **coupled mode**, `updatePC()` calls `bpu->predict()` on Fetch's combinational critical path — a multi-cycle BPU directly stalls Fetch and cannot be hidden behind the FTQ. A hardware implementation using coupled mode must ensure the BPU closes timing in a single cycle; multi-cycle BPU configurations require the decoupled frontend.
+> **Decoupled-mode-only implementation:** The hardware implementation uses decoupled mode only (per [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6). Coupled mode is not supported. In decoupled mode, the FTQ absorbs multi-cycle BPU latency — BAC generates a fetch target one cycle later but the pipeline throughput is unaffected because the FTQ decouples prediction from fetch. There is no coupled-mode `updatePC()` path that would require single-cycle BPU timing.
 
 **2-cycle BPU pipeline diagram** (e.g., large TAGE predictor or `requiresBTBHit=true` with pipelined BTB):
 
@@ -1249,6 +1254,10 @@ All three checkpoint SRAMs are indexed by the same `bb_idx`. Non-participating p
 - **Allocation:** `hist_buf.alloc(tid)` allocates at the tail. All checkpoint SRAMs allocate at the same `bb_idx`.
 - **Commit:** `hist_buf.release_head(tid)` advances head. Checkpoint SRAMs are released by sub-predictor commit operations.
 - **Squash:** `squash_to(tid, bb_idx)` on all 4 BPU SRAMs — O(1) tail pointer update, background FSM frees entries.
+- **Middle insertion:** `insert_after(tid, new_idx, pred_idx)` — O(1) insertion after a predecessor entry. Used for BTB-miss branches discovered during `updatePreDecode` (Frontend spec Section 3.3, Case 4).
+- **Direct access:** `get_by_index(idx)` — read entry at arbitrary index. O(1) SRAM read. Used for corrective squash to read the mispredicted entry at `bb_idx`.
+- **Oldest entry:** `get_oldest(tid)` — returns `head[tid]`. Used by `squashBpuHistories()` to find the oldest anchor point.
+- **Reset:** `reset(tid)` — clears all entries for a thread (sets `head[tid]=INVALID`, `tail[tid]=INVALID`, `count[tid]=0`, clears all `valid` bits for that thread's entries). Used on context switch or full pipeline flush.
 - **Program order:** Implicit in `next` pointers — walking from `head[tid]` visits entries in commit order.
 - **Thread identification:** Per-thread `head`/`tail` pointers eliminate the need for a per-entry `tid` field.
 
@@ -1331,7 +1340,7 @@ Each sub-predictor maintains its own checkpoint SRAM using the same StorageManag
 | Parameter | gem5 Name | Type | Description |
 |-----------|-----------|------|-------------|
 | `numThreads` | `params.numThreads` | `unsigned` | Number of hardware threads. Each thread maintains separate per-thread `head`/`tail` pointers in the linked-list StorageManager and separate predictor state. |
-| `requiresBTBHit` | `params.requiresBTBHit` | `bool` | If `true`, branches are invisible without a BTB hit. RAS and indirect predictor only activate on BTB hit. Set `true` for high-performance decoupled frontends, `false` for low-end CPUs with predecoding. |
+| `requiresBTBHit` | `params.requiresBTBHit` | `bool` | If `true`, branches are invisible without a BTB hit. RAS and indirect predictor only activate on BTB hit. Set `true` for high-performance decoupled frontends, `false` for low-end CPUs with predecoding. **HW implementation note:** The decoupled-mode-only implementation (Section 8.1) uses `requiresBTBHit=true`. |
 | `updateBTBAtSquash` | `params.updateBTBAtSquash` | `bool` | If `true`, BTB is updated at squash time instead of commit. Enables earlier training but risks BTB pollution from wrong-path branches. |
 | `instShiftAmt` | `params.instShiftAmt` | `unsigned` | Number of bits to shift instruction addresses for predictor indexing. For fixed-width ISAs (Arm, RISC-V), set to `log2(instruction_width_in_bytes)` (e.g., 2 for 4-byte instructions) since the low bits are always zero. For variable-length ISAs (x86), set to 0. This parameter is propagated to all sub-predictors. **Note:** The BPredUnit itself does not apply any shift to PC addresses before calling sub-predictors — it passes raw PC values to `btb->lookup()`, `cPred->lookup()`, `iPred->lookup()`, and `ras->push()/pop()`. The shift is applied internally by each sub-predictor when computing SRAM indices. For a hardware implementer, this means the shift logic belongs in the sub-predictor interfaces, not in the BPredUnit orchestration layer. |
 | `speculativeHistUpdate` | `params.speculativeHistUpdate` | `bool` | If `true` (default), conditional predictor history registers are updated speculatively at prediction time. If `false`, history is only updated at commit. Affects prediction accuracy vs. squash complexity trade-off. Propagated to `ConditionalPredictor` and `TAGE` sub-predictors. |
@@ -1429,7 +1438,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
 | **ISA** | RISC-V 64-bit | Fixed 4-byte instructions; `instShiftAmt=2`; `instSize` is a compile-time constant (4) and may be omitted from `PredictorHistory` and BTB entries |
-| **Frontend mode** | Decoupled | FTQ absorbs multi-cycle BPU latency; required for configurable pipeline depth |
+| **Frontend mode** | Decoupled (only) | FTQ absorbs multi-cycle BPU latency; required for configurable pipeline depth. Coupled mode is not supported — the hardware implementation targets decoupled mode only per the Frontend spec (Section 6.6). |
 | **BPU pipeline latency** | Configurable (1 or 2 cycles) | Single-cycle for simple cPred (gshare/bimodal); 2-cycle pipelined for TAGE. `bpu_predict_req_ready` signal included; tied to `1` for single-cycle configs |
 | **Conditional predictor** | Parameterized (pluggable) | Abstract `ConditionalPredictorCL` interface; concrete implementations: `GshareCL`, `TAGECL`, `BimodalCL`. Selected at elaboration time via `construct(s, cpred_type=...)` parameter |
 | **requiresBTBHit** | `true` | RAS and indirect predictor only activate on BTB hit; avoids wrong-path RAS pollution. Predecode-derived branch type not used |
@@ -1457,23 +1466,23 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 | **History buffer overflow** | Stall-on-full | Block prediction requests via `bpu_hist_full` until commit frees entries. Preserves correctness |
 | **bb_idx access** | Direct indexed access | `hist_buf[bb_idx]` is a single SRAM read. No parallel comparator array needed. |
 
-### 8.4 Signal Simplifications for Decoupled Mode
+### 8.4 Signal Simplifications for Decoupled-Mode-Only Implementation
 
-Since the implementation uses decoupled mode with `requiresBTBHit=true` and the linked-list scheme, the following signals may be omitted or simplified:
+Since the implementation uses decoupled mode only (per Frontend spec Section 6.6) with `requiresBTBHit=true` and the linked-list scheme, the following signals are **eliminated** from the hardware interface:
 
 | Signal | Status | Rationale |
 |--------|--------|-----------|
-| `bpu_predict_is_branch` | **Omit** | BTB hit status returned inline in prediction response; standalone BTB lookup eliminated |
-| `bpu_predict_resp_branch_type` | **Omit** | BTB-provided type returned inline in prediction response |
-| `bpu_predict_req_branch_type` | **Omit** | Not needed when `requiresBTBHit=true`; branch type always derived from BTB |
+| `bpu_predict_is_branch` | **Eliminated** | BTB hit status tracked internally by BAC; not needed in decoupled-mode-only implementation |
+| `bpu_predict_resp_branch_type` | **Eliminated** | BTB-provided type tracked internally by BAC; not needed in decoupled-mode-only implementation |
+| `bpu_predict_req_branch_type` | **Eliminated** | Not needed when `requiresBTBHit=true`; branch type always derived from BTB |
 | `bpu_predict_req_ready` | **Include** | Needed for 2-cycle pipelined configuration; tied to `1` for single-cycle |
-| `bpu_squash_from_commit` | **Omit** | Statistics-only signal; no functional effect. Per-source squash stats tracked externally by BAC |
-| `bpu_placeholder_*` | **Omit** | `branchPlaceholder()` eliminated — merged into `predict_req` |
-| `bpu_insert_history_*` | **Omit** | `insertPredictorHistory()` eliminated — entries allocated at `predict()` time |
-| `bpu_btb_lookup_*` | **Omit** | Standalone BTB lookup eliminated — merged into `predict_req` |
-| `bpu_squash_history_*` (per-entry) | **Omit** | Per-entry `squashHistory()` replaced by bulk `squash_to()` |
+| `bpu_squash_from_commit` | **Eliminated** | Statistics-only signal; no functional effect. Per-source squash stats tracked externally by BAC |
+| `bpu_placeholder_*` | **Eliminated** | `branchPlaceholder()` eliminated — merged into `predict_req` |
+| `bpu_insert_history_*` | **Eliminated** | `insertPredictorHistory()` eliminated — entries allocated at `predict()` time |
+| `bpu_btb_lookup_*` | **Eliminated** | Standalone BTB lookup eliminated — merged into `predict_req` |
+| `bpu_squash_history_*` (per-entry) | **Eliminated** | Per-entry `squashHistory()` replaced by bulk `squash_to()` |
 | `bpu_squash_history_valid/tid/anchor` | **Include** | Bulk `squash_history_req` signals still needed for `squashBpuHistories()` |
-| `instSize` field in hist_buf | **Omit** | Compile-time constant (4) for RISC-V; replaced by `pc + 4` in return address computation |
+| `instSize` field in hist_buf | **Eliminated** | Compile-time constant (4) for RISC-V; replaced by `pc + 4` in return address computation |
 
 ### 8.5 CL Model Structure
 
@@ -1483,7 +1492,8 @@ BPredUnitCL
 │              commit_width=8, commit_latency=5, btb_entries=4096,
 │              btb_ways=4, ras_depth=32, ipred_type=None,
 │              bpu_latency=1)
-├── CalleeIfcCL: predict_req(tid, pc, seqnum, branch_type) -> (taken, target, bb_idx, is_branch, resp_branch_type)
+├── CalleeIfcCL: predict_req(tid, pc, seqnum, branch_type) -> (taken, target, bb_idx)
+│   // is_branch and resp_branch_type eliminated in decoupled-mode-only implementation
 ├── CalleeIfcCL: update_req(done_seqnum, tid)
 ├── CalleeIfcCL: squash_req(tid, bb_idx, type, target, taken)
 ├── CalleeIfcCL: squash_history_req(tid, oldest_anchor)
@@ -1508,7 +1518,7 @@ BPredUnitCL
 
 1. **Interface methods** use `@update_once` (instant response to caller)
 2. **State updates** (hist_buf SRAM, sub-predictor checkpoint SRAMs) use `@update_ff` (next-cycle visible)
-3. **StorageManager** provides `alloc(tid)`, `release_head(tid)`, `squash_to(tid, bb_idx)`, `insert_after(tid, new_idx, pred_idx)`, `get_by_index(idx)`
+3. **StorageManager** provides `alloc(tid)`, `release_head(tid)`, `squash_to(tid, bb_idx)`, `insert_after(tid, new_idx, pred_idx)`, `get_by_index(idx)`, `get_oldest(tid)`, `reset(tid)`
 4. **Bits signals** (bb_idx, seqnum) use `mk_bits(n)` for parameterized widths
 5. **Pluggable cPred**: `CalleeIfcCL` interface on BPredUnitCL; concrete cPred provides matching `CalleeIfcCL`
 6. **No cross-level bridging needed**: All components are CL; use `//=` for interface connections

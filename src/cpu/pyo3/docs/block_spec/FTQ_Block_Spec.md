@@ -130,8 +130,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 
 > **Note on `ftq_seqnum` — pass-through only:** The FTQ never uses `ft_seqnum`
 > for internal logic — no comparison, no indexing, no CAM lookup. It is stored
-> at enqueue and forwarded to Fetch (and BAC during `forAllBackward` iteration)
-> for their consumption. Implementers should not add seqnum-based lookup logic
+> at enqueue and forwarded to Fetch for its consumption. Implementers should not add seqnum-based lookup logic
 > to the FTQ; the FTQ's entry identification is by position (head/tail index),
 > not by sequence number.
 >
@@ -139,17 +138,13 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > pass-through only and never used by FTQ-internal logic, it can optionally
 > bypass the FTQ SRAM entirely. Instead of storing `FTSeqNumWidth` bits per
 > SRAM entry, the sequence number can be forwarded directly from the
-> `bac_to_ftq` pipeline register to the `ftq_to_fetch` output (and to the
-> iteration interface) without SRAM storage. This saves `FTSeqNumWidth` bits
-> per entry (48 bits with the default width), reducing the per-entry SRAM
-> footprint from ~253 bits to ~204 bits for RV64 with BasicBlockIdxWidth=8. The
-> trade-off is that `ft_seqnum` is not available during backward iteration
-> (`squashBpuHistories()`) unless BAC maintains its own seqnum tracking. If
-> BAC's squash logic does not require the seqnum from FTQ entries (the C++
-> code at [bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481)
-> only reads `bpuHistory` from each entry, not `ftSeqNum`), the bypass is
-> safe. Implementers should verify that no other consumer requires seqnum
-> from the FTQ SRAM before omitting it.
+> `bac_to_ftq` pipeline register to the `ftq_to_fetch` output without SRAM
+> storage. This saves `FTSeqNumWidth` bits per entry (48 bits with the default
+> width), reducing the per-entry SRAM footprint from ~253 bits to ~204 bits for
+> RV64 with BasicBlockIdxWidth=8. Since the new-scheme `get_oldest_bpu_anchor()`
+> forward walk only reads `bpu_history_valid` and `bb_idx` (not `ft_seqnum`),
+> the bypass is safe. Implementers should verify that no other consumer
+> requires seqnum from the FTQ SRAM before omitting it.
 
 > **FTQ entry size — concrete numerical example (RV64, FTQSize=8):**
 >
@@ -288,13 +283,9 @@ inclusive**. This has the following implications:
      immediately after `end_pc`). The next fetch target will start at this
      next sequential PC. This case occurs when a basic block is longer than
      `fetchTargetWidth` bytes and contains no BTB-resident branches.
-3. **BPU history attached** by BAC after prediction — the `bb_idx` checkpoint
-   index is allocated by `StorageManager.alloc(tid)` and stored in the FTQ
-   entry; `bpu_history_valid` is set to `1` (implicit at insertion, see
-   Section 3.1 note).
-4. **Inserted** into FTQ via `ftq->insert(tid, fetchTarget)`.
-5. **Consumed** by Fetch via `ftq->readHead(tid)` then `ftq->popHead(tid)`.
-6. **BPU history detached** — `bpu_history_valid` is cleared to `0` and `bb_idx` is cleared to `0` when the BPU processes the history entry. Two mechanisms clear these fields:
+3. **Inserted** into FTQ via `ftq->insert(tid, fetchTarget)`. The `bb_idx` checkpoint index (allocated by `StorageManager.alloc(tid)` during `predict()`) is already populated in the entry; `bpu_history_valid` is implicitly `1` at insertion (not carried on the `bac_to_ftq` interface, see Section 3.1 note).
+4. **Consumed** by Fetch via `ftq->readHead(tid)` then `ftq->popHead(tid)`.
+5. **BPU history detached** — `bpu_history_valid` is cleared to `0` and `bb_idx` is cleared to `0` when the BPU processes the history entry. Two mechanisms clear these fields:
    - **updatePreDecode normal match** (Frontend spec Section 3.3, Cases 1 and 4): BAC's `updatePreDecode` clears `bb_idx = 0` and `bpu_history_valid = False` on the head FTQ entry after the pre-decoded instruction matches the BPU prediction (Case 1: normal match) or after a BTB-miss branch is handled (Case 4). This is the normal (non-failure) path that allows `popHead()` to succeed. BAC asserts `ftq_clear_head_history[tid]` to perform this clearing (see Section 3.5).
    - **squashBpuHistories()**: Bulk `squash_to()` on all BPU SRAMs clears all entries' `bpu_history_valid` flags as part of the FTQ squash/reset. This is the recovery path after misprediction or pipeline flush.
    If `popHead()` finds `bpu_history_valid == 1` (i.e., neither mechanism has cleared it yet), it returns failure (see Section 2.3.2).
@@ -859,7 +850,7 @@ by the unified linked-list `StorageManager` (see Frontend spec Section 2.2).
 | `ftqStatus[tid]` | `Status` enum | Per-thread FTQ status (Invalid, Valid, Locked) |
 | `count[tid]` | `unsigned` (implicit in gem5 via `list.size()`) | Number of entries in per-thread queue. In hardware, this is `StorageManager.count[tid]`. |
 | `ftq_head_reg[tid]` | N/A (gem5 returns pointer) / FetchTarget struct register (HW) | Registered copy of the head entry for combinational access by Fetch. In gem5, `readHead()` returns `ftq[tid].front()` — a direct pointer providing zero-latency access. In hardware, a pure SRAM read has 1-cycle latency, so the head entry must be held in a register to enable same-cycle combinational output on the `ftq_to_fetch` interface. Updated when: (a) a new entry becomes head after `popHead()` advances the head pointer via `StorageManager.release_head(tid)` — requires a 1-cycle SRAM read of `data[head[tid]]` before the register is updated (see SRAM read latency note below), (b) an `insert()` into an empty queue makes the new entry the head — the entry is written to SRAM in the same cycle and can be forwarded to `ftq_head_reg` without an additional SRAM read, (c) `squash()` or `resetState()` clears the queue (register invalidated). The register is gated by `ftq_head_valid`: when the FTQ is Invalid or empty, the register contents are don't-care and Fetch must not consume them. |
-| `iter_idx[tid]` | N/A (gem5 uses list iterator) / log2(N) bits (HW) | Iteration index for forward/backward iteration. Under the new scheme, `squashBpuHistories()` walks forward from `head[tid]` to find the oldest anchor (see Section 2.8, `get_oldest_bpu_anchor`). The backward iteration protocol (Section 3.5.1) is retained for compatibility with the gem5 C++ model. In gem5, `forAllBackward` uses `std::list::rbegin/rend` iterators — no explicit index is needed. In hardware, the linked-list StorageManager supports traversal via `next` pointers. Set to `head[tid]` on forward iteration start, or `tail[tid]` on backward iteration start. Advanced via `next` pointers on `ftq_iter_next`. Only active during an iteration sequence; don't-care otherwise. See Section 3.5.1 for the iteration protocol. |
+| `iter_idx[tid]` | N/A (gem5 uses list iterator) / log2(N) bits (HW) | Iteration index for forward walk. Under the new scheme, `squashBpuHistories()` walks forward from `head[tid]` to find the oldest anchor via `get_oldest_bpu_anchor()` (see Section 2.8). The legacy backward iteration protocol has been removed from the RTL interface (see Section 3.5.1). The CL model retains a synchronous `for_all_backward(tid, callback)` method for simulation compatibility (see Section 9.6). In gem5, `forAllBackward` uses `std::list::rbegin/rend` iterators — no explicit index is needed. In hardware, the linked-list StorageManager supports traversal via `next` pointers. Set to `head[tid]` on forward walk start. Advanced via `next` pointers. Only active during an iteration sequence; don't-care otherwise. See Section 3.5.1 for the new-scheme anchor discovery protocol. |
 
 > **SRAM read latency for `ftq_head_reg` update after `popHead()`:** After a
 > successful `popHead()`, the head pointer advances to the next entry via
@@ -945,21 +936,23 @@ by the unified linked-list `StorageManager` (see Frontend spec Section 2.2).
 
 > **`ftq_head_valid` / `ftq_head_reg` next-state truth table:** The following
 > table defines the next-state logic for `ftq_head_valid` and `ftq_head_reg`
-> covering all concurrent events. Priority: squash > iter_start > popHead failure >
+> covering all concurrent events. Priority: squash > anchor_walk_start > popHead failure >
 > popHead success > insert > invalidate. "Pending SRAM read" means a `popHead()` was
 > issued in the previous cycle and the new head data is not yet in the register.
+> "anchor_walk_start" refers to the `get_oldest_bpu_anchor()` forward walk initiation
+> (replaces the legacy `ftq_iter_start` signal — see Section 3.5.1).
 >
 > **Common-case summary (before the full truth table):**
 > - **Successful popHead with entries remaining:** `ftq_head_valid` deasserted for 1 cycle (SRAM read bubble), then re-asserted when new head data arrives in `ftq_head_reg`.
 > - **Successful popHead emptying the queue:** `ftq_head_valid` stays deasserted until a new entry is inserted.
 > - **Insert into empty queue:** `ftq_head_valid` asserted immediately (data forwarded from `bac_to_ftq`, no SRAM read needed).
-> - **Squash or iter_start:** `ftq_head_valid` deasserted immediately; re-asserted after squash completes and new entries arrive, or after iteration finishes and squash clears the queue.
+> - **Squash or anchor_walk_start:** `ftq_head_valid` deasserted immediately; re-asserted after squash completes and new entries arrive, or after the anchor walk finishes and squash clears the queue.
 > - **PopHead failure or invalidate:** `ftq_head_valid` deasserted (FTQ → Invalid, consumption blocked).
 >
-> | squash | iter_start | popHead success | popHead fail | insert | invalidate | count_next | ftq_head_valid_next | ftq_head_reg_next | Notes |
-> |--------|------------|----------------|-------------|--------|------------|------------|--------------------|--------------------|-------|
+> | squash | anchor_walk_start | popHead success | popHead fail | insert | invalidate | count_next | ftq_head_valid_next | ftq_head_reg_next | Notes |
+> |--------|-------------------|----------------|-------------|--------|------------|------------|--------------------|--------------------|-------|
 > | 1 | X | X | X | X | X | 0 | 0 | don't-care | Squash clears all; register invalidated |
-> | 0 | 1 | X | X | X | X | count | 0 | don't-care | Iteration start: deassert head_valid to block Fetch consumption during squashBpuHistories() |
+> | 0 | 1 | X | X | X | X | count | 0 | don't-care | Anchor walk start: deassert head_valid to block Fetch consumption during get_oldest_bpu_anchor() forward walk |
 > | 0 | 0 | 1 | 0 | 0 | 0 | count-1 | count_next>0 ? (pending SRAM read, valid next cycle) : 0 | count_next>0 ? (SRAM read pending) : don't-care | Successful pop; 1-cycle bubble if queue not empty |
 > | 0 | 0 | 1 | 0 | 1 | 0 | count-1+1 | count_next>0 ? (pending SRAM read or forward) : 0 | count_next>0 ? (SRAM read pending) : don't-care | Concurrent pop+insert; net count unchanged if both |
 > | 0 | 0 | 0 | 1 | X | 0 | count or count-1 | 0 | don't-care | Pop failure → Invalid; register invalidated |
@@ -1045,8 +1038,11 @@ empty signal suffices.
 
 ### 2.11 Iterator Operations
 
-The FTQ supports forward and backward iteration over all entries for a given
-thread. These are used by BAC during squash recovery and history management:
+The FTQ supports iteration over all entries for a given thread. Under the
+new scheme, the primary mechanism is forward walk from `head[tid]` (used by
+`get_oldest_bpu_anchor()`); backward iteration has been eliminated from the
+RTL interface. These are used by BAC during squash recovery and history
+management:
 
 - **`forAllForward(tid, f)`** — Applies function `f` to each entry from
   head to tail. **Dead code:** `forAllForward` has no callers in the
@@ -1060,37 +1056,39 @@ thread. These are used by BAC during squash recovery and history management:
   walk from `head[tid]` following `next` pointers (same mechanism as
   `forAllBackward` but in the opposite direction).
 - **`forAllBackward(tid, f)`** — Applies function `f` to each entry from
-  tail to head. Historically used by BAC's `squashBpuHistories()` to detach
-  history entries in reverse order (newest first). Under the new scheme
-  aligned with the Frontend spec, `squashBpuHistories()` uses a forward walk
-  from head to find the oldest anchor and then bulk `squash_to()` for all 4
-  BPU SRAMs; `forAllBackward` is no longer the primary squash mechanism.
-  It remains defined for potential debug or consistency-check use
-  ([bac.cc:474-480](file:///home/cp/gem5/src/cpu/o3/bac.cc#L474-L480)).
+  tail to head. **Legacy — eliminated from RTL interface.** Under the new
+  scheme aligned with the Frontend spec, `squashBpuHistories()` uses a forward
+  walk from head to find the oldest anchor via `get_oldest_bpu_anchor()` and
+  then bulk `squash_to()` for all 4 BPU SRAMs; `forAllBackward` is no longer
+  the primary squash mechanism and has been removed from the hardware interface
+  (see Section 3.5.1). The CL model retains a synchronous `for_all_backward()`
+  method for simulation compatibility (see Section 9.6). The gem5 C++ code
+  at [bac.cc:474-480](file:///home/cp/gem5/src/cpu/o3/bac.cc#L474-L480) still
+  uses `forAllBackward` for `squashBpuHistories()`.
 
-> **HW note:** In the linked-list StorageManager, forward iteration walks
-> from `head[tid]` following `next` pointers; backward iteration walks from
-> `tail[tid]` following `next` pointers (the linked list is singly-linked,
-> so backward iteration requires tracking the predecessor or using the
-> iteration protocol in Section 3.5.1). Under the new scheme,
-> `squashBpuHistories()` performs a forward walk from `head[tid]` to find
-> the oldest anchor (the first entry with `bpu_history_valid == 1`), which
-> takes O(count[tid]) cycles if done one entry per cycle. Once the anchor
+> **HW note:** In the linked-list StorageManager, the forward walk from
+> `head[tid]` following `next` pointers is the primary iteration mechanism
+> under the new scheme. `get_oldest_bpu_anchor()` uses this forward walk
+> to find the first entry with `bpu_history_valid == 1`, which takes
+> O(count[tid]) cycles if done one entry per cycle. Once the anchor
 > is found, bulk `squash_to(oldest_anchor)` on all BPU SRAMs completes in
 > O(1), enabling immediate prediction restart. The background FSM frees
-> entries over multiple cycles without blocking the critical path.
+> entries over multiple cycles without blocking the critical path. The
+> legacy backward iteration (tail→head) has been removed from the RTL
+> interface; the CL model retains `for_all_backward()` for simulation
+> compatibility only.
 
 > **HW note on `squashBpuHistories()` race with `popHead`:** In a pipelined hardware
 > implementation, BAC's `squashBpuHistories()` (forward walk from head to find
-> oldest anchor) and Fetch's `popHead()` may execute concurrently. For the **same thread**, the
-> `ftq_iter_start[tid]` signal implicitly deasserts `ftq_head_valid[tid]`,
+> oldest anchor via `get_oldest_bpu_anchor()`) and Fetch's `popHead()` may execute concurrently. For the **same thread**, the
+> `get_oldest_bpu_anchor()` walk implicitly deasserts `ftq_head_valid[tid]`,
 > preventing Fetch from calling `popHead()` (precondition:
 > `ftq_head_ready[tid] == 1`). This is necessary because the FTQ may be in
 > `Valid` state during BAC-initiated squash iteration (see Section 3.5.1
 > SRAM port arbitration for details). For **different threads**, the
 > per-thread StorageManager instances are independent, so no arbitration
 > is needed. If a shared SRAM design is used instead, `popHead` (Fetch
-> consumption) takes priority over iteration — the iteration
+> consumption) takes priority over the forward walk — the walk
 > stalls for one cycle while the pop completes.
 
 ---
@@ -1139,10 +1137,6 @@ Detailed signal descriptions are in the subsections that follow.
 | `ftq_squash` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
 | `ftq_lock` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
 | `ftq_clear_head_history` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
-| `ftq_iter_start` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5.1 |
-| `ftq_iter_entry` | FetchTarget struct | FTQ → BAC | Combinational | FTQ → BAC | 3.5.1 |
-| `ftq_iter_next` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5.1 |
-| `ftq_iter_done` | MaxThreads | FTQ → BAC | Combinational | FTQ → BAC | 3.5.1 |
 | `ftq_ready` | MaxThreads | FTQ → BAC | Combinational | FTQ → BAC | 3.6 |
 | `ftq_locked` | MaxThreads | FTQ → BAC | Combinational | FTQ → BAC | 3.6 |
 
@@ -1359,79 +1353,52 @@ must be a formal request/response handshake with failure signaling.
 > should use this block spec as the authoritative source for detailed control
 > signal definitions.
 
-### 3.5.1 BPU-Squash Iteration Interface
+### 3.5.1 BPU-Squash Anchor Discovery (New Scheme)
 
-> **New scheme note:** Under the new linked-list StorageManager scheme (Frontend
-> spec Section 2.2), `squashBpuHistories()` uses a **forward walk from
-> `head[tid]`** to find the oldest entry with `bpu_history_valid == 1`
-> (the oldest anchor), then performs a bulk `squash_to(oldest_anchor)` across
-> all 4 BPU SRAMs. This achieves O(1) prediction restart. The backward
-> iteration protocol defined below is retained for compatibility with the
-> gem5 C++ model and for potential debug/consistency-check use. Production
-> RTL should implement the forward-walk + bulk-`squash_to()` approach
-> described in Frontend spec Section 3.5.2.
+Under the new linked-list StorageManager scheme (Frontend spec Section 2.2),
+`squashBpuHistories()` uses a **forward walk from `head[tid]`** to find the
+oldest entry with `bpu_history_valid == 1` (the oldest anchor), then performs
+a bulk `squash_to(oldest_anchor)` across all 4 BPU SRAMs. This achieves O(1)
+prediction restart. The FTQ provides `get_oldest_bpu_anchor(tid)` (Section 2.8)
+for this purpose — it walks forward from `head[tid]` following `next` pointers
+and returns the `bb_idx` of the first entry with `bpu_history_valid == 1`.
 
-BAC's `squashBpuHistories()` iterates over FTQ entries to find the oldest
-BPU anchor and perform bulk `squash_to()` on all BPU SRAMs before calling
-`ftq->squash()`. In hardware, this requires a multi-cycle SRAM iteration
-protocol. The following signals define the interface:
+**New-scheme protocol (production RTL):**
 
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `ftq_iter_start[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Initiate backward iteration. BAC asserts this for one cycle to start iterating from the tail. FTQ sets internal `iter_idx[tid] = tail[tid]` |
-| `ftq_iter_entry` | FetchTarget struct | FTQ → BAC | Combinational | Current iteration entry. Valid on the cycle after `ftq_iter_start` or `ftq_iter_next`. Contains the entry at `iter_idx[tid]`. BAC reads `bb_idx` and `bpu_history_valid` from this struct to perform BPU-squash |
-| `ftq_iter_next[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Advance to the next (older) entry. BAC asserts this for one cycle after processing the current entry. FTQ advances `iter_idx[tid]` by walking the linked list via `next` pointers (or, for singly-linked backward traversal, uses a predecessor-tracking scheme) |
-| `ftq_iter_done[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Iteration complete. Asserted when `iter_idx[tid]` has reached the head entry (all entries processed). BAC then asserts `ftq_squash[tid]` |
+1. BAC calls `ftq.get_oldest_bpu_anchor(tid)` — walks forward from `head[tid]`,
+   one entry per cycle, until finding the first entry with `bpu_history_valid == 1`.
+   Returns the `bb_idx` of that entry (the oldest anchor), or `INVALID` if no
+   entry has `bpu_history_valid == 1`.
+2. BAC performs bulk `squash_to(oldest_anchor)` on all 4 BPU SRAMs — O(1)
+   prediction restart.
+3. BAC asserts `ftq_squash[tid]` to clear the FTQ.
 
-**Protocol:**
-1. BAC asserts `ftq_iter_start[tid]` for one cycle.
-2. FTQ sets `iter_idx[tid] = tail[tid]` and drives `ftq_iter_entry` with `data[tail[tid]]` on the next cycle.
-3. BAC reads `ftq_iter_entry.bpu_history_valid` and `bb_idx`, performs BPU-squash for this entry.
-4. BAC asserts `ftq_iter_next[tid]` to advance to the next older entry. FTQ walks the linked list backward (tracking predecessor from head) to find the previous entry.
-5. Repeat steps 2–4 until `ftq_iter_done[tid]` is asserted.
-6. BAC asserts `ftq_squash[tid]` to clear the FTQ.
+**Latency:** The forward walk takes at most `count[tid]` cycles (one entry per
+cycle). For the default FTQSize=8, this is ≤ 8 cycles. Once the anchor is found,
+bulk `squash_to()` completes in O(1). The background FSM frees entries over
+multiple cycles without blocking the critical path.
 
-> **Note on singly-linked backward traversal:** The StorageManager uses a
-> singly-linked list (`next` pointers only). Backward iteration (tail→head)
-> requires either: (a) tracking the predecessor by walking from head each
-> step (O(N²) total, acceptable for small FTQSize ≤ 16), or (b) maintaining
-> a small `prev[N]` array for backward links. Option (a) is recommended for
-> FTQSize ≤ 16 since the iteration is off the critical path (squash recovery).
-> Alternatively, the iteration can walk forward from head to tail (simpler,
-> O(N) total) and apply the squash callback in forward order — the BAC spec
-> should verify that forward-order squash is functionally equivalent.
+**SRAM port arbitration:** The forward walk uses Read port 1 (time-multiplexed
+with Fetch head reads). To prevent Fetch from consuming entries during the walk,
+`get_oldest_bpu_anchor()` implicitly deasserts `ftq_head_valid[tid]` for the
+duration of the walk — Fetch sees `ftq_head_ready[tid] == 0` and does not
+attempt consumption. This is necessary because the FTQ may be in `Valid` state
+during BAC-initiated squash (e.g., Commit/Decode squash at
+[bac.cc:300-301](file:///home/cp/gem5/src/cpu/o3/bac.cc#L300-L301)), where BAC
+calls `squashBpuHistories()` before `ftq->squash()`. After `ftq_squash[tid]`
+clears the FTQ, `ftq_head_valid` stays deasserted until a new entry is inserted.
+For **different threads**, the per-thread StorageManager instances are independent,
+so the walk on one thread does not affect Fetch consumption on another.
 
-**SRAM port arbitration:** The iteration uses Read port 1 (time-multiplexed with Fetch head reads). To prevent Fetch from consuming entries during iteration, `ftq_iter_start[tid]` implicitly deasserts `ftq_head_valid[tid]` for the duration of the iteration — Fetch sees `ftq_head_ready[tid] == 0` and does not attempt consumption. This is necessary because the FTQ may be in `Valid` state during BAC-initiated squash iteration (e.g., Commit/Decode squash at [bac.cc:300-301](file:///home/cp/gem5/src/cpu/o3/bac.cc#L300-L301)), where BAC calls `squashBpuHistories()` before `ftq->squash()`. In gem5, sequential stage execution prevents concurrent access; in hardware, the implicit head-valid deassertion provides the same guarantee. After `ftq_squash[tid]` clears the FTQ, `ftq_head_valid` stays deasserted until a new entry is inserted. For **different threads**, the per-thread StorageManager instances are independent, so iteration on one thread does not affect Fetch consumption on another.
-
-**Latency:** The iteration takes `count[tid]` cycles (one entry per cycle). For the default FTQSize=8, this is up to 8 cycles.
-
-> **Note on forward iteration:** Under the new scheme, `squashBpuHistories()`
-> uses a forward walk from `head[tid]` to find the oldest anchor (see
-> Section 2.8, `get_oldest_bpu_anchor`). This is a simple forward scan,
-> not the full `forAllForward` protocol. `forAllForward` is dead code in
-> gem5 (zero call sites, see Section 2.11) and is omitted from the hardware
-> implementation. The backward iteration protocol defined above is retained
-> for compatibility with the gem5 C++ model and for potential debug use.
-
-> **CL implementation design choice — synchronous `for_all_backward()`:**
-> The PyMTL3 CL model replaces the multi-cycle `iterStart`/`iterNext`/`iterDone`
-> protocol with a synchronous `for_all_backward(tid, callback)` method. This
-> method iterates over all entries for a given thread from tail to head, applying
-> the callback function to each entry within a single `@update_once` call. This
-> matches gem5's functional simulation semantics where `squashBpuHistories()`
-> iterates all entries in one cycle. The necessary iteration state (entry positions)
-> is stored as registers to enable this implementation.
->
-> **Rationale:** The multi-cycle protocol adds interface complexity (4 signals,
-> handshake state machine) that is unnecessary in the CL model. The synchronous
-> approach is simpler, matches the gem5 semantics, and avoids the need for
-> `iter_idx`/`iter_active` state management. Production RTL should implement
-> the multi-cycle protocol for SRAM port arbitration and timing closure.
->
-> **API:** `for_all_backward(tid, callback)` where `callback(entry)` is called
-> for each entry from tail to head. The callback can read and modify entry fields
-> (e.g., clear `bpu_history_valid`). The iteration is atomic — no interleaving
-> with other operations.
+> **Legacy backward iteration — removed from RTL interface:** The previous
+> design used a backward iteration protocol (`ftq_iter_start`, `ftq_iter_entry`,
+> `ftq_iter_next`, `ftq_iter_done`) for `squashBpuHistories()` to iterate from
+> tail to head. This protocol has been **eliminated from the RTL interface** in
+> favor of the forward-walk `get_oldest_bpu_anchor()` approach. The CL model
+> retains a synchronous `for_all_backward(tid, callback)` method for simulation
+> compatibility (see Section 9.6), but production RTL must use the forward-walk
+> approach. The backward iteration signals are no longer part of the FTQ's
+> hardware interface.
 
 ### 3.6 FTQ → BAC: Status Signals
 
@@ -1815,14 +1782,14 @@ in the same cycle, the net effect is:
 
     Note on derived output signal ftq_head_valid: The ftq_head_valid signal
     is a derived output (not a state variable of ftqStatus). It is affected
-    by ftq_iter_start independently of the ftqStatus state machine — when
-    BAC asserts ftq_iter_start[tid] to begin squashBpuHistories() backward
-    iteration, ftq_head_valid[tid] is implicitly deasserted to prevent Fetch
-    from consuming entries during iteration, even though ftqStatus[tid] may
-    remain Valid (see Section 2.7 truth table and Section 3.5.1 SRAM port
-    arbitration). This side effect is not visible in the ftqStatus state
-    machine diagram above because ftqStatus does not change — only the
-    derived ftq_head_valid output is affected.
+    by the get_oldest_bpu_anchor() forward walk independently of the ftqStatus
+    state machine — when BAC initiates the forward walk to find the oldest
+    BPU anchor for squashBpuHistories(), ftq_head_valid[tid] is implicitly
+    deasserted to prevent Fetch from consuming entries during the walk, even
+    though ftqStatus[tid] may remain Valid (see Section 2.7 truth table and
+    Section 3.5.1 SRAM port arbitration). This side effect is not visible in
+    the ftqStatus state machine diagram above because ftqStatus does not
+    change — only the derived ftq_head_valid output is affected.
 ```
 
 ### 5.3 State Descriptions
@@ -1991,7 +1958,7 @@ notifications or assert checks.
 > | `ftq_head_reg` (251 bits) | 32 bytes | 128 bytes | Registered head buffer |
 > | Status FSM register (2 bits) | <1 byte | <1 byte | 3-state encoding (Invalid/Valid/Locked) |
 > | Head/tail/count pointers | ~4 bytes | ~16 bytes | log2(N) + log2(N) + log2(N+1) bits, INVALID sentinel |
-> | `iter_idx` register | ~1 byte | ~4 bytes | log2(N) bits per thread for backward iteration |
+> | `iter_idx` register | ~1 byte | ~4 bytes | log2(N) bits per thread for forward walk (`get_oldest_bpu_anchor()`) |
 > | Priority encoder (N-way) | ~50 gates | ~50 gates | Shared across threads for `alloc()` |
 > | **Total** | **~292 bytes** | **~1.2 KB** | Excluding SRAM macro overhead |
 
@@ -2040,8 +2007,8 @@ notifications or assert checks.
 | `size()` | O(n) traversal or maintained counter | Direct counter register per thread (`count[tid]`) |
 | `push_back()` | Heap allocation + pointer manipulation | `StorageManager.alloc(tid)` — priority encoder on `~valid`, write payload, link after tail |
 | `pop_front()` | Pointer update + deallocation | `StorageManager.release_head(tid)` — `head[tid] = next[old]`, clear valid bit |
-| Forward iteration | Pointer chase through linked list | Walk from `head[tid]` following `next` pointers |
-| Backward iteration | Reverse pointer chase | Walk from `head[tid]` tracking predecessor, or use `prev[N]` array |
+| Forward iteration | Pointer chase through linked list | Walk from `head[tid]` following `next` pointers (used by `get_oldest_bpu_anchor()`) |
+| Backward iteration | Reverse pointer chase | **Eliminated from RTL interface.** Replaced by forward walk via `get_oldest_bpu_anchor()`. CL model retains `for_all_backward()` for simulation compatibility |
 
 **Rationale:** The linked-list StorageManager replaces the circular SRAM buffer
 with modulo arithmetic. Key advantages:
@@ -2055,14 +2022,11 @@ with modulo arithmetic. Key advantages:
 2. **No modulo arithmetic** — head/tail use `INVALID` sentinels instead of
    wrapping indices. This simplifies pointer management and eliminates the
    need for modular comparison logic.
-3. **Middle insertion** — `StorageManager.insert_after()` supports placeholder
-   entries allocated during `updatePreDecode` (which occur after `predict()`
-   allocations for subsequent fetch targets).
-4. **Unified design** — the same StorageManager is used for all five frontend
+3. **Unified design** — the same StorageManager is used for all five frontend
    storage structures (FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt).
-5. **O(1) squash** — `StorageManager.squash_to(tid, bb_idx)` updates the
+4. **O(1) squash** — `StorageManager.squash_to(tid, bb_idx)` updates the
    tail pointer in one cycle; background FSM frees entries over multiple cycles.
-6. **No `tid` field** — per-thread `head`/`tail` pointers make the `tid` field
+5. **No `tid` field** — per-thread `head`/`tail` pointers make the `tid` field
    in each entry redundant, saving ThreadIdWidth bits per entry.
 
 **SRAM port requirements (per thread):**
@@ -2071,13 +2035,13 @@ with modulo arithmetic. Key advantages:
 |------|-----------|------|-------|-------------|
 | Write port 1 | BAC → FTQ | `insert()` via `StorageManager.alloc(tid)` | 1 entry/cycle | BAC enqueue at allocated index. Active when `bac_to_ftq.ftq_entry_valid == 1` and `ftq_full[tid] == 0`. The SRAM write-enable signal is derived combinationally from `ftq_entry_valid && !ftq_full[tid]`. |
 | Read port 1 | FTQ head → Fetch | `readHead()` / `popHead()` | 1 entry/cycle | Fetch reads head entry via `data[head[tid]]`. Active when `ftq_head_valid == 1`. |
-| Read port 2 (optional) | FTQ iteration → BPU | `squashBpuHistories()` via `forAllBackward()` | 1 entry/cycle | Linked-list traversal for BPU history cleanup during squash. This port can share with Read port 1 since Fetch does not consume during squash (FTQ is Invalid or being squashed). If time-multiplexed with Read port 1, the `squashBpuHistories()` iteration takes O(count[tid]) cycles. |
+| Read port 2 (optional) | FTQ iteration → BPU | `squashBpuHistories()` via `get_oldest_bpu_anchor()` forward walk | 1 entry/cycle | Linked-list forward traversal for BPU anchor discovery during squash. This port can share with Read port 1 since Fetch does not consume during the anchor walk (head_valid deasserted). If time-multiplexed with Read port 1, the forward walk takes O(count[tid]) cycles. |
 
 **Minimum SRAM configuration:** 1 write port + 1 read port (with time-multiplexing
-for squash iteration). **Full-performance configuration:** 1 write port + 2 read
-ports (allowing concurrent Fetch consumption and squash iteration, though this
-combination does not arise in practice since Fetch cannot consume while the FTQ
-is being squashed).
+for anchor walk). **Full-performance configuration:** 1 write port + 2 read
+ports (allowing concurrent Fetch consumption and anchor walk, though this
+combination does not arise in practice since Fetch cannot consume while the
+anchor walk is in progress).
 
 **`actuallyTaken` write-back — no additional FTQ SRAM write port required:**
 
@@ -2118,8 +2082,11 @@ co-locate BPU state with FTQ entries.
 takes O(count[tid]) cycles. Once the anchor is found, bulk `squash_to()`
 on all BPU SRAMs completes in O(1) for prediction restart. The background
 FSM frees entries over multiple cycles without blocking the critical path.
-The `forAllForward` and `forAllBackward` iteration operations walk the
-linked list following `next` pointers, bounded by `count[tid]`.
+The `get_oldest_bpu_anchor()` forward walk follows `next` pointers from
+head, bounded by `count[tid]`. The legacy `forAllForward` and `forAllBackward`
+iteration operations have been eliminated from the RTL interface (see
+Section 3.5.1); the CL model retains `for_all_backward()` for simulation
+compatibility.
 
 **Per-thread StorageManager instances:** With MaxThreads=4, each thread has
 its own independent `head[tid]`/`tail[tid]`/`count[tid]` pointers within a
@@ -2444,12 +2411,12 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 |---------------|-----------|-----------|
 | **SRAM structure** | Shared linked-list StorageManager | Single `StorageManager` with `data[N]`, `next[N]`, `valid[N]` shared across all threads. Per-thread `head[tid]`/`tail[tid]`/`count[tid]` pointers segregate entries by thread without a `tid` field in each entry. Alternative: per-thread StorageManager instances (T independent managers for MaxThreads=T) — see Section 7.1 for trade-off analysis. Shared manager chosen for simplicity in CL model; per-thread managers recommended for production RTL for natural concurrent access without port arbitration |
 | **Speculative prefetch** | Not implemented | Option B (shadow register with idle-cycle prefetch) and Option A (second read port) are documented design options but not implemented in the current CL model. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is. Option B is recommended for production RTL when `maxFTPerCycle=1` |
-| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Stored in per-thread `_head_seqnum[tid]` register for head entry forwarding. Saves 48 bits/entry (19% area reduction: 251→203 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum`. Not available during `forAllBackward()` iteration — BAC must maintain its own seqnum tracking if needed |
+| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Stored in per-thread `_head_seqnum[tid]` register for head entry forwarding. Saves 48 bits/entry (19% area reduction: 251→203 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum`. Not available during `get_oldest_bpu_anchor()` forward walk or CL model's legacy `for_all_backward()` iteration — BAC must maintain its own seqnum tracking if needed |
 | **tid field** | Omitted from SRAM entry | Linked-list StorageManager uses per-thread `head[tid]`/`tail[tid]` pointers — the `tid` field is redundant. CL model may retain `tid` for filtering convenience in shared-manager mode. Production RTL omits `tid` entirely |
 | **actuallyTaken** | Store in BPU metadata SRAM | Not in FTQ entry. Avoids hidden third SRAM write port. Matches gem5 C++ implementation |
 | **end_pc null encoding** | MaxAddr sentinel | Eliminates dedicated `ftq_end_pc_valid` bit. Simpler than explicit valid bit |
 | **Status enum** | 3 states: Invalid=0, Valid=1, Locked=2 | Omit `Full` state (dead code -- never assigned in C++). Use counter comparison (`count[tid] >= FTQSize`) for fullness detection. HW encoding: Invalid=0, Valid=1, Locked=2 (C++ Full=2 omitted, Locked remapped from 3 to 2) |
-| **bpu_history_valid** | Implicit True at insertion | Not carried on `bac_to_ftq` interface. Hardcoded to `True` when entry is created in FTQ. Cleared to `False` by `squashBpuHistories()` via `for_all_backward()`. Matches spec Section 3.1 note on `bpu_history_valid` |
+| **bpu_history_valid** | Implicit True at insertion | Not carried on `bac_to_ftq` interface. Hardcoded to `True` when entry is created in FTQ. Cleared to `False` by `squashBpuHistories()` — in the new scheme via `get_oldest_bpu_anchor()` forward walk + bulk `squash_to()`; in the CL model via legacy `for_all_backward()`. Matches spec Section 3.1 note on `bpu_history_valid` |
 | **unlock()** | No-op | Per spec Section 2.6.2, the FTQ is not explicitly unlocked. Lock resolves through `popHead()` failure → `Invalid` → BAC `squash()` → `Valid` path. The `unlock()` method exists as a placeholder but performs no state transition |
 
 ### 9.3 Dead Code Handling
@@ -2467,7 +2434,7 @@ The following C++ artifacts are **omitted** from the CL model:
 | `unlock()` functional logic | 2.6.2 | Implement as no-op. Per spec Section 2.6.2, the FTQ is not explicitly unlocked — lock resolves through `popHead()` failure path. Method exists as placeholder for interface compatibility but performs no state transition |
 | `ftq_next_reg` shadow register | 2.7 | Omit from CL model. Option B speculative prefetch not implemented. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is |
 | `gate_clock` | 9.4 | Omit from CL model. Clock gating is a power optimization not needed for functional correctness in CL simulation |
-| `iterStart`/`iterNext`/`iterDone` interface | 3.5.1 | Replaced by synchronous `for_all_backward(tid, callback)` method. See Section 3.5.1 for the design choice |
+| `iterStart`/`iterNext`/`iterDone` interface | 3.5.1 | **Eliminated from RTL interface.** Replaced by `get_oldest_bpu_anchor()` forward walk (Section 2.8). The CL model retains synchronous `for_all_backward(tid, callback)` for simulation compatibility (see Section 9.6) |
 
 ### 9.4 Clock Gating Strategy
 
@@ -2490,6 +2457,7 @@ Control signal: `gate_clock[tid] = (ftqStatus[tid] == Valid && count[tid] == 0) 
 | `ftq_end_pc_valid` | **Omit** | Replaced by `MaxAddr` sentinel encoding |
 | `ftq_entry_valid` (per-entry) | **Omit** | Entry validity is implicit from position relative to head/tail pointers |
 | `ftq_bpu_history_valid` on `bac_to_ftq` | **Omit from interface** | Implicitly `True` at insertion (hardcoded in FTQ). Not carried on the `bac_to_ftq` interface per Section 3.1 note |
+| `ftq_iter_start`/`ftq_iter_entry`/`ftq_iter_next`/`ftq_iter_done` | **Eliminated from RTL interface** | Legacy backward iteration signals replaced by `get_oldest_bpu_anchor()` forward walk (Section 3.5.1). CL model retains `for_all_backward()` for simulation compatibility |
 
 ### 9.6 CL Model Structure
 
@@ -2508,7 +2476,8 @@ FTQCL
 ├── CalleeIfcCL: lock(tid)
 ├── CalleeIfcCL: clear_head_history(tid)    # Clear bb_idx and bpu_history_valid on head entry (updatePreDecode normal match)
 ├── CalleeIfcCL: unlock(tid)              # No-op per Section 2.6.2
-├── CalleeIfcCL: for_all_backward(tid, callback)  # Synchronous iteration (replaces iterStart/iterNext/iterDone)
+├── CalleeIfcCL: for_all_backward(tid, callback)  # LEGACY — retained for CL simulation compatibility only. Production RTL uses get_oldest_bpu_anchor() forward walk (Section 3.5.1)
+├── CalleeIfcCL: get_oldest_bpu_anchor(tid) -> bb_idx  # Walk forward from head to find first entry with bpu_history_valid=True (new scheme, Section 2.8)
 ├── CalleeIfcCL: isFull(tid) -> bool
 ├── CalleeIfcCL: isEmpty(tid) -> bool
 ├── CalleeIfcCL: resetState(tid)
@@ -2536,7 +2505,7 @@ FTQCL
 │   ├── _pending_lock: set[int]      # pending lock requests
 │   └── _pending_invalidate: set[int] # pending invalidate requests
 └── @update_once: interface method dispatch (readHead, isFull, isEmpty, isReady, isLocked,
-                   size, is_empty, for_all_backward)
+                   size, is_empty, for_all_backward, get_oldest_bpu_anchor)
     @update_ff: state updates (insert, popHead, squash, invalidate,
                 lock, clear_head_history, unlock, resetState, pointer management,
                 head register update, seqnum forwarding)
@@ -2544,22 +2513,22 @@ FTQCL
 
 > **Design deviation notes:**
 > - **Linked-list StorageManager vs. per-thread banking:** The CL model uses a single shared StorageManager with per-thread `head`/`tail`/`count` pointers. The `tid` field is omitted from entries (per-thread pointers segregate entries). Production RTL should use per-thread StorageManager instances (Section 7.1).
-> - **Synchronous `for_all_backward()`:** Replaces the multi-cycle `iterStart`/`iterNext`/`iterDone` protocol with a synchronous callback-based iteration that completes within a single `@update_once` call. This matches gem5's functional simulation semantics where `squashBpuHistories()` iterates all entries in one cycle. The necessary iteration state (entry positions) is stored as registers to enable this implementation.
+> - **Synchronous `for_all_backward()` — LEGACY:** Retained for CL simulation compatibility only. Replaces the eliminated multi-cycle `iterStart`/`iterNext`/`iterDone` protocol with a synchronous callback-based iteration that completes within a single `@update_once` call. This matches gem5's functional simulation semantics where `squashBpuHistories()` iterates all entries in one cycle. Production RTL must use `get_oldest_bpu_anchor()` forward walk instead (Section 3.5.1). The necessary iteration state (entry positions) is stored as registers to enable this implementation.
 > - **No shadow register (`ftq_next_reg`):** Option B speculative prefetch is not implemented. The 1-cycle SRAM read bubble after `popHead()` is accepted.
 > - **No clock gating (`gate_clock`):** Power optimization not needed for CL simulation.
 > - **Seqnum bypass register (`_head_seqnum`):** Stores the forwarded seqnum for the head entry. Updated on insert into empty queue (forwarded from `bac_to_ftq`) and after successful `popHead()` (forwarded from next entry's seqnum, if available).
 
 ### 9.7 Key CL Modeling Rules
 
-1. **Interface methods** (`readHead`, `isFull`, `isEmpty`, `isReady`, `isLocked`, `size`, `is_empty`, `for_all_backward`) use `@update_once` (combinational reads)
+1. **Interface methods** (`readHead`, `isFull`, `isEmpty`, `isReady`, `isLocked`, `size`, `is_empty`, `for_all_backward`, `get_oldest_bpu_anchor`) use `@update_once` (combinational reads)
 2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `clear_head_history`, `unlock`, `resetState`) use `@update_ff` (sequential state changes)
 3. **Python objects** (per-thread state lists, SRAM as list of FTQEntry) use `=` assignment in `@update_ff`
 4. **Bits signals** (head/tail pointers, status) use `mk_bits(n)` for parameterized widths
 5. **Linked-list StorageManager**: Single `StorageManager` with `data[N]`, `next[N]`, `valid[N]` shared across all threads. Per-thread `head[tid]`/`tail[tid]`/`count[tid]` pointers segregate entries by thread. No `tid` field needed in entries. Alternative: per-thread StorageManager instances (Section 7.1)
 6. **Linked-list pointers**: `_head[tid]` and `_tail[tid]` use `INVALID` sentinel (not modulo wrapping). `_next[i]` links entries in program order. `_valid[i]` indicates allocated entries.
-7. **Synchronous for_all_backward()**: Replaces multi-cycle `iterStart`/`iterNext`/`iterDone` protocol. Accepts a callback function applied to each entry from tail to head in a single `@update_once` call. Matches gem5's functional simulation semantics
-8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output via `_head_seqnum[tid]` register. Not stored in SRAM. During `for_all_backward()` iteration, `ft_seqnum` is not available in the iteration entry
-9. **bpu_history_valid implicit at insertion, cleared by updatePreDecode or squash**: Hardcoded to `True` at insertion. Not carried on `bac_to_ftq` interface. Cleared to `False` by: (a) BAC's `updatePreDecode` normal match (Case 1) or BTB-miss branch (Case 4) via `clear_head_history(tid)` — this is the normal path that allows `popHead()` to succeed; (b) `squashBpuHistories()` via `for_all_backward()` — this is the recovery path
+7. **Synchronous for_all_backward() — LEGACY**: Retained for CL simulation compatibility only. Accepts a callback function applied to each entry from tail to head in a single `@update_once` call. Matches gem5's functional simulation semantics. Production RTL must use `get_oldest_bpu_anchor()` forward walk instead (Section 3.5.1). The backward iteration signals (`ftq_iter_start`, `ftq_iter_entry`, `ftq_iter_next`, `ftq_iter_done`) have been eliminated from the RTL interface
+8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output via `_head_seqnum[tid]` register. Not stored in SRAM. Not available during `get_oldest_bpu_anchor()` forward walk or CL model's legacy `for_all_backward()` iteration
+9. **bpu_history_valid implicit at insertion, cleared by updatePreDecode or squash**: Hardcoded to `True` at insertion. Not carried on `bac_to_ftq` interface. Cleared to `False` by: (a) BAC's `updatePreDecode` normal match (Case 1) or BTB-miss branch (Case 4) via `clear_head_history(tid)` — this is the normal path that allows `popHead()` to succeed; (b) `squashBpuHistories()` — in the new scheme, this uses `get_oldest_bpu_anchor()` forward walk followed by bulk `squash_to()` (recovery path). The CL model's legacy `for_all_backward()` also clears these flags for simulation compatibility
 10. **Squash optimization**: Without probe points, `squash()` uses `StorageManager.reset(tid)` — single-cycle head/tail/count reset with `INVALID` sentinels. Background FSM frees entries over multiple cycles.
 11. **popHead Case 2 priority**: LOCKED status is checked before `bpu_history_valid` in `popHead()`. Since `bpu_history_valid` is always `True` at insertion, checking it first would make Case 2 (LOCKED) unreachable. Case 2 takes priority per spec Section 2.3.2
 12. **unlock() is no-op**: Per spec Section 2.6.2, lock resolves through `popHead()` failure → `Invalid` → BAC `squash()` → `Valid` path. `unlock()` exists as placeholder for interface compatibility

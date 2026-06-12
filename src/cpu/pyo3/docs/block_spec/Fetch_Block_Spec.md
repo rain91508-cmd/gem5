@@ -75,12 +75,16 @@
 ## 1. Block Overview
 
 The **Fetch** block sits between the Branch Address Calculator (BAC) / Fetch
-Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
+Target Queue (FTQ) and the Decode stage. It operates in **decoupled front-end
+mode only** — Fetch consumes FTQ entries to obtain fetch targets and drive
+I-cache access and instruction pre-decode. Coupled mode is eliminated in the
+new scheme (see Frontend Block Spec Section 6.6). Its primary responsibilities
+are:
 
-1. **Consume FTQ entries** (in decoupled front-end mode) to obtain fetch
-   targets — start PC, end PC, predicted target, and branch history metadata.
-   In coupled front-end mode, the PC is driven directly from BAC and the FTQ
-   interface is bypassed (`ftqReady()` unconditionally returns true).
+1. **Consume FTQ entries** to obtain fetch targets — start PC, end PC,
+   predicted target, and branch history metadata. Each FTQ entry carries a
+   `bb_idx` (universal checkpoint index) and a `bpu_history_valid` flag that
+   gates `popHead()` (see Section 3.1a).
 
 2. **Access the I-Cache and ITLB** to fetch instruction bytes for the current
    fetch target. In gem5, a global `cacheBlocked` flag enforces a single
@@ -110,7 +114,7 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
 ```
                 +--------+     ftq_to_fetch      +---------+
      BAC / FTQ  |        | =====================> |         |  fetch_to_decode
-                 | FTQ    |     (decoupled only)   |  Fetch  | ===============> Decode
+                 | FTQ    |                        |  Fetch  | ===============> Decode
                  +--------+                        |         |
                                       ITLB req/resp |         |  backward bus
                                      <=============>|         |-------------> BAC
@@ -119,16 +123,14 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
                                                    +---------+
 ```
 
-**Coupled vs. Decoupled Front-End Mode Summary:**
-
-| Aspect | Decoupled Mode (`decoupledFrontEnd=true`) | Coupled Mode (`decoupledFrontEnd=false`) |
-|--------|-------------------------------------------|------------------------------------------|
-| FTQ usage | Consumes FTQ entries via `readHead()`/`popHead()` | FTQ bypassed; `ftqReady()` always returns true |
-| PC source | Derived from FTQ entry range (`start_pc`–`end_pc`) | Driven directly by BAC via `bac->updatePC()` |
-| `curFT` | Tracks current fetch target; range-checked per instruction | Read via `readHead()` but **not used** for range checks (`curFT->inRange()` guarded by `decoupledFrontEnd` at [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108)) |
-| `bacResteer()` triggers | PC out of FTQ range, `popHead()` failure (BPU history not yet reconciled) | Not triggered from FTQ logic (BAC drives PC directly) |
-| Bandwidth limits | `maxFTPerCycle`, `maxTakenPredPerCycle` limit FTQ consumption | Not applicable (no FTQ consumption) |
-| SMT support | gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157)) | Supported with multiple threads |
+> **Decoupled-only design note:** In the new scheme, the front-end operates
+> exclusively in decoupled mode. The FTQ is always active — Fetch consumes
+> entries via `readHead()`/`popHead()` and the PC is always derived from FTQ
+> entry ranges. The gem5 `decoupledFrontEnd` configuration parameter and all
+> coupled-mode bypass logic (`ftqReady()` unconditionally returning true,
+> `curFT->inRange()` guarded by `decoupledFrontEnd`, BAC driving the PC
+> directly) are eliminated. See Frontend Block Spec Section 6.6 for the
+> complete list of eliminated interfaces and the rationale.
 
 ---
 
@@ -136,17 +138,15 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
 
 ### 2.1 FTQ Consumption and Fetch Target Processing
 
-In **decoupled front-end** mode (`decoupledFrontEnd = true`), the FTQ provides
-fetch targets to Fetch. Each fetch target defines a contiguous PC range
-(`start_pc` to `end_pc`) along with prediction metadata. Fetch consumes these
-targets sequentially:
+The FTQ provides fetch targets to Fetch. Each fetch target defines a contiguous
+PC range (`start_pc` to `end_pc`) along with prediction metadata. Fetch consumes
+these targets sequentially:
 
 1. **FTQ readiness check** (`ftqReady()`): If `ftq->isHeadReady(tid)` returns
    false, the thread transitions to `FtqWait` and stalls until the FTQ head
-   becomes valid. In coupled mode, this function unconditionally returns true.
-   Note: `isHeadReady()` checks whether the head entry is valid and ready for
-   consumption; `isReady()` (used inside the inner fetch loop) additionally
-   checks whether the FTQ has any valid entries at all. A hardware
+   becomes valid. Note: `isHeadReady()` checks whether the head entry is valid
+   and ready for consumption; `isReady()` (used inside the inner fetch loop)
+   additionally checks whether the FTQ has any valid entries at all. A hardware
    implementation should expose `isHeadReady()` as the primary readiness signal
    and `isReady()` as a secondary any-valid signal. **Important:** The outer-loop
    gate uses `isHeadReady()` (head entry valid and ready), while the inner-loop
@@ -178,30 +178,6 @@ targets sequentially:
    it is a Fetch resteer that triggers BAC to perform `squashBpuHistories()` and
    `ftq.squash(tid)` without a corrective `bpu.squash()` call. Fetch calls
    `bacResteer()` to redirect BAC.
-
-In **coupled front-end** mode, the FTQ is bypassed entirely. BAC drives the PC
-directly and handles prediction.
-
-> **HW Design Note — Coupled-mode FTQ signal tie-off:** In coupled mode
-> (`decoupledFrontEnd = false`), the FTQ is effectively unused. The following
-> FTQ interface signals can be tied to inactive values in a hardware
-> implementation, simplifying the design:
->
-> | Signal | Coupled-Mode Value | Rationale |
-> |--------|--------------------|-----------|
-> | `ftq_head_valid` | 0 (invalid) | FTQ head is never consumed |
-> | `ftq_head_entry` | Don't-care | No FTQ entry is read |
-> | `ftq_empty` | 1 (empty) | FTQ is always logically empty |
-> | `ftq_head_ready` | 1 (ready) | `ftqReady()` unconditionally returns true ([fetch.cc:515-517](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L515-L517)) |
-> | `pop_head_req_valid` | 0 (no pop) | No FTQ entries are consumed |
-> | `ftq_invalidate` | 0 (no invalidate) | FTQ is not used |
->
-> The `curFT` pointer is still initialized via `ftq->readHead(tid)` in coupled
-> mode at [fetch.cc:1097](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1097) but
-> is effectively unused — the `curFT->inRange()` check is guarded by
-> `if (decoupledFrontEnd)` at [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108).
-> A hardware implementation in coupled mode can omit the FTQ range-check logic
-> entirely and treat `curFT` as a don't-care.
 
 > **HW Design Note:** A hardware implementation should model the FTQ as a
 > **linked-list StorageManager** (see Frontend Block Spec Section 2.2).
@@ -325,7 +301,10 @@ outstanding, no other thread can issue a new cache request.
 > replaced with a per-thread retry register). This deviation is mandatory
 > because gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal
 > ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157)),
-> and the single-miss constraint negates SMT latency-hiding benefits. For
+> and the single-miss constraint negates SMT latency-hiding benefits. In the
+> new scheme, the front-end is decoupled-only, so this gem5 limitation is
+> eliminated — SMT with decoupled front-end is the standard operating mode.
+> For
 > single-threaded configurations, the per-thread flag is equivalent to the
 > global flag. An alternative approach is a counter-based credit system
 > allowing N outstanding misses total (N ≥ numThreads), which provides
@@ -917,7 +896,7 @@ is met:
 | `predictedBranch = true` | A predicted-taken branch was encountered (from `this_pc.branching()` or `bac->updatePC()`). |
 | `quiesce = true` | A quiesce instruction was detected; thread enters `QuiescePending`. |
 | Fetch buffer exhausted | `blkOffset >= numInsts`; the fetch buffer segment has been fully consumed. |
-| FTQ exhausted (decoupled) | The current fetch target range is exceeded and no more FTQ entries are available or bandwidth limits (`maxFTPerCycle`, `maxTakenPredPerCycle`) are reached. |
+| FTQ exhausted | The current fetch target range is exceeded and no more FTQ entries are available or bandwidth limits (`maxFTPerCycle`, `maxTakenPredPerCycle`) are reached. |
 | I-cache miss | The fetch buffer is invalid or points to a different cache block, requiring a new I-cache access. |
 | Interrupt pending | `checkInterrupt(pc)` returns true and `delayedCommit[tid]` is false. |
 
@@ -1006,7 +985,7 @@ This method:
 > part of its squash handling.
 
 **Trigger conditions:**
-- PC falls outside the current fetch target range (decoupled mode).
+- PC falls outside the current fetch target range.
 - `ftq->popHead(tid)` returns false (BPU history not yet reconciled — the head
   FTQ entry has `bpu_history_valid = True`, meaning the BPU history for that
   entry has not yet been reconciled via `updatePreDecode()`. This is a Fetch
@@ -1136,6 +1115,16 @@ Fetch handles squashes from two sources:
 > only up to the specified sequence number. Both call the same `doSquash()`
 > for Fetch-internal cleanup. This distinction is a CPU-level concern that
 > affects Fetch's interface to the CPU but not Fetch-internal logic.
+>
+> **`doneSeqNum`/`seqnum` vs. `bb_idx` orthogonality:** The `doneSeqNum`
+> (from Commit) and `seqnum` (from Decode) signals are used **exclusively**
+> for CPU-level instruction removal (`removeInstsNotInROB`,
+> `removeInstsUntil`). They are **orthogonal** to the `bb_idx`-based BPU
+> squash mechanism — BPU squash/commit operations use `bb_idx` as the
+> universal index, not `seqnum`. The `ft_seqnum` field in FTQ entries is
+> pass-through only, carried for CPU-level instruction tracking; it is not
+> consumed by BPU logic. See Section 3.1 (`ft_seqnum` field note) and
+> Section 3.6 for the full signal-level distinction.
 
 **Common squash logic** (`doSquash()`, [fetch.cc:710](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L710)):
 1. Set `pc[tid]` to the new PC.
@@ -1180,7 +1169,7 @@ are skipped:
 | 3 | `fromCommit->commitInfo[tid].trapPending` | `fetchStatus[tid] = TrapPending`. Returns. | Commit |
 | 4 | `fromDecode->decodeInfo[tid].squash` && `fetchStatus[tid] != Squashing` | `squashFromDecode()` → `doSquash()` + `removeInstsUntil(seq_num, tid)`. Returns. | Decode |
 | 5 | `checkStall(tid)` && not in {IcacheWaitResponse, IcacheWaitRetry, ItlbWait, FtqWait, QuiescePending} | `fetchStatus[tid] = Blocked`. Returns. | Internal |
-| 6 | `fetchStatus[tid] == Blocked` or `Squashing` | `Running` (or `FtqWait` if `ftq->isEmpty(tid)` in decoupled mode) | FSM |
+| 6 | `fetchStatus[tid] == Blocked` or `Squashing` | `Running` (or `FtqWait` if `ftq->isEmpty(tid)`) | FSM |
 | 7 | `fetchStatus[tid] == FtqWait` && `!ftq->isEmpty(tid)` | `Running` | FSM |
 | — | None of the above | No change (returns `false`) | — |
 
@@ -1409,7 +1398,7 @@ iteration.
 
 ### 2.16 `curFT` Lifecycle in the Fetch Loop
 
-In decoupled front-end mode, the `curFT` pointer tracks the current fetch
+The `curFT` pointer tracks the current fetch
 target entry from the FTQ. Its lifecycle within the fetch loop is:
 
 1. **Initialization**: `curFT = ftq->readHead(tid)` at the start of `fetch()`,
@@ -1425,7 +1414,7 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
 4. **Exhaustion**: When the PC advances beyond the fetch target's range
    (`!curFT->inRange(this_pc.instAddr())`), `curFT` is set to `nullptr`.
 
-5. **FTQ pop and reload**: When `curFT` is null and decoupled mode is active,
+5. **FTQ pop and reload**: When `curFT` is null,
    `ftq->popHead(tid)` is called. If successful and bandwidth limits
    (`maxFTPerCycle`, `maxTakenPredPerCycle`) allow, `curFT` is reloaded via
    `ftq->readHead(tid)`. If `popHead()` fails (BPU history not yet reconciled),
@@ -1434,7 +1423,7 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
    Section 3.5.1, squash type 3) and the loop breaks.
 
 6. **Loop termination**: The outer loop also checks `!ftq->isReady(tid) ||
-   !curFT` in decoupled mode, breaking if the FTQ has no more valid entries.
+   !curFT`, breaking if the FTQ has no more valid entries.
 
 7. **`bb_idx` extraction**: When a fetch target is consumed via `readHead()`,
    the FTQ entry's `bb_idx` and `bpu_history_valid` fields are read. The
@@ -1444,18 +1433,6 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
    whether the BPU history for this entry has been reconciled via
    `updatePreDecode()` — if still `True` when `popHead()` is called, the
    pop fails (Section 3.1a).
-
-> **Coupled mode behavior:** In coupled mode (`decoupledFrontEnd = false`),
-> `curFT` is still initialized via `ftq->readHead(tid)` at
-> [fetch.cc:1097](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1097), but it
-> is **not used for range checks or FTQ consumption**. The `curFT->inRange()`
-> check at [fetch.cc:1102](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1102)
-> is guarded by `if (decoupledFrontEnd)`, and the FTQ pop/reload logic at
-> [fetch.cc:1333-1351](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1333-L1351)
-> is also guarded by `if (decoupledFrontEnd)`. The `curFT` pointer may be
-> non-null but is effectively unused — the PC is driven directly by BAC via
-> `bac->updatePC()`. A hardware implementation in coupled mode can treat
-> `curFT` as a don't-care and omit the FTQ range-check logic entirely.
 
 ### 2.17 `fetchOffset` / `pcOffset` Semantics
 
@@ -1681,7 +1658,7 @@ signals that gate the pipeline:
 | `quiesce` | `quiesce_stall` | Thread enters `QuiescePending` |
 | `blkOffset >= numInsts` | `buf_exhausted` | Triggers pipelined I-cache prefetch (Section 2.12) |
 | `!fetchBufferValid` or block mismatch | `buf_miss` | Initiates I-cache request; thread enters wait state |
-| FTQ exhausted (decoupled) | `ftq_stall` | Thread enters `FtqWait` |
+| FTQ exhausted | `ftq_stall` | Thread enters `FtqWait` |
 | Interrupt pending | `intr_stall` | Fetch stalls until interrupt handled |
 | `stalls[tid].decode == true` | `decode_stall` | FetchQueue drain to Decode halted; fetch loop continues filling fetchQueue. Asserted when `bc_decode_block_to_fetch[tid]` is received; cleared when `bc_decode_unblock_to_fetch[tid]` is received. Does **not** stall instruction extraction — only gates the output drain path. |
 
@@ -1864,7 +1841,7 @@ Branch prediction interacts with fetch bandwidth in two ways:
    [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291) set this
    flag.
 
-2. **Decoupled mode bandwidth limits**: In decoupled front-end mode, two
+2. **FTQ consumption bandwidth limits**: Two
    parameters limit fetch target consumption per cycle:
    - `maxFTPerCycle` (default 1): Maximum fetch targets consumed from the FTQ
      per cycle. When a fetch target is exhausted and `popHead()` succeeds,
@@ -1896,8 +1873,8 @@ Branch prediction interacts with fetch bandwidth in two ways:
 |----------|----------------------|-----------------|
 | No predicted branches | `fetchWidth` | Fetch bandwidth limit |
 | Predicted-taken branch at position B | B (≤ `fetchWidth`) | `predictedBranch` terminates loop |
-| Multiple small basic blocks (decoupled) | `maxFTPerCycle` targets × instructions per target | FTQ consumption limit |
-| Multiple taken predictions (decoupled) | `maxTakenPredPerCycle` taken branches | Taken prediction limit |
+| Multiple small basic blocks | `maxFTPerCycle` targets × instructions per target | FTQ consumption limit |
+| Multiple taken predictions | `maxTakenPredPerCycle` taken branches | Taken prediction limit |
 
 > **HW Design Note:** A hardware implementation should model `predictedBranch`
 > as a pipeline kill signal that flushes subsequent instruction slots in the
@@ -1906,21 +1883,21 @@ Branch prediction interacts with fetch bandwidth in two ways:
 > respectively, gating further FTQ consumption when exhausted.
 >
 > **Performance note on `maxFTPerCycle`/`maxTakenPredPerCycle` defaults:**
-> Both parameters default to 1 in gem5, which severely limits decoupled-mode
+> Both parameters default to 1 in gem5, which severely limits FTQ
 > throughput when the FTQ contains multiple small basic blocks. With
 > `maxFTPerCycle = 1`, Fetch can consume only one FTQ entry per cycle even
 > if the entry contains a single instruction — this means a taken branch
 > that ends a 1-instruction basic block limits effective fetch bandwidth to
 > 1 instruction/cycle regardless of `fetchWidth`. A hardware implementation
-> targeting high decoupled-mode throughput should consider:
+> targeting high FTQ throughput should consider:
 > - `maxFTPerCycle ≥ 2` to allow consuming the next FTQ entry in the same
 >   cycle when the current entry is exhausted early
 > - `maxTakenPredPerCycle ≥ 2` to allow crossing multiple taken predictions
 >   per cycle
 > - The tradeoff is increased FTQ read port bandwidth and more complex
 >   `bac->updatePC()` call sequencing within a single cycle
-> - For single-threaded or coupled-mode configurations, these parameters have
->   no effect and can remain at 1
+> - For single-threaded configurations, these parameters have less impact
+>   and can remain at 1
 >
 > **FTQ read port bandwidth implication for `maxFTPerCycle > 1`:** The current
 > FTQ interface provides a single-entry head read (`readHead()` returns one
@@ -1982,7 +1959,7 @@ Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
              BAC: ftq.squash(tid) → reset FTQ linked list
              BAC resumes generateFetchTargets() from corrected PC
              (Background FSM begins freeing entries from oldest_anchor)
-Cycle N+2:   BAC produces new FTQ entries (decoupled)
+Cycle N+2:   BAC produces new FTQ entries
              Fetch receives new target and resumes
 ```
 
@@ -2022,11 +1999,21 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | Struct | Single FTQ head entry (seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid). See FTQ Block Spec Section 2.1 for field definitions. |
+| `ftq_head_entry` | Struct | Single FTQ head entry (ft_seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid). See FTQ Block Spec Section 2.1 for field definitions. |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
 | `ftq_head_ready[MaxThreads]` | MaxThreads | Per-thread head entry is ready for consumption. Fetch uses this as the primary gate before reading `ftq_head_entry`. |
+
+> **`ft_seqnum` field note:** The `ft_seqnum` field in `ftq_head_entry` is
+> **pass-through only** — it is carried from the fetch target for CPU-level
+> instruction tracking (e.g., `doneSeqNum` comparisons in
+> `cpu->removeInstsUntil()` during decode-originated squash), but it is **not
+> used for BPU squash/commit operations**, which use `bb_idx` exclusively.
+> The `bb_idx` field is the universal index for all BPU operations (squash,
+> commit, recovery). See Section 2.11 and Section 3.6 for the distinction
+> between `doneSeqNum`/`seqnum` (CPU-level instruction removal) and
+> `bb_idx`-based BPU squash.
 
 > **ftq_full routing note:** The `ftq_full[MaxThreads]` back-pressure signal
 > is routed via a **dedicated wire from FTQ to BAC**, not through Fetch.
@@ -2302,14 +2289,14 @@ origins are annotated: *F = Fetch, C = Commit, D = Decode, I = IEW.
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit (*C) | Corrected next PC after mispredict/squash |
 | `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit (*C) | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations), to `squashAfterInst` for squashAfter squashes, and to `NULL` for trap/TC squashes. Squashing instruction is **included** in the squash (`includeSquashInst = true`). For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; prefer `bc_mispredict_inst` for branch-specific handling. |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit (*C) | Branch instruction that mispredicted. Mispredicting branch is **excluded** from squash (`includeSquashInst = false`) |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum |
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit (*C) | Latest retired/squashed seqNum. Used for CPU-level instruction removal (`removeInstsNotInROB`); orthogonal to `bb_idx`-based BPU squash/commit operations. |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Commit (*C) | Branch actually taken (valid with branch mispredict squash) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit (*C) | Interrupt pending signal (**FullSystem only** — only read when `FullSystem` is true; in non-FullSystem (syscall emulation) mode, this signal is ignored and can be tied to 0). **C++ limitation:** gem5 hardcodes `commitInfo[0]` at [fetch.cc:841](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L841), reading only thread 0's interrupt status. The per-thread array `[MaxThreads]` in this spec is a **deliberate SMT improvement** — a hardware implementation should read `bc_interrupt_pending[tid]` for each thread independently, matching the per-thread semantics of all other Commit→Fetch signals. **Per-thread `delayedCommit` interaction:** The per-thread `bc_interrupt_pending[tid]` signal must be gated by the per-thread `delayedCommit[tid]` flag — when `delayedCommit[tid]` is true, the interrupt for that thread must be suppressed (see Section 2.5, step 7). This ensures that interrupts are not taken in the middle of a micro-op sequence. |
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit (*C) | Clear pending interrupt (**FullSystem only**). **C++ limitation:** same thread-0 hardcoding as `bc_interrupt_pending` at [fetch.cc:845](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L845). The per-thread array is a deliberate SMT improvement. |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Commit (*C) | Trap is pending; sets `fetchStatus[tid] = TrapPending` |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode-detected squash (redirects Fetch) |
 | `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode (*D) | Decode squash-causing instruction |
-| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | SeqNum of decode-squashed instruction. **Shared consumer:** Fetch reads this in `squashFromDecode()` at [fetch.cc:959](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L959) to call `cpu->removeInstsUntil()`. BAC also reads this at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355) for BPU squash/recovery. This signal is consumed by **both** Fetch and BAC — it is a pass-through on the backward bus that both stages read. |
+| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode (*D) | SeqNum of decode-squashed instruction. **Shared consumer:** Fetch reads this in `squashFromDecode()` at [fetch.cc:959](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L959) to call `cpu->removeInstsUntil()`. BAC also reads this at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355) for BPU squash/recovery. This signal is consumed by **both** Fetch and BAC — it is a pass-through on the backward bus that both stages read. **Orthogonality note:** For Fetch, this signal drives CPU-level instruction removal (`removeInstsUntil`), which is orthogonal to the `bb_idx`-based BPU squash mechanism. BPU operations use `bb_idx`, not `seqnum`. |
 | `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode (*D) | Corrected PC from decode mispredict |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to stop draining fetchQueue |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode (*D) | Decode signals Fetch to resume draining fetchQueue |
@@ -2421,7 +2408,7 @@ acknowledgment and avoids contention on the shared backward control bus.
    `IcacheWaitResponse`, `IcacheWaitRetry`, `ItlbWait`, `FtqWait`, or
    `QuiescePending`, transitions to `Blocked`.
 6. **Blocked/Squashing → Running** — if no squash/block signal, transitions
-   to `Running` (or `FtqWait` if FTQ is empty in decoupled mode).
+   to `Running` (or `FtqWait` if FTQ is empty).
 7. **FtqWait → Running** — if FTQ becomes non-empty.
 
 ### 3.8 BPU Interaction During `updatePreDecode()` (BAC → BPU)
@@ -2449,6 +2436,14 @@ instead of allocating a lightweight placeholder. The `predict()` call:
 This eliminates one interface and one code path. The cost is identical to the
 placeholder approach since the BTB miss is fast and RAS/iPred are skipped.
 See the Frontend Block Spec Sections 3.3 (Case 4) and 7.4 for details.
+
+**Eliminated interfaces in the new scheme** (see Frontend Block Spec Section 6.6):
+
+| Eliminated Interface | gem5 Equivalent | Replacement in New Scheme | Rationale |
+|---------------------|-----------------|--------------------------|-----------|
+| `placeholder_req` | `bpu->branchPlaceholder()` | `predict()` called directly by `updatePreDecode()` | BTB-miss branches no longer need a lightweight placeholder; `predict()` allocates a `bb_idx` in hist_buf directly (Case 4). Eliminates a separate interface and code path. |
+| `insert_req` | `bpu->insert()` (called from `BAC::generateFetchTargets()`) | Implicit via `predict()` → `alloc(tid)` + `insert_after(tid, new_idx, pred_idx)` | The `predict()` call allocates a `bb_idx` and inserts it into the hist_buf linked list in program order. No separate insert request is needed. |
+| Standalone `btb_lookup_req` | `btb->lookup()` (separate from full prediction) | Merged into `predict()` | BTB lookup is performed as part of `predict()`, not as a standalone request. This simplifies the BPU interface to a single `predict_req` that handles all sub-predictor lookups uniformly. |
 
 > In gem5, `bac->updatePC()` is called per instruction during the fetch loop.
 > For branch instructions, BAC checks the BTB. If the BTB has no entry for
@@ -2566,7 +2561,7 @@ Cycle N (tick):
   ├─────────────────────────────────────────────────────────────────┤
   │ Phase 2: Fetch Execution (fetch)                               │
   │   - IcacheAccessComplete → Running transition                  │
-  │   - FTQ head read / range check (decoupled mode)              │
+  │   - FTQ head read / range check                                    │
   │   - I-cache access guard check                                 │
   │   - Inner instruction extraction loop:                         │
   │     • Decoder byte feeding (from fetchBuffer)                  │
@@ -2668,7 +2663,7 @@ and the pipeline register delay from the source to Fetch's read point.
 | `bc_commit_pc` | `commitToFetchDelay` | 1 cycle | Squash + new PC. Commit writes to wire 0, Fetch reads from wire `-commitToFetchDelay`. |
 | `bc_squash_inst` | `commitToFetchDelay` | 1 cycle | Non-mispredict squash instruction. |
 | `bc_mispredict_inst` | `commitToFetchDelay` | 1 cycle | Mispredicting branch instruction. |
-| `bc_done_seqnum` | `commitToFetchDelay` | 1 cycle | Latest retired/squashed seqNum. |
+| `bc_done_seqnum` | `commitToFetchDelay` | 1 cycle | Latest retired/squashed seqNum. Used for CPU-level instruction removal; orthogonal to `bb_idx`-based BPU operations. |
 | `bc_branch_taken` | `commitToFetchDelay` | 1 cycle | Branch actually taken. |
 | `bc_interrupt_pending` | `commitToFetchDelay` | 1 cycle | FullSystem only. **C++ limitation:** gem5 hardcodes `commitInfo[0]`; per-thread is a deliberate SMT improvement (see Section 3.6). |
 | `bc_clear_interrupt` | `commitToFetchDelay` | 1 cycle | FullSystem only. **C++ limitation:** same thread-0 hardcoding as `bc_interrupt_pending` (see Section 3.6). |
@@ -2682,7 +2677,7 @@ and the pipeline register delay from the source to Fetch's read point.
 | `bc_decode_unblock_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode unblocks fetchQueue drain. |
 | `bc_decode_squash_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected squash. |
 | `bc_decode_squash_inst_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode squash-causing instruction. |
-| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum of decode-squashed instruction. **Shared consumer:** also consumed by BAC for BPU squash/recovery (see "Decode → BAC" below). |
+| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum of decode-squashed instruction. **Shared consumer:** also consumed by BAC for BPU squash/recovery (see "Decode → BAC" below). Used by Fetch for CPU-level instruction removal (`removeInstsUntil`); orthogonal to `bb_idx`-based BPU operations. |
 | `bc_decode_next_pc` | `decodeToFetchDelay` | 1 cycle | Corrected PC from decode mispredict. |
 
 **Decode → BAC** (consumed by BAC at [bac.cc:347-357](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347-L357); pass-through on the backward bus, not consumed by Fetch):
@@ -2691,7 +2686,7 @@ and the pipeline register delay from the source to Fetch's read point.
 |--------|----------------|---------|-------|
 | `bc_decode_branch_mispredict_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected branch mispredict. Consumed by BAC to determine BPU squash type. Not read by Fetch. |
 | `bc_decode_branch_taken_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected branch taken direction. Consumed by BAC as `branchTaken` arg to `bpu->squash()`. Not read by Fetch. |
-| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum for BPU squash. **Shared with Fetch** — also consumed by Fetch in `squashFromDecode()` (see "Decode → Fetch" above). |
+| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum for BPU squash. **Shared with Fetch** — also consumed by Fetch in `squashFromDecode()` for CPU-level instruction removal (see "Decode → Fetch" above). BPU operations use `bb_idx`, not `seqnum`; this signal is consumed by BAC for legacy compatibility but the primary BPU squash index is `bb_idx`. |
 
 **Fetch → BAC** (originated by Fetch, consumed by BAC):
 
@@ -2813,7 +2808,7 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `IcacheWaitResponse` | 8 | I-cache request in flight. Thread stalls until `processCacheCompletion()` fires. |
 | `IcacheWaitRetry` | 9 | I-cache NACK'd the request (MSHRs full). `cacheBlocked` is set. Thread stalls until `recvReqRetry()` fires. |
 | `IcacheAccessComplete` | 10 | I-cache data is available in `fetchBuffer[tid]`. Transitions to `Running` at the start of the `fetch()` call (not in `checkSignalsAndUpdate()` — the transition is handled inside `fetch()` itself). |
-| `FtqWait` | 11 | Waiting for FTQ to provide a fetch target (decoupled mode only). Transitions to `Running` when `ftq->isEmpty(tid)` becomes false. |
+| `FtqWait` | 11 | Waiting for FTQ to provide a fetch target. Transitions to `Running` when `ftq->isEmpty(tid)` becomes false. |
 | `NoGoodAddr` | 12 | Translated physical address is outside physical memory. Thread stalls until a squash redirects it. |
 
 **State variable initial values** (set in `resetStage()` and `clearStates()`):
@@ -2859,8 +2854,8 @@ after removing the dead `Fetching` state, there are 12 operational states:
 | `ItlbWait` | Translation fault + fetchQueue full | `ItlbWait` (deferred) | `finishTranslationEvent` scheduled for next cycle; fault handling retried when queue has room |
 | `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]` set to null (TLB result discarded) |
 | `IcacheAccessComplete` | `fetch()` called | `Running`* | Transition at start of `fetch()`, data ready. This transition occurs inside `fetch()`, not in `checkSignalsAndUpdate()`. **Cycle phase:** The transition happens during the fetch execution phase of `tick()` (step 4), after `checkSignalsAndUpdate()` (step 2) has already completed. This means that in the same cycle a thread transitions to `IcacheAccessComplete` (from `processCacheCompletion()` in a previous cycle), `checkSignalsAndUpdate()` does not see the `Running` state — only `fetch()` does. A hardware implementation must ensure that the `IcacheAccessComplete` → `Running` transition is evaluated in the fetch datapath, not in the signal-processing path. **Normative requirement:** Hardware implementations MUST use a single-phase FSM update. `IcacheAccessComplete` is a transient state that automatically resolves to `Running` at the next cycle boundary. The hardware implementation should register the `IcacheAccessComplete` → `Running` transition at the end of the cycle, so that `checkSignalsAndUpdate()` in the next cycle sees `Running` directly. This adds one cycle of latency to cache-completion-to-instruction-extraction but eliminates the two-phase update hazard and ensures a single-phase FSM update per cycle. **\*Visual indicator:** The `Running*` notation indicates that `IcacheAccessComplete` is a transient state — it resolves to `Running` within the same cycle (in gem5) or at the next cycle boundary (in the single-phase hardware FSM per FETCH-N1). Implementations using the single-phase FSM update should treat `IcacheAccessComplete` as a registered state that transitions to `Running` in the next cycle. |
-| `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
-| `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty (decoupled mode) |
+| `Squashing` | Next cycle, no squash/block signal | `Running` or `FtqWait` | `FtqWait` if FTQ is empty |
+| `Blocked` | Drain stall released, squash/block cleared | `Running` or `FtqWait` | `FtqWait` if FTQ is empty |
 | `FtqWait` | FTQ becomes non-empty | `Running` | `ftq->isEmpty(tid)` returns false |
 | `TrapPending` | Commit squash arrives | `Squashing` | New squash overrides trap handling |
 | `QuiescePending` | `wakeFromQuiesce()` called | `Running` | Thread resumes. **Note:** In gem5, `wakeFromQuiesce()` hardcodes thread 0 (`fetchStatus[0] = Running` at [fetch.cc:475](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L475)); multi-thread quiesce wake is unimplemented (the code has a `@todo` comment acknowledging this). A hardware implementation must accept a `tid` parameter to wake the correct thread: `wakeFromQuiesce(tid)` should set `fetchStatus[tid] = Running`. |
@@ -2928,14 +2923,13 @@ On CPU reset or thread activation, the following state must be initialized:
 | `numThreads` | ThreadID | 1 | Number of hardware threads. Must be ≤ `MaxThreads`. |
 | `numFetchingThreads` (`smtNumFetchingThreads`) | ThreadID | 1 | Number of threads fetched per cycle. |
 | `fetchPolicy` (`smtFetchPolicy`) | SMTFetchPolicy | RoundRobin | SMT fetch arbitration policy. Options: `RoundRobin`, `IQCount`, `LSQCount`, `Branch` (unimplemented). |
-| `decoupledFrontEnd` | bool | false | Enable decoupled front-end mode (FTQ-based). Not tested with `numThreads > 1`. |
 | `decodeToFetchDelay` | Cycles | 1 | Delay for decode-to-fetch backward signal delivery in TimeBuffer. |
 | `renameToFetchDelay` | Cycles | 1 | Delay for rename-to-fetch backward signal delivery. **Dead wire:** the `fromRename` TimeBuffer wire is allocated but Fetch never reads any signals from it ([fetch.hh:405-406](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405-L406)). **HW recommendation:** set to 0 and omit the wire (see Section 3.6). |
 | `iewToFetchDelay` | Cycles | 1 | Delay for IEW-to-fetch backward signal delivery. |
 | `commitToFetchDelay` | Cycles | 1 | Delay for commit-to-fetch backward signal delivery. |
 | `fetchToBacDelay` | Cycles | 1 | Delay for fetch-to-BAC backward signal delivery. BAC reads from wire `-fetchToBacDelay` at [bac.cc:120](file:///home/cp/gem5/src/cpu/o3/bac.cc#L120). Defined in [BaseO3CPU.py:81](file:///home/cp/gem5/src/cpu/o3/BaseO3CPU.py#L81). |
-| `maxFTPerCycle` | unsigned | 1 | Maximum fetch targets consumed from FTQ per cycle (decoupled mode). |
-| `maxTakenPredPerCycle` | unsigned | 1 | Maximum taken predictions consumed per cycle (decoupled mode). |
+| `maxFTPerCycle` | unsigned | 1 | Maximum fetch targets consumed from FTQ per cycle. |
+| `maxTakenPredPerCycle` | unsigned | 1 | Maximum taken predictions consumed per cycle. |
 | `instSize` | int | ISA-dependent | Size of one instruction chunk in bytes (derived from `decoder->moreBytesSize()`). Fixed for fixed-width ISAs; represents the byte-granularity of decoder feeding, not necessarily the full instruction length for variable-width ISAs. |
 | `cacheBlkSize` | Addr | CPU-configured | I-cache block size in bytes. Must be a multiple of `fetchBufferSize`. |
 | `MaxWidth` | compile-time | 16 | Compiled maximum for `fetchWidth`/`decodeWidth` (limits.hh). |
@@ -2956,6 +2950,10 @@ On CPU reset or thread activation, the following state must be initialized:
 | `fromRename` wire | [fetch.hh:405-406](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405-L406) | Dead code: the `fromRename` TimeBuffer wire is allocated but Fetch never reads any signals from it. Rename back-pressure propagates indirectly: Rename stalls → Decode stalls → `decodeBlock` to Fetch. | Omit the `fromRename` wire entirely. Set `renameToFetchDelay = 0` in hardware. |
 | `priorityList.push_back(tid)` in `clearStates()` | [fetch.cc:310-311](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L310-L311) | Commented out with a TODO comment. When a thread is activated via `clearStates(tid)`, it is not added to the SMT priority list. This can cause the thread to be skipped by `getFetchingThread()` until it is added by other means. | A hardware implementation must always add the activated thread to the priority list (round-robin arbiter). |
 | `lastIcacheStall[tid]` | [fetch.hh:530](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L530) | Statistics-only: tracks the tick of the last I-cache stall for profiling. Not used for any functional logic. | Omit from hardware implementation. |
+| `decoupledFrontEnd` parameter | [fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157) | Eliminated in the new scheme: coupled mode is removed. The `decoupledFrontEnd` bool parameter and all `if (decoupledFrontEnd)` guards are dead code in the new scheme. | Omit the parameter and all coupled-mode bypass logic. The FTQ is always active. |
+| `branchPlaceholder()` / `placeholder_req` | [bac.cc](file:///home/cp/gem5/src/cpu/o3/bac.cc) | Eliminated in the new scheme: `predict()` is called directly for BTB-miss branches instead of allocating a lightweight placeholder. | Omit the `placeholder_req` interface. Use `predict()` directly (see Section 3.8). |
+| `bpu->insert()` / `insert_req` | [bac.cc](file:///home/cp/gem5/src/cpu/o3/bac.cc) | Eliminated in the new scheme: insertion is implicit via `predict()` → `alloc()` + `insert_after()`. | Omit the `insert_req` interface. |
+| Standalone `btb_lookup_req` | [btb.cc](file:///home/cp/gem5/src/cpu/o3/btb.cc) | Eliminated in the new scheme: BTB lookup is merged into `predict()`. | Omit standalone BTB lookup interface. Use `predict()` for all BPU interactions. |
 
 ### 7.2 Structural Differences
 
@@ -2982,6 +2980,10 @@ On CPU reset or thread activation, the following state must be initialized:
 | `renameToFetchDelay` / `fromRename` wire | `fromRename` TimeBuffer wire is allocated ([fetch.hh:405-406](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L405-L406)) and `renameToFetchDelay` is declared ([fetch.hh:464](file:///home/cp/gem5/src/cpu/o3/fetch.hh#L464)), but Fetch never reads any signals from the `fromRename` wire. | **Set `renameToFetchDelay = 0` in hardware** and omit the `fromRename` wire. No Rename→Fetch signals exist; back-pressure propagates indirectly via Decode (see Section 3.6). |
 | `numInst` global counter | `numInst` is a single global counter shared across all threads fetched in a cycle ([fetch.cc:857](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L857)). The `fetch()` loop increments `numInst` for whichever thread is selected, and the total is capped at `fetchWidth`. | **`fetchWidth` is a total per-cycle budget** shared across all threads, not per-thread. When `numFetchingThreads > 1`, the sum of instructions fetched across all selected threads must not exceed `fetchWidth`. A hardware implementation must enforce this global budget constraint. |
 | Sub-cache-line fetch buffer management | When `fetchBufferSize < cacheBlkSize`, gem5 issues a separate I-cache request for each `fetchBufferSize`-aligned segment, even when multiple segments fall within the same cache line. The request size is `fetchBufferSize` bytes ([fetch.cc:561](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L561)). | A hardware implementation may choose either: (1) **Segment-by-segment (gem5-consistent):** Request `fetchBufferSize` bytes per segment; simpler Fetch buffer but may re-hit the I-cache for same-line segments. (2) **Full cache line buffering:** Request `cacheBlkSize` bytes; buffer the entire line; serve multiple segments from the buffer. This requires a larger per-thread buffer (`cacheBlkSize` bytes) plus `cacheLineValid`/`cacheLinePC` registers, but eliminates redundant I-cache requests for same-line segments. The constraint `cacheBlkSize % fetchBufferSize == 0` ensures segments always fall within cache line boundaries. |
+| `decoupledFrontEnd` parameter | gem5 has a `decoupledFrontEnd` bool parameter (default `false`) that switches between coupled and decoupled front-end modes. Coupled mode bypasses the FTQ and drives the PC directly from BAC. | **Eliminated in the new scheme.** The front-end operates exclusively in decoupled mode. The `decoupledFrontEnd` parameter, all coupled-mode bypass logic (`ftqReady()` unconditionally returning true, `curFT->inRange()` guarded by `decoupledFrontEnd`), and the coupled-mode FTQ tie-off table are removed. See Frontend Block Spec Section 6.6. |
+| `placeholder_req` / `branchPlaceholder()` | gem5 uses `bpu->branchPlaceholder()` to allocate a lightweight placeholder for BTB-miss branches during `updatePC()`. | **Eliminated in the new scheme.** `predict()` is called directly by `updatePreDecode()` for BTB-miss branches, allocating a `bb_idx` in hist_buf via `alloc()` + `insert_after()`. See Section 3.8 and Frontend Block Spec Section 6.6. |
+| `insert_req` / `bpu->insert()` | gem5 uses `bpu->insert()` from `BAC::generateFetchTargets()` to insert prediction history. | **Eliminated in the new scheme.** Insertion is implicit via `predict()` → `alloc(tid)` + `insert_after(tid, new_idx, pred_idx)`. No separate insert request is needed. See Section 3.8. |
+| Standalone `btb_lookup_req` | gem5 performs BTB lookup as a separate operation from full prediction. | **Eliminated in the new scheme.** BTB lookup is merged into `predict()`, which handles all sub-predictor lookups uniformly via a single `predict_req` interface. See Section 3.8. |
 
 ---
 
@@ -2996,7 +2998,7 @@ implementation and resolve ambiguities in the gem5 C++ model.
 | Parameter | Choice | Rationale |
 |-----------|--------|-----------|
 | Target ISA | RISC-V 64-bit | Fixed-width 32-bit instructions (`instSize = 4`, `instShiftAmt = 2`). No variable-width or macro-op complexity. |
-| Front-end mode | **Decoupled only** (`decoupledFrontEnd = true`) | FTQ-based fetch targets. BAC produces entries consumed by Fetch via FTQ. Coupled-mode tie-off logic and `bac->updatePC()` direct-PC path are omitted. |
+| Front-end mode | **Decoupled only** | FTQ-based fetch targets. BAC produces entries consumed by Fetch via FTQ. Coupled mode is eliminated in the new scheme (see Frontend Block Spec Section 6.6). No coupled-mode tie-off logic or `bac->updatePC()` direct-PC path. |
 | `maxFTPerCycle` | **2** (configurable, default 2) | Higher throughput than gem5's default of 1. Requires multi-entry FTQ read port. |
 | `maxTakenPredPerCycle` | **2** (configurable, default 2) | Matches `maxFTPerCycle`. Limits taken-prediction consumption per cycle. |
 | `numFetchingThreads` | **numThreads** (all threads fetch concurrently) | Parallel fetch datapaths per thread. Each thread has independent I-cache request, ITLB, fetchBuffer, and fetchQueue. `fetchWidth` is a total per-cycle budget shared across all threads. |
@@ -3019,7 +3021,7 @@ implementation and resolve ambiguities in the gem5 C++ model.
 |-----------|--------|-----------|
 | FTQ read port | **Multi-entry parallel read** | Returns `maxFTPerCycle` entries in parallel. No additional pipeline latency. Higher SRAM area/power but matches the top-level spec's parallel model. |
 | FTQ depth | Configurable (default 8 entries per thread) | Matches BAC spec's auto-sized FTQ depth. Linked-list StorageManager with per-thread head/tail pointers (see Frontend Block Spec Section 2.2). |
-| Coupled-mode tie-off | **N/A** (decoupled only) | Coupled mode not supported. All FTQ interface signals are always active. |
+| Coupled-mode tie-off | **N/A** (decoupled only) | Coupled mode eliminated in the new scheme. All FTQ interface signals are always active. No tie-off logic needed. |
 
 ### 8.4 Fetch-to-Decode Interface
 
@@ -3069,7 +3071,10 @@ The following gem5 features are **omitted** from the PyMTL3 CL model:
 | `Branch` fetch policy | 7.1/2.10 | Unimplemented in gem5 — panics at runtime |
 | `fd_inst_fetch_tick` | 3.3 | Statistics-only — no downstream stage uses it for functional operation |
 | `fd_fetch_fault`/`fd_fault_seqnum` sideband signals | 3.2 | Omitted in favor of embedded fault (`fd_inst_fault`) |
-| Coupled-mode logic | 2.1 | Decoupled-only design; FTQ bypass and `bac->updatePC()` direct-PC path omitted |
+| Coupled-mode logic | 2.1 | Eliminated in the new scheme (Frontend Block Spec Section 6.6). FTQ bypass, `decoupledFrontEnd` parameter, and `bac->updatePC()` direct-PC path are all removed. |
+| `placeholder_req` / `branchPlaceholder()` | 3.8 | Eliminated in the new scheme — `predict()` called directly by `updatePreDecode()` for BTB-miss branches (Case 4). |
+| `insert_req` / `bpu->insert()` | 3.8 | Eliminated in the new scheme — implicit via `predict()` → `alloc()` + `insert_after()`. |
+| Standalone `btb_lookup_req` | 3.8 | Eliminated in the new scheme — merged into `predict()`. |
 | Instruction tracing | 2.5 | Simulation-only feature |
 | `interruptPending` in non-FullSystem | 3.6 | Tied to 0 in non-FullSystem mode |
 
@@ -3485,11 +3490,11 @@ is provided.
 - Both parameters default to 1 (from `BaseO3CPUParams`)
 - The check at [fetch.cc:1341-1342](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1341-L1342) enforces both limits
 - With `maxFTPerCycle = 1`, only one FTQ entry can be consumed per cycle, limiting effective bandwidth to 1 instruction/cycle for single-instruction basic blocks
-- These parameters only affect decoupled front-end mode
+- These parameters affect FTQ consumption bandwidth
 
 **Change:** Added performance note in Section 2.23 documenting the throughput
 implications of the default values and recommending `maxFTPerCycle ≥ 2` and
-`maxTakenPredPerCycle ≥ 2` for high-throughput decoupled-mode implementations,
+`maxTakenPredPerCycle ≥ 2` for high-throughput implementations,
 with tradeoff analysis.
 
 ### MINOR FETCH-M8: ITLB stale-check pipeline timing not explicit
@@ -4350,9 +4355,10 @@ inactive values, leaving hardware implementers to infer this.
 - FTQ pop/reload logic is guarded by `if (decoupledFrontEnd)` at
   [fetch.cc:1333-1351](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1333-L1351)
 
-**Change:** Added "HW Design Note — Coupled-mode FTQ signal tie-off" in
-Section 2.1 with a table listing each FTQ signal and its coupled-mode
-tie-off value, plus a note about `curFT` being a don't-care.
+**Change:** Originally added "HW Design Note — Coupled-mode FTQ signal tie-off"
+in Section 2.1. **Subsequently removed** in the new-scheme update — coupled mode
+is eliminated (see Frontend Block Spec Section 6.6), so FTQ signal tie-off is
+no longer applicable. All FTQ interface signals are always active.
 
 ### MINOR FETCH-M46: Sequence number and fault deferral interaction not documented
 
