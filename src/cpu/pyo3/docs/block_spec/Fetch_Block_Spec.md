@@ -1936,7 +1936,7 @@ This section consolidates the fetch redirect (squash) timing from Sections 2.9,
 
 ```
 Cycle N:     Commit detects mispredict, writes toCommit time buffer wire 0
-             bc_commit_pc[tid], bc_mispredict_inst[tid], bc_commit_bb_idx[tid]
+             bc_commit_pc[tid], bc_mispredict_inst[tid], bc_done_bb_idx[tid]
 Cycle N+1:   Fetch reads fromCommit wire -commitToFetchDelay (-1)
              checkSignalsAndUpdate() → squashFromCommit() → doSquash()
              fetchStatus = Squashing, fetchQueue cleared, PC updated
@@ -2014,6 +2014,7 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 | `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, branch_taken, bpu_history_valid, seqnum, bb_idx) |
 | `bpu_history_valid` | 1 bit | FTQ → Fetch | Indicates whether BPU history is anchored at this FTQ entry. When True, popHead fails and triggers bacResteer. |
 | `seqnum` | SeqNumWidth | FTQ → Fetch | Sequence number of the fetch target (pass-through only; for pipeline tracking and ROB ordering. NOT used for BPU interactions — `bb_idx` replaces seqnum for all BPU operations). |
+| `bb_idx` | BasicBlockIdxWidth (8) | FTQ → Fetch | Universal checkpoint index across all five StorageManager instances. Allocated at prediction time by `hist_buf.alloc(tid)`. Carried from FTQ entry → DynInst (`fd_inst_bb_idx`) → ROB entry → commit/squash signals (`bc_done_bb_idx`). Replaces `doneSeqNum`-based BPU lookup. When `bpu_history_valid = True`, this `bb_idx` anchors an unreconciled BPU history entry in the hist_buf linked list. |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -2028,6 +2029,22 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled)
 > convenience — it has been removed from this table to reflect the correct
 > routing.
 
+> **v2.0 scheme — FTQ entry field changes:** The FTQ entry fields in the
+> new scheme differ from the legacy gem5 FTQ entry in three ways:
+> 1. **`branch_type` removed** — branch type information is stored in the
+>    `hist_buf` entry (indexed by `bb_idx`), not in the FTQ entry. Pre-decode
+>    reconciliation reads branch type from `hist_buf[bb_idx]` when comparing
+>    against the pre-decoded instruction (see Section 3.9, Cases 2–3).
+> 2. **`tid` field removed** — thread identity is implicit via per-thread
+>    `head`/`tail` pointers in the linked-list StorageManager. Each thread
+>    has its own head and tail pointer; no `tid` field is needed in the entry
+>    payload.
+> 3. **FTQ compaction eliminated** — the legacy `_compact()` and
+>    `_advance_head()` operations are removed. The linked-list StorageManager
+>    uses `release_head(tid)` to free consumed entries and `squash(tid)` to
+>    bulk-free entries on squash. No compaction or entry rearrangement is
+>    needed.
+>
 > In gem5, this interface is mediated through the `FTQ` object methods
 > (`isHeadReady()`, `readHead()`, `popHead()`, `isEmpty()`, `isFull()`,
 > `invalidate()`). A hardware implementation should expose these as

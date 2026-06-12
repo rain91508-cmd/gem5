@@ -584,10 +584,23 @@ circular buffer pointer reset (`head=0, tail=0`) — the linked list uses
 | **Drain** (CPU draining) | BAC `checkSignalsAndUpdate()` | BAC calls `squashBpuHistories(tid)` then `ftq->squash(tid)` at [bac.cc:388-389](file:///home/cp/gem5/src/cpu/o3/bac.cc#L388) |
 
 > **PreDecode types 5–6** (branch type mismatch, multi-branch microcoded) use `ftq.lock` instead of `ftq.squash` — see Section 2.6 for details. The BPU action for corrective squashes (types 1–2) includes `bpu.squash(bb_idx, pc, taken, tid)`; non-corrective squashes (types 3–6) have no BPU correction or a fresh predict follows. See Frontend spec Section 3.5.1 for the complete squash type taxonomy.
+>
+> **Squash type taxonomy — FTQ actions (from Frontend spec Section 3.5.1):**
+>
+> | Type | Trigger | FTQ Action |
+> |------|---------|-----------|
+> | 1 | Commit mispredict | `squashBpuHistories()` + `ftq.squash()` |
+> | 2 | Decode mispredict | `squashBpuHistories()` + `ftq.squash()` |
+> | 3 | Fetch resteer | `squashBpuHistories()` + `ftq.squash()` |
+> | 4 | Drain stall | `squashBpuHistories()` + `ftq.squash()` |
+> | 5 | PreDecode type mismatch | `squashBpuHistories()` + `ftq.lock()` |
+> | 6 | PreDecode multi-branch | `squashBpuHistories()` + `ftq.lock()` |
 
 > **Important:** In all cases, `squashBpuHistories()` is called **before**
-> `ftq->squash()`. The ordering is critical because `squash()` asserts that
-> all `bpuHistory` pointers are `nullptr`. `squashBpuHistories()` walks
+> the FTQ action (`ftq->squash()` for squash types 1–4, or `ftq->lock()` for
+> PreDecode types 5–6). The ordering is critical because `squash()` asserts that
+> all `bpuHistory` pointers are `nullptr` (debug-only under the new scheme — see
+> Section 2.4 invariant relaxation note). `squashBpuHistories()` walks
 > forward from the FTQ head to find the oldest anchor entry, then performs a
 > bulk `squash_to()` across all 4 BPU SRAMs (see Frontend spec Section 2.2.2).
 > This achieves O(1) prediction restart — the BPU can resume predictions
@@ -599,17 +612,22 @@ circular buffer pointer reset (`head=0, tail=0`) — the linked list uses
 >
 > | Concept | Scope | Effect on FTQ | Trigger | Caller |
 > |---------|-------|---------------|---------|--------|
-> | **BPU-squash** (`squashBpuHistories()`) | BPU (reads FTQ entries to find `oldest_anchor`; does NOT modify FTQ state) | Walks forward from head to find oldest anchor, then bulk `squash_to()` for all 4 BPU SRAMs. `bpu_history_valid` flags are cleared as part of the FTQ squash/reset, not during a separate backward walk. No FTQ status change — FTQ cleanup (`ftq->squash()` or `ftq->lock()`) is performed by the caller (BAC) after `squashBpuHistories()` returns. | BAC processes squash signal | BAC |
+> | **BPU-squash** (`squashBpuHistories()`) | BPU (reads FTQ entries to find `oldest_anchor`; does NOT modify FTQ state) | Walks forward from head to find oldest anchor, then bulk `squash_to()` for all 4 BPU SRAMs. `bpu_history_valid` flags are cleared by the subsequent FTQ action: `ftq->squash()` / `StorageManager.reset(tid)` for types 1–4; for types 5–6 (`ftq->lock()`), the flags remain set until the lock resolves through `popHead()` failure → `ftq->squash()`. No FTQ status change — FTQ cleanup (`ftq->squash()` or `ftq->lock()`) is performed by the caller (BAC) after `squashBpuHistories()` returns. | BAC processes squash signal | BAC |
 > | **FTQ-squash** (`ftq->squash()`) | FTQ-only | Clears all entries, restores Valid state | BAC after BPU-squash completes | BAC |
+> | **FTQ-lock** (`ftq->lock()`) | FTQ-only | Blocks consumption (head remains accessible), used for PreDecode types 5–6 | BAC after BPU-squash completes (PreDecode) | BAC |
 > | **FTQ-invalidate** (`ftq->invalidate()`) | FTQ-only | Blocks Fetch consumption (→ Invalid), no entry clearing | `popHead()` failure or PC out-of-range | Fetch |
-> | **Redirect** | Pipeline-wide | Indirect: redirect → BAC processes squash signal → BPU-squash → FTQ-squash | IEW mispredict, Decode mispredict, Fetch `bacResteer()`, trap/interrupt | IEW/Decode/Fetch |
+> | **Redirect** | Pipeline-wide | Indirect: redirect → BAC processes squash signal → BPU-squash → FTQ-squash or FTQ-lock | IEW mispredict, Decode mispredict, Fetch `bacResteer()`, trap/interrupt | IEW/Decode/Fetch |
 >
 > **Key relationships:**
-> - The ordering invariant is always: BPU-squash → FTQ-squash. FTQ-squash asserts
->   all `bpuHistory` are `nullptr`; BPU-squash ensures this precondition.
+> - The ordering invariant is always: BPU-squash → FTQ action. The FTQ action
+>   is `ftq->squash()` for squash types 1–4, or `ftq->lock()` for PreDecode
+>   types 5–6. For `ftq->squash()`, all `bpuHistory` must be `nullptr` as a
+>   debug assertion (functionally relaxed under the new scheme — see Section 2.4);
+>   BPU-squash ensures this precondition.
 > - The typical recovery flow is: redirect signal → BAC processes it → BPU-squash
->   → FTQ-squash. Fetch may call FTQ-invalidate as an intermediate step (blocking
->   consumption before BAC completes the full squash).
+>   → FTQ-squash (types 1–4) or FTQ-lock (types 5–6). Fetch may call FTQ-invalidate
+>   as an intermediate step (blocking consumption before BAC completes the full
+>   squash or lock).
 > - The top-level spec's `redirect_valid` signal (Section 3.1.7) is the logical
 >   IEW→BAC redirect indicator; it does not directly connect to the FTQ — BAC
 >   mediates the FTQ-squash after receiving the redirect.
@@ -1504,6 +1522,7 @@ primary mechanism for identifying the `oldest_anchor` used by bulk `squash_to()`
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
 | `ftq_full[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread queue full. BAC checks `ftq->isFull(tid)` and enters `FTQFull` state ([bac.cc:443,753](file:///home/cp/gem5/src/cpu/o3/bac.cc#L443)). This is the canonical location for this signal — it must be routed via a dedicated wire from FTQ to BAC, not through Fetch. |
+| `ftq_entry_count` | log2(FTQSize+1) | FTQ → BAC | Combinational | Number of valid entries for the active thread. Carried on `BacToFtqResp` alongside `ftq_full` (see Section 3.1 Python interface note). BAC may use this for occupancy-based decisions. |
 | `ftq_ready[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is ready (not in Invalid state). gem5: `isReady(tid)` at [ftq.cc:152-155](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L152-L155). BAC checks this at [bac.cc:402](file:///home/cp/gem5/src/cpu/o3/bac.cc#L402) — if not ready, BAC enters `Idle`. |
 | `ftq_locked[MaxThreads]` | MaxThreads | FTQ → BAC | Combinational | Per-thread FTQ is in Locked state. gem5: `isLocked(tid)` at [ftq.cc:164-167](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L164-L167). BAC checks this at [bac.cc:410](file:///home/cp/gem5/src/cpu/o3/bac.cc#L410) — if locked, BAC enters `FTQLocked`. |
 
@@ -1549,7 +1568,7 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 | `bac_to_ftq` (forward) | All `ftq_*` signals | **Registered** | Pipeline register between BAC and FTQ stages |
 | `ftq_to_fetch` (forward) | `ftq_head_entry`, `ftq_head_valid`, `ftq_entry_count`, `ftq_empty`, `ftq_head_ready` | **Combinational** | Fetch reads the FTQ head directly (same-cycle) |
 | `ftq_to_bac` (back-pressure) | `ftq_full` | **Combinational** | BAC must see full status immediately to gate prediction |
-| `ftq_to_bac` (status) | `ftq_ready`, `ftq_locked` | **Combinational** | BAC must see status immediately for state transitions |
+| `ftq_to_bac` (status) | `ftq_ready`, `ftq_locked`, `ftq_entry_count` | **Combinational** | BAC must see status immediately for state transitions |
 | `fetch → ftq` (control) | `ftq_invalidate` | **Combinational** | Invalidate must take effect immediately |
 | `bac → ftq` (control) | `ftq_squash`, `ftq_lock` | **Combinational** | Squash/lock must take effect immediately |
 
@@ -2111,9 +2130,10 @@ with modulo arithmetic. Key advantages:
 2. **No modulo arithmetic** — head/tail use `INVALID` sentinels instead of
    wrapping indices. This simplifies pointer management and eliminates the
    need for modular comparison logic.
-3. **Middle insertion** — `StorageManager.insert_after()` supports placeholder
-   entries allocated during `updatePreDecode` (which occur after `predict()`
-   allocations for subsequent fetch targets).
+3. **Middle insertion** — `StorageManager.insert_after()` supports inserting
+   new entries into the middle of the linked list, used by `updatePreDecode`
+   for BTB miss branch handling (PreDecode Case 4: fresh `predict()` allocates
+   new bb_idx, `insert_after()` into hist_buf — see Section 2.6.1).
 4. **Unified design** — the same StorageManager is used for all five frontend
    storage structures (FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt).
 5. **O(1) squash** — `StorageManager.squash_to(tid, bb_idx)` updates the
@@ -2384,13 +2404,13 @@ procedure popHead(tid) -> bool:
     assert(count[tid] > 0)
     entry = &data[head[tid]]
 
-    // FAILURE CASE 1: FTQ locked (tested first because bpu_history_valid
+    // FAILURE CASE 2: FTQ locked (checked first because bpu_history_valid
     // may still be set after squashBpuHistories(); Locked takes priority)
     if ftqStatus[tid] == Locked:
         ftqStatus[tid] = Invalid
         ret_val = false                    // entry IS removed (fall-through)
 
-    // FAILURE CASE 2: bpu_history_valid still set
+    // FAILURE CASE 1: bpu_history_valid still set
     else if entry.bpu_history_valid:
         ftqStatus[tid] = Invalid
         return false                       // entry NOT removed

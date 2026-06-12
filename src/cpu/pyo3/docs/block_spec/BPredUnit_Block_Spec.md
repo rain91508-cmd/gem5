@@ -141,18 +141,18 @@ This is the primary prediction function. It is called by BAC when generating fet
 
 **Hardware interface (unified `predict_req`):**
 ```
-predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, is_branch, resp_branch_type)
+predict_req(tid, pc, branch_type) → (taken, target, bb_idx, is_branch, resp_branch_type)
 ```
 This single interface replaces gem5's three separate interfaces (`predict()`, `branchPlaceholder()`, `insertPredictorHistory()`). BTB lookup is integrated into the prediction pipeline. The `bb_idx` is allocated at prediction time and carried through the pipeline (FTQ → ROB → commit/squash signals). See the [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 3.1 for the complete pointer lifecycle.
 
-> **Cross-reference note:** The Frontend spec Section 3.2 shows simplified high-level flow diagrams with `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` during `updatePreDecode`. Per the new scheme, the BPU uses `bb_idx` instead of `seqnum` for all commit, squash, and hist_buf operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design. The `seqnum` parameter in the full `predict_req` signature below is a documented exception: it is retained for the indirect predictor's internal pipeline tracking only (see note below on seqnum usage). The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature shown above.
+> **Cross-reference note:** The Frontend spec Section 3.2 shows simplified high-level flow diagrams with `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` during `updatePreDecode`. Per the v2.0 scheme, the BPU uses `bb_idx` instead of `seqnum` for all operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design, and this block spec conforms to that decision. The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, branch_type) → (taken, target, bb_idx, ...)` signature shown above.
 
 **Algorithm (pseudocode):**
 
 > **Note:** The pseudocode below omits statistics and PMU calls for clarity. The C++ code increments `stats.lookups[tid][brType]++` and fires `ppBranches->notify(1)` at the start of `predict()` ([bpred_unit.cc:135-136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L135-L136)), and increments various per-branch-type statistics throughout. The HW equivalents are the `bpu_perf_branches`/`bpu_perf_mispredicts` signals (Section 3.6) and optional additional counters.
 
 ```
-predict(tid, pc, seqnum, branch_type):
+predict(tid, pc, branch_type):
     // --- Phase 0: Allocate hist_buf entry ---
     bb_idx ← hist_buf.alloc(tid)
     // hist_buf entry fields: type, call, uncond, mispredict=False,
@@ -194,7 +194,7 @@ predict(tid, pc, seqnum, branch_type):
     // Indirect predictor (not for returns)
     if iPred && predTaken && branch_detected &&
        isIndirectCtrl(branch_type) && !isReturn(branch_type):
-        itarget ← iPred->lookup(tid, seqnum, pc, &indHistIdx)
+        itarget ← iPred->lookup(tid, bb_idx, pc, &indHistIdx)
         if itarget:
             targetProvider ← Indirect
             target ← itarget
@@ -211,7 +211,7 @@ predict(tid, pc, seqnum, branch_type):
     cPred->updateHistories(tid, pc, uncond, predTaken,
                            target, condHistIdx)
     if iPred:
-        iPred->update(tid, seqnum, pc, false, predTaken,
+        iPred->update(tid, bb_idx, pc, false, predTaken,
                       target, branch_type, indHistIdx)
 
     // --- Phase 4: Write hist_buf entry ---
@@ -227,7 +227,7 @@ predict(tid, pc, seqnum, branch_type):
             is_branch=btbHit, resp_branch_type=branch_type_from_btb)
 ```
 
-> **Note on `seqnum` usage:** The `seqnum` parameter is retained for the indirect predictor's internal pipeline tracking (e.g., tag matching in its target cache), but it is NOT used by the BPU for commit, squash, or `hist_buf` indexing — those operations use `bb_idx`. This is an exception to the general v2.0 rule that the BPU does not use `seqnum`.
+> **Note on `seqnum` removal (v2.0 scheme):** Per the v2.0 scheme, the BPU does not use `seqnum` in any of its interfaces — all commit, squash, and hist_buf operations use `bb_idx`. The C++ `predict()` method accepts a `seqnum` parameter used by the indirect predictor for internal pipeline tracking (e.g., tag matching in its target cache), but in the v2.0 hardware model, the indirect predictor uses `bb_idx` for this purpose instead. The `bb_idx` is a unique identifier within the window of in-flight predictions (it is only recycled after commit/squash), making it a suitable replacement for `seqnum` in the indirect predictor's target cache tag matching. This eliminates the last remaining `seqnum` dependency from the BPU interface, achieving full compliance with the v2.0 scheme.
 
 **Key changes from gem5 C++:**
 1. **`bb_idx` allocated first** — `hist_buf.alloc(tid)` allocates the linked-list entry at the start. All sub-predictor checkpoints (`condHistIdx`, `rasHistIdx`, `indHistIdx`) are allocated at this same `bb_idx` in their respective checkpoint SRAMs. This eliminates the need for separate `insertPredictorHistory()`.
@@ -556,7 +556,7 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 
 > **Cross-reference note:** The signal descriptions below reference the algorithmic behavior documented in Section 2. Section 2 describes *what* each sub-predictor does and *how* the prediction/squash/update algorithms work; this section describes *which signals* carry the inputs and outputs of those algorithms. For algorithm-level detail, see: predict() (Section 2.3), update()/commitBranch() (Section 2.4), squash() (Section 2.5).
 >
-> **Frontend diagram simplification note:** The Frontend spec Section 3.2 shows high-level flow diagrams with simplified `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` signatures during `updatePreDecode`. Per the new scheme, the BPU uses `bb_idx` instead of `seqnum` for all commit, squash, and hist_buf operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design. The `seqnum` parameter in the full `predict_req` signature is a documented exception: it is retained for the indirect predictor's internal pipeline tracking only (see Section 2.3). The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature documented in the signal table below and in Section 2.3.
+> **Frontend diagram simplification note:** The Frontend spec Section 3.2 shows high-level flow diagrams with simplified `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` signatures during `updatePreDecode`. Per the v2.0 scheme, the BPU uses `bb_idx` instead of `seqnum` for all operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design, and this block spec conforms to that decision. The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, branch_type) → (taken, target, bb_idx, ...)` signature documented in the signal table below and in Section 2.3.
 
 #### 3.1.1 BAC → BPredUnit (Request)
 
@@ -564,7 +564,6 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 |--------|-------|-----------|-------|-------------|-------------|
 | `bpu_predict_req_valid` | 1 | **Yes** | Prediction | Request branch prediction | `predict()` |
 | `bpu_predict_pc` | AddrWidth | **Yes** | Prediction | PC to predict | `predict()` parameter |
-| `bpu_predict_seqnum` | SeqNumWidth | No | Prediction | Instruction sequence number for history tracking. **Naming note:** The BAC spec previously referred to this signal as `bpu_predict_ftnum` (fetch target number); it has been renamed to `bpu_predict_seqnum` to match the C++ `predict()` parameter and align with the top-level spec. **Note:** Retained for indirect predictor internal pipeline tracking only. NOT used for commit, squash, or hist_buf indexing — those operations use `bb_idx`. See Section 2.3 for details. | `predict()` parameter |
 | `bpu_predict_tid` | ThreadIdWidth | **Yes** | Prediction | Thread ID | `predict()` parameter |
 | `bpu_predict_req_branch_type` | BranchTypeWidth | **Yes** | Prediction | Branch type from predecoding (used when `requiresBTBHit=false` to identify branches without BTB). This is the **request** direction signal, carrying predecode information **into** the BPU. Distinct from the response signal `bpu_predict_resp_branch_type` (Section 3.1.2) which carries BTB-derived information **out of** the BPU. **Priority when both sources disagree:** When `requiresBTBHit=true`, the BTB-derived branch type (response) is authoritative — the predecoded type is ignored. When `requiresBTBHit=false`, the predecoded type (request) is authoritative — it drives sub-predictor activation directly. The two sources are mutually exclusive by the `requiresBTBHit` configuration; a hardware implementation must ensure that only one source controls sub-predictor activation at any time. | `getBranchType(inst)` |
 | `bpu_update_valid` | 1 | No | Update | Commit branches up to this basic block index | `update()` |
@@ -580,7 +579,7 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 | `bpu_squash_history_valid` | 1 | No | Squash | Bulk squash FTQ-anchored histories. Carries `oldest_anchor` for `squash_to()`. Replaces per-entry `squashHistory()` calls. Distinct from the eliminated per-entry `squashHistory()` signals in Section 3.3. | `squashBpuHistories()` |
 | `bpu_squash_history_anchor` | BasicBlockIdxWidth | No | Squash | Oldest FTQ anchor with `bpu_history_valid=True`. All 4 BPU SRAMs are squashed to this index via `squash_to()`. Distinct from the eliminated per-entry `squashHistory()` signals in Section 3.3. | `squashBpuHistories()` parameter |
 
-> **Design note — seqnum vs bb_idx:** Under the new scheme, `bb_idx` is the primary index for BPU commit and squash operations. The update interface now uses `bb_idx` (via `bpu_update_bb_idx`) instead of `done_seqnum` — the linked-list walk stops when the current entry's index equals `bb_idx`, with no seqnum comparison. The `seqnum` parameter on `predict_req` is retained for the indirect predictor's internal pipeline tracking (e.g., tag matching in its target cache), but it is NOT used by the BPU for commit, squash, or `hist_buf` indexing — those operations use `bb_idx`. This is an exception to the general v2.0 rule that the BPU does not use `seqnum`.
+> **Design note — bb_idx replaces seqnum:** Under the v2.0 scheme, `bb_idx` is the sole index for all BPU operations. The update interface uses `bb_idx` (via `bpu_update_bb_idx`) instead of `done_seqnum` — the linked-list walk stops when the current entry's index equals `bb_idx`, with no seqnum comparison. The squash interface uses `bb_idx` (via `bpu_squash_bb_idx`) instead of `squashed_seqnum`. The predict interface returns `bb_idx` (via `bpu_predict_hist`) and does not carry `seqnum` — the indirect predictor uses `bb_idx` internally for target cache tag matching instead of `seqnum`. The `seqnum` is entirely absent from the BPU's external interface; it exists only in the ROB for instruction sequencing purposes outside the BPU.
 
 #### 3.1.2 BPredUnit → BAC (Response)
 
@@ -838,14 +837,12 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_lookup_req_valid` | 1 | BPU→iPred | **Yes** | Indirect target prediction request | `iPred->lookup(tid, sn, pc, i_history)` |
 | `iPred_lookup_pc` | AddrWidth | BPU→iPred | **Yes** | PC of indirect branch | `lookup()` parameter |
 | `iPred_lookup_tid` | ThreadIdWidth | BPU→iPred | **Yes** | Thread ID | `lookup()` parameter |
-| `iPred_lookup_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `lookup()` parameter |
 | `iPred_lookup_hit` | 1 | iPred→BPU | **Yes** | Indirect predictor hit | `lookup()` return != nullptr |
 | `iPred_lookup_target` | AddrWidth | iPred→BPU | **Yes** | Predicted indirect target (valid only on hit) | `lookup()` return |
 | `iPred_lookup_bb_idx` | `BasicBlockIdxWidth` | iPred→BPU | **Yes** | Checkpoint index allocated by lookup | `lookup()` output `i_history` → index |
 | `iPred_spec_update_valid` | 1 | BPU→iPred | **Yes** | Speculative history update (GHR + path history) | `iPred->update(tid, sn, pc, squash=false, taken, target, br_type, i_history)` |
 | `iPred_spec_update_pc` | AddrWidth | BPU→iPred | **Yes** | Branch PC | `update()` parameter |
 | `iPred_spec_update_tid` | ThreadIdWidth | BPU→iPred | **Yes** | Thread ID | `update()` parameter |
-| `iPred_spec_update_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `update()` parameter |
 | `iPred_spec_update_taken` | 1 | BPU→iPred | **Yes** | Predicted direction | `update()` parameter |
 | `iPred_spec_update_target` | AddrWidth | BPU→iPred | **Yes** | Predicted target | `update()` parameter |
 | `iPred_spec_update_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
@@ -853,18 +850,15 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_correct_valid` | 1 | BPU→iPred | No | Corrective squash — restore history and record correct target | `iPred->update(tid, sn, pc, squash=true, actually_taken, corr_target, br_type, i_history)` |
 | `iPred_correct_pc` | AddrWidth | BPU→iPred | No | Branch PC | `update()` parameter |
 | `iPred_correct_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `update()` parameter |
-| `iPred_correct_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `update()` parameter |
 | `iPred_correct_taken` | 1 | BPU→iPred | No | Actual resolved direction | `update()` parameter |
 | `iPred_correct_target` | AddrWidth | BPU→iPred | No | Correct target PC | `update()` parameter |
 | `iPred_correct_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
 | `iPred_correct_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to restore and correct | `update()` parameter → index |
 | `iPred_squash_valid` | 1 | BPU→iPred | No | Restore speculative history from checkpoint (wrong-path branch) | `iPred->squash(tid, sn, i_history)` |
 | `iPred_squash_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `squash()` parameter |
-| `iPred_squash_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `squash()` parameter |
 | `iPred_squash_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to restore and release | `squash()` parameter → index |
 | `iPred_commit_valid` | 1 | BPU→iPred | No | Commit — release checkpoint | `iPred->commit(tid, sn, i_history)` |
 | `iPred_commit_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `commit()` parameter |
-| `iPred_commit_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `commit()` parameter |
 | `iPred_commit_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | No | Checkpoint index to release | `commit()` parameter → index |
 
 > **Gating condition:** The indirect predictor is only consulted when `iPred != nullptr && predTaken && branch_detected && inst->isIndirectCtrl() && !inst->isReturn()`. In hardware, the BPredUnit orchestration logic gates `iPred_lookup_req_valid` with these conditions. When the indirect predictor is absent (`iPred = nullptr`), all `iPred_*` signals are eliminated.
@@ -875,7 +869,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Timing:** `lookup` is on the critical path when `requiresBTBHit=true` (starts after BTB tag compare; see Section 4.1). When `requiresBTBHit=false`, it can proceed in parallel with BTB lookup. All other operations are non-critical.
 
-> **Exception note — `seqnum` in indirect predictor:** The `seqnum` parameter is retained for the indirect predictor's internal pipeline tracking (e.g., tag matching in its target cache), but it is NOT used by the BPU for commit, squash, or `hist_buf` indexing — those operations use `bb_idx`. This is an exception to the general v2.0 rule that the BPU does not use `seqnum`.
+> **`seqnum` removal note (v2.0 scheme):** Per the v2.0 scheme, the BPU does not use `seqnum` in any interface. The C++ indirect predictor uses `seqnum` for internal pipeline tracking (e.g., tag matching in its target cache), but in the v2.0 hardware model, `bb_idx` replaces `seqnum` for this purpose. The `bb_idx` is a unique identifier within the window of in-flight predictions (it is only recycled after commit/squash), making it a suitable replacement for `seqnum` in the indirect predictor's target cache tag matching. The `iPred_*_seqnum` signals are therefore eliminated from the internal BPU→iPred interface; all identification uses `bb_idx` via the `iPred_*_bb_idx` signals.
 
 #### 3.8.4 RAS (Return Address Stack)
 
@@ -923,7 +917,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 The following diagram shows the sub-block interaction during a single `predict()` call, illustrating the orchestration performed by the BPredUnit:
 
 ```
-BPredUnit::predict(tid, pc, seqnum, branch_type)
+BPredUnit::predict(tid, pc, branch_type)
 │
 ├─ Phase 1: BTB lookup (always)
 │  ├─ btb_access_req_valid + btb_access_pc + btb_access_tid
@@ -1049,7 +1043,7 @@ The following updates have been applied to align the top-level and BAC specs wit
 | 1 | Section 3.1.1, PredictorHistory field table | Remove `resteered` field | Dead code in C++ — never set to `true` ([bpred_unit.hh:285, 343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) | **Applied** ✅ |
 | 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit; HW uses `bb_idx` instead of `done_sn` ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) | **Applied** ✅ |
 | 3 | Section 3.3.21, squash interface | Add `bpu_squash_type`, `bpu_squash_taken`; rename `bpu_squash_pc` to `bpu_squash_target` | C++ has two `squash()` overloads with different semantics ([bpred_unit.hh:114](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L114), [bpred_unit.hh:127-128](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L127-L128)) | **Applied** ✅ |
-| 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode | **Applied** ✅ |
+| 4 | Section 3.3.21, prediction request | ~~Add `bpu_predict_seqnum`~~ Remove `bpu_predict_seqnum`; add `bpu_predict_req_branch_type` | `bpu_predict_seqnum` eliminated per v2.0 scheme — BPU does not use `seqnum`; iPred uses `bb_idx` internally. `bpu_predict_req_branch_type` retained for `requiresBTBHit=false` mode | **Updated** ✅ |
 | 5 | Section 3.3.21, prediction response | Add `bpu_hist_full` back-pressure signal | Essential for HW correctness — prevents checkpoint buffer overflow | **Applied** ✅ |
 | 6 | Section 3.3.21, signal naming | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` | Avoid request/response naming collision | **Applied** ✅ |
 | 7 | BAC_Block_Spec.md Section 3.4.2 | Remove `bpu_update_resteered` signal | `resteered` is dead code | **Applied** ✅ |
@@ -1059,7 +1053,7 @@ The following updates have been applied to align the top-level and BAC specs wit
 | 11 | Section 3.1.1, PredictorHistory field table | Add `instSize` field; mark `inst`/StaticInstPtr as "Not stored in HW" | HW cannot store `StaticInstPtr`; size must be extracted at prediction time | **Applied** ✅ |
 | 12 | Section 3.3.21, signal width naming | Adopt `BasicBlockIdxWidth` as canonical name, replacing `HistWidth` | `BasicBlockIdxWidth` is the concrete width under anchor/index encoding; `HistWidth` is generic | **Applied** ✅ |
 | 13 | BAC_Block_Spec.md, squash interface | Rename `bpu_squash_corr_target` to `bpu_squash_target` | Canonical naming: signal carries corrected target, not squashed branch's PC | **Applied** ✅ |
-| 14 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_ftnum` to `bpu_predict_seqnum` | Matches C++ `predict()` parameter; more descriptive of signal's purpose | **Applied** ✅ |
+| 14 | BAC_Block_Spec.md, prediction interface | ~~Rename `bpu_predict_ftnum` to `bpu_predict_seqnum`~~ Remove `bpu_predict_seqnum` entirely | Per v2.0 scheme, BPU does not use `seqnum`; signal eliminated. `bb_idx` replaces `seqnum` for all BPU operations including iPred internal tracking | **Updated** ✅ |
 | 15 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` | Align with top-level spec request/response naming convention | **Applied** ✅ |
 | 16 | FTQ_Block_Spec.md, all sections | Rename `HistWidth` to `BasicBlockIdxWidth` throughout active spec content | Canonical naming consistency across all specs; FTQ was the last holdout using `HistWidth` for the checkpoint index width | **Applied** ✅ |
 
@@ -1151,7 +1145,7 @@ For each committed entry (up to bb_idx), walked head-forward (oldest to newest):
           - Trains conditional predictor counter tables with ground truth
           - Consumes and deletes the bpHistory checkpoint
           - Latency: 1 cycle (SRAM write to counter table)
-  Step 3: iPred->commit(seqNum, indirectHistory)
+  Step 3: iPred->commit(bb_idx/indHistIdx)
           - Commits indirect predictor speculative state
           - Releases the indirectHistory checkpoint
           - Latency: 1 cycle (SRAM write + checkpoint release)
@@ -1471,6 +1465,7 @@ Since the implementation uses decoupled mode with `requiresBTBHit=true` and the 
 
 | Signal | Status | Rationale |
 |--------|--------|-----------|
+| `bpu_predict_seqnum` | **Omit** | Eliminated per v2.0 scheme — BPU does not use `seqnum`; iPred uses `bb_idx` internally instead |
 | `bpu_predict_is_branch` | **Omit** | BTB hit status returned inline in prediction response; standalone BTB lookup eliminated |
 | `bpu_predict_resp_branch_type` | **Omit** | BTB-provided type returned inline in prediction response |
 | `bpu_predict_req_branch_type` | **Omit** | Not needed when `requiresBTBHit=true`; branch type always derived from BTB |
@@ -1480,6 +1475,7 @@ Since the implementation uses decoupled mode with `requiresBTBHit=true` and the 
 | `bpu_insert_history_*` | **Omit** | `insertPredictorHistory()` eliminated — entries allocated at `predict()` time |
 | `bpu_btb_lookup_*` | **Omit** | Standalone BTB lookup eliminated — merged into `predict_req` |
 | `bpu_squash_history_*` | **Omit** | Per-entry `squashHistory()` replaced by bulk `squash_to()` |
+| `iPred_*_seqnum` | **Omit** | Eliminated per v2.0 scheme — iPred uses `bb_idx` via `iPred_*_bb_idx` signals instead of `seqnum` |
 | `instSize` field in hist_buf | **Omit** | Compile-time constant (4) for RISC-V; replaced by `pc + 4` in return address computation |
 
 ### 8.5 CL Model Structure
@@ -1490,7 +1486,7 @@ BPredUnitCL
 │              commit_width=8, commit_latency=5, btb_entries=4096,
 │              btb_ways=4, ras_depth=32, ipred_type=None,
 │              bpu_latency=1)
-├── CalleeIfcCL: predict_req(tid, pc, seqnum, branch_type) -> (taken, target, bb_idx, is_branch, resp_branch_type)
+├── CalleeIfcCL: predict_req(tid, pc, branch_type) -> (taken, target, bb_idx, is_branch, resp_branch_type)
 ├── CalleeIfcCL: update_req(bb_idx, tid)
 ├── CalleeIfcCL: squash_req(tid, bb_idx, type, target, taken)
 ├── CalleeIfcCL: squash_history_req(tid, oldest_anchor)
@@ -1516,7 +1512,7 @@ BPredUnitCL
 1. **Interface methods** use `@update_once` (instant response to caller)
 2. **State updates** (hist_buf SRAM, sub-predictor checkpoint SRAMs) use `@update_ff` (next-cycle visible)
 3. **StorageManager** provides `alloc(tid)`, `release_head(tid)`, `squash_to(tid, bb_idx)`, `insert_after(tid, new_idx, pred_idx)`, `get_by_index(idx)`, `get_oldest(tid)`, `reset(tid)`
-4. **Bits signals** (bb_idx, seqnum) use `mk_bits(n)` for parameterized widths
+4. **Bits signals** (bb_idx) use `mk_bits(n)` for parameterized widths
 5. **Pluggable cPred**: `CalleeIfcCL` interface on BPredUnitCL; concrete cPred provides matching `CalleeIfcCL`
 6. **No cross-level bridging needed**: All components are CL; use `//=` for interface connections
 7. **bb_idx is universal**: Same index across all 5 StorageManagers; allocated at `predict()` time, carried through pipeline
@@ -1859,9 +1855,9 @@ This section documents each review issue, whether it was validated against the C
 
 **Issue:** Three different names for the same signal width concept (`HistWidth`/`BasicBlockIdxWidth`/`BPUHistIdxWidth`) and two names for the same signal (`bpu_predict_seqnum`/`bpu_predict_ftnum`, `bpu_squash_target`/`bpu_squash_pc`).
 
-**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec now recommends canonical names and all have been applied across specs: `BasicBlockIdxWidth` replaces `HistWidth`/`BPUHistIdxWidth`, `bpu_predict_seqnum` replaces `bpu_predict_ftnum`, `bpu_squash_target` replaces `bpu_squash_pc`, and `bpu_predict_req_branch_type`/`bpu_predict_resp_branch_type` replace `bpu_predict_branch_type`.
+**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec now recommends canonical names and all have been applied across specs: `BasicBlockIdxWidth` replaces `HistWidth`/`BPUHistIdxWidth`, `bpu_squash_target` replaces `bpu_squash_pc`, and `bpu_predict_req_branch_type`/`bpu_predict_resp_branch_type` replace `bpu_predict_branch_type`. **v2.0 update:** `bpu_predict_seqnum` (formerly `bpu_predict_ftnum`) has been eliminated entirely per the v2.0 scheme — the BPU does not use `seqnum`.
 
-**Change:** Added "Canonical naming recommendation" to Section 3.1.2 note, recommending `BasicBlockIdxWidth`, `bpu_predict_seqnum`, and `bpu_squash_target` as the canonical names across all specs.
+**Change:** Added "Canonical naming recommendation" to Section 3.1.2 note, recommending `BasicBlockIdxWidth` and `bpu_squash_target` as the canonical names across all specs. The `bpu_predict_seqnum` signal has been removed per the v2.0 scheme.
 
 ### REV2-12: Add multi-threaded SRAM sharing guidance
 
@@ -2094,3 +2090,25 @@ This section documents each review issue, whether it was validated against the C
 **Validation:** ✅ Validated. The stat is declared at [bpred_unit.hh:479](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L479) but never incremented in `bpred_unit.cc`. The `mispredictDueToPredictor` and `mispredictDueToBTBMiss` statistics ([bpred_unit.hh:455-456](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L455-L456)) provide the equivalent functionality and are incremented in `commitBranch()` ([bpred_unit.cc:363-367](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L363-L367)).
 
 **Change:** Added a "Dead code note" paragraph after the Design Parameters table in Section 6, documenting that `indirectMispredicted` is dead code and must not be implemented as a HW counter, with cross-references to the existing misprediction attribution statistics.
+
+### V20-1: Remove `seqnum` from BPU interface — comply with v2.0 scheme
+
+**Issue:** The v2.0 scheme specifies that "seqnum in BPU — removed from hist_buf (seqnum still exists for ROB but BPU never uses it)" and that the predict_req interface is `predict_req(tid, pc, branch_type) → (taken, target, bb_idx, ...)`. However, the spec retained `bpu_predict_seqnum` in the predict_req interface (Section 3.1.1) and `seqnum` in the predict() pseudocode (Section 2.3) as a "documented exception" for the indirect predictor's internal pipeline tracking. The spec also retained `iPred_*_seqnum` signals in the internal BPU→iPred interface (Section 3.8.3). This exception violated the v2.0 scheme's explicit requirement that the BPU does not use `seqnum`.
+
+**Validation:** ✅ Validated against v2.0 scheme. The v2.0 scheme explicitly states: (1) "seqnum in BPU — removed from hist_buf (seqnum still exists for ROB but BPU never uses it)", (2) "doneSeqNum — replaced by bb_idx", (3) the predict_req interface carries only `tid`, `pc`, `branch_type` — no `seqnum`. The C++ indirect predictor uses `seqnum` for target cache tag matching, but `bb_idx` serves the same purpose in hardware since it is a unique identifier within the window of in-flight predictions (only recycled after commit/squash).
+
+**Change:** Removed `seqnum` from all BPU interfaces to achieve full v2.0 compliance:
+1. Removed `seqnum` from `predict_req` interface signature (Section 2.3): `predict_req(tid, pc, branch_type)` instead of `predict_req(tid, pc, seqnum, branch_type)`.
+2. Removed `bpu_predict_seqnum` signal from BAC→BPU request table (Section 3.1.1).
+3. Updated predict() pseudocode (Section 2.3) to use `bb_idx` instead of `seqnum` for iPred calls.
+4. Replaced "Note on seqnum usage" (Section 2.3) with "Note on seqnum removal (v2.0 scheme)" explaining the transition.
+5. Removed `iPred_*_seqnum` signals from iPred internal interface table (Section 3.8.3): `iPred_lookup_seqnum`, `iPred_spec_update_seqnum`, `iPred_correct_seqnum`, `iPred_squash_seqnum`, `iPred_commit_seqnum` all eliminated; iPred uses `bb_idx` via `iPred_*_bb_idx` signals instead.
+6. Replaced "Exception note — seqnum in indirect predictor" (Section 3.8.3) with "seqnum removal note (v2.0 scheme)".
+7. Updated cross-reference notes (Sections 3.1.1, 3.1.2) to remove seqnum exception language.
+8. Updated CL model structure (Section 8.5) to remove seqnum from predict_req.
+9. Updated signal simplifications table (Section 8.4) to include `bpu_predict_seqnum` and `iPred_*_seqnum` as eliminated.
+10. Updated cross-spec update tracker entries #4 and #14 (Section 3.9.4) to reflect seqnum removal.
+11. Updated REV2-11 canonical naming note to reflect seqnum elimination.
+12. Updated Section 8.6 CL modeling rules to remove seqnum from Bits signals list.
+13. Updated Section 4.2 commit timing to use `bb_idx/indHistIdx` instead of `seqNum`.
+14. Updated Section 3.8.5 interaction diagram to remove seqnum from predict() signature.
