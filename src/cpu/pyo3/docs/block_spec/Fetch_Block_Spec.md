@@ -1019,7 +1019,7 @@ This method:
    cycles.
 2. `ftq.squash(tid)` — resets the FTQ linked list for this thread.
 3. **No** corrective `bpu.squash()` call — this is a **Type 3 squash** (Fetch resteer / popHead failure; see Frontend Block Spec Section 3.5.1). For popHead-failure resteers, the mispredict is not yet confirmed (the history was allocated but not reconciled), so no corrective training is needed. `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` to restore BPU state, but this is a speculative rewind, not a corrective squash.
-4. BAC resumes `generateFetchTargets()` from the corrected PC.
+4. BAC resumes `generateFetchTargets()` from the corrected PC (cycle N+2; see Section 2.24 for the cycle-by-cycle timeline).
 
 See the Frontend Block Spec Sections 3.5.2 and 5.3 for the full squash
 flow and cycle-by-cycle timeline.
@@ -1970,9 +1970,11 @@ Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
              BAC: squashBpuHistories(tid) → bulk squash_to(oldest_anchor)
                   across all 4 BPU SRAMs (O(1) tail pointer update)
              BAC: ftq.squash(tid) → reset FTQ linked list
-             BAC resumes generateFetchTargets() from corrected PC
+             BAC: No bpu.squash() — mispredict not yet confirmed
+                  (history allocated but not reconciled; no corrective training needed)
              (Background FSM begins freeing entries from oldest_anchor)
-Cycle N+2:   BAC produces new FTQ entries (decoupled)
+Cycle N+2:   BAC resumes generateFetchTargets() from corrected PC
+Cycle N+3:   BAC produces new FTQ entries (decoupled)
              Fetch receives new target and resumes
 ```
 
@@ -2497,20 +2499,21 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > - **Case 2 (type mismatch):** The branch type from pre-decode disagrees
 >   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
 >   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
->   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage.
+>   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and the FTQ entry is updated.
 >   A fresh `predict(tid, pc, branch_type)` call (with `branch_type` from pre-decode)
 >   allocates a new `bb_idx` for the corrected
 >   branch type, and `insert_after(tid, new_bb_idx, pred_idx)` inserts it into the hist_buf
->   linked list in program order.
+>   linked list in program order. After insertion, the FTQ entry's `bb_idx` is updated
+>   and the FTQ is unlocked, allowing BAC to resume `generateFetchTargets()` from the
+>   corrected PC.
 > - **Case 3 (multi-branch microcoded):** A microcoded instruction has
 >   multiple branch micro-ops, but only the last micro-op's branch was
 >   predicted. `updatePreDecode()` calls `squashBpuHistories(tid)` (BPU state
 >   ONLY — restores the four BPU-internal StorageManagers) and locks the FTQ
->   via `ftq->lock(tid)` — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage, then calls `predict(tid, pc, branch_type)` (with `branch_type` from pre-decode) for the
+>   via `ftq->lock(tid)` — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and the FTQ entry is updated, then calls `predict(tid, pc, branch_type)` (with `branch_type` from pre-decode) for the
 >   non-last micro-op branch that has no history entry. The new `bb_idx` is inserted into the hist_buf linked list via `insert_after(tid, new_bb_idx, pred_idx)`. The prediction's
 >   taken result sets an internal `target_set` flag, and the FTQ remains
->   locked until the complex instruction completes and `bacResteer()` is
->   called.
+>   locked until the complex instruction completes and the FTQ entry is updated.
 > - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict(tid, pc, branch_type)`
 >   directly, where `branch_type` comes from the pre-decoded instruction.
 >   The `predict()` call

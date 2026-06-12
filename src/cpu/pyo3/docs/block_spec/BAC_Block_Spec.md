@@ -249,7 +249,7 @@ evaluated in strict priority order:
 | 1 | Commit squash (`bc_commit_squash`) | `Squashing` | `squashBpuHistories(tid)` + `squash(corrected_pc, tid)`. If mispredicting control instruction: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(bb_idx, pc, taken, tid, true)` with direction and target correction. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(bb_idx, tid)` (history-only rollback). |
 | 2 | Commit `bb_idx` training (`bc_done_bb_idx`, no squash) | (no change) | **Update (training):** `bpu->update(bb_idx, tid)` — train BPU with resolved branch. **Non-exclusive:** does not return early; falls through to lower-priority checks. |
 | 3 | Decode squash (`bc_decode_squash_to_fetch`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. If `branchMispredict`: **corrective squash** (`bpu_squash_type=Corrective`) — `bpu->squash(bb_idx, next_pc, taken, tid, false)`. Otherwise: **simple squash** (`bpu_squash_type=Simple`) — `bpu->squash(bb_idx, tid)`. |
-| 4 | Fetch squash (`bc_fetch_squash`, `bacStatus[tid] != Squashing`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The BPU hist_buf is NOT modified; only FTQ-anchored speculative histories are rolled back via `squashBpuHistories()`. This is a behavioral difference from Commit/Decode squashes (priorities 1 and 3), which **do** call `bpu->squash()`. Hardware implementers should note that Fetch squash only reverts FTQ-anchored speculative histories, not the BPU's hist_buf. The `!= Squashing` guard (`bac.cc:362`) prevents a second Fetch squash from being processed while BAC is already in the one-cycle `Squashing` transient, handling the stale-target window of the time buffer. See Section 2.7.3 for full details. |
+| 4 | Fetch squash (`bc_fetch_squash`, `bacStatus[tid] != Squashing`) | `Squashing` | `squashBpuHistories(tid)` + `squash(next_pc, tid)`. **No `bpu->squash()` call** — Fetch-initiated redirects (via `bacResteer()`) are internal frontend redirects (e.g., PC out of fetch target range, FTQ invalidity), not mispredicts. The hist_buf is bulk-restored by `squashBpuHistories()` (via `squash_to(oldest_anchor)`), but no corrective BPU state update is applied — there is no mispredicted branch to correct. This is a behavioral difference from Commit/Decode squashes (priorities 1 and 3), which **do** call `bpu->squash()` to apply corrective direction/target/RAS updates. Hardware implementers should note that Fetch squash only reverts FTQ-anchored speculative histories without corrective BPU training. The `!= Squashing` guard (`bac.cc:362`) prevents a second Fetch squash from being processed while BAC is already in the one-cycle `Squashing` transient, handling the stale-target window of the time buffer. See Section 2.7.3 for full details. |
 | 5 | Drain stall (`stalls[tid].drain`) | `Idle` | `squashBpuHistories(tid)` + `ftq->squash(tid)`. |
 | 6 | Fetch/BPU stall (`checkStall(tid)`) | `Blocked` | BAC pauses fetch target generation. **Unreachable in current C++** — `stalls[tid].fetch` and `stalls[tid].bpu` are never set to `true` (see Section 7.8). Retained for hardware back-pressure scenarios. |
 | 7 | FTQ not ready (`!ftq->isReady(tid) && bacStatus[tid] != Idle`) | `Idle` | Wait for a `bacResteer()` call from Fetch to unlock/reset the FTQ. The `!= Idle` guard (`bac.cc:402`) prevents an already-Idle thread from spuriously re-entering `Idle` while the FTQ is invalid. Hardware may omit this guard if a 1-cycle `Idle → Idle` transition is acceptable. |
@@ -880,9 +880,12 @@ When a **Commit or Decode squash signal** arrives, BAC follows this sequence:
 1. squashBpuHistories(tid)     — Bulk squash all speculative BPU histories
                                   via squash_to(oldest_anchor) across all 4 BPU SRAMs
 2. squash(corrected_pc, tid)   — Flush FTQ, redirect bacPC, set status=Squashing
-3. bpu->squash(...)            — Revert BPU hist_buf entries
+3. bpu->squash(...)            — Apply BPU-internal state correction
+                                  (hist_buf was already bulk-restored by
+                                  squashBpuHistories() in step 1)
                                   — Simple squash: bpu->squash(bb_idx, tid)
-                                    Reverts all entries younger than bb_idx.
+                                    Advance committed tail to bb_idx; no
+                                    direction/target correction needed.
                                   — Corrective squash: bpu->squash(bb_idx, corr_target,
                                     actually_taken, tid, from_commit)
                                     Same as simple, plus corrects the mispredicted
@@ -902,9 +905,9 @@ target range when `bacResteer()` is called at
 [fetch.cc:1105](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1105),
 or FTQ mispredict/invalidity at
 [fetch.cc:1380](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1380)).
-They are **not** branch mispredicts, so no `bpu->squash()` correction is needed.
-The BPU hist_buf is **not** modified — only the
-FTQ-anchored speculative histories are rolled back.
+They are **not** branch mispredicts, so no `bpu->squash()` corrective update is needed.
+The hist_buf is bulk-restored by `squashBpuHistories()` (via `squash_to(oldest_anchor)`),
+but no corrective BPU state update is applied — there is no mispredicted branch to correct.
 
 #### 2.7.3.1 Redirect Arbitration in Decoupled Mode
 
@@ -1599,11 +1602,16 @@ storage).
 The squash interface reverts speculative BPU state. There are two squash
 overloads in gem5:
 
-1. **Simple squash** (`bpu->squash(squashed_bb_idx, tid)`) — Reverts all
-   speculative history entries younger than `squashed_bb_idx`. Used for
-   non-control squashes (traps, interrupts) where no direction correction
-   is needed. **Not used for Fetch-initiated redirects** — fetch squashes
-   do not invoke `bpu->squash()` at all (see Section 2.7.3).
+1. **Simple squash** (`bpu->squash(squashed_bb_idx, tid)`) — Advances the
+   BPU's committed tail to `squashed_bb_idx` and performs BPU-internal state
+   updates. Used for non-control squashes (traps, interrupts) where no
+   direction correction is needed. **Not used for Fetch-initiated redirects** —
+   fetch squashes do not invoke `bpu->squash()` at all (see Section 2.7.3).
+   **Note:** In the v2.0 scheme, `bpu->squash()` is always preceded by
+   `squashBpuHistories()`, which already bulk-restored the hist_buf and
+   checkpoint SRAMs via `squash_to(oldest_anchor)`. The `bpu->squash()` call
+   does not re-do the hist_buf bulk restore; it applies BPU-internal state
+   updates only.
 
 2. **Corrective squash** (`bpu->squash(squashed_bb_idx, corr_target,
    actually_taken, tid, from_commit)`) — Same as simple squash, plus

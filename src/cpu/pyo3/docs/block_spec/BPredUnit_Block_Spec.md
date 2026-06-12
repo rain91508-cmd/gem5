@@ -124,6 +124,20 @@ Each predicted branch allocates an entry in the `hist_buf` (the hardware equival
 
 `branch_detected` = `btbHit || !requiresBTBHit`. When `requiresBTBHit=true`, all RAS and indirect activations are gated by BTB hit. When `requiresBTBHit=false`, `branch_detected` is always true and the BranchType from predecoding determines activation.
 
+**Checkpoint allocation table** (per the v2.0 scheme — all sub-predictors allocate at the same `bb_idx`; non-participating predictors write an empty entry with `valid=False`):
+
+| Branch Type | cPred Checkpoint | RAS Checkpoint | iPred Checkpoint |
+|-------------|:---:|:---:|:---:|
+| Direct conditional (`DirectCond`) | Yes | No (empty entry) | No (empty entry) |
+| Direct unconditional (`DirectUncond`) | Yes | No (empty entry) | No (empty entry) |
+| Direct call (`CallDirect`) | Yes | Yes (push) | No (empty entry) |
+| Indirect call (`CallIndirect`) | Yes | Yes (push) | Yes |
+| Return | Yes | Yes (pop) | No (empty entry) |
+| Indirect conditional (`IndirectCond`) | Yes | No (empty entry) | Yes |
+| Indirect unconditional (`IndirectUncond`) | Yes | No (empty entry) | Yes |
+
+> **Note:** This table extends the Frontend spec's checkpoint allocation table (which covers 5 simplified categories) with the full 7-branch-type granularity from the `BranchType` enum. The Frontend spec's "Call" row corresponds to `CallDirect` (RAS push, no iPred); `CallIndirect` activates both RAS push and iPred lookup. The Frontend spec's "Indirect (non-return)" row corresponds to `IndirectCond` and `IndirectUncond` (iPred lookup, no RAS). `NoBranch` entries are never allocated — no prediction occurs for non-branch instructions.
+
 **TargetProvider enum** ([BranchPredictor.py:63-68](file:///home/cp/gem5/src/cpu/pred/BranchPredictor.py#L63-L68)):
 
 | Value | Name | Description |
@@ -787,8 +801,9 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `cPred_lookup_req_valid` | 1 | BPU→cPred | **Yes** | Direction prediction request | `cPred->lookup(tid, pc, bpHistory)` |
 | `cPred_lookup_pc` | AddrWidth | BPU→cPred | **Yes** | PC of conditional branch | `lookup()` parameter |
 | `cPred_lookup_tid` | ThreadIdWidth | BPU→cPred | **Yes** | Thread ID | `lookup()` parameter |
+| `cPred_lookup_bb_idx` | `BasicBlockIdxWidth` | BPU→cPred | **Yes** | Pre-allocated checkpoint index for this prediction. Under the v2.0 scheme, the BPU pre-allocates `bb_idx` via `hist_buf.alloc(tid)` and passes it to all sub-predictors so they write checkpoints at the same index. | `lookup()` parameter (new in v2.0) |
 | `cPred_lookup_taken` | 1 | cPred→BPU | **Yes** | Predicted direction (1=taken, 0=not-taken) | `lookup()` return |
-| `cPred_lookup_bb_idx` | `BasicBlockIdxWidth` | cPred→BPU | **Yes** | Checkpoint index for this prediction (allocated by cPred) | `lookup()` output `bp_history` → index |
+| `cPred_lookup_ckpt_idx` | `BasicBlockIdxWidth` | cPred→BPU | **Yes** | Checkpoint index allocated by lookup (confirms allocation at `bb_idx`). Under the v2.0 scheme, this should always equal the request `cPred_lookup_bb_idx`. | `lookup()` output `bp_history` → index |
 | `cPred_update_hist_valid` | 1 | BPU→cPred | **Yes** | Speculative history update request | `cPred->updateHistories(tid, pc, uncond, taken, target, inst, bpHistory)` |
 | `cPred_update_hist_pc` | AddrWidth | BPU→cPred | **Yes** | Branch PC | `updateHistories()` parameter |
 | `cPred_update_hist_tid` | ThreadIdWidth | BPU→cPred | **Yes** | Thread ID | `updateHistories()` parameter |
@@ -823,7 +838,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **`cPred_train_squashed` semantics:** When `squashed=false` (commit), the conditional predictor trains its counter tables with the ground-truth direction and releases the checkpoint. When `squashed=true` (corrective squash), it restores speculative history from the checkpoint and replays the correct direction, but does **not** train counter tables (the branch may be on the wrong path). After either case, the checkpoint is released.
 
-> **Checkpoint index width:** `BasicBlockIdxWidth` for all sub-predictor checkpoint indices. Under the unified StorageManager scheme (Frontend spec Section 2.2), all five structures (FTQ, hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint) share the same depth `N = MaxBPUHistoryDepth + 1` and are indexed by the same `bb_idx`. Each sub-predictor maintains its own checkpoint SRAM of depth `N`, storing the checkpoint payload at the same `bb_idx` that was allocated by `StorageManager.alloc(tid)`. The conditional predictor's checkpoint SRAM stores `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth = RASHistDepth = IndHistDepth = N = MaxBPUHistoryDepth + 1` — all sub-predictor checkpoint SRAMs have the same depth as the unified StorageManager because each prediction allocates exactly one entry in all five structures at the same `bb_idx`. The index width for all checkpoint SRAMs is therefore `log2(N) = log2(MaxBPUHistoryDepth + 1) = BasicBlockIdxWidth`.
+> **Checkpoint index width:** `BasicBlockIdxWidth` for all sub-predictor checkpoint indices. Under the unified StorageManager scheme (Frontend spec Section 2.2), all five structures (FTQ, hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint) share the same depth `N = MaxBPUHistoryDepth + 1` and are indexed by the same `bb_idx`. Each sub-predictor maintains its own checkpoint SRAM of depth `N`, storing the checkpoint payload at the same `bb_idx` that was allocated by `StorageManager.alloc(tid)`. Under the v2.0 scheme, the BPU pre-allocates `bb_idx` via `hist_buf.alloc(tid)` and passes it to each sub-predictor as a request signal (`cPred_lookup_bb_idx`, `ras_push_bb_idx`/`ras_pop_bb_idx`, `iPred_lookup_bb_idx`), so all sub-predictors write their checkpoints at the same index. The sub-predictors confirm the allocation via response signals (`cPred_lookup_ckpt_idx`, `ras_push_ckpt_idx`/`ras_pop_ckpt_idx`, `iPred_lookup_ckpt_idx`), which should always equal the request `bb_idx`. The conditional predictor's checkpoint SRAM stores `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth = RASHistDepth = IndHistDepth = N = MaxBPUHistoryDepth + 1` — all sub-predictor checkpoint SRAMs have the same depth as the unified StorageManager because each prediction allocates exactly one entry in all five structures at the same `bb_idx`. The index width for all checkpoint SRAMs is therefore `log2(N) = log2(MaxBPUHistoryDepth + 1) = BasicBlockIdxWidth`.
 
 > **Timing:** `lookup` is on the critical path (single-cycle SRAM read). `updateHistories` is combinational (register write, no SRAM access). `train`, `squash`, and `placeholder` are non-critical and may be registered. See Section 4.1 for the prediction path timing.
 
@@ -841,9 +856,10 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_lookup_req_valid` | 1 | BPU→iPred | **Yes** | Indirect target prediction request | `iPred->lookup(tid, sn, pc, i_history)` |
 | `iPred_lookup_pc` | AddrWidth | BPU→iPred | **Yes** | PC of indirect branch | `lookup()` parameter |
 | `iPred_lookup_tid` | ThreadIdWidth | BPU→iPred | **Yes** | Thread ID | `lookup()` parameter |
+| `iPred_lookup_bb_idx` | `BasicBlockIdxWidth` | BPU→iPred | **Yes** | Pre-allocated checkpoint index for this prediction. Used by iPred for: (1) target cache tag matching (replaces C++ `seqnum` per v2.0 scheme), and (2) checkpoint SRAM write address. Under the v2.0 scheme, the BPU pre-allocates `bb_idx` via `hist_buf.alloc(tid)` and passes it to all sub-predictors so they write checkpoints at the same index. | `lookup()` parameter (replaces `sn`) |
 | `iPred_lookup_hit` | 1 | iPred→BPU | **Yes** | Indirect predictor hit | `lookup()` return != nullptr |
 | `iPred_lookup_target` | AddrWidth | iPred→BPU | **Yes** | Predicted indirect target (valid only on hit) | `lookup()` return |
-| `iPred_lookup_bb_idx` | `BasicBlockIdxWidth` | iPred→BPU | **Yes** | Checkpoint index allocated by lookup | `lookup()` output `i_history` → index |
+| `iPred_lookup_ckpt_idx` | `BasicBlockIdxWidth` | iPred→BPU | **Yes** | Checkpoint index allocated by lookup (confirms allocation at `bb_idx`). Under the v2.0 scheme, this should always equal the request `iPred_lookup_bb_idx`. | `lookup()` output `i_history` → index |
 | `iPred_spec_update_valid` | 1 | BPU→iPred | **Yes** | Speculative history update (GHR + path history) | `iPred->update(tid, sn, pc, squash=false, taken, target, br_type, i_history)` |
 | `iPred_spec_update_pc` | AddrWidth | BPU→iPred | **Yes** | Branch PC | `update()` parameter |
 | `iPred_spec_update_tid` | ThreadIdWidth | BPU→iPred | **Yes** | Thread ID | `update()` parameter |
@@ -889,12 +905,14 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `ras_push_valid` | 1 | BPU→RAS | **Yes** | Push return address (call instruction) | `ras->push(tid, return_addr, rasHistory)` |
 | `ras_push_tid` | ThreadIdWidth | BPU→RAS | **Yes** | Thread ID | `push()` parameter |
 | `ras_push_return_addr` | AddrWidth | BPU→RAS | **Yes** | Return address to push | `push()` parameter |
-| `ras_push_bb_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by push | `push()` output `ras_history` → index |
+| `ras_push_bb_idx` | `BasicBlockIdxWidth` | BPU→RAS | **Yes** | Pre-allocated checkpoint index for this push. Under the v2.0 scheme, the BPU pre-allocates `bb_idx` via `hist_buf.alloc(tid)` and passes it to all sub-predictors so they write checkpoints at the same index. | `push()` parameter (new in v2.0) |
+| `ras_push_ckpt_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by push (confirms allocation at `bb_idx`). Under the v2.0 scheme, this should always equal the request `ras_push_bb_idx`. | `push()` output `ras_history` → index |
 | `ras_pop_valid` | 1 | BPU→RAS | **Yes** | Pop top entry (return instruction) | `ras->pop(tid, rasHistory)` |
 | `ras_pop_tid` | ThreadIdWidth | BPU→RAS | **Yes** | Thread ID | `pop()` parameter |
+| `ras_pop_bb_idx` | `BasicBlockIdxWidth` | BPU→RAS | **Yes** | Pre-allocated checkpoint index for this pop. Under the v2.0 scheme, the BPU pre-allocates `bb_idx` via `hist_buf.alloc(tid)` and passes it to all sub-predictors so they write checkpoints at the same index. | `pop()` parameter (new in v2.0) |
 | `ras_pop_target` | AddrWidth | RAS→BPU | **Yes** | Predicted return address (top of stack) | `pop()` return |
 | `ras_pop_empty` | 1 | RAS→BPU | **Yes** | RAS is empty — no valid return target | `pop()` checks `usedEntries == 0` |
-| `ras_pop_bb_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by pop | `pop()` output `ras_history` → index |
+| `ras_pop_ckpt_idx` | `BasicBlockIdxWidth` | RAS→BPU | **Yes** | Checkpoint index allocated by pop (confirms allocation at `bb_idx`). Under the v2.0 scheme, this should always equal the request `ras_pop_bb_idx`. | `pop()` output `ras_history` → index |
 | `ras_squash_valid` | 1 | BPU→RAS | No | Restore RAS from checkpoint | `ras->squash(tid, rasHistory)` |
 | `ras_squash_tid` | ThreadIdWidth | BPU→RAS | No | Thread ID | `squash()` parameter |
 | `ras_squash_bb_idx` | `BasicBlockIdxWidth` | BPU→RAS | No | Checkpoint index to restore and release | `squash()` parameter → index |
@@ -929,20 +947,20 @@ BPredUnit::predict(tid, pc, branch_type)
 │  └─ branch_detected = btb_access_hit || !requiresBTBHit
 │
 ├─ Phase 2: Conditional predictor lookup (parallel with Phase 1)
-│  ├─ cPred_lookup_req_valid + cPred_lookup_pc + cPred_lookup_tid
-│  └─ ← cPred_lookup_taken, cPred_lookup_bb_idx
+│  ├─ cPred_lookup_req_valid + cPred_lookup_pc + cPred_lookup_tid + cPred_lookup_bb_idx
+│  └─ ← cPred_lookup_taken, cPred_lookup_ckpt_idx
 │
 ├─ Phase 3: RAS + Indirect predictor (gated by branch_detected;
 │           when requiresBTBHit=true, starts after Phase 1 BTB hit)
 │  ├─ if isCall && branch_detected:
-│  │   ├─ ras_push_valid + ras_push_return_addr
-│  │   └─ ← ras_push_bb_idx
+│  │   ├─ ras_push_valid + ras_push_return_addr + ras_push_bb_idx
+│  │   └─ ← ras_push_ckpt_idx
 │  ├─ if isReturn && branch_detected:
-│  │   ├─ ras_pop_valid
-│  │   └─ ← ras_pop_target, ras_pop_empty, ras_pop_bb_idx
+│  │   ├─ ras_pop_valid + ras_pop_bb_idx
+│  │   └─ ← ras_pop_target, ras_pop_empty, ras_pop_ckpt_idx
 │  └─ if isIndirect && !isReturn && predTaken && iPred:
-│      ├─ iPred_lookup_req_valid + iPred_lookup_pc + iPred_lookup_tid
-│      └─ ← iPred_lookup_hit, iPred_lookup_target, iPred_lookup_bb_idx
+│      ├─ iPred_lookup_req_valid + iPred_lookup_pc + iPred_lookup_tid + iPred_lookup_bb_idx
+│      └─ ← iPred_lookup_hit, iPred_lookup_target, iPred_lookup_ckpt_idx
 │
 ├─ Phase 4: Target mux (TargetProvider priority)
 │  ├─ RAS target (if return && !ras_pop_empty) → highest priority
