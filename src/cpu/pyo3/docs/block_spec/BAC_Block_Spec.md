@@ -1328,6 +1328,8 @@ direction predictor, RAS, and history register management.
 | `bpu_predict_taken` | 1 | BPU → BAC | Branch predicted taken | `predict()` return value |
 | `bpu_predict_target` | PCStateWidth | BPU → BAC | Predicted target PC (updated in `pc` parameter) | `predict()` output parameter |
 | `bpu_predict_hist_ptr` | BasicBlockIdxWidth | BPU → BAC | Universal checkpoint index (`bb_idx`) allocated by the BPU for this prediction (stored in `ft->bb_idx` in decoupled mode) | `predict()` output parameter |
+| `bpu_predict_is_branch` | 1 | BPU → BAC | Whether the prediction is for a branch instruction. Informational in decoupled mode (BTB hit already confirms). Required in coupled mode. | `predict()` return value |
+| `bpu_predict_resp_branch_type` | BranchTypeWidth | BPU → BAC | Branch type encoding from prediction. Informational in decoupled mode (BTB provides type). Required in coupled mode. | `predict()` return value |
 
 > **Note on `bpu_predict_is_branch` and `bpu_predict_resp_branch_type`
 > response signals:** The parent spec (Section 3.3.21) includes these in the
@@ -1647,6 +1649,11 @@ overloads in gem5:
 > **SquashTypeWidth:** 1 bit (`0=Simple`, `1=Corrective`).
 
 #### 3.4.4 BTB Lookup Interface (BAC → BPU → BAC)
+
+> **Note:** This is the BAC's BTB scan interface for `generateFetchTargets()` Phase 1
+> (scanning consecutive PCs to locate branches). It is distinct from the BPU-internal
+> BTB lookup that was merged into `predict_req` per the v2.0 scheme. See the
+> "Retention of standalone BTB lookup interface" note below for the full rationale.
 
 | Signal | Width | Direction | Description | gem5 Method | Used By |
 |--------|-------|-----------|-------------|-------------|---------|
@@ -2794,7 +2801,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 | **BPU update interface** | Option A: bb_idx-indexed SRAM (3 signals) | Minimal interface (`bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid`). BPU internally looks up by `bb_idx` via linked-list walk from `head[tid]`. The parallel comparator array is shared with squash restore. Matches C++ `update(bb_idx, tid)` directly. No FTQ metadata needed for update path |
 | **SquashBpuHistories** | Bulk squash (O(1)) | Reset BPU checkpoint SRAM tail pointer to squash point. Mandatory default per spec for synthesizable implementations. Avoids O(FTQSize) combinational depth |
 | **Backward bus** | Combinational | Squash signals bypass pipeline register stages. Reduces redirect latency by 1-5 cycles. `commitToFetchDelay=0`, `decodeToFetchDelay=0`, `fetchToBacDelay=0`. Recommended by spec (Section 4) |
-| **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bb_idx`, `bpu_history_valid`. ~50-60 bits/entry. No hist_buf metadata needed (BPU stores internally). `actuallyTaken` written back at commit time via separate 1-bit SRAM |
+| **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bb_idx`, `bpu_history_valid`. ~50-60 bits/entry. No hist_buf metadata needed (BPU stores internally). `actuallyTaken` sourced from ROB entry at commit/squash time via `bb_idx` (not stored in FTQ metadata) |
 | **maxFTPerCycle** | Configurable (default 1) | Start with 1 (single-ported FTQ SRAM). Increase if FTQ underflow observed. >1 requires multi-port FTQ SRAM or write buffer |
 | **FTQ depth** | Auto-sized | Derived from `BPU_latency * maxFTPerCycle + fetch_consumption_latency` at elaboration time. Typical: 16-32 entries |
 

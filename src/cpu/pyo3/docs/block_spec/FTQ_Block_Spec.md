@@ -116,7 +116,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > the C++ semantics.
 | `is_branch` | `bool` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | `bool` | 1 | Whether the exit branch is predicted taken |
-| `bb_idx` | `PredictorHistory*` | BasicBlockIdxWidth | Checkpoint index (`bb_idx`) into the unified linked-list StorageManager. Replaces gem5's `PredictorHistory*` raw pointer. This is the universal index across all five storage structures (FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt). Allocated at prediction time by `StorageManager.alloc(tid)`. On squash, the BPU rewinds to this checkpoint index via `StorageManager.squash_to(tid, bb_idx)`. See Frontend spec Section 2.2 for the StorageManager design. |
+| `bb_idx` | `PredictorHistory*` (gem5 field: `bpuHistory`) | BasicBlockIdxWidth | Checkpoint index (`bb_idx`) into the unified linked-list StorageManager. Replaces gem5's `PredictorHistory*` raw pointer (gem5 field name: `bpuHistory`). This is the universal index across all five storage structures (FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt). Allocated at prediction time by `StorageManager.alloc(tid)`. On squash, the BPU rewinds to this checkpoint index via `StorageManager.squash_to(tid, bb_idx)`. See Frontend spec Section 2.2 for the StorageManager design. |
 | `bpu_history_valid` | `bool` | 1 | Whether the `bb_idx` checkpoint index is still attached (not yet processed by the BPU). In gem5, this is implicit — `bpuHistory != nullptr` means valid. In hardware, the FTQ entry carries an explicit 1-bit flag. This flag is used by `popHead()` to detect Failure Case 1 (residual BPU history requires invalidation). Written by BAC at enqueue (`bpu_history_valid = 1`), cleared by `updatePreDecode()` when the hist_buf entry is reconciled (Case 1: normal match; Case 4: BTB miss branch — new bb_idx allocated, original entry's flag cleared), and by `ftq->squash()` / `StorageManager.reset(tid)` (the FTQ cleanup operation performed by the caller after `squashBpuHistories()` returns). Note: `squashBpuHistories()` restores BPU state only; it does NOT modify FTQ entries — FTQ cleanup is performed by the caller via `ftq->squash()` or `ftq->lock()`. |
 
 > **Note on `tid` field omission:** In the linked-list StorageManager scheme
@@ -147,7 +147,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 > (`forAllBackward`) unless BAC maintains its own seqnum tracking. If
 > BAC's squash logic does not require the seqnum from FTQ entries (the C++
 > code at [bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481)
-> only reads `bpuHistory` from each entry, not `ftSeqNum`), the bypass is
+> only reads `bb_idx` and `bpu_history_valid` from each entry, not `ftSeqNum`), the bypass is
 > safe. Implementers should verify that no other consumer requires seqnum
 > from the FTQ SRAM before omitting it.
 
@@ -2496,7 +2496,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 |---------------|-----------|-----------|
 | **SRAM structure** | Shared linked-list StorageManager | Single `StorageManager` with `data[N]`, `next[N]`, `valid[N]` shared across all threads. Per-thread `head[tid]`/`tail[tid]`/`count[tid]` pointers segregate entries by thread without a `tid` field in each entry. Alternative: per-thread StorageManager instances (T independent managers for MaxThreads=T) — see Section 7.1 for trade-off analysis. Shared manager chosen for simplicity in CL model; per-thread managers recommended for production RTL for natural concurrent access without port arbitration |
 | **Speculative prefetch** | Not implemented | Option B (shadow register with idle-cycle prefetch) and Option A (second read port) are documented design options but not implemented in the current CL model. The 1-cycle SRAM read bubble after `popHead()` is accepted as-is. Option B is recommended for production RTL when `maxFTPerCycle=1` |
-| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Stored in per-thread `_head_seqnum[tid]` register for head entry forwarding. Saves 48 bits/entry (19% area reduction: 251→203 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bpuHistory`, never `ftSeqNum`. Not available during `forAllBackward()` iteration — BAC must maintain its own seqnum tracking if needed |
+| **ft_seqnum storage** | Bypass SRAM | Forward directly from `bac_to_ftq` to `ftq_to_fetch` without SRAM storage. Stored in per-thread `_head_seqnum[tid]` register for head entry forwarding. Saves 48 bits/entry (19% area reduction: 251→203 bits). Validated safe: BAC's `squashBpuHistories()` only reads `bb_idx` and `bpu_history_valid`, never `ftSeqNum`. Not available during `forAllBackward()` iteration — BAC must maintain its own seqnum tracking if needed |
 | **tid field** | Omitted from SRAM entry | Linked-list StorageManager uses per-thread `head[tid]`/`tail[tid]` pointers — the `tid` field is redundant. CL model may retain `tid` for filtering convenience in shared-manager mode. Production RTL omits `tid` entirely |
 | **actuallyTaken** | Store in BPU metadata SRAM | Not in FTQ entry. Avoids hidden third SRAM write port. Matches gem5 C++ implementation |
 | **end_pc null encoding** | MaxAddr sentinel | Eliminates dedicated `ftq_end_pc_valid` bit. Simpler than explicit valid bit |
@@ -3823,7 +3823,7 @@ to `FtqToFetchReq`.
 
 **Review claim:** The spec states `ft_seqnum` is "pass-through only" and the FTQ never uses it for internal logic, but does not explicitly state whether it must be stored in the FTQ SRAM. Since it's pass-through, it could be forwarded directly from `bac_to_ftq` → `ftq_to_fetch` without SRAM storage, saving `FTSeqNumWidth` bits per entry.
 
-**Validation against C++ code:** `squashBpuHistories()` at [bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481) iterates over FTQ entries but only reads `bpuHistory`, not `ftSeqNum`. The `ftSeqNum` field is only read by `toString()` (debug), `ftNum()` (accessor), and `popHead()` DPRINTF (debug) — no FTQ-internal logic uses it. It is truly pass-through.
+**Validation against C++ code:** `squashBpuHistories()` at [bac.cc:464-481](file:///home/cp/gem5/src/cpu/o3/bac.cc#L464-L481) iterates over FTQ entries but only reads `bb_idx` and `bpu_history_valid`, not `ftSeqNum`. The `ftSeqNum` field is only read by `toString()` (debug), `ftNum()` (accessor), and `popHead()` DPRINTF (debug) — no FTQ-internal logic uses it. It is truly pass-through.
 
 **Change:** Added an "Area optimization — `ft_seqnum` SRAM bypass" note in Section 2.1, stating that `ft_seqnum` can bypass the FTQ SRAM entirely by forwarding from `bac_to_ftq` pipeline register to `ftq_to_fetch` output when the entry is at the head position. This saves `FTSeqNumWidth` (48 bits default) per SRAM entry. Noted that if SRAM bypass is used, `ft_seqnum` must be stored in `ftq_head_reg` alongside the other head entry fields.
 

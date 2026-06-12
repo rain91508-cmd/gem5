@@ -2440,20 +2440,25 @@ acknowledgment and avoids contention on the shared backward control bus.
 > Fetch via `bac->updatePC()` during the instruction extraction loop. The
 > BAC block spec (Section 3.4) is authoritative for these signals.
 
-In the hardware model, `updatePreDecode()` calls `predict()` directly for
+In the hardware model, `updatePreDecode()` calls `predict(tid, pc, branch_type)` directly for
 BTB-miss branches discovered during pre-decode reconciliation (see Frontend
-Block Spec Section 6.6). The `predict()` call:
+Block Spec Section 6.6). The `branch_type` comes from the pre-decoded instruction.
+The `predict()` call:
 
 1. Performs a full BTB lookup (returns miss — the BTB was already checked)
 2. Allocates a cPred checkpoint at a new `bb_idx`
-3. Skips RAS/iPred (not a call/return/indirect)
+3. Skips RAS/iPred (based on `branch_type` — not a call/return/indirect)
 4. Returns not-taken
 5. Inserts the new `bb_idx` into the hist_buf linked list via
    `insert_after(tid, new_bb_idx, pred_idx)` to maintain program order
 
 The `predict_req` unified interface handles all BPU interactions uniformly.
 The full interface signature is:
-`predict_req(tid, pc) → (taken, target, bb_idx, is_branch)`.
+`predict_req(tid, pc, branch_type) → (taken, target, bb_idx, is_branch, resp_branch_type)`.
+The `branch_type` input comes from the BTB lookup result (in
+`generateFetchTargets()`) or from the pre-decoded instruction (in
+`updatePreDecode()`). The `resp_branch_type` output reflects the BTB's
+classification, which may differ from the requested type.
 All prediction results — including BTB-miss branches — flow through
 `predict_req`, which allocates a `bb_idx` in the hist_buf linked list and
 returns it to the caller for FTQ entry tagging. For BTB-miss branches,
@@ -2493,20 +2498,22 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 >   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
 >   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
 >   then locks the FTQ via `ftq->lock(tid)` to prevent further consumption — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage.
->   A fresh `predict()` call allocates a new `bb_idx` for the corrected
+>   A fresh `predict(tid, pc, branch_type)` call (with `branch_type` from pre-decode)
+>   allocates a new `bb_idx` for the corrected
 >   branch type, and `insert_after(tid, new_bb_idx, pred_idx)` inserts it into the hist_buf
 >   linked list in program order.
 > - **Case 3 (multi-branch microcoded):** A microcoded instruction has
 >   multiple branch micro-ops, but only the last micro-op's branch was
 >   predicted. `updatePreDecode()` calls `squashBpuHistories(tid)` (BPU state
 >   ONLY — restores the four BPU-internal StorageManagers) and locks the FTQ
->   via `ftq->lock(tid)` — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage, then calls `predict()` for the
+>   via `ftq->lock(tid)` — this IS the FTQ action for PreDecode cases (not a precursor to `ftq->squash()`). The FTQ remains locked until the corrected prediction is available and `bacResteer()` resets the BAC stage, then calls `predict(tid, pc, branch_type)` (with `branch_type` from pre-decode) for the
 >   non-last micro-op branch that has no history entry. The new `bb_idx` is inserted into the hist_buf linked list via `insert_after(tid, new_bb_idx, pred_idx)`. The prediction's
 >   taken result sets an internal `target_set` flag, and the FTQ remains
 >   locked until the complex instruction completes and `bacResteer()` is
 >   called.
-> - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict()`
->   directly. The `predict()` call
+> - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict(tid, pc, branch_type)`
+>   directly, where `branch_type` comes from the pre-decoded instruction.
+>   The `predict()` call
 >   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
 >   program order via `insert_after(tid, new_bb_idx, ft_entry.bb_idx)` — the new entry is placed after the FTQ entry's existing `bb_idx` in the linked list. After insertion, the FTQ entry's `bb_idx` is cleared (`ft_entry.bb_idx = 0`) and `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
