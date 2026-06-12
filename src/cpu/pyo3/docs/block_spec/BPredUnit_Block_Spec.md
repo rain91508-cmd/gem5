@@ -353,7 +353,7 @@ This is the primary squash entry point for branch mispredictions. The `bb_idx` i
 1. **Bulk squash younger entries** — `hist_buf.squash_to(tid, bb_idx)`, `cPred.squash_to(tid, bb_idx)`, `RAS.squash_to(tid, bb_idx)`, `iPred.squash_to(tid, bb_idx)`. All entries younger than `bb_idx` are freed (background FSM).
 2. **Read the mispredicted entry** — `entry ← hist_buf[bb_idx]`. Direct indexed access, O(1).
 3. Records the correction: `entry.mispredict ← true`. The ROB entry at `bb_idx` is updated with `actuallyTaken` and `target` by the caller (BAC/Commit).
-4. **Corrects the conditional predictor** via `cPred->update()` with `squash=true` — this restores speculative history state (global/local history registers) to the checkpoint at `entry.condHistIdx`, then replays the correct direction.
+4. **Corrects the conditional predictor** via `cPred->update()` with `squash=true` — this replays the correct direction into the GHR from the checkpoint at `entry.condHistIdx`. The GHR was already restored to the checkpoint state by `cPred.squash_to()` in step 1; the corrective update replays the correct direction to produce the final GHR state. Does **not** update counter tables — the branch may be on the wrong path. (The C++ `cPred->update(squash=true)` method performs both a restore and a replay; in the hardware model, the restore is redundant since `squash_to` already restored GHR, and only the replay is needed. This matches the Frontend spec Section 3.5.3, where `cPred.train(squashed=True)` is described as replaying the correct direction into GHR from the checkpoint.)
 5. **Corrects the indirect predictor** via `iPred->update()` with `squash=true`, using `entry.indHistIdx`.
 6. **Corrects the RAS** — the correction logic uses `actuallyTaken` to determine whether the branch should have modified the RAS, then reconciles with whether the RAS was actually modified at prediction time. The complete RAS correction logic is captured in the case table below:
 
@@ -825,7 +825,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Two-phase prediction protocol:** The conditional predictor is accessed in two phases during `predict()`: (1) `cPred_lookup_*` obtains the direction prediction and allocates a checkpoint, then (2) `cPred_update_hist_*` speculatively updates the history registers. This two-phase approach separates the read (no side effects) from the speculative write. When `speculativeHistUpdate=false`, phase 2 is skipped and history is only updated at commit.
 
-> **`cPred_train_squashed` semantics:** When `squashed=false` (commit), the conditional predictor trains its counter tables with the ground-truth direction and releases the checkpoint. When `squashed=true` (corrective squash), it restores speculative history from the checkpoint and replays the correct direction, but does **not** train counter tables (the branch may be on the wrong path). After either case, the checkpoint is released.
+> **`cPred_train_squashed` semantics:** When `squashed=false` (commit), the conditional predictor trains its counter tables with the ground-truth direction and releases the checkpoint. When `squashed=true` (corrective squash), it replays the correct direction into the GHR from the checkpoint, but does **not** train counter tables (the branch may be on the wrong path). The GHR was already restored to the checkpoint state by `cPred.squash_to()` (Section 2.5.2, step 1); the corrective train only needs to replay the correct direction to produce the final GHR state. (The C++ `cPred->update(squash=true)` method performs both a restore and a replay; in the hardware model, the restore is redundant since `squash_to` already restored GHR, and only the replay is needed. This matches the Frontend spec Section 3.5.3.) After either case, the checkpoint is released.
 
 > **Checkpoint index width:** `log2(CondHistDepth)` where `CondHistDepth` equals `MaxBPUHistoryDepth` (the shared history buffer depth, Section 5.2). The conditional predictor maintains its own checkpoint SRAM of this depth, storing `CondHistCheckpointWidth` bits per entry (see Section 6 for derivation). **Relationship:** `CondHistDepth == MaxBPUHistoryDepth` — the conditional predictor's checkpoint SRAM has the same depth as the BPU's per-thread history circular buffer because each prediction allocates exactly one entry in both structures. The index width `log2(CondHistDepth)` is therefore identical to `log2(MaxBPUHistoryDepth)`, which equals `BasicBlockIdxWidth - 1` (since `BasicBlockIdxWidth = log2(MaxBPUHistoryDepth + 1)` includes the +1 for the count register encoding).
 
@@ -857,14 +857,14 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 | `iPred_spec_update_target` | AddrWidth | BPU→iPred | **Yes** | Predicted target | `update()` parameter |
 | `iPred_spec_update_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
 | `iPred_spec_update_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | **Yes** | Checkpoint index to update | `update()` parameter → index |
-| `iPred_correct_valid` | 1 | BPU→iPred | No | Corrective squash — restore history and record correct target | `iPred->update(tid, sn, pc, squash=true, actually_taken, corr_target, br_type, i_history)` |
+| `iPred_correct_valid` | 1 | BPU→iPred | No | Corrective squash — record correct target in target cache (history restore already done by `squash_to`) | `iPred->update(tid, sn, pc, squash=true, actually_taken, corr_target, br_type, i_history)` |
 | `iPred_correct_pc` | AddrWidth | BPU→iPred | No | Branch PC | `update()` parameter |
 | `iPred_correct_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `update()` parameter |
 | `iPred_correct_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `update()` parameter |
 | `iPred_correct_taken` | 1 | BPU→iPred | No | Actual resolved direction | `update()` parameter |
 | `iPred_correct_target` | AddrWidth | BPU→iPred | No | Correct target PC | `update()` parameter |
 | `iPred_correct_br_type` | BranchTypeWidth | BPU→iPred | No | Branch type | `update()` parameter |
-| `iPred_correct_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | No | Checkpoint index to restore and correct | `update()` parameter → index |
+| `iPred_correct_bb_idx` | `log2(IndHistDepth)` | BPU→iPred | No | Checkpoint index to correct (install correct target; restore already done by `squash_to`) | `update()` parameter → index |
 | `iPred_squash_valid` | 1 | BPU→iPred | No | Restore speculative history from checkpoint (wrong-path branch) | `iPred->squash(tid, sn, i_history)` |
 | `iPred_squash_tid` | ThreadIdWidth | BPU→iPred | No | Thread ID | `squash()` parameter |
 | `iPred_squash_seqnum` | SeqNumWidth | BPU→iPred | No | Instruction sequence number | `squash()` parameter |
@@ -876,7 +876,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **Gating condition:** The indirect predictor is only consulted when `iPred != nullptr && predTaken && branch_detected && inst->isIndirectCtrl() && !inst->isReturn()`. In hardware, the BPredUnit orchestration logic gates `iPred_lookup_req_valid` with these conditions. When the indirect predictor is absent (`iPred = nullptr`), all `iPred_*` signals are eliminated.
 
-> **`update()` dual use:** The C++ `iPred->update()` method serves two purposes distinguished by the `squash` parameter: (1) `squash=false` — speculative history update after prediction (`iPred_spec_update_*`), (2) `squash=true` — corrective squash that restores history and records the correct target in the target cache (`iPred_correct_*`). These are mapped to separate signal bundles for hardware clarity, since the corrective path carries different data (actual direction, correct target) and writes to the target cache SRAM.
+> **`update()` dual use:** The C++ `iPred->update()` method serves two purposes distinguished by the `squash` parameter: (1) `squash=false` — speculative history update after prediction (`iPred_spec_update_*`), (2) `squash=true` — corrective squash that records the correct target in the target cache (`iPred_correct_*`). In the hardware model, the history restore is already done by `iPred.squash_to()` (Section 2.5.2, step 1), so the corrective update only needs to install the correct target. These are mapped to separate signal bundles for hardware clarity, since the corrective path carries different data (actual direction, correct target) and writes to the target cache SRAM.
 
 > **Target cache update timing:** The indirect predictor's target cache is updated at corrective squash time (`iPred_correct_valid`), not at commit time. This is because the correct target is known at squash and installing it early avoids subsequent misses. The `iPred_commit_valid` signal only releases the checkpoint — it does not update the target cache.
 
@@ -1322,7 +1322,7 @@ Each sub-predictor maintains its own checkpoint SRAM using the same StorageManag
 | **Allocate (at predict)** | `cPred->lookup()` → allocates at `bb_idx` | `iPred->lookup()` → allocates at `bb_idx` | `ras->push()`/`pop()` → allocates at `bb_idx` |
 | **Restore (at squash)** | `squash_to(tid, bb_idx)` → restores GHR, sets tail | `squash_to(tid, bb_idx)` → restores history state | `squash_to(tid, bb_idx)` → restores stack pointer |
 | **Train (at commit)** | `cPred->update()` → trains counter tables, releases checkpoint | `iPred->commit()` → releases checkpoint | `ras->commit()` → releases checkpoint |
-| **Correct (at corrective squash)** | `cPred->update(squash=true)` → restores history, replays correct direction | `iPred->update(squash=true)` → restores history, records correct target | RAS push/pop/squash reconciliation |
+| **Correct (at corrective squash)** | `cPred->update(squash=true)` → replays correct direction into GHR (restore already done by `squash_to`); does NOT update counter tables | `iPred->update(squash=true)` → records correct target in target cache (restore already done by `squash_to`) | RAS push/pop/squash reconciliation |
 
 ---
 

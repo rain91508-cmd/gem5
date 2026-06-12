@@ -1300,9 +1300,12 @@ direction predictor, RAS, and history register management.
   fetch address and must complete within one cycle (or be pipelined with
   the FTQ absorbing the latency).
 - **Non-critical path (update/squash):** `bpu_update_*`, `bpu_squash_*`,
-  `bpu_squash_history_*`, `bpu_insert_history_*`, and `bpu_placeholder_*`
-  signals are training/recovery operations. They can be registered
-  (multi-cycle) without affecting performance.
+  and `bpu_squash_history_*` signals are training/recovery operations. They can be
+  registered (multi-cycle) without affecting performance.
+- **Eliminated (gem5 C++ only):** `bpu_insert_history_*` and `bpu_placeholder_*`
+  signal bundles are **eliminated** in the hardware model per Section 3.4.5.
+  hist_buf entries are allocated at `predict()` time (no separate insertion
+  needed), and BTB-miss branches call `predict()` directly (no placeholder).
 
 **Signal timing classification summary:**
 
@@ -1328,7 +1331,7 @@ direction predictor, RAS, and history register management.
 | `bpu_predict_tid` | ThreadIdWidth | BAC → BPU | Thread ID | `predict()` parameter | — |
 | `bpu_predict_inst` | StaticInstWidth | BAC → BPU | Static instruction (provides branch type, call/return flags, instruction size) | `predict()` parameter | — |
 | `bpu_predict_req_branch_type` | BranchTypeWidth | BAC → BPU | Branch type encoding. Valid when `requiresBTBHit=false` and pre-decode provides branch type. When `requiresBTBHit=true`, derived from BTB entry. | Derived from `inst` via `getBranchType()` | `updatePC()` (coupled mode with pre-decode) |
-| `bpu_predict_seqnum` | SeqNumWidth | BAC → BPU | Sequence number for this prediction (allocates a history checkpoint) | `predict()` parameter | `generateFetchTargets()` |
+| `bpu_predict_seqnum` | SeqNumWidth | BAC → BPU | Sequence number for this prediction (**legacy — gem5 C++ only**; in the new scheme, the BPU allocates `bb_idx` internally at predict time, returned via `bpu_predict_hist_ptr`. Seqnum is no longer needed for BPU history management.) | `predict()` parameter | `generateFetchTargets()` |
 
 **Response signals (BPU → BAC):**
 
@@ -1936,7 +1939,7 @@ for code organization reasons (see Section 7.2).
 | `updatepc_inst_is_control` | 1 | Fetch → BAC | Instruction is a control flow instruction (`inst->isControl()`) | Combinational |
 | `updatepc_inst_is_microop` | 1 | Fetch → BAC | Instruction is a microop | Combinational |
 | `updatepc_inst_is_last_microop` | 1 | Fetch → BAC | Microop is the last in its macroop | Combinational |
-| `updatepc_inst_seqnum` | SeqNumWidth | Fetch → BAC | Instruction sequence number | Combinational |
+| `updatepc_inst_seqnum` | SeqNumWidth | Fetch → BAC | Instruction sequence number (**legacy — gem5 C++ only**; in the new scheme, BAC uses `bb_idx` from the FTQ entry for decoupled-mode `updatePreDecode()`, and the BPU allocates `bb_idx` internally for coupled-mode `predict()`. Seqnum is no longer consumed by BAC for BPU operations.) | Combinational |
 | `updatepc_inst_branch_type` | BranchTypeWidth | Fetch → BAC | Branch type from pre-decode (valid when `is_control=1`) | Combinational |
 | `updatepc_inst_static_inst` | StaticInstWidth | Fetch → BAC | Static instruction descriptor (branch type, call/return flags, size). **OMIT IN HARDWARE** — the decomposed signals `updatepc_inst_branch_type`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, and `updatepc_inst_size` together carry the same information. The C++ code passes the full `StaticInstPtr` which is used for `isControl()`, `isMicroop()`, `isLastMicroop()`, `advancePC()`, and branch type determination. Hardware implementations must use the decomposed flags instead; the monolithic `StaticInstPtr` cannot be represented in hardware. | Combinational |
 | `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction size in bytes (for `advancePC`) | Combinational |
@@ -2499,9 +2502,9 @@ do not modify the global history).
 | `MaxThreads` | Compile-time maximum thread count (array sizing). | 4–8 | `limits.hh` |
 | `BasicBlockIdxWidth` | Width of BPU history pointer/index signals (`bpu_predict_hist_ptr`, `bpu_squash_history_anchor`, `bpu_update_*_hist`). Aligned with parent spec and BPredUnit spec naming (previously `BPUHistIdxWidth`). | `log2(MaxBPUHistoryDepth+1)` | N/A |
 | `MaxBPUHistoryDepth` | Maximum outstanding BPU history checkpoint entries. | 32–128 | Section 3.3.21 of parent spec |
-| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc` (Option B only), `bpu_placeholder_pc`) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
+| `PCStateWidth` | Fixed-width PC state encoding. **Per-signal width clarification:** Signals carrying only the instruction address (e.g., `bpu_predict_pc`, `bpu_btb_lookup_pc`, `bpu_update_pc` (Option B only)) use `AddrWidth` (typically 64 bits for RV64/ARM64). Signals carrying full PC state including microarchitectural fields such as microPC (e.g., `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `bc_commit_pc`, `bc_decode_next_pc`, `bc_fetch_next_pc`, `bac_resteer_req_pc`, `bpu_predict_target`, `bpu_squash_target`, `bpu_update_target`) use `PCStateWidth` (64 bits for fixed-length ISAs without microPC, up to 96 bits for variable-length ISAs with microPC fields). | 64–96 bits | Section 5.5 of parent spec |
 | `FTSeqNumWidth` | Fetch target sequence number bit width. | 32–48 | N/A |
-| `SeqNumWidth` | Instruction sequence number bit width. Used for `bpu_predict_seqnum`, `ftq_seqnum`, and all backward bus `*_done_seqnum` signals. **No longer used for `bpu_update_*` in the new scheme** (replaced by `bpu_update_bb_idx` of width `BasicBlockIdxWidth`). No longer used for `bpu_squash_*` (replaced by `bpu_squash_bb_idx` of width `BasicBlockIdxWidth`). Equal to `FTSeqNumWidth` in the current implementation (both are 64-bit `InstSeqNum` in gem5). | 32–64 | `cpu_inst_seq.hh` |
+| `SeqNumWidth` | Instruction sequence number bit width. Used for `bpu_predict_seqnum` (**legacy — gem5 C++ only**; new scheme uses `bpu_predict_hist_ptr` of width `BasicBlockIdxWidth`), `ftq_seqnum`, and all backward bus `*_done_seqnum` signals. **No longer used for `bpu_update_*` in the new scheme** (replaced by `bpu_update_bb_idx` of width `BasicBlockIdxWidth`). No longer used for `bpu_squash_*` (replaced by `bpu_squash_bb_idx` of width `BasicBlockIdxWidth`). Equal to `FTSeqNumWidth` in the current implementation (both are 64-bit `InstSeqNum` in gem5). | 32–64 | `cpu_inst_seq.hh` |
 | `BranchTypeWidth` | Width of branch type encoding. 3 bits for 8 branch types (NoBranch, Return, CallDirect, CallIndirect, DirectCond, DirectUncond, IndirectCond, IndirectUncond). | 3 | `BranchPredictor.py` |
 | `TargetProviderWidth` | Width of target provider encoding. 2 bits for 4 providers (NoTarget, BTB, RAS, Indirect). | 2 | `BranchPredictor.py` |
 | `SquashTypeWidth` | Width of squash type encoding. 1 bit (0=Simple, 1=Corrective). | 1 | N/A |
@@ -2883,6 +2886,8 @@ Since the CL model supports SMT from the start:
 | `updatepc_inst_static_inst` | **Omit** | Monolithic `StaticInstPtr` not representable in HW; replaced by decomposed flag signals |
 | `instSize` field in hist_buf | **Omit** | Compile-time constant (4) for RISC-V; `pc + 4` in return address computation |
 | `ftq_tid` | **Omit** | Per-thread `head`/`tail` pointers in linked-list `StorageManager` make per-entry `tid` redundant |
+| `bpu_predict_seqnum` | **Omit** | Legacy — gem5 C++ only. In the new scheme, the BPU allocates `bb_idx` internally at predict time (returned via `bpu_predict_hist_ptr`). Seqnum not needed for BPU history management |
+| `updatepc_inst_seqnum` | **Omit** | Legacy — gem5 C++ only. In the new scheme, BAC uses `bb_idx` from the FTQ entry for decoupled-mode `updatePreDecode()`, and the BPU allocates `bb_idx` internally for coupled-mode `predict()`. Seqnum not consumed by BAC |
 | `bpu_placeholder_*` | **Omit** | Replaced by `predict()` called directly for BTB-miss branches in `updatePreDecode` (Case 4) |
 | `bpu_insert_history_*` | **Omit** | hist_buf entries allocated at `predict()` time and linked at tail; no separate insertion needed |
 
@@ -2943,12 +2948,12 @@ BACCL
 | gem5 Function | Signals Used | Section |
 |---------------|-------------|---------|
 | `tick()` | All — orchestrates per-cycle processing | 2.1 |
-| `checkSignalsAndUpdate(tid)` | `bc_commit_squash`, `bc_commit_pc`, `bc_mispredict_inst`, `bc_done_seqnum`, `bc_branch_taken`, `bc_decode_*`, `bc_fetch_*`, `ftq_is_full`, `ftq_is_locked`, `ftq_is_ready`, stall signals | 2.2 |
+| `checkSignalsAndUpdate(tid)` | `bc_commit_squash`, `bc_commit_pc`, `bc_mispredict_inst`, `bc_done_seqnum` (**legacy**), `bc_done_bb_idx` (new scheme), `bc_branch_taken`, `bc_decode_*`, `bc_fetch_*`, `ftq_is_full`, `ftq_is_locked`, `ftq_is_ready`, stall signals | 2.2 |
 | `checkAndUpdateBPUSignals(tid)` | `bc_commit_*`, `bc_decode_*`, `bc_fetch_*` + BPU squash/update signals | 2.2, 2.11, 3.4.2, 3.4.3 |
 | `generateFetchTargets(tid, status_change)` | `bpu_btb_lookup_*`, `bpu_predict_*`, `bpu_btb_get_inst_*`, `bac_to_ftq`, `ftq_is_full` | 2.3 |
-| `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`, `bpu_predict_seqnum` → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
+| `predict(tid, inst, ft, pc)` | `bpu_predict_req_valid`, `bpu_predict_pc`, `bpu_predict_tid`, `bpu_predict_inst`, `bpu_predict_req_branch_type`, `bpu_predict_seqnum` (**legacy**) → `bpu_predict_resp_valid`, `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist_ptr` | 2.4 |
 | `updatePreDecode(tid, seqNum, inst, pc, ft)` | `bpu_squash_history_*`, `bpu_predict_*`, `ftq_lock_valid` | 2.5 |
-| `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum`, `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
+| `updatePC(inst, fetch_pc, ft)` | `updatepc_req_valid`, `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_microop`, `updatepc_inst_is_last_microop`, `updatepc_inst_seqnum` (**legacy**), `updatepc_inst_branch_type`, `updatepc_inst_static_inst`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr` → `updatepc_pred_taken`, `updatepc_next_pc`, `updatepc_pred_target`, `updatepc_ft_consumed`. Internal to Fetch stage. | 2.6, 3.7 |
 | `squashBpuHistories(tid)` | `bpu_squash_history_valid`, `bpu_squash_history_tid`, `bpu_squash_history_anchor` (bulk `squash_to()` across all 5 SRAMs) | 2.7.1 |
 | `squash(new_pc, tid)` | `ftq_squash_valid`, `bacPC` update | 2.7.2 |
 | `bacResteer(new_pc, tid)` (Fetch → BAC) | `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq` → `bac_resteer_ack` | 3.6 |

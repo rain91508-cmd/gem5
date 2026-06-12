@@ -2046,7 +2046,12 @@ notifications or assert checks.
 **Rationale:** The linked-list StorageManager replaces the circular SRAM buffer
 with modulo arithmetic. Key advantages:
 1. **Dynamic sharing between threads** — no wasted capacity when threads are
-   unbalanced. Entries are allocated from a shared free pool.
+   unbalanced. Entries are allocated from a shared free pool. A **soft quota**
+   mechanism (see Frontend spec Section 2.2.4) prevents any single thread from
+   starving others: each thread has a soft quota of `N / T_active` entries, and
+   `alloc()` prefers under-quota threads when contention occurs. A thread may
+   exceed its quota if other threads are below theirs. This replaces static
+   partitioning of FTQ entries between threads.
 2. **No modulo arithmetic** — head/tail use `INVALID` sentinels instead of
    wrapping indices. This simplifies pointer management and eliminates the
    need for modular comparison logic.
@@ -2121,7 +2126,9 @@ its own independent `head[tid]`/`tail[tid]`/`count[tid]` pointers within a
 single shared `StorageManager`. The `data[N]`, `next[N]`, and `valid[N]`
 arrays are shared across all threads, with entries dynamically allocated
 from a common free pool. This enables dynamic sharing — threads can use
-more than their proportional share of entries when other threads are idle.
+more than their proportional share of entries when other threads are idle,
+subject to the soft quota mechanism (Frontend spec Section 2.2.4) that
+prevents thread starvation.
 For MaxThreads ≤ 4 with N ≤ 32, a single shared StorageManager is
 area-efficient (~251 bytes per entry for RV64). Per-thread SRAM banking
 (separate StorageManager per thread) is an alternative that eliminates
