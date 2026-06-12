@@ -145,7 +145,7 @@ predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, is_branch,
 ```
 This single interface replaces gem5's three separate interfaces (`predict()`, `branchPlaceholder()`, `insertPredictorHistory()`). BTB lookup is integrated into the prediction pipeline. The `bb_idx` is allocated at prediction time and carried through the pipeline (FTQ → ROB → commit/squash signals). See the [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 3.1 for the complete pointer lifecycle.
 
-> **Cross-reference note:** The Frontend spec Section 3.2 shows simplified high-level flow diagrams with `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` during `updatePreDecode`. These diagrams omit `seqnum` and `branch_type` for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature shown above.
+> **Cross-reference note:** The Frontend spec Section 3.2 shows simplified high-level flow diagrams with `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` during `updatePreDecode`. Per the new scheme, the BPU uses `bb_idx` instead of `seqnum` for all commit, squash, and hist_buf operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design. The `seqnum` parameter in the full `predict_req` signature below is a documented exception: it is retained for the indirect predictor's internal pipeline tracking only (see note below on seqnum usage). The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature shown above.
 
 **Algorithm (pseudocode):**
 
@@ -470,6 +470,8 @@ void updateBTB(ThreadID tid, PredictorHistory *&bpu_history);
 
 **Source:** [bpred_unit.hh:401](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L401), [bpred_unit.cc:591-615](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L591-L615).
 
+> **HW consideration — BTB miss attribution without `btbHit`/`condPred`:** The C++ `updateBTB()` step 2 uses `hist->btbHit` and `hist->condPred` for BTB miss attribution statistics (`BTBMispredicted`, `predTakenBTBMiss`). In the HW model, these fields are **not stored** in the hist_buf entry — they are consumed at prediction time (see Section 2.2). A hardware implementation has two options: (1) **Omit these statistics** — the `bpu_perf_mispredicts` signal (Section 3.6) provides the general misprediction count; per-BTB-miss attribution is a software-only observability feature that may be omitted in minimal HW implementations. (2) **Re-derive at commit time** — probe the BTB at commit time to check whether it currently has an entry for the branch PC, and combine with the ROB entry's `actuallyTaken` to approximate the `predTakenBTBMiss` stat. Note that this is an approximation: the BTB may have been updated between prediction and commit (e.g., by a corrective squash), so the probe result may differ from the prediction-time `btbHit` value. Option (1) is recommended for minimal implementations; option (2) for implementations requiring detailed BTB coverage statistics.
+
 ### 2.12 Speculative History Management
 
 The BPU maintains speculative history state that must be:
@@ -554,7 +556,7 @@ The interface is organized into three distinct groups: **Prediction** (BAC→BPU
 
 > **Cross-reference note:** The signal descriptions below reference the algorithmic behavior documented in Section 2. Section 2 describes *what* each sub-predictor does and *how* the prediction/squash/update algorithms work; this section describes *which signals* carry the inputs and outputs of those algorithms. For algorithm-level detail, see: predict() (Section 2.3), update()/commitBranch() (Section 2.4), squash() (Section 2.5).
 >
-> **Frontend diagram simplification note:** The Frontend spec Section 3.2 shows high-level flow diagrams with simplified `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` signatures during `updatePreDecode`. These diagrams omit `seqnum` and `branch_type` for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature documented in the signal table below and in Section 2.3.
+> **Frontend diagram simplification note:** The Frontend spec Section 3.2 shows high-level flow diagrams with simplified `BPU.predict(pc, tid) → bb_idx` and `predict(pc, tid)` signatures during `updatePreDecode`. Per the new scheme, the BPU uses `bb_idx` instead of `seqnum` for all commit, squash, and hist_buf operations — the Frontend spec intentionally excludes `seqnum` from the BPU interface by design. The `seqnum` parameter in the full `predict_req` signature is a documented exception: it is retained for the indirect predictor's internal pipeline tracking only (see Section 2.3). The `branch_type` parameter is omitted from the Frontend diagrams for brevity. The authoritative hardware interface is the full `predict_req(tid, pc, seqnum, branch_type) → (taken, target, bb_idx, ...)` signature documented in the signal table below and in Section 2.3.
 
 #### 3.1.1 BAC → BPredUnit (Request)
 
@@ -921,7 +923,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 The following diagram shows the sub-block interaction during a single `predict()` call, illustrating the orchestration performed by the BPredUnit:
 
 ```
-BPredUnit::predict(tid, pc, seqnum, inst/branch_type)
+BPredUnit::predict(tid, pc, seqnum, branch_type)
 │
 ├─ Phase 1: BTB lookup (always)
 │  ├─ btb_access_req_valid + btb_access_pc + btb_access_tid

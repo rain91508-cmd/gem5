@@ -956,7 +956,7 @@ wait states are accounted for by their respective stat counters in
 > BTB-miss branches discovered during pre-decode, `updatePreDecode()` calls
 > `predict()` directly (instead of the gem5 `branchPlaceholder()` pattern).
 > The `predict()` call allocates a `bb_idx` in the linked-list hist_buf
-> and inserts it in program order via `insert_after()`. See the Frontend
+> and inserts it in program order via `insert_after(tid, new_bb_idx, ft_entry.bb_idx)`. See the Frontend
 > Block Spec Section 3.3 for the full pre-decode reconciliation flow.
 
 ### 2.9 `bacResteer()` Mechanism
@@ -2459,7 +2459,7 @@ See the Frontend Block Spec Sections 3.3 (Case 4) and 7.4 for details.
 > flow through `predict_req`, which allocates a `bb_idx` in the hist_buf
 > linked list and returns it to the caller for FTQ entry tagging. Under the
 > new scheme, `predict()` is called directly for BTB-miss branches, and
-> `insert_after()` places the new entry in the correct program order within
+> `insert_after(tid, new_bb_idx, ft_entry.bb_idx)` places the new entry in the correct program order within
 > the hist_buf linked list.
 
 ### 3.9 Internal Interface: Fetch → BAC (`bac->updatePC()`)
@@ -2509,7 +2509,7 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict()`
 >   directly (instead of gem5's `branchPlaceholder()`). The `predict()` call
 >   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
->   program order via `insert_after()`. After insertion, the FTQ entry's `bb_idx` is cleared (`ft_entry.bb_idx = 0`) and `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed. See Section 3.8 and the Frontend
+>   program order via `insert_after(tid, new_bb_idx, ft_entry.bb_idx)` — the new entry is placed after the FTQ entry's existing `bb_idx` in the linked list. After insertion, the FTQ entry's `bb_idx` is cleared (`ft_entry.bb_idx = 0`) and `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed. See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
 >
 > Note: `updatePreDecode()` is not a standalone interface. It is invoked
@@ -2678,7 +2678,8 @@ and the pipeline register delay from the source to Fetch's read point.
 | `bc_decode_unblock_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode unblocks fetchQueue drain. |
 | `bc_decode_squash_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode-detected squash. |
 | `bc_decode_squash_inst_to_fetch` | `decodeToFetchDelay` | 1 cycle | Decode squash-causing instruction. |
-| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | SeqNum of decode-squashed instruction. **Shared consumer:** also consumed by BAC for BPU squash/recovery (see "Decode → BAC" below). |
+| `bc_decode_done_seqnum_to_fetch` | `decodeToFetchDelay` | 1 cycle | **Eliminated from hardware model.** Replaced by `bc_decode_bb_idx_to_fetch` (see below). Retained here only for gem5 C++ reference. |
+| `bc_decode_bb_idx_to_fetch` | `decodeToFetchDelay` | 1 cycle | BPU checkpoint index (`bb_idx`) for BPU squash. Replaces legacy `bc_decode_done_seqnum_to_fetch`. **Shared consumer:** Fetch reads this in `squashFromDecode()` for BPU squash identification; BAC reads this for BPU history restoration. Also listed in "Decode → BAC" group below. |
 | `bc_decode_next_pc` | `decodeToFetchDelay` | 1 cycle | Corrected PC from decode mispredict. |
 
 **Decode → BAC** (consumed by BAC at [bac.cc:347-357](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347-L357); pass-through on the backward bus, not consumed by Fetch):
