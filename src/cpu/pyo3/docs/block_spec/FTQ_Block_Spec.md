@@ -297,6 +297,19 @@ inclusive**. This has the following implications:
    entry (e.g., during squash via `squashBpuHistories()`). If `popHead()`
    finds `bpuHistory != nullptr`, it returns failure.
 
+> **v2.0 HW model difference for lifecycle step 6:** Under the linked-list
+> StorageManager scheme (Frontend spec v2.0, Section 3.5.2), `squashBpuHistories()`
+> does **NOT** modify FTQ entries — it only restores BPU state via bulk
+> `squash_to()` on the four BPU-internal StorageManagers (hist_buf, cPred, RAS,
+> iPred). The `bpu_history_valid` flags are cleared by the subsequent FTQ
+> cleanup operation performed by the caller: `ftq->squash()` /
+> `StorageManager.reset(tid)` for squash types 1–4, or they remain set until
+> the lock resolves through `popHead()` failure → `ftq->squash()` for
+> PreDecode types 5–6. The gem5 lifecycle step 6 above describes the C++
+> behavior where `squashBpuHistories()` iterates backward and sets each
+> `bpuHistory = nullptr` — this per-entry clearing does not occur in the HW
+> model.
+
 ### 2.2 Enqueue from BAC (`insert`)
 
 BAC inserts a finalized fetch target at the tail of the per-thread FTQ.
@@ -602,7 +615,7 @@ circular buffer pointer reset (`head=0, tail=0`) — the linked list uses
 > all `bpuHistory` pointers are `nullptr` (debug-only under the new scheme — see
 > Section 2.4 invariant relaxation note). `squashBpuHistories()` walks
 > forward from the FTQ head to find the oldest anchor entry, then performs a
-> bulk `squash_to()` across all 4 BPU SRAMs (see Frontend spec Section 2.2.2).
+> bulk `squash_to()` across all 4 BPU SRAMs (see Frontend spec Section 2.2.2 for the `squash_to()` operation definition and Section 3.5.2 for the complete `squashBpuHistories()` flow).
 > This achieves O(1) prediction restart — the BPU can resume predictions
 > immediately after the anchor is identified and `squash_to()` is applied,
 > without waiting for per-entry cleanup.

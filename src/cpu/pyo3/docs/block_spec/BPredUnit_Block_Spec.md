@@ -440,16 +440,18 @@ The entry is pushed to the **front** (newest position), consistent with the orde
 
 **Source:** [bpred_unit.cc:114-118](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L114-L118).
 
-### 2.10 BTBValid / BTBGetInst — BTB Lookup
+### 2.10 BTBValid / BTBGetInst — ~~Eliminated in Hardware (Standalone)~~
 
-These are thin wrappers around the BTB sub-predictor, used by BAC and Fetch to detect branches and obtain instruction metadata without triggering a full prediction.
+> **Eliminated in the linked-list hardware model.** The standalone BTB lookup methods (`BTBValid`, `BTBLookup`, `BTBGetInst`) are merged into `predict_req`. BTB lookup is performed as part of the unified prediction pipeline — BAC's `generateFetchTargets()` uses the integrated BTB lookup within `predict_req`, not a separate probe. The `BTBUpdate` method remains active (used internally by `updateBTB()` during commit and squash). See Section 3.2 and the [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 6.6 for rationale.
 
-| Method | Signature | Behavior |
-|--------|-----------|----------|
-| `BTBValid` | `bool BTBValid(ThreadID tid, Addr pc)` | Returns `btb->valid(tid, pc)` — true if BTB has an entry for this PC |
-| `BTBLookup` | `const PCStateBase* BTBLookup(ThreadID tid, PCStateBase &pc)` | Returns `btb->lookup(tid, pc.instAddr())` — predicted target (or null). **Null-target semantics:** If the BTB has an entry but no valid target (e.g., the entry was installed without a target), `BTBLookup()` returns `nullptr` and the caller treats it as a BTB miss. The HW equivalent is a valid-target bit per BTB entry; when this bit is clear, `bpu_btb_lookup_resp_valid` is deasserted. |
-| `BTBGetInst` | `const StaticInstPtr BTBGetInst(ThreadID tid, Addr pc)` | Returns `btb->getInst(tid, pc)` — static instruction info from BTB (branch type, opcode). **HW note:** This method returns a `StaticInstPtr` (a reference-counted pointer to a decoded instruction object). In hardware, storing full decoded instruction objects in the BTB is infeasible; the BTB should store only the branch type and opcode/tag bits needed for prediction. The `BTBGetInst` functionality is subsumed by the `bpu_btb_lookup_inst_type` signal. |
-| `BTBUpdate` | `void BTBUpdate(ThreadID tid, Addr pc, const PCStateBase &target)` | Updates BTB with resolved target via `btb->update(tid, pc, target)` |
+The C++ method definitions are documented below for reference:
+
+| Method | Signature | Behavior | HW Status |
+|--------|-----------|----------|-----------|
+| `BTBValid` | `bool BTBValid(ThreadID tid, Addr pc)` | Returns `btb->valid(tid, pc)` — true if BTB has an entry for this PC | **Eliminated** — merged into `predict_req` |
+| `BTBLookup` | `const PCStateBase* BTBLookup(ThreadID tid, PCStateBase &pc)` | Returns `btb->lookup(tid, pc.instAddr())` — predicted target (or null). **Null-target semantics:** If the BTB has an entry but no valid target (e.g., the entry was installed without a target), `BTBLookup()` returns `nullptr` and the caller treats it as a BTB miss. The HW equivalent is a valid-target bit per BTB entry; when this bit is clear, `bpu_btb_lookup_resp_valid` is deasserted. | **Eliminated** — merged into `predict_req` |
+| `BTBGetInst` | `const StaticInstPtr BTBGetInst(ThreadID tid, Addr pc)` | Returns `btb->getInst(tid, pc)` — static instruction info from BTB (branch type, opcode). **HW note:** This method returns a `StaticInstPtr` (a reference-counted pointer to a decoded instruction object). In hardware, storing full decoded instruction objects in the BTB is infeasible; the BTB should store only the branch type and opcode/tag bits needed for prediction. The `BTBGetInst` functionality is subsumed by the `bpu_btb_lookup_inst_type` signal. | **Eliminated** — merged into `predict_req` |
+| `BTBUpdate` | `void BTBUpdate(ThreadID tid, Addr pc, const PCStateBase &target)` | Updates BTB with resolved target via `btb->update(tid, pc, target)` | **Active** — used internally by `updateBTB()` (Section 2.11) |
 
 **Source:** [bpred_unit.hh:136-182](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L136-L182).
 
@@ -460,6 +462,8 @@ This is an internal (non-public) method used by `commitBranch()` and `squash()` 
 ```cpp
 void updateBTB(ThreadID tid, PredictorHistory *&bpu_history);
 ```
+
+> **HW mapping:** In the C++ code, `updateBTB()` takes a `PredictorHistory*` pointer and accesses fields like `hist->btbHit`, `hist->condPred`, `hist->pc`, `hist->target`, `hist->type`, and `hist->inst`. In the HW model, this method operates on the entry at `bb_idx`: branch metadata (`type`, `call`, `uncond`) is read from `hist_buf[bb_idx]`, and per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry indexed by `bb_idx`. The `PredictorHistory*` parameter is replaced by `bb_idx` — the same universal index used throughout the BPU.
 
 **Behavior** ([bpred_unit.cc:591-615](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L591-L615)):
 
@@ -1206,18 +1210,18 @@ The hardware model replaces gem5's `std::deque<PredictorHistory*>` and heap-allo
 **hist_buf payload (BPU-specific):**
 
 ```
-hist_buf[N]:
+hist_buf[N]:   // N = MaxBPUHistoryDepth + 1 (physical SRAM depth; usable capacity = MaxBPUHistoryDepth)
   data[N]  : type(3) + call(1) + uncond(1) + mispredict(1) +
              condHistIdx(BasicBlockIdxWidth) +
              rasHistIdx(BasicBlockIdxWidth) +
              indHistIdx(BasicBlockIdxWidth)
-  next[N]  : log2(N) bits — link to next entry in program order
+  next[N]  : BasicBlockIdxWidth bits — link to next entry in program order (log2(N) = BasicBlockIdxWidth)
   valid[N] : 1 bit
 
 Per thread (T = numThreads):
-  head[tid]  : log2(N) bits — oldest valid entry (INVALID if empty)
-  tail[tid]  : log2(N) bits — newest valid entry (INVALID if empty)
-  count[tid] : log2(N)+1 bits — number of valid entries
+  head[tid]  : BasicBlockIdxWidth bits — oldest valid entry (INVALID if empty)
+  tail[tid]  : BasicBlockIdxWidth bits — newest valid entry (INVALID if empty)
+  count[tid] : BasicBlockIdxWidth bits — number of valid entries
 ```
 
 **Checkpoint SRAMs (per sub-predictor):**
@@ -1226,9 +1230,9 @@ Each sub-predictor maintains its own checkpoint SRAM using the same StorageManag
 
 | Checkpoint SRAM | Payload | Depth |
 |-----------------|---------|-------|
-| cPred Checkpoint | GHR snapshot + table indices (`CondHistCheckpointWidth` bits, see Section 6) | `MaxBPUHistoryDepth` |
-| RAS Checkpoint | tos, used, pushed, poped, saved_tos_addr | `MaxBPUHistoryDepth` |
-| iPred Checkpoint | ghr, path_hist | `MaxBPUHistoryDepth` |
+| cPred Checkpoint | GHR snapshot + table indices (`CondHistCheckpointWidth` bits, see Section 6) | `N` (= `MaxBPUHistoryDepth + 1`) |
+| RAS Checkpoint | tos, used, pushed, poped, saved_tos_addr | `N` (= `MaxBPUHistoryDepth + 1`) |
+| iPred Checkpoint | ghr, path_hist | `N` (= `MaxBPUHistoryDepth + 1`) |
 
 All three checkpoint SRAMs are indexed by the same `bb_idx`. Non-participating predictors write an empty entry (`valid=False`) at `bb_idx` to keep all SRAMs synchronized.
 
@@ -1301,7 +1305,7 @@ predict() → alloc() → bb_idx
 
 **Minimum depth constraint:** `MaxBPUHistoryDepth` must be at least `FTQSize + commitWidth × commitLatency` to guarantee that the history buffer never overflows under steady-state operation.
 
-**Overflow handling:** When `count[tid] == N` (buffer full), the predict path must stall — `bpu_hist_full` is asserted and BAC must not assert `bpu_predict_req_valid` until commit frees entries.
+**Overflow handling:** When `count[tid] == MaxBPUHistoryDepth` (buffer full — one SRAM entry is reserved for the INVALID sentinel and never allocated), the predict path must stall — `bpu_hist_full` is asserted and BAC must not assert `bpu_predict_req_valid` until commit frees entries.
 
 **Multi-threaded SRAM sharing:** The linked-list StorageManager supports dynamic sharing between threads with soft quotas (see Frontend spec Section 2.2.4). Per-thread `head`/`tail` pointers eliminate the need for per-entry `tid` fields.
 
@@ -1322,7 +1326,7 @@ Each sub-predictor maintains its own checkpoint SRAM using the same StorageManag
 | Operation | Conditional (cPred) | Indirect (iPred) | RAS |
 |-----------|-------------------|-------------------|-----|
 | **Allocate (at predict)** | `cPred->lookup()` → allocates at `bb_idx` | `iPred->lookup()` → allocates at `bb_idx` | `ras->push()`/`pop()` → allocates at `bb_idx` |
-| **Restore (at squash)** | `squash_to(tid, bb_idx)` → restores GHR, sets tail | `squash_to(tid, bb_idx)` → restores history state | `squash_to(tid, bb_idx)` → restores stack pointer |
+| **Restore (at squash)** | `squash_to(tid, bb_idx)` → restores GHR, sets tail | `squash_to(tid, bb_idx)` → restores history state, sets tail | `squash_to(tid, bb_idx)` → restores stack pointer, sets tail |
 | **Train (at commit)** | `cPred->update()` → trains counter tables, releases checkpoint | `iPred->commit()` → releases checkpoint | `ras->commit()` → releases checkpoint |
 | **Correct (at corrective squash)** | `cPred->update(squash=true)` → restores history, replays correct direction | `iPred->update(squash=true)` → restores history, records correct target | RAS push/pop/squash reconciliation |
 
@@ -1387,7 +1391,7 @@ The fixed-width encoding ensures that each `hist_buf` entry has a uniform size, 
 
 **gem5 approach:** `std::deque<PredictorHistory*> predHist[tid]` — unbounded, dynamically-sized double-ended queue.
 
-**HW approach:** Fixed-depth linked-list StorageManager with `MaxBPUHistoryDepth` entries. Per-thread `head`/`tail` pointers. `next[N]` link SRAM for program-order traversal. `valid[N]` bits for entry lifecycle. The linked list supports middle insertion (`insert_after()`) for BTB-miss branches discovered during `updatePreDecode`, which a simple circular buffer cannot do.
+**HW approach:** Fixed-depth linked-list StorageManager with `N = MaxBPUHistoryDepth + 1` entries (physical SRAM depth; usable capacity is `MaxBPUHistoryDepth`). Per-thread `head`/`tail` pointers. `next[N]` link SRAM for program-order traversal. `valid[N]` bits for entry lifecycle. The linked list supports middle insertion (`insert_after()`) for BTB-miss branches discovered during `updatePreDecode`, which a simple circular buffer cannot do.
 
 ### 7.5 BTB Update Timing Policy
 
@@ -1500,8 +1504,9 @@ BPredUnitCL
 │   ├── RASCL(depth, checkpoint_with_addr=True)
 │   └── IndirectPredictorCL (optional, pluggable)
 ├── Internal state:
-│   ├── StorageManager × 5: hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt, FTQ
+│   ├── StorageManager × 4: hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt
 │   │   (linked-list: data[N], next[N], valid[N], head[T], tail[T], count[T])
+│   │   Note: FTQ has its own StorageManager (5th instance), managed by the FTQ block
 │   └── No seqNum comparator array needed — bb_idx provides direct access
 └── @update_once: interface method dispatch
     @update_ff: state updates (hist_buf, sub-predictor checkpoints)

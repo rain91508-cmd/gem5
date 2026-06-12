@@ -1522,12 +1522,12 @@ storage).
 | Branch type | `type` | BranchTypeWidth (3) | Mandatory | Determines which predictor subcomponents to update (conditional, indirect, RAS). |
 | Is call | `call` | 1 | Mandatory | Required for RAS push/pop decisions during commit and corrective squash. |
 | Is unconditional | `uncond` | 1 | Mandatory | Required by `commitBranch()` to skip conditional predictor update for unconditional branches. |
-| Mispredict | `mispredict` | 1 | Mandatory | Indicates whether the branch was mispredicted. Used to determine commit vs. squash path. |
+| Mispredict | `mispredict` | 1 | Mandatory | Indicates whether the branch was mispredicted. Initialized to `False` at `predict()` time; set to `True` during corrective `bpu->squash()` (see Frontend spec Section 3.5.3, step 2). Used to determine commit vs. squash path. |
 | Conditional history index | `condHistIdx` | BasicBlockIdxWidth | Mandatory | Index into conditional predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update conditional predictor state. |
 | RAS history index | `rasHistIdx` | BasicBlockIdxWidth | Mandatory | Index into RAS checkpoint SRAM. Required by `squash_to()` to restore RAS state on squash. |
 | Indirect history index | `indHistIdx` | BasicBlockIdxWidth | Mandatory | Index into indirect predictor checkpoint SRAM. Required by `commitBranch()` and `squash_to()` to restore/update indirect predictor state. |
-| Basic block index | `bb_idx` | BasicBlockIdxWidth | Mandatory | Universal checkpoint index allocated by `predict()`. Used to identify the hist_buf entry for commit/squash. |
-| BPU history valid | `bpu_history_valid` | 1 | Mandatory | Valid bit indicating whether this FTQ entry has an attached BPU history checkpoint. Written to `1` by BAC at FTQ enqueue (when `predict()` allocates a `bb_idx`). Cleared to `0` by `updatePreDecode()` when the hist_buf entry is reconciled, and by `ftq->squash()` / `ftq->lock()` (the FTQ cleanup operation performed by the caller after `squashBpuHistories()` returns). Used by `squashBpuHistories()` to skip entries without history, and by the FTQ's `popHead()` failure detection (Failure Case 1: history valid but not yet reconciled). |
+| Basic block index | `bb_idx` | BasicBlockIdxWidth | Mandatory | Universal checkpoint index allocated by `predict()`. Used to identify the hist_buf entry for commit/squash. **Not a hist_buf payload field** — this is the StorageManager index (key), not a stored value. Listed here because it must be stored in the FTQ entry as `ftq_bb_idx` to anchor the BPU prediction. |
+| BPU history valid | `bpu_history_valid` | 1 | Mandatory | Valid bit indicating whether this FTQ entry has an attached BPU history checkpoint. **Not a hist_buf payload field** — this is an FTQ entry field (see Frontend spec Section 2, FTQ payload: `seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid`). Written to `1` by BAC at FTQ enqueue (when `predict()` allocates a `bb_idx`). Cleared to `0` by `updatePreDecode()` when the hist_buf entry is reconciled, and by `ftq->squash()` / `ftq->lock()` (the FTQ cleanup operation performed by the caller after `squashBpuHistories()` returns). Used by `squashBpuHistories()` to skip entries without history, and by the FTQ's `popHead()` failure detection (Failure Case 1: history valid but not yet reconciled). |
 | PC | `pc` | AddrWidth | **Sourced from ROB** | Identifies the branch for predictor indexing and BTB update. Accessed from the ROB entry at commit/squash time via `bb_idx`. Not stored in FTQ metadata. |
 | Actually taken | `actuallyTaken` | 1 | **Sourced from ROB** | Actual branch direction resolved at execution. Accessed from the ROB entry at commit/squash time via `bb_idx`. Not stored in FTQ metadata. |
 | Target | `target` | PCStateWidth | **Sourced from ROB** | Corrected target PC. Accessed from the ROB entry at commit/squash time via `bb_idx`. Not stored in FTQ metadata. |
@@ -1542,12 +1542,12 @@ storage).
 
 > **Total mandatory metadata width per FTQ entry (variable-width ISA, default configuration):**
 > `3 + 1 + 1 + 1 + 3 × BasicBlockIdxWidth + BasicBlockIdxWidth + 1 + log2(MaxInstSize+1)`
-> ≈ `6 + 4 × log2(MaxBPUHistoryDepth+1) + t` bits, where `t` = instruction size width.
-> For `MaxBPUHistoryDepth=128`, this is approximately 38 bits per entry (with `log2(MaxInstSize+1)` = 4 bits for x86, MaxInstSize=15).
+> ≈ `7 + 4 × log2(MaxBPUHistoryDepth+1) + t` bits, where `t` = instruction size width.
+> For `MaxBPUHistoryDepth=128`, this is approximately 39 bits per entry (with `log2(MaxInstSize+1)` = 4 bits for x86, MaxInstSize=15).
 >
 > **For fixed-width ISA (RISC-V/ARM):** `instSize` is a compile-time constant (e.g., 4 bytes) and is omitted. Width reduces to:
 > `3 + 1 + 1 + 1 + 3 × BasicBlockIdxWidth + BasicBlockIdxWidth + 1`
-> ≈ 34 bits per entry for `MaxBPUHistoryDepth=128`.
+> ≈ 35 bits per entry for `MaxBPUHistoryDepth=128`.
 
 > **`actuallyTaken` write-back (alternative approach):** The recommended
 > default is to store `actuallyTaken` in the BPU's internal checkpoint SRAM
@@ -2410,6 +2410,18 @@ and each entry's history was individually reverted — the bulk approach is both
 simpler and faster, requiring only one SRAM write per checkpoint bank instead
 of N writes for N squashed entries.
 
+> **Corrective squash ordering constraint (v2.0):** For commit/decode
+> mispredicts, `squash_to()` must complete **before** the corrective train
+> (`bpu->squash()` with `type=Corrective`) replays the correct direction into
+> the GHR. This ordering is critical: `squash_to()` restores the GHR to the
+> checkpoint state at `bb_idx`, and then the corrective train replays the
+> correct (actual) direction from that checkpoint. If the corrective train
+> were applied before `squash_to()`, the GHR replay would be undone by the
+> subsequent `squash_to()`, yielding an incorrect final GHR state. This is a
+> key v2.0 change from the gem5 C++ model, where the ordering was not
+> guaranteed because per-entry iteration made the two steps interleaved. See
+> Frontend spec Section 3.5.3 and v2.0 changelog item 15.
+
 ### 5.6 Speculative History Update Timing
 
 When `speculativeHistUpdate=true`, the BPU updates its internal direction
@@ -2782,7 +2794,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 | **BPU update interface** | Option A: bb_idx-indexed SRAM (3 signals) | Minimal interface (`bpu_update_valid` + `bpu_update_bb_idx` + `bpu_update_tid`). BPU internally looks up by `bb_idx` via linked-list walk from `head[tid]`. The parallel comparator array is shared with squash restore. Matches C++ `update(bb_idx, tid)` directly. No FTQ metadata needed for update path |
 | **SquashBpuHistories** | Bulk squash (O(1)) | Reset BPU checkpoint SRAM tail pointer to squash point. Mandatory default per spec for synthesizable implementations. Avoids O(FTQSize) combinational depth |
 | **Backward bus** | Combinational | Squash signals bypass pipeline register stages. Reduces redirect latency by 1-5 cycles. `commitToFetchDelay=0`, `decodeToFetchDelay=0`, `fetchToBacDelay=0`. Recommended by spec (Section 4) |
-| **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bb_idx`. ~50-60 bits/entry. No hist_buf metadata needed (BPU stores internally). `actuallyTaken` written back at commit time via separate 1-bit SRAM |
+| **FTQ metadata** | Minimal (Option A compatible) | Store only fields needed for FTQ operation: `ftq_seqnum`, `ftq_start_pc`, `ftq_end_pc`, `ftq_pred_target`, `ftq_is_branch`, `ftq_branch_taken`, `ftq_bb_idx`, `bpu_history_valid`. ~50-60 bits/entry. No hist_buf metadata needed (BPU stores internally). `actuallyTaken` written back at commit time via separate 1-bit SRAM |
 | **maxFTPerCycle** | Configurable (default 1) | Start with 1 (single-ported FTQ SRAM). Increase if FTQ underflow observed. >1 requires multi-port FTQ SRAM or write buffer |
 | **FTQ depth** | Auto-sized | Derived from `BPU_latency * maxFTPerCycle + fetch_consumption_latency` at elaboration time. Typical: 16-32 entries |
 
