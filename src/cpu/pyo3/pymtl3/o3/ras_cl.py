@@ -54,7 +54,7 @@ class RASCL(Component):
     num_threads : int
         Number of hardware threads.
     hist_depth : int
-        Depth of the checkpoint SRAM (circular buffer).
+        Depth of the checkpoint StorageManager (linked-list SRAM).
     """
 
     def construct(

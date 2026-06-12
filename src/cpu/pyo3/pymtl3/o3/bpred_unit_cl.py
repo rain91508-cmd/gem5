@@ -123,7 +123,7 @@ class BPredUnitCL(Component):
     ipred_num_entries, ipred_assoc : int
         Indirect predictor configuration.
     max_hist_depth : int
-        Depth of the predictor history circular buffer.
+        Depth of the predictor history StorageManager (linked-list SRAM).
     num_threads : int
         Number of hardware threads.
     requiresBTBHit : bool
