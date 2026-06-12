@@ -118,9 +118,11 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
                                                    +---------+
 ```
 
+> **v2.0 Scheme Note:** The decoupled front-end mode is the **primary target** for hardware implementation in the v2.0 scheme (see [Frontend_Block_Spec.md](Frontend_Block_Spec.md) Section 1.4). Coupled mode is retained only for gem5 backward compatibility. New hardware implementations should target decoupled mode exclusively (see Section 8.1 for CL implementation design choices).
+
 **Coupled vs. Decoupled Front-End Mode Summary:**
 
-| Aspect | Decoupled Mode (`decoupledFrontEnd=true`) | Coupled Mode (`decoupledFrontEnd=false`) |
+| Aspect | Decoupled Mode (`decoupledFrontEnd=true`) **(Primary)** | Coupled Mode (`decoupledFrontEnd=false`) *(gem5 compat)* |
 |--------|-------------------------------------------|------------------------------------------|
 | FTQ usage | Consumes FTQ entries via `readHead()`/`popHead()` | FTQ bypassed; `ftqReady()` always returns true |
 | PC source | Derived from FTQ entry range (`start_pc`–`end_pc`) | Driven directly by BAC via `bac->updatePC()` |
@@ -1016,7 +1018,7 @@ This method:
    read at `oldest_anchor`. The background FSM frees entries over multiple
    cycles.
 2. `ftq.squash(tid)` — resets the FTQ linked list for this thread.
-3. **No** corrective `bpu.squash()` call — for popHead-failure resteers, the mispredict is not yet confirmed (the history was allocated but not reconciled), so no corrective training is needed. `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` to restore BPU state, but this is a speculative rewind, not a corrective squash.
+3. **No** corrective `bpu.squash()` call — this is a **Type 3 squash** (Fetch resteer / popHead failure; see Frontend Block Spec Section 3.5.1). For popHead-failure resteers, the mispredict is not yet confirmed (the history was allocated but not reconciled), so no corrective training is needed. `squashBpuHistories()` performs a bulk `squash_to(oldest_anchor)` to restore BPU state, but this is a speculative rewind, not a corrective squash.
 4. BAC resumes `generateFetchTargets()` from the corrected PC.
 
 See the Frontend Block Spec Sections 3.5.2 and 5.3 for the full squash
@@ -2486,7 +2488,7 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > `updatePC()` calls `updatePreDecode()` which performs pre-decode
 > reconciliation (see Frontend Block Spec Section 3.3 and BAC Block Spec
 > Section 2.5). In the hardware model:
-> - **Case 1 (normal match):** The FTQ entry's `bb_idx` already has a `hist_buf` entry allocated during `predict()`. `updatePreDecode()` clears `bb_idx` and sets `bpu_history_valid = False` → popHead() succeeds.
+> - **Case 1 (normal match):** The FTQ entry's `bb_idx` already has a `hist_buf` entry allocated during `predict()`. `updatePreDecode()` clears the FTQ entry's `bb_idx` field (sets to 0) and sets `bpu_history_valid = False` → popHead() succeeds. The hist_buf entry remains intact in the linked list.
 > - **Case 2 (type mismatch):** The branch type from pre-decode disagrees
 >   with the BTB-predicted type stored in the hist_buf entry. `updatePreDecode()`
 >   calls `squashBpuHistories(tid)` to revert all speculative BPU histories,
