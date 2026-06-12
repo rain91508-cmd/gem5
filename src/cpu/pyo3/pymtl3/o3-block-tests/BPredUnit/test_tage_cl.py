@@ -10,8 +10,6 @@ import pytest
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
@@ -91,9 +89,9 @@ class TestTAGELookup:
         )
         resp = t.lookup_req(req)
         # A checkpoint should have been allocated
-        assert t._chkpt.count == 1
+        assert t._chkpt.count[0] == 1
         # The checkpoint should store the current GHR (0) and path_hist (0)
-        entry = t._chkpt.read(resp.cPred_lookup_hist_idx)
+        entry = t._chkpt.get_by_index(resp.cPred_lookup_bb_idx)
         assert entry["ghr"] == 0
         assert entry["path_hist"] == 0
 
@@ -146,7 +144,7 @@ class TestTAGESquash:
     """Spec Section 3.8.2: squash_req — restore GHR and path history from checkpoint."""
 
     def test_squash_restores_ghr_and_path_hist(self):
-        """Squash restores GHR and path_hist from the checkpoint at hist_idx."""
+        """Squash restores GHR and path_hist from the checkpoint at bb_idx."""
         t = make_tage()
         # Do a lookup to save GHR=0, path_hist=0 in checkpoint
         lookup_req = CPredLookupReq(
@@ -155,7 +153,7 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
+        bb_idx = resp.cPred_lookup_bb_idx
 
         # Mutate GHR and path_hist speculatively
         t.ghr[0] = 0xFF
@@ -165,7 +163,7 @@ class TestTAGESquash:
         squash_req = CPredSquashReq(
             cPred_squash_valid=True,
             cPred_squash_tid=0,
-            cPred_squash_hist_idx=hist_idx,
+            cPred_squash_bb_idx=bb_idx,
         )
         t.squash_req(squash_req)
         t.apply_update_ff()
@@ -173,7 +171,7 @@ class TestTAGESquash:
         assert t.path_hist[0] == 0
 
     def test_squash_releases_checkpoint(self):
-        """Squash releases the checkpoint entry."""
+        """Squash keeps the anchor entry; younger entries are released."""
         t = make_tage()
         lookup_req = CPredLookupReq(
             cPred_lookup_req_valid=True,
@@ -181,46 +179,18 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
-        assert t._chkpt.count == 1
+        bb_idx = resp.cPred_lookup_bb_idx
+        assert t._chkpt.count[0] == 1
 
         squash_req = CPredSquashReq(
             cPred_squash_valid=True,
             cPred_squash_tid=0,
-            cPred_squash_hist_idx=hist_idx,
+            cPred_squash_bb_idx=bb_idx,
         )
         t.squash_req(squash_req)
         t.apply_update_ff()
-        assert t._chkpt.count == 0
-
-
-# ---------------------------------------------------------------------------
-# TestTAGEPlaceholder
-# ---------------------------------------------------------------------------
-
-
-class TestTAGEPlaceholder:
-    """Spec Section 3.8.2: placeholder_req — allocate checkpoint without state change."""
-
-    def test_placeholder_no_state_change(self):
-        """Placeholder allocates a checkpoint but does not change GHR, path_hist, or tables."""
-        t = make_tage()
-        t.ghr[0] = 0b1010
-        t.path_hist[0] = 0b1100
-        req = CPredPlaceholderReq(
-            cPred_placeholder_valid=True,
-            cPred_placeholder_pc=0x200,
-            cPred_placeholder_tid=0,
-        )
-        resp = t.placeholder_req(req)
-        # Checkpoint allocated
-        assert t._chkpt.count == 1
-        # GHR unchanged
-        assert t.ghr[0] == 0b1010
-        # path_hist unchanged
-        assert t.path_hist[0] == 0b1100
-        # Base table unchanged
-        assert all(c == 0 for c in t.base_table)
+        # Anchor entry is kept by squash_to; it will be released during commit
+        assert t._chkpt.count[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +212,7 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR and path_hist
         t.ghr[0] = 0xFF
         t.path_hist[0] = 0xFF
@@ -253,7 +223,7 @@ class TestTAGETrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -277,7 +247,7 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         t.ghr[0] = 0xFF
         t.path_hist[0] = 0xFF
         t.train_req(
@@ -286,7 +256,7 @@ class TestTAGETrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=False,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -305,7 +275,7 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         base_idx = tage._compute_base_index(0x100)
         counter_before = tage.base_table[base_idx]
         tage.train_req(
@@ -314,7 +284,7 @@ class TestTAGETrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -323,7 +293,7 @@ class TestTAGETrainSquashed:
         assert tage.base_table[base_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
-        """Train with squashed=True releases the checkpoint."""
+        """Train with squashed=True keeps the anchor checkpoint (squash_to semantics)."""
         t = make_tage(max_hist=8, base_size=16, tagged_size=8, hist_depth=8)
         resp = t.lookup_req(
             CPredLookupReq(
@@ -332,18 +302,19 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
-        assert t._chkpt.count == 1
+        idx = resp.cPred_lookup_bb_idx
+        assert t._chkpt.count[0] == 1
         t.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
         )
         t.apply_update_ff()
-        assert t._chkpt.count == 0
+        # squash_to keeps the anchor; it will be released during commit
+        assert t._chkpt.count[0] == 1

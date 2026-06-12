@@ -17,16 +17,14 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .cond_pred_base_cl import _CheckpointSRAM
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
+from .storage_manager_cl import StorageManager
 
 
 class BimodalCL(Component):
@@ -41,17 +39,14 @@ class BimodalCL(Component):
     num_threads : int
         Number of hardware threads.
     hist_depth : int
-        Depth of the checkpoint SRAM.
+        Depth of the checkpoint storage.
 
     Interface contract
     ------------------
     lookup_req(pc, tid)
         Combinational read of the counter table.  Allocates a checkpoint
-        slot and returns (taken, hist_idx).  **rdy** when ``_chkpt`` is
+        slot and returns (taken, bb_idx).  **rdy** when ``_chkpt`` is
         not full; calling when full raises ``RuntimeError``.
-    placeholder_req(tid)
-        Allocates a checkpoint without reading the counter table.
-        **rdy** when ``_chkpt`` is not full.
     update_hist_req(req)
         No-op (bimodal has no GHR).  Always rdy.
     train_req(req)
@@ -63,15 +58,15 @@ class BimodalCL(Component):
     -------------------
     ``sim_tick()`` / ``sim_reset()`` drive the ``@update_ff`` block
     (``up_bimodal``) which processes all buffered state mutations.
-    On reset: counters zeroed, checkpoint SRAM reset, pending updates
+    On reset: counters zeroed, checkpoint storage reset, pending updates
     cleared.  On normal cycle: pending train/squash operations applied,
     then buffer cleared.
 
     State invariants
     ----------------
     - ``counters[i]`` is always in ``[0, 3]`` (2-bit saturating).
-    - ``_chkpt`` maintains FIFO order: alloc at head, release from head
-      (commit) or tail (squash).
+    - ``_chkpt`` maintains per-thread linked lists: alloc at tail,
+      release from head (commit) or squash_to (squash keeps anchor).
     - ``_pending_updates`` is empty at cycle boundaries (drained by
       ``up_bimodal`` / ``apply_update_ff``).
     """
@@ -80,7 +75,9 @@ class BimodalCL(Component):
         s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64
     ):
         if num_entries & (num_entries - 1) != 0:
-            raise ValueError(f"num_entries must be a power of 2, got {num_entries}")
+            raise ValueError(
+                f"num_entries must be a power of 2, got {num_entries}"
+            )
 
         s.num_entries = num_entries
         s.inst_shift = inst_shift
@@ -90,9 +87,10 @@ class BimodalCL(Component):
         # --- Internal state ---
         s.counters = [0] * num_entries
 
-        # Checkpoint SRAM: each entry stores GHR=0 (bimodal has no GHR)
-        s._chkpt = _CheckpointSRAM(
+        # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
+        s._chkpt = StorageManager(
             depth=hist_depth,
+            num_threads=num_threads,
             entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
         )
 
@@ -123,11 +121,6 @@ class BimodalCL(Component):
             method=s._squash_req_method,
             rdy=lambda: True,
             Type=CPredSquashReq,
-        )
-        s.placeholder_req = CalleeIfcCL(
-            method=s._placeholder_req_method,
-            rdy=lambda: not s._chkpt.is_full(),
-            Type=CPredPlaceholderReq,
         )
 
         # ------------------------------------------------------------------
@@ -171,7 +164,7 @@ class BimodalCL(Component):
         if not req.cPred_lookup_req_valid:
             return CPredLookupResp(
                 cPred_lookup_taken=False,
-                cPred_lookup_hist_idx=-1,
+                cPred_lookup_bb_idx=-1,
             )
 
         tid = req.cPred_lookup_tid
@@ -179,7 +172,8 @@ class BimodalCL(Component):
         taken = s.counters[idx] >= 2
 
         # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
-        chkpt_idx = s._chkpt.alloc(
+        bb_idx = s._chkpt.alloc(
+            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -189,25 +183,7 @@ class BimodalCL(Component):
 
         return CPredLookupResp(
             cPred_lookup_taken=taken,
-            cPred_lookup_hist_idx=chkpt_idx,
-        )
-
-    def _placeholder_req_method(s, req):
-        """Combinational placeholder: allocate checkpoint without state change."""
-        if not req.cPred_placeholder_valid:
-            return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
-
-        tid = req.cPred_placeholder_tid
-        chkpt_idx = s._chkpt.alloc(
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": 0,
-            },
-        )
-
-        return CPredPlaceholderResp(
-            cPred_placeholder_hist_idx=chkpt_idx,
+            cPred_lookup_bb_idx=bb_idx,
         )
 
     # ------------------------------------------------------------------
@@ -251,19 +227,20 @@ class BimodalCL(Component):
         """Train counter table and consume checkpoint.
 
         When squashed=True (corrective squash):
-          1. Release checkpoint from tail
+          1. Release checkpoint from head (bimodal has no GHR to restore)
           2. DO NOT update counter tables
 
         When squashed=False (commit):
           1. Train counter tables with ground-truth direction
           2. Release checkpoint from head
         """
-        hist_idx = req.cPred_train_hist_idx
+        tid = req.cPred_train_tid
+        bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
-            # Corrective squash: release checkpoint from tail, do NOT update counter
-            if hist_idx < s._chkpt.depth:
-                s._chkpt.release_tail()
+            # Corrective squash: release checkpoint, do NOT update counter
+            if bb_idx < s._chkpt.depth:
+                s._chkpt.release_head(tid)
         else:
             # Normal commit: update counter, release checkpoint from head
             idx = s._compute_index(req.cPred_train_pc)
@@ -272,14 +249,34 @@ class BimodalCL(Component):
                 s.counters[idx] = min(counter + 1, 3)
             else:
                 s.counters[idx] = max(counter - 1, 0)
-            if hist_idx < s._chkpt.depth:
-                s._chkpt.release_head()
+            if bb_idx < s._chkpt.depth:
+                s._chkpt.release_head(tid)
 
     def _do_squash(s, req):
-        """Release checkpoint (no GHR to restore in bimodal)."""
-        # tid unused: bimodal has no per-thread GHR to restore
-        hist_idx = req.cPred_squash_hist_idx
+        """Release checkpoint (no GHR to restore in bimodal).
 
-        # Release the checkpoint entry
-        if hist_idx < s._chkpt.depth:
-            s._chkpt.release_tail()
+        squash_to keeps the anchor entry at bb_idx and frees all younger
+        entries. The anchor entry will be freed later during commit via
+        release_head.
+        """
+        tid = req.cPred_squash_tid
+        bb_idx = req.cPred_squash_bb_idx
+
+        # Free entries from bb_idx+1 to tail, keeping the anchor at bb_idx.
+        # The anchor will be freed during commit via release_head(tid).
+        if bb_idx >= 0 and bb_idx < s._chkpt.depth:
+            s._chkpt.squash_to(tid, bb_idx)
+
+    def _do_squash_to(s, tid, bb_idx):
+        """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
+
+        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        O(1) for prediction restart — tail pointer update.
+        Bimodal has no GHR, so no state restoration needed.
+        Background FSM frees entries over multiple cycles (handled by
+        _chkpt.squash_to which clears valid flags immediately in CL).
+        """
+        if bb_idx < 0 or bb_idx >= s._chkpt.depth:
+            return
+        # No GHR to restore in bimodal
+        s._chkpt.squash_to(tid, bb_idx)

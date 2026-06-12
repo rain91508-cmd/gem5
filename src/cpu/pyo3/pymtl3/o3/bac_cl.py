@@ -3,8 +3,7 @@
 Spec reference: BAC Block Spec Sections 1-9
 
 Generates fetch addresses using branch prediction. Decoupled front-end
-mode only. Wires to BPredUnitCL via split CL interfaces (predict_req,
-update_req, squash_req, squash_history_req) and FTQ via CallerIfcCL
+mode only. Wires to BPredUnitCL via split CL interfaces (predict_req, update_req, squash_req, squash_to_req) and FTQ via CallerIfcCL
 interfaces.
 
 Interface Contract:
@@ -47,7 +46,10 @@ from .interfaces.bpu_predict_ifc import (
     BPUPredictReq,
     BPUPredictResp,
 )
-from .interfaces.bpu_squash_ifc import BPUSquashHistoryReq, BPUSquashReq
+from .interfaces.bpu_squash_ifc import (
+    BPUSquashReq,
+    BPUSquashToReq,
+)
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .interfaces.fetch_bac_ifc import (
     BACToFetchResteerResp,
@@ -147,10 +149,8 @@ class BACCL(Component):
       - predict_req / predict_resp
       - update_req
       - squash_req
-      - squash_history_req
+      - squash_to_req
       - btb_lookup
-      - placeholder_req
-      - insert_req
 
     State invariants:
       - _reg_* is only written by @update_ff (registered state)
@@ -233,7 +233,6 @@ class BACCL(Component):
         # Retained for ISA-agnostic HW compatibility — future ISAs or
         # HW implementations may consume it in updatePC(). If no consumer
         # is planned, this can be removed.
-        s._reg_ft_seq_counter = 0  # Global FT sequence number
         # Per-thread pending bac_resteer_ack (Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
         s._reg_pending_resteer_ack = [False] * num_threads
@@ -247,7 +246,6 @@ class BACCL(Component):
         s._next_bacStatus = [BACStatus.Idle] * num_threads
         s._next_stalls = [StallFlags() for _ in range(num_threads)]
         s._next_target_set = [False] * num_threads
-        s._next_ft_seq_counter = 0
         s._next_pending_resteer_ack = [False] * num_threads
         s._next_resteer_ack_output = [False] * num_threads
 
@@ -264,13 +262,13 @@ class BACCL(Component):
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
         s.bpu_squash_req = CallerIfcCL(Type=None)
-        s.bpu_squash_history = CallerIfcCL(Type=None)
+        s.bpu_squash_to = CallerIfcCL(Type=None)
 
         # Wire BAC callers to BPU callees
         s.bpu_predict_req //= s.bpu.predict_req
         s.bpu_update_req //= s.bpu.update_req
         s.bpu_squash_req //= s.bpu.squash_req
-        s.bpu_squash_history //= s.bpu.squash_history_req
+        s.bpu_squash_to //= s.bpu.squash_to_req
 
         # --- FTQ split interface callers (BAC -> FTQ) ---
         s.ftq_insert = CallerIfcCL(Type=None)
@@ -282,13 +280,10 @@ class BACCL(Component):
         s.ftq_is_full = CallerIfcCL(Type=None)   # Returns bool
         s.ftq_is_ready = CallerIfcCL(Type=None)   # Returns bool
         s.ftq_is_locked = CallerIfcCL(Type=None)  # Returns bool
-        s.ftq_find_entry_by_seqnum = CallerIfcCL(Type=None)  # Returns (idx, entry)
-        s.ftq_update_actually_taken = CallerIfcCL(Type=None)
-        s.ftq_clear_bpu_history = CallerIfcCL(Type=None)
-        s.ftq_set_placeholder_hist = CallerIfcCL(Type=None)
-        # NOTE: _squash_bpu_histories uses for_all_backward callback pattern,
-        # which is valid in CL per Checklist Item 4.2. RTL conversion will
-        # inline per-caller or add an iterator interface.
+        s.ftq_get_by_bb_idx = CallerIfcCL(Type=None)  # Returns entry dict
+        s.ftq_get_oldest_bpu_anchor = CallerIfcCL(Type=None)
+        # NOTE: _squash_bpu_histories uses get_oldest_bpu_anchor() + bulk
+        # squash_to() per Frontend Spec Section 3.5.2. No per-entry iteration.
 
         # Wire BAC FTQ callers to FTQ callees
         s.ftq_insert //= s.ftq.bac_to_ftq
@@ -300,10 +295,8 @@ class BACCL(Component):
         s.ftq_is_full //= s.ftq.is_full_ifc
         s.ftq_is_ready //= s.ftq.is_ready_ifc
         s.ftq_is_locked //= s.ftq.is_locked_ifc
-        s.ftq_find_entry_by_seqnum //= s.ftq.find_entry_by_seqnum_ifc
-        s.ftq_update_actually_taken //= s.ftq.update_actually_taken_ifc
-        s.ftq_clear_bpu_history //= s.ftq.clear_bpu_history_ifc
-        s.ftq_set_placeholder_hist //= s.ftq.set_placeholder_hist_ifc
+        s.ftq_get_by_bb_idx //= s.ftq.get_by_bb_idx_ifc
+        s.ftq_get_oldest_bpu_anchor //= s.ftq.get_oldest_bpu_anchor_ifc
 
         # BPU drain complete caller
         s.bpu_drain_complete = CallerIfcCL(Type=None)
@@ -337,7 +330,6 @@ class BACCL(Component):
                 s._next_target_set[tid] = s._reg_target_set[tid]
                 s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
                 s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
-            s._next_ft_seq_counter = s._reg_ft_seq_counter
 
         # ===================================================================
         # Core BAC methods
@@ -418,7 +410,6 @@ class BACCL(Component):
                 is_mispredict = tick_req.bc_mispredict_inst_valid[tid]
                 is_control = tick_req.bc_mispredict_inst_is_control[tid]
                 corrected_pc = tick_req.bc_commit_pc[tid]
-                done_seqnum = tick_req.bc_done_seqnum[tid]
 
                 if is_mispredict and is_control:
                     # Corrective squash (Section 2.2 priority 1)
@@ -427,7 +418,7 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Corrective,
-                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
                             bpu_squash_tid=tid,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=tick_req.bc_branch_taken[tid],
@@ -440,38 +431,33 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
                             bpu_squash_tid=tid,
                         )
                     )
                 return s._next_bacStatus[tid] != old_status
 
-            # Priority 2: Commit doneSeqNum (non-exclusive, falls through)
+            # Priority 2: Commit bb_idx (non-exclusive, falls through)
             if (
-                tick_req.bc_done_seqnum[tid] != 0
+                tick_req.bc_bb_idx[tid] != 0
                 and not tick_req.bc_commit_squash[tid]
             ):
-                # BPU update (training) — Section 2.2 priority 2
+                # BPU update (training)
                 s.bpu_update_req(
                     BPUUpdateReq(
                         bpu_update_valid=True,
-                        bpu_update_done_seqnum=tick_req.bc_done_seqnum[tid],
+                        bpu_update_bb_idx=tick_req.bc_bb_idx[tid],
                         bpu_update_tid=tid,
                     )
                 )
-                # Write actuallyTaken to FTQ entry (Section 3.4.2.1)
-                done_seq = tick_req.bc_done_seqnum[tid]
-                # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
-                _, ft_entry = s.ftq_find_entry_by_seqnum(done_seq, tid)
-                if ft_entry is not None:
-                    s.ftq_update_actually_taken(done_seq, tid, tick_req.bc_branch_taken[tid])
+                # actually_taken is no longer stored in FTQ (stored in hist_buf/ROB)
                 # Does NOT return — falls through to lower priorities
 
             # Priority 3: Decode squash (Section 3.3.2)
             if tick_req.bc_decode_squash[tid]:
                 s._squash_bpu_histories(tid)
                 corrected_pc = tick_req.bc_decode_next_pc[tid]
-                done_seqnum = tick_req.bc_decode_done_seqnum[tid]
+                bb_idx = tick_req.bc_decode_bb_idx[tid]
 
                 if tick_req.bc_decode_branch_mispredict[tid]:
                     # Corrective squash from decode
@@ -480,7 +466,7 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Corrective,
-                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=tick_req.bc_decode_branch_taken[
@@ -495,7 +481,7 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            bpu_squash_seqnum=done_seqnum,
+                            bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
                         )
                     )
@@ -596,9 +582,6 @@ class BACCL(Component):
             # Read PC from next-state to see same-cycle updates (e.g.,
             # from bac_resteer or prior FT generation in this cycle).
             pc = s._next_bacPC[tid]
-            # Read seq counter from next-state to accumulate increments
-            # within this cycle correctly.
-            seq = s._next_ft_seq_counter
 
             # Outer loop: bounded by max_ft_per_cycle (Checklist Item 2)
             for _ in range(s._max_ft_per_cycle):
@@ -648,13 +631,6 @@ class BACCL(Component):
                 #   no branch:    end_pc = last scanned address (FT spans full scan range)
                 end_pc = search_addr
 
-                # Every fetch target gets a unique sequence number
-                # (Section 3.1: ftq_seqnum is global per-CPU monotonically
-                # increasing counter, assigned to every FT)
-                seq += 1
-                s._next_ft_seq_counter = seq
-                seq_num = seq
-
                 # Branch prediction if branch found
                 predict_taken = False
                 next_pc = end_pc + s._min_inst_size  # Conservative fallthrough
@@ -662,10 +638,11 @@ class BACCL(Component):
 
                 if branch_found and btb_resp is not None:
                     # Make prediction via BPU (Section 2.4)
+                    # bb_idx=0: BPU allocates the bb_idx in its response
                     pred_req = BPUPredictReq(
                         bpu_predict_req_valid=True,
                         bpu_predict_pc=end_pc,
-                        bpu_predict_seqnum=seq_num,
+                        bpu_predict_bb_idx=0,
                         bpu_predict_tid=tid,
                     )
                     pred_resp = s.bpu_predict_req(pred_req)
@@ -692,9 +669,10 @@ class BACCL(Component):
                     and pred_resp is not None
                     and pred_resp.bpu_predict_resp_valid
                 )
+                bb_idx = pred_resp.bpu_predict_bb_idx if bpu_hist_valid else 0
                 ftq_req = FTQInsertReq(
                     ftq_entry_valid=True,
-                    ftq_seqnum=seq_num,
+                    ftq_bb_idx=bb_idx,
                     ftq_tid=tid,
                     ftq_start_pc=start_addr,
                     ftq_end_pc=end_pc,
@@ -704,9 +682,6 @@ class BACCL(Component):
                     ftq_pred_target=next_pc if branch_found else 0,
                     ftq_is_branch=branch_found,
                     ftq_branch_taken=predict_taken,
-                    ftq_bpred_hist=(
-                        pred_resp.bpu_predict_hist_ptr if bpu_hist_valid else 0
-                    ),
                     ftq_branch_type=(
                         btb_resp.btb_access_type
                         if branch_found and btb_resp is not None
@@ -737,36 +712,31 @@ class BACCL(Component):
 
         # --- squashBpuHistories() — Section 2.7.1 ---
         def _squash_bpu_histories(tid):
-            """Revert all FTQ-anchored BPU histories (tail-to-head).
+            """Bulk squash all FTQ-anchored BPU histories — O(1) per sub-predictor.
 
-            Spec reference: Section 2.7.1 BPU History Squash.
-            Iterates FTQ entries in reverse order, calling
-            bpu_squash_history for each entry with valid bpred_hist.
-            Per Section 9.2, bulk squash (O(1)) is the target
-            implementation, but this CL model uses per-entry iteration.
-            # Per-entry iteration: OK for small FTQ (N<=64), target O(1) bulk squash for RTL
+            Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+            Replaces the former O(N) per-entry squashHistory() approach
+            (BPredUnit Spec Section 2.6/2.7, eliminated in hardware).
 
-            Uses for_all_backward callback pattern, which is valid in CL
-            per Checklist Item 4.2. RTL conversion will inline per-caller
-            or add an iterator interface.
+            Algorithm:
+              1. Find oldest FTQ entry with bpu_history_valid=True
+                 (get_oldest_bpu_anchor)
+              2. Call BPU squash_to(anchor) which bulk-restores all 4
+                 sub-predictor checkpoint SRAMs in O(1)
+              3. FTQ cleanup is performed separately by the caller
+                 (ftq.squash or ftq.lock)
+
+            No per-entry iteration or scanning required.
             """
-
-            def revert_entry(entry):
-                if entry.bpu_history_valid:
-                    # Call BPU squash_history for this entry
-                    # (Section 3.4.5: bpu_squash_history_valid/anchor)
-                    s.bpu_squash_history(
-                        BPUSquashHistoryReq(
-                            squash_history_valid=True,
-                            squash_history_anchor=entry.bpred_hist,
-                            squash_history_tid=tid,
-                        )
+            anchor = s.ftq_get_oldest_bpu_anchor(tid)
+            if anchor >= 0:
+                s.bpu_squash_to(
+                    BPUSquashToReq(
+                        squash_to_valid=True,
+                        squash_to_tid=tid,
+                        squash_to_bb_idx=anchor,
                     )
-                    entry.bpred_hist = 0
-                    entry.bpu_history_valid = False
-
-            # Reverse (tail-to-head) order is required because younger FTQ entries may reference history anchors that are supersets of older entries; reverting youngest-first prevents corrupting anchors that older entries still depend on.
-            s.ftq.for_all_backward(tid, revert_entry)
+                )
 
         s._squash_bpu_histories = _squash_bpu_histories
 
@@ -946,7 +916,7 @@ class BACCL(Component):
                 upd_req = UpdatePreDecodeReq(
                     updatepd_req_valid=True,
                     updatepd_tid=tid,
-                    updatepd_seqnum=req.updatepc_inst_seqnum,
+                    updatepd_bb_idx=req.updatepc_inst_bb_idx,
                     updatepd_inst_pc=req.updatepc_inst_pc,
                     updatepd_branch_type=req.updatepc_inst_branch_type,
                     updatepd_is_call=req.updatepc_is_call,
@@ -1018,23 +988,21 @@ class BACCL(Component):
             hist_assigned = False
 
             # Find the FTQ entry for this branch
-            # Use seqnum-based lookup (Section 3.4.2.1), fall back to read_head
-            # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
-            if req.updatepd_seqnum != 0:
-                _, ft_entry = s.ftq_find_entry_by_seqnum(
-                    req.updatepd_seqnum, tid
+            # Use bb_idx-based lookup (direct StorageManager access)
+            if req.updatepd_bb_idx != 0:
+                ft_entry = s.ftq_get_by_bb_idx(
+                    req.updatepd_bb_idx, tid
                 )
             else:
                 ft_entry = None
             if ft_entry is None:
-                # O(N) _count_for_tid scan inside read_head — Parallel scan: OK for small FTQ (N<=64)
+                # Fall back to read_head
                 head_resp = s.ftq_read_head(tid)
                 if head_resp.head_valid and head_resp.head_entry is not None:
-                    # O(N) seqnum scan — Parallel scan: OK for small FTQ (N<=64)
-                    _, ft_entry = s.ftq_find_entry_by_seqnum(
-                        head_resp.head_entry.ft_seqnum, tid
+                    ft_entry = s.ftq_get_by_bb_idx(
+                        head_resp.head_entry.ft_bb_idx, tid
                     )
-            if ft_entry is None or not ft_entry.valid:
+            if ft_entry is None or not ft_entry.get("valid", False):
                 # No FTQ entry — predict directly (Section 2.5 no history)
                 # Spec Section 6.6: use predict_req instead of placeholder_req
                 taken, target = _do_predict_for_predecode(
@@ -1049,7 +1017,7 @@ class BACCL(Component):
                 )
 
             # Check if this branch is the exit branch of the FT
-            is_exit = req.updatepd_inst_pc == ft_entry.end_pc
+            is_exit = req.updatepd_inst_pc == ft_entry.get("end_pc", 0)
 
             # --- Case 1: Normal match (Section 2.5 Case 1) ---
             # Exit branch with valid history AND BTB type matches pre-decoded type.
@@ -1057,22 +1025,22 @@ class BACCL(Component):
             # exists from predict() time. Just clear FTQ's bb_idx/bpu_history_valid.
             if (
                 is_exit
-                and ft_entry.bpu_history_valid
-                and ft_entry.branch_type == req.updatepd_branch_type
+                and ft_entry.get("bpu_history_valid", False)
+                and ft_entry.get("branch_type", 0) == req.updatepd_branch_type
             ):
-                taken = ft_entry.branch_taken
-                target = ft_entry.pred_target
+                taken = ft_entry.get("branch_taken", False)
+                target = ft_entry.get("pred_target", 0)
                 hist_assigned = True
                 # Clear bpred_hist after consumption (prevent stale references)
-                s.ftq_clear_bpu_history(ft_entry.seqnum, tid)
+                s.ftq.clear_bpu_history_ifc(ft_entry.get("bb_idx", 0), tid)
 
             # --- Case 2: Type mismatch (Section 2.5 Case 2) ---
             # Exit branch with valid history BUT BTB type differs from
             # pre-decoded type. Must squash histories and lock the FTQ.
             elif (
                 is_exit
-                and ft_entry.bpu_history_valid
-                and ft_entry.branch_type != req.updatepd_branch_type
+                and ft_entry.get("bpu_history_valid", False)
+                and ft_entry.get("branch_type", 0) != req.updatepd_branch_type
             ):
                 # Type mismatch detected: squash histories and lock FTQ
                 s._squash_bpu_histories(tid)
@@ -1104,7 +1072,7 @@ class BACCL(Component):
                 s._next_target_set[tid] = True
 
             # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
-            elif is_exit and not ft_entry.bpu_history_valid:
+            elif is_exit and not ft_entry.get("bpu_history_valid", False):
                 # Spec Section 6.6: use predict_req for BTB-miss branches
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
@@ -1133,11 +1101,10 @@ class BACCL(Component):
             Spec Section 6.6: replaces placeholder_req + insert_req.
             Returns (taken, target) tuple.
             """
-            s._next_ft_seq_counter += 1
             pred_req = BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=pc,
-                bpu_predict_seqnum=s._next_ft_seq_counter,
+                bpu_predict_bb_idx=0,
                 bpu_predict_tid=tid,
             )
             pred_resp = s.bpu_predict_req(pred_req)
@@ -1147,21 +1114,6 @@ class BACCL(Component):
 
         s._update_pre_decode = _update_pre_decode
         s._do_predict_for_predecode = _do_predict_for_predecode
-
-        # --- getAndIncrementFTSeq() — Section 3.1 ---
-        def get_and_increment_ft_seq():
-            """Get current FT sequence number and increment.
-
-            Spec reference: Section 3.1 ftq_seqnum.
-            Global per-CPU monotonically increasing counter.
-            Reads/writes _next_ft_seq_counter to accumulate correctly
-            within a cycle.
-            """
-            seq = s._next_ft_seq_counter
-            s._next_ft_seq_counter += 1
-            return seq
-
-        s.get_and_increment_ft_seq = get_and_increment_ft_seq
 
         # --- Public accessors ---
         def get_status(tid):
@@ -1248,8 +1200,6 @@ class BACCL(Component):
                     s._next_resteer_ack_output[tid] = False
                     s._pending_tick_req[tid] = None
                     s._tick_resp[tid] = BACTickResp()
-                s._reg_ft_seq_counter = 0
-                s._next_ft_seq_counter = 0
             else:
                 # Commit: copy _next_* to _reg_*
                 for tid in range(s._num_threads):
@@ -1263,11 +1213,8 @@ class BACCL(Component):
                     s._reg_target_set[tid] = s._next_target_set[tid]
                     s._reg_pending_resteer_ack[tid] = s._next_pending_resteer_ack[tid]
                     s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
-                s._reg_ft_seq_counter = s._next_ft_seq_counter
 
         # Expose update blocks for mock sim_tick/sim_reset
         s.up_init_next_state = up_init_next_state
         s.up_tick = up_tick
         s.up_bac = up_bac
-
-

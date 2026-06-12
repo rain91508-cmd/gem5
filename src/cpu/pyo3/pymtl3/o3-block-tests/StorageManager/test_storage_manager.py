@@ -176,28 +176,6 @@ class TestStorageManagerNumFree:
         assert sm.num_free() == 2
 
 
-class TestStorageManagerForEach:
-    """Iteration operations."""
-
-    def test_for_each_iterates_all(self):
-        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 3})
-        results = []
-        sm.for_each(tid=0, func=lambda idx, d: results.append(d["ghr"]))
-        assert results == [1, 2, 3]
-
-    def test_for_each_backward(self):
-        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
-        sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 3})
-        results = []
-        sm.for_each_backward(tid=0, func=lambda idx, d: results.append(d["ghr"]))
-        assert results == [3, 2, 1]
-
-
 class TestStorageManagerPowerOfTwoConstraint:
     """Depth must be power of 2."""
 

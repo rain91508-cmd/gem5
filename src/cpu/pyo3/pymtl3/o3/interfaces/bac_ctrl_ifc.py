@@ -16,7 +16,7 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
-    _u48,
+    _u8,
     _u64,
 )
 
@@ -42,9 +42,9 @@ class BACTickReq:
     bc_mispredict_inst_is_control: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # Mispredict instruction is a control instruction
-    bc_done_seqnum: List[int] = field(
+    bc_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )  # Latest retired/squashed seqNum
+    )  # BasicBlockIdxWidth per thread
     bc_branch_taken: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # Actual branch direction (valid with mispredict)
@@ -62,9 +62,9 @@ class BACTickReq:
     bc_decode_branch_taken: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # Actual branch direction from decode
-    bc_decode_done_seqnum: List[int] = field(
+    bc_decode_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )  # SeqNum of decode-squashed instruction
+    )  # BasicBlockIdxWidth per thread from decode
 
     # --- Stall signals (Section 2.9) ---
     bc_drain_stall: List[bool] = field(
@@ -84,7 +84,7 @@ class BACTickReq:
             "bc_mispredict_inst_is_control": list(
                 self.bc_mispredict_inst_is_control
             ),
-            "bc_done_seqnum": [_u48(v) for v in self.bc_done_seqnum],
+            "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_branch_taken": list(self.bc_branch_taken),
             "bc_decode_squash": list(self.bc_decode_squash),
             "bc_decode_next_pc": [_u64(v) for v in self.bc_decode_next_pc],
@@ -92,9 +92,7 @@ class BACTickReq:
                 self.bc_decode_branch_mispredict
             ),
             "bc_decode_branch_taken": list(self.bc_decode_branch_taken),
-            "bc_decode_done_seqnum": [
-                _u48(v) for v in self.bc_decode_done_seqnum
-            ],
+            "bc_decode_bb_idx": [_u8(v) for v in self.bc_decode_bb_idx],
             "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }
@@ -110,7 +108,7 @@ class BACTickReq:
             bc_mispredict_inst_is_control=d.get(
                 "bc_mispredict_inst_is_control", [False] * P.MaxThreads
             ),
-            bc_done_seqnum=d.get("bc_done_seqnum", [0] * P.MaxThreads),
+            bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_branch_taken=d.get("bc_branch_taken", [False] * P.MaxThreads),
             bc_decode_squash=d.get("bc_decode_squash", [False] * P.MaxThreads),
             bc_decode_next_pc=d.get("bc_decode_next_pc", [0] * P.MaxThreads),
@@ -120,9 +118,7 @@ class BACTickReq:
             bc_decode_branch_taken=d.get(
                 "bc_decode_branch_taken", [False] * P.MaxThreads
             ),
-            bc_decode_done_seqnum=d.get(
-                "bc_decode_done_seqnum", [0] * P.MaxThreads
-            ),
+            bc_decode_bb_idx=d.get("bc_decode_bb_idx", [0] * P.MaxThreads),
             bc_drain_stall=d.get("bc_drain_stall", [False] * P.MaxThreads),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )

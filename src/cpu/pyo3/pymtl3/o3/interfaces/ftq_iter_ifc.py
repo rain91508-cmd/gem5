@@ -4,7 +4,7 @@ BAC's squashBpuHistories() iterates backward over FTQ entries.
 Synchronous iteration method with register-stored state.
 
 Spec reference: Section 3.5.1 BPU-Squash Iteration Interface.
-Design decision: Synchronous for_all_backward() with register-stored state.
+Design decision: Synchronous iter_backward() returns list of entries; caller drives iteration.
 """
 
 from dataclasses import dataclass

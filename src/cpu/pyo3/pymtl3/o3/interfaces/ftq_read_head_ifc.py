@@ -36,19 +36,19 @@ class FTQHeadEntry:
     """FTQ head entry data (combinational output to Fetch).
 
     Spec reference: Section 2.1 FTQ Entry Structure, Section 3.2 ftq_head_entry.
-    Note: ft_seqnum is bypassed (not stored in SRAM), forwarded from bac_to_ftq.
+    Note: bb_idx is the universal index into StorageManager (replaces seqnum).
     Note: actually_taken is stored in BPU metadata, not in FTQ entry.
+    Note: bpred_hist removed; bb_idx is the universal index for BPU lookups.
     """
 
-    ft_seqnum: int = (
-        0  # Fetch target sequence number (bypassed from bac_to_ftq), FTSeqNumWidth=16
+    ft_bb_idx: int = (
+        0  # Basic block index (StorageManager index), BasicBlockIdxWidth=8
     )
     start_pc: int = 0  # Start PC of the basic block, PCStateWidth=64
     end_pc: int = 0  # End PC of the basic block, PCStateWidth=64
     pred_target: int = 0  # Predicted target PC, PCStateWidth=64 (valid when is_branch=1)
     is_branch: bool = False  # Basic block ends with a branch (BTB hit)
     branch_taken: bool = False  # Branch predicted taken
-    bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8
     bpu_history_valid: bool = False  # BPU history anchor is valid
 
     # Computed properties (Spec Section 2.1)
@@ -88,26 +88,24 @@ class FTQHeadEntry:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "ft_seqnum": self.ft_seqnum & 0xFFFF,
+            "ft_bb_idx": self.ft_bb_idx & 0xFF,
             "start_pc": self.start_pc,
             "end_pc": self.end_pc,
             "pred_target": self.pred_target,
             "is_branch": bool(self.is_branch),
             "branch_taken": bool(self.branch_taken),
-            "bpred_hist": self.bpred_hist & 0xFF,
             "bpu_history_valid": bool(self.bpu_history_valid),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "FTQHeadEntry":
         return cls(
-            ft_seqnum=d.get("ft_seqnum", 0),
+            ft_bb_idx=d.get("ft_bb_idx", 0),
             start_pc=d.get("start_pc", 0),
             end_pc=d.get("end_pc", 0),
             pred_target=d.get("pred_target", 0),
             is_branch=d.get("is_branch", False),
             branch_taken=d.get("branch_taken", False),
-            bpred_hist=d.get("bpred_hist", 0),
             bpu_history_valid=d.get("bpu_history_valid", False),
         )
 

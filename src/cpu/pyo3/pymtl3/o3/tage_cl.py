@@ -19,16 +19,14 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .cond_pred_base_cl import _CheckpointSRAM
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
+from .storage_manager_cl import StorageManager
 
 
 class TAGECL(Component):
@@ -59,13 +57,13 @@ class TAGECL(Component):
 
     Interface Contract
     ------------------
-    - lookup_req / placeholder_req: combinational; rdy deasserted when
-      checkpoint SRAM is full (cannot allocate a new checkpoint).
+    - lookup_req: combinational; rdy deasserted when checkpoint SRAM
+      is full (cannot allocate a new checkpoint).
     - update_hist_req / train_req / squash_req: buffered and applied
       at the next clock edge via the @update_ff block (up_tage);
       always ready.
-    - Every lookup or placeholder allocation must be paired with exactly
-      one train (commit or squash) to release the checkpoint.
+    - Every lookup allocation must be paired with exactly one train
+      (commit or squash) to release the checkpoint.
     - sim_reset(): set s.reset=True, call up_tage(), set s.reset=False
       to reset all predictor state.
     - sim_tick(): call up_tage() to advance one cycle (process pending
@@ -80,8 +78,8 @@ class TAGECL(Component):
     - tagged_tables[t][i]["useful"] ∈ [0, 2^useful_bits - 1]
     - ghr[tid] ∈ [0, 2^max_hist - 1]
     - path_hist[tid] ∈ [0, 2^max_hist - 1]
-    - _chkpt entries are released in FIFO order (head for commit,
-      tail for corrective squash)
+    - _chkpt entries are managed per-thread via StorageManager
+      (release_head for commit, squash_to for corrective squash)
     """
 
     def construct(
@@ -109,9 +107,13 @@ class TAGECL(Component):
         s.speculative_hist_update = speculative_hist_update
 
         if base_size & (base_size - 1) != 0:
-            raise ValueError(f"base_size must be a power of 2, got {base_size}")
+            raise ValueError(
+                f"base_size must be a power of 2, got {base_size}"
+            )
         if tagged_size & (tagged_size - 1) != 0:
-            raise ValueError(f"tagged_size must be a power of 2, got {tagged_size}")
+            raise ValueError(
+                f"tagged_size must be a power of 2, got {tagged_size}"
+            )
 
         # Compute geometric history lengths for tagged tables
         # Table i has history length: min_hist * (max_hist/min_hist)^(i/(num_tables-1))
@@ -123,11 +125,17 @@ class TAGECL(Component):
 
         # GHR width = max_hist
         s._ghr_width = max_hist  # constant: never modified after construct
-        s._ghr_mask = (1 << max_hist) - 1  # constant: never modified after construct
+        s._ghr_mask = (
+            1 << max_hist
+        ) - 1  # constant: never modified after construct
 
         # Path history width
-        s._path_hist_width = max_hist  # constant: never modified after construct
-        s._path_hist_mask = (1 << max_hist) - 1  # constant: never modified after construct
+        s._path_hist_width = (
+            max_hist  # constant: never modified after construct
+        )
+        s._path_hist_mask = (
+            1 << max_hist
+        ) - 1  # constant: never modified after construct
 
         # --- Internal state ---
         # Base table: 2-bit saturating counters
@@ -147,8 +155,9 @@ class TAGECL(Component):
         s.path_hist = [0] * num_threads
 
         # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
-        s._chkpt = _CheckpointSRAM(
+        s._chkpt = StorageManager(
             depth=hist_depth,
+            num_threads=num_threads,
             entry_factory=lambda: {
                 "valid": False,
                 "tid": 0,
@@ -184,11 +193,6 @@ class TAGECL(Component):
             method=s._squash_req_method,
             rdy=lambda: True,
             Type=CPredSquashReq,
-        )
-        s.placeholder_req = CalleeIfcCL(
-            method=s._placeholder_req_method,
-            rdy=lambda: not s._chkpt.is_full(),
-            Type=CPredPlaceholderReq,
         )
 
         # ------------------------------------------------------------------
@@ -263,12 +267,14 @@ class TAGECL(Component):
 
     def _fold_history(s, hist, hist_len, table_size):
         """Fold history to table_size bits by XOR-ing chunks.
-        
+
         Bounded iteration: chunk_bits >= 1 and hist_len <= max_hist,
         so at most max_hist iterations.  Uses a for-loop with early
         break instead of while for RTL convertibility.
         """
-        chunk_bits = max(1, table_size.bit_length() - 1) if table_size > 1 else 1
+        chunk_bits = (
+            max(1, table_size.bit_length() - 1) if table_size > 1 else 1
+        )
         mask = table_size - 1
         result = 0
         remaining = hist & ((1 << hist_len) - 1)
@@ -289,7 +295,7 @@ class TAGECL(Component):
         if not req.cPred_lookup_req_valid:
             return CPredLookupResp(
                 cPred_lookup_taken=False,
-                cPred_lookup_hist_idx=-1,
+                cPred_lookup_bb_idx=-1,
             )
 
         tid = req.cPred_lookup_tid
@@ -318,6 +324,7 @@ class TAGECL(Component):
 
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s._chkpt.alloc(
+            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -328,27 +335,7 @@ class TAGECL(Component):
 
         return CPredLookupResp(
             cPred_lookup_taken=taken,
-            cPred_lookup_hist_idx=chkpt_idx,
-        )
-
-    def _placeholder_req_method(s, req):
-        """Combinational placeholder: allocate checkpoint without state change."""
-        # Note: cPred_placeholder_pc and cPred_placeholder_uncond unused by TAGE
-        if not req.cPred_placeholder_valid:
-            return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
-
-        tid = req.cPred_placeholder_tid
-        chkpt_idx = s._chkpt.alloc(
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": s.ghr[tid],
-                "path_hist": s.path_hist[tid],
-            },
-        )
-
-        return CPredPlaceholderResp(
-            cPred_placeholder_hist_idx=chkpt_idx,
+            cPred_lookup_bb_idx=chkpt_idx,
         )
 
     # ------------------------------------------------------------------
@@ -357,7 +344,7 @@ class TAGECL(Component):
 
     def _update_hist_req_method(s, req):
         """Buffer a speculative GHR/path_hist update for @update_ff."""
-        # Note: cPred_update_hist_idx, target, uncond unused by TAGE update_hist
+        # Note: cPred_update_hist_bb_idx, target, uncond unused by TAGE update_hist
         if req.cPred_update_hist_valid:
             s._pending_updates.append(("update_hist", req))
 
@@ -407,8 +394,8 @@ class TAGECL(Component):
         """Train base table and tagged tables, consume checkpoint.
 
         When squashed=True (corrective squash):
-          1. Restore GHR and path_hist from checkpoint at hist_idx
-          2. Release the checkpoint (tail — corrective action)
+          1. Restore GHR and path_hist from checkpoint at bb_idx
+          2. Release the checkpoint (squash_to — corrective action)
           3. If speculative_hist_update: replay correct direction into GHR and path_hist
           4. DO NOT update counter tables (base or tagged)
 
@@ -420,17 +407,17 @@ class TAGECL(Component):
         tid = req.cPred_train_tid
         pc = req.cPred_train_pc
         taken = req.cPred_train_taken
-        hist_idx = req.cPred_train_hist_idx
+        bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR and path_hist from checkpoint
-            if hist_idx < s._chkpt.depth:
-                entry = s._chkpt.read(hist_idx)
+            if bb_idx >= 0 and bb_idx < s._chkpt.depth:
+                entry = s._chkpt.get_by_index(bb_idx)
                 if entry["valid"]:
                     s.ghr[tid] = entry["ghr"]
                     s.path_hist[tid] = entry["path_hist"]
-                # Step 2: Release checkpoint (tail — like squash)
-                s._chkpt.release_tail()
+                # Step 2: Release checkpoint (squash_to — like squash)
+                s._chkpt.squash_to(tid, bb_idx)
             # Step 3: If speculative_hist_update, replay correct direction
             if s.speculative_hist_update:
                 s.ghr[tid] = (
@@ -471,18 +458,34 @@ class TAGECL(Component):
                         entry["useful"] = max(entry["useful"] - 1, 0)
 
             # Release checkpoint from head
-            if hist_idx < s._chkpt.depth:
-                s._chkpt.release_head()
+            s._chkpt.release_head(tid)
 
     def _do_squash(s, req):
         """Restore GHR and path_hist from checkpoint and release it."""
         tid = req.cPred_squash_tid
-        hist_idx = req.cPred_squash_hist_idx
+        bb_idx = req.cPred_squash_bb_idx
 
         # Read checkpoint and restore GHR and path_hist
-        if hist_idx < s._chkpt.depth:
-            entry = s._chkpt.read(hist_idx)
+        if bb_idx >= 0 and bb_idx < s._chkpt.depth:
+            entry = s._chkpt.get_by_index(bb_idx)
             if entry["valid"]:
                 s.ghr[tid] = entry["ghr"]
                 s.path_hist[tid] = entry["path_hist"]
-            s._chkpt.release_tail()
+            s._chkpt.squash_to(tid, bb_idx)
+
+    def _do_squash_to(s, tid, bb_idx):
+        """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
+
+        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        O(1) for prediction restart — read checkpoint, restore GHR and
+        path_hist, update tail pointer.
+        """
+        if bb_idx < 0 or bb_idx >= s._chkpt.depth:
+            return
+        # Read checkpoint and restore GHR and path_hist
+        entry = s._chkpt.get_by_index(bb_idx)
+        if entry["valid"]:
+            s.ghr[tid] = entry["ghr"]
+            s.path_hist[tid] = entry["path_hist"]
+        # Invalidate all entries from bb_idx to tail
+        s._chkpt.squash_to(tid, bb_idx)

@@ -45,7 +45,7 @@ class TestFTQInsert:
         ftq = make_ftq()
         req = make_ftq_insert_req(
             ftq_entry_valid=True,
-            ftq_seqnum=1,
+            ftq_bb_idx=1,
             ftq_tid=0,
             ftq_start_pc=0x1000,
             ftq_end_pc=0x1010,
@@ -63,7 +63,7 @@ class TestFTQInsert:
         for i in range(4):
             req = make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=i + 1,
+                ftq_bb_idx=i + 1,
                 ftq_tid=0,
                 ftq_start_pc=0x1000 + i * 0x20,
             )
@@ -77,13 +77,13 @@ class TestFTQInsert:
         """Insert when FTQ is full is rejected by @update_ff."""
         ftq = make_ftq(ftq_entries=2)
         for i in range(2):
-            req = make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=i + 1)
+            req = make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=i + 1)
             ftq.insert(0, req)
             tick_ftq(ftq)
         assert ftq.is_full() is True
 
         # Insert returns True (buffers), but @update_ff rejects it
-        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=3)
+        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=3)
         result = ftq.insert(0, req)
         assert result is True
         tick_ftq(ftq)
@@ -97,7 +97,7 @@ class TestFTQSquash:
     def test_ftq_squash_clears_entries(self):
         """Squash clears all entries and sets Valid status."""
         ftq = make_ftq()
-        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1)
+        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1)
         ftq.insert(0, req)
         tick_ftq(ftq)
         assert ftq.get_count() == 1
@@ -143,7 +143,7 @@ class TestFTQInvalidate:
     def test_ftq_invalidate(self):
         """Invalidate sets Invalid status, preventing Fetch consumption."""
         ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1))
+        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1))
         tick_ftq(ftq)
         ftq.invalidate(0)
         tick_ftq(ftq)
@@ -157,7 +157,7 @@ class TestFTQResetState:
     def test_ftq_reset_state(self):
         """ResetState clears entries, unlocks, and sets Valid."""
         ftq = make_ftq()
-        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1)
+        req = make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1)
         ftq.insert(0, req)
         tick_ftq(ftq)
         ftq.lock(0)
@@ -180,11 +180,11 @@ class TestFTQStatus:
         ftq = make_ftq(ftq_entries=2)
         assert ftq.is_full() is False
 
-        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1))
+        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1))
         tick_ftq(ftq)
         assert ftq.is_full() is False
 
-        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=2))
+        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=2))
         tick_ftq(ftq)
         assert ftq.is_full() is True
 
@@ -193,7 +193,7 @@ class TestFTQStatus:
         ftq = make_ftq()
         assert ftq.is_ready(0) is True
 
-        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1))
+        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1))
         tick_ftq(ftq)
         ftq.invalidate(0)
         tick_ftq(ftq)
@@ -212,7 +212,7 @@ class TestFTQPopHead:
         ftq = make_ftq()
         req = make_ftq_insert_req(
             ftq_entry_valid=True,
-            ftq_seqnum=42,
+            ftq_bb_idx=42,
             ftq_start_pc=0x1000,
             ftq_end_pc=0x1010,
         )
@@ -220,10 +220,8 @@ class TestFTQPopHead:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         resp = ftq.pop_head(PopHeadReq(tid=0))
         assert resp.success is True
@@ -242,23 +240,21 @@ class TestFTQPopHead:
         ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_start_pc=0x1000
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_start_pc=0x1000
             ),
         )
         tick_ftq(ftq)
         ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=2, ftq_start_pc=0x2000
+                ftq_entry_valid=True, ftq_bb_idx=2, ftq_start_pc=0x2000
             ),
         )
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pops succeed
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         resp1 = ftq.pop_head(PopHeadReq(tid=0))
         assert resp1.success is True
@@ -281,7 +277,7 @@ class TestFTQReadHead:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=10,
+                ftq_bb_idx=10,
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
             ),
@@ -301,40 +297,6 @@ class TestFTQReadHead:
         assert resp.head_entry is None
 
 
-class TestFTQBackwardIteration:
-    """FTQ backward iteration for squashBpuHistories."""
-
-    def test_for_all_backward(self):
-        """Iterate entries from tail to head (youngest to oldest)."""
-        ftq = make_ftq(ftq_entries=4)
-        for i in range(3):
-            ftq.insert(
-                0,
-                make_ftq_insert_req(
-                    ftq_entry_valid=True,
-                    ftq_seqnum=i + 1,
-                    ftq_bpred_hist=(i + 1) * 10,
-                ),
-            )
-            tick_ftq(ftq)
-
-        seqnums = []
-
-        def collect(entry):
-            seqnums.append(entry.seqnum)
-
-        ftq.for_all_backward(0, collect)
-        # Should be in reverse insertion order: 3, 2, 1
-        assert seqnums == [3, 2, 1]
-
-    def test_for_all_backward_empty(self):
-        """Backward iteration on empty FTQ does nothing."""
-        ftq = make_ftq()
-        called = []
-        ftq.for_all_backward(0, lambda e: called.append(e))
-        assert len(called) == 0
-
-
 class TestFTQSMT:
     """SMT-correctness tests: per-thread isolation in a shared FTQ.
 
@@ -349,7 +311,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
             ),
@@ -359,7 +321,7 @@ class TestFTQSMT:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=2,
+                ftq_bb_idx=2,
                 ftq_tid=1,
                 ftq_start_pc=0x2000,
             ),
@@ -369,7 +331,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=3,
+                ftq_bb_idx=3,
                 ftq_tid=0,
                 ftq_start_pc=0x3000,
             ),
@@ -379,7 +341,7 @@ class TestFTQSMT:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=4,
+                ftq_bb_idx=4,
                 ftq_tid=1,
                 ftq_start_pc=0x4000,
             ),
@@ -395,8 +357,8 @@ class TestFTQSMT:
         assert ftq.is_empty(1) is False
         tid1_entries = ftq.get_all_entries(1)
         assert len(tid1_entries) == 2
-        assert tid1_entries[0].seqnum == 2
-        assert tid1_entries[1].seqnum == 4
+        assert tid1_entries[0]["bb_idx"] == 2
+        assert tid1_entries[1]["bb_idx"] == 4
 
     def test_pop_head_returns_correct_thread_entry(self):
         """pop_head for tid must return the first entry matching that tid."""
@@ -406,7 +368,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=10,
+                ftq_bb_idx=10,
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
             ),
@@ -416,7 +378,7 @@ class TestFTQSMT:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=20,
+                ftq_bb_idx=20,
                 ftq_tid=1,
                 ftq_start_pc=0x2000,
             ),
@@ -426,7 +388,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=11,
+                ftq_bb_idx=11,
                 ftq_tid=0,
                 ftq_start_pc=0x1100,
             ),
@@ -434,10 +396,8 @@ class TestFTQSMT:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid for tid=0 so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Pop tid=0 should remove seqnum=10 (first tid=0 entry)
         resp = ftq.pop_head(PopHeadReq(tid=0))
@@ -462,7 +422,7 @@ class TestFTQSMT:
         # Insert only for tid=1
         ftq.insert(
             1,
-            make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1, ftq_tid=1),
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1, ftq_tid=1),
         )
         tick_ftq(ftq)
 
@@ -476,12 +436,12 @@ class TestFTQSMT:
         # Fill buffer entirely with tid=0 entries
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1, ftq_tid=0),
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1, ftq_tid=0),
         )
         tick_ftq(ftq)
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=2, ftq_tid=0),
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=2, ftq_tid=0),
         )
         tick_ftq(ftq)
 
@@ -491,7 +451,10 @@ class TestFTQSMT:
     def test_insert_rejected_when_invalid(self):
         """Insert should be rejected when FTQ status is INVALID for that tid."""
         ftq = make_ftq(ftq_entries=8, max_threads=2)
-        ftq.insert(0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1, ftq_tid=0))
+        ftq.insert(
+            0,
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1, ftq_tid=0),
+        )
         tick_ftq(ftq)
         ftq.invalidate(0)
         tick_ftq(ftq)
@@ -499,7 +462,7 @@ class TestFTQSMT:
         # Insert for tid=0 should be buffered but rejected in @update_ff
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=2, ftq_tid=0),
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=2, ftq_tid=0),
         )
         tick_ftq(ftq)
         # tid=0 count should not have increased
@@ -508,7 +471,7 @@ class TestFTQSMT:
         # tid=1 should still accept inserts
         ftq.insert(
             1,
-            make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=3, ftq_tid=1),
+            make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=3, ftq_tid=1),
         )
         tick_ftq(ftq)
         assert ftq.size(1) == 1
@@ -520,7 +483,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
             ),
@@ -530,7 +493,7 @@ class TestFTQSMT:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=2,
+                ftq_bb_idx=2,
                 ftq_tid=1,
                 ftq_start_pc=0x2000,
             ),
@@ -540,7 +503,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=3,
+                ftq_bb_idx=3,
                 ftq_tid=0,
                 ftq_start_pc=0x3000,
             ),
@@ -558,7 +521,7 @@ class TestFTQSMT:
         assert ftq.is_empty(1) is False
         tid1_entries = ftq.get_all_entries(1)
         assert len(tid1_entries) == 1
-        assert tid1_entries[0].seqnum == 2
+        assert tid1_entries[0]["bb_idx"] == 2
 
     def test_read_head_returns_correct_thread_entry(self):
         """read_head(tid) should return the first entry matching that tid."""
@@ -567,7 +530,7 @@ class TestFTQSMT:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=20,
+                ftq_bb_idx=20,
                 ftq_tid=1,
                 ftq_start_pc=0x2000,
             ),
@@ -577,7 +540,7 @@ class TestFTQSMT:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=10,
+                ftq_bb_idx=10,
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
             ),

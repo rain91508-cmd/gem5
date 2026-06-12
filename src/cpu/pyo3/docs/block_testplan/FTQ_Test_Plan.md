@@ -19,7 +19,7 @@ This test plan covers all functionality defined in the FTQ Block Spec, organized
 | Interface style | CL interfaces with dataclasses | Section 3.1-3.6 |
 | SRAM banking | Shared buffer with tid filtering | Section 7.1 (deviation) |
 | popHead failure | Full failure semantics with fail_reason | Section 2.3.2 |
-| Backward iteration | Synchronous for_all_backward() | Section 3.5.1 (deviation) |
+| Backward iteration | Synchronous iter_backward() returns list | Section 3.5.1 (deviation) |
 | invalidate() | Only if non-empty | Section 2.5 |
 | CL decorators | @update_once reads, @update_ff writes | Section 9.7 |
 | ftq_head_reg | With 1-cycle bubble after popHead() | Section 2.7 |
@@ -149,11 +149,11 @@ This test plan covers all functionality defined in the FTQ Block Spec, organized
 
 | Test ID | Test Name | Description | Spec Ref |
 |---------|-----------|-------------|----------|
-| T10.1 | test_for_all_backward_order | Iterates entries from tail to head (youngest to oldest) | Section 2.11 |
-| T10.2 | test_for_all_backward_empty | Backward iteration on empty FTQ does nothing | Section 2.11 |
-| T10.3 | test_for_all_backward_single | Backward iteration with single entry | Section 2.11 |
-| T10.4 | test_for_all_backward_clears_bpu_history | Iteration callback can clear bpu_history_valid flags | Section 2.11 |
-| T10.5 | test_for_all_backward_correct_thread | Only iterates entries for the specified thread | Section 2.11 |
+| T10.1 | test_iter_backward_order | Iterates entries from tail to head (youngest to oldest) | Section 2.11 |
+| T10.2 | test_iter_backward_empty | Backward iteration on empty FTQ returns empty list | Section 2.11 |
+| T10.3 | test_iter_backward_single | Backward iteration with single entry | Section 2.11 |
+| T10.4 | test_iter_backward_clears_bpu_history | Iteration caller can clear bpu_history_valid flags | Section 2.11 |
+| T10.5 | test_iter_backward_correct_thread | Only returns entries for the specified thread | Section 2.11 |
 
 ### Group 11: Control Signal Arbitration (Spec Section 4.2.1)
 

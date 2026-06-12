@@ -264,38 +264,6 @@ class StorageManager:
         return self.depth - sum(self.count)
 
     # ------------------------------------------------------------------
-    # Iteration
-    # ------------------------------------------------------------------
-
-    def for_each(self, tid, func):
-        """Iterate entries from head to tail for thread tid.
-
-        RTL conversion: will inline per-caller.
-        """
-        curr = self.head[tid]
-        for _ in range(self.depth):
-            if curr == self.INVALID:
-                break
-            func(curr, self.data[curr])
-            curr = self.next_ptr[curr]
-
-    def for_each_backward(self, tid, func):
-        """Iterate entries from tail to head for thread tid.
-
-        RTL conversion: will inline per-caller.
-        Since singly-linked, collects in forward order then reverses.
-        """
-        entries = []
-        curr = self.head[tid]
-        for _ in range(self.depth):
-            if curr == self.INVALID:
-                break
-            entries.append((curr, self.data[curr]))
-            curr = self.next_ptr[curr]
-        for idx, data in reversed(entries):
-            func(idx, data)
-
-    # ------------------------------------------------------------------
     # Insert after (for placeholder entries during updatePreDecode)
     # ------------------------------------------------------------------
 

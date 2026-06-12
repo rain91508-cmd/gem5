@@ -45,7 +45,6 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .cond_pred_base_cl import _CheckpointSRAM
 from .interfaces.bpu_ipred_ifc import (
     IPredCommitReq,
     IPredCorrectReq,
@@ -54,6 +53,7 @@ from .interfaces.bpu_ipred_ifc import (
     IPredSpecUpdateReq,
     IPredSquashReq,
 )
+from .storage_manager_cl import StorageManager
 
 
 def _ckpt_entry():
@@ -141,8 +141,9 @@ class SimpleIndirectPredictorCL(Component):
         s.path_hist = [0] * num_threads
 
         # Checkpoint SRAM
-        s._ckpt_sram = _CheckpointSRAM(
+        s._ckpt_sram = StorageManager(
             depth=hist_depth,
+            num_threads=num_threads,
             entry_factory=_ckpt_entry,
         )
 
@@ -249,7 +250,7 @@ class SimpleIndirectPredictorCL(Component):
             return IPredLookupResp(
                 iPred_lookup_hit=False,
                 iPred_lookup_target=0,
-                iPred_lookup_hist_idx=0,
+                iPred_lookup_bb_idx=0,
             )
 
         tid = req.iPred_lookup_tid
@@ -268,6 +269,7 @@ class SimpleIndirectPredictorCL(Component):
 
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s._ckpt_sram.alloc(
+            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -279,7 +281,7 @@ class SimpleIndirectPredictorCL(Component):
         return IPredLookupResp(
             iPred_lookup_hit=hit,
             iPred_lookup_target=target,
-            iPred_lookup_hist_idx=chkpt_idx,
+            iPred_lookup_bb_idx=chkpt_idx,
         )
 
     # ------------------------------------------------------------------
@@ -356,15 +358,15 @@ class SimpleIndirectPredictorCL(Component):
            (post-restore, post-update) GHR and path_hist
         """
         tid = req.iPred_correct_tid
-        hist_idx = req.iPred_correct_hist_idx
+        hist_idx = req.iPred_correct_bb_idx
 
         # Step 1: Read checkpoint
-        ckpt = s._ckpt_sram.read(hist_idx)
+        ckpt = s._ckpt_sram.get_by_index(hist_idx)
         ckpt_ghr = ckpt["ghr"]
         ckpt_path_hist = ckpt["path_hist"]
 
-        # Step 2: Release checkpoint
-        s._ckpt_sram.release_tail()
+        # Step 2: Release checkpoint (keep entry, free younger ones)
+        s._ckpt_sram.squash_to(tid, hist_idx)
 
         # Step 3: Compute final GHR and path_hist from checkpoint values
         # (avoids multi-phase dependency: compute from ckpt values, not intermediate writes)
@@ -392,20 +394,39 @@ class SimpleIndirectPredictorCL(Component):
     def _do_squash(s, req):
         """Squash: restore GHR + path_hist from checkpoint, release checkpoint."""
         tid = req.iPred_squash_tid
-        hist_idx = req.iPred_squash_hist_idx
+        hist_idx = req.iPred_squash_bb_idx
 
         # Read checkpoint and restore
-        ckpt = s._ckpt_sram.read(hist_idx)
+        ckpt = s._ckpt_sram.get_by_index(hist_idx)
         if ckpt["valid"]:
             s.ghr[tid] = ckpt["ghr"]
             s.path_hist[tid] = ckpt["path_hist"]
 
-        # Release checkpoint
-        s._ckpt_sram.release_tail()
+        # Release checkpoint (keep entry, free younger ones)
+        s._ckpt_sram.squash_to(tid, hist_idx)
+
+    def _do_squash_to(s, hist_idx):
+        """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from hist_idx to tail.
+
+        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        O(1) for prediction restart — read checkpoint, restore GHR and
+        path_hist, update tail pointer.
+        """
+        if hist_idx < 0 or hist_idx >= s._ckpt_sram.depth:
+            return
+        # Read checkpoint and restore GHR + path_hist
+        ckpt = s._ckpt_sram.get_by_index(hist_idx)
+        if ckpt["valid"]:
+            tid = ckpt["tid"]
+            s.ghr[tid] = ckpt["ghr"]
+            s.path_hist[tid] = ckpt["path_hist"]
+        # Invalidate all entries from hist_idx to tail
+        s._ckpt_sram.squash_to(tid, hist_idx)
 
     def _do_commit(s, req):
         """Commit: release checkpoint (no state restoration needed)."""
-        s._ckpt_sram.release_head()
+        tid = req.iPred_commit_tid
+        s._ckpt_sram.release_head(tid)
 
     # ------------------------------------------------------------------
     # Target cache installation

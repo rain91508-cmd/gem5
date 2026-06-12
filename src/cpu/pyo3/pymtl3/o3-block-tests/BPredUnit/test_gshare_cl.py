@@ -11,8 +11,6 @@ from o3.gshare_cl import GshareCL
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
@@ -75,9 +73,9 @@ class TestGshareLookup:
         )
         resp = g.lookup_req(req)
         # A checkpoint should have been allocated
-        assert g._chkpt.count == 1
+        assert g._chkpt.count[0] == 1
         # The checkpoint should store the current GHR (0)
-        entry = g._chkpt.read(resp.cPred_lookup_hist_idx)
+        entry = g._chkpt.get_by_index(resp.cPred_lookup_bb_idx)
         assert entry["ghr"] == 0
 
     def test_lookup_invalid_returns_default(self):
@@ -90,7 +88,7 @@ class TestGshareLookup:
         )
         resp = g.lookup_req(req)
         assert resp.cPred_lookup_taken is False
-        assert resp.cPred_lookup_hist_idx == -1
+        assert resp.cPred_lookup_bb_idx == -1
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +185,7 @@ class TestGshareTrain:
         assert g.counters[idx] == 1
 
     def test_train_consumes_checkpoint(self):
-        """Training consumes (releases) the checkpoint at hist_idx."""
+        """Training consumes (releases) the checkpoint at bb_idx."""
         g = make_gshare()
         # First do a lookup to allocate a checkpoint
         lookup_req = CPredLookupReq(
@@ -196,21 +194,21 @@ class TestGshareTrain:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
-        assert g._chkpt.count == 1
+        bb_idx = resp.cPred_lookup_bb_idx
+        assert g._chkpt.count[0] == 1
 
-        # Now train with that hist_idx
+        # Now train with that bb_idx
         train_req = CPredTrainReq(
             cPred_train_valid=True,
             cPred_train_pc=0x100,
             cPred_train_tid=0,
             cPred_train_taken=True,
-            cPred_train_hist_idx=hist_idx,
+            cPred_train_bb_idx=bb_idx,
         )
         g.train_req(train_req)
         g.apply_update_ff()
         # Checkpoint should be consumed (released from head)
-        assert g._chkpt.count == 0
+        assert g._chkpt.count[0] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +220,7 @@ class TestGshareSquash:
     """Spec Section 3.8.2: squash_req — restore GHR from checkpoint + release."""
 
     def test_squash_restores_ghr(self):
-        """Squash restores GHR from the checkpoint at hist_idx."""
+        """Squash restores GHR from the checkpoint at bb_idx."""
         g = make_gshare(ghr_width=4)
         # Do a lookup to save GHR=0 in checkpoint
         lookup_req = CPredLookupReq(
@@ -231,7 +229,7 @@ class TestGshareSquash:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
+        bb_idx = resp.cPred_lookup_bb_idx
 
         # Mutate GHR speculatively
         g.ghr[0] = 0b1111
@@ -240,14 +238,14 @@ class TestGshareSquash:
         squash_req = CPredSquashReq(
             cPred_squash_valid=True,
             cPred_squash_tid=0,
-            cPred_squash_hist_idx=hist_idx,
+            cPred_squash_bb_idx=bb_idx,
         )
         g.squash_req(squash_req)
         g.apply_update_ff()
         assert g.ghr[0] == 0
 
     def test_squash_releases_checkpoint(self):
-        """Squash releases the checkpoint entry."""
+        """Squash keeps the anchor entry; younger entries are released."""
         g = make_gshare()
         lookup_req = CPredLookupReq(
             cPred_lookup_req_valid=True,
@@ -255,43 +253,18 @@ class TestGshareSquash:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
-        assert g._chkpt.count == 1
+        bb_idx = resp.cPred_lookup_bb_idx
+        assert g._chkpt.count[0] == 1
 
         squash_req = CPredSquashReq(
             cPred_squash_valid=True,
             cPred_squash_tid=0,
-            cPred_squash_hist_idx=hist_idx,
+            cPred_squash_bb_idx=bb_idx,
         )
         g.squash_req(squash_req)
         g.apply_update_ff()
-        assert g._chkpt.count == 0
-
-
-# ---------------------------------------------------------------------------
-# TestGsharePlaceholder
-# ---------------------------------------------------------------------------
-
-
-class TestGsharePlaceholder:
-    """Spec Section 3.8.2: placeholder_req — allocate checkpoint without state change."""
-
-    def test_placeholder_allocates_without_state_change(self):
-        """Placeholder allocates a checkpoint but does not change GHR or counters."""
-        g = make_gshare(ghr_width=4)
-        g.ghr[0] = 0b1010
-        req = CPredPlaceholderReq(
-            cPred_placeholder_valid=True,
-            cPred_placeholder_pc=0x200,
-            cPred_placeholder_tid=0,
-        )
-        resp = g.placeholder_req(req)
-        # Checkpoint allocated
-        assert g._chkpt.count == 1
-        # GHR unchanged
-        assert g.ghr[0] == 0b1010
-        # Counters unchanged
-        assert all(c == 0 for c in g.counters)
+        # Anchor entry is kept by squash_to; it will be released during commit
+        assert g._chkpt.count[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +286,7 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR to 0xFF
         gshare.ghr[0] = 0xFF
         # Train with squashed=True (corrective squash)
@@ -323,7 +296,7 @@ class TestGshareTrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -343,7 +316,7 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         gshare.ghr[0] = 0xFF
         gshare.train_req(
             CPredTrainReq(
@@ -351,7 +324,7 @@ class TestGshareTrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=False,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -371,7 +344,7 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         # Record counter value before squashed train
         counter_idx = gshare._compute_index(0x100, 0)
         counter_before = gshare.counters[counter_idx]
@@ -382,7 +355,7 @@ class TestGshareTrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -392,7 +365,7 @@ class TestGshareTrainSquashed:
         assert gshare.counters[counter_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
-        """Train with squashed=True releases the checkpoint."""
+        """Train with squashed=True keeps the anchor checkpoint (squash_to semantics)."""
         gshare = make_gshare(ghr_width=8)
         resp = gshare.lookup_req(
             CPredLookupReq(
@@ -401,18 +374,19 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
-        assert gshare._chkpt.count == 1
+        idx = resp.cPred_lookup_bb_idx
+        assert gshare._chkpt.count[0] == 1
         gshare.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
         )
         gshare.apply_update_ff()
-        assert gshare._chkpt.count == 0
+        # squash_to keeps the anchor; it will be released during commit
+        assert gshare._chkpt.count[0] == 1

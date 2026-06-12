@@ -443,7 +443,7 @@ module FTQRTL__d35972642def5a44
     //     # unlock is no-op per spec Section 2.6.2
     //     # Lock resolves through popHead failure path
     //
-    //     # --- Phase 5: BPU squash (for_all_backward inlined) ---
+    //     # --- Phase 5: BPU squash (iter_backward inlined) ---
     //     if s.bpu_squash_val:
     //         _bpu_tid = _ctrl_tid
     //         for i in range(ftq_entries):

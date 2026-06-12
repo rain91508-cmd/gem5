@@ -41,9 +41,9 @@ class _Component:
         for name in dir(self):
             attr = getattr(self, name, None)
             if callable(attr):
-                if hasattr(attr, '_is_update_once'):
+                if hasattr(attr, "_is_update_once"):
                     self._update_once_blocks.append(attr)
-                elif hasattr(attr, '_is_update_ff'):
+                elif hasattr(attr, "_is_update_ff"):
                     self._update_ff_blocks.append(attr)
 
     def construct(s, **kwargs):
@@ -57,16 +57,22 @@ class _Component:
         """
         self.reset = True
         # Run @update_once blocks (init next-state from reg)
-        if hasattr(self, 'up_init_next_state') and callable(self.up_init_next_state):
+        if hasattr(self, "up_init_next_state") and callable(
+            self.up_init_next_state
+        ):
             self.up_init_next_state()
         # Run @update_once tick processing
-        if hasattr(self, 'up_tick') and callable(self.up_tick):
+        if hasattr(self, "up_tick") and callable(self.up_tick):
             self.up_tick()
         # Run @update_ff on sub-components (FTQ processes buffered ops)
-        if hasattr(self, 'ftq') and hasattr(self.ftq, 'up_ftq') and callable(self.ftq.up_ftq):
+        if (
+            hasattr(self, "ftq")
+            and hasattr(self.ftq, "up_ftq")
+            and callable(self.ftq.up_ftq)
+        ):
             self.ftq.up_ftq()
         # Run @update_ff (sees reset=True, clears all state)
-        if hasattr(self, 'up_bac') and callable(self.up_bac):
+        if hasattr(self, "up_bac") and callable(self.up_bac):
             self.up_bac()
         self.reset = False
 
@@ -84,13 +90,17 @@ class _Component:
         would overwrite those writes.
         """
         # Run @update_ff on sub-components first (FTQ processes buffered ops)
-        if hasattr(self, 'ftq') and hasattr(self.ftq, 'up_ftq') and callable(self.ftq.up_ftq):
+        if (
+            hasattr(self, "ftq")
+            and hasattr(self.ftq, "up_ftq")
+            and callable(self.ftq.up_ftq)
+        ):
             self.ftq.up_ftq()
         # Run @update_once blocks (NOT up_init_next_state)
-        if hasattr(self, 'up_tick') and callable(self.up_tick):
+        if hasattr(self, "up_tick") and callable(self.up_tick):
             self.up_tick()
         # Run @update_ff blocks
-        if hasattr(self, 'up_bac') and callable(self.up_bac):
+        if hasattr(self, "up_bac") and callable(self.up_bac):
             self.up_bac()
 
 
@@ -229,17 +239,8 @@ def make_tick_req(**kwargs):
 
 
 def make_ftq_insert_req(**kwargs):
-    """Create a FTQInsertReq with default values.
-
-    If ftq_bpu_history_valid is not explicitly provided, it is inferred
-    from ftq_bpred_hist (True when bpred_hist != 0).
-    """
+    """Create a FTQInsertReq with default values."""
     from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
-
-    # Auto-infer ftq_bpu_history_valid from ftq_bpred_hist if not set
-    if "ftq_bpu_history_valid" not in kwargs:
-        bpred_hist = kwargs.get("ftq_bpred_hist", 0)
-        kwargs["ftq_bpu_history_valid"] = bpred_hist != 0
 
     return FTQInsertReq(**kwargs)
 
@@ -275,4 +276,3 @@ def make_update_req(**kwargs):
     from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 
     return BPUUpdateReq(**kwargs)
-

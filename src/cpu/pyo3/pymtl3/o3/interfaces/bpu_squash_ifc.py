@@ -17,7 +17,6 @@ from typing import (
 from ..params import O3Params as P
 from .types import (
     _u8,
-    _u48,
     _u64,
 )
 
@@ -28,7 +27,7 @@ class BPUSquashReq:
 
     bpu_squash_valid: bool = False  # squash valid
     bpu_squash_type: int = 0  # 0=simple, 1=corrective (1 bit)
-    bpu_squash_seqnum: int = 0  # sequence number to squash, SeqNumWidth=48
+    bpu_squash_bb_idx: int = 0  # basic block index, BasicBlockIdxWidth=8
     bpu_squash_tid: int = 0  # thread ID
     bpu_squash_target: int = (
         0  # target address, AddrWidth=64 (valid only when type=1)
@@ -39,7 +38,7 @@ class BPUSquashReq:
         return {
             "bpu_squash_valid": bool(self.bpu_squash_valid),
             "bpu_squash_type": self.bpu_squash_type & 0x1,
-            "bpu_squash_seqnum": _u48(self.bpu_squash_seqnum),
+            "bpu_squash_bb_idx": _u8(self.bpu_squash_bb_idx),
             "bpu_squash_tid": self.bpu_squash_tid,
             "bpu_squash_target": _u64(self.bpu_squash_target),
             "bpu_squash_taken": bool(self.bpu_squash_taken),
@@ -50,7 +49,7 @@ class BPUSquashReq:
         return cls(
             bpu_squash_valid=d.get("bpu_squash_valid", False),
             bpu_squash_type=d.get("bpu_squash_type", 0),
-            bpu_squash_seqnum=d.get("bpu_squash_seqnum", 0),
+            bpu_squash_bb_idx=d.get("bpu_squash_bb_idx", 0),
             bpu_squash_tid=d.get("bpu_squash_tid", 0),
             bpu_squash_target=d.get("bpu_squash_target", 0),
             bpu_squash_taken=d.get("bpu_squash_taken", False),
@@ -58,28 +57,35 @@ class BPUSquashReq:
 
 
 @dataclass
-class BPUSquashHistoryReq:
-    """BPU squash_history request (Section 3.4.5).
+class BPUSquashToReq:
+    """BPU bulk squash_to request (Frontend Spec Section 3.5.2).
 
-    Reverts a single BPU history entry identified by anchor index.
-    Used by BAC's squashBpuHistories() to rollback speculative history.
+    Replaces per-entry squashHistory() with O(1) bulk squash.
+    The anchor is a hist_ptr (index into BPredUnit's history buffer).
+    BPredUnit looks up the history entry at anchor to find the
+    sub-predictor checkpoint indices, then calls squash_to on
+    each sub-predictor's checkpoint SRAM.
+
+    Spec reference: Frontend_Block_Spec.md Section 3.5.2, BPredUnit
+    Block Spec Section 2.6 (squashHistory eliminated), Section 2.7
+    (squashBpuHistories eliminated).
     """
 
-    squash_history_valid: bool = False  # squash history valid
-    squash_history_anchor: int = 0  # history anchor index, HistPtrWidth=8
-    squash_history_tid: int = 0  # thread ID, ThreadIdWidth
+    squash_to_valid: bool = False  # squash_to valid
+    squash_to_tid: int = 0  # thread ID, ThreadIdWidth
+    squash_to_bb_idx: int = -1  # bb_idx anchor index, HistPtrWidth=8
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "squash_history_valid": bool(self.squash_history_valid),
-            "squash_history_anchor": self.squash_history_anchor & 0xFF,
-            "squash_history_tid": self.squash_history_tid,
+            "squash_to_valid": bool(self.squash_to_valid),
+            "squash_to_tid": self.squash_to_tid,
+            "squash_to_bb_idx": self.squash_to_bb_idx & 0xFF,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BPUSquashHistoryReq":
+    def from_dict(cls, d: Dict[str, Any]) -> "BPUSquashToReq":
         return cls(
-            squash_history_valid=d.get("squash_history_valid", False),
-            squash_history_anchor=d.get("squash_history_anchor", 0),
-            squash_history_tid=d.get("squash_history_tid", 0),
+            squash_to_valid=d.get("squash_to_valid", False),
+            squash_to_tid=d.get("squash_to_tid", 0),
+            squash_to_bb_idx=d.get("squash_to_bb_idx", -1),
         )

@@ -16,7 +16,7 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
-    _u48,
+    _u8,
     _u64,
 )
 
@@ -37,8 +37,8 @@ class UpdatePCReq:
     updatepc_inst_is_last_microop: bool = (
         False  # Microop is the last in its macroop
     )
-    updatepc_inst_seqnum: int = (
-        0  # Instruction sequence number, SeqNumWidth=48
+    updatepc_inst_bb_idx: int = (
+        0  # Basic block index, BasicBlockIdxWidth=8
     )
     updatepc_inst_branch_type: int = (
         0  # Branch type from pre-decode, BranchTypeWidth=3
@@ -60,7 +60,7 @@ class UpdatePCReq:
             "updatepc_inst_is_last_microop": bool(
                 self.updatepc_inst_is_last_microop
             ),
-            "updatepc_inst_seqnum": _u48(self.updatepc_inst_seqnum),
+            "updatepc_inst_bb_idx": _u8(self.updatepc_inst_bb_idx),
             "updatepc_inst_branch_type": self.updatepc_inst_branch_type & 0x7,
             "updatepc_inst_size": self.updatepc_inst_size,
             "updatepc_fetch_pc": _u64(self.updatepc_fetch_pc),
@@ -81,7 +81,7 @@ class UpdatePCReq:
             updatepc_inst_is_last_microop=d.get(
                 "updatepc_inst_is_last_microop", False
             ),
-            updatepc_inst_seqnum=d.get("updatepc_inst_seqnum", 0),
+            updatepc_inst_bb_idx=d.get("updatepc_inst_bb_idx", 0),
             updatepc_inst_branch_type=d.get("updatepc_inst_branch_type", 0),
             updatepc_inst_size=d.get("updatepc_inst_size", 4),
             updatepc_fetch_pc=d.get("updatepc_fetch_pc", 0),

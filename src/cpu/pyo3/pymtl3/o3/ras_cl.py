@@ -4,6 +4,9 @@ Spec reference: BPredUnit Block Spec Section 3.8.4
 
 Circular stack tracking call/return pairs with checkpoint-based
 speculative update and rollback support.
+
+Checkpoint storage uses StorageManager (storage_manager_cl.py) for
+unified linked-list SRAM management.
 """
 
 import os
@@ -15,7 +18,6 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .cond_pred_base_cl import _CheckpointSRAM
 from .interfaces.bpu_ras_ifc import (
     RASCommitReq,
     RASPopReq,
@@ -24,6 +26,7 @@ from .interfaces.bpu_ras_ifc import (
     RASPushResp,
     RASSquashReq,
 )
+from .storage_manager_cl import StorageManager
 
 
 def _ckpt_entry():
@@ -66,9 +69,10 @@ class RASCL(Component):
         s.tos = [0] * num_threads
         s.used = [0] * num_threads
 
-        # Checkpoint SRAM
-        s.ckpt_sram = _CheckpointSRAM(
+        # Checkpoint SRAM (unified StorageManager)
+        s.ckpt_sram = StorageManager(
             depth=hist_depth,
+            num_threads=num_threads,
             entry_factory=_ckpt_entry,
         )
 
@@ -106,7 +110,7 @@ class RASCL(Component):
         ckpt_data["poped"] = False
         ckpt_data["saved_tos_addr"] = 0
 
-        hist_idx = s.ckpt_sram.alloc(ckpt_data)
+        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
 
         # Push the address
         s.stack[tid][s.tos[tid]] = addr
@@ -152,7 +156,7 @@ class RASCL(Component):
             saved_addr if s.checkpoint_with_addr else 0
         )
 
-        hist_idx = s.ckpt_sram.alloc(ckpt_data)
+        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
 
         # Pop: decrement tos, decrement used, read target
         s.tos[tid] = pop_idx
@@ -185,7 +189,7 @@ class RASCL(Component):
         hist_idx = req.ras_squash_hist_idx
         tid = req.ras_squash_tid
 
-        ckpt = s.ckpt_sram.read(hist_idx)
+        ckpt = s.ckpt_sram.get_by_index(hist_idx)
         if not ckpt["valid"]:
             return
 
@@ -199,7 +203,29 @@ class RASCL(Component):
             s.stack[tid][restore_idx] = ckpt["saved_tos_addr"]
 
         # Invalidate this checkpoint and all subsequent ones (from hist_idx to ckpt_tail)
-        s.ckpt_sram.squash_to(hist_idx)
+        s.ckpt_sram.squash_to(tid, hist_idx)
+
+    def _do_squash_to(s, hist_idx):
+        """Bulk squash: restore RAS state from checkpoint, invalidate from hist_idx to tail.
+
+        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        O(1) for prediction restart — read checkpoint, restore tos/used,
+        update tail pointer.
+        """
+        if hist_idx < 0 or hist_idx >= s.ckpt_sram.depth:
+            return
+        # Read checkpoint and restore RAS state
+        ckpt = s.ckpt_sram.get_by_index(hist_idx)
+        if ckpt["valid"]:
+            tid = ckpt["tid"]
+            s.tos[tid] = ckpt["tos"]
+            s.used[tid] = ckpt["used"]
+            # If this was a pop checkpoint with address, restore the address
+            if s.checkpoint_with_addr and ckpt["poped"]:
+                restore_idx = (s.tos[tid] - 1) % s.depth
+                s.stack[tid][restore_idx] = ckpt["saved_tos_addr"]
+            # Invalidate all entries from hist_idx to tail
+            s.ckpt_sram.squash_to(tid, hist_idx)
 
     # ------------------------------------------------------------------
     # Commit (deferred — buffers for @update_ff processing)
@@ -212,14 +238,9 @@ class RASCL(Component):
     def _process_commit(s, req):
         """Process a commit request: release checkpoint.
 
-        1. Mark checkpoint invalid, decrement ckpt_count
-        2. Advance ckpt_head if this was the oldest
+        1. Release the oldest checkpoint for this thread (release_head)
         """
-        hist_idx = req.ras_commit_hist_idx
+        tid = req.ras_commit_tid
 
-        ckpt = s.ckpt_sram.read(hist_idx)
-        if not ckpt["valid"]:
-            return
-
-        # Invalidate the checkpoint and advance head as needed
-        s.ckpt_sram.invalidate_entry(hist_idx)
+        # Release the oldest checkpoint for this thread
+        s.ckpt_sram.release_head(tid)

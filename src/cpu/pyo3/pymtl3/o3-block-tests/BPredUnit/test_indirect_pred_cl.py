@@ -62,8 +62,8 @@ class TestIPredLookup:
         assert resp.iPred_lookup_hit is False
         assert resp.iPred_lookup_target == 0
 
-    def test_lookup_returns_hist_idx(self):
-        """Lookup should allocate a checkpoint and return a valid hist_idx."""
+    def test_lookup_returns_bb_idx(self):
+        """Lookup should allocate a checkpoint and return a valid bb_idx."""
         ipred = make_ipred()
         req = IPredLookupReq(
             iPred_lookup_req_valid=True,
@@ -71,10 +71,10 @@ class TestIPredLookup:
             iPred_lookup_tid=0,
         )
         resp = ipred.lookup_req(req)
-        # hist_idx should be a valid index into the checkpoint SRAM
-        assert 0 <= resp.iPred_lookup_hist_idx < ipred._ckpt_sram.depth
+        # bb_idx should be a valid index into the checkpoint SRAM
+        assert 0 <= resp.iPred_lookup_bb_idx < ipred._ckpt_sram.depth
         # A checkpoint should have been allocated
-        assert ipred._ckpt_sram.count == 1
+        assert ipred._ckpt_sram.count[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ class TestIPredCorrect:
         )
         resp = ipred.lookup_req(lookup_req)
         assert resp.iPred_lookup_hit is False
-        hist_idx = resp.iPred_lookup_hist_idx
+        bb_idx = resp.iPred_lookup_bb_idx
 
         # Step 2: Correct with the actual target
         correct_req = IPredCorrectReq(
@@ -115,7 +115,7 @@ class TestIPredCorrect:
             iPred_correct_tid=0,
             iPred_correct_taken=True,
             iPred_correct_target=target,
-            iPred_correct_hist_idx=hist_idx,
+            iPred_correct_bb_idx=bb_idx,
         )
         ipred.correct_req(correct_req)
         ipred.apply_update_ff()
@@ -148,7 +148,7 @@ class TestIPredSquash:
             iPred_lookup_tid=0,
         )
         resp = ipred.lookup_req(lookup_req)
-        hist_idx = resp.iPred_lookup_hist_idx
+        bb_idx = resp.iPred_lookup_bb_idx
 
         # Step 2: Speculatively update GHR (taken)
         spec_req = IPredSpecUpdateReq(
@@ -157,7 +157,7 @@ class TestIPredSquash:
             iPred_spec_update_tid=0,
             iPred_spec_update_taken=True,
             iPred_spec_update_target=0xBEEF,
-            iPred_spec_update_hist_idx=hist_idx,
+            iPred_spec_update_bb_idx=bb_idx,
         )
         ipred.spec_update_req(spec_req)
         ipred.apply_update_ff()
@@ -168,7 +168,7 @@ class TestIPredSquash:
         squash_req = IPredSquashReq(
             iPred_squash_valid=True,
             iPred_squash_tid=0,
-            iPred_squash_hist_idx=hist_idx,
+            iPred_squash_bb_idx=bb_idx,
         )
         ipred.squash_req(squash_req)
         ipred.apply_update_ff()
@@ -195,17 +195,17 @@ class TestIPredCommit:
             iPred_lookup_tid=0,
         )
         resp = ipred.lookup_req(lookup_req)
-        hist_idx = resp.iPred_lookup_hist_idx
-        assert ipred._ckpt_sram.count == 1
+        bb_idx = resp.iPred_lookup_bb_idx
+        assert ipred._ckpt_sram.count[0] == 1
 
         # Commit the checkpoint
         commit_req = IPredCommitReq(
             iPred_commit_valid=True,
             iPred_commit_tid=0,
-            iPred_commit_hist_idx=hist_idx,
+            iPred_commit_bb_idx=bb_idx,
         )
         ipred.commit_req(commit_req)
         ipred.apply_update_ff()
 
         # Checkpoint should be released
-        assert ipred._ckpt_sram.count == 0
+        assert ipred._ckpt_sram.count[0] == 0

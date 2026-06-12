@@ -16,16 +16,14 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .cond_pred_base_cl import _CheckpointSRAM
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
+from .storage_manager_cl import StorageManager
 
 
 class GshareCL(Component):
@@ -69,7 +67,9 @@ class GshareCL(Component):
         s.ghr_width = ghr_width
         s.num_counters = num_counters
         if num_counters & (num_counters - 1) != 0:
-            raise ValueError(f"num_counters must be a power of 2, got {num_counters}")
+            raise ValueError(
+                f"num_counters must be a power of 2, got {num_counters}"
+            )
         s.inst_shift = inst_shift
         s.num_threads = num_threads
         s.hist_depth = hist_depth
@@ -81,8 +81,9 @@ class GshareCL(Component):
         s._ghr_mask = (1 << ghr_width) - 1
 
         # Checkpoint SRAM: each entry stores GHR snapshot
-        s._chkpt = _CheckpointSRAM(
+        s._chkpt = StorageManager(
             depth=hist_depth,
+            num_threads=num_threads,
             entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
         )
 
@@ -113,11 +114,6 @@ class GshareCL(Component):
             method=s._squash_req_method,
             rdy=lambda: True,
             Type=CPredSquashReq,
-        )
-        s.placeholder_req = CalleeIfcCL(
-            method=s._placeholder_req_method,
-            rdy=lambda: not s._chkpt.is_full(),
-            Type=CPredPlaceholderReq,
         )
 
         # ------------------------------------------------------------------
@@ -175,7 +171,7 @@ class GshareCL(Component):
         if not req.cPred_lookup_req_valid:
             return CPredLookupResp(
                 cPred_lookup_taken=False,
-                cPred_lookup_hist_idx=-1,
+                cPred_lookup_bb_idx=-1,
             )
 
         tid = req.cPred_lookup_tid
@@ -184,6 +180,7 @@ class GshareCL(Component):
 
         # Allocate checkpoint saving current GHR
         chkpt_idx = s._chkpt.alloc(
+            tid,
             {
                 "valid": True,
                 "tid": tid,
@@ -193,26 +190,7 @@ class GshareCL(Component):
 
         return CPredLookupResp(
             cPred_lookup_taken=taken,
-            cPred_lookup_hist_idx=chkpt_idx,
-        )
-
-    def _placeholder_req_method(s, req):
-        """Combinational placeholder: allocate checkpoint without state change."""
-        # Note: cPred_placeholder_pc and cPred_placeholder_uncond unused by gshare
-        if not req.cPred_placeholder_valid:
-            return CPredPlaceholderResp(cPred_placeholder_hist_idx=-1)
-
-        tid = req.cPred_placeholder_tid
-        chkpt_idx = s._chkpt.alloc(
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": s.ghr[tid],
-            },
-        )
-
-        return CPredPlaceholderResp(
-            cPred_placeholder_hist_idx=chkpt_idx,
+            cPred_lookup_bb_idx=chkpt_idx,
         )
 
     # ------------------------------------------------------------------
@@ -262,8 +240,8 @@ class GshareCL(Component):
         """Train counter table and consume checkpoint.
 
         When squashed=True (corrective squash):
-          1. Restore GHR from checkpoint at hist_idx
-          2. Release the checkpoint (tail — corrective action)
+          1. Restore GHR from checkpoint at bb_idx
+          2. Release younger entries (squash_to keeps bb_idx, frees younger)
           3. If speculativeHistUpdate: replay correct direction into GHR
           4. DO NOT update counter tables
 
@@ -273,16 +251,16 @@ class GshareCL(Component):
         """
         # Note: cPred_train_target unused by gshare (target does not affect counter training)
         tid = req.cPred_train_tid
-        hist_idx = req.cPred_train_hist_idx
+        bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR from checkpoint
-            if hist_idx < s._chkpt.depth:
-                entry = s._chkpt.read(hist_idx)
+            if bb_idx < s._chkpt.depth:
+                entry = s._chkpt.get_by_index(bb_idx)
                 if entry["valid"]:
                     s.ghr[tid] = entry["ghr"]
-                # Step 2: Release checkpoint (tail — like squash)
-                s._chkpt.release_tail()
+                # Step 2: Release younger entries (keeps bb_idx, frees younger)
+                s._chkpt.squash_to(tid, bb_idx)
             # Step 3: Replay correct direction into GHR
             s.ghr[tid] = (
                 (s.ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
@@ -296,17 +274,33 @@ class GshareCL(Component):
                 s.counters[idx] = min(counter + 1, 3)
             else:
                 s.counters[idx] = max(counter - 1, 0)
-            if hist_idx < s._chkpt.depth:
-                s._chkpt.release_head()
+            if bb_idx < s._chkpt.depth:
+                s._chkpt.release_head(tid)
 
     def _do_squash(s, req):
         """Restore GHR from checkpoint and release it."""
         tid = req.cPred_squash_tid
-        hist_idx = req.cPred_squash_hist_idx
+        bb_idx = req.cPred_squash_bb_idx
 
         # Read checkpoint and restore GHR
-        if hist_idx < s._chkpt.depth:
-            entry = s._chkpt.read(hist_idx)
+        if bb_idx < s._chkpt.depth:
+            entry = s._chkpt.get_by_index(bb_idx)
             if entry["valid"]:
                 s.ghr[tid] = entry["ghr"]
-            s._chkpt.release_tail()
+            s._chkpt.squash_to(tid, bb_idx)
+
+    def _do_squash_to(s, bb_idx):
+        """Bulk squash: restore GHR from checkpoint, invalidate from bb_idx to tail.
+
+        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        O(1) for prediction restart — read checkpoint, restore GHR,
+        update tail pointer.
+        """
+        if bb_idx < 0 or bb_idx >= s._chkpt.depth:
+            return
+        # Read checkpoint and restore GHR
+        entry = s._chkpt.get_by_index(bb_idx)
+        if entry["valid"]:
+            s.ghr[entry["tid"]] = entry["ghr"]
+        # Invalidate all entries from bb_idx to tail
+        s._chkpt.squash_to(entry["tid"], bb_idx)

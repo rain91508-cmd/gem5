@@ -26,7 +26,7 @@ class FTQRTL(Component):
       - Compaction eliminated: head advances past invalid entries
       - Single tid input port for all read operations
       - SRAM read bubble preserved (1-cycle after popHead)
-      - for_all_backward inlined for BPU squash
+      - iter_backward inlined for BPU squash
       - Per-tid count registers for O(1) lookup
       - Combinational chaining for multi-phase @update_ff
     """
@@ -122,7 +122,7 @@ class FTQRTL(Component):
         s.unlock_val = InPort(Bits1)
         s.reset_state_val = InPort(Bits1)
 
-        # BPU squash (for_all_backward inlined)
+        # BPU squash (iter_backward inlined)
         s.bpu_squash_val = InPort(Bits1)
 
         # Tid input for control signals and BPU squash
@@ -571,7 +571,7 @@ class FTQRTL(Component):
             # unlock is no-op per spec Section 2.6.2
             # Lock resolves through popHead failure path
 
-            # --- Phase 5: BPU squash (for_all_backward inlined) ---
+            # --- Phase 5: BPU squash (iter_backward inlined) ---
             if s.bpu_squash_val:
                 _bpu_tid = _ctrl_tid
                 for i in range(ftq_entries):

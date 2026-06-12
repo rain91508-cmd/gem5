@@ -1,26 +1,28 @@
 """FTQCL — Fetch Target Queue (CL implementation).
 
-Spec reference: FTQ Block Spec Sections 2.1-2.10, 3.1-3.6
+Spec reference: Frontend Block Spec v2.0 — FTQ with StorageManager
 
-Circular buffer with insert/pop/squash operations, per-thread head
-registers for combinational read, SRAM read bubble after pop, and
-per-thread status tracking (Valid/Invalid/Locked).
+Linked-list SRAM (StorageManager) with per-thread head/tail pointers,
+per-thread head registers for combinational read, SRAM read bubble
+after pop, and per-thread status tracking (Valid/Invalid/Locked).
 
 Interface Contract:
   - insert(tid, req) -> bool:  BAC pushes fetch targets (buffered)
   - pop_head(req) -> PopHeadResp: Fetch requests pop (combinational)
   - read_head(tid) -> ReadHeadResp: Combinational head read
-  - squash(tid):  Invalidate all entries, compact, set VALID
+  - squash(tid):  Invalidate all entries, set VALID
   - lock(tid)/unlock(): Lock/unlock FTQ for complex instructions
   - invalidate(tid): Set INVALID if non-empty
-  - reset_state(tid): Clear entries, compact, unlock, set VALID
+  - reset_state(tid): Clear entries, unlock, set VALID
   - is_full() -> bool:  Back-pressure signal (global)
-  - for_all_backward(tid, func): Iterate tail-to-head for BPU rollback
+  - get_oldest_bpu_anchor(tid): Find oldest entry with bpu_history_valid for BPU bulk squash
 
 State Invariants:
-  - ftq_entries is power of 2 (required for modulo indexing)
-  - 0 <= _head, _tail < _ftq_entries
-  - After squash/reset_state, entries are compacted contiguous from _head
+  - StorageManager maintains per-thread linked lists with head/tail/count
+  - _ftq_status[tid] in {VALID, INVALID, LOCKED} for all tid
+  - _head_reg[tid] stores a copy (FTQHeadEntry) of the head entry for tid
+  - _head_valid[tid] is True when _head_reg[tid] has valid data
+  - _sram_read_pending[tid] is True when waiting for SRAM read to resolve
 """
 
 import os
@@ -30,50 +32,48 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from dataclasses import dataclass, fields
 from pymtl3 import *
 
 from .interfaces.ftq_ctrl_ifc import FTQInsertReq
-from .interfaces.ftq_pop_head_ifc import PopHeadReq, PopHeadResp
-from .interfaces.ftq_read_head_ifc import FTQHeadEntry, ReadHeadResp
 from .interfaces.ftq_fetch_ifc import FtqToFetchReq
+from .interfaces.ftq_pop_head_ifc import (
+    PopHeadReq,
+    PopHeadResp,
+)
+from .interfaces.ftq_read_head_ifc import (
+    FTQHeadEntry,
+    ReadHeadResp,
+)
 from .params import O3Params as P
+from .storage_manager_cl import StorageManager
 
 
-@dataclass
-class FTQEntry:
-    """Single FTQ entry storing fetch target data.
+def _make_ftq_entry():
+    """Factory for FTQ entry dicts (StorageManager compatible).
 
-    Spec reference: Section 2.1 FTQ Entry Structure, Section 3.1 bac_to_ftq signals.
-    Minimal storage per Section 9.2 (Option A compatible).
-    Note: seqnum is NOT stored in SRAM (Section 9.2 bypass design).
+    Spec reference: Frontend Block Spec v2.0 Section 2.1.
+    Slim entry: bb_idx replaces seqnum; branch_type, actually_taken,
+    bpred_hist removed (bb_idx is the universal index).
     """
-
-    seqnum: int = 0              # FTSeqNumWidth=16 (bypassed, not in SRAM)
-    tid: int = 0                 # ThreadIdWidth=log2(MaxThreads)
-    start_pc: int = 0            # AddrWidth=64
-    end_pc: int = 0              # AddrWidth=64
-    pred_target: int = 0         # AddrWidth=64
-    is_branch: bool = False      # 1 bit
-    branch_taken: bool = False   # 1 bit
-    bpred_hist: int = 0          # HistPtrWidth=8
-    branch_type: int = 0         # BranchTypeWidth=3
-    valid: bool = False          # 1 bit
-    actually_taken: bool = False      # 1 bit
-    bpu_history_valid: bool = False   # 1 bit
-
-
-def _copy_ftq_entry(dst, src):
-    """Copy all fields from src FTQEntry to dst FTQEntry."""
-    for f in fields(FTQEntry):
-        setattr(dst, f.name, getattr(src, f.name))
+    return {
+        "valid": False,
+        "bb_idx": 0,           # BasicBlockIdxWidth=8 (replaces seqnum)
+        "tid": 0,
+        "start_pc": 0,
+        "end_pc": 0,
+        "pred_target": 0,
+        "is_branch": False,
+        "branch_taken": False,
+        "branch_type": 0,      # BranchTypeWidth=3
+        "bpu_history_valid": False,
+    }
 
 
 class FTQCL(Component):
     """Fetch Target Queue - buffers fetch targets from BAC for the Fetch stage.
 
     Architecture:
-    - Circular buffer with insert/pop/squash operations
+    - StorageManager (linked-list SRAM) with per-thread head/tail/count
     - Per-thread head register (FTQHeadEntry) for combinational read_head
     - SRAM read bubble: after pop, head_valid is deasserted for one cycle
       while the next entry is read from the SRAM into the head register
@@ -93,28 +93,21 @@ class FTQCL(Component):
         Case 2 (fail_reason=1): FTQ is LOCKED -> entry IS removed,
           FTQ->INVALID
     - read_head(tid) -> ReadHeadResp: Combinational read from head register.
-    - squash(tid): Invalidate all entries for tid, compact, set VALID.
+    - squash(tid): Invalidate all entries for tid, set VALID.
     - lock(tid) / unlock(): Lock/unlock FTQ for complex instructions.
       unlock() is a no-op per spec Section 2.6.2.
     - invalidate(tid): Set INVALID if non-empty; prevents dequeue.
-    - reset_state(tid): Clear entries for tid, compact, unlock, set VALID.
+    - reset_state(tid): Clear entries for tid, unlock, set VALID.
     - is_full() -> bool: Back-pressure signal (global).
     - is_empty(tid) -> bool: True if no valid entries for tid.
     - size(tid) -> int: Per-thread entry count.
     - num_free_entries() -> int: Global free entry count.
     - is_head_ready(tid) -> bool: status != INVALID and has entries.
-    - find_entry_by_seqnum(seqnum, tid) -> (idx, entry): For preDecode.
-    - for_all_backward(tid, func): Iterate tail-to-head for BPU rollback.
+    - get_oldest_bpu_anchor(tid): Find oldest entry with bpu_history_valid for BPU bulk squash.
 
     State invariants:
-    - 0 <= _head, _tail < _ftq_entries
-    - _count == number of valid entries in the circular buffer
-    - After squash/reset_state, entries are compacted so that all valid
-      entries are contiguous from _head to _head+_count-1 (mod _ftq_entries).
-      Pop does NOT compact; instead, invalidated entries create gaps that
-      scan functions skip. _advance_head() moves _head past leading gaps.
+    - StorageManager maintains per-thread linked lists with head/tail/count
     - _ftq_status[tid] in {VALID, INVALID, LOCKED} for all tid
-    - ftq_entries is a power of 2 (required for modulo indexing)
     - _head_reg[tid] stores a copy (FTQHeadEntry) of the head entry for tid
     - _head_valid[tid] is True when _head_reg[tid] has valid data
     - _sram_read_pending[tid] is True when waiting for SRAM read to resolve
@@ -122,12 +115,12 @@ class FTQCL(Component):
     RTL convertibility notes:
     - Pending operation buffers are fixed-size arrays with valid flags,
       ready for RTL conversion (each slot maps to a register + valid bit).
-    - for_all_backward() callback pattern; RTL will inline per-caller.
+    - get_oldest_bpu_anchor() walks linked list from head; O(N) scan but
+      single-purpose; RTL can track oldest_anchor in a register for O(1).
     - ftq_to_fetch (CallerIfcCL): CL model uses direct read_head() calls;
       RTL conversion must wire this to send FtqToFetchReq each cycle.
-      In CL, the //= connection exists but data flows through direct calls.
 
-    Spec reference: Section 2.1-2.10, Section 3.1-3.6, Section 9.2.
+    Spec reference: Frontend Block Spec v2.0.
     """
 
     # FTQ status enum per thread (Section 5.3 HW recommendation)
@@ -141,14 +134,15 @@ class FTQCL(Component):
 
         if ftq_entries & (ftq_entries - 1) != 0:
             raise ValueError(
-                f"ftq_entries must be a power of 2 for modulo indexing, got {ftq_entries}"
+                f"ftq_entries must be a power of 2 for StorageManager, got {ftq_entries}"
             )
 
-        # --- Circular buffer storage ---
-        s._entries = [FTQEntry() for _ in range(ftq_entries)]
-        s._head = 0  # Next entry to dequeue (Fetch reads from here)
-        s._tail = 0  # Next entry to insert (BAC writes here)
-        s._count = 0  # Number of valid entries
+        # --- StorageManager (linked-list SRAM) ---
+        s._sm = StorageManager(
+            depth=ftq_entries,
+            num_threads=max_threads,
+            entry_factory=_make_ftq_entry,
+        )
 
         # --- Per-thread FTQ status ---
         s._ftq_status = [FTQCL.VALID] * max_threads
@@ -195,8 +189,6 @@ class FTQCL(Component):
         # ftq_to_fetch: sends FtqToFetchReq to Fetch each cycle.
         # CL model uses direct read_head() calls instead; this interface
         # exists for RTL conversion where data must flow through wires.
-        # The //= connection to Fetch exists but data does not flow through
-        # it in CL simulation.
         s.ftq_to_fetch = CallerIfcCL(Type=FtqToFetchReq)
 
         # CalleeIfcCL wrappers for cross-component methods.
@@ -247,14 +239,6 @@ class FTQCL(Component):
 
         s.is_head_ready_ifc = CalleeIfcCL(method=lambda tid: s.is_head_ready(tid), rdy=is_head_ready_rdy)
 
-        def find_entry_by_seqnum_rdy():
-            return True  # Combinational lookup, always ready
-
-        s.find_entry_by_seqnum_ifc = CalleeIfcCL(
-            method=lambda seqnum, tid: s.find_entry_by_seqnum(seqnum, tid),
-            rdy=find_entry_by_seqnum_rdy,
-        )
-
         def is_ready_rdy():
             return True
 
@@ -269,153 +253,43 @@ class FTQCL(Component):
             method=lambda tid: s.is_locked(tid), rdy=is_locked_rdy
         )
 
-        def update_actually_taken_rdy():
-            return True
-
-        s.update_actually_taken_ifc = CalleeIfcCL(
-            method=lambda seqnum, tid, value: s.update_actually_taken(seqnum, tid, value),
-            rdy=update_actually_taken_rdy,
-        )
-
         def clear_bpu_history_rdy():
             return True
 
         s.clear_bpu_history_ifc = CalleeIfcCL(
-            method=lambda seqnum, tid: s.clear_bpu_history(seqnum, tid),
+            method=lambda bb_idx, tid: s.clear_bpu_history(bb_idx, tid),
             rdy=clear_bpu_history_rdy,
         )
 
-        def set_placeholder_hist_rdy():
+        def get_oldest_bpu_anchor_rdy():
             return True
 
-        s.set_placeholder_hist_ifc = CalleeIfcCL(
-            method=lambda seqnum, tid, hist_ptr: s.set_placeholder_hist(seqnum, tid, hist_ptr),
-            rdy=set_placeholder_hist_rdy,
+        s.get_oldest_bpu_anchor_ifc = CalleeIfcCL(
+            method=lambda tid: s.get_oldest_bpu_anchor(tid),
+            rdy=get_oldest_bpu_anchor_rdy,
         )
 
         # ----------------------------------------------------------------
         # Internal helpers
         # ----------------------------------------------------------------
 
-        def _advance_head():
-            """Advance _head past any invalid entries at the front of the buffer.
+        def _ftqentry_to_head_entry(entry):
+            """Convert a dict-based FTQ entry to an FTQHeadEntry for the head register.
 
-            Amortized O(1) per entry: each entry is visited at most once
-            as the head advances past it. Called after pops that invalidate
-            the head entry, avoiding full O(N) compaction on the common path.
-
-            Bounded loop: OK for small FTQ (N<=64 entries).
-            """
-            # Parallel scan: OK for small FTQ (N<=64)
-            for _ in range(s._ftq_entries):
-                if s._count == 0 or s._entries[s._head].valid:
-                    break
-                s._head = (s._head + 1) % s._ftq_entries
-
-        s._advance_head = _advance_head
-
-        def _compact():
-            """Remove invalid (gap) entries and re-pack the circular buffer.
-
-            WHY: Squash and reset_state may invalidate entries scattered
-            across the buffer, creating many gaps. After such operations,
-            compaction restores the contiguous-access invariant so that
-            scan functions can use _head-based iteration efficiently.
-            Pop does NOT trigger compaction; it uses _advance_head() instead.
-
-            Iteration order: head->tail, but order doesn't matter
-            (just collecting valid entries for contiguous packing).
-
-            RTL convertibility: in-place shift/compact logic replaces
-            the temporary collection.
-            """
-            write_idx = 0
-            for read_idx in range(s._ftq_entries):
-                entry = s._entries[read_idx]
-                if entry.valid:
-                    if write_idx != read_idx:
-                        _copy_ftq_entry(s._entries[write_idx], entry)
-                        entry.valid = False
-                    write_idx += 1
-            # Clear remaining entries after the last valid one
-            for i in range(write_idx, s._ftq_entries):
-                s._entries[i] = FTQEntry()  # Reset to defaults
-            s._head = 0
-            s._tail = write_idx % s._ftq_entries
-            # _count is already correct (was decremented when entries were invalidated)
-
-        s._compact = _compact
-
-        def _find_head_for_tid(tid):
-            """Find the first valid FTQEntry matching tid (head of that thread).
-
-            Returns the FTQEntry object (reference, not copy) or None.
-            Used by pop_head to check bpu_history_valid.
-
-            Iteration order: head->tail (MUST find oldest/first entry for tid).
-
-            Parallel scan: OK for small FTQ (N<=64 entries).
-            """
-            if s._count == 0:
-                return None
-            seen_valid = 0
-            idx = s._head
-            for _ in range(s._ftq_entries):  # compile-time constant bound
-                entry = s._entries[idx]
-                if entry.valid:
-                    seen_valid += 1
-                    if entry.tid == tid:
-                        return entry
-                    if seen_valid >= s._count:
-                        break
-                idx = (idx + 1) % s._ftq_entries
-            return None
-
-        s._find_head_for_tid = _find_head_for_tid
-
-        def _ftqentry_to_head_entry(entry, seqnum=None):
-            """Convert an FTQEntry to an FTQHeadEntry for the head register.
-
-            Spec reference: Section 9.2 - seqnum is bypassed from bac_to_ftq,
-            not stored in SRAM. After SRAM read bubble, seqnum=0.
+            Spec reference: Frontend Block Spec v2.0 — bb_idx is the
+            universal index into StorageManager.
             """
             return FTQHeadEntry(
-                ft_seqnum=seqnum if seqnum is not None else 0,
-                start_pc=entry.start_pc,
-                end_pc=entry.end_pc,
-                pred_target=entry.pred_target,
-                is_branch=entry.is_branch,
-                branch_taken=entry.branch_taken,
-                bpred_hist=entry.bpred_hist,
-                bpu_history_valid=entry.bpu_history_valid,
+                ft_bb_idx=entry.get("bb_idx", 0),
+                start_pc=entry.get("start_pc", 0),
+                end_pc=entry.get("end_pc", 0),
+                pred_target=entry.get("pred_target", 0),
+                is_branch=entry.get("is_branch", False),
+                branch_taken=entry.get("branch_taken", False),
+                bpu_history_valid=entry.get("bpu_history_valid", False),
             )
 
         s._ftqentry_to_head_entry = _ftqentry_to_head_entry
-
-        def _count_for_tid(tid):
-            """Count valid entries for a specific thread.
-
-            Iteration order: doesn't matter (just counting).
-
-            Parallel scan: OK for small FTQ (N<=64 entries).
-            """
-            if s._count == 0:
-                return 0
-            count = 0
-            seen_valid = 0
-            idx = s._head
-            for _ in range(s._ftq_entries):  # compile-time constant bound
-                entry = s._entries[idx]
-                if entry.valid:
-                    seen_valid += 1
-                    if entry.tid == tid:
-                        count += 1
-                    if seen_valid >= s._count:
-                        break
-                idx = (idx + 1) % s._ftq_entries
-            return count
-
-        s._count_for_tid = _count_for_tid
 
         # ----------------------------------------------------------------
         # Public methods (combinational reads / operation buffers)
@@ -450,8 +324,8 @@ class FTQCL(Component):
               Entry IS removed, FTQ->INVALID.
             """
             tid = req.tid
-            # Find the head entry for this tid
-            head_entry = s._find_head_for_tid(tid)
+            # Find the head entry for this tid via StorageManager
+            head_entry = s._sm.get_oldest(tid)
 
             if head_entry is None:
                 # No entry for this tid
@@ -468,7 +342,7 @@ class FTQCL(Component):
             if s._ftq_status[tid] == FTQCL.LOCKED:
                 # Case 2: FTQ is LOCKED
                 resp = PopHeadResp(valid=True, success=False, fail_reason=1)
-            elif head_entry.bpu_history_valid:
+            elif head_entry.get("bpu_history_valid", False):
                 # Case 1: bpu_history_valid is True
                 resp = PopHeadResp(valid=True, success=False, fail_reason=0)
             else:
@@ -494,9 +368,9 @@ class FTQCL(Component):
             head_entry = s._head_reg[tid]
             head_ready = (
                 s._ftq_status[tid] != FTQCL.INVALID
-                and s._count_for_tid(tid) > 0
+                and s._sm.count[tid] > 0
             )
-            entry_count = s._count_for_tid(tid)
+            entry_count = s._sm.count[tid]
 
             return ReadHeadResp(
                 head_valid=head_valid,
@@ -511,7 +385,7 @@ class FTQCL(Component):
             """Buffer a squash request for processing in @update_ff.
 
             Spec reference: Section 2.7.2 squash(), Section 3.5 ftq_squash_valid.
-            Clears entries for the specified tid only, then compacts.
+            Clears entries for the specified tid only.
             Sets ftq_status[tid] = Valid.
             """
             s._pending_squash[tid] = True
@@ -553,7 +427,7 @@ class FTQCL(Component):
             """Buffer a reset_state request for processing in @update_ff.
 
             Spec reference: Section 2.10 clearStates(), Section 3.5 ftq_reset_valid.
-            Clears entries for the specified tid only, then compacts.
+            Clears entries for the specified tid only.
             Unlocks and sets Valid status.
             """
             s._pending_reset_state[tid] = True
@@ -566,7 +440,7 @@ class FTQCL(Component):
             Spec reference: Section 3.5 ftq_is_full.
             Global check (not per-thread).
             """
-            return s._count >= s._ftq_entries
+            return s._sm.is_full()
 
         s.is_full = is_full
 
@@ -595,7 +469,7 @@ class FTQCL(Component):
             """
             return (
                 s._ftq_status[tid] != FTQCL.INVALID
-                and s._count_for_tid(tid) > 0
+                and s._sm.count[tid] > 0
             )
 
         s.is_head_ready = is_head_ready
@@ -605,7 +479,7 @@ class FTQCL(Component):
 
             Spec reference: Section 3.5 ftq_is_empty.
             """
-            return s._count_for_tid(tid) == 0
+            return s._sm.is_empty(tid)
 
         s.is_empty = is_empty
 
@@ -614,7 +488,7 @@ class FTQCL(Component):
 
             Spec reference: Section 3.5 ftq_size.
             """
-            return s._count_for_tid(tid)
+            return s._sm.count[tid]
 
         s.size = size
 
@@ -623,7 +497,7 @@ class FTQCL(Component):
 
             Spec reference: Section 3.5 ftq_num_free_entries.
             """
-            return s._ftq_entries - s._count
+            return s._sm.num_free()
 
         s.num_free_entries = num_free_entries
 
@@ -634,123 +508,94 @@ class FTQCL(Component):
         s.get_status = get_status
 
         def get_count():
-            """Get number of entries in FTQ. Debug/test introspection only."""
-            return s._count
+            """Get total number of entries in FTQ. Debug/test introspection only."""
+            return sum(s._sm.count)
 
         s.get_count = get_count
 
-        def find_entry_by_seqnum(seqnum, tid):
-            """Find FTQ entry by sequence number.
+        def get_oldest_bpu_anchor(tid):
+            """Find the oldest FTQ entry with bpu_history_valid=True for tid.
 
-            Used by updatePreDecode to locate the FTQ entry
-            matching a pre-decoded branch.
-            Returns (index, entry) or (None, None).
+            Spec reference: Frontend Block Spec v2.0 Section 3.5.2 step 1.
+            Walks linked list from head using StorageManager's next_ptr.
+            Returns the bb_idx field value of that entry, or -1 if none found.
 
-            Iteration order: doesn't matter (seqnum is unique).
+            Per-entry iteration is eliminated per Spec Section 2.6/2.7:
+            squashBpuHistories() now uses O(1) bulk squash_to instead of
+            O(N) per-entry squashHistory.
             """
-            # Parallel scan: OK for small FTQ (N<=64 entries)
-            for i in range(s._ftq_entries):
-                entry = s._entries[i]
-                if entry.valid and entry.seqnum == seqnum and entry.tid == tid:
-                    return i, entry
-            return None, None
+            if s._sm.is_empty(tid):
+                return -1
+            curr = s._sm.head[tid]
+            while curr != StorageManager.INVALID:
+                entry = s._sm.get_by_index(curr)
+                if entry.get("bpu_history_valid", False):
+                    return entry.get("bb_idx", -1)
+                curr = s._sm.next_ptr[curr]
+            return -1
 
-        s.find_entry_by_seqnum = find_entry_by_seqnum
+        s.get_oldest_bpu_anchor = get_oldest_bpu_anchor
 
-        def for_all_backward(tid, func):
-            """Iterate FTQ entries from tail to head (youngest to oldest).
-
-            Spec reference: Section 2.7.1 squashBpuHistories() iterates
-            in reverse order (tail-to-head) to revert BPU histories.
-
-            Iteration order: tail->head (MUST iterate youngest-to-oldest
-            for BPU history rollback to restore correct order).
-
-            RTL conversion: will inline per-caller or add iterator interface.
-            Cross-component callback: func is provided by BPU component.
-            """
-            # Parallel scan: OK for small FTQ (N<=64 entries)
-            if s._count == 0:
-                return
-            # Walk from tail-1 to head (reverse order)
-            idx = (s._tail - 1) % s._ftq_entries
-            seen_valid = 0
-            for _ in range(s._ftq_entries):  # compile-time constant bound
-                entry = s._entries[idx]
-                if entry.valid:
-                    seen_valid += 1
-                    if entry.tid == tid:
-                        func(entry)
-                    if seen_valid >= s._count:
-                        break
-                if idx == s._head:
-                    break
-                idx = (idx - 1) % s._ftq_entries
-
-        s.for_all_backward = for_all_backward
-
-        def update_actually_taken(seqnum, tid, value):
-            """Update the actually_taken field of an FTQ entry.
-
-            Spec reference: Section 3.4.2.1 commit writes actuallyTaken.
-            Combinational (immediate) update for CL simulation.
-            For RTL conversion, this must be buffered through @update_ff.
-            """
-            _, entry = s.find_entry_by_seqnum(seqnum, tid)
-            if entry is not None:
-                entry.actually_taken = value
-
-        s.update_actually_taken = update_actually_taken
-
-        def clear_bpu_history(seqnum, tid):
-            """Clear BPU history fields (bpred_hist, bpu_history_valid) of an FTQ entry.
+        def clear_bpu_history(bb_idx, tid):
+            """Clear BPU history fields (bpu_history_valid) of an FTQ entry.
 
             Spec reference: Section 2.7.1 squashBpuHistories clears anchors.
+            Uses bb_idx field value for lookup (BPU hist_buf index).
             Combinational (immediate) update for CL simulation.
             For RTL conversion, this must be buffered through @update_ff.
             """
-            _, entry = s.find_entry_by_seqnum(seqnum, tid)
-            if entry is not None:
-                entry.bpred_hist = 0
-                entry.bpu_history_valid = False
+            if s._sm.is_empty(tid):
+                return
+            curr = s._sm.head[tid]
+            while curr != StorageManager.INVALID:
+                entry = s._sm.get_by_index(curr)
+                if entry.get("bb_idx") == bb_idx and entry.get("tid") == tid:
+                    entry["bpu_history_valid"] = False
+                    return
+                curr = s._sm.next_ptr[curr]
 
         s.clear_bpu_history = clear_bpu_history
 
-        def set_placeholder_hist(seqnum, tid, hist_ptr):
-            """Set BPU history anchor in FTQ entry from placeholder response.
+        def get_by_bb_idx(bb_idx, tid):
+            """Read FTQ entry by bb_idx field value (BPU hist_buf index).
 
-            Spec reference: Section 2.5 — placeholder allocates a BPU
-            history entry that must be anchored to the FTQ.
-            Combinational (immediate) update for CL simulation.
-            For RTL conversion, this must be buffered through @update_ff.
+            Spec reference: Frontend Block Spec v2.0 — bb_idx is the
+            universal index into StorageManager.
+            Returns the entry dict if valid and matching bb_idx field and tid, else None.
             """
-            _, entry = s.find_entry_by_seqnum(seqnum, tid)
-            if entry is not None:
-                entry.bpred_hist = hist_ptr
-                entry.bpu_history_valid = True
+            if bb_idx < 0 or s._sm.is_empty(tid):
+                return None
+            curr = s._sm.head[tid]
+            while curr != StorageManager.INVALID:
+                entry = s._sm.get_by_index(curr)
+                if entry.get("bb_idx") == bb_idx and entry.get("tid") == tid and entry.get("valid", False):
+                    return entry
+                curr = s._sm.next_ptr[curr]
+            return None
 
-        s.set_placeholder_hist = set_placeholder_hist
+        s.get_by_bb_idx = get_by_bb_idx
+
+        # CalleeIfcCL for get_by_bb_idx
+        s.get_by_bb_idx_ifc = CalleeIfcCL(
+            method=lambda bb_idx, tid: s.get_by_bb_idx(bb_idx, tid),
+            rdy=lambda: True,
+        )
 
         def get_all_entries(tid):
             """Return list of all valid entries for a thread (head-to-tail).
 
             Debug/test introspection only.
-            Iteration order: head->tail (preserves FIFO order).
+            Walks the linked list from head to tail.
             """
             result = []
-            if s._count == 0:
+            if s._sm.is_empty(tid):
                 return result
-            seen_valid = 0
-            idx = s._head
-            for _ in range(s._ftq_entries):  # compile-time constant bound
-                entry = s._entries[idx]
-                if entry.valid:
-                    seen_valid += 1
-                    if entry.tid == tid:
-                        result.append(entry)
-                    if seen_valid >= s._count:
-                        break
-                idx = (idx + 1) % s._ftq_entries
+            curr = s._sm.head[tid]
+            while curr != StorageManager.INVALID:
+                entry = s._sm.get_by_index(curr)
+                if entry.get("tid", 0) == tid:
+                    result.append(entry)
+                curr = s._sm.next_ptr[curr]
             return result
 
         s.get_all_entries = get_all_entries
@@ -763,22 +608,7 @@ class FTQCL(Component):
         def up_ftq():
             if s.reset:
                 # Reset all state
-                for entry in s._entries:
-                    entry.valid = False
-                    entry.seqnum = 0
-                    entry.tid = 0
-                    entry.start_pc = 0
-                    entry.end_pc = 0
-                    entry.pred_target = 0
-                    entry.is_branch = False
-                    entry.branch_taken = False
-                    entry.bpred_hist = 0
-                    entry.branch_type = 0
-                    entry.actually_taken = False
-                    entry.bpu_history_valid = False
-                s._head = 0
-                s._tail = 0
-                s._count = 0
+                s._sm.reset()
                 for tid in range(s._max_threads):
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_valid[tid] = False
@@ -799,29 +629,13 @@ class FTQCL(Component):
                 # --- Resolve SRAM read bubble from previous cycle ---
                 # If sram_read_pending was set, read the next head entry
                 # into head_reg and deassert sram_read_pending.
-                #
-                # NOTE: The SRAM bubble resolution runs at the top of the
-                # else branch, before insert/pop/status processing. This
-                # means the insert forward-path (Phase 1) can see
-                # sram_read_pending[tid]=False immediately after bubble
-                # resolution in the same cycle, potentially setting
-                # head_valid=True. In RTL, the SRAM read output is
-                # available next cycle, so the insert forward-path should
-                # NOT fire in the same cycle as bubble resolution. If
-                # strict cycle accuracy is needed, add a guard:
-                #   if not s._sram_read_pending[tid] and not _sram_just_resolved[tid]
-                # For now, this is acceptable because the insert forward-path
-                # only fires when head_valid was already False, and the
-                # combination (bubble resolve + insert in same cycle) is rare.
                 for tid in range(s._max_threads):
                     if s._sram_read_pending[tid]:
                         s._sram_read_pending[tid] = False
-                        head_entry = s._find_head_for_tid(tid)
+                        head_entry = s._sm.get_oldest(tid)
                         if head_entry is not None:
-                            # Section 9.2: seqnum is NOT stored in SRAM,
-                            # so after SRAM read bubble, ft_seqnum=0
                             s._head_reg[tid] = s._ftqentry_to_head_entry(
-                                head_entry, seqnum=0
+                                head_entry
                             )
                             s._head_valid[tid] = True
                         else:
@@ -832,19 +646,11 @@ class FTQCL(Component):
                 # WHY: Phase 2 (pops) must not see state written by Phase 1
                 # (inserts) within the same cycle. In hardware, all phases
                 # execute simultaneously and read the pre-cycle state.
-                # We snapshot _count, _tail, and head_valid/head_reg to
-                # ensure Phase 2 and Phase 3 read pre-cycle values.
-                # _entries is not snapshotted because insert writes to the
-                # old _tail (which pop never reads from), and pop
-                # invalidates entries that insert didn't touch.
-                _snap_count = s._count
-                _snap_tail = s._tail
                 _snap_head_valid = list(s._head_valid)
                 _snap_sram_read_pending = list(s._sram_read_pending)
 
                 # --- Phase 1: Process inserts ---
-                # Insert into circular buffer; bpu_history_valid is implicit
-                # True at insertion (Section 2.1).
+                # Insert into StorageManager via alloc.
                 for tid in range(s._max_threads):
                     if not s._pending_inserts_valid[tid]:
                         continue
@@ -852,32 +658,29 @@ class FTQCL(Component):
                     if s._ftq_status[tid] == FTQCL.INVALID:
                         # Reject: thread status is INVALID
                         continue
-                    if s._count >= s._ftq_entries:
+                    if s._sm.is_full():
                         # Reject: FTQ is full
                         continue
-                    entry = s._entries[s._tail]
-                    entry.valid = True
-                    entry.seqnum = ftq_req.ftq_seqnum
-                    entry.tid = ftq_req.ftq_tid
-                    entry.start_pc = ftq_req.ftq_start_pc
-                    entry.end_pc = ftq_req.ftq_end_pc
-                    entry.pred_target = ftq_req.ftq_pred_target
-                    entry.is_branch = ftq_req.ftq_is_branch
-                    entry.branch_taken = ftq_req.ftq_branch_taken
-                    entry.bpred_hist = ftq_req.ftq_bpred_hist
-                    entry.branch_type = ftq_req.ftq_branch_type
-                    entry.actually_taken = ftq_req.ftq_actually_taken
-                    # Section 2.1: bpu_history_valid is implicit True at
-                    # insertion ("Written by BAC at enqueue, bpu_history_valid = 1")
-                    entry.bpu_history_valid = True
-                    s._tail = (s._tail + 1) % s._ftq_entries
-                    s._count += 1
+
+                    entry_data = {
+                        "valid": True,
+                        "bb_idx": ftq_req.ftq_bb_idx,
+                        "tid": ftq_req.ftq_tid,
+                        "start_pc": ftq_req.ftq_start_pc,
+                        "end_pc": ftq_req.ftq_end_pc,
+                        "pred_target": ftq_req.ftq_pred_target,
+                        "is_branch": ftq_req.ftq_is_branch,
+                        "branch_taken": ftq_req.ftq_branch_taken,
+                        "branch_type": ftq_req.ftq_branch_type,
+                        "bpu_history_valid": ftq_req.ftq_bpu_history_valid,
+                    }
+                    s._sm.alloc(tid, data=entry_data)
 
                     # Forward path: if head_valid was False and no
                     # sram_read_pending, set head_reg directly (no bubble)
                     if not _snap_head_valid[tid] and not _snap_sram_read_pending[tid]:
                         s._head_reg[tid] = s._ftqentry_to_head_entry(
-                            entry, seqnum=ftq_req.ftq_seqnum
+                            entry_data
                         )
                         s._head_valid[tid] = True
 
@@ -886,9 +689,6 @@ class FTQCL(Component):
                 # (status control). If both pop and squash arrive for the same
                 # tid, pop runs first (may remove entry, set INVALID), then
                 # squash overrides the status to VALID and clears entries.
-                # This means the pop's INVALID status is transient and
-                # overridden by squash, which is the correct hardware behavior
-                # (squash is a pipeline flush that takes absolute priority).
                 for tid in range(s._max_threads):
                     if not s._pending_pop_valid[tid]:
                         continue
@@ -898,13 +698,7 @@ class FTQCL(Component):
 
                     if resp.success:
                         # Success: remove the head entry for this tid
-                        # O(1) pop: just mark invalid and advance head pointer.
-                        # No O(N) compaction needed for single-entry invalidation.
-                        head_entry = s._find_head_for_tid(tid)
-                        if head_entry is not None:
-                            head_entry.valid = False
-                            s._count -= 1
-                            s._advance_head()
+                        s._sm.release_head(tid)
                         # Deassert head_valid, set sram_read_pending
                         # (SRAM read bubble: one cycle to read next entry)
                         s._head_valid[tid] = False
@@ -918,11 +712,7 @@ class FTQCL(Component):
                     elif resp.fail_reason == 1:
                         # Case 2: FTQ is LOCKED
                         # Entry IS removed, FTQ->INVALID
-                        head_entry = s._find_head_for_tid(tid)
-                        if head_entry is not None:
-                            head_entry.valid = False
-                            s._count -= 1
-                            s._advance_head()
+                        s._sm.release_head(tid)
                         s._ftq_status[tid] = FTQCL.INVALID
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = False
@@ -931,24 +721,10 @@ class FTQCL(Component):
                 # Priority: squash > lock > invalidate > reset_state
                 # Each tid gets exactly one winner; lower-priority operations
                 # for the same tid are suppressed.
-                # WHY this order:
-                # - Squash takes priority because a pipeline flush must take
-                #   effect immediately regardless of other pending operations.
-                # - Lock is next because a lock request from a complex
-                #   instruction should block further invalidation.
-                # - Invalidate takes priority over reset_state because
-                #   invalidation (from restearing) should prevent a stale
-                #   reset_state from re-enabling the FTQ.
-                # Squash and reset_state also clear entries; lock and invalidate
-                # do not.
                 for tid in range(s._max_threads):
                     if s._pending_squash[tid]:
-                        # Squash: clear entries, compact, set VALID
-                        for entry in s._entries:
-                            if entry.valid and entry.tid == tid:
-                                entry.valid = False
-                                s._count -= 1
-                        s._compact()
+                        # Squash: clear entries, set VALID
+                        s._sm.reset(tid)
                         s._ftq_status[tid] = FTQCL.VALID
                         s._head_valid[tid] = False
                         s._head_reg[tid] = None
@@ -958,16 +734,12 @@ class FTQCL(Component):
                         s._ftq_status[tid] = FTQCL.LOCKED
                     elif s._pending_invalidate[tid]:
                         # Invalidate: set INVALID if non-empty
-                        if s._count_for_tid(tid) > 0:
+                        if s._sm.count[tid] > 0:
                             s._ftq_status[tid] = FTQCL.INVALID
                             s._head_valid[tid] = False
                     elif s._pending_reset_state[tid]:
-                        # Reset state: clear entries, compact, set VALID
-                        for entry in s._entries:
-                            if entry.valid and entry.tid == tid:
-                                entry.valid = False
-                                s._count -= 1
-                        s._compact()
+                        # Reset state: clear entries, set VALID
+                        s._sm.reset(tid)
                         s._ftq_status[tid] = FTQCL.VALID
                         s._head_valid[tid] = False
                         s._head_reg[tid] = None

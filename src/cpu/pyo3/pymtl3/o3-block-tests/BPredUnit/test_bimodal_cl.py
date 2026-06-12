@@ -11,8 +11,6 @@ from o3.bimodal_cl import BimodalCL
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
@@ -135,7 +133,7 @@ class TestBimodalSquash:
     """Bimodal squash_req — release checkpoint (no GHR to restore)."""
 
     def test_squash_releases_checkpoint(self):
-        """Squash releases the checkpoint entry (no GHR to restore in bimodal)."""
+        """Squash keeps the anchor entry; younger entries are released."""
         b = make_bimodal()
         # First do a lookup to allocate a checkpoint
         lookup_req = CPredLookupReq(
@@ -144,41 +142,19 @@ class TestBimodalSquash:
             cPred_lookup_tid=0,
         )
         resp = b.lookup_req(lookup_req)
-        hist_idx = resp.cPred_lookup_hist_idx
-        assert b._chkpt.count == 1
+        bb_idx = resp.cPred_lookup_bb_idx
+        assert b._chkpt.count[0] == 1
 
-        # Squash should release the checkpoint
+        # Squash should keep the anchor entry (squash_to keeps anchor)
         squash_req = CPredSquashReq(
             cPred_squash_valid=True,
             cPred_squash_tid=0,
-            cPred_squash_hist_idx=hist_idx,
+            cPred_squash_bb_idx=bb_idx,
         )
         b.squash_req(squash_req)
         b.apply_update_ff()
-        assert b._chkpt.count == 0
-
-
-# ---------------------------------------------------------------------------
-# TestBimodalPlaceholder
-# ---------------------------------------------------------------------------
-
-
-class TestBimodalPlaceholder:
-    """Bimodal placeholder_req — allocate checkpoint without state change."""
-
-    def test_placeholder_allocates_checkpoint(self):
-        """Placeholder allocates a checkpoint but does not change counters."""
-        b = make_bimodal()
-        req = CPredPlaceholderReq(
-            cPred_placeholder_valid=True,
-            cPred_placeholder_pc=0x200,
-            cPred_placeholder_tid=0,
-        )
-        resp = b.placeholder_req(req)
-        # Checkpoint allocated
-        assert b._chkpt.count == 1
-        # Counters unchanged
-        assert all(c == 0 for c in b.counters)
+        # Anchor entry is kept by squash_to; it will be released during commit
+        assert b._chkpt.count[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +175,7 @@ class TestBimodalTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        idx = resp.cPred_lookup_hist_idx
+        idx = resp.cPred_lookup_bb_idx
         counter_idx = bimodal._compute_index(0x100)
         counter_before = bimodal.counters[counter_idx]
         bimodal.train_req(
@@ -208,7 +184,7 @@ class TestBimodalTrainSquashed:
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=idx,
+                cPred_train_bb_idx=idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
@@ -226,18 +202,18 @@ class TestBimodalTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        hist_idx = resp.cPred_lookup_hist_idx
-        assert b._chkpt.count == 1
+        bb_idx = resp.cPred_lookup_bb_idx
+        assert b._chkpt.count[0] == 1
         b.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
                 cPred_train_pc=0x100,
                 cPred_train_tid=0,
                 cPred_train_taken=True,
-                cPred_train_hist_idx=hist_idx,
+                cPred_train_bb_idx=bb_idx,
                 cPred_train_squashed=True,
                 cPred_train_target=0x200,
             )
         )
         b.apply_update_ff()
-        assert b._chkpt.count == 0
+        assert b._chkpt.count[0] == 0

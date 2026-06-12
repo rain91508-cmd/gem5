@@ -104,7 +104,7 @@ class TestRASPush:
         )
         resp = ras.push_req(req)
         # Checkpoint should exist at the returned hist_idx
-        ckpt = ras.ckpt_sram.read(resp.ras_push_hist_idx)
+        ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_hist_idx)
         assert ckpt["valid"] is True
         assert ckpt["tid"] == 0
         assert ckpt["pushed"] is True
@@ -297,7 +297,7 @@ class TestRASCommit:
         )
         hist_idx = push_resp.ras_push_hist_idx
         # Verify checkpoint is valid
-        ckpt = ras.ckpt_sram.read(hist_idx)
+        ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt["valid"] is True
         # Commit
         commit_req = RASCommitReq(
@@ -308,7 +308,7 @@ class TestRASCommit:
         ras.commit_req(commit_req)
         _apply_commit(ras)
         # Checkpoint should be invalidated
-        ckpt = ras.ckpt_sram.read(hist_idx)
+        ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt["valid"] is False
 
     def test_commit_preserves_ras_state(self):

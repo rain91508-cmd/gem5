@@ -84,7 +84,7 @@ class TestBACThreadStatusFSM:
             bc_commit_squash=[True],
             bc_commit_pc=[0x2000],
             bc_mispredict_inst_valid=[False],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -112,7 +112,7 @@ class TestBACThreadStatusFSM:
         # Fill the FTQ
         for i in range(2):
             bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=i + 1)
+                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=i + 1)
             )
             tick_ftq(bac.ftq)
         assert bac.ftq.is_full() is True
@@ -185,7 +185,7 @@ class TestCheckSignalsAndUpdate:
             bc_commit_pc=[0x2000],
             bc_mispredict_inst_valid=[True],
             bc_mispredict_inst_is_control=[True],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
             bc_branch_taken=[True],
         )
         bac.tick_req_ifc(tick_req)
@@ -202,7 +202,7 @@ class TestCheckSignalsAndUpdate:
             bc_commit_squash=[True],
             bc_commit_pc=[0x2000],
             bc_mispredict_inst_valid=[False],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -214,7 +214,7 @@ class TestCheckSignalsAndUpdate:
         bac.set_status(0, BACStatus.Running)
 
         tick_req = make_tick_req(
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
         )
         # This should process the update and fall through to
         # priority 13 (Idle -> Running)
@@ -233,7 +233,7 @@ class TestCheckSignalsAndUpdate:
             bc_decode_next_pc=[0x3000],
             bc_decode_branch_mispredict=[True],
             bc_decode_branch_taken=[True],
-            bc_decode_done_seqnum=[50],
+            bc_decode_bb_idx=[50],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -249,7 +249,7 @@ class TestCheckSignalsAndUpdate:
             bc_decode_squash=[True],
             bc_decode_next_pc=[0x3000],
             bc_decode_branch_mispredict=[False],
-            bc_decode_done_seqnum=[50],
+            bc_decode_bb_idx=[50],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -265,10 +265,10 @@ class TestCheckSignalsAndUpdate:
             bc_commit_squash=[True],
             bc_commit_pc=[0x2000],
             bc_mispredict_inst_valid=[False],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
             bc_decode_squash=[True],
             bc_decode_next_pc=[0x3000],
-            bc_decode_done_seqnum=[50],
+            bc_decode_bb_idx=[50],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -285,7 +285,7 @@ class TestCheckSignalsAndUpdate:
             bc_commit_pc=[0x2000],
             bc_mispredict_inst_valid=[True],
             bc_mispredict_inst_is_control=[False],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -299,7 +299,7 @@ class TestSquashHandling:
         """squash() flushes FTQ and redirects bacPC."""
         bac = make_bac()
         bac.ftq.insert(
-            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1)
+            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1)
         )
         tick_ftq(bac.ftq)
         assert bac.ftq.is_empty(0) is False
@@ -324,30 +324,39 @@ class TestSquashHandling:
         assert bac.get_status(0) == BACStatus.Running
 
     def test_squash_bpu_histories(self):
-        """squashBpuHistories reverts FTQ-anchored histories."""
+        """squashBpuHistories calls bpu_squash_to with oldest FTQ anchor."""
         bac = make_bac()
+        call_log = []
+
+        def mock_squash_to(req):
+            call_log.append(req)
+
+        bac.bpu_squash_to._method = mock_squash_to
+        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
+        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
+
         # Insert entries with bpred_hist
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=10
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=2, ftq_bpred_hist=20
+                ftq_entry_valid=True, ftq_bb_idx=2, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
 
         bac._squash_bpu_histories(0)
 
-        # Check that bpred_hist was cleared (use get_all_entries to
-        # access actual FTQEntry objects, not the FTQHeadEntry copy)
-        for entry in bac.ftq.get_all_entries(0):
-            assert entry.bpred_hist == 0
+        # Should have called bpu_squash_to once with the oldest anchor
+        assert len(call_log) == 1
+        assert call_log[0].squash_to_bb_idx == 10
+        assert call_log[0].squash_to_valid is True
 
 
 class TestBacResteer:
@@ -375,7 +384,7 @@ class TestBacResteer:
         """bacResteer with invalidate_ftq invalidates FTQ."""
         bac = make_bac()
         bac.ftq.insert(
-            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1)
+            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1)
         )
         tick_ftq(bac.ftq)
         assert bac.ftq.is_ready(0) is True
@@ -454,7 +463,7 @@ class TestClearStates:
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
         bac.ftq.insert(
-            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=1)
+            0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=1)
         )
         tick_ftq(bac.ftq)
 
@@ -598,7 +607,7 @@ class TestUpdatePC:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
@@ -618,21 +627,6 @@ class TestUpdatePC:
         )
         resp = bac.update_pc(req)
         assert resp.updatepc_ft_consumed is True
-
-
-class TestFTSeqCounter:
-    """FT sequence number counter."""
-
-    def test_seq_counter_increments(self):
-        """FT sequence counter increments on each call."""
-        bac = make_bac()
-        assert bac._next_ft_seq_counter == 0
-        seq1 = bac.get_and_increment_ft_seq()
-        assert seq1 == 0
-        assert bac._next_ft_seq_counter == 1
-        seq2 = bac.get_and_increment_ft_seq()
-        assert seq2 == 1
-        assert bac._next_ft_seq_counter == 2
 
 
 class TestGenerateFetchTargets:
@@ -675,7 +669,7 @@ class TestGenerateFetchTargets:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=idx + 1,
+                bpu_predict_bb_idx=idx + 1,
             )
 
         # Override BPU interface methods
@@ -713,7 +707,7 @@ class TestGenerateFetchTargets:
                     bpu_predict_resp_valid=True,
                     bpu_predict_taken=True,
                     bpu_predict_target=0x2000,
-                    bpu_predict_hist_ptr=5,
+                    bpu_predict_bb_idx=5,
                 ),
             ],
         )
@@ -730,7 +724,7 @@ class TestGenerateFetchTargets:
         assert entry.is_branch is True
         assert entry.branch_taken is True
         assert entry.pred_target == 0x2000
-        assert entry.bpred_hist == 5
+        assert entry.bpu_history_valid is True
 
         # bacPC should be redirected to predicted target
         assert bac.get_pc(0) == 0x2000
@@ -746,7 +740,7 @@ class TestGenerateFetchTargets:
                     bpu_predict_resp_valid=True,
                     bpu_predict_taken=False,
                     bpu_predict_target=0,
-                    bpu_predict_hist_ptr=3,
+                    bpu_predict_bb_idx=3,
                 ),
             ],
         )
@@ -794,7 +788,7 @@ class TestGenerateFetchTargets:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x2000,
-                bpu_predict_hist_ptr=1,
+                bpu_predict_bb_idx=1,
             )
 
         bac.bpu.btb.access_req = mock_btb_access
@@ -817,7 +811,7 @@ class TestGenerateFetchTargets:
         # Fill FTQ to capacity (8 entries default)
         for i in range(7):  # 7 entries, one more will fill it
             bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=i + 1)
+                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=i + 1)
             )
             tick_ftq(bac.ftq)
 
@@ -833,31 +827,6 @@ class TestGenerateFetchTargets:
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.FTQFull
 
-    def test_ft_seq_counter_increments_on_predict(self):
-        """FT sequence counter increments when BPU predict is called."""
-        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
-
-        bac = self._make_bac_with_mock_bpu(
-            btb_hits={0x1000},
-            pred_responses=[
-                BPUPredictResp(
-                    bpu_predict_resp_valid=True,
-                    bpu_predict_taken=True,
-                    bpu_predict_target=0x2000,
-                    bpu_predict_hist_ptr=1,
-                ),
-            ],
-        )
-        bac.set_status(0, BACStatus.Running)
-        bac.set_pc(0, 0x1000)
-        initial_seq = bac._next_ft_seq_counter
-
-        bac._generate_fetch_targets(0)
-        tick_ftq(bac.ftq)
-
-        # FT seq counter should have incremented for the predict call
-        assert bac._next_ft_seq_counter > initial_seq
-
 
 class TestUpdatePreDecode:
     """Group 7: updatePreDecode() reconciliation."""
@@ -872,13 +841,13 @@ class TestUpdatePreDecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
                 ftq_branch_taken=True,
                 ftq_pred_target=0x2000,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
@@ -923,11 +892,11 @@ class TestUpdatePreDecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(bac.ftq)
@@ -953,11 +922,11 @@ class TestUpdatePreDecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=0,  # No history
+                ftq_bpu_history_valid=False,  # No history
             ),
         )
         tick_ftq(bac.ftq)
@@ -986,7 +955,7 @@ class TestUpdatePreDecode:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x3000,
-                bpu_predict_hist_ptr=7,
+                bpu_predict_bb_idx=7,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -996,11 +965,11 @@ class TestUpdatePreDecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=0,
+                ftq_bpu_history_valid=False,
             ),
         )
         tick_ftq(bac.ftq)
@@ -1045,11 +1014,11 @@ class TestUpdatePreDecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
@@ -1229,120 +1198,127 @@ class TestBacResteerAck:
         assert bac._next_pending_resteer_ack[0] is False
 
 
-class TestBPUSquashHistory:
-    """Group 5.1: bpu_squash_history interface (Section 2.7.1, 3.4.5)."""
+class TestBPUSquashTo:
+    """Group 5.1: bpu_squash_to interface (Section 2.7.1, 3.4.5)."""
 
-    def test_squash_histories_calls_bpu_squash_history(self):
-        """_squash_bpu_histories calls bpu_squash_history for each entry.
+    def test_squash_to_calls_bpu_squash_to(self):
+        """_squash_bpu_histories calls bpu_squash_to with oldest anchor.
 
-        Spec reference: Section 2.7.1 — iterates FTQ entries in reverse,
-        calling bpu_squash_history with the entry's bpred_hist as anchor.
+        Spec reference: Section 2.7.1 — uses get_oldest_bpu_anchor to find
+        the oldest entry, then calls bpu_squash_to with that anchor.
         """
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(req):
+        def mock_squash_to(req):
             call_log.append(
                 {
-                    "valid": req.squash_history_valid,
-                    "anchor": req.squash_history_anchor,
+                    "valid": req.squash_to_valid,
+                    "anchor": req.squash_to_bb_idx,
                 }
             )
 
-        bac.bpu_squash_history._method = mock_squash_history
+        bac.bpu_squash_to._method = mock_squash_to
+        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
+        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
 
         # Insert FTQ entries with bpred_hist
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=10
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=2, ftq_bpred_hist=20
+                ftq_entry_valid=True, ftq_bb_idx=2, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
 
         bac._squash_bpu_histories(0)
 
-        # Should have called bpu_squash_history for each entry
-        assert len(call_log) == 2
-        # Entries are iterated in reverse (tail-to-head)
-        anchors = [c["anchor"] for c in call_log]
-        assert 10 in anchors
-        assert 20 in anchors
-        # All calls should have valid=True
-        assert all(c["valid"] for c in call_log)
+        # Should have called bpu_squash_to once with the oldest anchor
+        assert len(call_log) == 1
+        assert call_log[0]["anchor"] == 10
+        assert call_log[0]["valid"] is True
 
-    def test_squash_histories_skips_zero_hist(self):
-        """Entries with bpred_hist=0 are skipped."""
+    def test_squash_to_skips_zero_hist(self):
+        """Entries with bpred_hist=0 (bpu_history_valid=False) are skipped by get_oldest_bpu_anchor."""
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(req):
-            call_log.append(req.squash_history_anchor)
+        def mock_squash_to(req):
+            call_log.append(req.squash_to_bb_idx)
 
-        bac.bpu_squash_history._method = mock_squash_history
+        bac.bpu_squash_to._method = mock_squash_to
+        # Mock ftq_get_oldest_bpu_anchor to return the anchor of the entry
+        # with bpred_hist=5, skipping the entry with bpred_hist=0
+        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 5
 
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=0
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_bpu_history_valid=False
             ),
         )
         tick_ftq(bac.ftq)
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=2, ftq_bpred_hist=5
+                ftq_entry_valid=True, ftq_bb_idx=2, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
 
         bac._squash_bpu_histories(0)
 
-        # Both entries have bpu_history_valid=True (FTQ sets it implicitly
-        # at insertion per Section 2.1), so both trigger squash_history calls
-        assert len(call_log) == 2
-        assert 5 in call_log
-        assert 0 in call_log
+        # Should have called bpu_squash_to once with anchor=5
+        # (entry with bpred_hist=0 is skipped because bpu_history_valid=False)
+        assert len(call_log) == 1
+        assert call_log[0] == 5
 
-    def test_squash_histories_clears_bpred_hist(self):
-        """After _squash_bpu_histories, all bpred_hist entries are 0."""
+    def test_squash_to_clears_bpred_hist(self):
+        """After _squash_bpu_histories, bpu_squash_to is called with the oldest anchor."""
         bac = make_bac()
-        bac.bpu_squash_history._method = lambda req: None
+        call_log = []
+
+        def mock_squash_to(req):
+            call_log.append(req)
+
+        bac.bpu_squash_to._method = mock_squash_to
+        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
+        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
 
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=10
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=2, ftq_bpred_hist=20
+                ftq_entry_valid=True, ftq_bb_idx=2, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
 
         bac._squash_bpu_histories(0)
 
-        # All entries should have bpred_hist=0
-        entries = bac.ftq.get_all_entries(0)
-        for entry in entries:
-            assert entry.bpred_hist == 0
+        # bpu_squash_to should have been called once with the oldest anchor
+        assert len(call_log) == 1
+        assert call_log[0].squash_to_bb_idx == 10
+        assert call_log[0].squash_to_valid is True
 
-    def test_squash_histories_empty_ftq(self):
+    def test_squash_to_empty_ftq(self):
         """_squash_bpu_histories on empty FTQ does nothing."""
         bac = make_bac()
         call_log = []
-        bac.bpu_squash_history._method = lambda req: call_log.append(1)
+        bac.bpu_squash_to._method = lambda req: call_log.append(1)
 
         bac._squash_bpu_histories(0)
         assert len(call_log) == 0
@@ -1366,7 +1342,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x3000,
-                bpu_predict_hist_ptr=7,
+                bpu_predict_bb_idx=7,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -1388,7 +1364,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=3,
+                bpu_predict_bb_idx=3,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -1398,26 +1374,6 @@ class TestDoPredictForPredecode:
         )
         assert taken is False
         assert target == 0
-
-    def test_do_predict_for_predecode_increments_seq(self):
-        """_do_predict_for_predecode increments _next_ft_seq_counter."""
-        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
-
-        bac = make_bac()
-
-        def mock_predict(req):
-            return BPUPredictResp(
-                bpu_predict_resp_valid=True,
-                bpu_predict_taken=False,
-                bpu_predict_target=0,
-                bpu_predict_hist_ptr=1,
-            )
-
-        bac.bpu_predict_req._method = mock_predict
-        initial_seq = bac._next_ft_seq_counter
-
-        bac._do_predict_for_predecode(0, 0x1000, BranchType.DirectCond)
-        assert bac._next_ft_seq_counter == initial_seq + 1
 
     def test_update_pre_decode_calls_predict_for_no_entry(self):
         """updatePreDecode with no FTQ entry calls predict directly.
@@ -1436,7 +1392,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x5000,
-                bpu_predict_hist_ptr=99,
+                bpu_predict_bb_idx=99,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -1470,7 +1426,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=77,
+                bpu_predict_bb_idx=77,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -1480,11 +1436,11 @@ class TestDoPredictForPredecode:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(bac.ftq)
@@ -1505,25 +1461,25 @@ class TestDoPredictForPredecode:
 class TestSpecCrossCheckGaps:
     """Cross-check tests for spec-to-implementation gaps (GAP-2 through GAP-5)."""
 
-    def test_squash_history_passes_tid(self):
-        """GAP-2: _squash_bpu_histories must pass tid to bpu_squash_history.
+    def test_squash_to_passes_tid(self):
+        """GAP-2: _squash_bpu_histories must pass tid to bpu_squash_to.
 
-        Spec reference: Section 2.7.1 — bpu_squash_history requires tid
+        Spec reference: Section 2.7.1 — bpu_squash_to requires tid
         to correctly identify which thread's history to squash.
         """
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(req):
+        def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_history._method = mock_squash_history
+        bac.bpu_squash_to._method = mock_squash_to
 
         # Insert FTQ entries with bpred_hist for thread 0
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_entry_valid=True, ftq_seqnum=1, ftq_bpred_hist=10
+                ftq_entry_valid=True, ftq_bb_idx=1, ftq_bpu_history_valid=True
             ),
         )
         tick_ftq(bac.ftq)
@@ -1532,25 +1488,25 @@ class TestSpecCrossCheckGaps:
 
         # Verify tid was passed in the call
         assert len(call_log) == 1
-        assert call_log[0].squash_history_tid == 0
+        assert call_log[0].squash_to_tid == 0
 
-    def test_squash_history_passes_tid_nonzero(self):
+    def test_squash_to_passes_tid_nonzero(self):
         """GAP-2: _squash_bpu_histories passes correct tid for thread != 0."""
         bac = make_bac(num_threads=2)
         call_log = []
 
-        def mock_squash_history(req):
+        def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_history._method = mock_squash_history
+        bac.bpu_squash_to._method = mock_squash_to
 
         # Insert FTQ entries for thread 1
         bac.ftq.insert(
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
-                ftq_bpred_hist=10,
+                ftq_bb_idx=1,
+                ftq_bpu_history_valid=True,
                 ftq_tid=1,
             ),
         )
@@ -1559,7 +1515,7 @@ class TestSpecCrossCheckGaps:
         bac._squash_bpu_histories(1)
 
         assert len(call_log) == 1
-        assert call_log[0].squash_history_tid == 1
+        assert call_log[0].squash_to_tid == 1
 
     def test_status_change_on_ftq_full_in_generation(self):
         """GAP-4: tick() returns status_change=True when FTQ becomes full
@@ -1578,7 +1534,7 @@ class TestSpecCrossCheckGaps:
         # Fill FTQ to 7/8 entries
         for i in range(7):
             bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_seqnum=i + 1)
+                0, make_ftq_insert_req(ftq_entry_valid=True, ftq_bb_idx=i + 1)
             )
             tick_ftq(bac.ftq)
 
@@ -1591,7 +1547,7 @@ class TestSpecCrossCheckGaps:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=1,
+                bpu_predict_bb_idx=1,
             )
 
         bac.bpu.btb.access_req = mock_btb_access
@@ -1756,11 +1712,11 @@ class TestUpdatePreDecodeTypeMismatch:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
@@ -1797,13 +1753,13 @@ class TestUpdatePreDecodeTypeMismatch:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
                 ftq_branch_taken=True,
                 ftq_pred_target=0x2000,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
@@ -1835,7 +1791,7 @@ class TestBPUSMTAndValidation:
         """BPU-SMT: hist_buf uses global head/tail/count — no index collision.
 
         With 2 threads, predictions for both threads should allocate
-        distinct indices in the shared circular buffer.
+        distinct indices in the shared StorageManager.
         """
         from o3.bpred_unit_cl import BPredUnitCL
 
@@ -1843,23 +1799,23 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate for thread 0
-        idx0 = bpu._hist_alloc()
+        idx0 = bpu.hist_buf.alloc(0)
         # Allocate for thread 1
-        idx1 = bpu._hist_alloc()
+        idx1 = bpu.hist_buf.alloc(1)
 
         # Both should succeed
-        assert idx0 >= 0, "hist_alloc for tid=0 should succeed"
-        assert idx1 >= 0, "hist_alloc for tid=1 should succeed"
+        assert idx0 >= 0, "hist_buf.alloc for tid=0 should succeed"
+        assert idx1 >= 0, "hist_buf.alloc for tid=1 should succeed"
         # They must NOT collide — with global allocation, idx1 should be
-        # idx0 + 1 since they share a single tail pointer
+        # idx0 + 1 since they share a single free list
         assert idx1 != idx0, (
             f"hist_buf indices must not collide across threads: "
             f"tid0={idx0}, tid1={idx1}"
         )
         # Global count should be 2
         assert (
-            bpu.hist_count == 2
-        ), f"Global hist_count should be 2, got {bpu.hist_count}"
+            sum(bpu.hist_buf.count) == 2
+        ), f"Global hist_buf count should be 2, got {sum(bpu.hist_buf.count)}"
 
     def test_bpu_update_checks_valid(self):
         """BPU-VALID: _do_update with valid=False causes no state change."""
@@ -1869,43 +1825,38 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate a history entry manually
-        idx = bpu._hist_alloc()
+        idx = bpu.hist_buf.alloc(
+            0,
+            data={
+                "valid": True,
+                "type": BranchType.NoBranch,
+                "call": False,
+                "uncond": False,
+                "mispredict": False,
+                "condBbIdx": -1,
+                "rasBbIdx": -1,
+                "indBbIdx": -1,
+                "pc": 0x1000,
+                "target": 0,
+                "actuallyTaken": False,
+            },
+        )
         assert idx >= 0
-        bpu.hist_buf[idx] = {
-            "valid": True,
-            "seqnum": 10,
-            "tid": 0,
-            "pc": 0x1000,
-            "type": 0,
-            "call": False,
-            "uncond": False,
-            "predTaken": False,
-            "actuallyTaken": False,
-            "condPred": False,
-            "btbHit": False,
-            "targetProvider": 0,
-            "mispredict": False,
-            "target": 0,
-            "instSize": 4,
-            "condHistIdx": -1,
-            "indHistIdx": -1,
-            "rasHistIdx": -1,
-        }
 
-        count_before = bpu.hist_count
+        count_before = sum(bpu.hist_buf.count)
 
         # Call update with valid=False
         req = make_update_req(
             bpu_update_valid=False,
-            bpu_update_done_seqnum=10,
+            bpu_update_bb_idx=idx,
             bpu_update_tid=0,
         )
         bpu._do_update(req)
 
         # State should be unchanged
         assert (
-            bpu.hist_count == count_before
-        ), "hist_count should not change when update valid=False"
+            sum(bpu.hist_buf.count) == count_before
+        ), "hist_buf count should not change when update valid=False"
 
     def test_bpu_squash_checks_valid(self):
         """BPU-VALID: _do_squash with valid=False causes no state change."""
@@ -1915,91 +1866,71 @@ class TestBPUSMTAndValidation:
         bpu.reset = False
 
         # Allocate a history entry manually
-        idx = bpu._hist_alloc()
+        idx = bpu.hist_buf.alloc(
+            0,
+            data={
+                "valid": True,
+                "type": BranchType.NoBranch,
+                "call": False,
+                "uncond": False,
+                "mispredict": False,
+                "condBbIdx": -1,
+                "rasBbIdx": -1,
+                "indBbIdx": -1,
+                "pc": 0x1000,
+                "target": 0,
+                "actuallyTaken": False,
+            },
+        )
         assert idx >= 0
-        bpu.hist_buf[idx] = {
-            "valid": True,
-            "seqnum": 10,
-            "tid": 0,
-            "pc": 0x1000,
-            "type": 0,
-            "call": False,
-            "uncond": False,
-            "predTaken": False,
-            "actuallyTaken": False,
-            "condPred": False,
-            "btbHit": False,
-            "targetProvider": 0,
-            "mispredict": False,
-            "target": 0,
-            "instSize": 4,
-            "condHistIdx": -1,
-            "indHistIdx": -1,
-            "rasHistIdx": -1,
-        }
 
-        count_before = bpu.hist_count
+        count_before = sum(bpu.hist_buf.count)
 
         # Call squash with valid=False
         req = make_squash_req(
             bpu_squash_valid=False,
-            bpu_squash_seqnum=5,
+            bpu_squash_bb_idx=idx,
             bpu_squash_tid=0,
         )
         bpu._do_squash(req)
 
         # State should be unchanged
         assert (
-            bpu.hist_count == count_before
-        ), "hist_count should not change when squash valid=False"
-
-    def test_ftq_entry_has_actually_taken(self):
-        """FTQ-FIELDS: FTQEntry has actually_taken field."""
-        from o3.ftq_cl import FTQEntry
-
-        entry = FTQEntry()
-        assert hasattr(
-            entry, "actually_taken"
-        ), "FTQEntry must have actually_taken field"
-        assert (
-            entry.actually_taken is False
-        ), "actually_taken default should be False"
+            sum(bpu.hist_buf.count) == count_before
+        ), "hist_buf count should not change when squash valid=False"
 
     def test_ftq_entry_has_bpu_history_valid(self):
-        """FTQ-FIELDS: FTQEntry has bpu_history_valid field."""
-        from o3.ftq_cl import FTQEntry
+        """FTQ-FIELDS: FTQ entry dict has bpu_history_valid field."""
+        from o3.ftq_cl import _make_ftq_entry
 
-        entry = FTQEntry()
-        assert hasattr(
-            entry, "bpu_history_valid"
-        ), "FTQEntry must have bpu_history_valid field"
+        entry = _make_ftq_entry()
         assert (
-            entry.bpu_history_valid is False
+            "bpu_history_valid" in entry
+        ), "FTQ entry must have bpu_history_valid key"
+        assert (
+            entry["bpu_history_valid"] is False
         ), "bpu_history_valid default should be False"
 
-    def test_squash_histories_uses_bpu_history_valid(self):
-        """FTQ-FIELDS: squashBpuHistories uses bpu_history_valid, not bpred_hist!=0.
+    def test_squash_to_uses_bpu_history_valid(self):
+        """FTQ-FIELDS: squashBpuHistories uses bpu_history_valid flag.
 
-        Insert an entry with bpu_history_valid=True and bpred_hist=0.
-        The squash should call bpu_squash_history for it, since
-        bpred_hist=0 can be a valid index.
+        Insert an entry with bpu_history_valid=True.
+        The squash should call bpu_squash_to for it.
         """
         bac = make_bac()
         call_log = []
 
-        def mock_squash_history(req):
+        def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_history._method = mock_squash_history
+        bac.bpu_squash_to._method = mock_squash_to
 
-        # Insert FTQ entry with bpu_history_valid=True and bpred_hist=0
-        # (bpred_hist=0 is a valid index, but old code skips it)
+        # Insert FTQ entry with bpu_history_valid=True
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
-                ftq_bpred_hist=0,
+                ftq_bb_idx=1,
                 ftq_bpu_history_valid=True,
             ),
         )
@@ -2007,12 +1938,12 @@ class TestBPUSMTAndValidation:
 
         bac._squash_bpu_histories(0)
 
-        # Should have called bpu_squash_history even though bpred_hist=0
+        # Should have called bpu_squash_to
         assert len(call_log) == 1, (
-            f"Expected 1 squash_history call for bpu_history_valid=True "
-            f"entry with bpred_hist=0, got {len(call_log)}"
+            f"Expected 1 squash_to call for bpu_history_valid=True "
+            f"entry, got {len(call_log)}"
         )
-        assert call_log[0].squash_history_anchor == 0
+        assert call_log[0].squash_to_bb_idx == 1
 
 
 class TestBACSpecGapsRound2:
@@ -2042,7 +1973,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=3,
+                bpu_predict_bb_idx=3,
             )
 
         bac.bpu.btb.access_req = mock_btb_access
@@ -2126,7 +2057,7 @@ class TestBACSpecGapsRound2:
             bc_commit_squash=[True],
             bc_commit_pc=[0x3000],
             bc_mispredict_inst_valid=[False],
-            bc_done_seqnum=[100],
+            bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -2161,7 +2092,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=42,
+                bpu_predict_bb_idx=42,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -2171,11 +2102,11 @@ class TestBACSpecGapsRound2:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(bac.ftq)
@@ -2192,12 +2123,12 @@ class TestBACSpecGapsRound2:
         # Verify predict was called with correct PC and tid
         assert len(predict_calls) == 1
         pred_req = predict_calls[0]
-        assert pred_req.bpu_predict_pc == 0x1004, (
-            f"predict should be for PC 0x1004, got {pred_req.bpu_predict_pc}"
-        )
-        assert pred_req.bpu_predict_tid == 0, (
-            f"predict should be for tid=0, got {pred_req.bpu_predict_tid}"
-        )
+        assert (
+            pred_req.bpu_predict_pc == 0x1004
+        ), f"predict should be for PC 0x1004, got {pred_req.bpu_predict_pc}"
+        assert (
+            pred_req.bpu_predict_tid == 0
+        ), f"predict should be for tid=0, got {pred_req.bpu_predict_tid}"
 
     def test_case3_squash_before_predict(self):
         """GAP M4: Case 3 calls squashBpuHistories before prediction.
@@ -2228,7 +2159,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=True,
                 bpu_predict_target=0x3000,
-                bpu_predict_hist_ptr=7,
+                bpu_predict_bb_idx=7,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -2238,11 +2169,11 @@ class TestBACSpecGapsRound2:
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=0,
+                ftq_bpu_history_valid=False,
             ),
         )
         tick_ftq(bac.ftq)
@@ -2278,27 +2209,25 @@ class TestBACSpecGapsRound2:
 
 
 class TestRound3Gaps:
-    """Round 3 gap tests: GAP-1 (actuallyTaken write-back), GAP-2 (Case 2 tid),
-    GAP-3 (updatePreDecode seqnum lookup).
+    """Round 3 gap tests: GAP-1 (commit triggers BPU update), GAP-2 (Case 2 tid),
+    GAP-3 (updatePreDecode bb_idx lookup).
     """
 
-    def test_actually_taken_written_on_commit_done_seqnum(self):
-        """GAP-1: actuallyTaken is written to FTQ entry on commit doneSeqNum.
+    def test_commit_bb_idx_triggers_bpu_update(self):
+        """GAP-1: commit with bc_bb_idx triggers BPU update (training).
 
         Spec reference: Section 3.4.2.1 — BAC receives the backward bus
-        signal from Commit, identifies the matching FTQ entry by
-        bc_done_seqnum, and writes the actuallyTaken value into the FTQ
-        metadata.
+        signal from Commit with bc_bb_idx, and sends a BPU update request.
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
 
-        # Insert an FTQ entry with seqnum=42
+        # Insert an FTQ entry with bb_idx=42
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=42,
+                ftq_bb_idx=42,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
@@ -2306,54 +2235,59 @@ class TestRound3Gaps:
         )
         tick_ftq(bac.ftq)
 
-        # Verify initially not taken
-        _, entry = bac.ftq.find_entry_by_seqnum(42, 0)
-        assert entry is not None
-        assert entry.actually_taken is False
+        # Capture BPU update calls
+        update_calls = []
+        original_update = bac.bpu_update_req._method
 
-        # Tick with commit doneSeqNum=42 and bc_branch_taken=True
+        def mock_update(req):
+            update_calls.append(req)
+
+        bac.bpu_update_req._method = mock_update
+
+        # Tick with commit bc_bb_idx=42 and bc_branch_taken=True
         tick_req = make_tick_req(
-            bc_done_seqnum=[42],
+            bc_bb_idx=[42],
             bc_branch_taken=[True],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # Verify FTQ entry actually_taken is now True
-        _, entry = bac.ftq.find_entry_by_seqnum(42, 0)
-        assert entry is not None
-        assert entry.actually_taken is True, (
-            "FTQ entry actually_taken should be True after commit doneSeqNum "
-            "with bc_branch_taken=True"
+        # Verify BPU update was called with the correct bb_idx
+        assert (
+            len(update_calls) == 1
+        ), f"Expected 1 BPU update call, got {len(update_calls)}"
+        assert update_calls[0].bpu_update_bb_idx == 42, (
+            f"BPU update should have bb_idx=42, "
+            f"got {update_calls[0].bpu_update_bb_idx}"
         )
+        assert update_calls[0].bpu_update_valid is True
 
-    def test_actually_taken_false_on_commit_not_taken(self):
-        """GAP-1: actuallyTaken=False written when bc_branch_taken=False."""
+    def test_commit_bb_idx_no_update_when_zero(self):
+        """GAP-1: commit with bc_bb_idx=0 does NOT trigger BPU update."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
 
-        # Insert FTQ entry with seqnum=10
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_entry_valid=True,
-                ftq_seqnum=10,
-                ftq_is_branch=True,
-            ),
-        )
-        tick_ftq(bac.ftq)
+        # Capture BPU update calls
+        update_calls = []
 
-        # Tick with doneSeqNum=10 and bc_branch_taken=False
+        def mock_update(req):
+            update_calls.append(req)
+
+        bac.bpu_update_req._method = mock_update
+
+        # Tick with commit bc_bb_idx=0 (no valid bb_idx)
         tick_req = make_tick_req(
-            bc_done_seqnum=[10],
+            bc_bb_idx=[0],
             bc_branch_taken=[False],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        _, entry = bac.ftq.find_entry_by_seqnum(10, 0)
-        assert entry is not None
-        assert entry.actually_taken is False
+        # Verify BPU update was NOT called
+        assert len(update_calls) == 0, (
+            f"Expected 0 BPU update calls when bc_bb_idx=0, "
+            f"got {len(update_calls)}"
+        )
 
     def test_case2_type_mismatch_calls_predict_with_tid(self):
         """GAP-2: Case 2 type mismatch calls predict with correct tid.
@@ -2376,7 +2310,7 @@ class TestRound3Gaps:
                 bpu_predict_resp_valid=True,
                 bpu_predict_taken=False,
                 bpu_predict_target=0,
-                bpu_predict_hist_ptr=42,
+                bpu_predict_bb_idx=42,
             )
 
         bac.bpu_predict_req._method = mock_predict
@@ -2386,11 +2320,11 @@ class TestRound3Gaps:
             1,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=1,
+                ftq_bb_idx=1,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
                 ftq_tid=1,
                 ftq_branch_type=BranchType.DirectCond,
             ),
@@ -2420,68 +2354,68 @@ class TestRound3Gaps:
             f"got {pred_req.bpu_predict_pc}"
         )
 
-    def test_update_pre_decode_uses_seqnum_lookup(self):
-        """GAP-3: updatePreDecode uses seqnum-based FTQ lookup, not read_head.
+    def test_update_pre_decode_uses_bb_idx_lookup(self):
+        """GAP-3: updatePreDecode uses bb_idx-based FTQ lookup, not read_head.
 
         Spec reference: Section 2.5 — updatePreDecode should locate the
-        FTQ entry by the instruction's seqnum, not by reading the head.
+        FTQ entry by the instruction's bb_idx, not by reading the head.
         This ensures correct reconciliation when multiple FTQ entries exist.
         """
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
 
         bac = make_bac()
 
-        # Insert two FTQ entries with different seqnums
-        # Entry 1: seqnum=5, end_pc=0x1010 (head)
+        # Insert two FTQ entries with different bb_idx values
+        # Entry 1: bb_idx=5, end_pc=0x1010 (head)
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=5,
+                ftq_bb_idx=5,
                 ftq_start_pc=0x1000,
                 ftq_end_pc=0x1010,
                 ftq_is_branch=True,
                 ftq_branch_taken=True,
                 ftq_pred_target=0x2000,
-                ftq_bpred_hist=10,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
         tick_ftq(bac.ftq)
-        # Entry 2: seqnum=6, end_pc=0x2020
+        # Entry 2: bb_idx=6, end_pc=0x2020
         bac.ftq.insert(
             0,
             make_ftq_insert_req(
                 ftq_entry_valid=True,
-                ftq_seqnum=6,
+                ftq_bb_idx=6,
                 ftq_start_pc=0x2000,
                 ftq_end_pc=0x2020,
                 ftq_is_branch=True,
                 ftq_branch_taken=False,
                 ftq_pred_target=0x2030,
-                ftq_bpred_hist=20,
+                ftq_bpu_history_valid=True,
                 ftq_branch_type=BranchType.DirectCond,
             ),
         )
         tick_ftq(bac.ftq)
 
-        # Call updatePreDecode with seqnum=6 (not the head entry)
+        # Call updatePreDecode with bb_idx=6 (not the head entry)
         req = UpdatePreDecodeReq(
             updatepd_req_valid=True,
             updatepd_tid=0,
-            updatepd_seqnum=6,
+            updatepd_bb_idx=6,
             updatepd_inst_pc=0x2020,
             updatepd_branch_type=BranchType.DirectCond,
         )
         resp = bac._update_pre_decode(req)
 
-        # Should find entry with seqnum=6 (not-taken prediction)
+        # Should find entry with bb_idx=6 (not-taken prediction)
         assert resp.updatepd_taken is False, (
-            "Should use seqnum=6 entry which has branch_taken=False, "
+            "Should use bb_idx=6 entry which has branch_taken=False, "
             f"got taken={resp.updatepd_taken}"
         )
         assert resp.updatepd_target == 0x2030, (
-            "Should use seqnum=6 entry's pred_target=0x2030, "
+            "Should use bb_idx=6 entry's pred_target=0x2030, "
             f"got target={resp.updatepd_target}"
         )
         assert resp.updatepd_hist_assigned is True

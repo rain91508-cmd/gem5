@@ -14,13 +14,10 @@ from .bpu_btb_lookup_ifc import (
 from .bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredPlaceholderReq,
-    CPredPlaceholderResp,
     CPredSquashReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
-from .bpu_insert_ifc import BPUInsertReq
 from .bpu_ipred_ifc import (
     IPredCommitReq,
     IPredCorrectReq,
@@ -28,10 +25,6 @@ from .bpu_ipred_ifc import (
     IPredLookupResp,
     IPredSpecUpdateReq,
     IPredSquashReq,
-)
-from .bpu_placeholder_ifc import (
-    BPUPlaceholderReq,
-    BPUPlaceholderResp,
 )
 
 # BPU external interfaces (BAC <-> BPU)
@@ -47,7 +40,10 @@ from .bpu_ras_ifc import (
     RASPushResp,
     RASSquashReq,
 )
-from .bpu_squash_ifc import BPUSquashReq
+from .bpu_squash_ifc import (
+    BPUSquashReq,
+    BPUSquashToReq,
+)
 from .bpu_update_ifc import BPUUpdateReq
 from .fetch_bac_ifc import (
     BACToFetchResteerResp,

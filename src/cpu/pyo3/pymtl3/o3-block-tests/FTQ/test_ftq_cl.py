@@ -1,8 +1,8 @@
 """Comprehensive tests for FTQCL component.
 
-Tests cover all 17 groups: construction/reset, insert, readHead, popHead,
-squash, invalidate, lock/unlock, resetState, status queries, backward
-iteration, control signal arbitration, head register / SRAM read bubble,
+Tests cover all 16 groups: construction/reset, insert, readHead, popHead,
+squash, invalidate, lock/unlock, resetState, status queries,
+control signal arbitration, head register / SRAM read bubble,
 SMT multi-thread, recovery timing, FTQ entry computed properties,
 concurrent operations, and edge cases.
 
@@ -167,7 +167,7 @@ class TestInsertOperations:
             ftq_pred_target=0x2000,
             ftq_is_branch=True,
             ftq_branch_taken=True,
-            ftq_bpred_hist=5,
+            ftq_bpu_history_valid=True,
         )
         ftq.insert(0, req)
         tick_ftq(ftq)
@@ -180,8 +180,6 @@ class TestInsertOperations:
         assert entry.pred_target == 0x2000
         assert entry.is_branch is True
         assert entry.branch_taken is True
-        assert entry.bpred_hist == 5
-        # bpu_history_valid is implicit True at insertion (Section 2.1)
         assert entry.bpu_history_valid is True
 
     def test_insert_empty_makes_head_valid(self):
@@ -224,38 +222,39 @@ class TestInsertOperations:
         tick_ftq(ftq)
         assert ftq.get_count() == 2
 
-    def test_insert_bpu_history_valid_implicit(self):
-        """bpu_history_valid is always True at insertion (Section 2.1).
+    def test_insert_bpu_history_valid_default(self):
+        """bpu_history_valid defaults to False on FTQInsertReq.
 
-        Spec reference: Section 2.1 - "Written by BAC at enqueue,
-        bpu_history_valid = 1". This is implicit and not carried on
-        the bac_to_ftq interface.
+        Spec reference: Frontend Block Spec v2.0 - bpu_history_valid
+        is an explicit field on bac_to_ftq (not implicit). BAC sets
+        it to True when a BPU anchor exists for this basic block.
         """
         ftq = make_ftq()
-        # Insert without bpred_hist - bpu_history_valid should still be True
+        # Insert without setting bpu_history_valid - defaults to False
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_ftq(ftq)
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
-        assert resp.head_entry.bpu_history_valid is True
+        assert resp.head_entry.bpu_history_valid is False
 
-    def test_insert_seqnum_forwarding(self):
-        """ft_seqnum is forwarded from bac_to_ftq to head register.
+    def test_insert_bb_idx_forwarding(self):
+        """ft_bb_idx is forwarded from bac_to_ftq to head register.
 
-        Spec reference: Section 9.2 - seqnum bypass: not stored in SRAM,
-        forwarded from bac_to_ftq pipeline register to ftq_to_fetch output.
+        Spec reference: Section 9.2 - bb_idx is the universal index
+        into StorageManager, forwarded from bac_to_ftq pipeline
+        register to ftq_to_fetch output.
         """
         ftq = make_ftq()
         req = make_ftq_insert_req(
-            ftq_tid=0, ftq_start_pc=0x1000, ftq_seqnum=42
+            ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42
         )
         ftq.insert(0, req)
         tick_ftq(ftq)
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
-        assert resp.head_entry.ft_seqnum == 42
+        assert resp.head_entry.ft_bb_idx == 42
 
 
 # =====================================================================
@@ -381,12 +380,7 @@ class TestPopHeadOperations:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_ftq(ftq)
 
-        # Clear bpu_history_valid so pop can succeed
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
-
+        # bpu_history_valid defaults to False, so pop can succeed
         req = make_pop_head_req(tid=0)
         resp = ftq.pop_head(req)
         assert resp.valid is True
@@ -407,7 +401,7 @@ class TestPopHeadOperations:
         req = make_ftq_insert_req(
             ftq_tid=0,
             ftq_start_pc=0x1000,
-            ftq_bpred_hist=5,
+            ftq_bpu_history_valid=True,
         )
         ftq.insert(0, req)
         tick_ftq(ftq)
@@ -458,7 +452,7 @@ class TestPopHeadOperations:
         # Case 1: bpu_history_valid (implicit True at insertion)
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_tid=0, ftq_bpred_hist=3),
+            make_ftq_insert_req(ftq_tid=0, ftq_bpu_history_valid=True),
         )
         tick_ftq(ftq)
         resp = ftq.pop_head(make_pop_head_req(tid=0))
@@ -490,10 +484,8 @@ class TestPopHeadOperations:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid on first entry so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -528,10 +520,8 @@ class TestPopHeadOperations:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Pop head
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -555,10 +545,8 @@ class TestPopHeadOperations:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)
@@ -579,10 +567,8 @@ class TestPopHeadOperations:
             tick_ftq(ftq)
 
         # Clear bpu_history_valid so pops succeed
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         for i in range(3):
             resp = ftq.read_head(0)
@@ -599,11 +585,11 @@ class TestPopHeadOperations:
         deasserts head_valid (FTQ → Invalid, consumption blocked).
         """
         ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
+        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bpu_history_valid=True))
         tick_ftq(ftq)
         assert ftq._head_valid[0] is True
 
-        # popHead Case 1: bpu_history_valid=True (implicit at insertion)
+        # popHead Case 1: bpu_history_valid=True
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)
 
@@ -617,7 +603,7 @@ class TestPopHeadOperations:
         No SRAM read is needed since the entry is not removed.
         """
         ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
+        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bpu_history_valid=True))
         tick_ftq(ftq)
 
         # popHead Case 1
@@ -664,7 +650,7 @@ class TestSquashOperations:
         assert ftq.get_status(0) == FTQCL.VALID
 
     def test_squash_resets_pointers(self):
-        """Squash compacts the buffer and resets head/tail."""
+        """Squash resets StorageManager head/tail/count for the thread."""
         ftq = make_ftq()
         for i in range(3):
             ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
@@ -672,9 +658,9 @@ class TestSquashOperations:
 
         ftq.squash(0)
         tick_ftq(ftq)
-        assert ftq._head == 0
-        assert ftq._tail == 0
-        assert ftq._count == 0
+        assert ftq._sm.head[0] == -1  # StorageManager.INVALID
+        assert ftq._sm.tail[0] == -1  # StorageManager.INVALID
+        assert ftq._sm.count[0] == 0
 
     def test_squash_from_invalid(self):
         """Squash from INVALID state sets VALID and clears entries."""
@@ -1131,11 +1117,7 @@ class TestStatusQueries:
         tick_ftq(ftq)
         assert ftq.is_empty(0) is False
 
-        # Clear bpu_history_valid before popHead (implicit True at insertion)
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        # bpu_history_valid defaults to False, so pop will succeed
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)
         # After pop, queue is empty
@@ -1154,98 +1136,6 @@ class TestStatusQueries:
         tick_ftq(ftq)
         assert ftq.is_empty(0) is False
         assert ftq.is_empty(1) is True
-
-
-# =====================================================================
-# Group 10: Backward Iteration
-# =====================================================================
-
-
-class TestBackwardIteration:
-    """Group 10: FTQ for_all_backward iteration."""
-
-    def test_for_all_backward_order(self):
-        """Iterates from tail to head (youngest to oldest)."""
-        ftq = make_ftq(ftq_entries=4)
-        for i in range(3):
-            ftq.insert(
-                0,
-                make_ftq_insert_req(
-                    ftq_tid=0, ftq_start_pc=0x1000 + i * 0x100
-                ),
-            )
-            tick_ftq(ftq)
-
-        pcs = []
-        ftq.for_all_backward(0, lambda e: pcs.append(e.start_pc))
-        # Reverse order: 0x1200, 0x1100, 0x1000
-        assert pcs == [0x1200, 0x1100, 0x1000]
-
-    def test_for_all_backward_empty(self):
-        """Backward iteration on empty FTQ does nothing."""
-        ftq = make_ftq()
-        called = []
-        ftq.for_all_backward(0, lambda e: called.append(e))
-        assert len(called) == 0
-
-    def test_for_all_backward_single(self):
-        """Backward iteration with single entry calls func once."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_ftq(ftq)
-
-        pcs = []
-        ftq.for_all_backward(0, lambda e: pcs.append(e.start_pc))
-        assert pcs == [0x1000]
-
-    def test_for_all_backward_clears_bpu_history(self):
-        """Backward iteration can clear bpu_history_valid on entries.
-
-        Note: The head_reg stores a copy (FTQHeadEntry), so modifying
-        the underlying FTQEntry does not update _head_reg. The entry
-        in the circular buffer IS modified, which affects future
-        pop_head behavior.
-        """
-        ftq = make_ftq()
-        ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_tid=0,
-                ftq_bpred_hist=5,
-            ),
-        )
-        tick_ftq(ftq)
-
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-            entry.bpred_hist = 0
-
-        ftq.for_all_backward(0, clear_history)
-
-        # The underlying FTQEntry is modified (affects pop_head behavior)
-        head_ftq_entry = ftq._find_head_for_tid(0)
-        assert head_ftq_entry.bpu_history_valid is False
-        assert head_ftq_entry.bpred_hist == 0
-
-        # pop_head should now succeed (bpu_history_valid cleared)
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.success is True
-
-    def test_for_all_backward_correct_thread(self):
-        """Backward iteration only visits entries for the specified thread."""
-        ftq = make_ftq(max_threads=2)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_ftq(ftq)
-        ftq.insert(1, make_ftq_insert_req(ftq_tid=1, ftq_start_pc=0x2000))
-        tick_ftq(ftq)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1100))
-        tick_ftq(ftq)
-
-        pcs = []
-        ftq.for_all_backward(0, lambda e: pcs.append(e.start_pc))
-        # Only tid=0 entries
-        assert 0x2000 not in pcs
-        assert pcs == [0x1100, 0x1000]
 
 
 # =====================================================================
@@ -1362,10 +1252,8 @@ class TestHeadRegisterAndBubble:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)  # Process pop, sets _sram_read_pending
@@ -1433,20 +1321,21 @@ class TestHeadRegisterAndBubble:
         assert ftq._head_reg[0].start_pc == 0x1000
         assert ftq._head_reg[0].end_pc == 0x1010
 
-    def test_head_reg_seqnum_forwarded(self):
-        """ft_seqnum is forwarded to head_reg on insert into empty queue.
+    def test_head_reg_bb_idx_forwarded(self):
+        """ft_bb_idx is forwarded to head_reg on insert into empty queue.
 
-        Spec reference: Section 9.2 - seqnum bypass from bac_to_ftq.
+        Spec reference: Section 9.2 - bb_idx is the universal index
+        into StorageManager, forwarded from bac_to_ftq.
         """
         ftq = make_ftq()
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_seqnum=99),
+            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=99),
         )
         tick_ftq(ftq)
 
         assert ftq._head_valid[0] is True
-        assert ftq._head_reg[0].ft_seqnum == 99
+        assert ftq._head_reg[0].ft_bb_idx == 99
 
 
 # =====================================================================
@@ -1486,10 +1375,8 @@ class TestSMTMultiThread:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid for tid=0
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)
@@ -1644,7 +1531,7 @@ class TestRecoveryTiming:
             0,
             make_ftq_insert_req(
                 ftq_tid=0,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(ftq)
@@ -1677,7 +1564,6 @@ class TestFTQEntryComputedProperties:
             "pred_target": 0x2000,
             "is_branch": True,
             "branch_taken": True,
-            "bpred_hist": 0,
             "bpu_history_valid": False,
         }
         defaults.update(kwargs)
@@ -1747,10 +1633,8 @@ class TestConcurrentOperations:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Insert and pop in same cycle
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x3000))
@@ -1784,10 +1668,8 @@ class TestConcurrentOperations:
         tick_ftq(ftq)
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.invalidate(0)
@@ -1820,10 +1702,8 @@ class TestEdgeCases:
         assert resp.head_entry.start_pc == 0x1000
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)
@@ -1843,10 +1723,8 @@ class TestEdgeCases:
             tick_ftq(ftq)
 
         # Clear bpu_history_valid so pops succeed
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Pop all entries
         for _ in range(4):
@@ -1907,7 +1785,7 @@ class TestEdgeCases:
             make_ftq_insert_req(
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(ftq)
@@ -1927,17 +1805,15 @@ class TestEdgeCases:
             make_ftq_insert_req(
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
-                ftq_bpred_hist=5,
+                ftq_bpu_history_valid=True,
             ),
         )
         tick_ftq(ftq)
 
         # Clear history via backward iteration
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-            entry.bpred_hist = 0
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            if entry["bpu_history_valid"]:
+                entry["bpu_history_valid"] = False
 
         # Now pop should succeed
         resp = ftq.pop_head(make_pop_head_req(tid=0))
@@ -1945,40 +1821,40 @@ class TestEdgeCases:
         tick_ftq(ftq)
         assert ftq.size(0) == 0
 
-    def test_seqnum_not_stored_in_sram(self):
-        """ft_seqnum is not stored in SRAM entries (Section 9.2 bypass).
+    def test_bb_idx_stored_in_sram(self):
+        """ft_bb_idx is stored in SRAM entries and read back after pop.
 
-        After pop+SRAM-read-bubble, the new head's seqnum should be 0
-        because seqnum is only forwarded on insert, not stored in SRAM.
+        Spec reference: Section 9.2 - bb_idx is the universal index
+        into StorageManager, stored in each entry dict. After pop+
+        SRAM-read-bubble, the new head's bb_idx is correctly read
+        from SRAM into the head register.
         """
         ftq = make_ftq()
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_seqnum=10),
+            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=10),
         )
         tick_ftq(ftq)
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000, ftq_seqnum=20),
+            make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000, ftq_bb_idx=20),
         )
         tick_ftq(ftq)
 
-        # First entry has seqnum=10 (forwarded on insert)
+        # First entry has bb_idx=10 (forwarded on insert)
         resp = ftq.read_head(0)
-        assert resp.head_entry.ft_seqnum == 10
+        assert resp.head_entry.ft_bb_idx == 10
 
         # Clear bpu_history_valid so pop succeeds
-        def clear_history(entry):
-            entry.bpu_history_valid = False
-
-        ftq.for_all_backward(0, clear_history)
+        for entry in ftq.get_all_entries(0):
+            entry["bpu_history_valid"] = False
 
         # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_ftq(ftq)  # Process pop
         tick_ftq(ftq)  # Resolve SRAM read bubble
 
-        # Second entry's seqnum is 0 (not stored in SRAM, bypass design)
+        # Second entry's bb_idx is correctly read from SRAM
         resp = ftq.read_head(0)
         assert resp.head_valid is True
-        assert resp.head_entry.ft_seqnum == 0  # seqnum bypassed, not in SRAM
+        assert resp.head_entry.ft_bb_idx == 20  # bb_idx stored in SRAM

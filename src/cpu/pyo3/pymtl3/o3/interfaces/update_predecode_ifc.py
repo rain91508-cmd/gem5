@@ -15,7 +15,7 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
-    _u48,
+    _u8,
     _u64,
 )
 
@@ -29,7 +29,7 @@ class UpdatePreDecodeReq:
 
     updatepd_req_valid: bool = False  # Request valid
     updatepd_tid: int = 0  # Thread ID
-    updatepd_seqnum: int = 0  # Instruction sequence number, SeqNumWidth=48
+    updatepd_bb_idx: int = 0  # Basic block index, BasicBlockIdxWidth=8
     updatepd_inst_pc: int = 0  # Branch instruction PC, AddrWidth=64
     updatepd_branch_type: int = 0  # Pre-decoded branch type, BranchTypeWidth=3
     updatepd_is_call: bool = False  # Branch is a call
@@ -46,7 +46,7 @@ class UpdatePreDecodeReq:
         return {
             "updatepd_req_valid": bool(self.updatepd_req_valid),
             "updatepd_tid": self.updatepd_tid,
-            "updatepd_seqnum": _u48(self.updatepd_seqnum),
+            "updatepd_bb_idx": _u8(self.updatepd_bb_idx),
             "updatepd_inst_pc": _u64(self.updatepd_inst_pc),
             "updatepd_branch_type": self.updatepd_branch_type & 0x7,
             "updatepd_is_call": bool(self.updatepd_is_call),
@@ -63,7 +63,7 @@ class UpdatePreDecodeReq:
         return cls(
             updatepd_req_valid=d.get("updatepd_req_valid", False),
             updatepd_tid=d.get("updatepd_tid", 0),
-            updatepd_seqnum=d.get("updatepd_seqnum", 0),
+            updatepd_bb_idx=d.get("updatepd_bb_idx", 0),
             updatepd_inst_pc=d.get("updatepd_inst_pc", 0),
             updatepd_branch_type=d.get("updatepd_branch_type", 0),
             updatepd_is_call=d.get("updatepd_is_call", False),
