@@ -1,6 +1,6 @@
 """SimpleIndirectPredictorCL — Indirect branch target predictor (CL implementation).
 
-Spec reference: BPredUnit Block Spec Section 3.8.3
+Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.3
 
 Set-associative target cache indexed by PC ^ GHR ^ path_history.
 GHR: per-thread global history register.
@@ -412,7 +412,7 @@ class SimpleIndirectPredictorCL(Component):
     def _do_squash_to(s, hist_idx):
         """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from hist_idx to tail.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR and
         path_hist, update tail pointer.
         """

@@ -1,6 +1,6 @@
 """FetchCL — Fetch stage orchestrator (CL implementation).
 
-Spec reference: Fetch Block Spec Sections 1-9
+Spec reference: Frontend Block Spec v2.0, Fetch Sections 1-9
 
 Orchestrates per-thread fetch state machines (PerThreadFetchCL) with
 SMT round-robin arbitration. Decoupled front-end mode only.

@@ -117,7 +117,7 @@ Each FTQ entry (FetchTarget) carries the following fields:
 | `is_branch` | `bool` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | `bool` | 1 | Whether the exit branch is predicted taken |
 | `bb_idx` | `PredictorHistory*` | BasicBlockIdxWidth | Checkpoint index (`bb_idx`) into the unified linked-list StorageManager. Replaces gem5's `PredictorHistory*` raw pointer. This is the universal index across all five storage structures (FTQ, hist_buf, cPred Ckpt, RAS Ckpt, iPred Ckpt). Allocated at prediction time by `StorageManager.alloc(tid)`. On squash, the BPU rewinds to this checkpoint index via `StorageManager.squash_to(tid, bb_idx)`. See Frontend spec Section 2.2 for the StorageManager design. |
-| `bpu_history_valid` | `bool` | 1 | Whether the `bb_idx` checkpoint index is still attached (not yet processed by the BPU). In gem5, this is implicit — `bpuHistory != nullptr` means valid. In hardware, the FTQ entry carries an explicit 1-bit flag. This flag is used by `popHead()` to detect Failure Case 1 (residual BPU history requires invalidation). Written by BAC at enqueue (`bpu_history_valid = 1`), cleared by `squashBpuHistories()` (`bpu_history_valid = 0`). |
+| `bpu_history_valid` | `bool` | 1 | Whether the `bb_idx` checkpoint index is still attached (not yet processed by the BPU). In gem5, this is implicit — `bpuHistory != nullptr` means valid. In hardware, the FTQ entry carries an explicit 1-bit flag. This flag is used by `popHead()` to detect Failure Case 1 (residual BPU history requires invalidation). Written by BAC at enqueue (`bpu_history_valid = 1`). Cleared by two mechanisms: (1) BAC's `updatePreDecode` normal match (Frontend spec Section 3.3, Cases 1 and 4) via `ftq_clear_head_history[tid]` signal — this is the normal path that allows `popHead()` to succeed; (2) `squashBpuHistories()` during squash recovery — this is the recovery path. |
 
 > **Note on `tid` field omission:** In the linked-list StorageManager scheme
 > (see Frontend spec Section 2.2), thread identification is implicit in the
@@ -294,10 +294,10 @@ inclusive**. This has the following implications:
    Section 3.1 note).
 4. **Inserted** into FTQ via `ftq->insert(tid, fetchTarget)`.
 5. **Consumed** by Fetch via `ftq->readHead(tid)` then `ftq->popHead(tid)`.
-6. **BPU history detached** — `bpu_history_valid` is cleared to `0` when the
-   BPU processes the history entry (e.g., during squash via
-   `squashBpuHistories()` which uses bulk `squash_to()` on all BPU SRAMs).
-   If `popHead()` finds `bpu_history_valid == 1`, it returns failure.
+6. **BPU history detached** — `bpu_history_valid` is cleared to `0` and `bb_idx` is cleared to `0` when the BPU processes the history entry. Two mechanisms clear these fields:
+   - **updatePreDecode normal match** (Frontend spec Section 3.3, Cases 1 and 4): BAC's `updatePreDecode` clears `bb_idx = 0` and `bpu_history_valid = False` on the head FTQ entry after the pre-decoded instruction matches the BPU prediction (Case 1: normal match) or after a BTB-miss branch is handled (Case 4). This is the normal (non-failure) path that allows `popHead()` to succeed. BAC asserts `ftq_clear_head_history[tid]` to perform this clearing (see Section 3.5).
+   - **squashBpuHistories()**: Bulk `squash_to()` on all BPU SRAMs clears all entries' `bpu_history_valid` flags as part of the FTQ squash/reset. This is the recovery path after misprediction or pipeline flush.
+   If `popHead()` finds `bpu_history_valid == 1` (i.e., neither mechanism has cleared it yet), it returns failure (see Section 2.3.2).
 
 ### 2.2 Enqueue from BAC (`insert`)
 
@@ -427,8 +427,11 @@ arithmetic or circular buffer wrapping is needed.
 
 **Failure Case 1 — `bpu_history_valid` still set:**
 - **Cause:** The BPU has not yet processed/retired the history entry attached
-  to the head fetch target. This happens when the BPU's speculative history
-  management has not advanced past this entry.
+  to the head fetch target. In normal operation, BAC's `updatePreDecode` clears
+  `bpu_history_valid` via `ftq_clear_head_history[tid]` before `popHead()` is
+  called (Frontend spec Section 3.3, Cases 1 and 4). This failure occurs only
+  when `updatePreDecode` has not yet run or has not cleared the flag (e.g., the
+  BPU's speculative history management has not advanced past this entry).
 - **Effect on FTQ:** Transitions to `Invalid` state. The head FT is **not**
   removed (early return before `pop_front`). The stale FT remains at the head.
 - **Effect on pipeline:** Fetch sets `mispredict = true`, triggers
@@ -968,6 +971,7 @@ by the unified linked-list `StorageManager` (see Frontend spec Section 2.2).
 > - `ftq_head_valid_next` is `1` only when: (a) `count_next > 0` AND `ftqStatus_next != Invalid` AND no pending SRAM read, or (b) data is forwarded from `bac_to_ftq` (insert into empty queue).
 > - After a successful `popHead()` with `count_next > 0`, there is a 1-cycle SRAM read bubble: `ftq_head_valid` is deasserted for 1 cycle, then re-asserted when the SRAM read completes.
 > - After a successful `popHead()` with `count_next == 0` (queue emptied), `ftq_head_valid` stays deasserted until a new entry is inserted.
+> - `ftq_clear_head_history[tid]` does **not** affect `ftq_head_valid` — it only modifies the head entry's `bb_idx` and `bpu_history_valid` fields in both the SRAM entry and `ftq_head_reg`. The head entry remains valid and readable by Fetch. This signal is not included in the truth table because it does not change the head validity state.
 
 ### 2.8 Query Operations
 
@@ -1134,6 +1138,7 @@ Detailed signal descriptions are in the subsections that follow.
 | `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Combinational | FTQ → Fetch | 3.4 |
 | `ftq_squash` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
 | `ftq_lock` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
+| `ftq_clear_head_history` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5 |
 | `ftq_iter_start` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5.1 |
 | `ftq_iter_entry` | FetchTarget struct | FTQ → BAC | Combinational | FTQ → BAC | 3.5.1 |
 | `ftq_iter_next` | MaxThreads | BAC → FTQ | Combinational | BAC → FTQ | 3.5.1 |
@@ -1176,7 +1181,10 @@ All signals in this interface are **registered** (pipeline register between BAC 
 > insertion time. Following the same convention as `ftq_end_pc_valid`, this bit
 > is **not carried on the `bac_to_ftq` interface** — it is implicitly `1`. The
 > FTQ entry stores it internally as part of the SRAM entry. It is later cleared
-> to `0` by BAC's `squashBpuHistories()` (see Section 2.4).
+> to `0` by two mechanisms: (1) BAC's `updatePreDecode` normal match via
+> `ftq_clear_head_history[tid]` signal (see Section 3.5) — this is the normal
+> path that allows `popHead()` to succeed; (2) BAC's `squashBpuHistories()`
+> during squash recovery (see Section 2.4).
 >
 > **CL implementation:** The `BacToFtqReq` dataclass in
 > `src/cpu/pyo3/pymtl3/o3/interfaces/bac_ftq_ifc.py` does not include
@@ -1340,12 +1348,13 @@ must be a formal request/response handshake with failure signaling.
 |--------|-------|-----------|--------|-------------|
 | `ftq_squash[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Squash all entries for this thread. Asserted by BAC after processing squash signals from the backward bus. Clears all entries and restores `Valid` state. |
 | `ftq_lock[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Lock the FTQ for this thread. Asserted by BAC's pre-decode logic when a complex instruction is detected. |
+| `ftq_clear_head_history[MaxThreads]` | MaxThreads | BAC → FTQ | Combinational | Clear `bb_idx` and `bpu_history_valid` on the head entry for this thread. Asserted by BAC's `updatePreDecode` when a normal match is detected (Frontend spec Section 3.3, Case 1: exit branch type matches prediction) or when a BTB-miss branch is handled (Frontend spec Section 3.3, Case 4). After this signal is asserted, the head entry's `bb_idx` is set to `0` and `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed. This is the normal (non-failure) path — without this clearing, `popHead()` would always fail because `bpu_history_valid` is `1` at insertion. The signal is asserted for one cycle. Only valid when the FTQ is in `Valid` state and `count[tid] > 0`. |
 
-> **Top-level spec alignment:** The `ftq_squash`, `ftq_lock`, and `ftq_invalidate`
+> **Top-level spec alignment:** The `ftq_squash`, `ftq_lock`, `ftq_clear_head_history`, and `ftq_invalidate`
 > control signals are defined in this block spec (Sections 3.3 and 3.5). The
 > top-level spec Section 2.2 describes the FTQ's role and `popHead()` failure
 > semantics, and Section 3.1.1 defines the `bac_to_ftq` forward data interface.
-> The control signal interfaces (BAC→FTQ squash/lock and Fetch→FTQ invalidate)
+> The control signal interfaces (BAC→FTQ squash/lock/clear_head_history and Fetch→FTQ invalidate)
 > have been added to the top-level spec Section 3.1.2. A hardware implementer
 > should use this block spec as the authoritative source for detailed control
 > signal definitions.
@@ -1476,7 +1485,7 @@ Cycle N+2:  BAC restarts from corrected PC (after squash), produces new FT
 | `ftq_to_bac` (back-pressure) | `ftq_full` | **Combinational** | BAC must see full status immediately to gate prediction |
 | `ftq_to_bac` (status) | `ftq_ready`, `ftq_locked` | **Combinational** | BAC must see status immediately for state transitions |
 | `fetch → ftq` (control) | `ftq_invalidate` | **Combinational** | Invalidate must take effect immediately |
-| `bac → ftq` (control) | `ftq_squash`, `ftq_lock` | **Combinational** | Squash/lock must take effect immediately |
+| `bac → ftq` (control) | `ftq_squash`, `ftq_lock`, `ftq_clear_head_history` | **Combinational** | Squash/lock/clear must take effect immediately |
 
 ### 4.2.1 Concurrent Control Signal Arbitration
 
@@ -1494,13 +1503,14 @@ BAC may assert `ftq_lock[tid]` (complex instruction detection) in the same
 cycle that Fetch asserts `ftq_invalidate[tid]`. An explicit arbitration rule
 is required for all concurrent signal combinations.
 
-**Arbitration rule — squash > lock > invalidate:**
+**Arbitration rule — squash > lock > clear_head_history > invalidate:**
 
 | Priority | Signal | Rationale |
 |----------|--------|-----------|
-| 1 (highest) | `ftq_squash[tid]` | Correctness operation: fully clears all entries and restores `Valid` state. Subsumes both lock and invalidate effects. |
-| 2 | `ftq_lock[tid]` | Complex instruction handling: blocks consumption but head remains accessible. Takes precedence over invalidate since lock is a stronger blocking condition. |
-| 3 | `ftq_invalidate[tid]` | Blocks Fetch consumption but does not clear entries. If squash or lock is also asserted, invalidate is redundant. |
+| 1 (highest) | `ftq_squash[tid]` | Correctness operation: fully clears all entries and restores `Valid` state. Subsumes all other effects. |
+| 2 | `ftq_lock[tid]` | Complex instruction handling: blocks consumption but head remains accessible. Takes precedence over clear_head_history and invalidate since lock is a stronger blocking condition. |
+| 3 | `ftq_clear_head_history[tid]` | Normal operation: clears `bb_idx` and `bpu_history_valid` on head entry. Compatible with Valid state; no-op if squash or lock is also asserted (squash clears all entries, lock implies squashBpuHistories already cleared history). |
+| 4 (lowest) | `ftq_invalidate[tid]` | Blocks Fetch consumption but does not clear entries. If squash or lock is also asserted, invalidate is redundant. |
 
 **Implementation:**
 
@@ -1510,17 +1520,24 @@ if (ftq_squash[tid]):
     head[tid] = INVALID; tail[tid] = INVALID; count[tid] = 0
     ftqStatus[tid] = Valid
 elif (ftq_lock[tid]):
-    // Lock takes priority over invalidate: block consumption, head remains accessible
+    // Lock takes priority over clear_head_history and invalidate
     ftqStatus[tid] = Locked
+elif (ftq_clear_head_history[tid] && count[tid] > 0):
+    // Clear head entry history fields (normal updatePreDecode path)
+    data[head[tid]].bb_idx = 0
+    data[head[tid]].bpu_history_valid = False
+    // Also update ftq_head_reg if it holds this entry
+    ftq_head_reg[tid].bb_idx = 0
+    ftq_head_reg[tid].bpu_history_valid = False
 elif (ftq_invalidate[tid] && count[tid] > 0):
-    // Invalidate only if neither squash nor lock is asserted
+    // Invalidate only if no higher-priority signal is asserted
     ftqStatus[tid] = Invalid
 ```
 
 **Interaction with `ftq_lock[tid]`:** If both `ftq_squash[tid]` and
 `ftq_lock[tid]` are asserted in the same cycle, squash also takes priority
 over lock. Squash clears all entries and restores Valid, making the lock
-request moot. The priority order is: `ftq_squash` > `ftq_lock` > `ftq_invalidate`.
+request moot. The priority order is: `ftq_squash` > `ftq_lock` > `ftq_clear_head_history` > `ftq_invalidate`.
 
 **Validation against C++ code:** In gem5, this scenario cannot cause
 inconsistency because stages execute sequentially. If BAC's `tick()` runs
@@ -2151,6 +2168,7 @@ or Fetch) use the `ft_seqnum` as an identifier rather than a pointer.
 | Storage | `PredictorHistory*` raw pointer in FetchTarget, managed by BPU's internal container | Fixed-width checkpoint index (`bb_idx`, BasicBlockIdxWidth bits) in FTQ entry; allocated by `StorageManager.alloc(tid)` at prediction time |
 | Valid flag | Implicit: `bpuHistory != nullptr` | Explicit: `bpu_history_valid` (1 bit) in FTQ entry |
 | Clear on squash | BPU calls `squashBpuHistories()` iterating backward over FTQ, setting each `bpuHistory = nullptr` | BPU calls `squashBpuHistories()` walking forward from head to find oldest anchor, then bulk `squash_to(tid, oldest_anchor)` on all BPU SRAMs (O(1) tail update). `bpu_history_valid` flags are cleared as part of the FTQ squash/reset. |
+| Clear on normal match | BAC's `updatePreDecode` sets `bpuHistory = nullptr` on the head entry when pre-decode matches prediction | BAC's `updatePreDecode` asserts `ftq_clear_head_history[tid]` to clear `bb_idx = 0` and `bpu_history_valid = False` on the head entry (Frontend spec Section 3.3, Cases 1 and 4). This is the normal path that allows `popHead()` to succeed. |
 | popHead() check | `bpuHistory != nullptr` check ([ftq.cc:241](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L241)) | Check `bpu_history_valid` flag in the entry |
 
 **Rationale:** The pointer-based approach in gem5 is not synthesizable.
@@ -2354,6 +2372,23 @@ procedure lock(tid):
     ftqStatus[tid] = Locked
 ```
 
+### 8.7a clear_head_history(tid)
+
+```
+procedure clear_head_history(tid):
+    // Clear bb_idx and bpu_history_valid on the head entry
+    // Called by BAC's updatePreDecode when a normal match is detected
+    // (Frontend spec Section 3.3, Cases 1 and 4)
+    // This is the normal path that allows popHead() to succeed —
+    // without it, popHead() would always fail because bpu_history_valid
+    // is 1 at insertion.
+    if count[tid] > 0:
+        data[head[tid]].bb_idx = 0
+        data[head[tid]].bpu_history_valid = False
+        ftq_head_reg[tid].bb_idx = 0
+        ftq_head_reg[tid].bpu_history_valid = False
+```
+
 ### 8.8 invalidate(tid)
 
 ```
@@ -2464,6 +2499,7 @@ FTQCL
 ├── CalleeIfcCL: squash(tid)
 ├── CalleeIfcCL: invalidate(tid)
 ├── CalleeIfcCL: lock(tid)
+├── CalleeIfcCL: clear_head_history(tid)    # Clear bb_idx and bpu_history_valid on head entry (updatePreDecode normal match)
 ├── CalleeIfcCL: unlock(tid)              # No-op per Section 2.6.2
 ├── CalleeIfcCL: for_all_backward(tid, callback)  # Synchronous iteration (replaces iterStart/iterNext/iterDone)
 ├── CalleeIfcCL: isFull(tid) -> bool
@@ -2495,7 +2531,7 @@ FTQCL
 └── @update_once: interface method dispatch (readHead, isFull, isEmpty, isReady, isLocked,
                    size, is_empty, for_all_backward)
     @update_ff: state updates (insert, popHead, squash, invalidate,
-                lock, unlock, resetState, pointer management,
+                lock, clear_head_history, unlock, resetState, pointer management,
                 head register update, seqnum forwarding)
 ```
 
@@ -2509,14 +2545,14 @@ FTQCL
 ### 9.7 Key CL Modeling Rules
 
 1. **Interface methods** (`readHead`, `isFull`, `isEmpty`, `isReady`, `isLocked`, `size`, `is_empty`, `for_all_backward`) use `@update_once` (combinational reads)
-2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `unlock`, `resetState`) use `@update_ff` (sequential state changes)
+2. **State updates** (`insert`, `popHead`, `squash`, `invalidate`, `lock`, `clear_head_history`, `unlock`, `resetState`) use `@update_ff` (sequential state changes)
 3. **Python objects** (per-thread state lists, SRAM as list of FTQEntry) use `=` assignment in `@update_ff`
 4. **Bits signals** (head/tail pointers, status) use `mk_bits(n)` for parameterized widths
 5. **Linked-list StorageManager**: Single `StorageManager` with `data[N]`, `next[N]`, `valid[N]` shared across all threads. Per-thread `head[tid]`/`tail[tid]`/`count[tid]` pointers segregate entries by thread. No `tid` field needed in entries. Alternative: per-thread StorageManager instances (Section 7.1)
 6. **Linked-list pointers**: `_head[tid]` and `_tail[tid]` use `INVALID` sentinel (not modulo wrapping). `_next[i]` links entries in program order. `_valid[i]` indicates allocated entries.
 7. **Synchronous for_all_backward()**: Replaces multi-cycle `iterStart`/`iterNext`/`iterDone` protocol. Accepts a callback function applied to each entry from tail to head in a single `@update_once` call. Matches gem5's functional simulation semantics
 8. **Seqnum bypass**: `ft_seqnum` forwarded from `bac_to_ftq` pipeline register directly to `ftq_to_fetch` output via `_head_seqnum[tid]` register. Not stored in SRAM. During `for_all_backward()` iteration, `ft_seqnum` is not available in the iteration entry
-9. **bpu_history_valid implicit**: Hardcoded to `True` at insertion. Not carried on `bac_to_ftq` interface. Cleared to `False` by `squashBpuHistories()` via `for_all_backward()`
+9. **bpu_history_valid implicit at insertion, cleared by updatePreDecode or squash**: Hardcoded to `True` at insertion. Not carried on `bac_to_ftq` interface. Cleared to `False` by: (a) BAC's `updatePreDecode` normal match (Case 1) or BTB-miss branch (Case 4) via `clear_head_history(tid)` — this is the normal path that allows `popHead()` to succeed; (b) `squashBpuHistories()` via `for_all_backward()` — this is the recovery path
 10. **Squash optimization**: Without probe points, `squash()` uses `StorageManager.reset(tid)` — single-cycle head/tail/count reset with `INVALID` sentinels. Background FSM frees entries over multiple cycles.
 11. **popHead Case 2 priority**: LOCKED status is checked before `bpu_history_valid` in `popHead()`. Since `bpu_history_valid` is always `True` at insertion, checking it first would make Case 2 (LOCKED) unreachable. Case 2 takes priority per spec Section 2.3.2
 12. **unlock() is no-op**: Per spec Section 2.6.2, lock resolves through `popHead()` failure → `Invalid` → BAC `squash()` → `Valid` path. `unlock()` exists as placeholder for interface compatibility

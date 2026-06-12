@@ -1,10 +1,13 @@
 """Gshare conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: BPredUnit Block Spec Section 3.8.2
+Spec reference: Frontend Block Spec v2.0 Section 3.8.2
 
 Gshare predictor: XOR of PC and GHR indexes a counter table.
 2-bit saturating counters (0-3): >=2 = taken, <2 = not-taken.
 GHR (Global History Register): shifted left by 1 on each branch, LSB = taken.
+
+Note: _do_squash_to is called by BPredUnitCL for O(1) bulk squash
+per Section 3.5.2.
 """
 
 import os
@@ -293,18 +296,20 @@ class GshareCL(Component):
                 s.ghr[tid] = entry["ghr"]
             s._chkpt.squash_to(tid, bb_idx)
 
-    def _do_squash_to(s, bb_idx):
+    def _do_squash_to(s, tid, bb_idx):
         """Bulk squash: restore GHR from checkpoint, invalidate from bb_idx to tail.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR,
         update tail pointer.
+
+        Called by BPredUnitCL for O(1) bulk squash per Section 3.5.2.
         """
         if bb_idx < 0 or bb_idx >= s._chkpt.depth:
             return
         # Read checkpoint and restore GHR
         entry = s._chkpt.get_by_index(bb_idx)
         if entry["valid"]:
-            s.ghr[entry["tid"]] = entry["ghr"]
+            s.ghr[tid] = entry["ghr"]
         # Invalidate all entries from bb_idx to tail
-        s._chkpt.squash_to(entry["tid"], bb_idx)
+        s._chkpt.squash_to(tid, bb_idx)

@@ -1,6 +1,6 @@
 """RASCL — Return Address Stack (CL implementation).
 
-Spec reference: BPredUnit Block Spec Section 3.8.4
+Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.4
 
 Circular stack tracking call/return pairs with checkpoint-based
 speculative update and rollback support.
@@ -212,7 +212,7 @@ class RASCL(Component):
     def _do_squash_to(s, hist_idx):
         """Bulk squash: restore RAS state from checkpoint, invalidate from hist_idx to tail.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore tos/used,
         update tail pointer.
         """

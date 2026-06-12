@@ -1,6 +1,6 @@
 """BPredUnitCL — Branch Predictor Unit orchestrator (CL implementation).
 
-Spec reference: BPredUnit Block Spec Sections 2.3–2.5
+Spec reference: Frontend Block Spec v2.0, BPredUnit Sections 2.3–2.5
 
 Orchestrates BTB, RAS, conditional predictor, and indirect predictor
 sub-components to provide a unified branch prediction interface.
@@ -132,6 +132,16 @@ class BPredUnitCL(Component):
         If True, BTB is updated at squash time; otherwise at commit.
     speculativeHistUpdate : bool
         If True, conditional predictor history is updated speculatively.
+
+    Eliminated legacy interfaces (Spec Section 6.6)
+    ------------------------------------------------
+    The following interfaces from earlier spec versions have been
+    removed and their functionality merged into predict_req:
+      - placeholder_req: replaced by predict_req for BTB-miss branches
+      - insert_req: hist_buf entry now allocated at predict() time
+      - standalone btb_lookup_req: BAC accesses BTB directly via
+        s.bpu.btb for branch scanning; unified predict_req handles
+        BTB lookup internally during prediction
 
     Architectural note — direct sub-component calls
     ------------------------------------------------
@@ -552,7 +562,7 @@ class BPredUnitCL(Component):
     def _buffer_squash_to(s, req):
         """Buffer a squash_to request for @update_ff processing.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         Bulk O(1) squash — replaces per-entry squashHistory().
         """
         s._pending_squash_to.append(req)
@@ -812,6 +822,7 @@ class BPredUnitCL(Component):
         each sub-predictor's checkpoint SRAM. Also releases all
         history buffer entries after bb_idx via StorageManager.squash_to.
 
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         Replaces per-entry squashHistory() (Section 2.6, eliminated).
         """
         if not req.squash_to_valid:
@@ -830,10 +841,7 @@ class BPredUnitCL(Component):
         # Step 1: Bulk squash all sub-predictor checkpoint SRAMs
         # cPred squash_to: restore GHR from checkpoint, invalidate from bb_idx to tail
         if entry["condBbIdx"] >= 0:
-            if s.cpred_type == "gshare":
-                s.cpred._do_squash_to(entry["condBbIdx"])
-            else:
-                s.cpred._do_squash_to(tid, entry["condBbIdx"])
+            s.cpred._do_squash_to(tid, entry["condBbIdx"])
 
         # RAS squash_to: restore tos/used from checkpoint, invalidate from bb_idx to tail
         if entry["rasBbIdx"] >= 0:
@@ -847,7 +855,9 @@ class BPredUnitCL(Component):
         s.hist_buf.squash_to(tid, bb_idx)
 
     def _do_squash(s, req):
-        """Spec Section 2.5: Squash flow.
+        """Spec Section 3.5.3: Squash flow.
+
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.3.
 
         Simple squash (type=0): Use O(1) bulk squash_to to discard all
         entries after bb_idx and restore sub-predictor state.
@@ -873,10 +883,7 @@ class BPredUnitCL(Component):
         # This restores sub-predictor state to the checkpoint at bb_idx
         # cPred squash_to
         if entry["condBbIdx"] >= 0:
-            if s.cpred_type == "gshare":
-                s.cpred._do_squash_to(entry["condBbIdx"])
-            else:
-                s.cpred._do_squash_to(tid, entry["condBbIdx"])
+            s.cpred._do_squash_to(tid, entry["condBbIdx"])
 
         # RAS squash_to
         if entry["rasBbIdx"] >= 0:

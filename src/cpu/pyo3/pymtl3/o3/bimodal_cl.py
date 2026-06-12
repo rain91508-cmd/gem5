@@ -1,6 +1,6 @@
 """Bimodal conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: BPredUnit Block Spec Section 3.8.2
+Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.2
 
 Bimodal predictor: PC indexes a table of 2-bit saturating counters.
 No GHR — update_hist_req is a no-op.
@@ -40,6 +40,14 @@ class BimodalCL(Component):
         Number of hardware threads.
     hist_depth : int
         Depth of the checkpoint storage.
+
+    Note — no GHR
+    --------------
+    Bimodal has no global history register.  Therefore _do_squash_to
+    only releases checkpoints (no GHR restoration needed).  The
+    checkpoint storage still allocates entries at lookup time so that
+    the unified StorageManager protocol is preserved, but the saved
+    GHR field is always 0 and is never restored.
 
     Interface contract
     ------------------
@@ -274,9 +282,10 @@ class BimodalCL(Component):
     def _do_squash_to(s, tid, bb_idx):
         """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — tail pointer update.
-        Bimodal has no GHR, so no state restoration needed.
+        Bimodal has no GHR, so no state restoration needed — only
+        checkpoint release is performed.
         Background FSM frees entries over multiple cycles (handled by
         _chkpt.squash_to which clears valid flags immediately in CL).
         """

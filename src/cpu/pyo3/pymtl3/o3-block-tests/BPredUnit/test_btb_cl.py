@@ -1,6 +1,6 @@
 """Tests for BTBCL — Branch Target Buffer (CL level).
 
-Spec reference: BPredUnit Block Spec Section 3.8.1
+Spec reference: Frontend Block Spec Section 4.1 / BPredUnit Block Spec Section 3.8.1
 
 TDD: Each test is written BEFORE the implementation code.
 Red-Green-Refactor cycle is followed strictly.
@@ -8,7 +8,6 @@ Red-Green-Refactor cycle is followed strictly.
 
 import pytest
 from o3.btb_cl import BTBCL
-from o3.bpred_unit_cl import BranchType
 from o3.interfaces.bpu_btb_ifc import (
     BTBAccessReq,
     BTBAccessResp,
@@ -257,53 +256,3 @@ class TestBTBFlush:
             )
             resp = btb.access_req(access_req)
             assert resp.btb_access_hit is False
-
-
-
-
-# ===========================================================================
-# Group 5: BTB mispredict signals (Gap R6)
-# ===========================================================================
-
-
-class TestBTBMispredict:
-    """Spec Section 3.8.1: BTB mispredict signals.
-
-    When record_mispredict is called, the BTB should set
-    mispredict_valid, mispredict_pc, and mispredict_type.
-    """
-
-    def test_record_mispredict_sets_signals(self):
-        """record_mispredict sets mispredict_valid, pc, type (deferred to @update_ff)."""
-        btb = make_btb()
-        btb.mispredict_req(pc=0x100, br_type=BranchType.DirectCond)
-        btb.seq_process_pending()  # Process in @update_ff
-        assert btb.mispredict_valid is True
-        assert btb.mispredict_pc == 0x100
-        assert btb.mispredict_type == BranchType.DirectCond
-
-    def test_mispredict_initially_invalid(self):
-        """mispredict signals are initially invalid."""
-        btb = make_btb()
-        assert btb.mispredict_valid is False
-
-
-# ===========================================================================
-# Group 6: BTB incorrectTarget tracking (Gap R7)
-# ===========================================================================
-
-
-class TestBTBIncorrectTarget:
-    """Spec Section 2.11: BTB incorrectTarget tracking.
-
-    When record_incorrect_target is called, the BTB should increment
-    the incorrect_target_count counter.
-    """
-
-    def test_incorrect_target_increments_counter(self):
-        """record_incorrect_target increments the counter (deferred to @update_ff)."""
-        btb = make_btb()
-        assert btb.incorrect_target_count == 0
-        btb.incorrect_target_req(pc=0x100, br_type=BranchType.DirectCond)
-        btb.seq_process_pending()  # Process in @update_ff
-        assert btb.incorrect_target_count == 1

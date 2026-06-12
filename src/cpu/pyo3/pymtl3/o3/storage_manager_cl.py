@@ -1,6 +1,6 @@
 """StorageManager — Unified linked-list storage for frontend speculative state.
 
-Spec reference: Frontend_Block_Spec.md Section 2.2
+Spec reference: Frontend Block Spec v2.0 Section 2.2
 
 Provides a fixed-depth SRAM with per-thread linked lists for all five
 frontend speculative structures:
@@ -31,7 +31,7 @@ from pymtl3 import *
 class StorageManager:
     """Fixed-depth linked-list SRAM manager with per-thread head/tail pointers.
 
-    Spec reference: Frontend_Block_Spec.md Section 2.2.1, 2.2.2
+    Spec reference: Frontend Block Spec v2.0 Section 2.2.1, 2.2.2
 
     Fields:
         depth:       int — total capacity (must be power of 2)
@@ -88,7 +88,7 @@ class StorageManager:
     def alloc(self, tid, data=None):
         """Allocate a new entry at the tail of thread tid's linked list.
 
-        Spec reference: Frontend_Block_Spec.md Section 2.2.2 alloc(tid)
+        Spec reference: Frontend Block Spec v2.0 Section 2.2.2 alloc(tid)
         Returns the index (bb_idx).
 
         Raises RuntimeError if no free entry available.

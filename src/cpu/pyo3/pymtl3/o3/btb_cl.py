@@ -2,7 +2,11 @@
 
 Set-associative BTB indexed by PC with LRU replacement policy.
 
-Spec reference: BPredUnit Block Spec Section 3.8.1
+Spec reference: Frontend Block Spec Section 4.1 / BPredUnit Block Spec Section 3.8.1
+
+Note: Per Frontend Block Spec Section 4.1, the BTB is updated at commit time
+(or at squash time if updateBTBAtSquash is enabled). Mispredict tracking is
+handled by the hist_buf in BPredUnitCL, not by the BTB itself.
 
 State invariants:
   - s.entries: list[list[dict]], fixed size num_sets × assoc.
@@ -59,8 +63,10 @@ class BTBCL(Component):
       - lookup: lookup without MRU update (combinational)
       - update: install entry (buffered, processed in @update_ff)
       - flush: invalidate all entries (buffered, processed in @update_ff)
-      - record_mispredict: record BTB mispredict signal (buffered, @update_ff)
-      - record_incorrect_target: record wrong target (buffered, @update_ff)
+
+    Per Frontend Block Spec Section 4.1, the BTB is updated at commit time
+    (or at squash time if updateBTBAtSquash is enabled). Mispredict tracking
+    is handled by the hist_buf in BPredUnitCL, not by the BTB itself.
 
     All state mutation is deferred to seq_process_pending() (@update_ff) for RTL
     convertibility. Interface methods only buffer pending operations.
@@ -95,28 +101,12 @@ class BTBCL(Component):
         s._pending_update = None          # BTBUpdateReq — entry installation
         s._pending_flush = False          # bool — invalidate all entries
         s._pending_mru_update = None      # (set_idx, way) — from _access
-        s._pending_mispredict = None      # (pc, br_type) — from record_mispredict
-        s._pending_incorrect_target = False  # flag — from record_incorrect_target
-
-        # --- Mispredict signals (Spec Section 3.8.1) ---
-        s.mispredict_valid = False
-        s.mispredict_pc = 0
-        s.mispredict_type = 0
-
-        # --- Incorrect target counter (Spec Section 2.11) ---
-        s.incorrect_target_count = 0
 
         # --- Interface methods ---
         s.access_req = CalleeIfcCL(method=s._access, Type=BTBAccessResp)
         s.lookup_req = CalleeIfcCL(method=s._lookup, Type=BTBLookupResp)
         s.update_req = CalleeIfcCL(method=s._buffer_update, Type=BTBUpdateReq)
         s.flush_req = CalleeIfcCL(method=s._buffer_flush, Type=None)
-        s.mispredict_req = CalleeIfcCL(
-            method=s._buffer_mispredict, Type=None  # Type=None: handshake-only signal (pc/br_type buffered internally)
-        )
-        s.incorrect_target_req = CalleeIfcCL(
-            method=s._buffer_incorrect_target, Type=None  # Type=None: handshake-only signal (increments counter only, params unused)
-        )
 
     def _index(s, pc):
         """Compute set index from PC.
@@ -207,25 +197,6 @@ class BTBCL(Component):
         """Buffer a flush request for seq_process_pending() processing."""
         s._pending_flush = True
 
-    def _buffer_mispredict(s, pc, br_type):
-        """Buffer a mispredict record for seq_process_pending() processing.
-
-        Spec Section 3.8.1: Called from BPredUnitCL at commit time when
-        btbHit=False for a taken branch.
-        """
-        s._pending_mispredict = (pc, br_type)
-
-    def _buffer_incorrect_target(s, pc, br_type):
-        """Buffer an incorrect target record for seq_process_pending() processing.
-
-        Spec Section 2.11: Called from BPredUnitCL at commit time when BTB
-        hit but target was wrong.
-
-        pc and br_type are accepted for interface compatibility but are not
-        used — only a flag is set and the counter is incremented.
-        """
-        s._pending_incorrect_target = True
-
     # ------------------------------------------------------------------
     # Sequential logic (@update_ff) — all state mutation happens here
     # ------------------------------------------------------------------
@@ -234,12 +205,10 @@ class BTBCL(Component):
     def seq_process_pending(s):
         """Process all buffered operations (sequential logic).
 
-        Priority: reset > flush > mispredict > incorrect_target
-                  > update > mru_update
+        Priority: reset > flush > update > mru_update
 
-        - reset: clear all entries, LRU, pending state, and counters.
+        - reset: clear all entries, LRU, and pending state.
         - flush: invalidate all entries and LRU; discard all other pending ops.
-        - mispredict/incorrect_target: set signal registers / increment counters.
         - update: install or update a BTB entry; evict LRU way on miss.
           Processed BEFORE MRU update so that eviction reads the pre-access
           LRU order.
@@ -257,14 +226,6 @@ class BTBCL(Component):
             s._pending_update = None
             s._pending_flush = False
             s._pending_mru_update = None
-            s._pending_mispredict = None
-            s._pending_incorrect_target = False
-
-            # Reset signals and counters
-            s.mispredict_valid = False
-            s.mispredict_pc = 0
-            s.mispredict_type = 0
-            s.incorrect_target_count = 0
             return
 
         # Flush: invalidate everything, discard all other pending ops
@@ -277,22 +238,7 @@ class BTBCL(Component):
             s._pending_flush = False
             s._pending_update = None
             s._pending_mru_update = None
-            s._pending_mispredict = None
-            s._pending_incorrect_target = False
             return
-
-        # Record mispredict signal
-        if s._pending_mispredict is not None:
-            pc, br_type = s._pending_mispredict
-            s._pending_mispredict = None
-            s.mispredict_valid = True
-            s.mispredict_pc = pc
-            s.mispredict_type = br_type
-
-        # Record incorrect target
-        if s._pending_incorrect_target:
-            s._pending_incorrect_target = False
-            s.incorrect_target_count += 1
 
         # Process buffered entry update BEFORE applying MRU update
         # (update needs to read the pre-access LRU order for eviction)

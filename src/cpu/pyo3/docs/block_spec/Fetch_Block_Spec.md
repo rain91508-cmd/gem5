@@ -103,7 +103,8 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
 6. **Manage SMT fetch policies** (`RoundRobin`, `IQCount`, `LSQCount`,
    `Branch`) to arbitrate fetch bandwidth among `MaxThreads` threads.
 
-7. **Signal BAC to re-steer** (`bacResteer()`) on mispredictions or decode-detected
+7. **Signal BAC to re-steer** (`bacResteer()`) on popHead failure (BPU
+   history not yet reconciled), PC out-of-range, or decode-detected
    squashes, writing the squash and nextPC into the backward time buffer.
 
 ```
@@ -125,7 +126,7 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
 | FTQ usage | Consumes FTQ entries via `readHead()`/`popHead()` | FTQ bypassed; `ftqReady()` always returns true |
 | PC source | Derived from FTQ entry range (`start_pc`–`end_pc`) | Driven directly by BAC via `bac->updatePC()` |
 | `curFT` | Tracks current fetch target; range-checked per instruction | Read via `readHead()` but **not used** for range checks (`curFT->inRange()` guarded by `decoupledFrontEnd` at [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108)) |
-| `bacResteer()` triggers | PC out of FTQ range, `popHead()` failure (mispredict) | Not triggered from FTQ logic (BAC drives PC directly) |
+| `bacResteer()` triggers | PC out of FTQ range, `popHead()` failure (BPU history not yet reconciled) | Not triggered from FTQ logic (BAC drives PC directly) |
 | Bandwidth limits | `maxFTPerCycle`, `maxTakenPredPerCycle` limit FTQ consumption | Not applicable (no FTQ consumption) |
 | SMT support | gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157)) | Supported with multiple threads |
 
@@ -170,10 +171,13 @@ targets sequentially:
    - `maxFTPerCycle` — maximum fetch targets consumed per cycle.
    - `maxTakenPredPerCycle` — maximum taken predictions per cycle.
 
-4. **Mispredict detection**: If `ftq->popHead(tid)` returns false, a BPU
-   mispredict has been detected (the FTQ cannot provide the next target).
-   Fetch sets `mispredict = true` and calls `bacResteer()` to squash the
-   FTQ and redirect BAC.
+4. **PopHead failure detection**: If `ftq->popHead(tid)` returns false, the
+   head FTQ entry has `bpu_history_valid = True`, meaning the BPU history for
+   that entry has not yet been reconciled via `updatePreDecode()` (see Frontend
+   Block Spec Section 3.5.1, squash type 3). This is **not** a mispredict —
+   it is a Fetch resteer that triggers BAC to perform `squashBpuHistories()` and
+   `ftq.squash(tid)` without a corrective `bpu.squash()` call. Fetch calls
+   `bacResteer()` to redirect BAC.
 
 In **coupled front-end** mode, the FTQ is bypassed entirely. BAC drives the PC
 directly and handles prediction.
@@ -1003,9 +1007,11 @@ This method:
 
 **Trigger conditions:**
 - PC falls outside the current fetch target range (decoupled mode).
-- `ftq->popHead(tid)` returns false (BPU mispredict detected — the head FTQ
-  entry has `bpu_history_valid = True`, meaning the BPU history for that
-  entry has not yet been reconciled via `updatePreDecode()`).
+- `ftq->popHead(tid)` returns false (BPU history not yet reconciled — the head
+  FTQ entry has `bpu_history_valid = True`, meaning the BPU history for that
+  entry has not yet been reconciled via `updatePreDecode()`. This is a Fetch
+  resteer, not a mispredict — see Frontend Block Spec Section 3.5.1, squash
+  type 3).
 - Decode-detected squash (from `squashFromDecode()`, which calls
   `doSquash()` then `bacResteer()` indirectly via the decode squash path).
 
@@ -1422,8 +1428,10 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
 5. **FTQ pop and reload**: When `curFT` is null and decoupled mode is active,
    `ftq->popHead(tid)` is called. If successful and bandwidth limits
    (`maxFTPerCycle`, `maxTakenPredPerCycle`) allow, `curFT` is reloaded via
-   `ftq->readHead(tid)`. If `popHead()` fails (mispredict), `mispredict`
-   is set and the loop breaks.
+   `ftq->readHead(tid)`. If `popHead()` fails (BPU history not yet reconciled),
+   `mispredict` is set (note: this C++ variable name is a legacy misnomer —
+   the condition is a Fetch resteer, not a mispredict; see Frontend Block Spec
+   Section 3.5.1, squash type 3) and the loop breaks.
 
 6. **Loop termination**: The outer loop also checks `!ftq->isReady(tid) ||
    !curFT` in decoupled mode, breaking if the FTQ has no more valid entries.
@@ -2434,6 +2442,9 @@ instead of allocating a lightweight placeholder. The `predict()` call:
 4. Returns not-taken
 5. Inserts the new `bb_idx` into the hist_buf linked list via
    `insert_after(pred_idx)` to maintain program order
+6. Clears the FTQ entry's `bb_idx` (sets to 0) and sets
+   `bpu_history_valid = False` (matching Case 1's post-reconciliation
+   state; see Frontend Block Spec Section 3.3, Case 4)
 
 This eliminates one interface and one code path. The cost is identical to the
 placeholder approach since the BTB miss is fast and RAS/iPred are skipped.
@@ -2505,7 +2516,9 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > - **Case 4 (BTB-miss branch):** `updatePreDecode()` calls `predict()`
 >   directly (instead of gem5's `branchPlaceholder()`). The `predict()` call
 >   allocates a new `bb_idx` in the hist_buf linked list and inserts it in
->   program order via `insert_after()`. See Section 3.8 and the Frontend
+>   program order via `insert_after()`. After the predict, the FTQ entry's
+>   `bb_idx` is set to 0 and `bpu_history_valid` is set to False (matching
+>   Case 1's post-reconciliation state). See Section 3.8 and the Frontend
 >   Block Spec Section 3.3 for the full reconciliation flow.
 >
 > **Critical path budget:** The `bac->updatePC()` combinational path includes:

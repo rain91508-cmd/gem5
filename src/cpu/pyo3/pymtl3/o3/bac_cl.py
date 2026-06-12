@@ -1,6 +1,6 @@
 """BACCL — Branch Address Calculator (CL implementation).
 
-Spec reference: BAC Block Spec Sections 1-9
+Spec reference: Frontend Block Spec v2.0, BAC Sections 1-9
 
 Generates fetch addresses using branch prediction. Decoupled front-end
 mode only. Wires to BPredUnitCL via split CL interfaces (predict_req, update_req, squash_req, squash_to_req) and FTQ via CallerIfcCL
@@ -664,7 +664,7 @@ class BACCL(Component):
         def _squash_bpu_histories(tid):
             """Bulk squash all FTQ-anchored BPU histories — O(1) per sub-predictor.
 
-            Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+            Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
             Replaces the former O(N) per-entry squashHistory() approach
             (BPredUnit Spec Section 2.6/2.7, eliminated in hardware).
 

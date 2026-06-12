@@ -1,6 +1,6 @@
 """TAGE conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: BPredUnit Block Spec Section 3.8.2
+Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.2
 
 TAGE (TAgged GEometric history length) predictor:
 - Base table: bimodal predictor (2-bit counters), indexed by PC
@@ -480,7 +480,7 @@ class TAGECL(Component):
     def _do_squash_to(s, tid, bb_idx):
         """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
 
-        Spec reference: Frontend_Block_Spec.md Section 3.5.2.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR and
         path_hist, update tail pointer.
         """
