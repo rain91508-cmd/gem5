@@ -108,7 +108,7 @@ containers.
 |---|-----------|---------|-----------------|---------|
 | 1 | **FTQ** | seqnum, start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch |
 | 2 | **hist_buf** | type, call, uncond, mispredict, condHistIdx, rasHistIdx, indHistIdx | `std::deque<PredictorHistory*>` (`predHist`) | Branch prediction metadata for commit training and squash |
-| 3 | **cPred Checkpoint** | ghr snapshot + table indices (predictor-specific; see BPredUnit_Block_Spec.md Section 5.3) | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
+| 3 | **cPred Checkpoint** | ghr snapshot | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
 | 4 | **RAS Checkpoint** | tos, used, pushed, poped, saved_tos_addr | `void* rasHistory` (heap object) | RAS stack pointer checkpoint |
 | 5 | **iPred Checkpoint** | ghr, path_hist | `void* indirectHistory` (heap object) | Indirect predictor history checkpoint |
 
