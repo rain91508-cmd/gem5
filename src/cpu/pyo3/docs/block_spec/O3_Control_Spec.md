@@ -86,14 +86,18 @@ The control stages form a linear pipeline (Decode → Rename → Commit) that pr
 
 ### 2.1 Instruction State Through the Control Subsystem
 
-An instruction enters the control subsystem from Fetch as a `DynInst` carrying the `StaticInst` (opClass, flags, arch register indices, predicted PC). The control subsystem progressively enriches it:
+An instruction enters the control subsystem from Fetch as a `DynInst` carrying the decoded pyisa `Instruction` object (opClass, flags, arch register indices, predicted PC). The control subsystem progressively enriches it:
 
 ```
 DynInst entering Decode (from Fetch):
-  ├── staticInst       (opClass, flags: isLoad, isStore, isControl, isDirectCtrl, ...)
+  ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, IsDirectCtrl, ...)
   ├── seqNum           (unique sequence number)
   ├── pc / predPC      (actual and predicted next PC)
-  └── arch src/dest    (architectural register indices from StaticInst)
+  ├── opClass          (from decode_opClass(machInst): 'IntAluOp', 'MemReadOp', etc.)
+  ├── numSrcRegs       (from decode_numSrcRegs(machInst))
+  ├── numDestRegs      (from decode_numDestRegs(machInst))
+  ├── srcRegIdx[]      (from decode_srcRegIdx(machInst): architectural source register indices)
+  └── destRegIdx[]     (from decode_destRegIdx(machInst): architectural destination register indices)
 
 State added by Decode:
   └── canIssue         (set if numSrcRegs == 0)
@@ -109,7 +113,7 @@ State consumed by Commit:
   ├── isSquashed()     (set by ROB during squash)
   ├── isExecuted()     (set by Writeback via ROB update)
   ├── getFault()       (set by Writeback if execution faulted)
-  └── isNonSpeculative() / isStoreConditional() / isBarrier() (flags from StaticInst)
+  └── isNonSpeculative() / isStoreConditional() / isBarrier() (flags from pyisa Instruction)
 ```
 
 ### 2.2 RenameMap — Register Mapping Tables
@@ -179,10 +183,10 @@ The ROB supports these operations:
 
 ### 3.1 Decode Flow
 
-Decode is a lightweight pass-through stage. Instructions arrive from Fetch already decoded (the `StaticInst` was created in Fetch). Decode performs:
+Decode is a lightweight pass-through stage. Instructions arrive from Fetch already decoded (the pyisa `Instruction` object was created in Fetch). Decode performs:
 
 1. **Forwarding:** Pass instructions from `fetch_to_decode` to `decode_to_rename`, up to `decodeWidth` per cycle.
-2. **Early mispredict detection:** For direct PC-relative branches (unconditional or predicted-taken conditional), compute the actual branch target and compare against the predicted target. On mismatch, squash immediately via the backward bus to Fetch — bypassing IEW and Commit entirely.
+2. **Early mispredict detection:** For direct PC-relative branches (unconditional or predicted-taken conditional), compute the actual branch target via `staticInst.branch_target(pc)` and compare against the predicted target. On mismatch, squash immediately via the backward bus to Fetch — bypassing IEW and Commit entirely.
 3. **Backpressure:** If Rename stalls, absorb excess instructions into the per-thread skid buffer and signal Fetch to stop sending.
 
 ### 3.2 Rename Flow
@@ -193,13 +197,13 @@ Rename is the stage where the key control transformation happens — converting 
 Verify that ROB, IQ, LQ (for loads), SQ (for stores/atomics), and the FreeList all have sufficient free entries. If any is full, stall and back-pressure Decode.
 
 **Step 2 — Source register renaming:**
-For each source register:
+For each source register (from `numSrcRegs` / `srcRegIdx[i]`):
 - Look up `arch_reg` in the RenameMap → `phys_reg`
 - Write `phys_reg` into the `DynInst` as `renamedSrcIdx`
 - Query the Scoreboard (in the Execution subsystem): if `phys_reg` is ready, mark the source as ready immediately
 
 **Step 3 — Destination register renaming:**
-For each destination register:
+For each destination register (from `numDestRegs` / `destRegIdx[i]`):
 - Allocate a new `phys_reg` from the FreeList (per-class)
 - The RenameMap returns `(newPhysReg, prevPhysReg)` — the new mapping and the old one
 - Write both into the `DynInst`

@@ -48,8 +48,9 @@
    - 3.5 [Fetch ↔ I-Cache](#35-fetch--i-cache)
    - 3.6 [Backward Bus Signals Consumed by Fetch](#36-backward-bus-signals-consumed-by-fetch)
    - 3.7 [Fetch → BAC: `fetch_to_bac` Backward Bus Signals](#37-fetch--bac-fetch_to_bac-backward-bus-signals)
-   - 3.8 [BPU Placeholder Signals](#38-bpu-placeholder-signals)
+   - 3.8 [Eliminated Interface: `branchPlaceholder()` (BAC → BPU)](#38-eliminated-interface-branchplaceholder-bac--bpu)
    - 3.9 [Internal Interface: Fetch → BAC (`bac->updatePC()`)](#39-internal-interface-fetch--bac-bacupdatepc)
+   - 3.9a [Pre-Decode Reconciliation Interface: Fetch → BAC (`updatePreDecode`)](#39a-pre-decode-reconciliation-interface-fetch--bac-updatepredecode)
 4. [Timing](#4-timing)
    - 4.1 [I-Cache Hit/Miss Latency](#41-i-cache-hitmiss-latency)
    - 4.1a [Fetch Stage Pipeline Diagram](#41a-fetch-stage-pipeline-diagram)
@@ -117,16 +118,15 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
                                                    +---------+
 ```
 
-**Coupled vs. Decoupled Front-End Mode Summary:**
+**Coupled vs. Decoupled Front-End Mode:**
 
-| Aspect | Decoupled Mode (`decoupledFrontEnd=true`) | Coupled Mode (`decoupledFrontEnd=false`) |
-|--------|-------------------------------------------|------------------------------------------|
-| FTQ usage | Consumes FTQ entries via `readHead()`/`popHead()` | FTQ bypassed; `ftqReady()` always returns true |
-| PC source | Derived from FTQ entry range (`start_pc`–`end_pc`) | Driven directly by BAC via `bac->updatePC()` |
-| `curFT` | Tracks current fetch target; range-checked per instruction | Read via `readHead()` but **not used** for range checks (`curFT->inRange()` guarded by `decoupledFrontEnd` at [fetch.cc:1099-1108](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1099-L1108)) |
-| `bacResteer()` triggers | PC out of FTQ range, `popHead()` failure (mispredict) | Not triggered from FTQ logic (BAC drives PC directly) |
-| Bandwidth limits | `maxFTPerCycle`, `maxTakenPredPerCycle` limit FTQ consumption | Not applicable (no FTQ consumption) |
-| SMT support | gem5 marks `decoupledFrontEnd && numThreads > 1` as fatal ([fetch.cc:155-157](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L155-L157)) | Supported with multiple threads |
+This spec focuses on **decoupled mode** (`decoupledFrontEnd=true`), which is
+the primary target for hardware implementation. In decoupled mode, Fetch
+consumes FTQ entries via `readHead()`/`popHead()` and the PC is derived from
+FTQ entry ranges. In coupled mode (`decoupledFrontEnd=false`), the FTQ is
+bypassed and BAC drives the PC directly via `bac->updatePC()`. Coupled-mode
+differences are noted where relevant; see Section 2.1 for the coupled-mode
+FTQ signal tie-off table.
 
 ---
 
@@ -136,7 +136,9 @@ Target Queue (FTQ) and the Decode stage. Its primary responsibilities are:
 
 In **decoupled front-end** mode (`decoupledFrontEnd = true`), the FTQ provides
 fetch targets to Fetch. Each fetch target defines a contiguous PC range
-(`start_pc` to `end_pc`) along with prediction metadata. Fetch consumes these
+(`start_pc` to `end_pc`) along with prediction metadata including `bb_idx`
+(the universal checkpoint index) and `bpu_history_valid` (whether BPU
+speculative history is anchored at this entry). Fetch consumes these
 targets sequentially:
 
 1. **FTQ readiness check** (`ftqReady()`): If `ftq->isHeadReady(tid)` returns
@@ -170,9 +172,12 @@ targets sequentially:
    - `maxTakenPredPerCycle` — maximum taken predictions per cycle.
 
 4. **Mispredict detection**: If `ftq->popHead(tid)` returns false, a BPU
-   mispredict has been detected (the FTQ cannot provide the next target).
-   Fetch sets `mispredict = true` and calls `bacResteer()` to squash the
-   FTQ and redirect BAC.
+   mispredict has been detected. In the new scheme, this occurs when the
+   FTQ head entry has `bpu_history_valid=True` (meaning pre-decode
+   reconciliation has not yet cleared the entry — see Section 3.9a).
+   Fetch sets `mispredict = true` and calls `bacResteer()` to trigger
+   `squashBpuHistories()` and redirect BAC. See Frontend Block Spec
+   Section 3.5.2 and Section 5.3 for the full flow.
 
 In **coupled front-end** mode, the FTQ is bypassed entirely. BAC drives the PC
 directly and handles prediction.
@@ -180,7 +185,8 @@ directly and handles prediction.
 > **HW Design Note — Coupled-mode FTQ signal tie-off:** In coupled mode
 > (`decoupledFrontEnd = false`), the FTQ is effectively unused. The following
 > FTQ interface signals can be tied to inactive values in a hardware
-> implementation, simplifying the design:
+> implementation, simplifying the design. **Note:** Decoupled mode is the
+> primary target; this table is provided for reference only.
 >
 > | Signal | Coupled-Mode Value | Rationale |
 > |--------|--------------------|-----------|
@@ -579,6 +585,13 @@ Cycle N+K+1: fetchQueue has room → fault injection retried
 
 ### 2.4 Pre-Decode and Instruction Extraction
 
+> **New scheme note:** Pre-decode results are reconciled with BPU predictions
+> via `updatePreDecode()` (Section 3.9a), which handles 4 cases: normal match,
+> type mismatch, multi-branch microcoded, and BTB miss branch. This
+> reconciliation is combinational within the Fetch stage and determines whether
+> `popHead()` succeeds (Cases 1, 4) or the FTQ is locked for correction
+> (Cases 2, 3).
+
 > **Terminology note:** This spec uses two distinct buffer terms that must not
 > be confused: (1) **`fetchBuffer[tid]`** — a per-thread byte array (size =
 > `fetchBufferSize`) holding raw instruction bytes returned by the I-cache.
@@ -596,10 +609,22 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
    decoder's `moreBytesPtr()` buffer, `instSize` bytes at a time. The decoder
    accumulates bytes via `moreBytes()` until `instReady()` returns true.
 
-2. **Instruction decoding**: `dec_ptr->decode(this_pc)` returns a
-   `StaticInstPtr`. If the instruction is a macro-op (`staticInst->isMacroop()`),
-   subsequent iterations extract micro-ops via `curMacroop->fetchMicroop(microPC())`
-   or ROM micro-ops via `dec_ptr->fetchRomMicroop(microPC(), curMacroop)`.
+2. **Instruction decoding**: `dec_ptr->decode_inst(machInst)` returns an
+   `Instruction` object (pyisa-generated class, e.g., `Add`, `Lw`, `Beq`).
+   The instruction object carries all flags (`IsLoad`, `IsStore`, `IsControl`,
+   etc.), `opClass`, `numSrcRegs`, `numDestRegs`, `srcRegSpecs`, `destRegSpecs`,
+   and the `execute()` method. If the instruction is a macro-op
+   (`staticInst->isMacroop()`), subsequent iterations extract micro-ops via
+   `curMacroop->fetchMicroop(microPC())` or ROM micro-ops via
+   `dec_ptr->fetchRomMicroop(microPC(), curMacroop)`.
+
+   Alternatively, per-field decode functions can be used for selective
+   extraction without creating a full instruction object:
+   - `decode_opClass(machInst)` → `'IntAluOp'`, `'MemReadOp'`, etc.
+   - `decode_numSrcRegs(machInst)` → `2` for `Add`, `1` for `Lw`
+   - `decode_numDestRegs(machInst)` → `1` for `Add`, `0` for `Beq`
+   - `decode_srcRegIdx(machInst)` → `[RS1(machInst), RS2(machInst)]`
+   - `decode_destRegIdx(machInst)` → `[RD(machInst)]`
 
 3. **Variable-width handling**: For ISAs with variable instruction widths
    (e.g., x86), the decoder may request additional bytes. When
@@ -621,7 +646,11 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
 
 > **Decoder hardware interface:** The instruction decoder is an ISA-specific
 > component that encapsulates pre-decode, micro-op expansion, and ROM fetch
-> logic. For hardware implementation, the decoder should be modeled with the
+> logic. For the pyisa-based implementation, the decoder is generated from
+> `.isa` files and provides both a full `decode_inst(machInst)` function
+> (returning an `Instruction` object) and per-field decode functions for
+> selective extraction without creating a full instruction object. For
+> hardware implementation, the decoder should be modeled with the
 > following interface:
 >
 > | Signal | Direction | Width | Description |
@@ -634,7 +663,25 @@ instruction extraction loop (the `while (numInst < fetchWidth ...)` loop in
 > | `dec_static_inst` | Output | OpcodeWidth | Decoded static instruction / opcode |
 > | `dec_is_macroop` | Output | 1 | Decoded instruction is a macro-op |
 > | `dec_rom_microop` | Output | OpcodeWidth | ROM micro-op (valid when `isRomMicroPC` is true) |
+> | `dec_op_class` | Output | 4 | Operation class for FU selection (from `decode_opClass()`) |
+> | `dec_num_src_regs` | Output | 3 | Number of source registers (from `decode_numSrcRegs()`) |
+> | `dec_num_dest_regs` | Output | 3 | Number of destination registers (from `decode_numDestRegs()`) |
+> | `dec_src_reg_idx[0..3]` | Output | 6 each | Architectural source register indices (from `decode_srcRegIdx()`) |
+> | `dec_dest_reg_idx[0..3]` | Output | 6 each | Architectural destination register indices (from `decode_destRegIdx()`) |
 > | `dec_latency` | Parameter | 1 cycle | Typical: 1 cycle for fixed-width ISAs, 1–2 cycles for variable-width |
+>
+> **pyisa per-field decoders:** In addition to the full `decode_inst(machInst)`,
+> the pyisa-generated `decoder.py` provides five standalone per-field decode
+> functions that use the same decode tree but return only a single field:
+> - `decode_opClass(machInst)` → operation class string (e.g., `'IntAluOp'`)
+> - `decode_numSrcRegs(machInst)` → integer count of source registers
+> - `decode_numDestRegs(machInst)` → integer count of destination registers
+> - `decode_srcRegIdx(machInst)` → list of architectural source register indices
+> - `decode_destRegIdx(machInst)` → list of architectural destination register indices
+>
+> These enable each O3 pipeline block to extract only the fields it needs
+> without creating a full instruction object. For hardware, these are resolved
+> at decode time and stored as fixed indices in the decoded instruction packet.
 >
 > The decoder is a sequential state machine — it accumulates bytes across
 > cycles via `moreBytes()` until `instReady()` returns true. A hardware
@@ -678,14 +725,22 @@ The function performs the following:
    unique `InstSeqNum` for this instruction.
 
 2. **DynInst construction**: A new `DynInst` is allocated with arrays sized
-   to `staticInst->numSrcRegs()` and `staticInst->numDestRegs()`. The
+   to `staticInst.numSrcRegs` and `staticInst.numDestRegs`. The
    constructor receives:
-   - `staticInst` — the decoded static instruction
+   - `staticInst` — the decoded pyisa `Instruction` object
    - `curMacroop` — the parent macro-op (null if not a micro-op)
    - `this_pc` — the instruction's PC
    - `next_pc` — the predicted next PC
    - `seq` — the assigned sequence number
    - `cpu` — pointer to the CPU
+
+   The following decoded fields are extracted from the instruction object:
+   - `opClass` from `staticInst.opClass` (or `decode_opClass(machInst)`)
+   - `numSrcRegs` / `numDestRegs` from `staticInst.numSrcRegs` / `staticInst.numDestRegs`
+   - `srcRegIdx[i]` from `staticInst.get_src_reg_idx(i)` (or `decode_srcRegIdx(machInst)[i]`)
+   - `destRegIdx[i]` from `staticInst.get_dest_reg_idx(i)` (or `decode_destRegIdx(machInst)[i]`)
+   - Flags (`isLoad`, `isStore`, `isControl`, etc.) from `staticInst` class attributes
+   - `branchTarget` from `staticInst.branch_target(pc)` for control instructions
 
 3. **Thread association**: `instruction->setTid(tid)` and
    `instruction->setThreadState(cpu->thread[tid])`.
@@ -894,7 +949,7 @@ is met:
 |-----------|-------------|
 | `numInst >= fetchWidth` | Fetch bandwidth limit reached for this cycle. |
 | `fetchQueue[tid].size() >= fetchQueueSize` | Output buffer full. |
-| `predictedBranch = true` | A predicted-taken branch was encountered (from `this_pc.branching()` or `bac->updatePC()`). |
+| `predictedBranch = true` | A predicted-taken branch was encountered (from `this_pc.branching()` or `bac->updatePC()` / `updatePreDecode()`). |
 | `quiesce = true` | A quiesce instruction was detected; thread enters `QuiescePending`. |
 | Fetch buffer exhausted | `blkOffset >= numInsts`; the fetch buffer segment has been fully consumed. |
 | FTQ exhausted (decoupled) | The current fetch target range is exceeded and no more FTQ entries are available or bandwidth limits (`maxFTPerCycle`, `maxTakenPredPerCycle`) are reached. |
@@ -926,7 +981,7 @@ wait states are accounted for by their respective stat counters in
 > executes in this exact order:
 > 1. `set(next_pc, this_pc)` — saves current `this_pc` into `next_pc`
 > 2. `predictedBranch |= this_pc.branching()` — checks if current instruction branches
-> 3. `predictedBranch |= bac->updatePC(instruction, *next_pc, curFT)` — BAC may modify `*next_pc` and returns taken-prediction flag
+> 3. `predictedBranch |= bac->updatePC(instruction, *next_pc, curFT)` — BAC may modify `*next_pc` and returns taken-prediction flag. In the new scheme, `updatePC()` also triggers `updatePreDecode()` (Section 3.9a) for pre-decode reconciliation.
 > 4. `newMacro |= this_pc.instAddr() != next_pc->instAddr()` — detects PC discontinuity
 > 5. `set(this_pc, *next_pc)` — commits the updated PC
 >
@@ -964,9 +1019,17 @@ This method:
    (Section 3.2.1).
 3. Invalidates the FTQ for this thread, flushing stale fetch targets.
 
+**New scheme behavior:** When BAC receives the resteer signal, it calls
+`squashBpuHistories(tid)` — a bulk O(1) restore of all BPU sub-predictor
+state by reading the checkpoint at `oldest_anchor` (the first FTQ entry with
+`bpu_history_valid=True`), followed by `ftq.squash(tid)` to clear the FTQ.
+See Frontend Block Spec Section 3.5.2 for the full `squashBpuHistories()`
+flow and Section 5.3 for the fetch resteer timeline.
+
 **Trigger conditions:**
 - PC falls outside the current fetch target range (decoupled mode).
-- `ftq->popHead(tid)` returns false (BPU mispredict detected).
+- `ftq->popHead(tid)` returns false — FTQ head has `bpu_history_valid=True`
+  (pre-decode reconciliation not yet completed; see Section 3.9a).
 - Decode-detected squash (from `squashFromDecode()`, which calls
   `doSquash()` then `bacResteer()` indirectly via the decode squash path).
 
@@ -1363,23 +1426,19 @@ target entry from the FTQ. Its lifecycle within the fetch loop is:
 5. **FTQ pop and reload**: When `curFT` is null and decoupled mode is active,
    `ftq->popHead(tid)` is called. If successful and bandwidth limits
    (`maxFTPerCycle`, `maxTakenPredPerCycle`) allow, `curFT` is reloaded via
-   `ftq->readHead(tid)`. If `popHead()` fails (mispredict), `mispredict`
-   is set and the loop breaks.
+   `ftq->readHead(tid)`. If `popHead()` fails (FTQ head has
+   `bpu_history_valid=True` — pre-decode reconciliation not yet completed;
+   see Section 3.9a), `mispredict` is set and the loop breaks.
 
 6. **Loop termination**: The outer loop also checks `!ftq->isReady(tid) ||
    !curFT` in decoupled mode, breaking if the FTQ has no more valid entries.
 
 > **Coupled mode behavior:** In coupled mode (`decoupledFrontEnd = false`),
-> `curFT` is still initialized via `ftq->readHead(tid)` at
-> [fetch.cc:1097](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1097), but it
-> is **not used for range checks or FTQ consumption**. The `curFT->inRange()`
-> check at [fetch.cc:1102](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1102)
-> is guarded by `if (decoupledFrontEnd)`, and the FTQ pop/reload logic at
-> [fetch.cc:1333-1351](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1333-L1351)
-> is also guarded by `if (decoupledFrontEnd)`. The `curFT` pointer may be
-> non-null but is effectively unused — the PC is driven directly by BAC via
-> `bac->updatePC()`. A hardware implementation in coupled mode can treat
-> `curFT` as a don't-care and omit the FTQ range-check logic entirely.
+> `curFT` is effectively unused — the PC is driven directly by BAC via
+> `bac->updatePC()`. The `curFT->inRange()` check and FTQ pop/reload logic
+> are guarded by `if (decoupledFrontEnd)`. A hardware implementation in
+> coupled mode can treat `curFT` as a don't-care and omit the FTQ range-check
+> logic entirely.
 
 ### 2.17 `fetchOffset` / `pcOffset` Semantics
 
@@ -1590,7 +1649,7 @@ with the following pipeline decomposition:
 | **F2: Decode Feed** | 1 | Copy `instSize` bytes from `fetchBuffer[tid]` at `blkOffset` to decoder. Check `needMoreBytes()`. | SRAM read + byte mux |
 | **F3: Decode** | 1–2 | Decoder produces `staticInst`. For macro-ops, extract micro-op. For ROM, fetch from ROM. | Decoder state machine + ROM read |
 | **F4: Build Inst** | 1 | Allocate sequence number, create `DynInst`, push to `fetchQueue[tid]` | Free-list alloc + register write |
-| **F5: PC Update** | 1 | `bac->updatePC()` — combinational within Fetch boundary. Check `newMacro`, update `fetchAddr`/`blkOffset`/`pcOffset`. | BAC interface + PC mux |
+| **F5: PC Update** | 1 | `bac->updatePC()` + `updatePreDecode()` — combinational within Fetch boundary. Check `newMacro`, update `fetchAddr`/`blkOffset`/`pcOffset`. Pre-decode reconciliation (4 cases, Section 3.9a). | BAC interface + PC mux |
 
 **Loop control in hardware:**
 
@@ -1776,7 +1835,7 @@ request while Thread A's miss is outstanding.
 Branch prediction interacts with fetch bandwidth in two ways:
 
 1. **Predicted-taken branch terminates the fetch loop**: When
-   `bac->updatePC()` returns true (predicted taken) or `this_pc.branching()`
+   `bac->updatePC()` / `updatePreDecode()` returns true (predicted taken) or `this_pc.branching()`
    is true, `predictedBranch` is set, which terminates the instruction
    extraction loop immediately (Section 2.8). This means that a
    predicted-taken branch consumes fetch bandwidth only up to and including
@@ -1892,12 +1951,15 @@ Cycle N+2:   Fetch: checkSignalsAndUpdate() → no squash signal → Running
 
 ```
 Cycle N:     Fetch detects PC out of FTQ range or popHead() failure
+             (bpu_history_valid=True on FTQ head)
              bacResteer() writes toBAC wire 0
              bc_fetch_squash[tid], bc_fetch_next_pc[tid]
              FTQ invalidated for this thread
 Cycle N+1:   BAC reads fromFetch wire -fetchToBacDelay (-1)
-             BAC redirects to corrected PC, resumes prediction
-Cycle N+2:   BAC produces new FTQ entries (decoupled) or new PC (coupled)
+             BAC: squashBpuHistories(tid) → bulk squash_to(oldest_anchor)
+             BAC: ftq.squash(tid) → clear FTQ
+             BAC: No bpu.squash() — entries haven't been moved to hist_buf yet
+Cycle N+2:   BAC resumes generateFetchTargets() from corrected PC
              Fetch receives new target and resumes
 ```
 
@@ -1937,7 +1999,7 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled) or new PC (coupled)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, taken, hist) |
+| `ftq_head_entry` | Struct | Single FTQ head entry (start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid) |
 | `ftq_head_valid` | 1 | FTQ head entry is valid (maps to `ftq->isHeadReady(tid)`) |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread this cycle |
 | `ftq_empty[MaxThreads]` | MaxThreads | FTQ is empty per thread (stall fetch) |
@@ -1954,10 +2016,17 @@ Cycle N+2:   BAC produces new FTQ entries (decoupled) or new PC (coupled)
 
 > In gem5, this interface is mediated through the `FTQ` object methods
 > (`isHeadReady()`, `readHead()`, `popHead()`, `isEmpty()`, `isFull()`,
-> `invalidate()`). A hardware implementation should expose these as
+> `invalidate()`). In the new scheme (see Frontend Block Spec Section 2),
+> the FTQ uses a unified `StorageManager` linked-list with per-thread
+> head/tail pointers instead of gem5's `std::list<FetchTargetPtr>` per
+> thread. A hardware implementation should expose these as
 > synchronous read/write ports on the FTQ SRAM. The `ftq_head_entry` signal
 > corresponds to the output of a single read port at the head pointer; only
-> one entry is consumed per access (not an array).
+> one entry is consumed per access (not an array). The FTQ entry includes
+> `bb_idx` (the universal checkpoint index) and `bpu_history_valid` (whether
+> BPU speculative history is anchored at this entry) — these fields are
+> critical for pre-decode reconciliation (Section 3.9a) and popHead failure
+> handling (Section 3.1a).
 
 ### 3.1a Fetch → FTQ: `pop_head` Interface (Dequeue Control)
 
@@ -1973,8 +2042,24 @@ spec Section 3.4 for the full signal table and handshake protocol.
 | `pop_head_req_tid` | ThreadIdWidth | Fetch → FTQ | Thread ID |
 | `pop_head_resp_valid` | 1 | FTQ → Fetch | Pop completed |
 | `pop_head_resp_success` | 1 | FTQ → Fetch | Pop succeeded (true) or failed (false) |
-| `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Failure reason code (0: bpu_history_valid, 1: Locked) |
-| `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty; idempotent if already `Invalid`. Two use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. Combinational — takes effect immediately. See FTQ block spec Section 2.5 for full semantics. |
+| `pop_head_resp_fail_reason` | 2 | FTQ → Fetch | Failure reason code (0: bpu_history_valid=True, 1: Locked) |
+
+> **popHead failure and `bpu_history_valid`:** In the new scheme, `popHead()`
+> fails when the FTQ head entry has `bpu_history_valid=True`, meaning BPU
+> speculative history is still anchored at this entry and has not yet been
+> reconciled via `updatePreDecode()` (Section 3.9a). This indicates that
+> pre-decode has not yet confirmed the branch prediction for this fetch target.
+> When `popHead()` fails for this reason, Fetch calls `bacResteer(pc, tid)`
+> (Section 2.9), which triggers BAC to call `squashBpuHistories(tid)` — a bulk
+> FTQ-anchored speculative history squash that restores all BPU sub-predictor
+> state to the pre-FTQ checkpoint in O(1) via `squash_to()` — followed by
+> `ftq.squash(tid)` to clear the FTQ. See Frontend Block Spec Section 3.5.2
+> for the full `squashBpuHistories()` flow and Section 5.3 for the fetch
+> resteer timeline.
+>
+> | Signal | Width | Direction | Description |
+> |--------|-------|-----------|-------------|
+> | `ftq_invalidate[MaxThreads]` | MaxThreads | Fetch → FTQ | Invalidate FTQ for this thread. Asserted by Fetch's `bacResteer()` at [fetch.cc:769](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L769). Sets FTQ to `Invalid` if non-empty; idempotent if already `Invalid`. Two use cases: (1) after `popHead()` failure where FTQ is already `Invalid` (no-op), (2) after PC out-of-range detection where FTQ is `Valid` (transitions to `Invalid`). Asserted for one cycle. Combinational — takes effect immediately. See FTQ block spec Section 2.5 for full semantics. |
 
 > **Cross-reference with top-level spec:** The top-level spec (Section 3.1.2)
 > defines `ftq_entries[MaxWidth]` as an array of FTQ entries delivered in
@@ -2039,8 +2124,11 @@ time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_pred_pc` | AddrWidth | Predicted next PC (for branches) | Fetch |
 | `fd_inst_is_macroop` | 1 | Part of a macro-op sequence (derived from `staticInst->isMacroop()`) | Fetch |
 | `fd_inst_static_opcode` | OpcodeWidth | Static instruction info / opcode derived from `staticInst` | Fetch |
-| `fd_inst_num_srcs` | log2(MaxSrcRegs+1) | Number of source registers | Fetch |
-| `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | Fetch |
+| `fd_inst_num_srcs` | log2(MaxSrcRegs+1) | Number of source registers (from `decode_numSrcRegs()`) | Fetch |
+| `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers (from `decode_numDestRegs()`) | Fetch |
+| `fd_inst_op_class` | 4 | Operation class for FU selection (from `decode_opClass()`) | Fetch |
+| `fd_inst_src_reg_idx[MaxSrcRegs]` | RegIdWidth | Architectural source register indices (from `decode_srcRegIdx()`) | Fetch |
+| `fd_inst_dest_reg_idx[MaxDestRegs]` | RegIdWidth | Architectural destination register indices (from `decode_destRegIdx()`) | Fetch |
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Architectural dest register indices (allocated from `staticInst` at Fetch; flattened at Rename) | Fetch |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP (derived from `staticInst->isNop()`) | Fetch |
 | `fd_inst_fault` | FaultWidth | Fault encountered during fetch/translation (embedded in instruction; `NoFault` for normal instructions). See Section 2.13 for fault communication design. | Fetch |
@@ -2317,33 +2405,42 @@ acknowledgment and avoids contention on the shared backward control bus.
    to `Running` (or `FtqWait` if FTQ is empty in decoupled mode).
 7. **FtqWait → Running** — if FTQ becomes non-empty.
 
-### 3.8 BPU Placeholder Signals (BAC → BPU)
+### 3.8 Eliminated Interface: `branchPlaceholder()` (BAC → BPU)
 
-> **Note:** These signals are produced by **BAC** (not Fetch) and consumed by
-> the BPU. They are listed here because they are triggered indirectly by
-> Fetch via `bac->updatePC()` during the instruction extraction loop. The
-> BAC block spec (Section 3.4) is authoritative for these signals.
-
-BAC uses the following signals to interact with the BPU for branch history
-management when a branch instruction was **not detected by the BTB**
-(BTB miss path in `BAC::updatePreDecode()`):
-
-| Signal | Width | Direction | Description | gem5 Method |
-|--------|-------|-----------|-------------|-------------|
-| `bpu_placeholder_valid` | 1 | BAC→BPU | Allocate a placeholder history entry for a BTB-miss branch | `branchPlaceholder(tid, pc, uncond, bpHistory)` at [bpred_unit.cc:618](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L618) |
-| `bpu_placeholder_pc` | AddrWidth | BAC→BPU | PC of the branch instruction | `branchPlaceholder()` parameter |
-| `bpu_placeholder_is_uncond` | 1 | BAC→BPU | Whether the instruction is unconditional control | `branchPlaceholder()` parameter |
-
-> In gem5, `bac->updatePC()` is called per instruction during the fetch loop.
-> For branch instructions, BAC checks the BTB. If the BTB has no entry for
-> the branch (BTB miss), BAC creates a dummy `PredictorHistory` and calls
-> `bpu->branchPlaceholder()` to allocate a placeholder in the BPU's
-> speculative history, assuming the branch is not-taken. If the branch turns
-> out to be taken, the normal squash mechanism will correct the history.
-> For non-branch instructions, `bac->updatePC()` simply advances the PC
-> via `staticInst->advancePC()` without interacting with the BPU.
-> A hardware implementation should model the placeholder as a signal from
-> BAC to the BPU only on BTB-miss branches.
+> **This interface is eliminated in the new scheme.** It is documented here
+> solely to explain the legacy gem5 mechanism and why it was replaced.
+>
+> In gem5, `branchPlaceholder()` was a lightweight BPU operation that allocated
+> only a cPred checkpoint (no RAS, no iPred, no BTB lookup). It was called
+> during `updatePreDecode` when a branch was discovered that the BTB missed
+> during `generateFetchTargets`. The placeholder assumed not-taken and
+> `insertPredictorHistory()` later completed the entry.
+>
+> In the new scheme (see Frontend Block Spec Section 6.6), `placeholder_req`
+> is **merged into `predict_req`**. When `updatePreDecode` discovers a BTB-miss
+> branch (Pre-Decode Reconciliation Case 4, Section 3.9a), BAC calls
+> `predict()` directly instead of `branchPlaceholder()`. The cost is identical:
+> - BTB lookup: returns miss (fast — the BTB was already checked)
+> - cPred lookup: allocates checkpoint (same as placeholder)
+> - RAS/iPred: skipped (not a call/return/indirect)
+> - Returns not-taken (same as placeholder)
+>
+> The benefit is one less interface and one less code path. The `bb_idx` is
+> allocated immediately by `predict()`, and `insert_after()` places it in the
+> correct program order within the hist_buf linked list.
+>
+> The legacy gem5 signals were:
+>
+> | Signal | Width | Direction | Description (LEGACY — eliminated) |
+> |--------|-------|-----------|-----------------------------------|
+> | `bpu_placeholder_valid` | 1 | BAC→BPU | Allocate a placeholder history entry for a BTB-miss branch |
+> | `bpu_placeholder_pc` | AddrWidth | BAC→BPU | PC of the branch instruction |
+> | `bpu_placeholder_is_uncond` | 1 | BAC→BPU | Whether the instruction is unconditional control |
+>
+> These signals are **not present** in the new scheme. A hardware
+> implementation must not implement `branchPlaceholder()` — use `predict()`
+> for all branch handling, including BTB-miss branches discovered during
+> pre-decode.
 
 ### 3.9 Internal Interface: Fetch → BAC (`bac->updatePC()`)
 
@@ -2392,6 +2489,68 @@ during the extraction loop at [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fe
 > add a prediction-valid pipeline register between the `updatePC()` call and
 > the `predictedBranch` evaluation.
 
+### 3.9a Pre-Decode Reconciliation Interface: Fetch → BAC (`updatePreDecode`)
+
+In the new scheme (see Frontend Block Spec Section 3.3), `updatePC()` triggers
+`updatePreDecode()` — a combinational reconciliation step within the Fetch stage
+that verifies the BPU's prediction against the pre-decoded instruction. This
+replaces gem5's `branchPlaceholder()` + `insertPredictorHistory()` two-step
+mechanism with a unified 4-case reconciliation flow.
+
+**Interface signals** (combinational, same-cycle, within Fetch stage):
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `upd_predec_bb_idx` | BasicBlockIdxWidth | Fetch → BAC | Combinational | `bb_idx` from the current FTQ head entry |
+| `upd_predec_branch_type` | BranchTypeWidth | Fetch → BAC | Combinational | Pre-decoded branch type (conditional, call, return, indirect, unconditional) |
+| `upd_predec_is_branch` | 1 | Fetch → BAC | Combinational | Pre-decoded instruction is a branch |
+| `upd_predec_pc` | AddrWidth | Fetch → BAC | Combinational | PC of the pre-decoded instruction |
+| `upd_predec_ftq_cleared` | 1 | BAC → Fetch | Combinational | FTQ entry's `bb_idx` and `bpu_history_valid` were cleared (Case 1) |
+| `upd_predec_squash_required` | 1 | BAC → Fetch | Combinational | `squashBpuHistories()` + FTQ lock required (Cases 2, 3) |
+| `upd_predec_new_bb_idx` | BasicBlockIdxWidth | BAC → Fetch | Combinational | New `bb_idx` allocated by `predict()` (Cases 2, 3, 4) |
+| `upd_predec_pred_taken` | 1 | BAC → Fetch | Combinational | New prediction result from `predict()` (Cases 2, 3, 4) |
+| `upd_predec_pred_target` | AddrWidth | BAC → Fetch | Combinational | New predicted target from `predict()` (Cases 2, 3, 4) |
+
+**Pre-Decode Reconciliation — 4 Cases** (from Frontend Block Spec Section 3.3):
+
+| Case | Condition | BAC Action | FTQ Action | Fetch Effect |
+|------|-----------|------------|------------|--------------|
+| **1. Normal match** | Exit branch found, type matches BTB prediction | No BPU action needed. `bb_idx` already in hist_buf. | Clear `bb_idx` from FTQ entry; set `bpu_history_valid = False` | `popHead()` succeeds; `upd_predec_ftq_cleared = 1` |
+| **2. Type mismatch** | Exit branch found, type differs from BTB prediction | `squashBpuHistories(tid)` → bulk `squash_to(oldest_anchor)`. Then `predict()` for corrected branch → new `bb_idx`. `insert_after(pred_idx, new_bb_idx)` into hist_buf. | `ftq.lock(tid)` | `upd_predec_squash_required = 1`; new prediction via `upd_predec_new_bb_idx` / `upd_predec_pred_taken` / `upd_predec_pred_target` |
+| **3. Multi-branch microcoded** | Multiple branches in microcoded sequence (non-last microops with no history) | `squashBpuHistories(tid)` → bulk `squash_to(oldest_anchor)`. Then `predict()` → new `bb_idx`. | `ftq.lock(tid)` | Same signals as Case 2 |
+| **4. BTB miss branch** | Branch not detected during `generateFetchTargets` | `predict(pc, seqnum, tid)` → new `bb_idx`. `insert_after(ft_entry.bb_idx, new_bb_idx)` into hist_buf. | Clear original `bb_idx` from FTQ entry; set `bpu_history_valid = False` | `upd_predec_ftq_cleared = 1`; new prediction via `upd_predec_new_bb_idx` / `upd_predec_pred_taken` / `upd_predec_pred_target` |
+
+> **Key property:** In Case 1 (normal match), the `bb_idx` allocated during
+> `predict()` at BAC time is already in the hist_buf linked list — no new
+> allocation or insertion is needed. The FTQ entry's `bb_idx` is cleared and
+> `bpu_history_valid` is set to `False`, allowing `popHead()` to succeed.
+>
+> **Key property:** In Cases 2 and 3, `squashBpuHistories()` performs a bulk
+> O(1) restore of all BPU sub-predictor state by reading the checkpoint at
+> `oldest_anchor` (the first FTQ entry with `bpu_history_valid=True`). The
+> FTQ is locked (not squashed) so that the corrected prediction can be
+> inserted. After `predict()` returns, the new `bb_idx` is inserted into the
+> hist_buf linked list via `insert_after()`.
+>
+> **Key property:** In Case 4, the BTB missed a branch entirely during
+> `generateFetchTargets`. The `predict()` call allocates a new `bb_idx` and
+> `insert_after()` places it in the correct program order within the hist_buf
+> linked list. The original FTQ entry's `bb_idx` is cleared because the
+> original prediction (no branch) was wrong.
+>
+> **Pipeline integration:** `updatePreDecode()` is combinational and occurs
+> within the F5 stage of the fetch pipeline (Section 2.21), immediately after
+> `updatePC()`. The Fetch pipeline flow is: `readHead()` → I-cache access →
+> Pre-decode → `updatePC()` → `updatePreDecode()` → `popHead()`. The
+> `popHead()` outcome depends on the `updatePreDecode()` result: if
+> `bpu_history_valid` was cleared (Cases 1, 4), `popHead()` succeeds; if
+> not (Cases 2, 3), the FTQ is locked and Fetch must wait for BAC to
+> generate new fetch targets.
+>
+> **Cross-reference:** See Frontend Block Spec Section 3.3 for the complete
+> pre-decode reconciliation flow diagram and Section 3.5 for squash types
+> that trigger `squashBpuHistories()`.
+
 ---
 
 ## 4. Timing
@@ -2419,7 +2578,7 @@ Cycle N (tick):
   │     • Decoder byte feeding (from fetchBuffer)                  │
   │     • Decode / micro-op extraction / ROM fetch                 │
   │     • buildInst() → fetchQueue enqueue                         │
-  │     • bac->updatePC() (combinational, within Fetch boundary)   │
+  │     • bac->updatePC() + updatePreDecode() (combinational, within Fetch boundary)   │
   │     • FTQ popHead() on target exhaustion                       │
   ├─────────────────────────────────────────────────────────────────┤
   │ Phase 3: Pipeline Prefetch (pipelineIcacheAccesses)            │
@@ -2884,7 +3043,7 @@ implementation and resolve ambiguities in the gem5 C++ model.
 | Parameter | Choice | Rationale |
 |-----------|--------|-----------|
 | `bac_resteer` protocol | **Dedicated bundle** | Explicit `bac_resteer_valid`/`bac_resteer_pc`/`bac_resteer_tid`/`bac_resteer_ack` handshake. Cleaner than shared backward bus. Requires `resteering[tid]` flag to track outstanding resteers. Matches top-level spec Section 3.3.22a. |
-| `bac->updatePC()` pipelining | **Pipelined (2-cycle)** | `updatePC()` evaluated in a separate pipeline stage. `predictedBranch` detection delayed by 1 cycle, allowing up to `fetchWidth` additional instructions on mispredicted path. Branch misprediction penalty increases by 1 cycle. Requires prediction-valid pipeline register. |
+| `bac->updatePC()` pipelining | **Pipelined (2-cycle)** | `updatePC()` + `updatePreDecode()` (Section 3.9a) evaluated in a separate pipeline stage. `predictedBranch` detection delayed by 1 cycle, allowing up to `fetchWidth` additional instructions on mispredicted path. Branch misprediction penalty increases by 1 cycle. Requires prediction-valid pipeline register. |
 | `bc_interrupt_pending` | **Per-thread `bc_interrupt_pending[tid]`** | Each thread reads its own interrupt signal independently. Gated by per-thread `delayedCommit[tid]` flag. |
 | `fromRename` wire | **Omitted** | Dead code. `renameToFetchDelay = 0`. Rename back-pressure propagates indirectly via Decode. |
 | `bc_decode_branch_mispredict`/`bc_decode_branch_taken` | Pass-through on backward bus | Consumed by BAC, not by Fetch. Documented for backward bus completeness only. |
@@ -2916,6 +3075,7 @@ The following gem5 features are **omitted** from the PyMTL3 CL model:
 | `fd_inst_fetch_tick` | 3.3 | Statistics-only — no downstream stage uses it for functional operation |
 | `fd_fetch_fault`/`fd_fault_seqnum` sideband signals | 3.2 | Omitted in favor of embedded fault (`fd_inst_fault`) |
 | Coupled-mode logic | 2.1 | Decoupled-only design; FTQ bypass and `bac->updatePC()` direct-PC path omitted |
+| `branchPlaceholder()` / `insertPredictorHistory()` | 3.8 | Eliminated in new scheme — `predict()` called directly for BTB-miss branches (see Frontend Block Spec Section 6.6) |
 | Instruction tracing | 2.5 | Simulation-only feature |
 | `interruptPending` in non-FullSystem | 3.6 | Tied to 0 in non-FullSystem mode |
 
@@ -2935,13 +3095,15 @@ FetchCL
 ├── DynInstPoolCL                     # Global instruction buffer pool with credit-based allocation
 ├── SMTArbiterCL                      # RoundRobin (default) / IQCount / LSQCount
 ├── MicroOpROMCL                      # Synchronous 1-cycle ROM (x86 only; omitted for RISC-V)
-├── updatePCPipelineReg               # Pipeline register for 2-cycle updatePC()
+├── updatePCPipelineReg               # Pipeline register for 2-cycle updatePC() + updatePreDecode()
 └── Interfaces:
     ├── ftq_to_fetch (CalleeIfcCL)    # FTQ entry consumption (multi-entry parallel read)
     ├── fetch_to_decode (CallerIfcCL) # fd_valid[] + fd_insts[] + fd_size
     ├── itlb_req/resp (CallerIfcCL/CalleeIfcCL) # ITLB translation
     ├── icache_req/resp (CallerIfcCL/CalleeIfcCL) # I-cache access
     ├── bac_resteer (CallerIfcCL)     # Dedicated resteer bundle with ack
+    ├── bac_updatePC (CallerIfcCL)    # Combinational updatePC interface (Section 3.9)
+    ├── bac_updatePreDecode (CallerIfcCL) # Pre-decode reconciliation (Section 3.9a)
     └── backward_bus (CalleeIfcCL)    # Commit/Decode/IEW signals
 ```
 

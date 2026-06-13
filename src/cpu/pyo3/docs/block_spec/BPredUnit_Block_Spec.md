@@ -332,7 +332,7 @@ The `mispredict` field in the `hist_buf` entry is set during corrective squash (
 >
 > | C++ Method | HW Interface | Key Difference |
 > |------------|-------------|----------------|
-> | `bpu->squash(doneSeqNum, pc, branchTaken, tid, true)` | `squash_req(bb_idx, actually_taken, target, tid, from_commit=true)` (type=1) | `doneSeqNum` → `bb_idx` (from ROB entry); `pc` → `target` (corrected target PC); `branchTaken` → `actually_taken` |
+> | `bpu->squash(doneSeqNum, pc, branchTaken, tid, true)` | `squash_req(bb_idx, actually_taken, target, tid)` (type=1) | `doneSeqNum` → `bb_idx` (from ROB entry); `pc` → `target` (corrected target PC); `branchTaken` → `actually_taken`; `from_commit` **eliminated** (Section 8.4) |
 > | `bpu->squash(doneSeqNum, tid)` | `squash_req(bb_idx, tid)` (type=0) | `doneSeqNum` → `bb_idx` (from ROB entry) |
 >
 > Additionally, per the Frontend spec (Section 3.5), the BAC calls `squashBpuHistories()` (via `squash_history_req`) **before** the corrective squash for commit/decode mispredicts (squash types 1–2). This bulk-restores all 4 BPU SRAMs to the oldest FTQ anchor before the corrective squash further refines the state at `bb_idx`. For non-branch mispredicts and pipeline flushes (squash types 3–6), only `squashBpuHistories()` is called — no `squash_req` follows.
@@ -364,7 +364,7 @@ squash(tid, bb_idx):
 #### 2.5.2 Squash with correction (corrective squash)
 
 ```
-squash(tid, bb_idx, actually_taken, target, from_commit=true):
+squash(tid, bb_idx, actually_taken, target):
 ```
 
 This is the primary squash entry point for branch mispredictions. The `bb_idx` identifies the mispredicted branch directly — no seqNum comparison or deque walk needed. It:
@@ -828,7 +828,7 @@ The BPredUnit encapsulates four sub-predictors that are independent C++ `SimObje
 
 > **`ras_commit_mispredict` usage:** The `mispredict` flag in `ras->commit()` is used for statistics only (correct/incorrect return prediction count). It does not affect RAS state — the RAS state was already corrected at squash time if needed. The checkpoint is released unconditionally.
 
-> **Checkpoint content:** Each RAS checkpoint stores: (1) the top-of-stack index (`tos`), (2) whether a push was performed (`pushed` flag), (3) whether a pop was performed (`poped` flag), (4) the saved TOS entry address (for restoring after an incorrect pop). In hardware, this is `log2(RASDepth)` bits for `tos` + 2 flag bits + optional `AddrWidth` bits for the saved entry.
+> **Checkpoint content:** Each RAS checkpoint stores: (1) the top-of-stack index (`tos`), (2) the used-entries count (`used`), (3) whether a push was performed (`pushed` flag), (4) whether a pop was performed (`poped` flag), (5) the saved TOS entry address (`saved_tos_addr`, for restoring after an incorrect pop). In hardware, this is `log2(RASDepth)` bits for `tos` + `log2(RASDepth+1)` bits for `used` + 2 flag bits + optional `AddrWidth` bits for the saved entry.
 
 > **Timing:** `push` and `pop` are on the critical path when `requiresBTBHit=true` (they start after BTB tag compare determines branch type). When `requiresBTBHit=false`, they can proceed in parallel with BTB lookup since branch type is known from predecoding. `squash_to` and `commit` are non-critical. See Section 4.1 for the prediction path timing.
 
@@ -909,7 +909,7 @@ The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface 
 
 #### 3.9.2 Two Squash Types (Simple vs. Corrective)
 
-**Top-level spec (Section 3.3.21):** Previously showed a unified squash interface with 4 signals (`bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc`) with no distinction between simple and corrective squash. **Now updated** to include `bpu_squash_type`, `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`, and to replace `bpu_squash_seqnum` with `bpu_squash_bb_idx`, aligned with this block spec.
+**Top-level spec (Section 3.3.21):** Previously showed a unified squash interface with 4 signals (`bpu_squash_valid`, `bpu_squash_tid`, `bpu_squash_seqnum`, `bpu_squash_pc`) with no distinction between simple and corrective squash. **Now updated** to include `bpu_squash_type`, `bpu_squash_target`, `bpu_squash_taken`, and to replace `bpu_squash_seqnum` with `bpu_squash_bb_idx`, aligned with this block spec. The `bpu_squash_from_commit` signal was formerly added but is **eliminated in the decoupled-mode-only HW implementation** (Section 8.4) — it has no functional effect and per-source squash statistics can be tracked externally by BAC.
 
 **C++ code:** The `BPredUnit` has **two distinct squash overloads**:
 
@@ -926,7 +926,7 @@ The block spec's interface faithfully models the gem5 C++ `BPredUnit` interface 
    ```
    Performs the simple squash first, then corrects the mispredicted branch. Also corrects the conditional predictor, indirect predictor, and RAS. Used for branch mispredictions from Commit or Decode.
 
-**Reconciliation:** The block spec's `bpu_squash_type` signal (Section 3.1.1) explicitly encodes whether the squash is simple (type=0) or corrective (type=1). The corrective squash path additionally drives `bpu_squash_target`, `bpu_squash_taken`, and `bpu_squash_from_commit`. The `bpu_squash_seqnum` signal is replaced by `bpu_squash_bb_idx` — the `bb_idx` of the squashing branch, providing direct indexed access to the `hist_buf` entry without seqNum comparison.
+**Reconciliation:** The block spec's `bpu_squash_type` signal (Section 3.1.1) explicitly encodes whether the squash is simple (type=0) or corrective (type=1). The corrective squash path additionally drives `bpu_squash_target` and `bpu_squash_taken`. The `bpu_squash_from_commit` signal was formerly included but is **eliminated in the decoupled-mode-only HW implementation** (Section 8.4) — it has no functional effect. The `bpu_squash_seqnum` signal is replaced by `bpu_squash_bb_idx` — the `bb_idx` of the squashing branch, providing direct indexed access to the `hist_buf` entry without seqNum comparison.
 
 The two squash types have fundamentally different hardware semantics:
 - Simple squash: bulk `squash_to(tid, bb_idx)` across all 4 BPU SRAMs, O(1) restart, background FSM cleanup.
@@ -946,7 +946,7 @@ The block spec's update and squash signals include fields that were formerly abs
 | `bpu_squash_target` | `bpu_squash_target` | Same (formerly `bpu_squash_pc` in top-level spec; renamed for clarity) |
 | `bpu_squash_type` | `bpu_squash_type` | Same (added to top-level spec) |
 | `bpu_squash_taken` | `bpu_squash_taken` | Same (added to top-level spec) |
-| `bpu_squash_from_commit` | `bpu_squash_from_commit` | Same (added to top-level spec, marked optional) |
+| `bpu_squash_from_commit` | ~~`bpu_squash_from_commit`~~ | **Eliminated in decoupled-mode-only HW implementation** (Section 8.4). Was added to top-level spec as optional but has no functional effect; per-source squash stats tracked externally by BAC |
 | `bpu_update_valid` | `bpu_update_valid` | Same |
 | `bpu_update_tid` | `bpu_update_tid` | Same |
 | ~~`bpu_update_pc`~~ | `bpu_update_done_seqnum` | Top-level spec formerly showed per-instruction PC; now uses batch `done_sn` model consistent with C++ code |
@@ -954,7 +954,7 @@ The block spec's update and squash signals include fields that were formerly abs
 | ~~`bpu_update_target`~~ | (omitted in minimal interface) | Batch model reads per-branch data from ROB via `bb_idx` |
 | ~~`bpu_update_is_uncond`~~ | (omitted in minimal interface) | Batch model reads per-branch data from ROB via `bb_idx` |
 | `bpu_predict_hist_ptr` (BasicBlockIdxWidth) | `bpu_predict_hist_ptr` (BasicBlockIdxWidth) | Same signal (formerly `bpu_predict_hist` with `HistWidth` in top-level spec; renamed for consistency) |
-| `bpu_placeholder_resp_hist` | `bpu_predict_hist` (BasicBlockIdxWidth) | Signal added to top-level spec but **eliminated in linked-list HW model** — `branchPlaceholder()` is merged into `predict_req`; the placeholder's history index is returned via `bpu_predict_hist` in the prediction response (Section 3.1.2) |
+| `bpu_placeholder_resp_hist` | ~~`bpu_predict_hist`~~ | **Eliminated in linked-list HW model** — `branchPlaceholder()` merged into `predict_req` (Section 2.8); placeholder's history index returned via `bpu_predict_hist` in prediction response (Section 3.1.2). Top-level spec should remove this signal. |
 
 #### 3.9.4 Cross-Spec Update Tracker
 
@@ -965,17 +965,17 @@ The following updates have been applied to align the top-level and BAC specs wit
 | 1 | Section 3.1.1, PredictorHistory field table | Remove `resteered` field | Dead code in C++ — never set to `true` ([bpred_unit.hh:285, 343](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L285)) | **Applied** ✅ |
 | 2 | Section 3.3.21, update interface | Replace per-instruction update signals with batch model: `bpu_update_valid` + `bpu_update_done_seqnum` + `bpu_update_tid` | C++ `update(done_sn, tid)` uses batch commit ([bpred_unit.hh:106](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L106)) | **Applied** ✅ |
 | 3 | Section 3.3.21, squash interface | Add `bpu_squash_type`, `bpu_squash_taken`; rename `bpu_squash_pc` to `bpu_squash_target` | C++ has two `squash()` overloads with different semantics ([bpred_unit.hh:114](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L114), [bpred_unit.hh:127-128](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L127-L128)) | **Applied** ✅ |
-| 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode | **Applied** ✅ |
+| 4 | Section 3.3.21, prediction request | Add `bpu_predict_seqnum` and `bpu_predict_req_branch_type` | Essential for history tracking and `requiresBTBHit=false` mode | **Applied** ✅ — but `bpu_predict_seqnum` **eliminated in decoupled-mode-only HW implementation** (Section 8.4); `bb_idx` replaces `seqnum` for iPred internal tracking |
 | 5 | Section 3.3.21, prediction response | Add `bpu_hist_full` back-pressure signal | Essential for HW correctness — prevents checkpoint buffer overflow | **Applied** ✅ |
 | 6 | Section 3.3.21, signal naming | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` / `bpu_predict_resp_branch_type` | Avoid request/response naming collision | **Applied** ✅ |
 | 7 | BAC_Block_Spec.md Section 3.4.2 | Remove `bpu_update_resteered` signal | `resteered` is dead code | **Applied** ✅ |
-| 8 | Section 3.3.21, squash interface | Add `bpu_squash_from_commit` signal (mark as `[Optional — HW may omit]`) | Statistics attribution only; no functional effect | **Applied** ✅ |
-| 9 | Section 3.3.21, prediction response | Add `bpu_placeholder_resp_hist` signal | Required for decoupled frontend `branchPlaceholder()` flow | **Applied** ✅ — but **eliminated in linked-list HW model**; replaced by `bpu_predict_hist` via `predict_req` |
+| 8 | Section 3.3.21, squash interface | Add `bpu_squash_from_commit` signal (mark as `[Optional — HW may omit]`) | Statistics attribution only; no functional effect | **Applied** ✅ — but **eliminated in decoupled-mode-only HW implementation** (Section 8.4); per-source squash stats tracked externally by BAC |
+| 9 | Section 3.3.21, prediction response | Add `bpu_placeholder_resp_hist` signal | Required for decoupled frontend `branchPlaceholder()` flow | **Superseded** — `branchPlaceholder()` eliminated in linked-list HW model (Section 2.8); signal replaced by `bpu_predict_hist` via `predict_req`. Top-level spec should remove this signal. |
 | 10 | Section 3.3.21, prediction interface | Add `bpu_predict_req_ready` signal (mark as `[Optional — multi-cycle BPU only]`) | Pipeline back-pressure for multi-cycle BPU configurations | **Applied** ✅ |
 | 11 | Section 3.1.1, PredictorHistory field table | Add `instSize` field; mark `inst`/StaticInstPtr as "Not stored in HW" | HW cannot store `StaticInstPtr`; size must be extracted at prediction time | **Applied** ✅ |
 | 12 | Section 3.3.21, signal width naming | Adopt `BasicBlockIdxWidth` as canonical name, replacing `HistWidth` | `BasicBlockIdxWidth` is the concrete width under anchor/index encoding; `HistWidth` is generic | **Applied** ✅ |
 | 13 | BAC_Block_Spec.md, squash interface | Rename `bpu_squash_corr_target` to `bpu_squash_target` | Canonical naming: signal carries corrected target, not squashed branch's PC | **Applied** ✅ |
-| 14 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_ftnum` to `bpu_predict_seqnum` | Matches C++ `predict()` parameter; more descriptive of signal's purpose | **Applied** ✅ |
+| 14 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_ftnum` to `bpu_predict_seqnum` | Matches C++ `predict()` parameter; more descriptive of signal's purpose | **Applied** ✅ — but `bpu_predict_seqnum` **eliminated in decoupled-mode-only HW implementation** (Section 8.4); `bb_idx` replaces `seqnum` entirely |
 | 15 | BAC_Block_Spec.md, prediction interface | Rename `bpu_predict_branch_type` to `bpu_predict_req_branch_type` | Align with top-level spec request/response naming convention | **Applied** ✅ |
 | 16 | FTQ_Block_Spec.md, all sections | Rename `HistWidth` to `BasicBlockIdxWidth` throughout active spec content | Canonical naming consistency across all specs; FTQ was the last holdout using `HistWidth` for the checkpoint index width | **Applied** ✅ |
 
@@ -1223,8 +1223,8 @@ Each sub-predictor maintains its own checkpoint SRAM using the same StorageManag
 | Sub-Predictor Checkpoint | Content | Width (typical) |
 |--------------------------|---------|-----------------|
 | `condHistIdx` → cPred SRAM | GHR bits + local history table index + path history register + tagged-table indices | `CondHistCheckpointWidth` bits (see Section 6) |
-| `indHistIdx` → iPred SRAM | Indirect path/correlation register + history table entry state | 32–64 bits |
-| `rasHistIdx` → RAS SRAM | tos, used, pushed, poped, saved_tos_addr | `log2(RASDepth)` + 2 + optional `AddrWidth` bits |
+| `indHistIdx` → iPred SRAM | ghr, path_hist | 32–64 bits |
+| `rasHistIdx` → RAS SRAM | tos, used, pushed, poped, saved_tos_addr | `log2(RASDepth)` + `log2(RASDepth+1)` + 2 + optional `AddrWidth` bits |
 
 **Atomicity requirement:** All three sub-predictor checkpoints (condHistIdx, rasHistIdx, indHistIdx) must be captured in the same cycle at the same `bb_idx`. This is feasible because each sub-predictor's checkpoint is an independent write to its own SRAM.
 
@@ -1366,7 +1366,7 @@ This section documents the design decisions made for the PyMTL3 cycle-level (CL)
 | **Storage manager** | Linked-list StorageManager | Unified across all 5 structures (FTQ, hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint). See Frontend spec Section 2.2. |
 | **Multi-threaded SRAM sharing** | Dynamic sharing with soft quota | Per-thread `head`/`tail` pointers. No per-entry `tid` field needed. Soft quota prevents starvation. |
 | **Squash checkpoint restore** | O(1) via `squash_to()` | Tail pointer update in 1 cycle. Background FSM frees entries. No seqNum comparison needed — `bb_idx` provides direct access. |
-| **RAS checkpoint content** | Full (TOS index + address snapshot) | Avoids SRAM read on restore; faster squash path. Cost: `log2(RASDepth) + 2 + AddrWidth` bits per checkpoint |
+| **RAS checkpoint content** | Full (TOS index + used count + address snapshot) | Avoids SRAM read on restore; faster squash path. Cost: `log2(RASDepth) + log2(RASDepth+1) + 2 + AddrWidth` bits per checkpoint |
 | **History buffer overflow** | Stall-on-full | Block prediction requests via `bpu_hist_full` until commit frees entries. Preserves correctness |
 | **bb_idx access** | Direct indexed access | `hist_buf[bb_idx]` is a single SRAM read. No parallel comparator array needed. |
 
@@ -1769,9 +1769,9 @@ This section documents each review issue, whether it was validated against the C
 
 **Issue:** Three different names for the same signal width concept (`HistWidth`/`BasicBlockIdxWidth`/`BPUHistIdxWidth`) and two names for the same signal (`bpu_predict_seqnum`/`bpu_predict_ftnum`, `bpu_squash_target`/`bpu_squash_pc`).
 
-**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec now recommends canonical names and all have been applied across specs: `BasicBlockIdxWidth` replaces `HistWidth`/`BPUHistIdxWidth`, `bpu_predict_seqnum` replaces `bpu_predict_ftnum`, `bpu_squash_target` replaces `bpu_squash_pc`, and `bpu_predict_req_branch_type`/`bpu_predict_resp_branch_type` replace `bpu_predict_branch_type`.
+**Validation:** ✅ Validated. Cross-block observation X-6 identifies the naming issue. The block spec now recommends canonical names and all have been applied across specs: `BasicBlockIdxWidth` replaces `HistWidth`/`BPUHistIdxWidth`, `bpu_squash_target` replaces `bpu_squash_pc`, and `bpu_predict_req_branch_type`/`bpu_predict_resp_branch_type` replace `bpu_predict_branch_type`. Note: `bpu_predict_seqnum` was formerly recommended as a canonical name replacing `bpu_predict_ftnum`, but is now **eliminated in the decoupled-mode-only HW implementation** (Section 8.4) — `bb_idx` replaces `seqnum` entirely.
 
-**Change:** Added "Canonical naming recommendation" to Section 3.1.2 note, recommending `BasicBlockIdxWidth`, `bpu_predict_seqnum`, and `bpu_squash_target` as the canonical names across all specs.
+**Change:** Added "Canonical naming recommendation" to Section 3.1.2 note, recommending `BasicBlockIdxWidth` and `bpu_squash_target` as canonical names across all specs. `bpu_predict_seqnum` was formerly recommended but is now eliminated in the decoupled-mode-only HW implementation (Section 8.4).
 
 ### REV2-12: Add multi-threaded SRAM sharing guidance
 
