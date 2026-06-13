@@ -63,9 +63,15 @@ handling that span block boundaries.
 
 BAC runs ahead of Fetch in decoupled mode, generating fetch targets into the
 FTQ. Fetch consumes FTQ entries to drive I-cache access and instruction
-pre-decode using the pyisa-generated decoder (`decode_inst()` and per-field
-decode functions: `decode_opClass()`, `decode_numSrcRegs()`,
-`decode_srcRegIdx()`, etc.). The BPredUnit is a shared resource accessed by
+pre-decode using the pyisa-generated decoder. The full decoder
+`decoder.decode_inst(machInst)` creates a complete `Instruction` object with
+class-level attributes (`opClass`, `numSrcRegs`, `numDestRegs`, `srcRegSpecs`,
+`destRegSpecs`) and instance methods (`get_src_reg_idx(i)`,
+`get_dest_reg_idx(i)`, `branch_target(pc, rs1_val)`, `execute(xc)`).
+Per-field decode functions extract individual fields directly from `machInst`
+without creating a full instruction object: `decode_opClass()`,
+`decode_numSrcRegs()`, `decode_numDestRegs()`, `decode_srcRegIdx()`,
+`decode_destRegIdx()`. The BPredUnit is a shared resource accessed by
 BAC (prediction, squash, update) and Fetch (via `updatePC` /
 `updatePreDecode`).
 

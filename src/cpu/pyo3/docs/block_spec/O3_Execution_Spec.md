@@ -102,13 +102,17 @@ The IEW stage receives renamed instructions from Rename, dispatches them to the 
 
 ### 2.1 Instruction Flow Through the Execution Subsystem
 
-An instruction enters the execution subsystem as a `DynInst` carrying all renamed state (physical source/dest registers, source readiness from Rename's Scoreboard query, opClass from `decode_opClass()`, flags from pyisa `Instruction`). The execution subsystem adds scheduling and result state:
+An instruction enters the execution subsystem as a `DynInst` carrying all renamed state (physical source/dest registers, source readiness from Rename's Scoreboard query, opClass from `staticInst.opClass` or `decode_opClass(machInst)`, flags from pyisa `Instruction`). The execution subsystem adds scheduling and result state:
 
 ```
 DynInst entering IEW:
-  ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, ...)
+  ├── staticInst       (pyisa Instruction from decoder.decode_inst(machInst):
+  │                    provides opClass, numSrcRegs, numDestRegs, flags
+  │                    (IsLoad, IsStore, IsControl, ...),
+  │                    branch_target(pc, rs1_val), execute(xc))
   ├── seqNum           (unique sequence number)
-  ├── opClass          (from decode_opClass(): 'IntAluOp', 'MemReadOp', 'FloatAddOp', etc.)
+  ├── opClass          (from staticInst.opClass or decode_opClass(machInst):
+  │                    'IntAluOp', 'MemReadOp', 'FloatAddOp', etc.)
   ├── renamedSrcIdx[]  (physical source register IDs)
   ├── renamedDestIdx[] (physical destination register IDs)
   ├── readySrcIdx[]    (source readiness from Rename Scoreboard query)
@@ -244,7 +248,7 @@ The IQ schedules instructions through a **wakeup → select → issue** pipeline
 **Wakeup:** When a producer completes writeback, the IQ walks the dependency graph for that physical register, marking each consumer's source as ready. For memory instructions, the MemDepUnit pushes `mdu_wakeup_valid` when memory dependencies resolve.
 
 **Select:** Each cycle, the IQ scans the per-op-class ready queues and selects the globally oldest ready instruction(s), subject to:
-- FU availability (FUPool.getUnit succeeds, using `opClass` from pyisa decode to match against the capability matrix)
+- FU availability (FUPool.getUnit succeeds, using `opClass` from `staticInst.opClass` or `decode_opClass(machInst)` to match against the capability matrix)
 - Issue width limit
 - `!bc_serialize_after_active[tid]` (no serialization stall)
 - No pending broadcast wakeup
@@ -262,6 +266,8 @@ Store ops        →  LSQ.executeStore()      → address compute, wait for comm
 ```
 
 The pyisa-generated `execute(xc)` method on each instruction class performs the actual computation — reading source operands from the `ExecContext` (which maps to renamed physical registers), performing the operation, and writing results back. For memory instructions, the LSQ handles address computation and cache access; the `execute()` method handles the data manipulation (sign extension, store data preparation, etc.).
+
+For a hardware-friendly pipeline, `execute(xc)` is decomposed into three phases (per the pyisa Decode Info Gap Analysis, Phase 3): **operand read** from PhysRegFile at issue time using `renamedSrcIdx[]`, **pure computation** (the ALU logic extracted from `execute()`), and **result writeback** to PhysRegFile using `renamedDestIdx[]`. The `numSrcRegs` class attribute determines how many PhysRegFile reads are needed; `numDestRegs` determines how many writes.
 
 For loads, the LSQ computes the effective address, checks for store forwarding, and issues a D-Cache request. The load writeback is asynchronous — it occurs when the cache response arrives.
 

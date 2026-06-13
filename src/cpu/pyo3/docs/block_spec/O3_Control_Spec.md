@@ -90,14 +90,20 @@ An instruction enters the control subsystem from Fetch as a `DynInst` carrying t
 
 ```
 DynInst entering Decode (from Fetch):
-  ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, IsDirectCtrl, ...)
+  ├── staticInst       (pyisa Instruction from decoder.decode_inst(machInst):
+  │                    provides opClass, numSrcRegs, numDestRegs, flags
+  │                    (IsLoad, IsStore, IsControl, IsDirectCtrl, ...),
+  │                    branch_target(pc, rs1_val), execute(xc))
   ├── seqNum           (unique sequence number)
   ├── pc / predPC      (actual and predicted next PC)
-  ├── opClass          (from decode_opClass(machInst): 'IntAluOp', 'MemReadOp', etc.)
-  ├── numSrcRegs       (from decode_numSrcRegs(machInst))
-  ├── numDestRegs      (from decode_numDestRegs(machInst))
-  ├── srcRegIdx[]      (from decode_srcRegIdx(machInst): architectural source register indices)
-  └── destRegIdx[]     (from decode_destRegIdx(machInst): architectural destination register indices)
+  ├── opClass          (from staticInst.opClass or decode_opClass(machInst):
+  │                    'IntAluOp', 'MemReadOp', etc.)
+  ├── numSrcRegs       (from staticInst.numSrcRegs or decode_numSrcRegs(machInst))
+  ├── numDestRegs      (from staticInst.numDestRegs or decode_numDestRegs(machInst))
+  ├── srcRegIdx[]      (from staticInst.get_src_reg_idx(i) or decode_srcRegIdx(machInst):
+  │                    architectural source register indices)
+  └── destRegIdx[]     (from staticInst.get_dest_reg_idx(i) or decode_destRegIdx(machInst):
+                       architectural destination register indices)
 
 State added by Decode:
   └── canIssue         (set if numSrcRegs == 0)
@@ -186,7 +192,7 @@ The ROB supports these operations:
 Decode is a lightweight pass-through stage. Instructions arrive from Fetch already decoded (the pyisa `Instruction` object was created in Fetch). Decode performs:
 
 1. **Forwarding:** Pass instructions from `fetch_to_decode` to `decode_to_rename`, up to `decodeWidth` per cycle.
-2. **Early mispredict detection:** For direct PC-relative branches (unconditional or predicted-taken conditional), compute the actual branch target via `staticInst.branch_target(pc)` and compare against the predicted target. On mismatch, squash immediately via the backward bus to Fetch — bypassing IEW and Commit entirely.
+2. **Early mispredict detection:** For direct PC-relative branches (unconditional or predicted-taken conditional), compute the actual branch target via `staticInst.branch_target(pc, rs1_val)` and compare against the predicted target. On mismatch, squash immediately via the backward bus to Fetch — bypassing IEW and Commit entirely.
 3. **Backpressure:** If Rename stalls, absorb excess instructions into the per-thread skid buffer and signal Fetch to stop sending.
 
 ### 3.2 Rename Flow
