@@ -4,9 +4,9 @@
 import sys
 
 # Add parent of pyisa so 'pyisa.runtime' can be found
-sys.path.insert(0, "/home/cp/gem5_cursor/util")
-sys.path.insert(0, "/home/cp/gem5_cursor/util/pyisa/util/pyisa/out")
-sys.path.insert(0, "/home/cp/gem5_cursor/util/pyisa")  # For riscv module
+sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3")
+sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa/out")  # For generated riscv module
+sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa")  # For riscv module
 
 from pyisa.riscv.runtime import (
     CSR_JVT,

@@ -456,6 +456,16 @@ class Instruction:
             f"execute() not implemented for {self.mnemonic}"
         )
 
+    def execute_phased(self, xc: ExecContext | None = None, trace_data=None):
+        """Execute using three-phase decomposition.
+
+        Delegates to the module-level execute_phased() function in
+        phase_executor.py, which dispatches based on the instruction's
+        category attribute.
+        """
+        from .phase_executor import execute_phased as _execute_phased
+        return _execute_phased(self, xc, trace_data)
+
     def disassemble(self) -> str:
         return self.mnemonic
 
@@ -508,21 +518,37 @@ class Instruction:
         - A simple bitfield name like 'RS1', 'RD'
         - A numeric string like '2' (for fixed register indices)
         - An expression like 'RP1 + 8'
+        - Special register names like 'StackPointerReg', 'ReturnAddrReg'
 
         Bitfield names are resolved by calling them as functions with
         self.machInst as the argument (e.g., RS1(self.machInst)).
+        Special register names are resolved to their constant values.
         """
         if spec.isdigit():
             return int(spec)
+        # Hardcode special register names that resolve to constants
+        _SPECIAL_REGS = {
+            'StackPointerReg': 2,
+            'ReturnAddrReg': 1,
+        }
+        if spec in _SPECIAL_REGS:
+            return _SPECIAL_REGS[spec]
         # Get the globals from the module where the generated class lives
         # (isa_header.py), which has all bitfield functions imported.
         import re
         import sys
         module = sys.modules.get(type(self).__module__, None)
         globs = vars(module) if module else {}
-        # Replace bitfield names with function calls: RS1 -> RS1(machInst)
-        bitfield_pattern = re.compile(r'\b([A-Z][A-Z0-9_]*)\b')
-        expr = bitfield_pattern.sub(r'\1(machInst)', spec)
+        # Replace identifier names (including mixed-case like StackPointerReg)
+        # with function calls: RS1 -> RS1(machInst), StackPointerReg -> StackPointerReg(machInst)
+        # But skip identifiers that are in _SPECIAL_REGS (already handled above)
+        ident_pattern = re.compile(r'\b([A-Za-z][A-Za-z0-9_]*)\b')
+        def _replace_ident(m):
+            name = m.group(1)
+            if name in _SPECIAL_REGS:
+                return str(_SPECIAL_REGS[name])
+            return f'{name}(machInst)'
+        expr = ident_pattern.sub(_replace_ident, spec)
         return int(eval(expr, globs, {'machInst': self.machInst}))
 
 
@@ -1734,3 +1760,5 @@ def ctz64(x):
 def popCount(x):
     """Count number of set bits (population count)."""
     return bin(x).count("1")
+
+

@@ -91,13 +91,56 @@ class %(class_name)s(Instruction):
 
 }};
 
+def template FloatPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        # Check and update FPU status
+        fault = updateFPUStatus(xc, self.machInst, True)
+        if fault is not NoFault:
+            raise fault
+
+        # Declare operands
+%(op_decl)s
+        # Read source operands
+%(op_rd)s
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (using phased_code with xc refs replaced)
+%(phased_code)s
+        # Construct and return result dataclass
+        return %(result_class)s(%(phased_op_wb)s)
+
+}};
+
 def template FloatDecode {{
 return %(class_name)s(machInst)
 }};
 
 def format FPROp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'FPROp', code, opt_flags)
-    header_output = FloatDeclare.subst(iop)
+    header_output = FloatPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = FloatDecode.subst(iop)
     # No exec_output for Python backend

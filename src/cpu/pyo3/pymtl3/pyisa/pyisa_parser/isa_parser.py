@@ -450,6 +450,13 @@ class InstObjParams:
                     "as StaticInst::Flag or OpClass." % oa
                 )
 
+        # Determine instruction category from flags and base_class
+        # Must be after opt_args processing so IsBranch, IsJump etc. are in flags
+        self.category = self._determine_category(
+            self.flags, self.base_class,
+            self.operands.numSrcRegs, self.operands.numDestRegs
+        )
+
         # Make a basic guess on the operand class if not set.
         # These are good enough for most cases.
         if not self.op_class:
@@ -512,6 +519,27 @@ class InstObjParams:
         self.src_reg_specs_attr = f"    srcRegSpecs = {src_specs!r}"
         self.dest_reg_specs_attr = f"    destRegSpecs = {dest_specs!r}"
 
+        # Category attribute for phased execution
+        self.category_attr = f"    category = '{self.category}'"
+
+        # Generate phased read/write code for compute() method
+        self.phased_op_rd = self.operands.concatPhasedReadStrings()
+        self.phased_op_wb = self.operands.concatPhasedWriteStrings()
+
+        # Result dataclass class name for phased execution
+        self.result_class = self._get_result_class(self.category, self.operands)
+        self.result_class_attr = f"    result_class = '{self.result_class}'"
+
+        # Generate phased_code: a version of the code snippet with xc references
+        # replaced so compute() is pure (no xc dependency)
+        if 'code' in self.snippets:
+            phased_code = self.snippets['code']
+            # Replace xc.isa.rv_type with self.machInst.rv_type
+            # so rvSelect() works without xc in compute()
+            import re
+            phased_code = re.sub(r'xc\.isa\.rv_type', 'self.machInst.rv_type', phased_code)
+            self.snippets['phased_code'] = phased_code
+
         # Store metadata in parser for per-field decoder generation
         parser.inst_meta_map[class_name] = {
             'opClass': self.op_class,
@@ -529,6 +557,140 @@ class InstObjParams:
             self.fp_enable_check = "fault = checkFpEnableFault(xc);"
         else:
             self.fp_enable_check = ""
+
+    @staticmethod
+    def _determine_category(flags, base_class, num_src_regs=0, num_dest_regs=0):
+        """Determine instruction category from flags, base class, and operand counts.
+
+        This maps instruction format/flag combinations to category strings
+        that are used by the phased execution dispatcher.
+        """
+        flags_set = set(flags)
+
+        # System instructions (ECALL, EBREAK, MRET, SRET, etc.)
+        if 'IsSyscall' in flags_set:
+            return 'SYSTEM_PRIV'
+
+        # CSR instructions
+        if base_class == 'CSROp':
+            return 'CSR'
+
+        # Atomic/LR/SC instructions
+        if base_class == 'AtomicMemOp':
+            return 'LSU_ATOMIC'
+        if base_class == 'LoadReserved':
+            return 'LSU_LR_SC'
+        if base_class == 'StoreCond':
+            return 'LSU_LR_SC'
+
+        # Fence instructions — detect by barrier flags or FenceOp format
+        # FenceOp uses 'ImmOp<...>' as base_class, so check flags instead
+        if 'IsReadBarrier' in flags_set or 'IsWriteBarrier' in flags_set:
+            return 'SYSTEM_FENCE'
+
+        # Non-speculative system-like instructions (fence_i, sfence, hfence, etc.)
+        # These have IsNonSpeculative + IsSerializeAfter and are NOT regular ALU
+        if 'IsNonSpeculative' in flags_set and 'IsSerializeAfter' in flags_set:
+            # Even if IsInteger is set (e.g., hfence_gvma), these are system ops
+            return 'SYSTEM_PRIV'
+
+        # Vector instructions
+        if 'IsVector' in flags_set:
+            if 'IsLoad' in flags_set:
+                return 'VEC_LSU_UNIT_STRIDE_LOAD'
+            if 'IsStore' in flags_set:
+                return 'VEC_LSU_UNIT_STRIDE_STORE'
+            return 'VEC_ALU_VV'
+
+        # Memory instructions — check IsStore before IsLoad since some
+        # float stores have both flags (e.g., FSD has IsLoad + IsStore)
+        if 'IsStore' in flags_set:
+            if 'IsFloating' in flags_set:
+                return 'LSU_FLOAT_STORE'
+            return 'LSU_INT_STORE'
+        if 'IsLoad' in flags_set:
+            if 'IsFloating' in flags_set:
+                return 'LSU_FLOAT_LOAD'
+            return 'LSU_INT_LOAD'
+
+        # Branch instructions (IsBranch or IsCondControl for compressed)
+        if 'IsBranch' in flags_set or 'IsCondControl' in flags_set:
+            return 'BRANCH'
+
+        # Jump instructions (IsJump or IsUncondControl for compressed)
+        if 'IsJump' in flags_set or 'IsUncondControl' in flags_set:
+            # Distinguish JAL (direct, has link) from JALR (indirect, has link)
+            # from C.J (direct, no link) from C.JR (indirect, no link)
+            if num_dest_regs > 0:
+                if 'IsIndirectControl' in flags_set:
+                    return 'JUMP_JALR'
+                return 'JUMP_JAL'
+            if num_src_regs > 0:
+                return 'JUMP_CJR'
+            return 'JUMP_CJ'
+
+        # Floating point instructions — distinguish by src reg count
+        if 'IsFloating' in flags_set:
+            if num_src_regs >= 3:
+                return 'FPU_FMA'
+            if num_src_regs == 2:
+                return 'FPU_RR'
+            if num_src_regs == 1:
+                return 'FPU_RI'
+            return 'FPU_RI'  # no src regs (e.g., FLI)
+
+        # Integer ALU — distinguish RR vs RI by src reg count and base_class
+        # ImmOp base_class indicates immediate (RI) instructions
+        if 'ImmOp' in base_class:
+            # LUI/AUIPC have no src regs (just imm)
+            if num_src_regs == 0:
+                return 'LUI_AUIPC'
+            return 'INT_ALU_RI'
+
+        # CompRegOp with < 2 src regs (e.g., C_MV) — not compatible with INT_ALU_RR
+        if 'CompRegOp' in base_class and num_src_regs < 2:
+            return 'INT_ALU_CM_MV'
+
+        # Default: INT_ALU_RR for register-register operations
+        return 'INT_ALU_RR'
+
+    @staticmethod
+    def _get_result_class(category, operands):
+        """Map category to result dataclass class name."""
+        category_to_result = {
+            'INT_ALU_RR': 'IntAluRRResult',
+            'INT_ALU_RI': 'IntAluRIResult',
+            'INT_ALU_CM_MV': 'IntAluRRResult',
+            'LSU_INT_LOAD': 'LsuEaResult',
+            'LSU_INT_STORE': 'LsuStoreComputeResult',
+            'LSU_FLOAT_LOAD': 'LsuEaResult',
+            'LSU_FLOAT_STORE': 'LsuStoreComputeResult',
+            'LSU_ATOMIC': 'LsuEaResult',
+            'LSU_LR_SC': 'LsuEaResult',
+            'LSU_CBO': 'LsuEaResult',
+            'LSU_PREFETCH': 'LsuEaResult',
+            'LSU_CM_PUSH_POP_RET': 'LsuEaResult',
+            'FPU_RR': 'FpuRRResult',
+            'FPU_RI': 'FpuRIResult',
+            'FPU_FMA': 'FpuFMAResult',
+            'FPU_COMPARE': 'FpuCompareResult',
+            'FPU_FLOAT_TO_INT': 'FpuFloatToIntResult',
+            'FPU_INT_TO_FLOAT': 'FpuIntToFloatResult',
+            'BRANCH': 'BranchResult',
+            'JUMP_JAL': 'JumpJalResult',
+            'JUMP_JALR': 'JumpJalrResult',
+            'JUMP_CJ': 'JumpCJResult',
+            'JUMP_CJR': 'JumpCJRResult',
+            'CSR': 'CsrResult',
+            'SYSTEM_PRIV': 'SystemPrivResult',
+            'SYSTEM_FENCE': 'SystemFenceResult',
+            'SYSTEM_FENCE_I': 'SystemFenceIResult',
+            'VEC_ALU_VV': 'VecAluVVResult',
+            'VEC_ALU_VX': 'VecAluVXResult',
+            'VEC_LSU_UNIT_STRIDE_LOAD': 'LsuEaResult',
+            'VEC_LSU_UNIT_STRIDE_STORE': 'LsuEaResult',
+        }
+        return category_to_result.get(category, 'IntAluRRResult')
 
     def padSrcRegIdx(self, padding):
         self.srcRegIdxPadding = padding
@@ -720,6 +882,20 @@ class ISAParser(Grammar):
                 "    _rvk_emu_brev8_32, _rvk_emu_brev8_64,\n"
                 "    _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,\n"
                 "    _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,\n"
+                ")\n"
+                "from pyisa.riscv.phase_dataclasses import (\n"
+                "    IntAluRRResult, IntAluRIResult, LuiAuipcResult, IntAluCmMVSAResult,\n"
+                "    LsuEaResult, LsuStoreComputeResult, LsuIntLoadResult, LsuIntStoreResult,\n"
+                "    LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,\n"
+                "    LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,\n"
+                "    FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,\n"
+                "    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,\n"
+                "    FpuFcvtLdResult, FpuFliResult,\n"
+                "    BranchResult, JumpJalResult, JumpJalrResult,\n"
+                "    JumpCJResult, JumpCJRResult, JumpCmJaltResult,\n"
+                "    CsrResult, SystemPrivResult, SystemFenceResult,\n"
+                "    SystemFenceIResult, SystemVsetvlResult,\n"
+                "    VecAluVVResult, VecAluVXResult,\n"
                 ")\n\n"
             )
         return f

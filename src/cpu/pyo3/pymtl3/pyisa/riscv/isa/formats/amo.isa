@@ -432,8 +432,6 @@ def template AtomicMemOpRMWCompleteAcc {{
 def format LoadReserved(memacc_code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
     # For Python, construct code with EA calculation first (if provided)
-    # Note: BasicDeclare template already adds 8-space indentation, so we just
-    # need to provide properly formatted code without extra indentation
     import textwrap
     ea_str = ea_code.strip()
     if not ea_str:
@@ -445,7 +443,7 @@ def format LoadReserved(memacc_code, postacc_code={{ }},
     if post_str:
         combined_code += '\n' + post_str
     iop = InstObjParams(name, Name, 'LoadReserved', combined_code, inst_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -464,7 +462,7 @@ def format StoreCond(memacc_code, postacc_code={{ }},
     if post_str:
         combined_code += '\n' + post_str
     iop = InstObjParams(name, Name, 'StoreCond', combined_code, inst_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -473,7 +471,6 @@ def format StoreCond(memacc_code, postacc_code={{ }},
 def format AtomicMemOp(code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
     # For Python, construct code with EA calculation first (if provided)
-    # Note: BasicDeclare template already adds 8-space indentation
     import textwrap
     ea_str = ea_code.strip()
     if not ea_str:
@@ -482,7 +479,7 @@ def format AtomicMemOp(code, postacc_code={{ }},
     code_str = textwrap.dedent(code).strip()
     combined_code = ea_str + '\n' + code_str
     iop = InstObjParams(name, Name, 'AtomicMemOp', combined_code, inst_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};

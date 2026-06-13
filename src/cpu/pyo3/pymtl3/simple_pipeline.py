@@ -57,15 +57,19 @@ class SimplePipelineCL(Component):
     - dmem_response: CalleeIfcCL - Receive data response
     """
 
-    def construct(s, bridge=None):
+    def construct(s, bridge=None, use_phased_execution=False):
         """Initialize pipeline with CL interfaces
 
         Args:
             bridge: Gem5PyO3CPUBridge instance for gem5 memory access (optional)
+            use_phased_execution: If True, use three-phase execute_phased()
+                                  instead of monolithic execute() for instruction
+                                  execution (default: False)
         """
 
         # Store bridge reference for memory access
         s.bridge = bridge
+        s.use_phased_execution = use_phased_execution
 
         # Instruction fetch interfaces (to PL2, with physical address)
         s.ifetch_request = CallerIfcCL(Type=None)
@@ -214,7 +218,7 @@ class SimplePipelineCL(Component):
 
         # Instruction executor - use PyISA generated decoder
         unified_print("Using PyISA generated decoder and executor")
-        s.executor = RISCVExecutorPyISA(s, s.bridge)
+        s.executor = RISCVExecutorPyISA(s, s.bridge, use_phased=s.use_phased_execution)
 
         @update_ff
         def up_pipeline():

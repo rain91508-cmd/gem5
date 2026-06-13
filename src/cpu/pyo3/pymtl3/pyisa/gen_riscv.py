@@ -11,12 +11,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--isa",
-        default="util/pyisa/riscv/isa/main.isa",
-        help="Path to the (copied) ISA main.isa",
+        default="pyisa/riscv/isa/main.isa",
+        help="Path to the ISA main.isa",
     )
     ap.add_argument(
         "--out",
-        default="util/pyisa/out/riscv",
+        default="pyisa/out/riscv",
         help="Output directory for generated Python modules",
     )
     args = ap.parse_args()

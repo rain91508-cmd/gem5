@@ -33,6 +33,12 @@ parser.add_argument(
     dest="checker",
     help="Disable checker CPU",
 )
+parser.add_argument(
+    "--use-phased",
+    action="store_true",
+    default=False,
+    help="Use three-phase execute_phased() instead of monolithic execute()",
+)
 args = parser.parse_args()
 
 # Create the system
@@ -51,7 +57,7 @@ system.mem_mode = "timing"
 system.mem_ranges = [AddrRange("512MB")]  # 0-512MB for code/data
 
 # Create CPU
-system.cpu = RiscvPyO3CPU()
+system.cpu = RiscvPyO3CPU(use_phased_execution=args.use_phased)
 
 # Create memory bus for main CPU
 system.membus = SystemXBar()

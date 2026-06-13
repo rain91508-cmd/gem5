@@ -70,6 +70,48 @@ class %(class_name)s(Instruction):
 
 }};
 
+def template ImmPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+        imm = 0
+%(imm_code)s
+        self.imm = imm
+
+    def execute(self, xc=None, trace_data=None):
+        imm = self.imm
+        # Read source operands
+%(op_rd)s
+        # Execute
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (using phased_code with xc refs replaced)
+%(phased_code)s
+        # Construct and return result dataclass
+        return %(result_class)s(%(phased_op_wb)s)
+
+}};
+
 def template ImmConstructor {{
 }};
 
@@ -184,6 +226,51 @@ class %(class_name)s(Instruction):
         return pc + int(self.imm)
 }};
 
+def template BranchPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+        imm = 0
+%(imm_code)s
+        self.imm = imm
+
+    def execute(self, xc=None, trace_data=None):
+        imm = self.imm
+        # Read source operands
+%(op_rd)s
+        # Execute
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (using phased_code with xc refs replaced)
+%(phased_code)s
+        # Construct and return result dataclass (new_npc for branches)
+        return %(result_class)s(%(phased_op_wb)s)
+
+    # Optional: downstream can implement real PC state manipulation.
+    def branch_target(self, pc: int) -> int:
+        return pc + int(self.imm)
+}};
+
 def template BranchExecute {{
     # (unused in Python backend)
 }};
@@ -220,6 +307,52 @@ class %(class_name)s(Instruction):
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         # For jal-like instructions, target = pc + imm.
         # For jalr-like, downstream can provide rs1_val.
+        if rs1_val is None:
+            return pc + int(self.imm)
+        return (int(rs1_val) + int(self.imm)) & ~1
+}};
+
+def template JumpPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+        imm = 0
+%(imm_code)s
+        self.imm = imm
+
+    def execute(self, xc=None, trace_data=None):
+        imm = self.imm
+        # Read source operands
+%(op_rd)s
+        # Execute
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (using phased_code with xc refs replaced)
+%(phased_code)s
+        # Construct and return result dataclass
+        return %(result_class)s(%(phased_op_wb)s)
+
+    def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -397,7 +530,7 @@ def template JumpConstructor {{
 
 def format ROp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'RegOp', code, opt_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BasicExecute.subst(iop)
@@ -409,7 +542,7 @@ def format IOp(code, imm_type='int64_t', imm_code='imm = sext(IMM12, 12)',
     iop = InstObjParams(name, Name, 'ImmOp<%s>' % imm_type,
         {'imm_code': imm_code, 'code': code,
          'regs': ','.join(regs)}, opt_flags)
-    header_output = ImmDeclare.subst(iop)
+    header_output = ImmPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = ImmExecute.subst(iop)
@@ -420,7 +553,7 @@ def format FenceOp(code, imm_type='int64_t', *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<%s>' % imm_type,
         {'code': code, 'imm_code': 'imm = sext(IMM12, 12);',
          'regs': ','.join(regs)}, opt_flags)
-    header_output = ImmDeclare.subst(iop)
+    header_output = ImmPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     # exec_output intentionally not set - Python backend ignores it
@@ -436,7 +569,7 @@ def format BOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': imm_code,
          'regs': ','.join(regs)}, opt_flags)
-    header_output = BranchDeclare.subst(iop)
+    header_output = BranchPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BranchExecute.subst(iop)
@@ -451,7 +584,7 @@ def format Jump(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': 'imm = sext(IMM12, 12);',
          'regs': ','.join(regs)}, opt_flags)
-    header_output = JumpDeclare.subst(iop)
+    header_output = JumpPhasedDeclare.subst(iop)
     decoder_output = JumpConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     # exec_output intentionally not set - Python backend ignores it
@@ -462,7 +595,7 @@ def format UOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': 'imm = IMM20;',
          'regs': ','.join(regs)}, opt_flags)
-    header_output = ImmDeclare.subst(iop)
+    header_output = ImmPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = ImmExecute.subst(iop)
@@ -482,7 +615,7 @@ def format JOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': imm_code,
          'regs': ','.join(regs)}, opt_flags)
-    header_output = BranchDeclare.subst(iop)
+    header_output = BranchPhasedDeclare.subst(iop)
     decoder_output = JumpConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BranchExecute.subst(iop)
@@ -490,7 +623,7 @@ def format JOp(code, *opt_flags) {{
 
 def format SystemOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'SystemOp', code, opt_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BasicExecute.subst(iop)
@@ -502,7 +635,7 @@ def format CSROp(code, read_cond, write_cond, *opt_flags) {{
     iop = InstObjParams(name, Name, 'CSROp',
         {'code': code, 'read_cond': read_cond,
          'write_cond': write_cond}, opt_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     # exec_output intentionally not set - Python backend ignores it

@@ -204,6 +204,14 @@ class Operand:
         # Python variable declaration (just initialization)
         return f"        {self.base_name} = 0\n"
 
+    def makePhasedRead(self, src_index):
+        """Generate code to read from phased operand dataclass. Override in subclasses."""
+        return ""
+
+    def makePhasedWrite(self, dest_index):
+        """Generate keyword arg string for result dataclass constructor. Override in subclasses."""
+        return ""
+
 
 class RegOperand(Operand):
     def isReg(self):
@@ -310,6 +318,47 @@ class RegValOperand(RegOperand):
             return f"        xc.{method}({idx}, {self.base_name} & 0xFF)\n"
 
         return f"        xc.{method}({idx}, {self.base_name})\n"
+
+    def makePhasedRead(self, src_index):
+        """Generate code to read from phased operand dataclass.
+        src_index is the positional index of this source operand.
+        Produces: Rs1 = operands.src_val_0  (or with signed cast)
+        """
+        field_name = f"src_val_{src_index}"
+
+        # For signed ctypes, apply the signed cast (same logic as makeRead)
+        signed_cast = ""
+        if self.ctype in ("sd", "int64_t"):
+            signed_cast = "signed_dword"
+        elif self.ctype in ("sw", "int32_t"):
+            signed_cast = "signed_word"
+        elif self.ctype in ("sh", "int16_t"):
+            signed_cast = "signed_half"
+        elif self.ctype in ("sb", "int8_t"):
+            signed_cast = "signed_byte"
+
+        if signed_cast:
+            return f"        {self.base_name} = {signed_cast}(operands.{field_name})\n"
+        return f"        {self.base_name} = operands.{field_name}\n"
+
+    def makePhasedWrite(self, dest_index):
+        """Generate keyword arg for result dataclass constructor.
+        dest_index is the positional index of this dest operand.
+        Returns: 'result_0=Rd & 0xFFFFFFFFFFFFFFFF' (no newline, no leading spaces)
+        """
+        field_name = f"result_{dest_index}"
+
+        # For signed ctypes, mask back to unsigned
+        if self.ctype in ("sd", "int64_t"):
+            return f"{field_name}={self.base_name} & 0xFFFFFFFFFFFFFFFF"
+        elif self.ctype in ("sw", "int32_t"):
+            return f"{field_name}={self.base_name} & 0xFFFFFFFF"
+        elif self.ctype in ("sh", "int16_t"):
+            return f"{field_name}={self.base_name} & 0xFFFF"
+        elif self.ctype in ("sb", "int8_t"):
+            return f"{field_name}={self.base_name} & 0xFF"
+
+        return f"{field_name}={self.base_name}"
 
     def _process_reg_spec(self, reg_spec):
         """Process register spec to add (self.machInst) to bitfield functions."""
@@ -584,6 +633,12 @@ class ControlRegOperand(RegOperand):
             error("Attempt to write control register as FP")
         return f"        xc.write_csr({self.reg_spec}, {self.base_name})\n"
 
+    def makePhasedRead(self, src_index):
+        return f"        {self.base_name} = operands.csr_val\n"
+
+    def makePhasedWrite(self, dest_index):
+        return f"new_csr_val={self.base_name}"
+
 
 class ControlRegOperandDesc(RegOperandDesc):
     def __init__(self, *args, **kwargs):
@@ -605,6 +660,14 @@ class MemOperand(Operand):
         return ""
 
     def makeWrite(self):
+        return ""
+
+    def makePhasedRead(self, src_index):
+        # Mem reads happen in Phase B2 (memory access), not Phase B compute
+        return ""
+
+    def makePhasedWrite(self, dest_index):
+        # Mem writes happen in Phase B2, not Phase C
         return ""
 
 
@@ -666,6 +729,18 @@ class PCStateOperand(Operand):
 
     def isPCState(self):
         return 1
+
+    def makePhasedRead(self, src_index):
+        if self.base_name == "PC":
+            return f"        PC = operands.pc_val\n"
+        elif self.base_name == "NPC":
+            return f"        NPC = operands.npc_val\n"
+        return f"        {self.base_name} = operands.{self.base_name.lower()}_val\n"
+
+    def makePhasedWrite(self, dest_index):
+        if self.base_name == "NPC":
+            return "new_npc=NPC"
+        return ""
 
 
 class PCStateOperandDesc(OperandDesc):

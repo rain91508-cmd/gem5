@@ -62,6 +62,43 @@ class %(class_name)s(Instruction):
 
 }};
 
+def template BasicPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        # Read source operands
+%(op_rd)s
+        # Execute
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (using phased_code with xc refs replaced)
+%(phased_code)s
+        # Construct and return result dataclass
+        return %(result_class)s(%(phased_op_wb)s)
+
+}};
+
 // Empty constructor template for Python (merged into class)
 def template BasicConstructor {{
 }};
@@ -82,7 +119,7 @@ def format BasicOp(code, *flags) {{
 
     # For Python, we generate the full instruction class with execute method
     # The 'code' snippet contains the actual execution logic
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = ''
     exec_output = ''
     decode_block = BasicDecode.subst(iop)

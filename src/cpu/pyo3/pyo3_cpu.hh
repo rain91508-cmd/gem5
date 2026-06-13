@@ -151,6 +151,9 @@ class PyO3CPU : public BaseCPU
     // Pending memory request tracking
     PacketPtr pendingPkt = nullptr;
     bool waitingForRetry = false;
+
+    // Phased execution flag (from SimObject params)
+    bool usePhasedExecution = false;
 };
 
 } // namespace gem5

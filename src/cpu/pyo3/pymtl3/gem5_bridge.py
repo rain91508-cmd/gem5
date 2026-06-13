@@ -292,18 +292,22 @@ class Gem5PyO3CPUBridge:
     5. Wraps CallerIfcCL interfaces for proper logging/interception
     """
 
-    def __init__(self, gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0):
+    def __init__(self, gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0,
+                 use_phased_execution=False):
         """
         Args:
             gem5_cpu: The gem5 C++ PyO3CPU object
             cpp_print_fn: C++ function to print to gem5's stdout
             debug: Enable debug logging
             initial_pc: Initial program counter from ELF entry point
+            use_phased_execution: If True, use three-phase execute_phased()
+                                  instead of monolithic execute()
         """
         self.gem5_cpu = gem5_cpu
         self.cpp_print_fn = cpp_print_fn
         self.debug = debug
         self.initial_pc = initial_pc
+        self.use_phased_execution = use_phased_execution
 
         # Tick counter - synchronized with gem5 C++ tick
         self.tick_count = 0
@@ -346,7 +350,8 @@ class Gem5PyO3CPUBridge:
             self.pybind_bridge = None
 
         # Create model with bridge reference for gem5 memory access
-        self.pymtl3_model = PyO3CPUCL(bridge=self)
+        self.pymtl3_model = PyO3CPUCL(bridge=self,
+                                       use_phased_execution=self.use_phased_execution)
 
         # Elaborate the model to instantiate subcomponents
         self.pymtl3_model.elaborate()
@@ -565,7 +570,8 @@ class Gem5PyO3CPUBridge:
             self.trace_handler.clear_trace_buffer()
 
 
-def create_pymtl3_cpu(gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0):
+def create_pymtl3_cpu(gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0,
+                      use_phased_execution=False):
     """
     Factory function to create a PyMTL3 CPU model connected to gem5.
 
@@ -574,10 +580,12 @@ def create_pymtl3_cpu(gem5_cpu, cpp_print_fn=None, debug=False, initial_pc=0):
         cpp_print_fn: C++ function to print to gem5's stdout
         debug: Enable debug logging
         initial_pc: Initial program counter from ELF entry point
+        use_phased_execution: If True, use three-phase execute_phased()
 
     Returns:
         Tuple of (Gem5PyO3CPUBridge, PyO3CPUCL)
     """
-    bridge = Gem5PyO3CPUBridge(gem5_cpu, cpp_print_fn, debug, initial_pc)
+    bridge = Gem5PyO3CPUBridge(gem5_cpu, cpp_print_fn, debug, initial_pc,
+                                use_phased_execution=use_phased_execution)
     pymtl3_model = bridge.create_pymtl3_model()
     return bridge, pymtl3_model

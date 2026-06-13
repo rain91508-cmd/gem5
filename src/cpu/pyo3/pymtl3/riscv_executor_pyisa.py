@@ -40,16 +40,19 @@ class RISCVExecutorPyISA:
     PyISA decoder and execution context.
     """
 
-    def __init__(self, pipeline, bridge=None):
+    def __init__(self, pipeline, bridge=None, use_phased=False):
         """
         Args:
             pipeline: Reference to SimplePipelineCL for register access
             bridge: Reference to Gem5PyO3CPUBridge for memory access (optional)
+            use_phased: If True, use three-phase execute_phased() instead of
+                        monolithic execute() for instruction execution
         """
         self.pipeline = pipeline
         self.bridge = bridge  # Reference to gem5 bridge for memory access
         self.decoder = PyISADecoder()
         self.isa = RiscvISA(RiscvISA.RV64)
+        self.use_phased = use_phased
         
         # Create execution context (will be refreshed per instruction)
         self.xc = None
@@ -304,7 +307,10 @@ class RISCVExecutorPyISA:
                     unified_print(f"  Deferred mode enabled for {mnemonic}")
                 
                 # Execute the instruction
-                decoded_inst.execute(self.xc)
+                if self.use_phased:
+                    decoded_inst.execute_phased(self.xc)
+                else:
+                    decoded_inst.execute(self.xc)
                 
                 # Check if a deferred request was generated
                 deferred_request = self.xc.get_deferred_request()

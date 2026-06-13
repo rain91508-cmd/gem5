@@ -50,7 +50,7 @@ def format BSOp(code, bs_code='bs = BS', *opt_flags) {{
         indented_code = '        ' + indented_code
     combined_code = indented_bs + '\n' + indented_code
     iop = InstObjParams(name, Name, 'BSOp', combined_code, opt_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};

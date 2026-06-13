@@ -18,7 +18,8 @@ namespace gem5
 PyO3CPU::PyO3CPU(const BasePyO3CPUParams &params)
     : BaseCPU(params),
       memPort(name() + ".mem_port", this),
-      fetchEvent([this] { fetch(); }, name())
+      fetchEvent([this] { fetch(); }, name()),
+      usePhasedExecution(params.use_phased_execution)
 {
     DPRINTF(PyMTL3, "PyO3CPU constructor called\n");
 
@@ -105,7 +106,8 @@ PyO3CPU::initPythonBridge()
             this,           // gem5_cpu
             cpp_print_fn,   // cpp_print_fn
             DTRACE(PyMTL3), // debug - enabled if PyMTL3 flag is set
-            initial_pc      // initial_pc
+            initial_pc,     // initial_pc
+            usePhasedExecution  // use_phased_execution
         );
 
         pyBridge = result[0];

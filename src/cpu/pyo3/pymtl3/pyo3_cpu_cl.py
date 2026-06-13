@@ -37,11 +37,12 @@ class PyO3CPUCL(Component):
     - Connection between pipeline, MMU, and memory
     """
 
-    def construct(s, bridge=None, use_o3=False):
+    def construct(s, bridge=None, use_o3=False, use_phased_execution=False):
         if use_o3:
             s.core = O3CoreCL(bridge=bridge)
         else:
-            s.core = SimplePipelineCL(bridge=bridge)
+            s.core = SimplePipelineCL(bridge=bridge,
+                                       use_phased_execution=use_phased_execution)
 
         s.mmu = PyO3MMUCL(bridge=bridge)
 

@@ -15,6 +15,13 @@ from .riscv.runtime import (
     sext,
     zext,
 )
+from .riscv.phase_executor import (
+    InstructionCategory,
+    execute_phased,
+    get_instruction_category,
+    read_operands,
+    write_results,
+)
 
 __all__ = [
     "Instruction",
@@ -30,4 +37,10 @@ __all__ = [
     "insertBits",
     "replaceBits",
     "rvSext",
+    # Three-phase execution
+    "InstructionCategory",
+    "execute_phased",
+    "get_instruction_category",
+    "read_operands",
+    "write_results",
 ]

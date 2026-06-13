@@ -37,6 +37,14 @@ class BasePyO3CPU(BaseCPU):
     # Checker CPU for verification
     checker = Param.BaseCPU(NULL, "Checker CPU for verification")
 
+    # Three-phase execution mode
+    use_phased_execution = Param.Bool(
+        False,
+        "Use three-phase execute_phased() instead of monolithic execute() "
+        "for hardware-friendly pipeline decomposition (Phase A: read, "
+        "Phase B: compute, Phase C: writeback)",
+    )
+
     def addCheckerCpu(self):
         """Add a checker CPU for verification.
 

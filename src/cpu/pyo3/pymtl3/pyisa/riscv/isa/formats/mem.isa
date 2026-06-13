@@ -62,6 +62,47 @@ class %(class_name)s(Instruction):
 
 }};
 
+def template LoadPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+    # Memory access size (bytes)
+    mem_size = %(mem_size)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+        Mem = xc.mem_read(EA, %(mem_size)s)
+%(memacc_code)s
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Phase B: compute effective address only
+%(phased_op_rd)s
+        EA = 0
+%(offset_code)s
+%(ea_code)s
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
+}};
+
 // Python Store instruction class template
 def template StoreDeclare {{
 class %(class_name)s(Instruction):
@@ -88,6 +129,48 @@ class %(class_name)s(Instruction):
 %(postacc_code)s
 %(op_wb)s
         return None
+
+}};
+
+def template StorePhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+    # Memory access size (bytes)
+    mem_size = %(mem_size)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+%(memacc_code)s
+%(postacc_code)s
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+%(phased_op_rd)s
+        EA = 0
+%(offset_code)s
+%(ea_code)s
+%(phased_memacc_code)s
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
 
 }};
 
@@ -133,6 +216,15 @@ def LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
                 mem_size = sz
                 break
 
+    # Also try to extract mem_size from actual mem_read/mem_write calls
+    # in the code snippets, which is more accurate than mem_flags
+    import re
+    for code_snippet in [memacc_code, ea_code]:
+        mw_match = re.search(r'xc\.mem_(?:read|write)\s*\(\s*\w+\s*,\s*(\d+)\s*', code_snippet)
+        if mw_match:
+            mem_size = int(mw_match.group(1))
+            break
+
     # For store instructions, if memacc_code assigns to Mem (but doesn't already
     # have a mem_write call), add the mem_write call automatically
     if exec_template_base == 'Store':
@@ -174,11 +266,40 @@ def LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
          'mem_size': mem_size},
         inst_flags)
 
+    # Generate phased_memacc_code for stores: pure version that captures
+    # store_data instead of calling xc.mem_write
+    phased_memacc_code = ''
+    if exec_template_base == 'Store':
+        import re
+        # Strategy: find the actual data expression that gets written to memory.
+        # The memacc_code may have:
+        #   Case A: "Mem = expr\nxc.mem_write(EA, size, Mem)" — use expr
+        #   Case B: "xc.mem_write(EA, size, expr)" directly — use expr
+        #   Case C: "Mem_uw = expr\nxc.mem_write(EA, size, Mem_uw)" — use expr
+
+        # First, try to find a Mem/Mem_xx = expr assignment
+        mem_assign_match = re.search(r'(?:Mem_\w+|Mem)\s*=\s*(.+)', memacc_code)
+        if mem_assign_match:
+            # Use the expression from the Mem assignment
+            store_data_expr = mem_assign_match.group(1).strip()
+            phased_memacc_code = f'store_data = {store_data_expr}'
+        else:
+            # No Mem assignment — try to extract from xc.mem_write directly
+            mw_match = re.search(r'xc\.mem_write\s*\(\s*EA\s*,\s*\d+\s*,\s*(.+?)\s*\)', memacc_code)
+            if mw_match:
+                store_data_expr = mw_match.group(1)
+                phased_memacc_code = f'store_data = {store_data_expr}'
+            else:
+                # Fallback: just use Rs2 directly
+                phased_memacc_code = f'store_data = Rs2'
+
+    iop.snippets['phased_memacc_code'] = phased_memacc_code
+
     # Select the appropriate declare template
     if exec_template_base == 'Store':
-        decl_template = StoreDeclare
+        decl_template = StorePhasedDeclare
     else:
-        decl_template = LoadDeclare
+        decl_template = LoadPhasedDeclare
 
     # (header_output, decoder_output, decode_block, exec_output)
     return (decl_template.subst(iop),
@@ -268,6 +389,45 @@ class %(class_name)s(Instruction):
 
 }};
 
+def template AmoPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        EA = 0
+%(offset_code)s
+%(op_rd)s
+%(ea_code)s
+        // AMO operation: read, modify, write
+%(amo_code)s
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Phase B: compute EA for atomic
+%(phased_op_rd)s
+        EA = 0
+%(offset_code)s
+%(ea_code)s
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
+}};
+
 def format Amo(amo_code, ea_code={{EA = rvSext(Rs1)}},
         offset_code={{offset = 0}},
         mem_flags=[], inst_flags=[]) {{
@@ -275,7 +435,7 @@ def format Amo(amo_code, ea_code={{EA = rvSext(Rs1)}},
         {'offset_code': offset_code, 'ea_code': ea_code,
          'amo_code': amo_code},
         inst_flags)
-    header_output = AmoDeclare.subst(iop)
+    header_output = AmoPhasedDeclare.subst(iop)
     decoder_output = ''
     exec_output = ''
     decode_block = BasicDecode.subst(iop)

@@ -180,6 +180,30 @@ class OperandList:
     def concatSomeAttrLists(self, filter, attr_name):
         return self.__internalConcatAttrs(attr_name, filter, [])
 
+    def concatPhasedReadStrings(self):
+        """Generate phased read code (from operand dataclass fields)."""
+        result = ""
+        src_index = 0
+        for op in self.items:
+            if op.is_src:
+                code = op.makePhasedRead(src_index)
+                if code.strip():
+                    result += code
+                    src_index += 1
+        return result
+
+    def concatPhasedWriteStrings(self):
+        """Generate comma-separated keyword args for result dataclass constructor."""
+        parts = []
+        dest_index = 0
+        for op in self.items:
+            if op.is_dest:
+                kwarg = op.makePhasedWrite(dest_index)
+                if kwarg:
+                    parts.append(kwarg)
+                    dest_index += 1
+        return ", ".join(parts)
+
     def sort(self):
         self.items.sort(key=lambda a: a.sort_pri)
 
