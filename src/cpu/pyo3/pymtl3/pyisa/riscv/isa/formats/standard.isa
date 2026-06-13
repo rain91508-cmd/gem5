@@ -43,6 +43,14 @@ def template ImmDeclare {{
 class %(class_name)s(Instruction):
     # Instruction flags
 %(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
@@ -146,6 +154,14 @@ def template BranchDeclare {{
 class %(class_name)s(Instruction):
     # Instruction flags
 %(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
@@ -176,6 +192,14 @@ def template JumpDeclare {{
 class %(class_name)s(Instruction):
     # Instruction flags
 %(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)

@@ -347,6 +347,14 @@ def BIT26(machInst):
 class C_addi4spn(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_addi4spn', machInst)
@@ -378,6 +386,14 @@ class C_fld(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['FP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_fld', machInst)
@@ -405,6 +421,14 @@ class C_lw(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_lw', machInst)
@@ -435,6 +459,14 @@ class C_flw(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['FP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_flw', machInst)
@@ -464,6 +496,14 @@ class C_ld(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_ld', machInst)
@@ -491,6 +531,14 @@ class C_lbu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_lbu', machInst)
@@ -518,6 +566,14 @@ class C_lhu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_lhu', machInst)
@@ -545,6 +601,14 @@ class C_lh(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP2 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_lh', machInst)
@@ -573,6 +637,14 @@ class C_sb(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_sb', machInst)
@@ -602,6 +674,14 @@ class C_sh(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_sh', machInst)
@@ -632,6 +712,14 @@ class C_fsd(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_fsd', machInst)
@@ -661,6 +749,14 @@ class C_sw(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_sw', machInst)
@@ -693,6 +789,14 @@ class C_fsw(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_fsw', machInst)
@@ -724,6 +828,14 @@ class C_sd(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_sd', machInst)
@@ -751,6 +863,14 @@ class C_sd(Instruction):
 class C_addi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC1']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_addi', machInst)
@@ -787,6 +907,14 @@ class C_jal(Instruction):
     IsDirectControl = True
     IsInteger = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['ReturnAddrReg']
 
     def __init__(self, machInst):
         super().__init__('c_jal', machInst)
@@ -827,6 +955,14 @@ class C_jal(Instruction):
 class C_addiw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC1']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_addiw', machInst)
@@ -857,6 +993,14 @@ class C_addiw(Instruction):
 class C_li(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_li', machInst)
@@ -884,6 +1028,14 @@ class C_li(Instruction):
 class C_addi16sp(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['StackPointerReg']
 
     def __init__(self, machInst):
         super().__init__('c_addi16sp', machInst)
@@ -914,6 +1066,14 @@ class C_addi16sp(Instruction):
 class C_lui(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_lui', machInst)
@@ -944,6 +1104,14 @@ class C_lui(Instruction):
 class C_srli(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_srli', machInst)
@@ -977,6 +1145,14 @@ class C_srli(Instruction):
 class C_srai(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_srai', machInst)
@@ -1009,6 +1185,14 @@ class C_srai(Instruction):
 class C_andi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_andi', machInst)
@@ -1038,6 +1222,14 @@ class C_andi(Instruction):
 class C_sub(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_sub', machInst)
@@ -1060,6 +1252,14 @@ class C_sub(Instruction):
 class C_xor(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_xor', machInst)
@@ -1082,6 +1282,14 @@ class C_xor(Instruction):
 class C_or(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_or', machInst)
@@ -1104,6 +1312,14 @@ class C_or(Instruction):
 class C_and(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_and', machInst)
@@ -1126,6 +1342,14 @@ class C_and(Instruction):
 class C_subw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_subw', machInst)
@@ -1148,6 +1372,14 @@ class C_subw(Instruction):
 class C_addw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_addw', machInst)
@@ -1170,6 +1402,14 @@ class C_addw(Instruction):
 class C_mul(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_mul', machInst)
@@ -1192,6 +1432,14 @@ class C_mul(Instruction):
 class C_zext_b(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_zext_b', machInst)
@@ -1213,6 +1461,14 @@ class C_zext_b(Instruction):
 class C_sext_b(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_sext_b', machInst)
@@ -1234,6 +1490,14 @@ class C_sext_b(Instruction):
 class C_zext_h(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_zext_h', machInst)
@@ -1255,6 +1519,14 @@ class C_zext_h(Instruction):
 class C_sext_h(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_sext_h', machInst)
@@ -1276,6 +1548,14 @@ class C_sext_h(Instruction):
 class C_zext_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_zext_w', machInst)
@@ -1297,6 +1577,14 @@ class C_zext_w(Instruction):
 class C_not(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = ['RP1 + 8']
 
     def __init__(self, machInst):
         super().__init__('c_not', machInst)
@@ -1320,6 +1608,14 @@ class C_j(Instruction):
     IsControl = True
     IsDirectControl = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_j', machInst)
@@ -1360,6 +1656,14 @@ class C_beqz(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_beqz', machInst)
@@ -1402,6 +1706,14 @@ class C_bnez(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RP1 + 8']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_bnez', machInst)
@@ -1441,6 +1753,14 @@ class C_bnez(Instruction):
 class C_slli(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC1']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_slli', machInst)
@@ -1476,6 +1796,14 @@ class C_fldsp(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['FC1']
 
     def __init__(self, machInst):
         super().__init__('c_fldsp', machInst)
@@ -1503,6 +1831,14 @@ class C_lwsp(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_lwsp', machInst)
@@ -1534,6 +1870,14 @@ class C_flwsp(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['FC1']
 
     def __init__(self, machInst):
         super().__init__('c_flwsp', machInst)
@@ -1561,6 +1905,14 @@ class C_ldsp(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_ldsp', machInst)
@@ -1593,6 +1945,14 @@ class C_jr(Instruction):
     IsIndirectControl = True
     IsInteger = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RC1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_jr', machInst)
@@ -1627,6 +1987,14 @@ class C_jr(Instruction):
 class C_mv(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC2']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_mv', machInst)
@@ -1650,6 +2018,14 @@ class C_ebreak(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_ebreak', machInst)
@@ -1677,6 +2053,14 @@ class C_jalr(Instruction):
     IsIndirectControl = True
     IsInteger = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC1']
+    destRegSpecs = ['ReturnAddrReg']
 
     def __init__(self, machInst):
         super().__init__('c_jalr', machInst)
@@ -1711,6 +2095,14 @@ class C_jalr(Instruction):
 class C_add(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RC1', 'RC2']
+    destRegSpecs = ['RC1']
 
     def __init__(self, machInst):
         super().__init__('c_add', machInst)
@@ -1736,6 +2128,14 @@ class Cm_jt(Instruction):
     IsControl = True
     IsIndirectControl = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cm_jt', machInst)
@@ -1773,6 +2173,14 @@ class Cm_jalt(Instruction):
     IsIndirectControl = True
     IsInteger = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['ReturnAddrReg']
 
     def __init__(self, machInst):
         super().__init__('cm_jalt', machInst)
@@ -1809,6 +2217,14 @@ class Cm_jalt(Instruction):
 class Cm_mvsa01(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cm_mvsa01', machInst)
@@ -1837,6 +2253,14 @@ class Cm_mvsa01(Instruction):
 class Cm_mva01s(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cm_mva01s', machInst)
@@ -1865,6 +2289,14 @@ class Cm_mva01s(Instruction):
 class Cm_push(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['StackPointerReg']
 
     def __init__(self, machInst):
         super().__init__('cm_push', machInst)
@@ -1910,6 +2342,14 @@ class Cm_push(Instruction):
 class Cm_pop(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['StackPointerReg']
 
     def __init__(self, machInst):
         super().__init__('cm_pop', machInst)
@@ -1955,6 +2395,14 @@ class Cm_popretz(Instruction):
     # Instruction flags
     IsControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['StackPointerReg']
 
     def __init__(self, machInst):
         super().__init__('cm_popretz', machInst)
@@ -2004,6 +2452,14 @@ class Cm_popret(Instruction):
     # Instruction flags
     IsControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg']
+    destRegSpecs = ['StackPointerReg']
 
     def __init__(self, machInst):
         super().__init__('cm_popret', machInst)
@@ -2054,6 +2510,14 @@ class C_fsdsp(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg', 'FC2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_fsdsp', machInst)
@@ -2083,6 +2547,14 @@ class C_swsp(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg', 'RC2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_swsp', machInst)
@@ -2113,6 +2585,14 @@ class C_fswsp(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg', 'FC2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_fswsp', machInst)
@@ -2142,6 +2622,14 @@ class C_sdsp(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['StackPointerReg', 'RC2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('c_sdsp', machInst)
@@ -2170,6 +2658,14 @@ class Lb(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lb', machInst)
@@ -2193,6 +2689,14 @@ class Lh(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lh', machInst)
@@ -2216,6 +2720,14 @@ class Lw(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lw', machInst)
@@ -2239,6 +2751,14 @@ class Ld(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ld', machInst)
@@ -2262,6 +2782,14 @@ class Lbu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lbu', machInst)
@@ -2285,6 +2813,14 @@ class Lhu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lhu', machInst)
@@ -2308,6 +2844,14 @@ class Lwu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lwu', machInst)
@@ -2332,6 +2876,14 @@ class Flh(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('flh', machInst)
@@ -2356,6 +2908,14 @@ class Flw(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('flw', machInst)
@@ -2380,6 +2940,14 @@ class Fld(Instruction):
     IsFloating = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'FloatMemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fld', machInst)
@@ -2403,6 +2971,14 @@ class Vle8_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle8_v', machInst)
@@ -2427,6 +3003,14 @@ class Vle8_v(Instruction):
 class Vlseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e8_v', machInst)
@@ -2441,6 +3025,14 @@ class Vlseg2e8_v(Instruction):
 class Vlseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e8_v', machInst)
@@ -2455,6 +3047,14 @@ class Vlseg3e8_v(Instruction):
 class Vlseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e8_v', machInst)
@@ -2469,6 +3069,14 @@ class Vlseg4e8_v(Instruction):
 class Vlseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e8_v', machInst)
@@ -2483,6 +3091,14 @@ class Vlseg5e8_v(Instruction):
 class Vlseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e8_v', machInst)
@@ -2497,6 +3113,14 @@ class Vlseg6e8_v(Instruction):
 class Vlseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e8_v', machInst)
@@ -2511,6 +3135,14 @@ class Vlseg7e8_v(Instruction):
 class Vlseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e8_v', machInst)
@@ -2525,6 +3157,14 @@ class Vlseg8e8_v(Instruction):
 class Vl1re8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vl1re8_v', machInst)
@@ -2539,6 +3179,14 @@ class Vl1re8_v(Instruction):
 class Vl2re8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vl2re8_v', machInst)
@@ -2553,6 +3201,14 @@ class Vl2re8_v(Instruction):
 class Vl4re8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vl4re8_v', machInst)
@@ -2567,6 +3223,14 @@ class Vl4re8_v(Instruction):
 class Vl8re8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vl8re8_v', machInst)
@@ -2581,6 +3245,14 @@ class Vl8re8_v(Instruction):
 class Vlm_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlm_v', machInst)
@@ -2596,6 +3268,14 @@ class Vle8ff_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle8ff_v', machInst)
@@ -2621,6 +3301,14 @@ class Vle8ff_v(Instruction):
 class Vlseg2e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e8ff_v', machInst)
@@ -2635,6 +3323,14 @@ class Vlseg2e8ff_v(Instruction):
 class Vlseg3e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e8ff_v', machInst)
@@ -2649,6 +3345,14 @@ class Vlseg3e8ff_v(Instruction):
 class Vlseg4e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e8ff_v', machInst)
@@ -2663,6 +3367,14 @@ class Vlseg4e8ff_v(Instruction):
 class Vlseg5e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e8ff_v', machInst)
@@ -2677,6 +3389,14 @@ class Vlseg5e8ff_v(Instruction):
 class Vlseg6e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e8ff_v', machInst)
@@ -2691,6 +3411,14 @@ class Vlseg6e8ff_v(Instruction):
 class Vlseg7e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e8ff_v', machInst)
@@ -2705,6 +3433,14 @@ class Vlseg7e8ff_v(Instruction):
 class Vlseg8e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e8ff_v', machInst)
@@ -2720,6 +3456,14 @@ class Vluxei8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vluxei8_v', machInst)
@@ -2735,6 +3479,14 @@ class Vlse8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlse8_v', machInst)
@@ -2750,6 +3502,14 @@ class Vlsseg2e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg2e8_v', machInst)
@@ -2765,6 +3525,14 @@ class Vlsseg3e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg3e8_v', machInst)
@@ -2780,6 +3548,14 @@ class Vlsseg4e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg4e8_v', machInst)
@@ -2795,6 +3571,14 @@ class Vlsseg5e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg5e8_v', machInst)
@@ -2810,6 +3594,14 @@ class Vlsseg6e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg6e8_v', machInst)
@@ -2825,6 +3617,14 @@ class Vlsseg7e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg7e8_v', machInst)
@@ -2840,6 +3640,14 @@ class Vlsseg8e8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg8e8_v', machInst)
@@ -2855,6 +3663,14 @@ class Vloxei8_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vloxei8_v', machInst)
@@ -2870,6 +3686,14 @@ class Vle16_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle16_v', machInst)
@@ -2894,6 +3718,14 @@ class Vle16_v(Instruction):
 class Vlseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e16_v', machInst)
@@ -2908,6 +3740,14 @@ class Vlseg2e16_v(Instruction):
 class Vlseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e16_v', machInst)
@@ -2922,6 +3762,14 @@ class Vlseg3e16_v(Instruction):
 class Vlseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e16_v', machInst)
@@ -2936,6 +3784,14 @@ class Vlseg4e16_v(Instruction):
 class Vlseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e16_v', machInst)
@@ -2950,6 +3806,14 @@ class Vlseg5e16_v(Instruction):
 class Vlseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e16_v', machInst)
@@ -2964,6 +3828,14 @@ class Vlseg6e16_v(Instruction):
 class Vlseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e16_v', machInst)
@@ -2978,6 +3850,14 @@ class Vlseg7e16_v(Instruction):
 class Vlseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e16_v', machInst)
@@ -2993,6 +3873,14 @@ class Vl1re16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl1re16_v', machInst)
@@ -3008,6 +3896,14 @@ class Vl2re16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl2re16_v', machInst)
@@ -3023,6 +3919,14 @@ class Vl4re16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl4re16_v', machInst)
@@ -3038,6 +3942,14 @@ class Vl8re16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl8re16_v', machInst)
@@ -3053,6 +3965,14 @@ class Vle16ff_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle16ff_v', machInst)
@@ -3077,6 +3997,14 @@ class Vle16ff_v(Instruction):
 class Vlseg2e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e16ff_v', machInst)
@@ -3091,6 +4019,14 @@ class Vlseg2e16ff_v(Instruction):
 class Vlseg3e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e16ff_v', machInst)
@@ -3105,6 +4041,14 @@ class Vlseg3e16ff_v(Instruction):
 class Vlseg4e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e16ff_v', machInst)
@@ -3119,6 +4063,14 @@ class Vlseg4e16ff_v(Instruction):
 class Vlseg5e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e16ff_v', machInst)
@@ -3133,6 +4085,14 @@ class Vlseg5e16ff_v(Instruction):
 class Vlseg6e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e16ff_v', machInst)
@@ -3147,6 +4107,14 @@ class Vlseg6e16ff_v(Instruction):
 class Vlseg7e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e16ff_v', machInst)
@@ -3161,6 +4129,14 @@ class Vlseg7e16ff_v(Instruction):
 class Vlseg8e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e16ff_v', machInst)
@@ -3176,6 +4152,14 @@ class Vluxei16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vluxei16_v', machInst)
@@ -3191,6 +4175,14 @@ class Vlse16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlse16_v', machInst)
@@ -3206,6 +4198,14 @@ class Vlsseg2e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg2e16_v', machInst)
@@ -3221,6 +4221,14 @@ class Vlsseg3e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg3e16_v', machInst)
@@ -3236,6 +4244,14 @@ class Vlsseg4e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg4e16_v', machInst)
@@ -3251,6 +4267,14 @@ class Vlsseg5e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg5e16_v', machInst)
@@ -3266,6 +4290,14 @@ class Vlsseg6e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg6e16_v', machInst)
@@ -3281,6 +4313,14 @@ class Vlsseg7e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg7e16_v', machInst)
@@ -3296,6 +4336,14 @@ class Vlsseg8e16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg8e16_v', machInst)
@@ -3311,6 +4359,14 @@ class Vloxei16_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vloxei16_v', machInst)
@@ -3326,6 +4382,14 @@ class Vle32_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle32_v', machInst)
@@ -3350,6 +4414,14 @@ class Vle32_v(Instruction):
 class Vlseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e32_v', machInst)
@@ -3364,6 +4436,14 @@ class Vlseg2e32_v(Instruction):
 class Vlseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e32_v', machInst)
@@ -3378,6 +4458,14 @@ class Vlseg3e32_v(Instruction):
 class Vlseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e32_v', machInst)
@@ -3392,6 +4480,14 @@ class Vlseg4e32_v(Instruction):
 class Vlseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e32_v', machInst)
@@ -3406,6 +4502,14 @@ class Vlseg5e32_v(Instruction):
 class Vlseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e32_v', machInst)
@@ -3420,6 +4524,14 @@ class Vlseg6e32_v(Instruction):
 class Vlseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e32_v', machInst)
@@ -3434,6 +4546,14 @@ class Vlseg7e32_v(Instruction):
 class Vlseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e32_v', machInst)
@@ -3449,6 +4569,14 @@ class Vl1re32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl1re32_v', machInst)
@@ -3464,6 +4592,14 @@ class Vl2re32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl2re32_v', machInst)
@@ -3479,6 +4615,14 @@ class Vl4re32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl4re32_v', machInst)
@@ -3494,6 +4638,14 @@ class Vl8re32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl8re32_v', machInst)
@@ -3509,6 +4661,14 @@ class Vle32ff_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle32ff_v', machInst)
@@ -3533,6 +4693,14 @@ class Vle32ff_v(Instruction):
 class Vlseg2e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e32ff_v', machInst)
@@ -3547,6 +4715,14 @@ class Vlseg2e32ff_v(Instruction):
 class Vlseg3e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e32ff_v', machInst)
@@ -3561,6 +4737,14 @@ class Vlseg3e32ff_v(Instruction):
 class Vlseg4e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e32ff_v', machInst)
@@ -3575,6 +4759,14 @@ class Vlseg4e32ff_v(Instruction):
 class Vlseg5e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e32ff_v', machInst)
@@ -3589,6 +4781,14 @@ class Vlseg5e32ff_v(Instruction):
 class Vlseg6e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e32ff_v', machInst)
@@ -3603,6 +4803,14 @@ class Vlseg6e32ff_v(Instruction):
 class Vlseg7e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e32ff_v', machInst)
@@ -3617,6 +4825,14 @@ class Vlseg7e32ff_v(Instruction):
 class Vlseg8e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e32ff_v', machInst)
@@ -3632,6 +4848,14 @@ class Vluxei32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vluxei32_v', machInst)
@@ -3647,6 +4871,14 @@ class Vlse32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlse32_v', machInst)
@@ -3662,6 +4894,14 @@ class Vlsseg2e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg2e32_v', machInst)
@@ -3677,6 +4917,14 @@ class Vlsseg3e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg3e32_v', machInst)
@@ -3692,6 +4940,14 @@ class Vlsseg4e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg4e32_v', machInst)
@@ -3707,6 +4963,14 @@ class Vlsseg5e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg5e32_v', machInst)
@@ -3722,6 +4986,14 @@ class Vlsseg6e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg6e32_v', machInst)
@@ -3737,6 +5009,14 @@ class Vlsseg7e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg7e32_v', machInst)
@@ -3752,6 +5032,14 @@ class Vlsseg8e32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg8e32_v', machInst)
@@ -3767,6 +5055,14 @@ class Vloxei32_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vloxei32_v', machInst)
@@ -3782,6 +5078,14 @@ class Vle64_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle64_v', machInst)
@@ -3806,6 +5110,14 @@ class Vle64_v(Instruction):
 class Vlseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e64_v', machInst)
@@ -3820,6 +5132,14 @@ class Vlseg2e64_v(Instruction):
 class Vlseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e64_v', machInst)
@@ -3834,6 +5154,14 @@ class Vlseg3e64_v(Instruction):
 class Vlseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e64_v', machInst)
@@ -3848,6 +5176,14 @@ class Vlseg4e64_v(Instruction):
 class Vlseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e64_v', machInst)
@@ -3862,6 +5198,14 @@ class Vlseg5e64_v(Instruction):
 class Vlseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e64_v', machInst)
@@ -3876,6 +5220,14 @@ class Vlseg6e64_v(Instruction):
 class Vlseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e64_v', machInst)
@@ -3890,6 +5242,14 @@ class Vlseg7e64_v(Instruction):
 class Vlseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e64_v', machInst)
@@ -3905,6 +5265,14 @@ class Vl1re64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl1re64_v', machInst)
@@ -3920,6 +5288,14 @@ class Vl2re64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl2re64_v', machInst)
@@ -3935,6 +5311,14 @@ class Vl4re64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl4re64_v', machInst)
@@ -3950,6 +5334,14 @@ class Vl8re64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vl8re64_v', machInst)
@@ -3965,6 +5357,14 @@ class Vle64ff_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vle64ff_v', machInst)
@@ -3989,6 +5389,14 @@ class Vle64ff_v(Instruction):
 class Vlseg2e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg2e64ff_v', machInst)
@@ -4003,6 +5411,14 @@ class Vlseg2e64ff_v(Instruction):
 class Vlseg3e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg3e64ff_v', machInst)
@@ -4017,6 +5433,14 @@ class Vlseg3e64ff_v(Instruction):
 class Vlseg4e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg4e64ff_v', machInst)
@@ -4031,6 +5455,14 @@ class Vlseg4e64ff_v(Instruction):
 class Vlseg5e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg5e64ff_v', machInst)
@@ -4045,6 +5477,14 @@ class Vlseg5e64ff_v(Instruction):
 class Vlseg6e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg6e64ff_v', machInst)
@@ -4059,6 +5499,14 @@ class Vlseg6e64ff_v(Instruction):
 class Vlseg7e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg7e64ff_v', machInst)
@@ -4073,6 +5521,14 @@ class Vlseg7e64ff_v(Instruction):
 class Vlseg8e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vlseg8e64ff_v', machInst)
@@ -4088,6 +5544,14 @@ class Vluxei64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vluxei64_v', machInst)
@@ -4103,6 +5567,14 @@ class Vlse64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlse64_v', machInst)
@@ -4118,6 +5590,14 @@ class Vlsseg2e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg2e64_v', machInst)
@@ -4133,6 +5613,14 @@ class Vlsseg3e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg3e64_v', machInst)
@@ -4148,6 +5636,14 @@ class Vlsseg4e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg4e64_v', machInst)
@@ -4163,6 +5659,14 @@ class Vlsseg5e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg5e64_v', machInst)
@@ -4178,6 +5682,14 @@ class Vlsseg6e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg6e64_v', machInst)
@@ -4193,6 +5705,14 @@ class Vlsseg7e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg7e64_v', machInst)
@@ -4208,6 +5728,14 @@ class Vlsseg8e64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vlsseg8e64_v', machInst)
@@ -4223,6 +5751,14 @@ class Vloxei64_v(Instruction):
     # Instruction flags
     IsLoad = True
     IsVector = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vloxei64_v', machInst)
@@ -4238,6 +5774,14 @@ class Fence(Instruction):
     # Instruction flags
     IsReadBarrier = True
     IsWriteBarrier = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fence', machInst)
@@ -4267,6 +5811,14 @@ class Fence_i(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     IsSquashAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fence_i', machInst)
@@ -4293,6 +5845,14 @@ class Cbo_inval(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cbo_inval', machInst)
@@ -4324,6 +5884,14 @@ class Cbo_clean(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cbo_clean', machInst)
@@ -4353,6 +5921,14 @@ class Cbo_flush(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cbo_flush', machInst)
@@ -4382,6 +5958,14 @@ class Cbo_zero(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('cbo_zero', machInst)
@@ -4409,11 +5993,19 @@ class Cbo_zero(Instruction):
 class Slli(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('slli', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4437,11 +6029,19 @@ class Slli(Instruction):
 class Zip(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('zip', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4462,6 +6062,14 @@ class Zip(Instruction):
 class Sha256sum0(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha256sum0', machInst)
@@ -4487,6 +6095,14 @@ class Sha256sum0(Instruction):
 class Sha256sum1(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha256sum1', machInst)
@@ -4512,6 +6128,14 @@ class Sha256sum1(Instruction):
 class Sha256sig0(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha256sig0', machInst)
@@ -4537,6 +6161,14 @@ class Sha256sig0(Instruction):
 class Sha256sig1(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha256sig1', machInst)
@@ -4562,6 +6194,14 @@ class Sha256sig1(Instruction):
 class Sha512sum0(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sum0', machInst)
@@ -4587,6 +6227,14 @@ class Sha512sum0(Instruction):
 class Sha512sum1(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sum1', machInst)
@@ -4612,6 +6260,14 @@ class Sha512sum1(Instruction):
 class Sha512sig0(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig0', machInst)
@@ -4637,6 +6293,14 @@ class Sha512sig0(Instruction):
 class Sha512sig1(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig1', machInst)
@@ -4662,6 +6326,14 @@ class Sha512sig1(Instruction):
 class Sm3p0(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sm3p0', machInst)
@@ -4687,6 +6359,14 @@ class Sm3p0(Instruction):
 class Sm3p1(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sm3p1', machInst)
@@ -4712,11 +6392,19 @@ class Sm3p1(Instruction):
 class Bseti(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bseti', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4741,6 +6429,14 @@ class Bseti(Instruction):
 class Aes64im(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64im', machInst)
@@ -4766,11 +6462,19 @@ class Aes64im(Instruction):
 class Aes64ks1i(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64ks1i', machInst)
         imm = 0
-        imm = RNUM(self.machInst); 
+        imm = RNUM(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4791,11 +6495,19 @@ class Aes64ks1i(Instruction):
 class Bclri(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bclri', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4820,11 +6532,19 @@ class Bclri(Instruction):
 class Binvi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('binvi', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -4849,6 +6569,14 @@ class Binvi(Instruction):
 class Clz(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('clz', machInst)
@@ -4870,6 +6598,14 @@ class Clz(Instruction):
 class Ctz(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ctz', machInst)
@@ -4891,6 +6627,14 @@ class Ctz(Instruction):
 class Cpop(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('cpop', machInst)
@@ -4912,6 +6656,14 @@ class Cpop(Instruction):
 class Sext_b(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sext_b', machInst)
@@ -4933,6 +6685,14 @@ class Sext_b(Instruction):
 class Sext_h(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sext_h', machInst)
@@ -4954,6 +6714,14 @@ class Sext_h(Instruction):
 class Addi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('addi', machInst)
@@ -4979,6 +6747,14 @@ class Addi(Instruction):
 class Slti(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('slti', machInst)
@@ -5004,11 +6780,19 @@ class Slti(Instruction):
 class Sltiu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sltiu', machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12); 
+        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5029,6 +6813,14 @@ class Sltiu(Instruction):
 class Xori(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('xori', machInst)
@@ -5054,11 +6846,19 @@ class Xori(Instruction):
 class Srli(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('srli', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5083,11 +6883,19 @@ class Srli(Instruction):
 class Unzip(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('unzip', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5108,11 +6916,19 @@ class Unzip(Instruction):
 class Orc_b(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('orc_b', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5142,11 +6958,19 @@ class Orc_b(Instruction):
 class Srai(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('srai', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5171,11 +6995,19 @@ class Srai(Instruction):
 class Bexti(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bexti', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5201,11 +7033,19 @@ class Bexti(Instruction):
 class Rori(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rori', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5232,6 +7072,14 @@ class Rori(Instruction):
 class Rev8(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rev8', machInst)
@@ -5259,6 +7107,14 @@ class Rev8(Instruction):
 class Brev8(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('brev8', machInst)
@@ -5285,6 +7141,14 @@ class Prefetch_i(Instruction):
     IsInstPrefetch = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('prefetch_i', machInst)
@@ -5310,6 +7174,14 @@ class Prefetch_r(Instruction):
     IsDataPrefetch = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('prefetch_r', machInst)
@@ -5335,6 +7207,14 @@ class Prefetch_w(Instruction):
     IsDataPrefetch = True
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('prefetch_w', machInst)
@@ -5358,6 +7238,14 @@ class Prefetch_w(Instruction):
 class Ori_hint(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ori_hint', machInst)
@@ -5383,6 +7271,14 @@ class Ori_hint(Instruction):
 class Ori(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ori', machInst)
@@ -5408,6 +7304,14 @@ class Ori(Instruction):
 class Andi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('andi', machInst)
@@ -5433,6 +7337,14 @@ class Andi(Instruction):
 class Auipc(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('auipc', machInst)
@@ -5458,6 +7370,14 @@ class Auipc(Instruction):
 class Addiw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('addiw', machInst)
@@ -5483,11 +7403,19 @@ class Addiw(Instruction):
 class Slliw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('slliw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5508,11 +7436,19 @@ class Slliw(Instruction):
 class Slli_uw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('slli_uw', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5533,6 +7469,14 @@ class Slli_uw(Instruction):
 class Clzw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('clzw', machInst)
@@ -5558,6 +7502,14 @@ class Clzw(Instruction):
 class Ctzw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ctzw', machInst)
@@ -5583,6 +7535,14 @@ class Ctzw(Instruction):
 class Cpopw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('cpopw', machInst)
@@ -5608,11 +7568,19 @@ class Cpopw(Instruction):
 class Srliw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('srliw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5633,11 +7601,19 @@ class Srliw(Instruction):
 class Sraiw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sraiw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5658,11 +7634,19 @@ class Sraiw(Instruction):
 class Roriw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('roriw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst);
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -5685,6 +7669,14 @@ class Sb(Instruction):
     # Instruction flags
     IsInteger = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sb', machInst)
@@ -5708,6 +7700,14 @@ class Sh(Instruction):
     # Instruction flags
     IsInteger = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sh', machInst)
@@ -5731,6 +7731,14 @@ class Sw(Instruction):
     # Instruction flags
     IsInteger = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sw', machInst)
@@ -5754,6 +7762,14 @@ class Sd(Instruction):
     # Instruction flags
     IsInteger = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sd', machInst)
@@ -5779,6 +7795,14 @@ class Fsh(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'FS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsh', machInst)
@@ -5805,6 +7829,14 @@ class Fsw(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'FS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsw', machInst)
@@ -5831,6 +7863,14 @@ class Fsd(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'FloatMemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'FS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsd', machInst)
@@ -5855,6 +7895,14 @@ class Vse8_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vse8_v', machInst)
@@ -5879,6 +7927,14 @@ class Vse8_v(Instruction):
 class Vsseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg2e8_v', machInst)
@@ -5893,6 +7949,14 @@ class Vsseg2e8_v(Instruction):
 class Vsseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg3e8_v', machInst)
@@ -5907,6 +7971,14 @@ class Vsseg3e8_v(Instruction):
 class Vsseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg4e8_v', machInst)
@@ -5921,6 +7993,14 @@ class Vsseg4e8_v(Instruction):
 class Vsseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg5e8_v', machInst)
@@ -5935,6 +8015,14 @@ class Vsseg5e8_v(Instruction):
 class Vsseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg6e8_v', machInst)
@@ -5949,6 +8037,14 @@ class Vsseg6e8_v(Instruction):
 class Vsseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg7e8_v', machInst)
@@ -5963,6 +8059,14 @@ class Vsseg7e8_v(Instruction):
 class Vsseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg8e8_v', machInst)
@@ -5977,6 +8081,14 @@ class Vsseg8e8_v(Instruction):
 class Vs1r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vs1r_v', machInst)
@@ -5991,6 +8103,14 @@ class Vs1r_v(Instruction):
 class Vs2r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vs2r_v', machInst)
@@ -6005,6 +8125,14 @@ class Vs2r_v(Instruction):
 class Vs4r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vs4r_v', machInst)
@@ -6019,6 +8147,14 @@ class Vs4r_v(Instruction):
 class Vs8r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vs8r_v', machInst)
@@ -6033,6 +8169,14 @@ class Vs8r_v(Instruction):
 class Vsm_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsm_v', machInst)
@@ -6047,6 +8191,14 @@ class Vsm_v(Instruction):
 class Vsuxei8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsuxei8_v', machInst)
@@ -6061,6 +8213,14 @@ class Vsuxei8_v(Instruction):
 class Vsse8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsse8_v', machInst)
@@ -6075,6 +8235,14 @@ class Vsse8_v(Instruction):
 class Vssseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg2e8_v', machInst)
@@ -6089,6 +8257,14 @@ class Vssseg2e8_v(Instruction):
 class Vssseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg3e8_v', machInst)
@@ -6103,6 +8279,14 @@ class Vssseg3e8_v(Instruction):
 class Vssseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg4e8_v', machInst)
@@ -6117,6 +8301,14 @@ class Vssseg4e8_v(Instruction):
 class Vssseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg5e8_v', machInst)
@@ -6131,6 +8323,14 @@ class Vssseg5e8_v(Instruction):
 class Vssseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg6e8_v', machInst)
@@ -6145,6 +8345,14 @@ class Vssseg6e8_v(Instruction):
 class Vssseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg7e8_v', machInst)
@@ -6159,6 +8367,14 @@ class Vssseg7e8_v(Instruction):
 class Vssseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg8e8_v', machInst)
@@ -6173,6 +8389,14 @@ class Vssseg8e8_v(Instruction):
 class Vsoxei8_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsoxei8_v', machInst)
@@ -6188,6 +8412,14 @@ class Vse16_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vse16_v', machInst)
@@ -6212,6 +8444,14 @@ class Vse16_v(Instruction):
 class Vsseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg2e16_v', machInst)
@@ -6226,6 +8466,14 @@ class Vsseg2e16_v(Instruction):
 class Vsseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg3e16_v', machInst)
@@ -6240,6 +8488,14 @@ class Vsseg3e16_v(Instruction):
 class Vsseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg4e16_v', machInst)
@@ -6254,6 +8510,14 @@ class Vsseg4e16_v(Instruction):
 class Vsseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg5e16_v', machInst)
@@ -6268,6 +8532,14 @@ class Vsseg5e16_v(Instruction):
 class Vsseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg6e16_v', machInst)
@@ -6282,6 +8554,14 @@ class Vsseg6e16_v(Instruction):
 class Vsseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg7e16_v', machInst)
@@ -6296,6 +8576,14 @@ class Vsseg7e16_v(Instruction):
 class Vsseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg8e16_v', machInst)
@@ -6310,6 +8598,14 @@ class Vsseg8e16_v(Instruction):
 class Vsuxei16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsuxei16_v', machInst)
@@ -6324,6 +8620,14 @@ class Vsuxei16_v(Instruction):
 class Vsse16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsse16_v', machInst)
@@ -6338,6 +8642,14 @@ class Vsse16_v(Instruction):
 class Vssseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg2e16_v', machInst)
@@ -6352,6 +8664,14 @@ class Vssseg2e16_v(Instruction):
 class Vssseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg3e16_v', machInst)
@@ -6366,6 +8686,14 @@ class Vssseg3e16_v(Instruction):
 class Vssseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg4e16_v', machInst)
@@ -6380,6 +8708,14 @@ class Vssseg4e16_v(Instruction):
 class Vssseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg5e16_v', machInst)
@@ -6394,6 +8730,14 @@ class Vssseg5e16_v(Instruction):
 class Vssseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg6e16_v', machInst)
@@ -6408,6 +8752,14 @@ class Vssseg6e16_v(Instruction):
 class Vssseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg7e16_v', machInst)
@@ -6422,6 +8774,14 @@ class Vssseg7e16_v(Instruction):
 class Vssseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg8e16_v', machInst)
@@ -6436,6 +8796,14 @@ class Vssseg8e16_v(Instruction):
 class Vsoxei16_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsoxei16_v', machInst)
@@ -6451,6 +8819,14 @@ class Vse32_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vse32_v', machInst)
@@ -6475,6 +8851,14 @@ class Vse32_v(Instruction):
 class Vsseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg2e32_v', machInst)
@@ -6489,6 +8873,14 @@ class Vsseg2e32_v(Instruction):
 class Vsseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg3e32_v', machInst)
@@ -6503,6 +8895,14 @@ class Vsseg3e32_v(Instruction):
 class Vsseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg4e32_v', machInst)
@@ -6517,6 +8917,14 @@ class Vsseg4e32_v(Instruction):
 class Vsseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg5e32_v', machInst)
@@ -6531,6 +8939,14 @@ class Vsseg5e32_v(Instruction):
 class Vsseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg6e32_v', machInst)
@@ -6545,6 +8961,14 @@ class Vsseg6e32_v(Instruction):
 class Vsseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg7e32_v', machInst)
@@ -6559,6 +8983,14 @@ class Vsseg7e32_v(Instruction):
 class Vsseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg8e32_v', machInst)
@@ -6573,6 +9005,14 @@ class Vsseg8e32_v(Instruction):
 class Vsuxei32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsuxei32_v', machInst)
@@ -6587,6 +9027,14 @@ class Vsuxei32_v(Instruction):
 class Vsse32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsse32_v', machInst)
@@ -6601,6 +9049,14 @@ class Vsse32_v(Instruction):
 class Vssseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg2e32_v', machInst)
@@ -6615,6 +9071,14 @@ class Vssseg2e32_v(Instruction):
 class Vssseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg3e32_v', machInst)
@@ -6629,6 +9093,14 @@ class Vssseg3e32_v(Instruction):
 class Vssseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg4e32_v', machInst)
@@ -6643,6 +9115,14 @@ class Vssseg4e32_v(Instruction):
 class Vssseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg5e32_v', machInst)
@@ -6657,6 +9137,14 @@ class Vssseg5e32_v(Instruction):
 class Vssseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg6e32_v', machInst)
@@ -6671,6 +9159,14 @@ class Vssseg6e32_v(Instruction):
 class Vssseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg7e32_v', machInst)
@@ -6685,6 +9181,14 @@ class Vssseg7e32_v(Instruction):
 class Vssseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg8e32_v', machInst)
@@ -6699,6 +9203,14 @@ class Vssseg8e32_v(Instruction):
 class Vsoxei32_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsoxei32_v', machInst)
@@ -6714,6 +9226,14 @@ class Vse64_v(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RS1']
 
     def __init__(self, machInst):
         super().__init__('vse64_v', machInst)
@@ -6738,6 +9258,14 @@ class Vse64_v(Instruction):
 class Vsseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg2e64_v', machInst)
@@ -6752,6 +9280,14 @@ class Vsseg2e64_v(Instruction):
 class Vsseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg3e64_v', machInst)
@@ -6766,6 +9302,14 @@ class Vsseg3e64_v(Instruction):
 class Vsseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg4e64_v', machInst)
@@ -6780,6 +9324,14 @@ class Vsseg4e64_v(Instruction):
 class Vsseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg5e64_v', machInst)
@@ -6794,6 +9346,14 @@ class Vsseg5e64_v(Instruction):
 class Vsseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg6e64_v', machInst)
@@ -6808,6 +9368,14 @@ class Vsseg6e64_v(Instruction):
 class Vsseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg7e64_v', machInst)
@@ -6822,6 +9390,14 @@ class Vsseg7e64_v(Instruction):
 class Vsseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsseg8e64_v', machInst)
@@ -6836,6 +9412,14 @@ class Vsseg8e64_v(Instruction):
 class Vsuxei64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsuxei64_v', machInst)
@@ -6850,6 +9434,14 @@ class Vsuxei64_v(Instruction):
 class Vsse64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsse64_v', machInst)
@@ -6864,6 +9456,14 @@ class Vsse64_v(Instruction):
 class Vssseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg2e64_v', machInst)
@@ -6878,6 +9478,14 @@ class Vssseg2e64_v(Instruction):
 class Vssseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg3e64_v', machInst)
@@ -6892,6 +9500,14 @@ class Vssseg3e64_v(Instruction):
 class Vssseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg4e64_v', machInst)
@@ -6906,6 +9522,14 @@ class Vssseg4e64_v(Instruction):
 class Vssseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg5e64_v', machInst)
@@ -6920,6 +9544,14 @@ class Vssseg5e64_v(Instruction):
 class Vssseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg6e64_v', machInst)
@@ -6934,6 +9566,14 @@ class Vssseg6e64_v(Instruction):
 class Vssseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg7e64_v', machInst)
@@ -6948,6 +9588,14 @@ class Vssseg7e64_v(Instruction):
 class Vssseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssseg8e64_v', machInst)
@@ -6962,6 +9610,14 @@ class Vssseg8e64_v(Instruction):
 class Vsoxei64_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsoxei64_v', machInst)
@@ -6976,6 +9632,14 @@ class Vsoxei64_v(Instruction):
 class Lr_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lr_w', machInst)
@@ -6996,6 +9660,14 @@ class Lr_w(Instruction):
 class Sc_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sc_w', machInst)
@@ -7018,6 +9690,14 @@ class Sc_w(Instruction):
 class Amoadd_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoadd_w', machInst)
@@ -7040,6 +9720,14 @@ class Amoadd_w(Instruction):
 class Amoswap_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoswap_w', machInst)
@@ -7062,6 +9750,14 @@ class Amoswap_w(Instruction):
 class Amoxor_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoxor_w', machInst)
@@ -7084,6 +9780,14 @@ class Amoxor_w(Instruction):
 class Amoor_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoor_w', machInst)
@@ -7106,6 +9810,14 @@ class Amoor_w(Instruction):
 class Amoand_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoand_w', machInst)
@@ -7128,6 +9840,14 @@ class Amoand_w(Instruction):
 class Amomin_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomin_w', machInst)
@@ -7150,6 +9870,14 @@ class Amomin_w(Instruction):
 class Amomax_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomax_w', machInst)
@@ -7172,6 +9900,14 @@ class Amomax_w(Instruction):
 class Amominu_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amominu_w', machInst)
@@ -7194,6 +9930,14 @@ class Amominu_w(Instruction):
 class Amomaxu_w(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomaxu_w', machInst)
@@ -7216,6 +9960,14 @@ class Amomaxu_w(Instruction):
 class Lr_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lr_d', machInst)
@@ -7236,6 +9988,14 @@ class Lr_d(Instruction):
 class Sc_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sc_d', machInst)
@@ -7258,6 +10018,14 @@ class Sc_d(Instruction):
 class Amoadd_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoadd_d', machInst)
@@ -7279,6 +10047,14 @@ class Amoadd_d(Instruction):
 class Amoswap_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoswap_d', machInst)
@@ -7300,6 +10076,14 @@ class Amoswap_d(Instruction):
 class Amoxor_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoxor_d', machInst)
@@ -7321,6 +10105,14 @@ class Amoxor_d(Instruction):
 class Amoor_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoor_d', machInst)
@@ -7342,6 +10134,14 @@ class Amoor_d(Instruction):
 class Amoand_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amoand_d', machInst)
@@ -7363,6 +10163,14 @@ class Amoand_d(Instruction):
 class Amomin_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomin_d', machInst)
@@ -7384,6 +10192,14 @@ class Amomin_d(Instruction):
 class Amomax_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomax_d', machInst)
@@ -7405,6 +10221,14 @@ class Amomax_d(Instruction):
 class Amominu_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amominu_d', machInst)
@@ -7426,6 +10250,14 @@ class Amominu_d(Instruction):
 class Amomaxu_d(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('amomaxu_d', machInst)
@@ -7447,6 +10279,14 @@ class Amomaxu_d(Instruction):
 class Add(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('add', machInst)
@@ -7469,6 +10309,14 @@ class Add(Instruction):
 class Sub(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sub', machInst)
@@ -7491,6 +10339,14 @@ class Sub(Instruction):
 class Mul(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('mul', machInst)
@@ -7513,6 +10369,14 @@ class Mul(Instruction):
 class Sha512sum0r(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sum0r', machInst)
@@ -7535,6 +10399,14 @@ class Sha512sum0r(Instruction):
 class Sha512sum1r(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sum1r', machInst)
@@ -7557,6 +10429,14 @@ class Sha512sum1r(Instruction):
 class Sha512sig0l(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig0l', machInst)
@@ -7579,6 +10459,14 @@ class Sha512sig0l(Instruction):
 class Sha512sig1l(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig1l', machInst)
@@ -7601,6 +10489,14 @@ class Sha512sig1l(Instruction):
 class Sha512sig0h(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig0h', machInst)
@@ -7623,6 +10519,14 @@ class Sha512sig0h(Instruction):
 class Sha512sig1h(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sha512sig1h', machInst)
@@ -7645,6 +10549,14 @@ class Sha512sig1h(Instruction):
 class Aes32esi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes32esi', machInst)
@@ -7666,6 +10578,14 @@ class Aes32esi(Instruction):
 class Aes32esmi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes32esmi', machInst)
@@ -7687,6 +10607,14 @@ class Aes32esmi(Instruction):
 class Aes32dsi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes32dsi', machInst)
@@ -7708,6 +10636,14 @@ class Aes32dsi(Instruction):
 class Aes32dsmi(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes32dsmi', machInst)
@@ -7729,6 +10665,14 @@ class Aes32dsmi(Instruction):
 class Sm4ed(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sm4ed', machInst)
@@ -7750,6 +10694,14 @@ class Sm4ed(Instruction):
 class Aes64es(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64es', machInst)
@@ -7772,6 +10724,14 @@ class Aes64es(Instruction):
 class Sm4ks(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sm4ks', machInst)
@@ -7793,6 +10753,14 @@ class Sm4ks(Instruction):
 class Aes64esm(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64esm', machInst)
@@ -7815,6 +10783,14 @@ class Aes64esm(Instruction):
 class Aes64ds(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64ds', machInst)
@@ -7837,6 +10813,14 @@ class Aes64ds(Instruction):
 class Aes64dsm(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64dsm', machInst)
@@ -7859,6 +10843,14 @@ class Aes64dsm(Instruction):
 class Aes64ks2(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('aes64ks2', machInst)
@@ -7881,6 +10873,14 @@ class Aes64ks2(Instruction):
 class Sll(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sll', machInst)
@@ -7903,6 +10903,14 @@ class Sll(Instruction):
 class Mulh(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('mulh', machInst)
@@ -7928,6 +10936,14 @@ class Mulh(Instruction):
 class Clmul(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('clmul', machInst)
@@ -7954,6 +10970,14 @@ class Clmul(Instruction):
 class Bset(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bset', machInst)
@@ -7977,6 +11001,14 @@ class Bset(Instruction):
 class Bclr(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bclr', machInst)
@@ -8000,6 +11032,14 @@ class Bclr(Instruction):
 class Rol(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rol', machInst)
@@ -8025,6 +11065,14 @@ class Rol(Instruction):
 class Binv(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('binv', machInst)
@@ -8048,6 +11096,14 @@ class Binv(Instruction):
 class Slt(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('slt', machInst)
@@ -8070,6 +11126,14 @@ class Slt(Instruction):
 class Mulhsu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('mulhsu', machInst)
@@ -8095,6 +11159,14 @@ class Mulhsu(Instruction):
 class Clmulr(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('clmulr', machInst)
@@ -8123,6 +11195,14 @@ class Clmulr(Instruction):
 class Sh1add(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh1add', machInst)
@@ -8145,6 +11225,14 @@ class Sh1add(Instruction):
 class Xperm4(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('xperm4', machInst)
@@ -8170,6 +11258,14 @@ class Xperm4(Instruction):
 class Sltu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sltu', machInst)
@@ -8192,6 +11288,14 @@ class Sltu(Instruction):
 class Mulhu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('mulhu', machInst)
@@ -8217,6 +11321,14 @@ class Mulhu(Instruction):
 class Clmulh(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('clmulh', machInst)
@@ -8246,6 +11358,14 @@ class Clmulh(Instruction):
 class Xor(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('xor', machInst)
@@ -8268,6 +11388,14 @@ class Xor(Instruction):
 class Div(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('div', machInst)
@@ -8293,6 +11421,14 @@ class Div(Instruction):
 class Pack(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('pack', machInst)
@@ -8319,6 +11455,14 @@ class Pack(Instruction):
 class Min(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('min', machInst)
@@ -8341,6 +11485,14 @@ class Min(Instruction):
 class Sh2add(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh2add', machInst)
@@ -8363,6 +11515,14 @@ class Sh2add(Instruction):
 class Xperm8(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('xperm8', machInst)
@@ -8388,6 +11548,14 @@ class Xperm8(Instruction):
 class Xnor(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('xnor', machInst)
@@ -8410,6 +11578,14 @@ class Xnor(Instruction):
 class Srl(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('srl', machInst)
@@ -8433,6 +11609,14 @@ class Srl(Instruction):
 class Divu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('divu', machInst)
@@ -8458,6 +11642,14 @@ class Divu(Instruction):
 class Czero_eqz(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('czero_eqz', machInst)
@@ -8480,6 +11672,14 @@ class Czero_eqz(Instruction):
 class Sra(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sra', machInst)
@@ -8502,6 +11702,14 @@ class Sra(Instruction):
 class Minu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('minu', machInst)
@@ -8524,6 +11732,14 @@ class Minu(Instruction):
 class Bext(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('bext', machInst)
@@ -8548,6 +11764,14 @@ class Bext(Instruction):
 class Ror(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('ror', machInst)
@@ -8573,6 +11797,14 @@ class Ror(Instruction):
 class Or(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('or', machInst)
@@ -8595,6 +11827,14 @@ class Or(Instruction):
 class Rem(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rem', machInst)
@@ -8620,6 +11860,14 @@ class Rem(Instruction):
 class Max(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('max', machInst)
@@ -8642,6 +11890,14 @@ class Max(Instruction):
 class Sh3add(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh3add', machInst)
@@ -8664,6 +11920,14 @@ class Sh3add(Instruction):
 class Orn(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('orn', machInst)
@@ -8686,6 +11950,14 @@ class Orn(Instruction):
 class And(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('and', machInst)
@@ -8708,6 +11980,14 @@ class And(Instruction):
 class Remu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('remu', machInst)
@@ -8733,6 +12013,14 @@ class Remu(Instruction):
 class Packh(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('packh', machInst)
@@ -8756,6 +12044,14 @@ class Packh(Instruction):
 class Maxu(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('maxu', machInst)
@@ -8778,6 +12074,14 @@ class Maxu(Instruction):
 class Czero_nez(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('czero_nez', machInst)
@@ -8800,6 +12104,14 @@ class Czero_nez(Instruction):
 class Andn(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('andn', machInst)
@@ -8822,6 +12134,14 @@ class Andn(Instruction):
 class Lui(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('lui', machInst)
@@ -8846,6 +12166,14 @@ class Lui(Instruction):
 class Addw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('addw', machInst)
@@ -8868,6 +12196,14 @@ class Addw(Instruction):
 class Mulw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('mulw', machInst)
@@ -8890,6 +12226,14 @@ class Mulw(Instruction):
 class Add_uw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('add_uw', machInst)
@@ -8912,6 +12256,14 @@ class Add_uw(Instruction):
 class Subw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('subw', machInst)
@@ -8934,6 +12286,14 @@ class Subw(Instruction):
 class Sllw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sllw', machInst)
@@ -8956,6 +12316,14 @@ class Sllw(Instruction):
 class Rolw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rolw', machInst)
@@ -8980,6 +12348,14 @@ class Rolw(Instruction):
 class Sh1add_uw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh1add_uw', machInst)
@@ -9002,6 +12378,14 @@ class Sh1add_uw(Instruction):
 class Divw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('divw', machInst)
@@ -9024,6 +12408,14 @@ class Divw(Instruction):
 class Packw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('packw', machInst)
@@ -9046,6 +12438,14 @@ class Packw(Instruction):
 class Sh2add_uw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh2add_uw', machInst)
@@ -9068,6 +12468,14 @@ class Sh2add_uw(Instruction):
 class Srlw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('srlw', machInst)
@@ -9090,6 +12498,14 @@ class Srlw(Instruction):
 class Divuw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('divuw', machInst)
@@ -9112,6 +12528,14 @@ class Divuw(Instruction):
 class Sraw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sraw', machInst)
@@ -9134,6 +12558,14 @@ class Sraw(Instruction):
 class Rorw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('rorw', machInst)
@@ -9158,6 +12590,14 @@ class Rorw(Instruction):
 class Remw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('remw', machInst)
@@ -9180,6 +12620,14 @@ class Remw(Instruction):
 class Sh3add_uw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('sh3add_uw', machInst)
@@ -9202,6 +12650,14 @@ class Sh3add_uw(Instruction):
 class Remuw(Instruction):
     # Instruction flags
     IsInteger = True
+    # Operation class
+    opClass = 'IntDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('remuw', machInst)
@@ -9224,6 +12680,14 @@ class Remuw(Instruction):
 class Fmadd_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmadd_s', machInst)
@@ -9260,6 +12724,14 @@ class Fmadd_s(Instruction):
 class Fmadd_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmadd_d', machInst)
@@ -9296,6 +12768,14 @@ class Fmadd_d(Instruction):
 class Fmadd_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmadd_h', machInst)
@@ -9332,6 +12812,14 @@ class Fmadd_h(Instruction):
 class Fmsub_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmsub_s', machInst)
@@ -9368,6 +12856,14 @@ class Fmsub_s(Instruction):
 class Fmsub_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmsub_d', machInst)
@@ -9404,6 +12900,14 @@ class Fmsub_d(Instruction):
 class Fmsub_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmsub_h', machInst)
@@ -9440,6 +12944,14 @@ class Fmsub_h(Instruction):
 class Fnmsub_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmsub_s', machInst)
@@ -9476,6 +12988,14 @@ class Fnmsub_s(Instruction):
 class Fnmsub_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmsub_d', machInst)
@@ -9512,6 +13032,14 @@ class Fnmsub_d(Instruction):
 class Fnmsub_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmsub_h', machInst)
@@ -9548,6 +13076,14 @@ class Fnmsub_h(Instruction):
 class Fnmadd_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmadd_s', machInst)
@@ -9584,6 +13120,14 @@ class Fnmadd_s(Instruction):
 class Fnmadd_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmadd_d', machInst)
@@ -9620,6 +13164,14 @@ class Fnmadd_d(Instruction):
 class Fnmadd_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultAccOp'
+    # Register operand counts
+    numSrcRegs = 3
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2', 'FS3']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fnmadd_h', machInst)
@@ -9656,6 +13208,14 @@ class Fnmadd_h(Instruction):
 class Fadd_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fadd_s', machInst)
@@ -9689,6 +13249,14 @@ class Fadd_s(Instruction):
 class Fadd_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fadd_d', machInst)
@@ -9722,6 +13290,14 @@ class Fadd_d(Instruction):
 class Fadd_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fadd_h', machInst)
@@ -9755,6 +13331,14 @@ class Fadd_h(Instruction):
 class Fsub_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsub_s', machInst)
@@ -9788,6 +13372,14 @@ class Fsub_s(Instruction):
 class Fsub_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsub_d', machInst)
@@ -9821,6 +13413,14 @@ class Fsub_d(Instruction):
 class Fsub_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsub_h', machInst)
@@ -9854,6 +13454,14 @@ class Fsub_h(Instruction):
 class Fmul_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmul_s', machInst)
@@ -9887,6 +13495,14 @@ class Fmul_s(Instruction):
 class Fmul_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmul_d', machInst)
@@ -9920,6 +13536,14 @@ class Fmul_d(Instruction):
 class Fmul_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMultOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmul_h', machInst)
@@ -9953,6 +13577,14 @@ class Fmul_h(Instruction):
 class Fdiv_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fdiv_s', machInst)
@@ -9986,6 +13618,14 @@ class Fdiv_s(Instruction):
 class Fdiv_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fdiv_d', machInst)
@@ -10019,6 +13659,14 @@ class Fdiv_d(Instruction):
 class Fdiv_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatDivOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fdiv_h', machInst)
@@ -10052,6 +13700,14 @@ class Fdiv_h(Instruction):
 class Fsgnj_s(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnj_s', machInst)
@@ -10080,6 +13736,14 @@ class Fsgnj_s(Instruction):
 class Fsgnjn_s(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_s', machInst)
@@ -10108,6 +13772,14 @@ class Fsgnjn_s(Instruction):
 class Fsgnjx_s(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_s', machInst)
@@ -10136,6 +13808,14 @@ class Fsgnjx_s(Instruction):
 class Fsgnj_d(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnj_d', machInst)
@@ -10163,6 +13843,14 @@ class Fsgnj_d(Instruction):
 class Fsgnjn_d(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_d', machInst)
@@ -10190,6 +13878,14 @@ class Fsgnjn_d(Instruction):
 class Fsgnjx_d(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_d', machInst)
@@ -10217,6 +13913,14 @@ class Fsgnjx_d(Instruction):
 class Fsgnj_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsgnj_h', machInst)
@@ -10251,6 +13955,14 @@ class Fsgnj_h(Instruction):
 class Fsgnjn_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_h', machInst)
@@ -10285,6 +13997,14 @@ class Fsgnjn_h(Instruction):
 class Fsgnjx_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_h', machInst)
@@ -10319,6 +14039,14 @@ class Fsgnjx_h(Instruction):
 class Fmin_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmin_s', machInst)
@@ -10352,6 +14080,14 @@ class Fmin_s(Instruction):
 class Fmax_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmax_s', machInst)
@@ -10385,6 +14121,14 @@ class Fmax_s(Instruction):
 class Fminm_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fminm_s', machInst)
@@ -10421,6 +14165,14 @@ class Fminm_s(Instruction):
 class Fmaxm_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmaxm_s', machInst)
@@ -10457,6 +14209,14 @@ class Fmaxm_s(Instruction):
 class Fmin_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmin_d', machInst)
@@ -10490,6 +14250,14 @@ class Fmin_d(Instruction):
 class Fmax_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmax_d', machInst)
@@ -10523,6 +14291,14 @@ class Fmax_d(Instruction):
 class Fminm_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fminm_d', machInst)
@@ -10559,6 +14335,14 @@ class Fminm_d(Instruction):
 class Fmaxm_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmaxm_d', machInst)
@@ -10595,6 +14379,14 @@ class Fmaxm_d(Instruction):
 class Fmin_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmin_h', machInst)
@@ -10628,6 +14420,14 @@ class Fmin_h(Instruction):
 class Fmax_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmax_h', machInst)
@@ -10661,6 +14461,14 @@ class Fmax_h(Instruction):
 class Fminm_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fminm_h', machInst)
@@ -10697,6 +14505,14 @@ class Fminm_h(Instruction):
 class Fmaxm_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmaxm_h', machInst)
@@ -10733,6 +14549,14 @@ class Fmaxm_h(Instruction):
 class Fcvt_s_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_d', machInst)
@@ -10763,6 +14587,14 @@ class Fcvt_s_d(Instruction):
 class Fcvt_s_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_h', machInst)
@@ -10793,6 +14625,14 @@ class Fcvt_s_h(Instruction):
 class Fround_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fround_s', machInst)
@@ -10829,6 +14669,14 @@ class Fround_s(Instruction):
 class Froundnx_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('froundnx_s', machInst)
@@ -10865,6 +14713,14 @@ class Froundnx_s(Instruction):
 class Fcvt_d_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_s', machInst)
@@ -10895,6 +14751,14 @@ class Fcvt_d_s(Instruction):
 class Fcvt_d_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_h', machInst)
@@ -10925,6 +14789,14 @@ class Fcvt_d_h(Instruction):
 class Fround_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fround_d', machInst)
@@ -10961,6 +14833,14 @@ class Fround_d(Instruction):
 class Froundnx_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('froundnx_d', machInst)
@@ -10997,6 +14877,14 @@ class Froundnx_d(Instruction):
 class Fcvt_h_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_s', machInst)
@@ -11027,6 +14915,14 @@ class Fcvt_h_s(Instruction):
 class Fcvt_h_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_d', machInst)
@@ -11057,6 +14953,14 @@ class Fcvt_h_d(Instruction):
 class Fround_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fround_h', machInst)
@@ -11093,6 +14997,14 @@ class Fround_h(Instruction):
 class Froundnx_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('froundnx_h', machInst)
@@ -11129,6 +15041,14 @@ class Froundnx_h(Instruction):
 class Fsqrt_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatSqrtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsqrt_s', machInst)
@@ -11160,6 +15080,14 @@ class Fsqrt_s(Instruction):
 class Fsqrt_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatSqrtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsqrt_d', machInst)
@@ -11191,6 +15119,14 @@ class Fsqrt_d(Instruction):
 class Fsqrt_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatSqrtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fsqrt_h', machInst)
@@ -11223,6 +15159,14 @@ class Fle_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fle_s', machInst)
@@ -11260,6 +15204,14 @@ class Flt_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('flt_s', machInst)
@@ -11297,6 +15249,14 @@ class Feq_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('feq_s', machInst)
@@ -11334,6 +15294,14 @@ class Fleq_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fleq_s', machInst)
@@ -11371,6 +15339,14 @@ class Fltq_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fltq_s', machInst)
@@ -11408,6 +15384,14 @@ class Fle_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fle_d', machInst)
@@ -11445,6 +15429,14 @@ class Flt_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('flt_d', machInst)
@@ -11482,6 +15474,14 @@ class Feq_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('feq_d', machInst)
@@ -11519,6 +15519,14 @@ class Fleq_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fleq_d', machInst)
@@ -11556,6 +15564,14 @@ class Fltq_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fltq_d', machInst)
@@ -11593,6 +15609,14 @@ class Fle_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fle_h', machInst)
@@ -11630,6 +15654,14 @@ class Flt_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('flt_h', machInst)
@@ -11667,6 +15699,14 @@ class Feq_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('feq_h', machInst)
@@ -11704,6 +15744,14 @@ class Fleq_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fleq_h', machInst)
@@ -11741,6 +15789,14 @@ class Fltq_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCmpOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fltq_h', machInst)
@@ -11778,6 +15834,14 @@ class Fmvp_d_x(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmvp_d_x', machInst)
@@ -11810,6 +15874,14 @@ class Fcvt_w_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_s', machInst)
@@ -11852,6 +15924,14 @@ class Fcvt_wu_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_s', machInst)
@@ -11890,6 +15970,14 @@ class Fcvt_l_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_s', machInst)
@@ -11928,6 +16016,14 @@ class Fcvt_lu_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_s', machInst)
@@ -11966,6 +16062,14 @@ class Fcvt_w_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_d', machInst)
@@ -12004,6 +16108,14 @@ class Fcvt_wu_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_d', machInst)
@@ -12042,6 +16154,14 @@ class Fcvt_l_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RD', 'FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_d', machInst)
@@ -12082,6 +16202,14 @@ class Fcvt_lu_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_d', machInst)
@@ -12120,6 +16248,14 @@ class Fcvtmod_w_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvtmod_w_d', machInst)
@@ -12158,6 +16294,14 @@ class Fcvt_w_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_h', machInst)
@@ -12196,6 +16340,14 @@ class Fcvt_wu_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_h', machInst)
@@ -12234,6 +16386,14 @@ class Fcvt_l_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_h', machInst)
@@ -12272,6 +16432,14 @@ class Fcvt_lu_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_h', machInst)
@@ -12310,6 +16478,14 @@ class Fcvt_s_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_w', machInst)
@@ -12340,6 +16516,14 @@ class Fcvt_s_wu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_wu', machInst)
@@ -12370,6 +16554,14 @@ class Fcvt_s_l(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_l', machInst)
@@ -12400,6 +16592,14 @@ class Fcvt_s_lu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_lu', machInst)
@@ -12430,6 +16630,14 @@ class Fcvt_d_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_w', machInst)
@@ -12460,6 +16668,14 @@ class Fcvt_d_wu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_wu', machInst)
@@ -12490,6 +16706,14 @@ class Fcvt_d_l(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_l', machInst)
@@ -12520,6 +16744,14 @@ class Fcvt_d_lu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_lu', machInst)
@@ -12550,6 +16782,14 @@ class Fcvt_h_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_w', machInst)
@@ -12580,6 +16820,14 @@ class Fcvt_h_wu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_wu', machInst)
@@ -12610,6 +16858,14 @@ class Fcvt_h_l(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_l', machInst)
@@ -12640,6 +16896,14 @@ class Fcvt_h_lu(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_lu', machInst)
@@ -12670,6 +16934,14 @@ class Fmv_x_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fmv_x_w', machInst)
@@ -12703,6 +16975,14 @@ class Fclass_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fclass_s', machInst)
@@ -12760,6 +17040,14 @@ class Fmv_x_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fmv_x_d', machInst)
@@ -12790,6 +17078,14 @@ class Fmvh_x_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fmvh_x_d', machInst)
@@ -12820,6 +17116,14 @@ class Fclass_d(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fclass_d', machInst)
@@ -12877,6 +17181,14 @@ class Fmv_x_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fmv_x_h', machInst)
@@ -12910,6 +17222,14 @@ class Fclass_h(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatMiscOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['FS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('fclass_h', machInst)
@@ -12967,6 +17287,14 @@ class Fmv_w_x(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmv_w_x', machInst)
@@ -12996,6 +17324,14 @@ class Fmv_w_x(Instruction):
 class Fli_s(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fli_s', machInst)
@@ -13058,6 +17394,14 @@ class Fmv_d_x(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmv_d_x', machInst)
@@ -13087,6 +17431,14 @@ class Fmv_d_x(Instruction):
 class Fli_d(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fli_d', machInst)
@@ -13149,6 +17501,14 @@ class Fmv_h_x(Instruction):
     # Instruction flags
     IsFloating = True
     IsInteger = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fmv_h_x', machInst)
@@ -13178,6 +17538,14 @@ class Fmv_h_x(Instruction):
 class Fli_h(Instruction):
     # Instruction flags
     IsFloating = True
+    # Operation class
+    opClass = 'FloatCvtOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['FD']
 
     def __init__(self, machInst):
         super().__init__('fli_h', machInst)
@@ -13239,6 +17607,14 @@ class Fli_h(Instruction):
 class Vadd_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadd_vv', machInst)
@@ -13264,6 +17640,14 @@ class Vadd_vv(Instruction):
 class Vandn_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vandn_vv', machInst)
@@ -13290,6 +17674,14 @@ class Vandn_vv(Instruction):
 class Vsub_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsub_vv', machInst)
@@ -13316,6 +17708,14 @@ class Vsub_vv(Instruction):
 class Vminu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vminu_vv', machInst)
@@ -13341,6 +17741,14 @@ class Vminu_vv(Instruction):
 class Vmin_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmin_vv', machInst)
@@ -13370,6 +17778,14 @@ class Vmin_vv(Instruction):
 class Vmaxu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmaxu_vv', machInst)
@@ -13395,6 +17811,14 @@ class Vmaxu_vv(Instruction):
 class Vmax_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmax_vv', machInst)
@@ -13424,6 +17848,14 @@ class Vmax_vv(Instruction):
 class Vand_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vand_vv', machInst)
@@ -13449,6 +17881,14 @@ class Vand_vv(Instruction):
 class Vor_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vor_vv', machInst)
@@ -13474,6 +17914,14 @@ class Vor_vv(Instruction):
 class Vxor_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vxor_vv', machInst)
@@ -13499,6 +17947,14 @@ class Vxor_vv(Instruction):
 class Vrgather_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrgather_vv', machInst)
@@ -13527,6 +17983,14 @@ class Vrgather_vv(Instruction):
 class Vrgatherei16_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrgatherei16_vv', machInst)
@@ -13555,6 +18019,14 @@ class Vrgatherei16_vv(Instruction):
 class Vadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadc_vvm', machInst)
@@ -13583,6 +18055,14 @@ class Vadc_vvm(Instruction):
 class Vsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsbc_vvm', machInst)
@@ -13610,6 +18090,14 @@ class Vsbc_vvm(Instruction):
 class Vror_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vror_vv', machInst)
@@ -13637,6 +18125,14 @@ class Vror_vv(Instruction):
 class Vrol_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrol_vv', machInst)
@@ -13664,6 +18160,14 @@ class Vrol_vv(Instruction):
 class Vmerge_vvm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmerge_vvm', machInst)
@@ -13690,6 +18194,14 @@ class Vmerge_vvm(Instruction):
 class Vmv_v_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv_v_v', machInst)
@@ -13712,6 +18224,14 @@ class Vmv_v_v(Instruction):
 class Vsaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsaddu_vv', machInst)
@@ -13740,6 +18260,14 @@ class Vsaddu_vv(Instruction):
 class Vsadd_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsadd_vv', machInst)
@@ -13775,6 +18303,14 @@ class Vsadd_vv(Instruction):
 class Vssubu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssubu_vv', machInst)
@@ -13802,6 +18338,14 @@ class Vssubu_vv(Instruction):
 class Vssub_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssub_vv', machInst)
@@ -13837,6 +18381,14 @@ class Vssub_vv(Instruction):
 class Vsmul_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsmul_vv', machInst)
@@ -13873,6 +18425,14 @@ class Vsmul_vv(Instruction):
 class Vsll_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsll_vv', machInst)
@@ -13900,6 +18460,14 @@ class Vsll_vv(Instruction):
 class Vsrl_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsrl_vv', machInst)
@@ -13926,6 +18494,14 @@ class Vsrl_vv(Instruction):
 class Vsra_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsra_vv', machInst)
@@ -13955,6 +18531,14 @@ class Vsra_vv(Instruction):
 class Vssrl_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssrl_vv', machInst)
@@ -13983,6 +18567,14 @@ class Vssrl_vv(Instruction):
 class Vssra_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssra_vv', machInst)
@@ -14013,6 +18605,14 @@ class Vssra_vv(Instruction):
 class Vwredsumu_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwredsumu_vs', machInst)
@@ -14038,6 +18638,14 @@ class Vwredsumu_vs(Instruction):
 class Vwredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwredsum_vs', machInst)
@@ -14064,6 +18672,14 @@ class Vwredsum_vs(Instruction):
 class Vmadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vvm', machInst)
@@ -14091,6 +18707,14 @@ class Vmadc_vvm(Instruction):
 class Vmadc_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vv', machInst)
@@ -14117,6 +18741,14 @@ class Vmadc_vv(Instruction):
 class Vmsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsbc_vvm', machInst)
@@ -14143,6 +18775,14 @@ class Vmsbc_vvm(Instruction):
 class Vmsbc_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsbc_vv', machInst)
@@ -14168,6 +18808,14 @@ class Vmsbc_vv(Instruction):
 class Vmseq_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmseq_vv', machInst)
@@ -14193,6 +18841,14 @@ class Vmseq_vv(Instruction):
 class Vmsne_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsne_vv', machInst)
@@ -14218,6 +18874,14 @@ class Vmsne_vv(Instruction):
 class Vmsltu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsltu_vv', machInst)
@@ -14243,6 +18907,14 @@ class Vmsltu_vv(Instruction):
 class Vmslt_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmslt_vv', machInst)
@@ -14271,6 +18943,14 @@ class Vmslt_vv(Instruction):
 class Vmsleu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsleu_vv', machInst)
@@ -14296,6 +18976,14 @@ class Vmsleu_vv(Instruction):
 class Vmsle_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsle_vv', machInst)
@@ -14324,6 +19012,14 @@ class Vmsle_vv(Instruction):
 class Vnsrl_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsrl_wv', machInst)
@@ -14351,6 +19047,14 @@ class Vnsrl_wv(Instruction):
 class Vnsra_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsra_wv', machInst)
@@ -14382,6 +19086,14 @@ class Vnsra_wv(Instruction):
 class Vnclipu_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclipu_wv', machInst)
@@ -14413,6 +19125,14 @@ class Vnclipu_wv(Instruction):
 class Vnclip_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclip_wv', machInst)
@@ -14452,6 +19172,14 @@ class Vnclip_wv(Instruction):
 class Vwsll_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsll_vv', machInst)
@@ -14480,6 +19208,14 @@ class Vfadd_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfadd_vv', machInst)
@@ -14508,6 +19244,14 @@ class Vfsub_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsub_vv', machInst)
@@ -14536,6 +19280,14 @@ class Vfmin_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmin_vv', machInst)
@@ -14564,6 +19316,14 @@ class Vfmax_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmax_vv', machInst)
@@ -14592,6 +19352,14 @@ class Vfsgnj_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnj_vv', machInst)
@@ -14620,6 +19388,14 @@ class Vfsgnjn_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnjn_vv', machInst)
@@ -14648,6 +19424,14 @@ class Vfsgnjx_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnjx_vv', machInst)
@@ -14677,6 +19461,14 @@ class Vfredusum_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfredusum_vs', machInst)
@@ -14704,6 +19496,14 @@ class Vfredosum_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfredosum_vs', machInst)
@@ -14731,6 +19531,14 @@ class Vfredmin_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfredmin_vs', machInst)
@@ -14759,6 +19567,14 @@ class Vfredmax_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfredmax_vs', machInst)
@@ -14787,6 +19603,14 @@ class Vfmv_f_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmv_f_s', machInst)
@@ -14808,6 +19632,14 @@ class Vfcvt_xu_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_xu_f_v', machInst)
@@ -14836,6 +19668,14 @@ class Vfcvt_x_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_x_f_v', machInst)
@@ -14864,6 +19704,14 @@ class Vfcvt_f_xu_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_f_xu_v', machInst)
@@ -14889,6 +19737,14 @@ class Vfcvt_f_x_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_f_x_v', machInst)
@@ -14916,6 +19772,14 @@ class Vfcvt_rtz_xu_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_rtz_xu_f_v', machInst)
@@ -14944,6 +19808,14 @@ class Vfcvt_rtz_x_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfcvt_rtz_x_f_v', machInst)
@@ -14972,6 +19844,14 @@ class Vfwcvt_xu_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_xu_f_v', machInst)
@@ -15001,6 +19881,14 @@ class Vfwcvt_x_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_x_f_v', machInst)
@@ -15030,6 +19918,14 @@ class Vfwcvt_f_xu_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_xu_v', machInst)
@@ -15056,6 +19952,14 @@ class Vfwcvt_f_x_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_x_v', machInst)
@@ -15084,6 +19988,14 @@ class Vfwcvt_f_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_f_f_v', machInst)
@@ -15110,6 +20022,14 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_rtz_xu_f_v', machInst)
@@ -15139,6 +20059,14 @@ class Vfwcvt_rtz_x_f_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwcvt_rtz_x_f_v', machInst)
@@ -15168,6 +20096,14 @@ class Vfncvt_xu_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_xu_f_w', machInst)
@@ -15197,6 +20133,14 @@ class Vfncvt_x_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_x_f_w', machInst)
@@ -15226,6 +20170,14 @@ class Vfncvt_f_xu_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_f_xu_w', machInst)
@@ -15252,6 +20204,14 @@ class Vfncvt_f_x_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_f_x_w', machInst)
@@ -15280,6 +20240,14 @@ class Vfncvt_f_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_f_f_w', machInst)
@@ -15306,6 +20274,14 @@ class Vfncvt_rod_f_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_rod_f_f_w', machInst)
@@ -15332,6 +20308,14 @@ class Vfncvt_rtz_xu_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_rtz_xu_f_w', machInst)
@@ -15361,6 +20345,14 @@ class Vfncvt_rtz_x_f_w(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfncvt_rtz_x_f_w', machInst)
@@ -15390,6 +20382,14 @@ class Vfsqrt_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsqrt_v', machInst)
@@ -15416,6 +20416,14 @@ class Vfrsqrt7_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfrsqrt7_v', machInst)
@@ -15442,6 +20450,14 @@ class Vfrec7_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfrec7_v', machInst)
@@ -15467,6 +20483,14 @@ class Vfclass_v(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfclass_v', machInst)
@@ -15504,6 +20528,14 @@ class Vmfeq_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfeq_vv', machInst)
@@ -15532,6 +20564,14 @@ class Vmfle_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfle_vv', machInst)
@@ -15560,6 +20600,14 @@ class Vmflt_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmflt_vv', machInst)
@@ -15588,6 +20636,14 @@ class Vmfne_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfne_vv', machInst)
@@ -15616,6 +20672,14 @@ class Vfdiv_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfdiv_vv', machInst)
@@ -15644,6 +20708,14 @@ class Vfmul_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmul_vv', machInst)
@@ -15672,6 +20744,14 @@ class Vfmadd_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmadd_vv', machInst)
@@ -15703,6 +20783,14 @@ class Vfnmadd_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmadd_vv', machInst)
@@ -15734,6 +20822,14 @@ class Vfmsub_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmsub_vv', machInst)
@@ -15765,6 +20861,14 @@ class Vfnmsub_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmsub_vv', machInst)
@@ -15796,6 +20900,14 @@ class Vfmacc_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmacc_vv', machInst)
@@ -15827,6 +20939,14 @@ class Vfnmacc_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmacc_vv', machInst)
@@ -15858,6 +20978,14 @@ class Vfmsac_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmsac_vv', machInst)
@@ -15889,6 +21017,14 @@ class Vfnmsac_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmsac_vv', machInst)
@@ -15920,6 +21056,14 @@ class Vfwredusum_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwredusum_vs', machInst)
@@ -15948,6 +21092,14 @@ class Vfwredosum_vs(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwredosum_vs', machInst)
@@ -15976,6 +21128,14 @@ class Vfwadd_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwadd_vv', machInst)
@@ -16005,6 +21165,14 @@ class Vfwsub_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwsub_vv', machInst)
@@ -16034,6 +21202,14 @@ class Vfwadd_wv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwadd_wv', machInst)
@@ -16063,6 +21239,14 @@ class Vfwsub_wv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwsub_wv', machInst)
@@ -16092,6 +21276,14 @@ class Vfwmul_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmul_vv', machInst)
@@ -16121,6 +21313,14 @@ class Vfwmacc_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmacc_vv', machInst)
@@ -16152,6 +21352,14 @@ class Vfwnmacc_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwnmacc_vv', machInst)
@@ -16183,6 +21391,14 @@ class Vfwmsac_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmsac_vv', machInst)
@@ -16214,6 +21430,14 @@ class Vfwnmsac_vv(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwnmsac_vv', machInst)
@@ -16244,6 +21468,14 @@ class Vfwnmsac_vv(Instruction):
 class Vredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredsum_vs', machInst)
@@ -16270,6 +21502,14 @@ class Vredsum_vs(Instruction):
 class Vredand_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredand_vs', machInst)
@@ -16295,6 +21535,14 @@ class Vredand_vs(Instruction):
 class Vredor_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredor_vs', machInst)
@@ -16320,6 +21568,14 @@ class Vredor_vs(Instruction):
 class Vredxor_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredxor_vs', machInst)
@@ -16345,6 +21601,14 @@ class Vredxor_vs(Instruction):
 class Vredminu_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredminu_vs', machInst)
@@ -16371,6 +21635,14 @@ class Vredminu_vs(Instruction):
 class Vredmin_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredmin_vs', machInst)
@@ -16400,6 +21672,14 @@ class Vredmin_vs(Instruction):
 class Vredmaxu_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredmaxu_vs', machInst)
@@ -16426,6 +21706,14 @@ class Vredmaxu_vs(Instruction):
 class Vredmax_vs(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vredmax_vs', machInst)
@@ -16455,6 +21743,14 @@ class Vredmax_vs(Instruction):
 class Vaaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vaaddu_vv', machInst)
@@ -16481,6 +21777,14 @@ class Vaaddu_vv(Instruction):
 class Vaadd_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vaadd_vv', machInst)
@@ -16510,6 +21814,14 @@ class Vaadd_vv(Instruction):
 class Vasubu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vasubu_vv', machInst)
@@ -16536,6 +21848,14 @@ class Vasubu_vv(Instruction):
 class Vasub_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vasub_vv', machInst)
@@ -16565,6 +21885,14 @@ class Vasub_vv(Instruction):
 class Vclmul_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vclmul_vv', machInst)
@@ -16594,6 +21922,14 @@ class Vclmul_vv(Instruction):
 class Vclmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vclmulh_vv', machInst)
@@ -16624,6 +21960,14 @@ class Vmv_x_s(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv_x_s', machInst)
@@ -16644,6 +21988,14 @@ class Vmv_x_s(Instruction):
 class Vcpop_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vcpop_m', machInst)
@@ -16671,6 +22023,14 @@ class Vcpop_m(Instruction):
 class Vfirst_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfirst_m', machInst)
@@ -16700,6 +22060,14 @@ class Vfirst_m(Instruction):
 class Vzext_vf8(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vzext_vf8', machInst)
@@ -16724,6 +22092,14 @@ class Vzext_vf8(Instruction):
 class Vsext_vf8(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsext_vf8', machInst)
@@ -16751,6 +22127,14 @@ class Vsext_vf8(Instruction):
 class Vzext_vf4(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vzext_vf4', machInst)
@@ -16775,6 +22159,14 @@ class Vzext_vf4(Instruction):
 class Vsext_vf4(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsext_vf4', machInst)
@@ -16802,6 +22194,14 @@ class Vsext_vf4(Instruction):
 class Vzext_vf2(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vzext_vf2', machInst)
@@ -16826,6 +22226,14 @@ class Vzext_vf2(Instruction):
 class Vsext_vf2(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsext_vf2', machInst)
@@ -16853,6 +22261,14 @@ class Vsext_vf2(Instruction):
 class Vmsbf_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsbf_m', machInst)
@@ -16881,6 +22297,14 @@ class Vmsbf_m(Instruction):
 class Vmsof_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsof_m', machInst)
@@ -16908,6 +22332,14 @@ class Vmsof_m(Instruction):
 class Vmsif_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsif_m', machInst)
@@ -16937,6 +22369,14 @@ class Vmsif_m(Instruction):
 class Viota_m(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('viota_m', machInst)
@@ -16964,6 +22404,14 @@ class Viota_m(Instruction):
 class Vid_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vid_v', machInst)
@@ -16984,6 +22432,14 @@ class Vid_v(Instruction):
 class Vcompress_vm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vcompress_vm', machInst)
@@ -17014,6 +22470,14 @@ class Vcompress_vm(Instruction):
 class Vmandn_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmandn_mm', machInst)
@@ -17037,6 +22501,14 @@ class Vmandn_mm(Instruction):
 class Vmand_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmand_mm', machInst)
@@ -17060,6 +22532,14 @@ class Vmand_mm(Instruction):
 class Vmor_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmor_mm', machInst)
@@ -17083,6 +22563,14 @@ class Vmor_mm(Instruction):
 class Vmxor_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmxor_mm', machInst)
@@ -17106,6 +22594,14 @@ class Vmxor_mm(Instruction):
 class Vmorn_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmorn_mm', machInst)
@@ -17129,6 +22625,14 @@ class Vmorn_mm(Instruction):
 class Vmnand_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmnand_mm', machInst)
@@ -17152,6 +22656,14 @@ class Vmnand_mm(Instruction):
 class Vmnor_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmnor_mm', machInst)
@@ -17175,6 +22687,14 @@ class Vmnor_mm(Instruction):
 class Vmxnor_mm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmxnor_mm', machInst)
@@ -17198,6 +22718,14 @@ class Vmxnor_mm(Instruction):
 class Vdivu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vdivu_vv', machInst)
@@ -17227,6 +22755,14 @@ class Vdivu_vv(Instruction):
 class Vdiv_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vdiv_vv', machInst)
@@ -17261,6 +22797,14 @@ class Vdiv_vv(Instruction):
 class Vremu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vremu_vv', machInst)
@@ -17289,6 +22833,14 @@ class Vremu_vv(Instruction):
 class Vrem_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrem_vv', machInst)
@@ -17323,6 +22875,14 @@ class Vrem_vv(Instruction):
 class Vmulhu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulhu_vv', machInst)
@@ -17349,6 +22909,14 @@ class Vmulhu_vv(Instruction):
 class Vmul_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmul_vv', machInst)
@@ -17375,6 +22943,14 @@ class Vmul_vv(Instruction):
 class Vmulhsu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulhsu_vv', machInst)
@@ -17403,6 +22979,14 @@ class Vmulhsu_vv(Instruction):
 class Vmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulh_vv', machInst)
@@ -17432,6 +23016,14 @@ class Vmulh_vv(Instruction):
 class Vmadd_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadd_vv', machInst)
@@ -17460,6 +23052,14 @@ class Vmadd_vv(Instruction):
 class Vnmsub_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnmsub_vv', machInst)
@@ -17488,6 +23088,14 @@ class Vnmsub_vv(Instruction):
 class Vmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmacc_vv', machInst)
@@ -17516,6 +23124,14 @@ class Vmacc_vv(Instruction):
 class Vnmsac_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnmsac_vv', machInst)
@@ -17544,6 +23160,14 @@ class Vnmsac_vv(Instruction):
 class Vwaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwaddu_vv', machInst)
@@ -17570,6 +23194,14 @@ class Vwaddu_vv(Instruction):
 class Vwadd_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwadd_vv', machInst)
@@ -17601,6 +23233,14 @@ class Vwadd_vv(Instruction):
 class Vwsubu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsubu_vv', machInst)
@@ -17627,6 +23267,14 @@ class Vwsubu_vv(Instruction):
 class Vwsub_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsub_vv', machInst)
@@ -17658,6 +23306,14 @@ class Vwsub_vv(Instruction):
 class Vwaddu_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwaddu_wv', machInst)
@@ -17684,6 +23340,14 @@ class Vwaddu_wv(Instruction):
 class Vwadd_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwadd_wv', machInst)
@@ -17716,6 +23380,14 @@ class Vwadd_wv(Instruction):
 class Vwsubu_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsubu_wv', machInst)
@@ -17742,6 +23414,14 @@ class Vwsubu_wv(Instruction):
 class Vwsub_wv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsub_wv', machInst)
@@ -17774,6 +23454,14 @@ class Vwsub_wv(Instruction):
 class Vwmulu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmulu_vv', machInst)
@@ -17800,6 +23488,14 @@ class Vwmulu_vv(Instruction):
 class Vwmulsu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmulsu_vv', machInst)
@@ -17829,6 +23525,14 @@ class Vwmulsu_vv(Instruction):
 class Vwmul_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmul_vv', machInst)
@@ -17860,6 +23564,14 @@ class Vwmul_vv(Instruction):
 class Vwmaccu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmaccu_vv', machInst)
@@ -17888,6 +23600,14 @@ class Vwmaccu_vv(Instruction):
 class Vwmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmacc_vv', machInst)
@@ -17924,6 +23644,14 @@ class Vwmacc_vv(Instruction):
 class Vwmaccsu_vv(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmaccsu_vv', machInst)
@@ -17958,6 +23686,14 @@ class Vwmaccsu_vv(Instruction):
 class Vadd_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadd_vi', machInst)
@@ -17987,6 +23723,14 @@ class Vadd_vi(Instruction):
 class Vrsub_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrsub_vi', machInst)
@@ -18015,6 +23759,14 @@ class Vrsub_vi(Instruction):
 class Vand_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vand_vi', machInst)
@@ -18043,6 +23795,14 @@ class Vand_vi(Instruction):
 class Vor_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vor_vi', machInst)
@@ -18071,6 +23831,14 @@ class Vor_vi(Instruction):
 class Vxor_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vxor_vi', machInst)
@@ -18099,6 +23867,14 @@ class Vxor_vi(Instruction):
 class Vslideup_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslideup_vi', machInst)
@@ -18126,6 +23902,14 @@ class Vslideup_vi(Instruction):
 class Vslidedown_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslidedown_vi', machInst)
@@ -18153,6 +23937,14 @@ class Vslidedown_vi(Instruction):
 class Vrgather_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrgather_vi', machInst)
@@ -18181,6 +23973,14 @@ class Vrgather_vi(Instruction):
 class Vadc_vim(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadc_vim', machInst)
@@ -18208,6 +24008,14 @@ class Vadc_vim(Instruction):
 class Vror_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vror_vi', machInst)
@@ -18236,6 +24044,14 @@ class Vror_vi(Instruction):
 class Vmerge_vim(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmerge_vim', machInst)
@@ -18265,6 +24081,14 @@ class Vmerge_vim(Instruction):
 class Vmv_v_i(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv_v_i', machInst)
@@ -18290,6 +24114,14 @@ class Vmv_v_i(Instruction):
 class Vsaddu_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsaddu_vi', machInst)
@@ -18320,6 +24152,14 @@ class Vsaddu_vi(Instruction):
 class Vsadd_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsadd_vi', machInst)
@@ -18355,6 +24195,14 @@ class Vsadd_vi(Instruction):
 class Vsll_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsll_vi', machInst)
@@ -18383,6 +24231,14 @@ class Vsll_vi(Instruction):
 class Vsrl_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsrl_vi', machInst)
@@ -18410,6 +24266,14 @@ class Vsrl_vi(Instruction):
 class Vssrl_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssrl_vi', machInst)
@@ -18438,6 +24302,14 @@ class Vssrl_vi(Instruction):
 class Vsra_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsra_vi', machInst)
@@ -18468,6 +24340,14 @@ class Vsra_vi(Instruction):
 class Vssra_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssra_vi', machInst)
@@ -18498,6 +24378,14 @@ class Vssra_vi(Instruction):
 class Vmv1r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv1r_v', machInst)
@@ -18519,6 +24407,14 @@ class Vmv1r_v(Instruction):
 class Vmv2r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv2r_v', machInst)
@@ -18540,6 +24436,14 @@ class Vmv2r_v(Instruction):
 class Vmv4r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv4r_v', machInst)
@@ -18561,6 +24465,14 @@ class Vmv4r_v(Instruction):
 class Vmv8r_v(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv8r_v', machInst)
@@ -18582,6 +24494,14 @@ class Vmv8r_v(Instruction):
 class Vmadc_vim(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vim', machInst)
@@ -18608,6 +24528,14 @@ class Vmadc_vim(Instruction):
 class Vmadc_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vi', machInst)
@@ -18633,6 +24561,14 @@ class Vmadc_vi(Instruction):
 class Vmseq_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmseq_vi', machInst)
@@ -18659,6 +24595,14 @@ class Vmseq_vi(Instruction):
 class Vmsne_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsne_vi', machInst)
@@ -18685,6 +24629,14 @@ class Vmsne_vi(Instruction):
 class Vmsleu_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsleu_vi', machInst)
@@ -18712,6 +24664,14 @@ class Vmsleu_vi(Instruction):
 class Vmsle_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsle_vi', machInst)
@@ -18740,6 +24700,14 @@ class Vmsle_vi(Instruction):
 class Vmsgtu_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsgtu_vi', machInst)
@@ -18767,6 +24735,14 @@ class Vmsgtu_vi(Instruction):
 class Vmsgt_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsgt_vi', machInst)
@@ -18795,6 +24771,14 @@ class Vmsgt_vi(Instruction):
 class Vnsrl_wi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsrl_wi', machInst)
@@ -18820,6 +24804,14 @@ class Vnsrl_wi(Instruction):
 class Vnsra_wi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsra_wi', machInst)
@@ -18848,6 +24840,14 @@ class Vnsra_wi(Instruction):
 class Vnclipu_wi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclipu_wi', machInst)
@@ -18876,6 +24876,14 @@ class Vnclipu_wi(Instruction):
 class Vnclip_wi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclip_wi', machInst)
@@ -18911,6 +24919,14 @@ class Vnclip_wi(Instruction):
 class Vwsll_vi(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsll_vi', machInst)
@@ -18936,6 +24952,14 @@ class Vwsll_vi(Instruction):
 class Vadd_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadd_vx', machInst)
@@ -18962,6 +24986,14 @@ class Vadd_vx(Instruction):
 class Vandn_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vandn_vx', machInst)
@@ -18988,6 +25020,14 @@ class Vandn_vx(Instruction):
 class Vsub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsub_vx', machInst)
@@ -19014,6 +25054,14 @@ class Vsub_vx(Instruction):
 class Vrsub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrsub_vx', machInst)
@@ -19041,6 +25089,14 @@ class Vminu_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vminu_vx', machInst)
@@ -19056,6 +25112,14 @@ class Vmin_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vmin_vx', machInst)
@@ -19071,6 +25135,14 @@ class Vmaxu_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vmaxu_vx', machInst)
@@ -19086,6 +25158,14 @@ class Vmax_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vmax_vx', machInst)
@@ -19101,6 +25181,14 @@ class Vand_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vand_vx', machInst)
@@ -19116,6 +25204,14 @@ class Vor_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vor_vx', machInst)
@@ -19131,6 +25227,14 @@ class Vxor_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vxor_vx', machInst)
@@ -19145,6 +25249,14 @@ class Vxor_vx(Instruction):
 class Vslideup_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslideup_vx', machInst)
@@ -19173,6 +25285,14 @@ class Vslideup_vx(Instruction):
 class Vslidedown_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslidedown_vx', machInst)
@@ -19201,6 +25321,14 @@ class Vslidedown_vx(Instruction):
 class Vrgather_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrgather_vx', machInst)
@@ -19230,6 +25358,14 @@ class Vrgather_vx(Instruction):
 class Vadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vadc_vxm', machInst)
@@ -19257,6 +25393,14 @@ class Vadc_vxm(Instruction):
 class Vsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsbc_vxm', machInst)
@@ -19284,6 +25428,14 @@ class Vsbc_vxm(Instruction):
 class Vror_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vror_vx', machInst)
@@ -19311,6 +25463,14 @@ class Vror_vx(Instruction):
 class Vrol_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrol_vx', machInst)
@@ -19338,6 +25498,14 @@ class Vrol_vx(Instruction):
 class Vmerge_vxm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmerge_vxm', machInst)
@@ -19365,6 +25533,14 @@ class Vmerge_vxm(Instruction):
 class Vmv_v_x(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv_v_x', machInst)
@@ -19389,6 +25565,14 @@ class Vsaddu_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vsaddu_vx', machInst)
@@ -19405,6 +25589,14 @@ class Vsadd_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vsadd_vx', machInst)
@@ -19421,6 +25613,14 @@ class Vssubu_vx(Instruction):
     # Instruction flags
     IsInteger = True
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'VS2']
+    destRegSpecs = ['VD']
 
     def __init__(self, machInst):
         super().__init__('vssubu_vx', machInst)
@@ -19436,6 +25636,14 @@ class Vssubu_vx(Instruction):
 class Vssub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssub_vx', machInst)
@@ -19471,6 +25679,14 @@ class Vssub_vx(Instruction):
 class Vsmul_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsmul_vx', machInst)
@@ -19507,6 +25723,14 @@ class Vsmul_vx(Instruction):
 class Vsll_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsll_vx', machInst)
@@ -19534,6 +25758,14 @@ class Vsll_vx(Instruction):
 class Vsrl_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsrl_vx', machInst)
@@ -19560,6 +25792,14 @@ class Vsrl_vx(Instruction):
 class Vsra_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsra_vx', machInst)
@@ -19589,6 +25829,14 @@ class Vsra_vx(Instruction):
 class Vssrl_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssrl_vx', machInst)
@@ -19616,6 +25864,14 @@ class Vssrl_vx(Instruction):
 class Vssra_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vssra_vx', machInst)
@@ -19645,6 +25901,14 @@ class Vssra_vx(Instruction):
 class Vnsrl_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsrl_wx', machInst)
@@ -19671,6 +25935,14 @@ class Vnsrl_wx(Instruction):
 class Vnsra_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnsra_wx', machInst)
@@ -19700,6 +25972,14 @@ class Vnsra_wx(Instruction):
 class Vnclipu_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclipu_wx', machInst)
@@ -19729,6 +26009,14 @@ class Vnclipu_wx(Instruction):
 class Vnclip_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnclip_wx', machInst)
@@ -19765,6 +26053,14 @@ class Vnclip_wx(Instruction):
 class Vmadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vxm', machInst)
@@ -19792,6 +26088,14 @@ class Vmadc_vxm(Instruction):
 class Vmadc_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadc_vx', machInst)
@@ -19818,6 +26122,14 @@ class Vmadc_vx(Instruction):
 class Vmsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsbc_vxm', machInst)
@@ -19844,6 +26156,14 @@ class Vmsbc_vxm(Instruction):
 class Vmsbc_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsbc_vx', machInst)
@@ -19869,6 +26189,14 @@ class Vmsbc_vx(Instruction):
 class Vmseq_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmseq_vx', machInst)
@@ -19894,6 +26222,14 @@ class Vmseq_vx(Instruction):
 class Vmsne_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsne_vx', machInst)
@@ -19919,6 +26255,14 @@ class Vmsne_vx(Instruction):
 class Vmsltu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsltu_vx', machInst)
@@ -19944,6 +26288,14 @@ class Vmsltu_vx(Instruction):
 class Vmslt_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmslt_vx', machInst)
@@ -19972,6 +26324,14 @@ class Vmslt_vx(Instruction):
 class Vmsleu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsleu_vx', machInst)
@@ -19997,6 +26357,14 @@ class Vmsleu_vx(Instruction):
 class Vmsle_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsle_vx', machInst)
@@ -20025,6 +26393,14 @@ class Vmsle_vx(Instruction):
 class Vmsgtu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsgtu_vx', machInst)
@@ -20050,6 +26426,14 @@ class Vmsgtu_vx(Instruction):
 class Vmsgt_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmsgt_vx', machInst)
@@ -20078,6 +26462,14 @@ class Vmsgt_vx(Instruction):
 class Vwsll_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsll_vx', machInst)
@@ -20105,6 +26497,14 @@ class Vfadd_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfadd_vf', machInst)
@@ -20133,6 +26533,14 @@ class Vfsub_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsub_vf', machInst)
@@ -20161,6 +26569,14 @@ class Vfmin_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmin_vf', machInst)
@@ -20189,6 +26605,14 @@ class Vfmax_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmax_vf', machInst)
@@ -20217,6 +26641,14 @@ class Vfsgnj_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnj_vf', machInst)
@@ -20245,6 +26677,14 @@ class Vfsgnjn_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnjn_vf', machInst)
@@ -20273,6 +26713,14 @@ class Vfsgnjx_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfsgnjx_vf', machInst)
@@ -20302,6 +26750,14 @@ class Vfslide1up_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfslide1up_vf', machInst)
@@ -20332,6 +26788,14 @@ class Vfslide1down_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfslide1down_vf', machInst)
@@ -20362,6 +26826,14 @@ class Vfmv_s_f(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmv_s_f', machInst)
@@ -20387,6 +26859,14 @@ class Vfmerge_vfm(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmerge_vfm', machInst)
@@ -20418,6 +26898,14 @@ class Vfmv_v_f(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmv_v_f', machInst)
@@ -20443,6 +26931,14 @@ class Vmfeq_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfeq_vf', machInst)
@@ -20471,6 +26967,14 @@ class Vmfle_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfle_vf', machInst)
@@ -20499,6 +27003,14 @@ class Vmflt_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmflt_vf', machInst)
@@ -20527,6 +27039,14 @@ class Vmfne_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfne_vf', machInst)
@@ -20555,6 +27075,14 @@ class Vmfgt_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfgt_vf', machInst)
@@ -20583,6 +27111,14 @@ class Vmfge_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmfge_vf', machInst)
@@ -20611,6 +27147,14 @@ class Vfdiv_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfdiv_vf', machInst)
@@ -20639,6 +27183,14 @@ class Vfrdiv_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfrdiv_vf', machInst)
@@ -20667,6 +27219,14 @@ class Vfmul_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmul_vf', machInst)
@@ -20695,6 +27255,14 @@ class Vfrsub_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfrsub_vf', machInst)
@@ -20723,6 +27291,14 @@ class Vfmadd_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmadd_vf', machInst)
@@ -20756,6 +27332,14 @@ class Vfnmadd_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmadd_vf', machInst)
@@ -20789,6 +27373,14 @@ class Vfmsub_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmsub_vf', machInst)
@@ -20822,6 +27414,14 @@ class Vfnmsub_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmsub_vf', machInst)
@@ -20855,6 +27455,14 @@ class Vfmacc_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmacc_vf', machInst)
@@ -20888,6 +27496,14 @@ class Vfnmacc_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmacc_vf', machInst)
@@ -20921,6 +27537,14 @@ class Vfmsac_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfmsac_vf', machInst)
@@ -20954,6 +27578,14 @@ class Vfnmsac_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfnmsac_vf', machInst)
@@ -20987,6 +27619,14 @@ class Vfwadd_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwadd_vf', machInst)
@@ -21016,6 +27656,14 @@ class Vfwsub_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwsub_vf', machInst)
@@ -21045,6 +27693,14 @@ class Vfwadd_wf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwadd_wf', machInst)
@@ -21074,6 +27730,14 @@ class Vfwsub_wf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwsub_wf', machInst)
@@ -21103,6 +27767,14 @@ class Vfwmul_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmul_vf', machInst)
@@ -21132,6 +27804,14 @@ class Vfwmacc_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmacc_vf', machInst)
@@ -21163,6 +27843,14 @@ class Vfwnmacc_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwnmacc_vf', machInst)
@@ -21194,6 +27882,14 @@ class Vfwmsac_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwmsac_vf', machInst)
@@ -21225,6 +27921,14 @@ class Vfwnmsac_vf(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vfwnmsac_vf', machInst)
@@ -21255,6 +27959,14 @@ class Vfwnmsac_vf(Instruction):
 class Vaaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vaaddu_vx', machInst)
@@ -21281,6 +27993,14 @@ class Vaaddu_vx(Instruction):
 class Vaadd_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vaadd_vx', machInst)
@@ -21310,6 +28030,14 @@ class Vaadd_vx(Instruction):
 class Vclmul_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vclmul_vx', machInst)
@@ -21339,6 +28067,14 @@ class Vclmul_vx(Instruction):
 class Vclmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vclmulh_vx', machInst)
@@ -21368,6 +28104,14 @@ class Vclmulh_vx(Instruction):
 class Vslide1up_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslide1up_vx', machInst)
@@ -21396,6 +28140,14 @@ class Vslide1up_vx(Instruction):
 class Vslide1down_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vslide1down_vx', machInst)
@@ -21425,6 +28177,14 @@ class Vmv_s_x(Instruction):
     # Instruction flags
     IsFloating = True
     IsVector = True
+    # Operation class
+    opClass = 'FloatAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmv_s_x', machInst)
@@ -21448,6 +28208,14 @@ class Vmv_s_x(Instruction):
 class Vasubu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vasubu_vx', machInst)
@@ -21474,6 +28242,14 @@ class Vasubu_vx(Instruction):
 class Vasub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vasub_vx', machInst)
@@ -21503,6 +28279,14 @@ class Vasub_vx(Instruction):
 class Vdivu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vdivu_vx', machInst)
@@ -21532,6 +28316,14 @@ class Vdivu_vx(Instruction):
 class Vdiv_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vdiv_vx', machInst)
@@ -21566,6 +28358,14 @@ class Vdiv_vx(Instruction):
 class Vremu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vremu_vx', machInst)
@@ -21594,6 +28394,14 @@ class Vremu_vx(Instruction):
 class Vrem_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vrem_vx', machInst)
@@ -21628,6 +28436,14 @@ class Vrem_vx(Instruction):
 class Vmulhu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulhu_vx', machInst)
@@ -21654,6 +28470,14 @@ class Vmulhu_vx(Instruction):
 class Vmul_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmul_vx', machInst)
@@ -21680,6 +28504,14 @@ class Vmul_vx(Instruction):
 class Vmulhsu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulhsu_vx', machInst)
@@ -21708,6 +28540,14 @@ class Vmulhsu_vx(Instruction):
 class Vmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmulh_vx', machInst)
@@ -21737,6 +28577,14 @@ class Vmulh_vx(Instruction):
 class Vmadd_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmadd_vx', machInst)
@@ -21765,6 +28613,14 @@ class Vmadd_vx(Instruction):
 class Vnmsub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnmsub_vx', machInst)
@@ -21793,6 +28649,14 @@ class Vnmsub_vx(Instruction):
 class Vmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vmacc_vx', machInst)
@@ -21821,6 +28685,14 @@ class Vmacc_vx(Instruction):
 class Vnmsac_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vnmsac_vx', machInst)
@@ -21849,6 +28721,14 @@ class Vnmsac_vx(Instruction):
 class Vwaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwaddu_vx', machInst)
@@ -21875,6 +28755,14 @@ class Vwaddu_vx(Instruction):
 class Vwadd_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwadd_vx', machInst)
@@ -21906,6 +28794,14 @@ class Vwadd_vx(Instruction):
 class Vwsubu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsubu_vx', machInst)
@@ -21932,6 +28828,14 @@ class Vwsubu_vx(Instruction):
 class Vwsub_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsub_vx', machInst)
@@ -21963,6 +28867,14 @@ class Vwsub_vx(Instruction):
 class Vwaddu_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwaddu_wx', machInst)
@@ -21989,6 +28901,14 @@ class Vwaddu_wx(Instruction):
 class Vwadd_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwadd_wx', machInst)
@@ -22021,6 +28941,14 @@ class Vwadd_wx(Instruction):
 class Vwsubu_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsubu_wx', machInst)
@@ -22047,6 +28975,14 @@ class Vwsubu_wx(Instruction):
 class Vwsub_wx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwsub_wx', machInst)
@@ -22079,6 +29015,14 @@ class Vwsub_wx(Instruction):
 class Vwmulu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmulu_vx', machInst)
@@ -22105,6 +29049,14 @@ class Vwmulu_vx(Instruction):
 class Vwmulsu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmulsu_vx', machInst)
@@ -22134,6 +29086,14 @@ class Vwmulsu_vx(Instruction):
 class Vwmul_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmul_vx', machInst)
@@ -22165,6 +29125,14 @@ class Vwmul_vx(Instruction):
 class Vwmaccu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmaccu_vx', machInst)
@@ -22193,6 +29161,14 @@ class Vwmaccu_vx(Instruction):
 class Vwmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmacc_vx', machInst)
@@ -22229,6 +29205,14 @@ class Vwmacc_vx(Instruction):
 class Vwmaccus_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmaccus_vx', machInst)
@@ -22263,6 +29247,14 @@ class Vwmaccus_vx(Instruction):
 class Vwmaccsu_vx(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vwmaccsu_vx', machInst)
@@ -22297,6 +29289,14 @@ class Vwmaccsu_vx(Instruction):
 class Vsetvli(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsetvli', machInst)
@@ -22323,6 +29323,14 @@ class Vsetvli(Instruction):
 class Vsetvl(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsetvl', machInst)
@@ -22349,6 +29357,14 @@ class Vsetvl(Instruction):
 class Vsetivli(Instruction):
     # Instruction flags
     IsVector = True
+    # Operation class
+    opClass = 'SimdAddOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('vsetivli', machInst)
@@ -22379,6 +29395,14 @@ class Beq(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('beq', machInst)
@@ -22417,6 +29441,14 @@ class Bne(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('bne', machInst)
@@ -22455,6 +29487,14 @@ class Blt(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('blt', machInst)
@@ -22493,6 +29533,14 @@ class Bge(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('bge', machInst)
@@ -22531,6 +29579,14 @@ class Bltu(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('bltu', machInst)
@@ -22569,6 +29625,14 @@ class Bgeu(Instruction):
     IsControl = True
     IsDirectControl = True
     IsInteger = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('bgeu', machInst)
@@ -22607,6 +29671,14 @@ class Jalr(Instruction):
     IsInteger = True
     IsJump = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('jalr', machInst)
@@ -22645,6 +29717,14 @@ class Jal(Instruction):
     IsInteger = True
     IsJump = True
     IsUncondControl = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('jal', machInst)
@@ -22682,6 +29762,14 @@ class Ecall(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     IsSyscall = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('ecall', machInst)
@@ -22706,6 +29794,14 @@ class Ebreak(Instruction):
     IsControl = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('ebreak', machInst)
@@ -22731,6 +29827,14 @@ class Sret(Instruction):
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sret', machInst)
@@ -22755,6 +29859,14 @@ class Wfi(Instruction):
     IsQuiesce = True
     IsSerializeAfter = True
     IsSquashAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('wfi', machInst)
@@ -22776,6 +29888,14 @@ class Sfence_vma(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sfence_vma', machInst)
@@ -22797,6 +29917,14 @@ class Sinval_vvma(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sinval_vvma', machInst)
@@ -22818,6 +29946,14 @@ class Sfence_w_inval(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sfence_w_inval', machInst)
@@ -22839,6 +29975,14 @@ class Sfence_inval_ir(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('sfence_inval_ir', machInst)
@@ -22860,6 +30004,14 @@ class Hfence_vvma(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hfence_vvma', machInst)
@@ -22881,6 +30033,14 @@ class Hinval_vvma(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hinval_vvma', machInst)
@@ -22904,6 +30064,14 @@ class Mret(Instruction):
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('mret', machInst)
@@ -22928,6 +30096,14 @@ class Mnret(Instruction):
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('mnret', machInst)
@@ -22971,6 +30147,14 @@ class Hfence_gvma(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hfence_gvma', machInst)
@@ -23013,6 +30197,14 @@ class Hinval_gvma(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hinval_gvma', machInst)
@@ -23034,6 +30226,14 @@ class Csrrw(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrw', machInst)
@@ -23063,6 +30263,14 @@ class Csrrs(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrs', machInst)
@@ -23090,6 +30298,14 @@ class Csrrc(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrc', machInst)
@@ -23117,6 +30333,14 @@ class Csrrwi(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrwi', machInst)
@@ -23143,6 +30367,14 @@ class Csrrsi(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrsi', machInst)
@@ -23169,6 +30401,14 @@ class Csrrci(Instruction):
     IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
+    # Operation class
+    opClass = 'No_OpClass'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('csrrci', machInst)
@@ -23194,6 +30434,14 @@ class Hlv_b(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_b', machInst)
@@ -23217,6 +30465,14 @@ class Hlv_bu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_bu', machInst)
@@ -23241,6 +30497,14 @@ class Hsv_b(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hsv_b', machInst)
@@ -23265,6 +30529,14 @@ class Hlv_h(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_h', machInst)
@@ -23288,6 +30560,14 @@ class Hlv_hu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_hu', machInst)
@@ -23311,6 +30591,14 @@ class Hlvx_hu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlvx_hu', machInst)
@@ -23335,6 +30623,14 @@ class Hsv_h(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hsv_h', machInst)
@@ -23359,6 +30655,14 @@ class Hlv_w(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_w', machInst)
@@ -23382,6 +30686,14 @@ class Hlv_wu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_wu', machInst)
@@ -23405,6 +30717,14 @@ class Hlvx_wu(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlvx_wu', machInst)
@@ -23429,6 +30749,14 @@ class Hsv_w(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hsv_w', machInst)
@@ -23453,6 +30781,14 @@ class Hlv_d(Instruction):
     # Instruction flags
     IsInteger = True
     IsLoad = True
+    # Operation class
+    opClass = 'MemReadOp'
+    # Register operand counts
+    numSrcRegs = 1
+    numDestRegs = 1
+    # Register index specifications
+    srcRegSpecs = ['RS1']
+    destRegSpecs = ['RD']
 
     def __init__(self, machInst):
         super().__init__('hlv_d', machInst)
@@ -23477,6 +30813,14 @@ class Hsv_d(Instruction):
     IsInteger = True
     IsLoad = True
     IsStore = True
+    # Operation class
+    opClass = 'MemWriteOp'
+    # Register operand counts
+    numSrcRegs = 2
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = ['RS1', 'RS2']
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('hsv_d', machInst)
@@ -23500,6 +30844,14 @@ class Hsv_d(Instruction):
 class M5Op(Instruction):
     # Instruction flags
     pass  # No flags
+    # Operation class
+    opClass = 'IntAluOp'
+    # Register operand counts
+    numSrcRegs = 0
+    numDestRegs = 0
+    # Register index specifications
+    srcRegSpecs = []
+    destRegSpecs = []
 
     def __init__(self, machInst):
         super().__init__('M5Op', machInst)
@@ -23512,4 +30864,3 @@ class M5Op(Instruction):
         # Write destination operands
 
         return None
-

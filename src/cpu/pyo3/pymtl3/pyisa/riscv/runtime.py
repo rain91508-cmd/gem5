@@ -433,6 +433,19 @@ class Instruction:
     IsMemRef: bool = False
     IsAtomic: bool = False
 
+    # Operation class for FU selection (set by generated subclasses)
+    opClass: str = 'No_OpClass'
+
+    # Register operand counts (set by generated subclasses)
+    numSrcRegs: int = 0
+    numDestRegs: int = 0
+
+    # Register index spec strings for runtime resolution
+    # These are lists of strings like 'RS1', 'RD', 'RP1 + 8', etc.
+    # that can be evaluated to get the architectural register index.
+    srcRegSpecs: list = []
+    destRegSpecs: list = []
+
     def __init__(self, mnemonic: str, machInst: int, rv_type: int = 1):
         # Note: rv_type=1 means RV32 in gem5's encoding
         self.mnemonic = mnemonic
@@ -469,6 +482,48 @@ class Instruction:
     def is_store(self) -> bool:
         """Check if this instruction is a store."""
         return self.IsStore
+
+    def get_src_reg_idx(self, i: int) -> int:
+        """Return the architectural register index for source operand i.
+
+        Resolves the srcRegSpecs string at runtime using the machInst
+        bitfield functions.
+        """
+        spec = self.srcRegSpecs[i]
+        return self._resolve_reg_spec(spec)
+
+    def get_dest_reg_idx(self, i: int) -> int:
+        """Return the architectural register index for destination operand i.
+
+        Resolves the destRegSpecs string at runtime using the machInst
+        bitfield functions.
+        """
+        spec = self.destRegSpecs[i]
+        return self._resolve_reg_spec(spec)
+
+    def _resolve_reg_spec(self, spec: str) -> int:
+        """Resolve a register spec string to an architectural register index.
+
+        The spec can be:
+        - A simple bitfield name like 'RS1', 'RD'
+        - A numeric string like '2' (for fixed register indices)
+        - An expression like 'RP1 + 8'
+
+        Bitfield names are resolved by calling them as functions with
+        self.machInst as the argument (e.g., RS1(self.machInst)).
+        """
+        if spec.isdigit():
+            return int(spec)
+        # Get the globals from the module where the generated class lives
+        # (isa_header.py), which has all bitfield functions imported.
+        import re
+        import sys
+        module = sys.modules.get(type(self).__module__, None)
+        globs = vars(module) if module else {}
+        # Replace bitfield names with function calls: RS1 -> RS1(machInst)
+        bitfield_pattern = re.compile(r'\b([A-Z][A-Z0-9_]*)\b')
+        expr = bitfield_pattern.sub(r'\1(machInst)', spec)
+        return int(eval(expr, globs, {'machInst': self.machInst}))
 
 
 class InstructionWithExecute(Instruction):
@@ -1679,5 +1734,3 @@ def ctz64(x):
 def popCount(x):
     """Count number of set bits (population count)."""
     return bin(x).count("1")
-
-

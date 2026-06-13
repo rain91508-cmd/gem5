@@ -492,6 +492,35 @@ class InstObjParams:
         else:
             self.python_flags = "    pass  # No flags"
 
+        # Generate opClass, numSrcRegs, numDestRegs, srcRegSpecs, destRegSpecs
+        # These are needed by the O3 pipeline for FU selection, rename, etc.
+        self.op_class_attr = f"    opClass = '{self.op_class}'"
+        self.num_src_regs_attr = f"    numSrcRegs = {self.operands.numSrcRegs}"
+        self.num_dest_regs_attr = f"    numDestRegs = {self.operands.numDestRegs}"
+
+        # Collect register spec strings for source and dest register operands
+        src_specs = [
+            op.reg_spec
+            for op in self.operands.items
+            if op.is_src and op.isReg()
+        ]
+        dest_specs = [
+            op.reg_spec
+            for op in self.operands.items
+            if op.is_dest and op.isReg()
+        ]
+        self.src_reg_specs_attr = f"    srcRegSpecs = {src_specs!r}"
+        self.dest_reg_specs_attr = f"    destRegSpecs = {dest_specs!r}"
+
+        # Store metadata in parser for per-field decoder generation
+        parser.inst_meta_map[class_name] = {
+            'opClass': self.op_class,
+            'numSrcRegs': self.operands.numSrcRegs,
+            'numDestRegs': self.operands.numDestRegs,
+            'srcRegSpecs': src_specs,
+            'destRegSpecs': dest_specs,
+        }
+
         # if 'IsFloating' is set, add call to the FP enable check
         # function (which should be provided by isa_desc via a declare)
         # if 'IsVector' is set, add call to the Vector enable check
@@ -593,6 +622,10 @@ class ISAParser(Grammar):
         )
 
         self.maxMiscDestRegs = 0
+
+        # Map instruction class_name -> metadata dict for per-field decoder
+        # generation. Populated by InstObjParams.__init__().
+        self.inst_meta_map = {}
 
     def operandsRE(self):
         if not self._operandsRE:
@@ -1229,12 +1262,109 @@ del wrap
     ##############
 
     #
+    # Per-field decoder generation
+    #
+
+    @staticmethod
+    def _reg_spec_to_expr(spec):
+        """Convert a reg_spec string to a Python expression using machInst.
+
+        Simple names like 'RS1' become 'RS1(machInst)'.
+        Expressions like 'RP1 + 8' become 'RP1(machInst) + 8'.
+        Pure digit strings stay as-is.
+        """
+        if spec.isdigit():
+            return spec
+        if " " not in spec and "+" not in spec and "-" not in spec:
+            return f"{spec}(machInst)"
+        import re
+        bitfield_pattern = re.compile(r"\b([A-Z][A-Z0-9_]*)\b")
+        return bitfield_pattern.sub(lambda m: f"{m.group(1)}(machInst)", spec)
+
+    def _transform_decode_body(self, raw_body, field_name):
+        """Transform the raw decode body to return only the specified field.
+
+        Replaces 'return ClassName(machInst)' with a field-specific return
+        and 'return Instruction('unknown', machInst)' with a default value.
+        """
+        meta = self.inst_meta_map
+
+        # Default values for unknown instructions per field
+        defaults = {
+            'opClass': "'No_OpClass'",
+            'numSrcRegs': '0',
+            'numDestRegs': '0',
+            'srcRegIdx': '[]',
+            'destRegIdx': '[]',
+        }
+
+        # Pattern: return ClassName(machInst) or return ClassName('unknown', machInst)
+        inst_return_re = re.compile(r"return\s+(\w+)\(.*?machInst\)")
+
+        def replace_inst_return(match):
+            class_name = match.group(1)
+            if class_name == 'Instruction':
+                # return Instruction('unknown', machInst) -> default
+                return f"return {defaults[field_name]}"
+            if class_name not in meta:
+                # Unknown class, use default
+                return f"return {defaults[field_name]}"
+
+            m = meta[class_name]
+            if field_name == 'opClass':
+                return f"return '{m['opClass']}'"
+            elif field_name == 'numSrcRegs':
+                return f"return {m['numSrcRegs']}"
+            elif field_name == 'numDestRegs':
+                return f"return {m['numDestRegs']}"
+            elif field_name == 'srcRegIdx':
+                specs = m['srcRegSpecs']
+                if not specs:
+                    return "return []"
+                exprs = [self._reg_spec_to_expr(s) for s in specs]
+                return f"return [{', '.join(exprs)}]"
+            elif field_name == 'destRegIdx':
+                specs = m['destRegSpecs']
+                if not specs:
+                    return "return []"
+                exprs = [self._reg_spec_to_expr(s) for s in specs]
+                return f"return [{', '.join(exprs)}]"
+            return match.group(0)  # no replacement
+
+        return inst_return_re.sub(replace_inst_return, raw_body)
+
+    def _emit_per_field_decoders(self, raw_decode_body):
+        """Generate per-field decode functions and append to decoder.py."""
+        fields = ['opClass', 'numSrcRegs', 'numDestRegs', 'srcRegIdx', 'destRegIdx']
+
+        f = self.get_file("decode_block")
+
+        f.write("\n# Per-field decode functions\n")
+        f.write("# These functions decode only the specified field from machInst,\n")
+        f.write("# avoiding the overhead of creating a full instruction object.\n\n")
+
+        for field_name in fields:
+            transformed = self._transform_decode_body(raw_decode_body, field_name)
+            # Indent the body for a function definition (1 level)
+            body = indent(transformed)
+
+            f.write(f"def decode_{field_name}(machInst, rv_type=1):\n")
+            f.write(f"    \"\"\"Decode only the {field_name} field from machInst.\"\"\"\n")
+            f.write("    from pyisa.riscv.runtime import MachInstWrapper\n")
+            f.write("    if isinstance(machInst, int):\n")
+            f.write("        machInst = MachInstWrapper(machInst, rv_type)\n")
+            f.write(body)
+            f.write("\n\n")
+
+    #
     # A decode block looks like:
     #       decode <field1> [, <field2>]* [default <inst>] { ... }
     #
     def p_top_level_decode_block(self, t):
         "top_level_decode_block : decode_block"
         codeObj = t[1]
+        raw_decode_body = codeObj.decode_block  # save before wrapping
+
         pre = (
             "\n"
             "# Decoder entrypoint\n"
@@ -1250,6 +1380,9 @@ del wrap
             pre + indent(indent(codeObj.decode_block)) + "\n"
         )
         codeObj.emit()
+
+        # Generate per-field decode functions
+        self._emit_per_field_decoders(raw_decode_body)
 
     def p_decode_block(self, t):
         "decode_block : DECODE ID opt_default LBRACE decode_stmt_list RBRACE"
