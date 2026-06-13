@@ -1069,7 +1069,184 @@ On pipeline reset (e.g., CPU handover via `takeOverFrom()`, or `resetState()` tr
 
 ---
 
-## 10. Review Issue Resolutions
+## 10. Phased Execution Integration
+
+This section describes how the FUPool integrates with the three-phase execution decomposition model introduced in the PyISA backend. The phased execution model decomposes instruction execution into three distinct phases:
+
+- **Phase A (read_operands):** Reads register values from the execution context (ExecContext)
+- **Phase B (compute):** Performs pure computation on operands (no side effects, no xc dependency)
+- **Phase C (write_results):** Writes results back to the execution context
+
+### 10.1 Instruction Categories and FU Mapping
+
+The phased execution model assigns each instruction a `category` string that determines its operand/result signature and which phased execution path it follows. The FUPool's traditional `opClass`-based allocation maps to these categories as follows:
+
+| FU Type | OpClass | Instruction Categories Supported | Description |
+|---------|---------|----------------------------------|-------------|
+| Integer ALU | `IntAluOp` | `INT_ALU_RR`, `INT_ALU_RI`, `INT_ALU_CM_MV`, `LUI_AUIPC` | Integer arithmetic: add, sub, xor, addi, slli, lui, auipc, c.mv |
+| Integer Multiplier | `IntMultOp` | `INT_ALU_RR` | Integer multiplication (multi-cycle, typically pipelined) |
+| Integer Divider | `IntDivOp` | `INT_ALU_RR` | Integer division (multi-cycle, non-pipelined) |
+| FPU | `FloatAddOp`, `FloatCmpOp` | `FPU_RR`, `FPU_RI`, `FPU_COMPARE` | Floating-point add, subtract, compare |
+| FPU Mult/Div | `FloatMultOp`, `FloatDivOp` | `FPU_RR`, `FPU_RI` | Floating-point multiply/divide |
+| FPU FMA | `FloatMultAccOp` | `FPU_FMA` | Fused multiply-add (3 src regs) |
+| FPU CVT | `FloatCvtOp` | `FPU_FLOAT_TO_INT`, `FPU_INT_TO_FLOAT` | Float/int conversion |
+| LSU Load | `MemReadOp` | `LSU_INT_LOAD`, `LSU_FLOAT_LOAD` | Load instructions (Phase B computes EA, Phase B2 accesses memory) |
+| LSU Store | `MemWriteOp` | `LSU_INT_STORE`, `LSU_FLOAT_STORE` | Store instructions (Phase B computes EA + captures data, Phase B2 writes memory) |
+| Branch | `IntAluOp` (branch) | `BRANCH` | Conditional branches |
+| Jump | `IntAluOp` (jump) | `JUMP_JAL`, `JUMP_JALR`, `JUMP_CJ`, `JUMP_CJR` | Unconditional jumps |
+
+**Key insight:** A single FU type (e.g., Integer ALU) can execute multiple instruction categories. The FUPool allocates based on `opClass`, and the instruction's `category` determines the phased execution path within that FU.
+
+### 10.2 Phased Execution Flow Through FUs
+
+When an instruction is issued to an FU in the phased execution model:
+
+```
+Cycle N (Issue):
+  ┌─────────────────────────────────────────────────────────────┐
+  │  FUPool allocates FU via getUnit(opClass, seqNum)           │
+  │  ↓                                                          │
+  │  Phase A: IQ reads operands from register file              │
+  │  ↓                                                          │
+  │  Instruction dispatched to FU with operands                 │
+  └─────────────────────────────────────────────────────────────┘
+                              │
+Cycle N to N+latency-1:
+  ┌─────────────────────────────────────────────────────────────┐
+  │  Phase B (compute): FU executes pure computation            │
+  │  - For pipelined FUs: FU freed at issue (freeUnitNextCycle) │
+  │  - For non-pipelined FUs: FU remains busy                   │
+  │  - For LSU: Phase B computes EA, Phase B2 accesses memory   │
+  └─────────────────────────────────────────────────────────────┘
+                              │
+Cycle N+latency-1 (Complete):
+  ┌─────────────────────────────────────────────────────────────┐
+  │  FU asserts completion (fu_complete_valid)                  │
+  │  ↓                                                          │
+  │  Phase C: IQ writes results to register file                │
+  │  ↓                                                          │
+  │  Non-pipelined FU freed by FUPool (fu_complete_free_fu=1)   │
+  └─────────────────────────────────────────────────────────────┘
+```
+
+**FU Role in Phased Execution:**
+
+| Phase | FU Activity | FU State |
+|-------|-------------|----------|
+| Phase A | None (operand read happens in IQ) | Allocated, may be freed (pipelined) or busy (non-pipelined) |
+| Phase B | Pure computation on operands | Executing (counter decrementing for multi-cycle) |
+| Phase B2 (LSU only) | Memory access via xc.mem_read/write | Executing (for loads/stores) |
+| Phase C | None (result write happens in IQ) | Completion signaled, FU freed (non-pipelined) |
+
+### 10.3 Category Assignment Logic
+
+Instruction categories are assigned at code generation time by `isa_parser.py` based on instruction flags and base class. The priority-ordered logic:
+
+1. `IsSyscall` → `SYSTEM_PRIV` (ECALL, EBREAK, MRET, SRET, etc.)
+2. `base_class == 'CSROp'` → `CSR`
+3. `base_class == 'AtomicMemOp'` → `LSU_ATOMIC`
+4. `base_class == 'LoadReserved'` or `'StoreCond'` → `LSU_LR_SC`
+5. `base_class == 'PseudoOp'` → `PSEUDO_OP`
+6. `base_class == 'Instruction'` + `IsInteger` → `ZCMP_STACK`
+7. `base_class == 'Instruction'` → `ZCMP_MV`
+8. `IsReadBarrier` or `IsWriteBarrier` → `SYSTEM_FENCE`
+9. `IsNonSpeculative` + `IsSerializeAfter` → `SYSTEM_PRIV`
+10. `IsVector` → `VEC_*` variants
+11. `IsStore` → `LSU_INT_STORE` / `LSU_FLOAT_STORE`
+12. `IsLoad` → `LSU_INT_LOAD` / `LSU_FLOAT_LOAD`
+13. `IsBranch` or `IsCondControl` → `BRANCH`
+14. `IsJump` or `IsUncondControl` → `JUMP_JAL` / `JUMP_JALR` / `JUMP_CJ` / `JUMP_CJR`
+15. `IsFloating` → `FPU_FMA` (3+ src) / `FPU_RR` (2 src) / `FPU_RI` (1 src)
+16. `ImmOp` in base_class → `LUI_AUIPC` (0 src) / `INT_ALU_RI` (1+ src)
+17. `CompRegOp` + < 2 src regs → `INT_ALU_CM_MV`
+18. Default → `INT_ALU_RR`
+
+### 10.4 Compatible vs Incompatible Categories
+
+**Phased-Compatible Categories** (use three-phase execution):
+
+| Category | FU Types | Phased Execution Path |
+|----------|----------|----------------------|
+| `INT_ALU_RR`, `INT_ALU_RI`, `INT_ALU_CM_MV` | Integer ALU, Multiplier, Divider | Full three-phase (Phase A → Phase B → Phase C) |
+| `LUI_AUIPC` | Integer ALU | Full three-phase |
+| `BRANCH` | Branch FU | Full three-phase |
+| `JUMP_JAL`, `JUMP_JALR`, `JUMP_CJ`, `JUMP_CJR` | Branch/Jump FU | Full three-phase |
+| `FPU_RR`, `FPU_RI`, `FPU_FMA` | FPU, FPU Mult/Div, FMA | Full three-phase |
+| `FPU_COMPARE`, `FPU_FLOAT_TO_INT`, `FPU_INT_TO_FLOAT` | FPU, FPU CVT | Full three-phase |
+| `LSU_INT_LOAD`, `LSU_FLOAT_LOAD` | LSU Load | Phase A → Phase B (EA) → Phase B2 (mem) → Phase C |
+| `LSU_INT_STORE`, `LSU_FLOAT_STORE` | LSU Store | Phase A → Phase B (EA+data) → Phase B2 (mem) → Phase C |
+
+**Phased-Incompatible Categories** (fallback to monolithic `execute()`):
+
+| Category | FU Types | Reason |
+|----------|----------|--------|
+| `CSR` | System FU | Calls `xc.read_csr()`, `xc.write_csr()` |
+| `SYSTEM_PRIV` | System FU | Calls `xc.do_ecall()`, `xc.do_mret()`, etc. |
+| `SYSTEM_FENCE` | System FU | Calls `xc.do_fence()` |
+| `LSU_ATOMIC` | LSU | Calls `xc.atomic_rmw()` |
+| `LSU_LR_SC` | LSU | Calls `xc.load_reserved()`, `xc.store_conditional()` |
+| `ZCMP_STACK`, `ZCMP_MV` | Integer ALU | Multi-register operations with memory access |
+| `PSEUDO_OP` | None | gem5 pseudo-instructions (no-op) |
+| `VEC_*` | Vector FU | Vector stubs, not yet implemented |
+
+### 10.5 FUPool Interface Considerations for Phased Execution
+
+The FUPool's interface remains largely unchanged for phased execution compatibility. Key considerations:
+
+**No Category Signal:** The FUPool does not need a `category` input signal. The IQ determines whether to use phased execution based on the instruction's `category` field, but the FUPool only sees `opClass` for allocation. The phased execution dispatcher (`execute_phased()`) is called by the IQ after FU allocation.
+
+**LSU Special Handling:** LSU instructions require special handling in phased execution:
+- Phase B computes the effective address (EA) — this happens in the FU
+- Phase B2 performs memory access — this also happens in the FU (or LSU unit)
+- The FUPool treats LSU FUs like other FUs for allocation/completion tracking
+
+**Completion Timing:** For phased-compatible categories, `fu_complete_valid` signals the completion of Phase B (or Phase B2 for LSU). Phase C (write_results) happens in the IQ after receiving the completion signal.
+
+**Pipelined FUs:** Pipelined FUs (e.g., integer ALU, pipelined multiplier) are freed at issue time via `freeUnitNextCycle()`, allowing back-to-back issue. The phased execution compute phase proceeds in parallel with subsequent instructions.
+
+**Non-Pipelined FUs:** Non-pipelined FUs (e.g., divider) remain busy for the full latency. The phased execution compute phase occupies the FU exclusively until `fu_complete_valid` fires.
+
+### 10.6 Relationship Between opClass and Category
+
+The FUPool's `opClass` is a coarse-grained allocation key, while `category` is a fine-grained execution signature:
+
+```
+┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
+│   Instruction   │────▶│   FUPool.getUnit │────▶│   FU Allocated  │
+│   (category)    │     │   (opClass)      │     │   (opClass)     │
+└─────────────────┘     └──────────────────┘     └─────────────────┘
+                                                          │
+                                                          ▼
+┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
+│   Phase C       │◀────│   execute_phased │◀────│   Phase B       │
+│   (write)       │     │   (dispatcher)   │     │   (compute)     │
+└─────────────────┘     └──────────────────┘     └─────────────────┘
+                               ▲
+                               │
+                        ┌──────────────────┐
+                        │   Phase A        │
+                        │   (read_operands)│
+                        └──────────────────┘
+```
+
+**Example Mapping:**
+
+| Instruction | Category | opClass | FU Type | Phased? |
+|-------------|----------|---------|---------|---------|
+| `add` | `INT_ALU_RR` | `IntAluOp` | Integer ALU | Yes |
+| `addi` | `INT_ALU_RI` | `IntAluOp` | Integer ALU | Yes |
+| `mul` | `INT_ALU_RR` | `IntMultOp` | Integer Multiplier | Yes |
+| `div` | `INT_ALU_RR` | `IntDivOp` | Integer Divider | Yes |
+| `fadd.s` | `FPU_RR` | `FloatAddOp` | FPU | Yes |
+| `fmadd.s` | `FPU_FMA` | `FloatMultAccOp` | FPU FMA | Yes |
+| `lw` | `LSU_INT_LOAD` | `MemReadOp` | LSU Load | Yes |
+| `sw` | `LSU_INT_STORE` | `MemWriteOp` | LSU Store | Yes |
+| `ecall` | `SYSTEM_PRIV` | `No_OpClass` | None (NoNeedFU) | No |
+| `csrrw` | `CSR` | `No_OpClass` | None (NoNeedFU) | No |
+
+---
+
+## 11. Review Issue Resolutions
 
 This section documents each review issue, its validation against the C++ O3 source code, and the changes made to the spec.
 

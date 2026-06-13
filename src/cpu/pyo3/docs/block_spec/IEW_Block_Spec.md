@@ -10,7 +10,7 @@ operate within a single block:
 |-----------|----------|----------------|
 | **Dispatch** | Receives renamed instructions from Rename, routes them to the IQ and/or LSQ based on instruction type | Skid Buffer, IQ, LSQ |
 | **Issue (IQ)** | Schedules ready instructions, allocates functional units, drives FU completion counters | IQ, FUPool, Scoreboard |
-| **Execute** | Dispatches instructions to FUs for ALU/control ops; delegates memory ops to the LSQ | FUPool, LSQ |
+| **Execute** | Dispatches instructions to FUs for ALU/control ops; delegates memory ops to the LSQ. Supports both monolithic `inst->execute()` and three-phase phased execution (Section 2.3.X) | FUPool, LSQ |
 | **Writeback** | Updates Scoreboard, wakes dependents in IQ, writes results to PhysRegFile, updates ROB completion status, detects branch mispredicts and memory violations, initiates squashes | PhysRegFile, Scoreboard, IQ, ROB |
 
 ```
@@ -488,6 +488,17 @@ The Execute sub-stage reads instructions from the `iq_to_exec` pipeline register
 > PhysRegFile via `rf_write_*` signals in the writeback stage (Section 2.4.4).
 > See Section 2.4.4 for the complete Read→Compute→Write timing diagram and
 > WAR hazard analysis.
+>
+> **Phased Execution Model:** The IEW block also supports an alternative
+> three-phase execution decomposition (Section 2.3.X) that separates operand
+> read (Phase A), computation (Phase B), and result write (Phase C). This model
+> maps naturally to the IEW pipeline: Phase A uses the `rf_read_*` interface,
+> Phase B performs pure computation via `inst.compute()`, and Phase C uses the
+> `rf_write_*` interface. LSU instructions require an additional Phase B2 for
+> memory access, handled by the LSQ. The phased execution model provides
+> finer-grained control and enables hardware optimizations while maintaining
+> compatibility with the monolithic `inst->execute()` path via a fallback
+> mechanism for incompatible instruction categories.
 
 **Non-memory instructions:**
 - `inst->execute()` is called (reads source registers, performs the operation,
@@ -593,7 +604,213 @@ and D-cache response handling.
 > allocation is atomic across all async events firing in the same cycle, or
 > serialize multiple async writebacks across consecutive cycles.
 
-#### 2.3.8 Store Conditional Execution Flow
+### 2.3.X Phased Execution Model
+
+The IEW block supports a three-phase execution decomposition for RISC-V instructions,
+enabling finer-grained pipeline control and improved hardware utilization. This model
+is an alternative to the traditional monolithic `inst->execute()` approach.
+
+### 2.3.X.1 Architecture Overview
+
+```
+                    ┌─────────────────────┐
+                    │  execute_phased()   │  ← Central dispatcher
+                    │  (PyISA backend)    │
+                    └─────────┬───────────┘
+                              │
+         ┌────────────────────┼────────────────────┐
+         ▼                    ▼                    ▼
+   Phase A              Phase B               Phase C
+   read_operands()      inst.compute()        write_results()
+   xc → Operands        Operands → Result     xc ← Result
+                              │
+                    ┌─────────┴─────────┐
+                    │  Phase B2 (LSU)    │
+                    │  mem_access()      │
+                    │  EA → read/write   │
+                    └───────────────────┘
+```
+
+**Phase A (Read Operands):** Reads register values from the execution context (`xc`).
+Maps instruction category to operand reader functions. No side effects.
+
+**Phase B (Compute):** Pure computation with no `xc` dependency. Takes typed `Operands`
+dataclass, performs the operation, returns a `Result` dataclass. For LSU instructions,
+Phase B computes only the effective address (EA).
+
+**Phase B2 (Memory Access - LSU only):** Performs actual memory access using the EA
+from Phase B. Returns the final result for Phase C.
+
+**Phase C (Write Results):** Writes the result back to `xc` (registers, NPC, CSRs).
+Maps instruction category to writer functions.
+
+### 2.3.X.2 IEW Integration with Phased Execution
+
+The IEW Execute stage integrates with phased execution through the following flow:
+
+```
+Cycle N   (Issue):      IQ issues instruction → rf_read_req_valid asserted
+                        Source registers read from PhysRegFile
+
+Cycle N+RF (Execute):   rf_read_data available → Phase A (operands ready)
+                        ↓
+                        Phase B: inst.compute(operands) → compute_result
+                        ↓
+                        If LSU: Phase B2 (mem_access) → final_result
+                        ↓
+                        Phase C: write_results() → rf_write_data
+                        ↓
+                        instToCommit() → writeback pipeline register
+
+Cycle N+RF+1 (Writeback): writebackInsts() → Scoreboard update, IQ wakeup
+```
+
+**Key integration points:**
+
+1. **Phase A maps to Register Read:** The existing `rf_read_*` interface (Section 3.10)
+   provides the source operand values that Phase A would read from `xc`. The phased
+   execution model uses the PhysRegFile read data as the operand source.
+
+2. **Phase B in Execute Stage:** The `inst->execute()` call in `executeInsts()` is
+   replaced or augmented by `execute_phased()` for compatible instructions. The
+   compute phase is pure (no `xc` references) and operates on the operands from
+   Phase A.
+
+3. **Phase B2 for LSU Instructions:** LSU instructions split memory access across
+   Phase B (EA computation) and Phase B2 (actual memory access). The LSQ interface
+   (Section 3.8) handles the B2 phase for loads and stores.
+
+4. **Phase C maps to Writeback:** The existing writeback stage (Section 2.4) handles
+   Phase C by writing results to the PhysRegFile (`rf_write_*`) and updating the
+   Scoreboard.
+
+### 2.3.X.3 Instruction Categories and Dispatch
+
+Each instruction has a `category` attribute that determines its execution path:
+
+**Compatible Categories (true phased execution):**
+
+| Category | Description | Phase A Reader | Phase C Writer |
+|----------|-------------|----------------|----------------|
+| `INT_ALU_RR` | Integer ALU reg-reg | `_read_int_alu_rr` | `_write_int_1d` |
+| `INT_ALU_RI` | Integer ALU reg-imm | `_read_int_alu_ri` | `_write_int_1d` |
+| `LUI_AUIPC` | LUI, AUIPC | `_read_lui_auipc` | `_write_int_1d` |
+| `BRANCH` | Conditional branches | `_read_branch` | `_write_branch` |
+| `JUMP_*` | JAL, JALR, C.J, C.JR | `_read_jump_*` | `_write_jump_*` |
+| `FPU_*` | Floating-point ops | `_read_fpu_*` | `_write_float_1d` |
+| `LSU_INT_LOAD` | Integer load | `_read_lsu_int_load` | `_write_lsu_int_load` |
+| `LSU_INT_STORE` | Integer store | `_read_lsu_int_store` | `_write_lsu_int_store` |
+| `LSU_FLOAT_LOAD` | Float load | `_read_lsu_float_load` | `_write_lsu_float_load` |
+| `LSU_FLOAT_STORE` | Float store | `_read_lsu_float_store` | `_write_lsu_float_store` |
+
+**Incompatible Categories (fallback to monolithic execute):**
+
+| Category | Description | Why Impure |
+|----------|-------------|------------|
+| `CSR` | CSR read/write | Calls `xc.read_csr()`, `xc.write_csr()` |
+| `SYSTEM_PRIV` | ECALL, EBREAK, MRET, SRET, WFI | Calls `xc.do_ecall()`, `xc.do_mret()` |
+| `SYSTEM_FENCE` | FENCE | Calls `xc.do_fence()` |
+| `SYSTEM_FENCE_I` | FENCE.I | Calls `xc.do_fence_i()` |
+| `LSU_ATOMIC` | AMO operations | Calls `xc.atomic_rmw()` |
+| `LSU_LR_SC` | LR/SC | Calls `xc.load_reserved()`, `xc.store_conditional()` |
+| `ZCMP_*` | Zcmp extension | Multi-register operations |
+| `PSEUDO_OP` | M5Op | gem5 pseudo-instruction |
+| `VEC_*` | Vector instructions | Vector stubs, not yet implemented |
+
+**Dispatch decision:**
+```python
+def execute_phased(inst, xc, trace_data=None):
+    cat = getattr(inst, 'category', None)
+
+    # Fallback for incompatible categories
+    if cat is None or cat not in _PHASED_COMPATIBLE_CATEGORIES:
+        inst.execute(xc, trace_data)  # Monolithic fallback
+        return None
+
+    # Three-phase execution
+    operands = _PHASE_A_DISPATCH[cat](inst, xc)       # Phase A
+    compute_result = inst.compute(operands)            # Phase B
+    if cat in _PHASE_B2_DISPATCH:                      # Phase B2 (LSU)
+        result = _PHASE_B2_DISPATCH[cat](xc, compute_result, inst)
+    else:
+        result = compute_result
+    _PHASE_C_DISPATCH[cat](inst, xc, result)           # Phase C
+```
+
+### 2.3.X.4 LSU Special Case: Phase B + B2
+
+LSU instructions require special handling due to memory access:
+
+**Loads:**
+- **Phase B (compute):** Computes effective address (EA) only. Returns `LsuEaResult(eff_addr=EA)`.
+- **Phase B2 (mem_access):** Performs actual `xc.mem_read()` using the EA from Phase B.
+  Returns `LsuIntLoadResult(result_0=data)` for integer loads or `LsuFloatLoadResult`
+  for float loads.
+- **Phase C:** Writes the loaded data to the destination register.
+
+**Stores:**
+- **Phase B (compute):** Computes effective address (EA) and captures store data.
+  Returns `LsuStoreComputeResult(eff_addr=EA, store_data=...)`.
+- **Phase B2 (mem_access):** Performs actual `xc.mem_write()` using the EA and store data.
+  Returns `LsuIntStoreResult()` (empty) or `LsuFloatStoreResult()`.
+- **Phase C:** No register write (stores have no destination register).
+
+**IEW-LSQ Interface for Phase B2:**
+
+The IEW Execute stage delegates Phase B2 to the LSQ via the existing `lsq_execute_*`
+interface (Section 3.8):
+
+| Signal | Phase Usage |
+|--------|-------------|
+| `lsq_execute_req_valid` | Initiates Phase B2 (memory access) |
+| `lsq_execute_is_load` | Distinguishes load (1) from store (0) |
+| `lsq_execute_inst` | Carries instruction + EA from Phase B |
+| `lsq_execute_resp_valid` | Phase B2 complete (async for loads) |
+| `lsq_execute_result` | Load data result from Phase B2 |
+
+### 2.3.X.5 Fallback Mechanism
+
+For incompatible categories, the phased execution model falls back to the
+monolithic `inst.execute(xc)` approach:
+
+**Fallback triggers:**
+1. Instruction has no `category` attribute (`cat is None`)
+2. Category is not in `_PHASED_COMPATIBLE_CATEGORIES`
+3. Exception during phased execution (defensive fallback)
+
+**Fallback behavior:**
+- The monolithic `execute()` method performs read→compute→write in a single call
+- The instruction proceeds through the normal IEW writeback path
+- No change to IEW pipeline timing or interface
+
+**Hardware implications:**
+- Both phased and monolithic execution paths must be supported simultaneously
+- The dispatch decision (phased vs. monolithic) is made per-instruction at execute time
+- No IEW structural changes required — the fallback uses existing `inst->execute()` paths
+
+### 2.3.X.6 Interface Changes for Phased Execution
+
+The phased execution model requires minimal IEW interface changes:
+
+**No changes required:**
+- `iq_to_exec` interface (Section 3.2) — same instruction bundle
+- `iew_to_commit` interface (Section 3.3) — same squash/redirect signals
+- `wb_rob_update_*` interface (Section 3.11) — same ROB update signals
+- `rf_read_*` and `rf_write_*` interfaces (Section 3.10) — same register file access
+
+**New internal signals (IEW-internal, not block-level interfaces):**
+
+| Signal | Description |
+|--------|-------------|
+| `inst_category` | Instruction category from decoder (embedded in `ie_insts` bundle) |
+| `phased_compatible` | Flag indicating if instruction supports phased execution |
+| `phase_b2_pending` | LSU instructions awaiting Phase B2 completion |
+
+**Category field in instruction bundle:**
+The `iq_to_exec` bundle (`ie_insts`) should include the instruction's `category`
+field to enable the phased execution dispatcher to select the appropriate path.
+
+### 2.3.8 Store Conditional Execution Flow
 
 Store conditionals (LL/SC) follow a distinct execution path that spans
 dispatch, non-speculative scheduling, LSQ execution, and asynchronous
@@ -2707,6 +2924,9 @@ stores cannot be written back while another store is in flight.
 | `MaxDestRegs` | compile-time | — | Maximum destination registers per instruction |
 | `MaxPinnedWrites` | compile-time | — | Maximum pinned write count per instruction |
 | `MaxMiscRegs` | compile-time | — | Maximum misc (CSR) destination registers per instruction. Used by `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` and `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` (Section 3.11). Most instructions have 0 or 1 misc dest regs; see ROB block spec Section 8 for the sparse SRAM storage recommendation. |
+| `UsePhasedExecution` | design | `true` | Enable three-phase execution decomposition (Phase A: read_operands, Phase B: compute, Phase C: write_results). When enabled, compatible instructions use the phased path via `execute_phased()`; incompatible categories fall back to monolithic `inst.execute()`. When disabled, all instructions use the monolithic path. See Section 2.3.X for the phased execution model. |
+| `PhasedCompatibleCategories` | design | See Section 2.3.X | Set of instruction categories that support true phased execution. Instructions with categories in this set use the three-phase path; all others fall back to monolithic execute. Default includes: INT_ALU_RR, INT_ALU_RI, LUI_AUIPC, BRANCH, JUMP_*, FPU_*, LSU_INT_LOAD, LSU_INT_STORE, LSU_FLOAT_LOAD, LSU_FLOAT_STORE. |
+| `PhasedPhaseB2Categories` | design | LSU_* categories | Set of instruction categories that require Phase B2 (memory access) in addition to Phase B. For these categories, Phase B computes the effective address and Phase B2 performs the actual memory access via the LSQ. Default includes all LSU_* categories. |
 
 ### 6.1 Skid Buffer Sizing
 
@@ -2791,7 +3011,7 @@ These are checked at construction time ([iew.cc:93-104](file:///home/cp/gem5/src
 |         │  ┌──────────────────────────────────────────┐                  |
 |         │  │            Execute                        │                  |
 |         │  │                                          │                  |
-|         │  │  Non-mem: inst->execute() → instToCommit │                  |
+|         │  │  Phased: Phase A/B/C (Section 2.3.X) OR Monolithic: inst->execute() │                  |
 |         │  │  Load:    LSQ executeLoad → D-cache      │                  |
 |         │  │  Store:   LSQ executeStore → (addr calc) │                  |
 |         │  │                                          │                  |

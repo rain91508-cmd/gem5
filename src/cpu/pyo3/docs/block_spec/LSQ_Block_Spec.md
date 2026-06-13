@@ -2,6 +2,8 @@
 
 > **Parent spec:** [HW_Friendly_O3_Architecture_Spec.md](./HW_Friendly_O3_Architecture_Spec.md)
 >
+> **Phased Execution Integration:** [phased_execution_implementation.md](../changes/pyisa_Execute_Adaptation/phased_execution_implementation.md)
+>
 > **Source files:**
 > [lsq.hh](../../../../src/cpu/o3/lsq.hh),
 > [lsq_unit.hh](../../../../src/cpu/o3/lsq_unit.hh),
@@ -93,9 +95,207 @@ the cache coherence protocol.
 
 ## 2. Detailed Functionality
 
-### 2.1 LQ/SQ Entry Lifecycle
+### 2.1 Phased Execution Integration
 
-#### 2.1.1 LQ Entry (`LQEntry` / `LSQEntry`)
+The LSQ integrates with the PyISA three-phase execution model for RISC-V instructions. This decomposition separates operand reading, computation, and result writing into distinct phases, with special handling for LSU instructions that require memory access.
+
+#### 2.1.1 Three-Phase Execution Overview
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Phased Execution Pipeline                             │
+├─────────────────────────────────────────────────────────────────────────┤
+│  Phase A        Phase B         Phase B2         Phase C                │
+│  read_operands  compute()       mem_access()     write_results()        │
+│      │              │               │                │                  │
+│      ▼              ▼               ▼                ▼                  │
+│  ┌────────┐    ┌────────┐     ┌──────────┐    ┌──────────┐             │
+│  │  xc    │───>│  EA    │────>│ D-cache  │───>│  Result  │             │
+│  │  regs  │    │compute │     │ read/wr  │    │  write   │             │
+│  └────────┘    └────────┘     └──────────┘    └──────────┘             │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Standard Instructions (non-LSU):**
+- Phase A: Read source registers from `ExecContext`
+- Phase B: Pure computation (`compute()`) returning result dataclass
+- Phase C: Write result to destination registers
+
+**LSU Instructions (loads/stores):**
+- Phase A: Read base register (and store data for stores)
+- Phase B: Compute effective address (EA) only — returns `LsuEaResult` or `LsuStoreComputeResult`
+- Phase B2: Perform actual memory access (`mem_access()`) using EA — interacts with LSQ/D-cache
+- Phase C: Write loaded data to destination register (loads only)
+
+#### 2.1.2 LSU-Specific Instruction Categories
+
+The phased execution model defines four LSU-specific categories for regular loads and stores:
+
+| Category | Description | Phase B Output | Phase B2 Action | Phase C Writer |
+|----------|-------------|----------------|-----------------|----------------|
+| `LSU_INT_LOAD` | Integer load (LB, LH, LW, LD, etc.) | `LsuEaResult(eff_addr)` | `xc.mem_read(EA)` → data | `_write_lsu_int_load` |
+| `LSU_INT_STORE` | Integer store (SB, SH, SW, SD, etc.) | `LsuStoreComputeResult(eff_addr, store_data)` | `xc.mem_write(EA, data)` | `_write_lsu_int_store` |
+| `LSU_FLOAT_LOAD` | Float load (FLW, FLD, etc.) | `LsuEaResult(eff_addr)` | `xc.mem_read(EA)` → data | `_write_lsu_float_load` |
+| `LSU_FLOAT_STORE` | Float store (FSW, FSD, etc.) | `LsuStoreComputeResult(eff_addr, store_data)` | `xc.mem_write(EA, data)` | `_write_lsu_float_store` |
+
+**Phase B2 LSU Dispatch Functions:**
+
+```python
+# Phase B2 dispatch table in phase_executor.py
+_PHASE_B2_DISPATCH = {
+    'LSU_INT_LOAD':     _mem_access_int_load,
+    'LSU_INT_STORE':    _mem_access_int_store,
+    'LSU_FLOAT_LOAD':   _mem_access_float_load,
+    'LSU_FLOAT_STORE':  _mem_access_float_store,
+}
+```
+
+Each Phase B2 function:
+1. Receives the EA (and store data for stores) from Phase B
+2. Calls `xc.mem_read()` or `xc.mem_write()` to interact with the LSQ
+3. Returns the final result dataclass for Phase C
+
+#### 2.1.3 Incompatible Categories (Fallback to Monolithic)
+
+The following LSU-related categories are **incompatible** with phased execution and fall back to monolithic `execute()`:
+
+| Category | Description | Reason for Incompatibility |
+|----------|-------------|---------------------------|
+| `LSU_ATOMIC` | AMO operations (amoswap, amoadd, etc.) | Calls `xc.atomic_rmw()` — requires atomic read-modify-write at D-cache |
+| `LSU_LR_SC` | Load-reserved / Store-conditional (LR, SC) | Calls `xc.load_reserved()`, `xc.store_conditional()` — requires reservation tracking |
+
+**Fallback mechanism:**
+```python
+def execute_phased(inst, xc, trace_data=None):
+    cat = getattr(inst, 'category', None)
+    
+    # Fallback for incompatible categories
+    if cat is None or cat not in _PHASED_COMPATIBLE_CATEGORIES:
+        inst.execute(xc, trace_data)  # Monolithic fallback
+        return None
+    
+    # ... phased execution path
+```
+
+#### 2.1.4 LSQ Interface Changes for Phased Execution
+
+The LSQ must be aware of the phased execution model for proper integration:
+
+**1. Execute Request Interface:**
+
+When `execute_phased()` is enabled, the LSQ receives memory access requests during Phase B2 (not during the monolithic `execute()` call). The interface signals remain the same, but the timing changes:
+
+| Signal | Monolithic Execute | Phased Execution |
+|--------|-------------------|------------------|
+| `lsq_execute_req_valid` | Asserted during `inst.execute()` | Asserted during Phase B2 (`mem_access()`) |
+| `lsq_execute_is_load` | Determined by instruction type | Same |
+| `lsq_execute_addr` | Computed in `execute()` | Computed in Phase B, used in Phase B2 |
+| `lsq_execute_data` | Available in `execute()` | Captured in Phase B, written in Phase B2 |
+
+**2. Effective Address Validity:**
+
+Under phased execution, the effective address is computed in Phase B before the LSQ request is made:
+
+```
+Cycle N (Phase B):    EA computed, stored in instruction's effAddr field
+Cycle N+1 (Phase B2): LSQ request initiated with pre-computed EA
+```
+
+The LSQ should verify `effAddrValid` is set before processing the request (same as monolithic mode).
+
+**3. Store Data Handling:**
+
+For stores, the store data is captured during Phase B and passed to Phase B2:
+
+```python
+# Phase B: Compute EA and capture store data
+class LsuStoreComputeResult:
+    eff_addr: int
+    store_data: int  # Captured from source register
+
+# Phase B2: Write to memory using pre-computed EA and data
+def _mem_access_int_store(xc, compute_result, inst):
+    xc.mem_write(compute_result.eff_addr, compute_result.store_data, ...)
+    return LsuIntStoreResult()  # Empty result for stores
+```
+
+#### 2.1.5 Interaction with Existing LSQ Features
+
+**Store-to-Load Forwarding:**
+- Phased execution does not change forwarding semantics
+- Phase B2 `mem_access()` initiates the same SQ forwarding scan as monolithic `execute()`
+- The EA used for forwarding comparison is computed in Phase B
+
+**Memory Ordering Violations:**
+- Violation detection occurs during Phase B2 when the actual memory access happens
+- The `checkViolations()` scan uses the EA computed in Phase B
+
+**DTLB Translation:**
+- Translation is initiated in Phase B2 via `initiateAcc()`
+- The virtual address comes from the EA computed in Phase B
+
+**AMO and LR/SC Handling:**
+- These instructions use monolithic `execute()` and bypass phased execution
+- The LSQ handles them identically to the non-phased path
+
+#### 2.1.6 Dataclass Reference
+
+**Operand Dataclasses (Phase A → Phase B):**
+
+```python
+@dataclass
+class LsuIntLoadOperands:
+    src_val_0: int  # Base register value
+
+@dataclass
+class LsuIntStoreOperands:
+    src_val_0: int  # Base register value
+    src_val_1: int  # Store data value
+
+@dataclass
+class LsuFloatLoadOperands:
+    src_val_0: int  # Base register value
+
+@dataclass
+class LsuFloatStoreOperands:
+    src_val_0: int  # Base register value
+    src_val_1: int  # Store data value (float)
+```
+
+**Result Dataclasses (Phase B → Phase B2 → Phase C):**
+
+```python
+# Phase B output (EA computation)
+@dataclass
+class LsuEaResult:
+    eff_addr: int
+
+@dataclass
+class LsuStoreComputeResult:
+    eff_addr: int
+    store_data: int
+
+# Phase B2 output (memory access complete)
+@dataclass
+class LsuIntLoadResult:
+    result_0: int
+
+@dataclass
+class LsuIntStoreResult:
+    pass  # Empty — stores have no destination
+
+@dataclass
+class LsuFloatLoadResult:
+    result_0: float
+
+@dataclass
+class LsuFloatStoreResult:
+    pass  # Empty — stores have no destination
+```
+
+### 2.2 LQ/SQ Entry Lifecycle
+
+#### 2.2.1 LQ Entry (`LQEntry` / `LSQEntry`)
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -148,7 +348,7 @@ unallocated slots; the `_valid` flag distinguishes them from free entries.
 | `checkViolations()` LQ scan | [lsq_unit.cc:539](../../../../src/cpu/o3/lsq_unit.cc#L539) | Skips entry — no violation check for loads without valid addresses |
 | `read()` forwarding scan | [lsq_unit.cc:1425](../../../../src/cpu/o3/lsq_unit.cc#L1425) | Asserts `effAddrValid()` for stores — stores in the SQ must have valid addresses for forwarding |
 
-#### 2.1.2 SQ Entry (`SQEntry`)
+#### 2.2.2 SQ Entry (`SQEntry`)
 
 All `LQEntry` fields plus:
 

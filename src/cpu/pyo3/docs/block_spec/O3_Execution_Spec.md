@@ -2,6 +2,7 @@
 
 > **Child specs:** [IEW_Block_Spec.md](IEW_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **Sibling specs:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md), [O3_Control_Spec.md](O3_Control_Spec.md)
+> **Phased execution reference:** [phased_execution_implementation.md](../../changes/pyisa_Execute_Adaptation/phased_execution_implementation.md)
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc`, `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`, `src/cpu/o3/lsq.hh`, `src/cpu/o3/lsq.cc`, `src/cpu/o3/fu_pool.hh`, `src/cpu/o3/fu_pool.cc`, `src/cpu/o3/mem_dep_unit.hh`, `src/cpu/o3/mem_dep_unit.cc`, `src/cpu/o3/regfile.hh`, `src/cpu/o3/regfile.cc`, `src/cpu/o3/scoreboard.hh`, `src/cpu/o3/scoreboard.cc`
 
 ---
@@ -106,9 +107,10 @@ An instruction enters the execution subsystem as a `DynInst` carrying all rename
 
 ```
 DynInst entering IEW:
-  ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, ...)
+  ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, category, ...)
   ├── seqNum           (unique sequence number)
   ├── opClass          (from decode_opClass(): 'IntAluOp', 'MemReadOp', 'FloatAddOp', etc.)
+  ├── category         (from pyisa: 'INT_ALU_RR', 'LSU_INT_LOAD', 'BRANCH', etc.)
   ├── renamedSrcIdx[]  (physical source register IDs)
   ├── renamedDestIdx[] (physical destination register IDs)
   ├── readySrcIdx[]    (source readiness from Rename Scoreboard query)
@@ -253,7 +255,61 @@ The IQ schedules instructions through a **wakeup → select → issue** pipeline
 
 ### 3.3 Execute Flow
 
-Instructions are executed based on type:
+The O3 execution subsystem supports **two execution models**: phased execution (preferred) and monolithic execution (fallback).
+
+#### 3.3.1 Phased Execution Model (Primary)
+
+Phased execution decomposes instruction execution into three distinct phases that map to O3 pipeline stages:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    Phased Execution Architecture                            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│   Phase A (Issue/Read)     Phase B (Execute)        Phase C (Writeback)    │
+│   ┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐    │
+│   │ read_operands() │ ───→ │ inst.compute()  │ ───→ │ write_results() │    │
+│   │                 │      │                 │      │                 │    │
+│   │ Read source     │      │ Pure computation│      │ Write results   │    │
+│   │ registers from  │      │ (no xc access)  │      │ to dest regs    │    │
+│   │ PhysRegFile     │      │                 │      │                 │    │
+│   └─────────────────┘      └────────┬────────┘      └─────────────────┘    │
+│                                     │                                       │
+│                          ┌──────────┴──────────┐                           │
+│                          │  Phase B2 (LSU)     │                           │
+│                          │  mem_access()       │                           │
+│                          │  EA → D-Cache read  │                           │
+│                          └─────────────────────┘                           │
+│                                                                             │
+│   Central dispatcher: execute_phased(inst, xc, trace_data)                  │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Phase A: Read Operands** (Issue stage)
+- Reads source register values from PhysRegFile using renamed physical register IDs
+- Returns a typed `Operands` dataclass (e.g., `IntAluRROperands`, `LsuIntLoadOperands`)
+- No side effects — pure read-only operation
+
+**Phase B: Compute** (Execute stage)
+- Calls `inst.compute(operands)` — a pure function with no `ExecContext` dependency
+- Performs the actual computation (ALU ops, branch target calculation, effective address computation)
+- Returns a `Result` dataclass (e.g., `IntAluRRResult`, `LsuEaResult`)
+
+**Phase B2: Memory Access** (Execute stage for LSU)
+- For load/store instructions, performs actual D-Cache access
+- Load: `xc.mem_read(eff_addr)` → returns loaded data
+- Store: `xc.mem_write(eff_addr, store_data)`
+- Returns final result for Phase C
+
+**Phase C: Write Results** (Writeback stage)
+- Writes result values to destination physical registers in PhysRegFile
+- Updates Scoreboard to mark registers ready
+- Triggers IQ wakeup for dependent instructions
+
+#### 3.3.2 Monolithic Execution Model (Fallback)
+
+For instructions that cannot use phased execution (incompatible categories), the system falls back to the traditional `inst.execute(xc, trace_data)` method:
 
 ```
 ALU/Control ops  →  decoded.execute(xc, trace_data)  → FU execution (combinational or multi-cycle)
@@ -261,11 +317,28 @@ Load ops         →  LSQ.executeLoad()       → D-Cache access → async write
 Store ops        →  LSQ.executeStore()      → address compute, wait for commit
 ```
 
-The pyisa-generated `execute(xc, trace_data)` method on each instruction class performs the actual computation — reading source operands from the `ExecContext` (which maps to renamed physical registers), performing the operation, and writing results back. For memory instructions, the LSQ handles address computation and cache access; the `execute(xc, trace_data)` method handles the data manipulation (sign extension, store data preparation, etc.).
+The pyisa-generated `execute(xc, trace_data)` method on each instruction class performs the actual computation — reading source operands from the `ExecContext` (which maps to renamed physical registers), performing the operation, and writing results back.
 
-For loads, the LSQ computes the effective address, checks for store forwarding, and issues a D-Cache request. The load writeback is asynchronous — it occurs when the cache response arrives.
+#### 3.3.3 Integration with O3 Pipeline
 
-For stores, the LSQ computes the address and stores the data in the SQ entry. The actual D-Cache writeback happens after the store commits.
+| Phased Phase | O3 Pipeline Stage | Operations |
+|--------------|-------------------|------------|
+| Phase A | Issue | Read source operands from PhysRegFile; FU allocation |
+| Phase B | Execute | Pure computation in FU; for LSU, compute effective address |
+| Phase B2 | Execute (LSU only) | D-Cache access for loads/stores |
+| Phase C | Writeback | Write results to PhysRegFile; update Scoreboard; wake dependents |
+
+The central dispatcher `execute_phased()` from `phase_executor.py` is called by the O3 execute stage:
+
+```python
+from pyisa.riscv.phase_executor import execute_phased
+
+# In O3 Execute stage:
+if inst.category in PHASED_COMPATIBLE_CATEGORIES:
+    execute_phased(inst, xc)  # Three-phase execution
+else:
+    inst.execute(xc, trace_data)  # Fallback to monolithic
+```
 
 ### 3.4 Writeback Flow
 
@@ -308,9 +381,76 @@ The PhysRegFile is purely a storage block — it has no notion of instruction se
 
 ---
 
-## 4. Key Events
+## 4. Instruction Categories
 
-### 4.1 Instruction Dispatch
+The phased execution model categorizes instructions based on their operand/result signatures. Each instruction has a `category` attribute set by the ISA parser.
+
+### 4.1 Compatible Categories (Phased Execution)
+
+These categories use the full three-phase execution path:
+
+| Category | Description | Operands | Result | Typical opClass |
+|----------|-------------|----------|--------|-----------------|
+| `INT_ALU_RR` | Integer ALU reg-reg (add, sub, xor, etc.) | 2 int src | 1 int dst | IntAluOp |
+| `INT_ALU_RI` | Integer ALU reg-imm (addi, slli, etc.) | 1 int src + imm | 1 int dst | IntAluOp |
+| `INT_ALU_CM_MV` | C.MV (1 src, 1 dst) | 1 int src | 1 int dst | IntAluOp |
+| `LUI_AUIPC` | LUI, AUIPC | pc + imm | 1 int dst | IntAluOp |
+| `BRANCH` | Conditional branches | 2 int src + pc + npc + imm | new_npc | IntAluOp |
+| `JUMP_JAL` | JAL | pc + npc + imm | link + new_npc | IntAluOp |
+| `JUMP_JALR` | JALR | 1 int src + npc + imm | link + new_npc | IntAluOp |
+| `JUMP_CJ` | C.J | pc + imm | new_npc | IntAluOp |
+| `JUMP_CJR` | C.JR | 1 int src | new_npc | IntAluOp |
+| `FPU_RR` | FPU reg-reg | 2 float src | 1 float dst | FloatAddOp, etc. |
+| `FPU_RI` | FPU reg-imm | 1 float src | 1 float dst | FloatAddOp, etc. |
+| `FPU_FMA` | FPU fused multiply-add | 3 float src | 1 float dst | FloatMultOp, etc. |
+| `FPU_COMPARE` | FPU compare | 2 float src | 1 int dst | FloatCmpOp |
+| `FPU_FLOAT_TO_INT` | FCVT float→int | 1 float src | 1 int dst | FloatCvtOp |
+| `FPU_INT_TO_FLOAT` | FCVT int→float | 1 int src | 1 float dst | FloatCvtOp |
+| `LSU_INT_LOAD` | Integer load | 1 int src (base) | 1 int dst | MemReadOp |
+| `LSU_INT_STORE` | Integer store | 2 int src (base+data) | (none) | MemWriteOp |
+| `LSU_FLOAT_LOAD` | Float load | 1 int src (base) | 1 float dst | MemReadOp |
+| `LSU_FLOAT_STORE` | Float store | 1 int + 1 float src | (none) | MemWriteOp |
+
+### 4.2 Incompatible Categories (Fallback to Monolithic)
+
+These categories fall back to `inst.execute(xc)` because they have impure `compute()` methods:
+
+| Category | Description | Why Incompatible |
+|----------|-------------|------------------|
+| `CSR` | CSR read/write | Calls `xc.read_csr()`, `xc.write_csr()` |
+| `SYSTEM_PRIV` | ECALL, EBREAK, MRET, SRET, WFI, etc. | Calls `xc.do_ecall()`, `xc.do_mret()`, etc. |
+| `SYSTEM_FENCE` | FENCE | Calls `xc.do_fence()` |
+| `SYSTEM_FENCE_I` | FENCE.I | Calls `xc.do_fence_i()` |
+| `LSU_ATOMIC` | AMO (amoswap, amoadd, etc.) | Calls `xc.atomic_rmw()` |
+| `LSU_LR_SC` | LR/SC | Calls `xc.load_reserved()`, `xc.store_conditional()` |
+| `ZCMP_STACK` | cm.push, cm.pop, cm.popret, cm.popretz | Multi-register push/pop with memory access |
+| `ZCMP_MV` | cm.mva01s, cm.mvsa01 | Multi-register moves |
+| `PSEUDO_OP` | M5Op | gem5 pseudo-instruction (no-op) |
+| `SYSTEM_VSETVL` | vsetvl, vsetvli, vsetivli | Vector config CSR writes |
+| `VEC_*` | All vector instructions | Vector stubs, not yet implemented |
+
+### 4.3 Dataclasses for Phased Execution
+
+**Operands Dataclasses** (Phase A → Phase B):
+- `IntAluRROperands(src_val_0, src_val_1)`
+- `IntAluRIOperands(src_val_0, imm)`
+- `LuiAuipcOperands(pc_val, imm)`
+- `LsuIntLoadOperands(src_val_0)`
+- `LsuIntStoreOperands(src_val_0, src_val_1)`
+- `BranchOperands(src_val_0, src_val_1, pc_val, npc_val, imm)`
+- `FpuRROperands(src_val_0, src_val_1)`, etc.
+
+**Result Dataclasses** (Phase B → Phase C):
+- `IntAluRRResult(result_0)`
+- `LsuEaResult(eff_addr)` — Phase B output for loads
+- `LsuIntLoadResult(result_0)` — Phase B2 output
+- `BranchResult(new_npc)`, etc.
+
+---
+
+## 5. Key Events
+
+### 5.1 Instruction Dispatch
 
 | Aspect | Description |
 |--------|-------------|
@@ -319,25 +459,34 @@ The PhysRegFile is purely a storage block — it has no notion of instruction se
 | **Actions** | Route instruction to IQ and/or LSQ based on type; set insertion qualifier |
 | **Post-condition** | Instruction allocated in IQ and/or LSQ; dependency tracking initialized |
 
-### 4.2 Instruction Issue
+### 5.2 Instruction Issue
 
 | Aspect | Description |
 |--------|-------------|
 | **Trigger** | All source operands ready (register + memory dependencies resolved) |
 | **Pre-condition** | FU available for the instruction's opClass; no serialization stall |
-| **Actions** | Allocate FU via FUPool; read source operands from PhysRegFile; send to Execute |
-| **Post-condition** | FU marked busy; completion counter started (non-pipelined); instruction removed from ready queue |
+| **Actions** | Allocate FU via FUPool; read source operands from PhysRegFile (Phase A); send to Execute |
+| **Post-condition** | FU marked busy; instruction removed from ready queue; operands available for Phase B |
 
-### 4.3 Instruction Completion (Writeback)
+### 5.3 Instruction Execution (Phased)
+
+| Aspect | Description |
+|--------|-------------|
+| **Trigger** | Instruction issued to FU with operands from Phase A |
+| **Pre-condition** | FU allocated; operands dataclass populated |
+| **Actions** | **Phase B:** `inst.compute(operands)` → Result; **Phase B2 (LSU):** `mem_access()` → Final Result |
+| **Post-condition** | Computation complete; result dataclass ready for Phase C |
+
+### 5.4 Instruction Completion (Writeback)
 
 | Aspect | Description |
 |--------|-------------|
 | **Trigger** | FU completion counter expires (ALU) or load data returns from D-Cache |
-| **Pre-condition** | Instruction has been issued and is executing |
-| **Actions** | Write result to PhysRegFile; set Scoreboard ready bit; wake IQ dependents; update ROB; check for mispredict/violation |
+| **Pre-condition** | Instruction has been issued and executed through Phase B/B2 |
+| **Actions** | **Phase C:** Write result to PhysRegFile; set Scoreboard ready bit; wake IQ dependents; update ROB; check for mispredict/violation |
 | **Post-condition** | Destination register ready; dependent instructions woken; ROB entry updated |
 
-### 4.4 Memory Dependence Resolution
+### 5.5 Memory Dependence Resolution
 
 | Aspect | Description |
 |--------|-------------|
@@ -346,7 +495,7 @@ The PhysRegFile is purely a storage block — it has no notion of instruction se
 | **Actions** | MemDepUnit decrements `memDeps` for each dependent; when `memDeps == 0`, pushes `mdu_wakeup_valid` to IQ |
 | **Post-condition** | Dependent loads become ready for issue (if register operands also ready) |
 
-### 4.5 FU Completion
+### 5.6 FU Completion
 
 | Aspect | Description |
 |--------|-------------|
@@ -355,16 +504,16 @@ The PhysRegFile is purely a storage block — it has no notion of instruction se
 | **Actions** | FUPool asserts `fu_complete_valid` with instruction seqNum; IQ processes completion event |
 | **Post-condition** | FU freed (non-pipelined) or already freed (pipelined); instruction enters writeback |
 
-### 4.6 Scoreboard Readiness Transition
+### 5.7 Scoreboard Readiness Transition
 
 | Aspect | Description |
 |--------|-------------|
-| **Trigger** | Writeback completes for a producing instruction |
+| **Trigger** | Writeback completes for a producing instruction (Phase C) |
 | **Pre-condition** | Destination physical register was marked busy by Rename |
 | **Actions** | `scoreboard->setReg(phys_reg)` — flip bit from 0 to 1; IQ shadow copy updated; IQ walks dependency graph to wake consumers |
 | **Post-condition** | All dependent instructions now see this source as ready; eligible for issue if all other sources also ready |
 
-### 4.7 Squash (Execution Perspective)
+### 5.8 Squash (Execution Perspective)
 
 | Aspect | Description |
 |--------|-------------|
@@ -375,7 +524,7 @@ The PhysRegFile is purely a storage block — it has no notion of instruction se
 
 ---
 
-## 5. Relationship to Control
+## 6. Relationship to Control
 
 The execution subsystem is the **computation substrate** — it performs the actual computation, memory access, register storage, and operand readiness tracking. The control subsystem (Decode, Rename, Commit, RenameMap, FreeList, ROB) provides the **orchestration** — it manages register renaming, resource allocation, program order, and squash recovery.
 
@@ -390,3 +539,53 @@ Key interfaces between execution and control:
 | `wb_rob_update` | Execution → Control | Update ROB completion status |
 | `rename_sb_req` | Control → Scoreboard | Mark destination register busy (unsetReg at allocation) |
 | Backward bus | Control → Execution | Squash signals, nonSpecSeqNum, free entry counts |
+
+---
+
+## 7. Interface Changes for Phased Execution
+
+To support phased execution in O3, the following interfaces are affected:
+
+### 7.1 Instruction Interface
+
+Each `DynInst` carries its `staticInst` (pyisa Instruction) which now includes:
+- `inst.category` — string identifying the phased execution category
+- `inst.compute(operands)` — pure computation method (for compatible categories)
+- `inst.execute(xc, trace_data)` — monolithic execution (fallback)
+
+### 7.2 Execute Stage Interface
+
+The O3 execute stage calls the central dispatcher:
+
+```python
+from pyisa.riscv.phase_executor import execute_phased, PHASED_COMPATIBLE_CATEGORIES
+
+# Check if instruction supports phased execution
+if inst.category in PHASED_COMPATIBLE_CATEGORIES:
+    execute_phased(inst, xc, trace_data)
+else:
+    inst.execute(xc, trace_data)
+```
+
+### 7.3 Issue Stage Changes
+
+For phased execution, the Issue stage performs **Phase A** (operand read):
+- Reads source registers from PhysRegFile using renamed physical register IDs
+- Packages operands into the appropriate dataclass
+- Passes operands to Execute stage alongside the instruction
+
+### 7.4 Writeback Stage Changes
+
+The Writeback stage performs **Phase C** (result write):
+- Receives result dataclass from Execute stage
+- Writes to destination physical registers in PhysRegFile
+- Updates Scoreboard and wakes dependents
+
+---
+
+## 8. References
+
+- **Phased Execution Implementation:** `src/cpu/pyo3/docs/changes/pyisa_Execute_Adaptation/phased_execution_implementation.md`
+- **Phase Executor:** `src/cpu/pyo3/pymtl3/pyisa/riscv/phase_executor.py`
+- **Phase Dataclasses:** `src/cpu/pyo3/pymtl3/pyisa/riscv/phase_dataclasses.py`
+- **ISA Parser:** `src/cpu/pyo3/pymtl3/pyisa/pyisa_parser/isa_parser.py`
