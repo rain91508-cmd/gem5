@@ -13,23 +13,22 @@ Interface Contract
 - spec_update  : buffered (@update_ff); speculatively updates GHR & path_hist
 - correct_req  : buffered (@update_ff); restores from checkpoint, applies
                  correct direction/target, installs target in cache
-- squash_req   : buffered (@update_ff); restores from checkpoint, releases it
+- squash_to_req: buffered (@update_ff); bulk squash — restores GHR+path_hist
+                 from checkpoint, invalidates from bb_idx to tail
 - commit_req   : buffered (@update_ff); releases checkpoint (no restore)
 
 Simulation Interface
 --------------------
-- sim_reset()  : sets reset=True, invokes @update_ff (up_ipred) to clear all
+- sim_reset()  : sets reset=True, invokes @update_ff to clear all
                  state, then sets reset=False
-- sim_tick()   : invokes @update_ff (up_ipred) to process buffered operations
-                 (spec_update, correct, squash, commit)
-- apply_update_ff() : compatibility wrapper that calls s.up_ipred() for
-                 existing test harnesses
+- sim_tick()   : invokes @update_ff to process buffered operations
+                 (spec_update, correct, squash_to, commit)
 
 State Invariants
 ----------------
 1. ghr[tid] and path_hist[tid] always reflect the most recent *committed or
    corrected* speculative state for thread tid.
-2. Every lookup allocates a checkpoint; every correct/squash/commit releases
+2. Every lookup allocates a checkpoint; every correct/squash_to/commit releases
    one.  The checkpoint SRAM head/tail pointers must stay consistent.
 3. num_sets must be a power of 2 (enforced by assertion in construct).
 4. Target cache index = ((pc >> inst_shift) ^ ghr ^ path_hist) & index_mask,
@@ -51,7 +50,7 @@ from .interfaces.bpu_ipred_ifc import (
     IPredLookupReq,
     IPredLookupResp,
     IPredSpecUpdateReq,
-    IPredSquashReq,
+    IPredSquashToReq,
 )
 from .storage_manager_cl import StorageManager
 
@@ -170,10 +169,10 @@ class SimpleIndirectPredictorCL(Component):
             rdy=lambda: True,
             Type=IPredCorrectReq,
         )
-        s.squash_req = CalleeIfcCL(
-            method=s._squash_req_method,
+        s.squash_to_req = CalleeIfcCL(
+            method=s._squash_to_req_method,
             rdy=lambda: True,
-            Type=IPredSquashReq,
+            Type=IPredSquashToReq,
         )
         s.commit_req = CalleeIfcCL(
             method=s._commit_req_method,
@@ -215,14 +214,12 @@ class SimpleIndirectPredictorCL(Component):
                         s._do_spec_update(req)
                     elif op_type == "correct":
                         s._do_correct(req)
-                    elif op_type == "squash":
-                        s._do_squash(req)
+                    elif op_type == "squash_to":
+                        s._do_squash_to(req)
                     elif op_type == "commit":
                         s._do_commit(req)
                 s._pending_updates.clear()
 
-        # Expose for test harness (mock environment calls this directly;
-        # real PyMTL3 runtime invokes @update_ff automatically)
         s.up_ipred = up_ipred
 
     def checkpoint_count(s, tid):
@@ -302,28 +299,19 @@ class SimpleIndirectPredictorCL(Component):
         if req.iPred_correct_valid:
             s._pending_updates.append(("correct", req))
 
-    def _squash_req_method(s, req):
-        """Buffer a squash request for @update_ff."""
-        if req.iPred_squash_valid:
-            s._pending_updates.append(("squash", req))
+    def _squash_to_req_method(s, req):
+        """Buffer a bulk squash_to request for @update_ff.
+
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        O(1) bulk squash — restores GHR+path_hist from checkpoint.
+        """
+        if req.iPred_squash_to_valid:
+            s._pending_updates.append(("squash_to", req))
 
     def _commit_req_method(s, req):
         """Buffer a commit request for @update_ff."""
         if req.iPred_commit_valid:
             s._pending_updates.append(("commit", req))
-
-    # ------------------------------------------------------------------
-    # @update_ff simulation helper
-    # ------------------------------------------------------------------
-
-    def apply_update_ff(s):
-        """Compatibility wrapper: delegates to the @update_ff block.
-
-        In the real PyMTL3 runtime, @update_ff is invoked automatically
-        at the clock edge via sim_tick(). In the mock environment, tests
-        may call this explicitly — it simply forwards to s.up_ipred().
-        """
-        s.up_ipred()
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -395,37 +383,20 @@ class SimpleIndirectPredictorCL(Component):
 
         s._install_target(set_idx, tag, req.iPred_correct_target)
 
-    def _do_squash(s, req):
-        """Squash: restore GHR + path_hist from checkpoint, release checkpoint."""
-        tid = req.iPred_squash_tid
-        hist_idx = req.iPred_squash_bb_idx
-
-        # Read checkpoint and restore
-        ckpt = s._ckpt_sram.get_by_index(hist_idx)
-        if ckpt["valid"]:
-            s.ghr[tid] = ckpt["ghr"]
-            s.path_hist[tid] = ckpt["path_hist"]
-
-        # Release checkpoint (keep entry, free younger ones)
-        s._ckpt_sram.squash_to(tid, hist_idx)
-
-    def _do_squash_to(s, hist_idx):
-        """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from hist_idx to tail.
+    def _do_squash_to(s, req):
+        """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from bb_idx to tail.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        O(1) for prediction restart — read checkpoint, restore GHR and
-        path_hist, update tail pointer.
         """
-        if hist_idx < 0 or hist_idx >= s._ckpt_sram.depth:
+        tid = req.iPred_squash_to_tid
+        bb_idx = req.iPred_squash_to_bb_idx
+        if bb_idx < 0 or bb_idx >= s._ckpt_sram.depth:
             return
-        # Read checkpoint and restore GHR + path_hist
-        ckpt = s._ckpt_sram.get_by_index(hist_idx)
+        ckpt = s._ckpt_sram.get_by_index(bb_idx)
         if ckpt["valid"]:
-            tid = ckpt["tid"]
             s.ghr[tid] = ckpt["ghr"]
             s.path_hist[tid] = ckpt["path_hist"]
-        # Invalidate all entries from hist_idx to tail
-        s._ckpt_sram.squash_to(tid, hist_idx)
+        s._ckpt_sram.squash_to(tid, bb_idx)
 
     def _do_commit(s, req):
         """Commit: release checkpoint (no state restoration needed)."""

@@ -7,11 +7,12 @@ Decoupled frontend mode only, RISC-V 64-bit, requiresBTBHit=true.
 import os
 import sys
 
-# Ensure conftest is loaded for mock pymtl3
+# Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import (
     make_bac,
+    make_bpu,
     make_ftq,
     make_ftq_insert_req,
     make_predict_req,
@@ -22,7 +23,6 @@ from conftest import (
     tick_ftq,
 )
 
-# Re-import BACStatus for test assertions
 from o3.bac_cl import (
     BACStatus,
     BranchType,
@@ -328,9 +328,9 @@ class TestSquashHandling:
         def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
         # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
+        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
 
         # Insert entries with bpred_hist
         bac.ftq.insert(
@@ -352,8 +352,8 @@ class TestSquashHandling:
 
         # Should have called bpu_squash_to once with the oldest anchor
         assert len(call_log) == 1
-        assert call_log[0].squash_to_bb_idx == 10
-        assert call_log[0].squash_to_valid is True
+        assert call_log[0].bpu_squash_to_bb_idx == 10
+        assert call_log[0].bpu_squash_to_valid is True
 
 
 class TestBacResteer:
@@ -665,7 +665,7 @@ class TestGenerateFetchTargets:
 
         # Override BPU interface methods
         bac.bpu.btb.access_req = mock_btb_access
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         return bac
 
@@ -783,7 +783,7 @@ class TestGenerateFetchTargets:
             )
 
         bac.bpu.btb.access_req = mock_btb_access
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
@@ -949,7 +949,7 @@ class TestUpdatePreDecode:
                 bpu_predict_bb_idx=7,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # Insert FTQ entry with no history (fresh prediction needed)
         bac.ftq.insert(
@@ -1204,14 +1204,14 @@ class TestBPUSquashTo:
         def mock_squash_to(req):
             call_log.append(
                 {
-                    "valid": req.squash_to_valid,
-                    "anchor": req.squash_to_bb_idx,
+                    "valid": req.bpu_squash_to_valid,
+                    "anchor": req.bpu_squash_to_bb_idx,
                 }
             )
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
         # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
+        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
 
         # Insert FTQ entries with bpred_hist
         bac.ftq.insert(
@@ -1242,12 +1242,12 @@ class TestBPUSquashTo:
         call_log = []
 
         def mock_squash_to(req):
-            call_log.append(req.squash_to_bb_idx)
+            call_log.append(req.bpu_squash_to_bb_idx)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
         # Mock ftq_get_oldest_bpu_anchor to return the anchor of the entry
         # with bpred_hist=5, skipping the entry with bpred_hist=0
-        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 5
+        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 5
 
         bac.ftq.insert(
             0,
@@ -1279,9 +1279,9 @@ class TestBPUSquashTo:
         def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
         # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor._method = lambda tid: 10
+        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
 
         bac.ftq.insert(
             0,
@@ -1302,14 +1302,14 @@ class TestBPUSquashTo:
 
         # bpu_squash_to should have been called once with the oldest anchor
         assert len(call_log) == 1
-        assert call_log[0].squash_to_bb_idx == 10
-        assert call_log[0].squash_to_valid is True
+        assert call_log[0].bpu_squash_to_bb_idx == 10
+        assert call_log[0].bpu_squash_to_valid is True
 
     def test_squash_to_empty_ftq(self):
         """_squash_bpu_histories on empty FTQ does nothing."""
         bac = make_bac()
         call_log = []
-        bac.bpu_squash_to._method = lambda req: call_log.append(1)
+        bac.bpu_squash_to.method = lambda req: call_log.append(1)
 
         bac._squash_bpu_histories(0)
         assert len(call_log) == 0
@@ -1336,7 +1336,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_bb_idx=7,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         taken, target = bac._do_predict_for_predecode(
             0, 0x1000, BranchType.DirectCond
@@ -1358,7 +1358,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_bb_idx=3,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         taken, target = bac._do_predict_for_predecode(
             0, 0x1000, BranchType.DirectCond
@@ -1386,7 +1386,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_bb_idx=99,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         req = UpdatePreDecodeReq(
             updatepd_req_valid=True,
@@ -1420,7 +1420,7 @@ class TestDoPredictForPredecode:
                 bpu_predict_bb_idx=77,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # FTQ entry with exit at 0x1010
         bac.ftq.insert(
@@ -1464,7 +1464,7 @@ class TestSpecCrossCheckGaps:
         def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
 
         # Insert FTQ entries with bpred_hist for thread 0
         bac.ftq.insert(
@@ -1479,7 +1479,7 @@ class TestSpecCrossCheckGaps:
 
         # Verify tid was passed in the call
         assert len(call_log) == 1
-        assert call_log[0].squash_to_tid == 0
+        assert call_log[0].bpu_squash_to_tid == 0
 
     def test_squash_to_passes_tid_nonzero(self):
         """GAP-2: _squash_bpu_histories passes correct tid for thread != 0."""
@@ -1489,7 +1489,7 @@ class TestSpecCrossCheckGaps:
         def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
 
         # Insert FTQ entries for thread 1
         bac.ftq.insert(
@@ -1506,7 +1506,7 @@ class TestSpecCrossCheckGaps:
         bac._squash_bpu_histories(1)
 
         assert len(call_log) == 1
-        assert call_log[0].squash_to_tid == 1
+        assert call_log[0].bpu_squash_to_tid == 1
 
     def test_status_change_on_ftq_full_in_generation(self):
         """GAP-4: tick() returns status_change=True when FTQ becomes full
@@ -1542,7 +1542,7 @@ class TestSpecCrossCheckGaps:
             )
 
         bac.bpu.btb.access_req = mock_btb_access
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # Tick should generate one FT (filling FTQ to 8/8),
         # causing FTQFull status change.
@@ -1784,10 +1784,7 @@ class TestBPUSMTAndValidation:
         With 2 threads, predictions for both threads should allocate
         distinct indices in the shared StorageManager.
         """
-        from o3.bpred_unit_cl import BPredUnitCL
-
-        bpu = BPredUnitCL(num_threads=2, max_hist_depth=64)
-        bpu.reset = False
+        bpu = make_bpu(num_threads=2, max_hist_depth=64)
 
         # Allocate for thread 0
         idx0 = bpu.hist_buf.alloc(0)
@@ -1810,10 +1807,7 @@ class TestBPUSMTAndValidation:
 
     def test_bpu_update_checks_valid(self):
         """BPU-VALID: _do_update with valid=False causes no state change."""
-        from o3.bpred_unit_cl import BPredUnitCL
-
-        bpu = BPredUnitCL(num_threads=1, max_hist_depth=64)
-        bpu.reset = False
+        bpu = make_bpu(num_threads=1, max_hist_depth=64)
 
         # Allocate a history entry manually
         idx = bpu.hist_buf.alloc(
@@ -1839,7 +1833,7 @@ class TestBPUSMTAndValidation:
         # Call update with valid=False
         req = make_update_req(
             bpu_update_valid=False,
-            bpu_update_bb_idx=idx,
+            bpu_update_done_seqnum=idx,
             bpu_update_tid=0,
         )
         bpu._do_update(req)
@@ -1851,10 +1845,7 @@ class TestBPUSMTAndValidation:
 
     def test_bpu_squash_checks_valid(self):
         """BPU-VALID: _do_squash with valid=False causes no state change."""
-        from o3.bpred_unit_cl import BPredUnitCL
-
-        bpu = BPredUnitCL(num_threads=1, max_hist_depth=64)
-        bpu.reset = False
+        bpu = make_bpu(num_threads=1, max_hist_depth=64)
 
         # Allocate a history entry manually
         idx = bpu.hist_buf.alloc(
@@ -1914,7 +1905,7 @@ class TestBPUSMTAndValidation:
         def mock_squash_to(req):
             call_log.append(req)
 
-        bac.bpu_squash_to._method = mock_squash_to
+        bac.bpu_squash_to.method = mock_squash_to
 
         # Insert FTQ entry with bpu_history_valid=True
         bac.ftq.insert(
@@ -1934,7 +1925,7 @@ class TestBPUSMTAndValidation:
             f"Expected 1 squash_to call for bpu_history_valid=True "
             f"entry, got {len(call_log)}"
         )
-        assert call_log[0].squash_to_bb_idx == 1
+        assert call_log[0].bpu_squash_to_bb_idx == 1
 
 
 class TestBACSpecGapsRound2:
@@ -1968,7 +1959,7 @@ class TestBACSpecGapsRound2:
             )
 
         bac.bpu.btb.access_req = mock_btb_access
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
@@ -2086,7 +2077,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_bb_idx=42,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # Insert FTQ entry with exit at 0x1010
         bac.ftq.insert(
@@ -2153,7 +2144,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_bb_idx=7,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # Insert FTQ entry
         bac.ftq.insert(
@@ -2204,11 +2195,13 @@ class TestRound3Gaps:
     GAP-3 (updatePreDecode bb_idx lookup).
     """
 
-    def test_commit_bb_idx_triggers_bpu_update(self):
-        """GAP-1: commit with bc_bb_idx triggers BPU update (training).
+    def test_commit_done_seqnum_triggers_bpu_update(self):
+        """GAP-1: commit with bc_done_seqnum triggers BPU update (training).
 
         Spec reference: Section 3.4.2.1 — BAC receives the backward bus
-        signal from Commit with bc_bb_idx, and sends a BPU update request.
+        signal from Commit with bc_done_seqnum, and sends a BPU update request.
+        In the new scheme, BPU updates use done_seqnum as the batch commit
+        walk boundary (not bb_idx).
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
@@ -2228,33 +2221,32 @@ class TestRound3Gaps:
 
         # Capture BPU update calls
         update_calls = []
-        original_update = bac.bpu_update_req._method
+        original_update = bac.bpu_update_req.method
 
         def mock_update(req):
             update_calls.append(req)
 
-        bac.bpu_update_req._method = mock_update
+        bac.bpu_update_req.method = mock_update
 
-        # Tick with commit bc_bb_idx=42 and bc_branch_taken=True
+        # Tick with commit bc_done_seqnum=42 (batch commit walk boundary)
         tick_req = make_tick_req(
-            bc_bb_idx=[42],
-            bc_branch_taken=[True],
+            bc_done_seqnum=[42],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # Verify BPU update was called with the correct bb_idx
+        # Verify BPU update was called with the correct done_seqnum
         assert (
             len(update_calls) == 1
         ), f"Expected 1 BPU update call, got {len(update_calls)}"
-        assert update_calls[0].bpu_update_bb_idx == 42, (
-            f"BPU update should have bb_idx=42, "
-            f"got {update_calls[0].bpu_update_bb_idx}"
+        assert update_calls[0].bpu_update_done_seqnum == 42, (
+            f"BPU update should have done_seqnum=42, "
+            f"got {update_calls[0].bpu_update_done_seqnum}"
         )
         assert update_calls[0].bpu_update_valid is True
 
-    def test_commit_bb_idx_no_update_when_zero(self):
-        """GAP-1: commit with bc_bb_idx=0 does NOT trigger BPU update."""
+    def test_commit_done_seqnum_no_update_when_zero(self):
+        """GAP-1: commit with bc_done_seqnum=0 does NOT trigger BPU update."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
 
@@ -2264,19 +2256,18 @@ class TestRound3Gaps:
         def mock_update(req):
             update_calls.append(req)
 
-        bac.bpu_update_req._method = mock_update
+        bac.bpu_update_req.method = mock_update
 
-        # Tick with commit bc_bb_idx=0 (no valid bb_idx)
+        # Tick with commit bc_done_seqnum=0 (no valid seqnum)
         tick_req = make_tick_req(
-            bc_bb_idx=[0],
-            bc_branch_taken=[False],
+            bc_done_seqnum=[0],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
         # Verify BPU update was NOT called
         assert len(update_calls) == 0, (
-            f"Expected 0 BPU update calls when bc_bb_idx=0, "
+            f"Expected 0 BPU update calls when bc_done_seqnum=0, "
             f"got {len(update_calls)}"
         )
 
@@ -2304,7 +2295,7 @@ class TestRound3Gaps:
                 bpu_predict_bb_idx=42,
             )
 
-        bac.bpu_predict_req._method = mock_predict
+        bac.bpu_predict_req.method = mock_predict
 
         # Insert FTQ entry for thread 1 with BTB type=DirectCond
         bac.ftq.insert(

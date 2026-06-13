@@ -1,4 +1,4 @@
-"""BPredUnit Block Spec Section 3.8.4 — RAS internal interface."""
+"""Section 3.8.4 — RAS internal interface. Per-entry squash eliminated; replaced by bulk squash_to."""
 
 from dataclasses import (
     dataclass,
@@ -46,17 +46,17 @@ class RASPushReq:
 class RASPushResp:
     """RAS push response."""
 
-    ras_push_hist_idx: int = 0  # history index
+    ras_push_bb_idx: int = 0  # basic block index
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "ras_push_hist_idx": _u8(self.ras_push_hist_idx),
+            "ras_push_bb_idx": _u8(self.ras_push_bb_idx),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RASPushResp":
         return cls(
-            ras_push_hist_idx=d.get("ras_push_hist_idx", 0),
+            ras_push_bb_idx=d.get("ras_push_bb_idx", 0),
         )
 
 
@@ -87,13 +87,13 @@ class RASPopResp:
 
     ras_pop_target: int = 0  # return target (AddrWidth)
     ras_pop_empty: bool = False  # RAS empty
-    ras_pop_hist_idx: int = 0  # history index
+    ras_pop_bb_idx: int = 0  # basic block index
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ras_pop_target": _u64(self.ras_pop_target),
             "ras_pop_empty": bool(self.ras_pop_empty),
-            "ras_pop_hist_idx": _u8(self.ras_pop_hist_idx),
+            "ras_pop_bb_idx": _u8(self.ras_pop_bb_idx),
         }
 
     @classmethod
@@ -101,31 +101,31 @@ class RASPopResp:
         return cls(
             ras_pop_target=d.get("ras_pop_target", 0),
             ras_pop_empty=d.get("ras_pop_empty", False),
-            ras_pop_hist_idx=d.get("ras_pop_hist_idx", 0),
+            ras_pop_bb_idx=d.get("ras_pop_bb_idx", 0),
         )
 
 
 @dataclass
-class RASSquashReq:
-    """RAS squash request."""
+class RASSquashToReq:
+    """RAS bulk squash_to request."""
 
-    ras_squash_valid: bool = False  # squash valid
-    ras_squash_tid: int = 0  # thread ID
-    ras_squash_hist_idx: int = 0  # history index
+    ras_squash_to_valid: bool = False  # squash_to valid
+    ras_squash_to_tid: int = 0  # thread ID
+    ras_squash_to_bb_idx: int = -1  # basic block index anchor
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "ras_squash_valid": bool(self.ras_squash_valid),
-            "ras_squash_tid": self.ras_squash_tid,
-            "ras_squash_hist_idx": _u8(self.ras_squash_hist_idx),
+            "ras_squash_to_valid": bool(self.ras_squash_to_valid),
+            "ras_squash_to_tid": self.ras_squash_to_tid,
+            "ras_squash_to_bb_idx": self.ras_squash_to_bb_idx & 0xFF,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RASSquashReq":
+    def from_dict(cls, d: Dict[str, Any]) -> "RASSquashToReq":
         return cls(
-            ras_squash_valid=d.get("ras_squash_valid", False),
-            ras_squash_tid=d.get("ras_squash_tid", 0),
-            ras_squash_hist_idx=d.get("ras_squash_hist_idx", 0),
+            ras_squash_to_valid=d.get("ras_squash_to_valid", False),
+            ras_squash_to_tid=d.get("ras_squash_to_tid", 0),
+            ras_squash_to_bb_idx=d.get("ras_squash_to_bb_idx", -1),
         )
 
 
@@ -137,7 +137,7 @@ class RASCommitReq:
     ras_commit_tid: int = 0  # thread ID
     ras_commit_mispredict: bool = False  # mispredict flag
     ras_commit_br_type: int = 0  # branch type (BranchTypeWidth=3)
-    ras_commit_hist_idx: int = 0  # history index
+    ras_commit_bb_idx: int = 0  # basic block index
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -145,7 +145,7 @@ class RASCommitReq:
             "ras_commit_tid": self.ras_commit_tid,
             "ras_commit_mispredict": bool(self.ras_commit_mispredict),
             "ras_commit_br_type": self.ras_commit_br_type & 0x7,
-            "ras_commit_hist_idx": _u8(self.ras_commit_hist_idx),
+            "ras_commit_bb_idx": _u8(self.ras_commit_bb_idx),
         }
 
     @classmethod
@@ -155,5 +155,5 @@ class RASCommitReq:
             ras_commit_tid=d.get("ras_commit_tid", 0),
             ras_commit_mispredict=d.get("ras_commit_mispredict", False),
             ras_commit_br_type=d.get("ras_commit_br_type", 0),
-            ras_commit_hist_idx=d.get("ras_commit_hist_idx", 0),
+            ras_commit_bb_idx=d.get("ras_commit_bb_idx", 0),
         )

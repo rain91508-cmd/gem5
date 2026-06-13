@@ -36,9 +36,8 @@ class FTQHeadEntry:
     """FTQ head entry data (combinational output to Fetch).
 
     Spec reference: Section 2.1 FTQ Entry Structure, Section 3.2 ftq_head_entry.
-    Note: bb_idx is the universal index into StorageManager (replaces seqnum).
-    Note: actually_taken is stored in BPU metadata, not in FTQ entry.
-    Note: bpred_hist removed; bb_idx is the universal index for BPU lookups.
+    bb_idx is the universal checkpoint index allocated by BPU during predict(),
+    carried through FTQ to Fetch for O(1) squash_to operations.
     """
 
     ft_bb_idx: int = (

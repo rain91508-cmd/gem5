@@ -7,11 +7,14 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.gshare_cl import GshareCL
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -20,14 +23,17 @@ from o3.interfaces.bpu_cpred_ifc import (
 def make_gshare(
     ghr_width=4, num_counters=16, inst_shift=2, num_threads=1, hist_depth=8
 ):
-    """Create a GshareCL instance with small parameters for testing."""
-    return GshareCL(
+    """Create a GshareCL DUT with real pymtl3 simulation setup."""
+    dut = GshareCL(
         ghr_width=ghr_width,
         num_counters=num_counters,
         inst_shift=inst_shift,
         num_threads=num_threads,
         hist_depth=hist_depth,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +115,7 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=True,
         )
         g.update_hist_req(req)
-        g.apply_update_ff()
+        g.sim_tick()
         # GHR was 0, shifted left | 1 = 1
         assert g.ghr[0] == 1
 
@@ -125,7 +131,7 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=False,
         )
         g.update_hist_req(req)
-        g.apply_update_ff()
+        g.sim_tick()
         # GHR was 0b1010, shifted left = 0b10100, masked to 4 bits = 0b0100
         assert g.ghr[0] == 0b0100
 
@@ -141,7 +147,7 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=True,
         )
         g.update_hist_req(req)
-        g.apply_update_ff()
+        g.sim_tick()
         # GHR was 0b1111, shifted left = 0b11110, | 1 = 0b11111, masked to 4 bits = 0b1111
         assert g.ghr[0] == 0b1111
 
@@ -166,7 +172,7 @@ class TestGshareTrain:
             cPred_train_taken=True,
         )
         g.train_req(req)
-        g.apply_update_ff()
+        g.sim_tick()
         assert g.counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
@@ -181,7 +187,7 @@ class TestGshareTrain:
             cPred_train_taken=False,
         )
         g.train_req(req)
-        g.apply_update_ff()
+        g.sim_tick()
         assert g.counters[idx] == 1
 
     def test_train_consumes_checkpoint(self):
@@ -206,7 +212,7 @@ class TestGshareTrain:
             cPred_train_bb_idx=bb_idx,
         )
         g.train_req(train_req)
-        g.apply_update_ff()
+        g.sim_tick()
         # Checkpoint should be consumed (released from head)
         assert g._chkpt.count[0] == 0
 
@@ -235,13 +241,13 @@ class TestGshareSquash:
         g.ghr[0] = 0b1111
 
         # Squash should restore GHR from checkpoint
-        squash_req = CPredSquashReq(
-            cPred_squash_valid=True,
-            cPred_squash_tid=0,
-            cPred_squash_bb_idx=bb_idx,
+        squash_req = CPredSquashToReq(
+            cPred_squash_to_valid=True,
+            cPred_squash_to_tid=0,
+            cPred_squash_to_bb_idx=bb_idx,
         )
-        g.squash_req(squash_req)
-        g.apply_update_ff()
+        g.squash_to_req(squash_req)
+        g.sim_tick()
         assert g.ghr[0] == 0
 
     def test_squash_releases_checkpoint(self):
@@ -256,13 +262,13 @@ class TestGshareSquash:
         bb_idx = resp.cPred_lookup_bb_idx
         assert g._chkpt.count[0] == 1
 
-        squash_req = CPredSquashReq(
-            cPred_squash_valid=True,
-            cPred_squash_tid=0,
-            cPred_squash_bb_idx=bb_idx,
+        squash_req = CPredSquashToReq(
+            cPred_squash_to_valid=True,
+            cPred_squash_to_tid=0,
+            cPred_squash_to_bb_idx=bb_idx,
         )
-        g.squash_req(squash_req)
-        g.apply_update_ff()
+        g.squash_to_req(squash_req)
+        g.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
         assert g._chkpt.count[0] == 1
 
@@ -301,7 +307,7 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.apply_update_ff()
+        gshare.sim_tick()
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
         assert gshare.ghr[0] == 1
@@ -329,7 +335,7 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.apply_update_ff()
+        gshare.sim_tick()
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
         assert gshare.ghr[0] == 0
 
@@ -360,7 +366,7 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.apply_update_ff()
+        gshare.sim_tick()
         # Counter should NOT have changed
         assert gshare.counters[counter_idx] == counter_before
 
@@ -387,6 +393,6 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.apply_update_ff()
+        gshare.sim_tick()
         # squash_to keeps the anchor; it will be released during commit
         assert gshare._chkpt.count[0] == 1

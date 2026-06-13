@@ -7,6 +7,9 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.bpred_unit_cl import (
     BPredUnitCL,
     BranchType,
@@ -46,8 +49,8 @@ def make_bpu(
     updateBTBAtSquash=False,
     speculativeHistUpdate=True,
 ):
-    """Create a BPredUnitCL instance with sensible defaults for testing."""
-    return BPredUnitCL(
+    """Create a BPredUnitCL DUT with real pymtl3 simulation setup."""
+    dut = BPredUnitCL(
         cpred_type=cpred_type,
         ipred_type=ipred_type,
         bpu_latency=bpu_latency,
@@ -65,6 +68,9 @@ def make_bpu(
         updateBTBAtSquash=updateBTBAtSquash,
         speculativeHistUpdate=speculativeHistUpdate,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 def install_btb_entry(
@@ -135,7 +141,7 @@ class TestBasicPrediction:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_bb_idx=1,
+            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -163,7 +169,7 @@ class TestBasicPrediction:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_bb_idx=1,
+            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -201,7 +207,7 @@ class TestRAS:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_bb_idx=1,
+            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -232,7 +238,7 @@ class TestRAS:
         call_req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_bb_idx=1,
+            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         bpu.predict_req(call_req)
@@ -250,7 +256,7 @@ class TestRAS:
         ret_req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x2000,
-            bpu_predict_bb_idx=2,
+            bpu_predict_seqnum=2,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(ret_req)
@@ -290,7 +296,7 @@ class TestTargetPriority:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -309,7 +315,7 @@ class TestTargetPriority:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=2,
+                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -327,7 +333,7 @@ class TestTargetPriority:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x5000,
-            bpu_predict_bb_idx=1,
+            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -360,7 +366,7 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -375,7 +381,7 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -391,7 +397,7 @@ class TestSquash:
             bpu_squash_tid=0,
         )
         bpu.squash_req(squash_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # Only the anchor entry should remain
         assert sum(bpu.hist_buf.count) == 1
@@ -412,7 +418,7 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -428,7 +434,7 @@ class TestSquash:
             bpu_squash_taken=False,
         )
         bpu.squash_req(squash_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # The history entry should be marked as mispredict
         hist_ptr = resp.bpu_predict_bb_idx
@@ -447,10 +453,11 @@ class TestUpdate:
     """Spec Section 2.4: Update (commit) flow."""
 
     def test_update_commits_oldest_entries(self):
-        """Update commits entries from head up to the target bb_idx.
+        """Update commits entries from head up to done_seqnum boundary.
 
-        Predict two branches, then update with the first entry's bb_idx.
-        The first entry should be committed and released.
+        Predict two branches with distinct seqnums, then update with
+        the first entry's seqnum as done_seqnum. The first entry should
+        be committed and released.
         """
         bpu = make_bpu()
         install_btb_entry(
@@ -462,7 +469,7 @@ class TestUpdate:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=10,
                 bpu_predict_tid=0,
             )
         )
@@ -476,7 +483,7 @@ class TestUpdate:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=20,
                 bpu_predict_tid=0,
             )
         )
@@ -484,15 +491,16 @@ class TestUpdate:
         assert sum(bpu.hist_buf.count) == 2
 
         # Update: commit entries up to and including the first entry
+        # done_seqnum=10 commits all entries with seqnum <= 10
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_bb_idx=resp1.bpu_predict_bb_idx,
+            bpu_update_done_seqnum=10,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
-        # Only the second entry should remain
+        # Only the second entry should remain (seqnum=20 > done_seqnum=10)
         assert sum(bpu.hist_buf.count) == 1
 
 
@@ -523,7 +531,7 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -539,7 +547,8 @@ class TestBTBUpdateAtSquash:
             bpu_squash_taken=True,
         )
         bpu.squash_req(squash_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()  # Process squash, buffers BTB update
+        bpu.sim_tick()  # Process buffered BTB update
 
         # BTB should now have an entry for 0x1000 → 0x3000
         btb_resp = bpu.btb.access_req(
@@ -568,7 +577,7 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -584,7 +593,7 @@ class TestBTBUpdateAtSquash:
             bpu_squash_taken=False,
         )
         bpu.squash_req(squash_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # BTB should still have the original entry (not overwritten)
         btb_resp = bpu.btb.access_req(
@@ -608,7 +617,7 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -624,7 +633,7 @@ class TestBTBUpdateAtSquash:
             bpu_squash_taken=True,
         )
         bpu.squash_req(squash_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # BTB should NOT have been updated at squash time
         btb_resp = bpu.btb.access_req(
@@ -669,7 +678,7 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -686,20 +695,21 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
         assert bpu.drain_complete_req(None) is False
 
-        # Commit the entry
+        # Commit the entry using done_seqnum (not bb_idx)
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+            bpu_update_done_seqnum=1,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()  # Process update, buffers cpred train (releases checkpoint)
+        bpu.sim_tick()  # Process cpred train, releases checkpoint from SRAM
 
         assert bpu.drain_complete_req(None) is True
 
@@ -715,7 +725,7 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -746,7 +756,7 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -778,7 +788,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -786,7 +796,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=2,
+                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -797,7 +807,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x3000,
-                bpu_predict_bb_idx=3,
+                bpu_predict_seqnum=3,
                 bpu_predict_tid=0,
             )
         )
@@ -816,7 +826,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -827,7 +837,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=2,
+                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -856,7 +866,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -867,7 +877,7 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_bb_idx=2,
+                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -913,7 +923,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x500,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -932,7 +942,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -950,11 +960,11 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit both entries
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_bb_idx=resp2.bpu_predict_bb_idx,
+            bpu_update_done_seqnum=resp2.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # Only the call should trigger a BTB update, not the return
         assert btb_update_count[0] == 1
@@ -983,7 +993,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1001,11 +1011,11 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit the entry
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+            bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # The indirect branch should NOT trigger a BTB update
         assert btb_update_count[0] == 0
@@ -1027,7 +1037,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1045,11 +1055,11 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit the entry
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+            bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # Conditional branch SHOULD trigger a BTB update
         assert btb_update_count[0] == 1
@@ -1083,7 +1093,7 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1101,11 +1111,11 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
-        bpu.apply_update_ff()
+        bpu.sim_tick()
         resp = bpu.get_pipeline_response()
         assert resp.bpu_predict_resp_valid is True
 
@@ -1120,7 +1130,7 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1138,11 +1148,11 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
-        bpu.apply_update_ff()
+        bpu.sim_tick()
         bpu.get_pipeline_response()  # consume the response
         assert bpu._pipe_occupied is False
 
@@ -1157,7 +1167,7 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1187,7 +1197,7 @@ class TestBPUSquashTo:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1195,7 +1205,7 @@ class TestBPUSquashTo:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x200,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1204,12 +1214,12 @@ class TestBPUSquashTo:
         # Squash to the first entry's anchor (keeps first, frees second)
         bpu.squash_to_req(
             BPUSquashToReq(
-                squash_to_valid=True,
-                squash_to_tid=0,
-                squash_to_bb_idx=resp1.bpu_predict_bb_idx,
+                bpu_squash_to_valid=True,
+                bpu_squash_to_tid=0,
+                bpu_squash_to_bb_idx=resp1.bpu_predict_bb_idx,
             )
         )
-        bpu.apply_update_ff()
+        bpu.sim_tick()
 
         # Only the anchor entry should remain
         assert sum(bpu.hist_buf.count) == 1
@@ -1235,11 +1245,11 @@ class TestBPUPerfCounters:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_bb_idx=1,
+                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
-        bpu.apply_update_ff()  # flush buffered perf counter
+        bpu.sim_tick()  # flush buffered perf counter
         assert bpu.perf_branches == 1
 
     def test_perf_mispredicts_increments_on_mispredict_commit(self):
@@ -1249,7 +1259,7 @@ class TestBPUPerfCounters:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_bb_idx=0,
+                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1264,14 +1274,14 @@ class TestBPUPerfCounters:
                 bpu_squash_taken=True,
             )
         )
-        bpu.apply_update_ff()
+        bpu.sim_tick()
         # Commit the mispredicted entry
         bpu.update_req(
             BPUUpdateReq(
                 bpu_update_valid=True,
-                bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+                bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
                 bpu_update_tid=0,
             )
         )
-        bpu.apply_update_ff()
+        bpu.sim_tick()
         assert bpu.perf_mispredicts == 1

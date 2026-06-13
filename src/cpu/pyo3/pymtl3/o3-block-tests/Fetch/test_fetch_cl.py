@@ -464,7 +464,14 @@ class TestSquashAtFetchCL:
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_pc() == 0x2000
-        # After sim_tick(), Squashing transitions to FtqWait (empty fetch queue)
+        # do_squash() sets _status=Squashing immediately (combinational).
+        # _check_signals_and_update() sets _next_status=FtqWait.
+        # latch_state() runs at the start of the NEXT sim_tick(), so
+        # we need another tick to see FtqWait.  Clear bc_snapshot first
+        # to prevent re-squashing.
+        assert pt.get_status() == FetchStatus.Squashing
+        fetch._bc_snapshot[0] = None
+        fetch.sim_tick()
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f101_decode_squash_calls_do_squash(self):
@@ -479,7 +486,10 @@ class TestSquashAtFetchCL:
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_pc() == 0x3000
-        # After sim_tick(), Squashing transitions to FtqWait (empty fetch queue)
+        # Same pipeline delay as f100: need another tick for FtqWait
+        assert pt.get_status() == FetchStatus.Squashing
+        fetch._bc_snapshot[0] = None
+        fetch.sim_tick()
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f102_trap_pending_sets_flag(self):
@@ -505,6 +515,12 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.bc_decode_block_to_fetch[0] = True
         fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        # _next_stalls_decode is set in _process_cycle (combinational),
+        # but _stalls is latched from _next_stalls_decode in @update_ff
+        # which runs at the START of the next sim_tick().
+        assert fetch._next_stalls_decode[0] is True
+        fetch._bc_snapshot[0] = None
         fetch.sim_tick()
         assert fetch._stalls[0].decode is True
 
@@ -538,7 +554,10 @@ class TestSquashAtFetchCL:
         # commit squash first (PC=0x2000), then decode squash (PC=0x3000)
         # The decode squash overwrites since it's processed second
         assert pt.get_pc() == 0x3000
-        # After sim_tick(), Squashing transitions to FtqWait (empty fetch queue)
+        # Same pipeline delay as f100: need another tick for FtqWait
+        assert pt.get_status() == FetchStatus.Squashing
+        fetch._bc_snapshot[0] = None
+        fetch.sim_tick()
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f106_squash_redirects_pc(self):
@@ -583,8 +602,13 @@ class TestSquashAtFetchCL:
         bc.bc_fetch_next_pc[0] = 0x2000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
-        # delayed_commit is set by do_squash() but cleared when
-        # Squashing transitions to FtqWait (Section 2.11)
+        # do_squash() sets delayed_commit=True immediately (combinational).
+        # _check_signals_and_update() sets _next_delayed_commit=False
+        # (Squashing→FtqWait transition).  latch_state() runs at the
+        # start of the NEXT sim_tick(), so we need another tick.
+        assert pt.get_delayed_commit() is True
+        fetch._bc_snapshot[0] = None
+        fetch.sim_tick()
         assert pt.get_delayed_commit() is False
 
 

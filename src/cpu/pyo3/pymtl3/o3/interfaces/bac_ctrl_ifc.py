@@ -16,6 +16,7 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
+    _u48,
     _u8,
     _u64,
 )
@@ -48,6 +49,9 @@ class BACTickReq:
     bc_branch_taken: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # Actual branch direction (valid with mispredict)
+    bc_done_seqnum: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )  # SeqNumWidth=48, done seqnum for BPU batch commit walk boundary
 
     # --- Decode signals (Section 3.3.2) ---
     bc_decode_squash: List[bool] = field(
@@ -86,6 +90,7 @@ class BACTickReq:
             ),
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_branch_taken": list(self.bc_branch_taken),
+            "bc_done_seqnum": [_u48(v) for v in self.bc_done_seqnum],
             "bc_decode_squash": list(self.bc_decode_squash),
             "bc_decode_next_pc": [_u64(v) for v in self.bc_decode_next_pc],
             "bc_decode_branch_mispredict": list(
@@ -110,6 +115,7 @@ class BACTickReq:
             ),
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_branch_taken=d.get("bc_branch_taken", [False] * P.MaxThreads),
+            bc_done_seqnum=d.get("bc_done_seqnum", [0] * P.MaxThreads),
             bc_decode_squash=d.get("bc_decode_squash", [False] * P.MaxThreads),
             bc_decode_next_pc=d.get("bc_decode_next_pc", [0] * P.MaxThreads),
             bc_decode_branch_mispredict=d.get(

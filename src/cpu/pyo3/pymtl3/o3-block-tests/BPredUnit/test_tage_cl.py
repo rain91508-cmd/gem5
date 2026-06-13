@@ -7,10 +7,13 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -29,8 +32,8 @@ def make_tage(
     hist_depth=8,
     speculative_hist_update=True,
 ):
-    """Create a TAGECL instance with small parameters for testing."""
-    return TAGECL(
+    """Create a TAGECL DUT with real pymtl3 simulation setup."""
+    dut = TAGECL(
         num_tables=num_tables,
         max_hist=max_hist,
         base_size=base_size,
@@ -42,6 +45,9 @@ def make_tage(
         hist_depth=hist_depth,
         speculative_hist_update=speculative_hist_update,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +120,7 @@ class TestTAGEUpdateHist:
             cPred_update_hist_taken=True,
         )
         t.update_hist_req(req)
-        t.apply_update_ff()
+        t.sim_tick()
         # GHR was 0, shifted left | 1 = 1
         assert t.ghr[0] == 1
 
@@ -128,7 +134,7 @@ class TestTAGEUpdateHist:
             cPred_update_hist_taken=True,
         )
         t.update_hist_req(req)
-        t.apply_update_ff()
+        t.sim_tick()
         # Path history should have been shifted and updated with PC bits
         # path_hist = (path_hist << 1) | ((pc >> inst_shift) & 1)
         expected = (0 << 1) | ((0x100 >> 2) & 1)
@@ -160,13 +166,13 @@ class TestTAGESquash:
         t.path_hist[0] = 0xFF
 
         # Squash should restore GHR and path_hist from checkpoint
-        squash_req = CPredSquashReq(
-            cPred_squash_valid=True,
-            cPred_squash_tid=0,
-            cPred_squash_bb_idx=bb_idx,
+        squash_req = CPredSquashToReq(
+            cPred_squash_to_valid=True,
+            cPred_squash_to_tid=0,
+            cPred_squash_to_bb_idx=bb_idx,
         )
-        t.squash_req(squash_req)
-        t.apply_update_ff()
+        t.squash_to_req(squash_req)
+        t.sim_tick()
         assert t.ghr[0] == 0
         assert t.path_hist[0] == 0
 
@@ -182,13 +188,13 @@ class TestTAGESquash:
         bb_idx = resp.cPred_lookup_bb_idx
         assert t._chkpt.count[0] == 1
 
-        squash_req = CPredSquashReq(
-            cPred_squash_valid=True,
-            cPred_squash_tid=0,
-            cPred_squash_bb_idx=bb_idx,
+        squash_req = CPredSquashToReq(
+            cPred_squash_to_valid=True,
+            cPred_squash_to_tid=0,
+            cPred_squash_to_bb_idx=bb_idx,
         )
-        t.squash_req(squash_req)
-        t.apply_update_ff()
+        t.squash_to_req(squash_req)
+        t.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
         assert t._chkpt.count[0] == 1
 
@@ -228,7 +234,7 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.apply_update_ff()
+        t.sim_tick()
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
         assert t.ghr[0] == 1
@@ -261,7 +267,7 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.apply_update_ff()
+        t.sim_tick()
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
         assert t.ghr[0] == 0
 
@@ -289,7 +295,7 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        tage.apply_update_ff()
+        tage.sim_tick()
         assert tage.base_table[base_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
@@ -315,6 +321,6 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.apply_update_ff()
+        t.sim_tick()
         # squash_to keeps the anchor; it will be released during commit
         assert t._chkpt.count[0] == 1

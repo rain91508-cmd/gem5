@@ -136,8 +136,12 @@ class FetchCL(Component):
 
         # --- Instantiate sub-components ---
         # PerThreadFetchCL: per-thread fetch state machines (Section 2.8)
-        s._per_thread = [
-            PerThreadFetchCL(
+        # Each sub-component must be registered as a named attribute so that
+        # pymtl3 recognizes it during elaboration.  We also keep a list for
+        # convenient indexed access.
+        s._per_thread = []
+        for i in range(max_threads):
+            pt = PerThreadFetchCL(
                 tid=i,
                 fetch_width=fetch_width,
                 fetch_queue_size=fetch_queue_size,
@@ -145,8 +149,8 @@ class FetchCL(Component):
                 cache_blk_size=cache_blk_size,
                 inst_size=inst_size,
             )
-            for i in range(max_threads)
-        ]
+            setattr(s, f"per_thread_{i}", pt)
+            s._per_thread.append(pt)
 
         # ===================================================================
         # Current-cycle state (latched in @update_ff)

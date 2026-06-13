@@ -1,4 +1,4 @@
-"""BPredUnit Block Spec Section 3.8.2 — Conditional Predictor internal interface."""
+"""Section 3.8.2 — Conditional Predictor internal interface. Per-entry squash eliminated; replaced by bulk squash_to."""
 
 from dataclasses import (
     dataclass,
@@ -136,24 +136,24 @@ class CPredTrainReq:
 
 
 @dataclass
-class CPredSquashReq:
-    """Conditional predictor squash request."""
+class CPredSquashToReq:
+    """Conditional predictor bulk squash_to request."""
 
-    cPred_squash_valid: bool = False  # squash valid
-    cPred_squash_tid: int = 0  # thread ID
-    cPred_squash_bb_idx: int = 0  # basic block index
+    cPred_squash_to_valid: bool = False  # squash_to valid
+    cPred_squash_to_tid: int = 0  # thread ID
+    cPred_squash_to_bb_idx: int = -1  # basic block index anchor
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "cPred_squash_valid": bool(self.cPred_squash_valid),
-            "cPred_squash_tid": self.cPred_squash_tid,
-            "cPred_squash_bb_idx": _u8(self.cPred_squash_bb_idx),
+            "cPred_squash_to_valid": bool(self.cPred_squash_to_valid),
+            "cPred_squash_to_tid": self.cPred_squash_to_tid,
+            "cPred_squash_to_bb_idx": self.cPred_squash_to_bb_idx & 0xFF,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "CPredSquashReq":
+    def from_dict(cls, d: Dict[str, Any]) -> "CPredSquashToReq":
         return cls(
-            cPred_squash_valid=d.get("cPred_squash_valid", False),
-            cPred_squash_tid=d.get("cPred_squash_tid", 0),
-            cPred_squash_bb_idx=d.get("cPred_squash_bb_idx", 0),
+            cPred_squash_to_valid=d.get("cPred_squash_to_valid", False),
+            cPred_squash_to_tid=d.get("cPred_squash_to_tid", 0),
+            cPred_squash_to_bb_idx=d.get("cPred_squash_to_bb_idx", -1),
         )

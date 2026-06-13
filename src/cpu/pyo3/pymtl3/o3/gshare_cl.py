@@ -22,7 +22,7 @@ from pymtl3 import *
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -48,15 +48,15 @@ class GshareCL(Component):
     Interface Contract
     ------------------
     - lookup_req: rdy when checkpoint SRAM is not full
-    - update_hist_req / train_req / squash_req: always rdy
-    - sim_tick() drives the @update_ff block (up_gshare) which commits
+    - update_hist_req / train_req / squash_to_req: always rdy
+    - sim_tick() drives the @update_ff block which commits
       all buffered state mutations; sim_reset() drives it with s.reset=True
 
     State Invariants
     ----------------
     - counters[i] in [0, 3] for all i
     - ghr[tid] always masked by _ghr_mask
-    - _pending_updates empty at cycle boundaries (after up_gshare)
+    - _pending_updates empty at cycle boundaries (after @update_ff)
     """
 
     def construct(
@@ -91,10 +91,6 @@ class GshareCL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
-        # RTL convertibility note: _pending_updates uses dynamic Python list
-        # with .append()/.clear(). For RTL conversion, replace with a
-        # fixed-size array + valid flags (max per-cycle ops bounded by
-        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -113,10 +109,10 @@ class GshareCL(Component):
             rdy=lambda: True,
             Type=CPredTrainReq,
         )
-        s.squash_req = CalleeIfcCL(
-            method=s._squash_req_method,
+        s.squash_to_req = CalleeIfcCL(
+            method=s._squash_to_req_method,
             rdy=lambda: True,
-            Type=CPredSquashReq,
+            Type=CPredSquashToReq,
         )
 
         # ------------------------------------------------------------------
@@ -130,7 +126,7 @@ class GshareCL(Component):
             On reset (s.reset): clear counters, GHR, checkpoints, and
             pending updates.
             On normal cycle: process all pending update_hist, train, and
-            squash operations, then clear the pending buffer.
+            squash_to operations, then clear the pending buffer.
             """
             if s.reset:
                 # Reset all counters to zero
@@ -150,8 +146,8 @@ class GshareCL(Component):
                         s._do_update_hist(req)
                     elif op_type == "train":
                         s._do_train(req)
-                    elif op_type == "squash":
-                        s._do_squash(req)
+                    elif op_type == "squash_to":
+                        s._do_squash_to(req)
                 s._pending_updates.clear()
 
         s.up_gshare = up_gshare
@@ -210,23 +206,15 @@ class GshareCL(Component):
         if req.cPred_train_valid:
             s._pending_updates.append(("train", req))
 
-    def _squash_req_method(s, req):
-        """Buffer a squash request for @update_ff."""
-        if req.cPred_squash_valid:
-            s._pending_updates.append(("squash", req))
+    def _squash_to_req_method(s, req):
+        """Buffer a bulk squash_to request for @update_ff.
 
-    # ------------------------------------------------------------------
-    # @update_ff simulation helper
-    # ------------------------------------------------------------------
-
-    def apply_update_ff(s):
-        """Compatibility wrapper: delegates to the @update_ff block.
-
-        In the real PyMTL3 runtime, @update_ff is invoked automatically
-        by sim_tick() at the clock edge.  In the mock environment, tests
-        may call this method explicitly to flush pending operations.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        O(1) bulk squash — restores GHR from checkpoint, invalidates
+        from bb_idx to tail.
         """
-        s.up_gshare()
+        if req.cPred_squash_to_valid:
+            s._pending_updates.append(("squash_to", req))
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -284,27 +272,15 @@ class GshareCL(Component):
             if bb_idx < s._chkpt.depth:
                 s._chkpt.release_head(tid)
 
-    def _do_squash(s, req):
-        """Restore GHR from checkpoint and release it."""
-        tid = req.cPred_squash_tid
-        bb_idx = req.cPred_squash_bb_idx
-
-        # Read checkpoint and restore GHR
-        if bb_idx < s._chkpt.depth:
-            entry = s._chkpt.get_by_index(bb_idx)
-            if entry["valid"]:
-                s.ghr[tid] = entry["ghr"]
-            s._chkpt.squash_to(tid, bb_idx)
-
-    def _do_squash_to(s, tid, bb_idx):
+    def _do_squash_to(s, req):
         """Bulk squash: restore GHR from checkpoint, invalidate from bb_idx to tail.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR,
         update tail pointer.
-
-        Called by BPredUnitCL for O(1) bulk squash per Section 3.5.2.
         """
+        tid = req.cPred_squash_to_tid
+        bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s._chkpt.depth:
             return
         # Read checkpoint and restore GHR

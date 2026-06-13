@@ -7,6 +7,9 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.indirect_pred_cl import SimpleIndirectPredictorCL
 from o3.interfaces.bpu_ipred_ifc import (
     IPredCommitReq,
@@ -14,7 +17,7 @@ from o3.interfaces.bpu_ipred_ifc import (
     IPredLookupReq,
     IPredLookupResp,
     IPredSpecUpdateReq,
-    IPredSquashReq,
+    IPredSquashToReq,
 )
 
 
@@ -28,8 +31,8 @@ def make_ipred(
     num_threads=1,
     hist_depth=8,
 ):
-    """Create a SimpleIndirectPredictorCL with small parameters for testing."""
-    return SimpleIndirectPredictorCL(
+    """Create a SimpleIndirectPredictorCL DUT with real pymtl3 simulation setup."""
+    dut = SimpleIndirectPredictorCL(
         num_entries=num_entries,
         assoc=assoc,
         tag_bits=tag_bits,
@@ -39,6 +42,9 @@ def make_ipred(
         num_threads=num_threads,
         hist_depth=hist_depth,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +124,7 @@ class TestIPredCorrect:
             iPred_correct_bb_idx=bb_idx,
         )
         ipred.correct_req(correct_req)
-        ipred.apply_update_ff()
+        ipred.sim_tick()
 
         # Step 3: Lookup again — should now hit with the corrected target
         resp2 = ipred.lookup_req(lookup_req)
@@ -160,18 +166,18 @@ class TestIPredSquash:
             iPred_spec_update_bb_idx=bb_idx,
         )
         ipred.spec_update_req(spec_req)
-        ipred.apply_update_ff()
+        ipred.sim_tick()
         # GHR should now be 1 (was 0, shifted left | 1)
         assert ipred.ghr[0] == 1
 
         # Step 3: Squash — should restore GHR to 0
-        squash_req = IPredSquashReq(
-            iPred_squash_valid=True,
-            iPred_squash_tid=0,
-            iPred_squash_bb_idx=bb_idx,
+        squash_req = IPredSquashToReq(
+            iPred_squash_to_valid=True,
+            iPred_squash_to_tid=0,
+            iPred_squash_to_bb_idx=bb_idx,
         )
-        ipred.squash_req(squash_req)
-        ipred.apply_update_ff()
+        ipred.squash_to_req(squash_req)
+        ipred.sim_tick()
         assert ipred.ghr[0] == 0
 
 
@@ -205,7 +211,7 @@ class TestIPredCommit:
             iPred_commit_bb_idx=bb_idx,
         )
         ipred.commit_req(commit_req)
-        ipred.apply_update_ff()
+        ipred.sim_tick()
 
         # Checkpoint should be released
         assert ipred._ckpt_sram.count[0] == 0

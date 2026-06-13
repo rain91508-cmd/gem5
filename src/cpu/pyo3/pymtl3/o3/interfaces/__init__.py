@@ -10,7 +10,7 @@ from .bpu_btb_ifc import (
 from .bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -20,7 +20,7 @@ from .bpu_ipred_ifc import (
     IPredLookupReq,
     IPredLookupResp,
     IPredSpecUpdateReq,
-    IPredSquashReq,
+    IPredSquashToReq,
 )
 
 # BPU external interfaces (BAC <-> BPU)
@@ -34,7 +34,7 @@ from .bpu_ras_ifc import (
     RASPopResp,
     RASPushReq,
     RASPushResp,
-    RASSquashReq,
+    RASSquashToReq,
 )
 from .bpu_squash_ifc import (
     BPUSquashReq,

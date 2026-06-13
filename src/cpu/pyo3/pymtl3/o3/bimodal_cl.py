@@ -20,7 +20,7 @@ from pymtl3 import *
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -59,15 +59,17 @@ class BimodalCL(Component):
         No-op (bimodal has no GHR).  Always rdy.
     train_req(req)
         Buffers a training request for the next clock edge.  Always rdy.
-    squash_req(req)
-        Buffers a squash request for the next clock edge.  Always rdy.
+    squash_to_req(req)
+        Buffers a bulk squash_to request for the next clock edge.
+        Always rdy.  Spec reference: Frontend Block Spec v2.0
+        Section 3.5.2.
 
     Clock-edge contract
     -------------------
     ``sim_tick()`` / ``sim_reset()`` drive the ``@update_ff`` block
-    (``up_bimodal``) which processes all buffered state mutations.
+    which processes all buffered state mutations.
     On reset: counters zeroed, checkpoint storage reset, pending updates
-    cleared.  On normal cycle: pending train/squash operations applied,
+    cleared.  On normal cycle: pending train/squash_to operations applied,
     then buffer cleared.
 
     State invariants
@@ -76,7 +78,7 @@ class BimodalCL(Component):
     - ``_chkpt`` maintains per-thread linked lists: alloc at tail,
       release from head (commit) or squash_to (squash keeps anchor).
     - ``_pending_updates`` is empty at cycle boundaries (drained by
-      ``up_bimodal`` / ``apply_update_ff``).
+      ``@update_ff``).
     """
 
     def construct(
@@ -103,10 +105,6 @@ class BimodalCL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
-        # RTL convertibility note: _pending_updates uses dynamic Python list
-        # with .append()/.clear(). For RTL conversion, replace with a
-        # fixed-size array + valid flags (max per-cycle ops bounded by
-        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -125,10 +123,10 @@ class BimodalCL(Component):
             rdy=lambda: True,
             Type=CPredTrainReq,
         )
-        s.squash_req = CalleeIfcCL(
-            method=s._squash_req_method,
+        s.squash_to_req = CalleeIfcCL(
+            method=s._squash_to_req_method,
             rdy=lambda: True,
-            Type=CPredSquashReq,
+            Type=CPredSquashToReq,
         )
 
         # ------------------------------------------------------------------
@@ -147,15 +145,13 @@ class BimodalCL(Component):
                 for op_type, req in s._pending_updates:
                     if op_type == "train":
                         s._do_train(req)
-                    elif op_type == "squash":
-                        s._do_squash(req)
+                    elif op_type == "squash_to":
+                        s._do_squash_to(req)
                 s._pending_updates.clear()
 
-        # Expose for test harness (mock environment calls this directly;
-        # real PyMTL3 runtime invokes @update_ff automatically)
         s.up_bimodal = up_bimodal
 
-    # ------------------------------------------------------------------
+        # ------------------------------------------------------------------
     # Index computation
     # ------------------------------------------------------------------
 
@@ -208,24 +204,14 @@ class BimodalCL(Component):
         if req.cPred_train_valid:
             s._pending_updates.append(("train", req))
 
-    def _squash_req_method(s, req):
-        """Buffer a squash request for @update_ff."""
-        if req.cPred_squash_valid:
-            s._pending_updates.append(("squash", req))
+    def _squash_to_req_method(s, req):
+        """Buffer a bulk squash_to request for @update_ff.
 
-    # ------------------------------------------------------------------
-    # @update_ff simulation helper
-    # ------------------------------------------------------------------
-
-    def apply_update_ff(s):
-        """Compatibility wrapper — delegates to the @update_ff block.
-
-        Prefer using ``sim_tick()`` / ``sim_reset()`` which invoke
-        ``s.up_bimodal()`` automatically.  This method exists so that
-        existing test code calling ``apply_update_ff()`` continues to
-        work.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        O(1) bulk squash — invalidates from bb_idx to tail.
         """
-        s.up_bimodal()
+        if req.cPred_squash_to_valid:
+            s._pending_updates.append(("squash_to", req))
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -264,31 +250,16 @@ class BimodalCL(Component):
             if bb_idx < s._chkpt.depth:
                 s._chkpt.release_head(tid)
 
-    def _do_squash(s, req):
-        """Release checkpoint (no GHR to restore in bimodal).
-
-        squash_to keeps the anchor entry at bb_idx and frees all younger
-        entries. The anchor entry will be freed later during commit via
-        release_head.
-        """
-        tid = req.cPred_squash_tid
-        bb_idx = req.cPred_squash_bb_idx
-
-        # Free entries from bb_idx+1 to tail, keeping the anchor at bb_idx.
-        # The anchor will be freed during commit via release_head(tid).
-        if bb_idx >= 0 and bb_idx < s._chkpt.depth:
-            s._chkpt.squash_to(tid, bb_idx)
-
-    def _do_squash_to(s, tid, bb_idx):
+    def _do_squash_to(s, req):
         """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — tail pointer update.
         Bimodal has no GHR, so no state restoration needed — only
         checkpoint release is performed.
-        Background FSM frees entries over multiple cycles (handled by
-        _chkpt.squash_to which clears valid flags immediately in CL).
         """
+        tid = req.cPred_squash_to_tid
+        bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s._chkpt.depth:
             return
         # No GHR to restore in bimodal

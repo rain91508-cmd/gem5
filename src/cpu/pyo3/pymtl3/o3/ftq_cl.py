@@ -52,12 +52,13 @@ def _make_ftq_entry():
     """Factory for FTQ entry dicts (StorageManager compatible).
 
     Spec reference: Frontend Block Spec v2.0 Section 2.1.
-    Slim entry: bb_idx replaces seqnum; branch_type, actually_taken,
-    bpred_hist removed (bb_idx is the universal index).
+    Each entry carries bb_idx (BasicBlockIdx), the universal checkpoint
+    index allocated by BPU during predict(). bb_idx indexes into
+    StorageManager for O(1) squash_to and checkpoint restore.
     """
     return {
         "valid": False,
-        "bb_idx": 0,           # BasicBlockIdxWidth=8 (replaces seqnum)
+        "bb_idx": 0,           # BasicBlockIdxWidth=8, allocated by BPU
         "tid": 0,
         "start_pc": 0,
         "end_pc": 0,
@@ -512,9 +513,9 @@ class FTQCL(Component):
             Walks linked list from head using StorageManager's next_ptr.
             Returns the bb_idx field value of that entry, or -1 if none found.
 
-            Per-entry iteration is eliminated per Spec Section 2.6/2.7:
-            squashBpuHistories() now uses O(1) bulk squash_to instead of
-            O(N) per-entry squashHistory.
+            The returned bb_idx is used as the anchor for O(1) bulk
+            squash_to, which restores all sub-predictor state in a
+            single operation (Spec Section 3.5.2).
             """
             if s._sm.is_empty(tid):
                 return -1

@@ -7,6 +7,9 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.btb_cl import BTBCL
 from o3.interfaces.bpu_btb_ifc import (
     BTBAccessReq,
@@ -20,14 +23,17 @@ from o3.interfaces.bpu_btb_ifc import (
 def make_btb(
     num_entries=64, assoc=4, tag_bits=16, inst_shift=2, num_threads=1
 ):
-    """Create a BTBCL instance with sensible defaults for testing."""
-    return BTBCL(
+    """Create a BTBCL DUT with real pymtl3 simulation setup."""
+    dut = BTBCL(
         num_entries=num_entries,
         assoc=assoc,
         tag_bits=tag_bits,
         inst_shift=inst_shift,
         num_threads=num_threads,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 class TestBTBAccess:
@@ -63,7 +69,7 @@ class TestBTBAccess:
         )
         btb.update_req(update_req)
         # Process the buffered update (simulate @update_ff)
-        btb.seq_process_pending()
+        btb.sim_tick()
 
         # Now access should hit
         access_req = BTBAccessReq(
@@ -92,7 +98,7 @@ class TestBTBAccess:
             btb_update_inst_size=4,
         )
         btb.update_req(update_req)
-        btb.seq_process_pending()
+        btb.sim_tick()
 
         access_req = BTBAccessReq(
             btb_access_req_valid=True,
@@ -121,7 +127,7 @@ class TestBTBAccess:
             btb_update_type=1,
         )
         btb.update_req(update_req)
-        btb.seq_process_pending()
+        btb.sim_tick()
 
         # Access a different PC
         access_req = BTBAccessReq(
@@ -161,7 +167,7 @@ class TestBTBUpdate:
         assert resp.btb_access_hit is False
 
         # After tick(), the entry should be visible
-        btb.seq_process_pending()
+        btb.sim_tick()
         resp = btb.access_req(access_req)
         assert resp.btb_access_hit is True
         assert resp.btb_access_target == 0x2000
@@ -193,7 +199,7 @@ class TestBTBLookup:
             btb_update_type=1,
         )
         btb.update_req(update_req)
-        btb.seq_process_pending()
+        btb.sim_tick()
 
         # Lookup should hit
         lookup_req = BTBLookupReq(
@@ -229,7 +235,7 @@ class TestBTBFlush:
                 btb_update_type=1,
             )
             btb.update_req(update_req)
-            btb.seq_process_pending()
+            btb.sim_tick()
 
         # Verify both entries are present before flush
         for pc in [0x1000, 0x5000]:
@@ -244,7 +250,7 @@ class TestBTBFlush:
 
         # Flush the BTB
         btb.flush_req()
-        btb.seq_process_pending()  # Process flush in @update_ff
+        btb.sim_tick()  # Process flush in @update_ff
 
         # Both entries should now miss
         for pc in [0x1000, 0x5000]:

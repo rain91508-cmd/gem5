@@ -22,7 +22,7 @@ from pymtl3 import *
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
@@ -59,17 +59,15 @@ class TAGECL(Component):
     ------------------
     - lookup_req: combinational; rdy deasserted when checkpoint SRAM
       is full (cannot allocate a new checkpoint).
-    - update_hist_req / train_req / squash_req: buffered and applied
-      at the next clock edge via the @update_ff block (up_tage);
+    - update_hist_req / train_req / squash_to_req: buffered and applied
+      at the next clock edge via the @update_ff block;
       always ready.
     - Every lookup allocation must be paired with exactly one train
       (commit or squash) to release the checkpoint.
-    - sim_reset(): set s.reset=True, call up_tage(), set s.reset=False
+    - sim_reset(): set s.reset=True, call @update_ff, set s.reset=False
       to reset all predictor state.
-    - sim_tick(): call up_tage() to advance one cycle (process pending
-      update_hist / train / squash operations).
-    - apply_update_ff(): compatibility wrapper that calls up_tage();
-      existing tests may continue to use this.
+    - sim_tick(): call @update_ff to advance one cycle (process pending
+      update_hist / train / squash_to operations).
 
     State Invariants
     ----------------
@@ -167,10 +165,6 @@ class TAGECL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
-        # RTL convertibility note: _pending_updates uses dynamic Python list
-        # with .append()/.clear(). For RTL conversion, replace with a
-        # fixed-size array + valid flags (max per-cycle ops bounded by
-        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -189,10 +183,10 @@ class TAGECL(Component):
             rdy=lambda: True,
             Type=CPredTrainReq,
         )
-        s.squash_req = CalleeIfcCL(
-            method=s._squash_req_method,
+        s.squash_to_req = CalleeIfcCL(
+            method=s._squash_to_req_method,
             rdy=lambda: True,
-            Type=CPredSquashReq,
+            Type=CPredSquashToReq,
         )
 
         # ------------------------------------------------------------------
@@ -204,7 +198,7 @@ class TAGECL(Component):
             """Process all buffered operations (sequential logic).
 
             On reset (s.reset): clear all predictor state.
-            On normal cycle: process pending update_hist / train / squash
+            On normal cycle: process pending update_hist / train / squash_to
             operations, then clear the pending buffer.
             """
             if s.reset:
@@ -239,8 +233,8 @@ class TAGECL(Component):
                     s._do_update_hist(req)
                 elif op_type == "train":
                     s._do_train(req)
-                elif op_type == "squash":
-                    s._do_squash(req)
+                elif op_type == "squash_to":
+                    s._do_squash_to(req)
             s._pending_updates.clear()
 
         s.up_tage = up_tage
@@ -353,23 +347,15 @@ class TAGECL(Component):
         if req.cPred_train_valid:
             s._pending_updates.append(("train", req))
 
-    def _squash_req_method(s, req):
-        """Buffer a squash request for @update_ff."""
-        if req.cPred_squash_valid:
-            s._pending_updates.append(("squash", req))
+    def _squash_to_req_method(s, req):
+        """Buffer a bulk squash_to request for @update_ff.
 
-    # ------------------------------------------------------------------
-    # @update_ff simulation helper
-    # ------------------------------------------------------------------
-
-    def apply_update_ff(s):
-        """Compatibility wrapper: delegates to the @update_ff block up_tage.
-
-        Prefer using sim_tick() / sim_reset() which invoke up_tage()
-        directly.  This method exists so that existing tests that call
-        apply_update_ff() explicitly continue to work.
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        O(1) bulk squash — restores GHR and path_hist from checkpoint,
+        invalidates from bb_idx to tail.
         """
-        s.up_tage()
+        if req.cPred_squash_to_valid:
+            s._pending_updates.append(("squash_to", req))
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -464,26 +450,15 @@ class TAGECL(Component):
             # Release checkpoint from head
             s._chkpt.release_head(tid)
 
-    def _do_squash(s, req):
-        """Restore GHR and path_hist from checkpoint and release it."""
-        tid = req.cPred_squash_tid
-        bb_idx = req.cPred_squash_bb_idx
-
-        # Read checkpoint and restore GHR and path_hist
-        if bb_idx >= 0 and bb_idx < s._chkpt.depth:
-            entry = s._chkpt.get_by_index(bb_idx)
-            if entry["valid"]:
-                s.ghr[tid] = entry["ghr"]
-                s.path_hist[tid] = entry["path_hist"]
-            s._chkpt.squash_to(tid, bb_idx)
-
-    def _do_squash_to(s, tid, bb_idx):
+    def _do_squash_to(s, req):
         """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR and
         path_hist, update tail pointer.
         """
+        tid = req.cPred_squash_to_tid
+        bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s._chkpt.depth:
             return
         # Read checkpoint and restore GHR and path_hist

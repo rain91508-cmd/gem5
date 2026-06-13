@@ -15,9 +15,10 @@ State invariants:
   - s.lru: list[list[int]], one per set, ordered MRU→LRU.
     s.lru[set][0] is the MRU way, s.lru[set][-1] is the LRU way.
     All ways 0..assoc-1 appear exactly once per set.
-  - All state mutation occurs exclusively in seq_process_pending() (@update_ff).
-    Interface methods (_access, _lookup, _buffer_*) only read state or
-    buffer pending operations via _pending_* variables.
+  - All state mutation occurs exclusively in the @update_ff block
+    (up_btb), which is invoked automatically by sim_tick().
+    Interface methods (_access, _lookup, _buffer_*) only read state
+    or buffer pending operations via _pending_* variables.
   - num_sets MUST be a power of 2 (enforced by assert).
 """
 
@@ -68,8 +69,9 @@ class BTBCL(Component):
     (or at squash time if updateBTBAtSquash is enabled). Mispredict tracking
     is handled by the hist_buf in BPredUnitCL, not by the BTB itself.
 
-    All state mutation is deferred to seq_process_pending() (@update_ff) for RTL
-    convertibility. Interface methods only buffer pending operations.
+    All state mutation is deferred to the @update_ff block (up_btb),
+    which is invoked automatically by sim_tick(). Interface methods
+    only buffer pending operations.
     """
 
     def construct(s, num_entries, assoc, tag_bits, inst_shift, num_threads):
@@ -95,7 +97,7 @@ class BTBCL(Component):
         # lru[set] is a list of way indices ordered from MRU (index 0) to LRU (last)
         s.lru = [list(range(assoc)) for _ in range(s.num_sets)]
 
-        # --- Pending operations (buffered, consumed in seq_process_pending() @update_ff) ---
+        # --- Pending operations (buffered, consumed in up_btb @update_ff) ---
         # NOTE: Each interface method is expected to be called at most once per cycle.
         # If called multiple times, only the last call's pending operation is preserved.
         s._pending_update = None          # BTBUpdateReq — entry installation
@@ -103,10 +105,94 @@ class BTBCL(Component):
         s._pending_mru_update = None      # (set_idx, way) — from _access
 
         # --- Interface methods ---
-        s.access_req = CalleeIfcCL(method=s._access, Type=BTBAccessResp)
-        s.lookup_req = CalleeIfcCL(method=s._lookup, Type=BTBLookupResp)
-        s.update_req = CalleeIfcCL(method=s._buffer_update, Type=BTBUpdateReq)
-        s.flush_req = CalleeIfcCL(method=s._buffer_flush, Type=None)
+        s.access_req = CalleeIfcCL(method=s._access, rdy=lambda: True, Type=BTBAccessResp)
+        s.lookup_req = CalleeIfcCL(method=s._lookup, rdy=lambda: True, Type=BTBLookupResp)
+        s.update_req = CalleeIfcCL(method=s._buffer_update, rdy=lambda: True, Type=BTBUpdateReq)
+        s.flush_req = CalleeIfcCL(method=s._buffer_flush, rdy=lambda: True, Type=None)
+
+        # ------------------------------------------------------------------
+        # @update_ff — sequential state updates driven by sim_tick()
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_btb():
+            """Process all buffered operations (sequential logic).
+
+            Invoked automatically by sim_tick(). Priority: reset > flush >
+            update > mru_update.
+
+            - reset: clear all entries, LRU, and pending state.
+            - flush: invalidate all entries and LRU; discard all other pending ops.
+            - update: install or update a BTB entry; evict LRU way on miss.
+              Processed BEFORE MRU update so that eviction reads the pre-access
+              LRU order.
+            - mru_update: apply MRU promotion from _access, AFTER update so
+              that update's eviction logic sees the pre-access LRU order.
+            """
+            if s.reset:
+                # Reset all entries and LRU order
+                for set_idx in range(s.num_sets):
+                    for way in range(s.assoc):
+                        s.entries[set_idx][way] = _make_entry()
+                    s.lru[set_idx] = list(range(s.assoc))
+
+                # Clear all pending state
+                s._pending_update = None
+                s._pending_flush = False
+                s._pending_mru_update = None
+                return
+
+            # Flush: invalidate everything, discard all other pending ops
+            if s._pending_flush:
+                for set_idx in range(s.num_sets):
+                    for way in range(s.assoc):
+                        s.entries[set_idx][way] = _make_entry()
+                    s.lru[set_idx] = list(range(s.assoc))
+
+                s._pending_flush = False
+                s._pending_update = None
+                s._pending_mru_update = None
+                return
+
+            # Process buffered entry update BEFORE applying MRU update
+            # (update needs to read the pre-access LRU order for eviction)
+            if s._pending_update is not None:
+                req = s._pending_update
+                s._pending_update = None
+
+                set_idx = s._index(req.btb_update_pc)
+                tag = s._tag(req.btb_update_pc)
+
+                # Check if entry already exists (hit — update in place)
+                way = s._find_way(set_idx, tag)
+                if way < 0:
+                    # Miss: find LRU way for replacement
+                    # Capture eviction target BEFORE MRU promotion (avoids multi-phase dependency)
+                    way = s.lru[set_idx][-1]
+
+                # Install the entry
+                s.entries[set_idx][way] = {
+                    "valid": True,
+                    "tag": tag,
+                    "target": req.btb_update_target,
+                    "branch_type": req.btb_update_type,
+                    "is_call": req.btb_update_is_call,
+                    "is_return": req.btb_update_is_return,
+                    "is_indirect": req.btb_update_is_indirect,
+                    "is_uncond": req.btb_update_is_uncond,
+                    "inst_size": req.btb_update_inst_size,
+                }
+                s._mru_update(set_idx, way)
+
+            # Apply MRU update from _access AFTER processing update
+            if s._pending_mru_update is not None:
+                set_idx, way = s._pending_mru_update
+                s._pending_mru_update = None
+                s._mru_update(set_idx, way)
+
+        s.up_btb = up_btb
+
+        # ------------------------------------------------------------------
 
     def _index(s, pc):
         """Compute set index from PC.
@@ -136,7 +222,7 @@ class BTBCL(Component):
     def _mru_update(s, set_idx, way):
         """Move the given way to the MRU position in the LRU list.
 
-        Only called from seq_process_pending() (@update_ff) — never mutates
+        Only called from up_btb (@update_ff) — never mutates
         state outside @update_ff.
         """
         # Parallel scan: OK for small assoc (typically 2-4 ways)
@@ -153,7 +239,7 @@ class BTBCL(Component):
         """BTB access: lookup with MRU update (buffered). Returns BTBAccessResp.
 
         The MRU update is buffered in _pending_mru_update and applied in
-        seq_process_pending() (@update_ff) for RTL convertibility.
+        up_btb (@update_ff) for RTL convertibility.
         """
         set_idx = s._index(req.btb_access_pc)
         tag = s._tag(req.btb_access_pc)
@@ -161,7 +247,7 @@ class BTBCL(Component):
 
         if way >= 0:
             entry = s.entries[set_idx][way]
-            # Buffer MRU update — processed in seq_process_pending() @update_ff
+            # Buffer MRU update — processed in up_btb @update_ff
             s._pending_mru_update = (set_idx, way)
             return BTBAccessResp(
                 btb_access_hit=True,
@@ -190,88 +276,14 @@ class BTBCL(Component):
     # ------------------------------------------------------------------
 
     def _buffer_update(s, req):
-        """Buffer an update request for seq_process_pending() processing."""
+        """Buffer an update request for up_btb @update_ff processing."""
         s._pending_update = req
 
     def _buffer_flush(s):
-        """Buffer a flush request for seq_process_pending() processing."""
+        """Buffer a flush request for up_btb @update_ff processing."""
         s._pending_flush = True
 
     # ------------------------------------------------------------------
-    # Sequential logic (@update_ff) — all state mutation happens here
+    # Sequential logic — all state mutation happens in up_btb (@update_ff)
+    # defined inside construct() above
     # ------------------------------------------------------------------
-
-    @update_ff
-    def seq_process_pending(s):
-        """Process all buffered operations (sequential logic).
-
-        Priority: reset > flush > update > mru_update
-
-        - reset: clear all entries, LRU, and pending state.
-        - flush: invalidate all entries and LRU; discard all other pending ops.
-        - update: install or update a BTB entry; evict LRU way on miss.
-          Processed BEFORE MRU update so that eviction reads the pre-access
-          LRU order.
-        - mru_update: apply MRU promotion from _access, AFTER update so
-          that update's eviction logic sees the pre-access LRU order.
-        """
-        if s.reset:
-            # Reset all entries and LRU order
-            for set_idx in range(s.num_sets):
-                for way in range(s.assoc):
-                    s.entries[set_idx][way] = _make_entry()
-                s.lru[set_idx] = list(range(s.assoc))
-
-            # Clear all pending state
-            s._pending_update = None
-            s._pending_flush = False
-            s._pending_mru_update = None
-            return
-
-        # Flush: invalidate everything, discard all other pending ops
-        if s._pending_flush:
-            for set_idx in range(s.num_sets):
-                for way in range(s.assoc):
-                    s.entries[set_idx][way] = _make_entry()
-                s.lru[set_idx] = list(range(s.assoc))
-
-            s._pending_flush = False
-            s._pending_update = None
-            s._pending_mru_update = None
-            return
-
-        # Process buffered entry update BEFORE applying MRU update
-        # (update needs to read the pre-access LRU order for eviction)
-        if s._pending_update is not None:
-            req = s._pending_update
-            s._pending_update = None
-
-            set_idx = s._index(req.btb_update_pc)
-            tag = s._tag(req.btb_update_pc)
-
-            # Check if entry already exists (hit — update in place)
-            way = s._find_way(set_idx, tag)
-            if way < 0:
-                # Miss: find LRU way for replacement
-                # Capture eviction target BEFORE MRU promotion (avoids multi-phase dependency)
-                way = s.lru[set_idx][-1]
-
-            # Install the entry
-            s.entries[set_idx][way] = {
-                "valid": True,
-                "tag": tag,
-                "target": req.btb_update_target,
-                "branch_type": req.btb_update_type,
-                "is_call": req.btb_update_is_call,
-                "is_return": req.btb_update_is_return,
-                "is_indirect": req.btb_update_is_indirect,
-                "is_uncond": req.btb_update_is_uncond,
-                "inst_size": req.btb_update_inst_size,
-            }
-            s._mru_update(set_idx, way)
-
-        # Apply MRU update from _access AFTER processing update
-        if s._pending_mru_update is not None:
-            set_idx, way = s._pending_mru_update
-            s._pending_mru_update = None
-            s._mru_update(set_idx, way)

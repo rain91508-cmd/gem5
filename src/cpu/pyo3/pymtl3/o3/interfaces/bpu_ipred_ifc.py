@@ -1,4 +1,4 @@
-"""BPredUnit Block Spec Section 3.8.3 — Indirect Predictor internal interface."""
+"""Section 3.8.3 — Indirect Predictor internal interface. Per-entry squash eliminated; replaced by bulk squash_to."""
 
 from dataclasses import (
     dataclass,
@@ -138,26 +138,26 @@ class IPredCorrectReq:
 
 
 @dataclass
-class IPredSquashReq:
-    """Indirect predictor squash request."""
+class IPredSquashToReq:
+    """Indirect predictor bulk squash_to request."""
 
-    iPred_squash_valid: bool = False  # squash valid
-    iPred_squash_tid: int = 0  # thread ID
-    iPred_squash_bb_idx: int = 0  # basic block index
+    iPred_squash_to_valid: bool = False  # squash_to valid
+    iPred_squash_to_tid: int = 0  # thread ID
+    iPred_squash_to_bb_idx: int = -1  # basic block index anchor
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "iPred_squash_valid": bool(self.iPred_squash_valid),
-            "iPred_squash_tid": self.iPred_squash_tid,
-            "iPred_squash_bb_idx": _u8(self.iPred_squash_bb_idx),
+            "iPred_squash_to_valid": bool(self.iPred_squash_to_valid),
+            "iPred_squash_to_tid": self.iPred_squash_to_tid,
+            "iPred_squash_to_bb_idx": self.iPred_squash_to_bb_idx & 0xFF,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IPredSquashReq":
+    def from_dict(cls, d: Dict[str, Any]) -> "IPredSquashToReq":
         return cls(
-            iPred_squash_valid=d.get("iPred_squash_valid", False),
-            iPred_squash_tid=d.get("iPred_squash_tid", 0),
-            iPred_squash_bb_idx=d.get("iPred_squash_bb_idx", 0),
+            iPred_squash_to_valid=d.get("iPred_squash_to_valid", False),
+            iPred_squash_to_tid=d.get("iPred_squash_to_tid", 0),
+            iPred_squash_to_bb_idx=d.get("iPred_squash_to_bb_idx", -1),
         )
 
 

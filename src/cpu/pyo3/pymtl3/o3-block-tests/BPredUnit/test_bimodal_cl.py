@@ -1,30 +1,35 @@
 """Tests for BimodalCL — Bimodal conditional predictor.
 
-Spec reference: BPredUnit Block Spec Section 3.8.2
+Uses real PyMTL3 simulation: DefaultPassGroup(), sim_reset(), sim_tick().
 
-TDD: Each test is written BEFORE the implementation code.
-Red-Green-Refactor cycle is followed strictly.
+Spec reference: BPredUnit Block Spec Section 3.8.2
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.bimodal_cl import BimodalCL
 from o3.interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
-    CPredSquashReq,
+    CPredSquashToReq,
     CPredTrainReq,
     CPredUpdateHistReq,
 )
 
 
 def make_bimodal(num_entries=16, inst_shift=2, num_threads=1, hist_depth=8):
-    """Create a BimodalCL instance with small parameters for testing."""
-    return BimodalCL(
+    """Create a BimodalCL DUT with real pymtl3 simulation setup."""
+    dut = BimodalCL(
         num_entries=num_entries,
         inst_shift=inst_shift,
         num_threads=num_threads,
         hist_depth=hist_depth,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +84,7 @@ class TestBimodalUpdateHist:
             cPred_update_hist_taken=True,
         )
         b.update_hist_req(req)
-        b.apply_update_ff()
+        b.sim_tick()
         # No state should have changed — no GHR exists in bimodal
         # Just verify no error and counters are untouched
         assert all(c == 0 for c in b.counters)
@@ -105,7 +110,7 @@ class TestBimodalTrain:
             cPred_train_taken=True,
         )
         b.train_req(req)
-        b.apply_update_ff()
+        b.sim_tick()
         assert b.counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
@@ -120,7 +125,7 @@ class TestBimodalTrain:
             cPred_train_taken=False,
         )
         b.train_req(req)
-        b.apply_update_ff()
+        b.sim_tick()
         assert b.counters[idx] == 1
 
 
@@ -146,13 +151,13 @@ class TestBimodalSquash:
         assert b._chkpt.count[0] == 1
 
         # Squash should keep the anchor entry (squash_to keeps anchor)
-        squash_req = CPredSquashReq(
-            cPred_squash_valid=True,
-            cPred_squash_tid=0,
-            cPred_squash_bb_idx=bb_idx,
+        squash_req = CPredSquashToReq(
+            cPred_squash_to_valid=True,
+            cPred_squash_to_tid=0,
+            cPred_squash_to_bb_idx=bb_idx,
         )
-        b.squash_req(squash_req)
-        b.apply_update_ff()
+        b.squash_to_req(squash_req)
+        b.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
         assert b._chkpt.count[0] == 1
 
@@ -189,7 +194,7 @@ class TestBimodalTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        bimodal.apply_update_ff()
+        bimodal.sim_tick()
         assert bimodal.counters[counter_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
@@ -215,5 +220,5 @@ class TestBimodalTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        b.apply_update_ff()
+        b.sim_tick()
         assert b._chkpt.count[0] == 0

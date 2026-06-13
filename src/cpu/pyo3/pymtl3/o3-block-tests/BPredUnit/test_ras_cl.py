@@ -7,44 +7,32 @@ Red-Green-Refactor cycle is followed strictly.
 """
 
 import pytest
+import pymtl3
+from pymtl3 import DefaultPassGroup
+
 from o3.interfaces.bpu_ras_ifc import (
     RASCommitReq,
     RASPopReq,
     RASPopResp,
     RASPushReq,
     RASPushResp,
-    RASSquashReq,
+    RASSquashToReq,
 )
 from o3.ras_cl import RASCL
 
 
 def make_ras(depth=8, checkpoint_with_addr=True, num_threads=1, hist_depth=64):
-    """Create a RASCL instance with sensible defaults."""
-    return RASCL(
+    """Create a RASCL DUT with real pymtl3 simulation setup."""
+    dut = RASCL(
         depth=depth,
         checkpoint_with_addr=checkpoint_with_addr,
         num_threads=num_threads,
         hist_depth=hist_depth,
     )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
 
-
-# ---------------------------------------------------------------------------
-# Helpers for simulating @update_ff processing of deferred squash/commit
-# ---------------------------------------------------------------------------
-
-
-def _apply_squash(ras):
-    """Manually process all buffered squash requests (simulates @update_ff)."""
-    for req in ras._squash_buf:
-        ras._process_squash(req)
-    ras._squash_buf.clear()
-
-
-def _apply_commit(ras):
-    """Manually process all buffered commit requests (simulates @update_ff)."""
-    for req in ras._commit_buf:
-        ras._process_commit(req)
-    ras._commit_buf.clear()
 
 
 # ===========================================================================
@@ -65,7 +53,7 @@ class TestRASPush:
         )
         resp = ras.push_req(req)
         assert isinstance(resp, RASPushResp)
-        assert 0 <= resp.ras_push_hist_idx < ras.ckpt_sram.depth
+        assert 0 <= resp.ras_push_bb_idx < ras.ckpt_sram.depth
 
     def test_push_stores_return_address(self):
         """Push should store the return address on the stack."""
@@ -104,7 +92,7 @@ class TestRASPush:
         )
         resp = ras.push_req(req)
         # Checkpoint should exist at the returned hist_idx
-        ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_hist_idx)
+        ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_bb_idx)
         assert ckpt["valid"] is True
         assert ckpt["tid"] == 0
         assert ckpt["pushed"] is True
@@ -166,7 +154,7 @@ class TestRASPop:
         )
         resp = ras.pop_req(pop_req)
         assert isinstance(resp, RASPopResp)
-        assert 0 <= resp.ras_pop_hist_idx < ras.ckpt_sram.depth
+        assert 0 <= resp.ras_pop_bb_idx < ras.ckpt_sram.depth
 
     def test_pop_lifo_ordering(self):
         """Pop should return addresses in LIFO order."""
@@ -215,18 +203,18 @@ class TestRASSquash:
                 ras_push_return_addr=0x1000,
             )
         )
-        hist_idx = push_resp.ras_push_hist_idx
+        hist_idx = push_resp.ras_push_bb_idx
         # Verify state changed
         assert ras.tos[0] == 1
         assert ras.used[0] == 1
         # Squash the push
-        squash_req = RASSquashReq(
-            ras_squash_valid=True,
-            ras_squash_tid=0,
-            ras_squash_hist_idx=hist_idx,
+        squash_req = RASSquashToReq(
+            ras_squash_to_valid=True,
+            ras_squash_to_tid=0,
+            ras_squash_to_bb_idx=hist_idx,
         )
-        ras.squash_req(squash_req)
-        _apply_squash(ras)
+        ras.squash_to_req(squash_req)
+        ras.sim_tick()
         # State should be restored to PRE-push
         assert ras.tos[0] == 0
         assert ras.used[0] == 0
@@ -257,13 +245,13 @@ class TestRASSquash:
         assert ras.tos[0] == 2
         assert ras.used[0] == 2
         # Squash B (the younger push)
-        squash_req = RASSquashReq(
-            ras_squash_valid=True,
-            ras_squash_tid=0,
-            ras_squash_hist_idx=push_b_resp.ras_push_hist_idx,
+        squash_req = RASSquashToReq(
+            ras_squash_to_valid=True,
+            ras_squash_to_tid=0,
+            ras_squash_to_bb_idx=push_b_resp.ras_push_bb_idx,
         )
-        ras.squash_req(squash_req)
-        _apply_squash(ras)
+        ras.squash_to_req(squash_req)
+        ras.sim_tick()
         # State should be back to after Push A: tos=1, used=1
         assert ras.tos[0] == 1
         assert ras.used[0] == 1
@@ -295,7 +283,7 @@ class TestRASCommit:
                 ras_push_return_addr=0x1000,
             )
         )
-        hist_idx = push_resp.ras_push_hist_idx
+        hist_idx = push_resp.ras_push_bb_idx
         # Verify checkpoint is valid
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt["valid"] is True
@@ -303,10 +291,10 @@ class TestRASCommit:
         commit_req = RASCommitReq(
             ras_commit_valid=True,
             ras_commit_tid=0,
-            ras_commit_hist_idx=hist_idx,
+            ras_commit_bb_idx=hist_idx,
         )
         ras.commit_req(commit_req)
-        _apply_commit(ras)
+        ras.sim_tick()
         # Checkpoint should be invalidated
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt["valid"] is False
@@ -329,10 +317,10 @@ class TestRASCommit:
         commit_req = RASCommitReq(
             ras_commit_valid=True,
             ras_commit_tid=0,
-            ras_commit_hist_idx=push_resp.ras_push_hist_idx,
+            ras_commit_bb_idx=push_resp.ras_push_bb_idx,
         )
         ras.commit_req(commit_req)
-        _apply_commit(ras)
+        ras.sim_tick()
         # State should be unchanged
         assert ras.tos[0] == tos_before
         assert ras.used[0] == used_before

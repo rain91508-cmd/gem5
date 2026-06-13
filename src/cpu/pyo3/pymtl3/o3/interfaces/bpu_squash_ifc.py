@@ -71,21 +71,21 @@ class BPUSquashToReq:
     (squashBpuHistories eliminated).
     """
 
-    squash_to_valid: bool = False  # squash_to valid
-    squash_to_tid: int = 0  # thread ID, ThreadIdWidth
-    squash_to_bb_idx: int = -1  # bb_idx anchor index, HistPtrWidth=8
+    bpu_squash_to_valid: bool = False  # squash_to valid
+    bpu_squash_to_tid: int = 0  # thread ID, ThreadIdWidth
+    bpu_squash_to_bb_idx: int = -1  # bb_idx anchor index, HistPtrWidth=8
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "squash_to_valid": bool(self.squash_to_valid),
-            "squash_to_tid": self.squash_to_tid,
-            "squash_to_bb_idx": self.squash_to_bb_idx & 0xFF,
+            "bpu_squash_to_valid": bool(self.bpu_squash_to_valid),
+            "bpu_squash_to_tid": self.bpu_squash_to_tid,
+            "bpu_squash_to_bb_idx": self.bpu_squash_to_bb_idx & 0xFF,
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "BPUSquashToReq":
         return cls(
-            squash_to_valid=d.get("squash_to_valid", False),
-            squash_to_tid=d.get("squash_to_tid", 0),
-            squash_to_bb_idx=d.get("squash_to_bb_idx", -1),
+            bpu_squash_to_valid=d.get("bpu_squash_to_valid", False),
+            bpu_squash_to_tid=d.get("bpu_squash_to_tid", 0),
+            bpu_squash_to_bb_idx=d.get("bpu_squash_to_bb_idx", -1),
         )

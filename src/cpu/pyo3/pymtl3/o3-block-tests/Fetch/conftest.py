@@ -1,7 +1,13 @@
 """Shared test infrastructure for Fetch CL component tests.
 
-Provides mock pymtl3 library and o3 package so that unit tests can
-import and instantiate CL components without the real PyMTL3 runtime.
+Uses real PyMTL3 (v3.1+) for simulation with DefaultPassGroup(),
+sim_reset(), and sim_tick().
+
+Import strategy:
+  1. Import real pymtl3 FIRST (before any local path manipulation)
+  2. Add local pymtl3/ directory to sys.path for o3.* imports
+  3. Create dummy 'o3' package module to prevent o3/__init__.py
+     from importing the full pipeline (O3CoreCL)
 """
 
 import os
@@ -9,146 +15,18 @@ import sys
 import types
 
 # ---------------------------------------------------------------------------
-# Mock the pymtl3 library BEFORE any o3 imports.
+# Step 1: Import real pymtl3 FIRST — must be in sys.modules before any
+#         local path manipulation so that `from pymtl3 import *` inside
+#         o3 CL files resolves to the real package.
 # ---------------------------------------------------------------------------
 
-_mock_pymtl3 = types.ModuleType("pymtl3")
-
-
-def _update_once(func):
-    func._is_update_once = True
-    return func
-
-
-def _update_ff(func):
-    func._is_update_ff = True
-    return func
-
-
-def _update(func):
-    return func
-
-
-class _Component:
-    def __init__(self, **kwargs):
-        self.reset = False
-        self.construct(**kwargs)
-        # Collect update blocks
-        self._update_once_blocks = []
-        self._update_ff_blocks = []
-        for name in dir(self):
-            attr = getattr(self, name, None)
-            if callable(attr):
-                if hasattr(attr, '_is_update_once'):
-                    self._update_once_blocks.append(attr)
-                elif hasattr(attr, '_is_update_ff'):
-                    self._update_ff_blocks.append(attr)
-
-    def construct(s, **kwargs):
-        raise NotImplementedError("Subclasses must implement construct()")
-
-    def sim_reset(self):
-        """Simulate reset for one cycle (matches PyMTL3 framework behavior).
-
-        Sets reset=True, runs @update_once blocks then @update_ff, then
-        sets reset=False.
-        """
-        self.reset = True
-        if hasattr(self, 'up_dispatch') and callable(self.up_dispatch):
-            self.up_dispatch()
-        if hasattr(self, 'up_tick') and callable(self.up_tick):
-            self.up_tick()
-        if hasattr(self, 'up_fetch') and callable(self.up_fetch):
-            self.up_fetch()
-        self.reset = False
-
-    def sim_tick(self):
-        """Advance one cycle (matches PyMTL3 framework sim_tick behavior).
-
-        Execution order per pymtl3 skill:
-        1. @update_once blocks (interface logic, combinational)
-        2. @update_ff blocks (sequential logic, clock edge)
-        """
-        if hasattr(self, 'up_dispatch') and callable(self.up_dispatch):
-            self.up_dispatch()
-        if hasattr(self, 'up_tick') and callable(self.up_tick):
-            self.up_tick()
-        if hasattr(self, 'up_fetch') and callable(self.up_fetch):
-            self.up_fetch()
-
-
-class _CalleeIfcCL:
-    def __init__(self, method=None, rdy=None, Type=None):
-        self.method = method
-        self.rdy = rdy
-        self.Type = Type
-
-    def __call__(self, *args, **kwargs):
-        if self.method is not None:
-            return self.method(*args, **kwargs)
-        return None
-
-    def __ifloordiv__(self, other):
-        return self
-
-    def __ilshift__(self, other):
-        return self
-
-
-class _CallerIfcCL:
-    def __init__(self, Type=None):
-        self.Type = Type
-        self._method = None
-        self._rdy = None
-
-    def __ifloordiv__(self, other):
-        if isinstance(other, _CalleeIfcCL):
-            self._method = other.method
-            self._rdy = other.rdy
-        elif isinstance(other, _CallerIfcCL):
-            self._method = other._method
-            self._rdy = other._rdy
-        return self
-
-    def __ilshift__(self, other):
-        return self.__ifloordiv__(other)
-
-    def __call__(self, *args, **kwargs):
-        if self._method is not None:
-            return self._method(*args, **kwargs)
-        return None
-
-
-_mock_pymtl3.Component = _Component
-_mock_pymtl3.CalleeIfcCL = _CalleeIfcCL
-_mock_pymtl3.CallerIfcCL = _CallerIfcCL
-_mock_pymtl3.update_once = _update_once
-_mock_pymtl3.update_ff = _update_ff
-_mock_pymtl3.update = _update
-_mock_pymtl3.__all__ = [
-    "Component",
-    "CalleeIfcCL",
-    "CallerIfcCL",
-    "update_once",
-    "update_ff",
-    "update",
-]
-_mock_pymtl3.__path__ = []
-
-sys.modules["pymtl3"] = _mock_pymtl3
-
-for _mod_name in [
-    "pymtl3.passes",
-    "pymtl3.stdlib",
-    "pymtl3.dsl",
-    "pymtl3.passes.traces",
-    "pymtl3.passes.sverilog",
-]:
-    if _mod_name not in sys.modules:
-        sys.modules[_mod_name] = types.ModuleType(_mod_name)
+import pymtl3
 
 # ---------------------------------------------------------------------------
-# Prevent o3/__init__.py from importing the full pipeline.
+# Step 2: Add local pymtl3/ directory to sys.path for o3.* imports.
+#         Since pymtl3 is already in sys.modules, `from pymtl3 import *`
+#         inside o3 CL files will use the real package, not the local
+#         directory.
 # ---------------------------------------------------------------------------
 
 _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -156,22 +34,26 @@ _o3_dir = os.path.abspath(_o3_dir)
 if _o3_dir not in sys.path:
     sys.path.insert(0, _o3_dir)
 
-# Add Fetch directory to sys.path so test files can import from conftest
-_fetch_dir = os.path.dirname(os.path.abspath(__file__))
-if _fetch_dir not in sys.path:
-    sys.path.insert(0, _fetch_dir)
+# ---------------------------------------------------------------------------
+# Step 3: Create dummy 'o3' and 'o3.interfaces' package modules to
+#         prevent o3/__init__.py from importing O3CoreCL (which triggers
+#         the full pipeline import chain). The __path__ attribute allows
+#         Python to find sub-modules like o3.per_thread_fetch_cl.
+# ---------------------------------------------------------------------------
 
-_mock_o3 = types.ModuleType("o3")
-_mock_o3.__path__ = [os.path.join(_o3_dir, "o3")]
-_mock_o3.__package__ = "o3"
-sys.modules["o3"] = _mock_o3
+_o3_module = types.ModuleType("o3")
+_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
+_o3_module.__package__ = "o3"
+sys.modules["o3"] = _o3_module
 
-_mock_o3_interfaces = types.ModuleType("o3.interfaces")
-_mock_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
-_mock_o3_interfaces.__package__ = "o3.interfaces"
-sys.modules["o3.interfaces"] = _mock_o3_interfaces
+_o3_interfaces = types.ModuleType("o3.interfaces")
+_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
+_o3_interfaces.__package__ = "o3.interfaces"
+sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
+
+from pymtl3 import DefaultPassGroup
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -179,7 +61,7 @@ import pytest
 
 
 def make_fetch(**kwargs):
-    """Construct a FetchCL instance with default parameters."""
+    """Create a FetchCL DUT with real pymtl3 simulation setup."""
     from o3.fetch_cl import FetchCL
 
     defaults = {
@@ -193,12 +75,13 @@ def make_fetch(**kwargs):
     }
     defaults.update(kwargs)
     fetch = FetchCL(**defaults)
-    fetch.reset = False
+    fetch.apply(DefaultPassGroup())
+    fetch.sim_reset()
     return fetch
 
 
 def make_per_thread_fetch(**kwargs):
-    """Construct a PerThreadFetchCL instance with default parameters."""
+    """Create a PerThreadFetchCL DUT with real pymtl3 simulation setup."""
     from o3.per_thread_fetch_cl import PerThreadFetchCL
 
     defaults = {
@@ -211,7 +94,8 @@ def make_per_thread_fetch(**kwargs):
     }
     defaults.update(kwargs)
     pt = PerThreadFetchCL(**defaults)
-    pt.reset = False
+    pt.apply(DefaultPassGroup())
+    pt.sim_reset()
     return pt
 
 

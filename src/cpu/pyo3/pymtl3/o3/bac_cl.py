@@ -277,13 +277,13 @@ class BACCL(Component):
         def up_init_next_state():
             """Copy registered state to next-state wires.
 
-            Called by sim_reset() to re-initialize _next_* from _reg_*
-            after reset clears _reg_*.
-
-            NOTE: sim_tick() does NOT call this because bac_resteer
-            writes to _next_* before sim_tick(), and up_init_next_state
-            would overwrite those writes.
+            Only runs during reset (s.reset=True) to re-initialize _next_*
+            from _reg_* after up_bac clears _reg_*.  During normal
+            sim_tick() this is a no-op so that bac_resteer / up_tick
+            writes to _next_* are preserved.
             """
+            if not s.reset:
+                return
             for tid in range(s._num_threads):
                 s._next_bacPC[tid] = s._reg_bacPC[tid]
                 s._next_bacStatus[tid] = s._reg_bacStatus[tid]
@@ -396,16 +396,16 @@ class BACCL(Component):
                     )
                 return s._next_bacStatus[tid] != old_status
 
-            # Priority 2: Commit bb_idx (non-exclusive, falls through)
+            # Priority 2: Commit done_seqnum (non-exclusive, falls through)
             if (
-                tick_req.bc_bb_idx[tid] != 0
+                tick_req.bc_done_seqnum[tid] != 0
                 and not tick_req.bc_commit_squash[tid]
             ):
-                # BPU update (training)
+                # BPU update (training) — batch commit walks hist_buf up to done_seqnum
                 s.bpu_update_req(
                     BPUUpdateReq(
                         bpu_update_valid=True,
-                        bpu_update_bb_idx=tick_req.bc_bb_idx[tid],
+                        bpu_update_done_seqnum=tick_req.bc_done_seqnum[tid],
                         bpu_update_tid=tid,
                     )
                 )
@@ -588,12 +588,12 @@ class BACCL(Component):
 
                 if branch_found and btb_resp is not None:
                     # Make prediction via BPU (Section 2.4)
-                    # bb_idx=0: BPU allocates the bb_idx in its response
+                    # bb_idx is allocated internally by BPU during predict()
                     pred_req = BPUPredictReq(
                         bpu_predict_req_valid=True,
                         bpu_predict_pc=end_pc,
-                        bpu_predict_bb_idx=0,
                         bpu_predict_tid=tid,
+                        bpu_predict_seqnum=0,
                     )
                     pred_resp = s.bpu_predict_req(pred_req)
 
@@ -682,9 +682,9 @@ class BACCL(Component):
             if anchor >= 0:
                 s.bpu_squash_to(
                     BPUSquashToReq(
-                        squash_to_valid=True,
-                        squash_to_tid=tid,
-                        squash_to_bb_idx=anchor,
+                        bpu_squash_to_valid=True,
+                        bpu_squash_to_tid=tid,
+                        bpu_squash_to_bb_idx=anchor,
                     )
                 )
 
@@ -1038,8 +1038,8 @@ class BACCL(Component):
             pred_req = BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=pc,
-                bpu_predict_bb_idx=0,
                 bpu_predict_tid=tid,
+                bpu_predict_seqnum=0,
             )
             pred_resp = s.bpu_predict_req(pred_req)
             if pred_resp is not None and pred_resp.bpu_predict_resp_valid:

@@ -7,6 +7,14 @@ speculative update and rollback support.
 
 Checkpoint storage uses StorageManager (storage_manager_cl.py) for
 unified linked-list SRAM management.
+
+Interface Contract
+------------------
+- push_req     : combinational; pushes return address, allocates checkpoint
+- pop_req      : combinational; pops top entry, allocates checkpoint
+- squash_to_req: buffered (@update_ff); bulk squash — restores RAS tos/used
+                 from checkpoint, invalidates from bb_idx to tail
+- commit_req   : buffered (@update_ff); releases checkpoint (no restore)
 """
 
 import os
@@ -24,7 +32,7 @@ from .interfaces.bpu_ras_ifc import (
     RASPopResp,
     RASPushReq,
     RASPushResp,
-    RASSquashReq,
+    RASSquashToReq,
 )
 from .storage_manager_cl import StorageManager
 
@@ -77,14 +85,47 @@ class RASCL(Component):
         )
 
         # Deferred request buffers for @update_ff processing
-        s._squash_buf = []
-        s._commit_buf = []
+        s._pending_squash_to = []
+        s._pending_commits = []
 
         # --- Interface ports ---
-        s.push_req = CalleeIfcCL(method=s._do_push, Type=RASPushReq)
-        s.pop_req = CalleeIfcCL(method=s._do_pop, Type=RASPopReq)
-        s.squash_req = CalleeIfcCL(method=s._do_squash, Type=RASSquashReq)
-        s.commit_req = CalleeIfcCL(method=s._do_commit, Type=RASCommitReq)
+        s.push_req = CalleeIfcCL(method=s._do_push, rdy=lambda: True, Type=RASPushReq)
+        s.pop_req = CalleeIfcCL(method=s._do_pop, rdy=lambda: True, Type=RASPopReq)
+        s.squash_to_req = CalleeIfcCL(
+            method=s._squash_to_req_method,
+            rdy=lambda: True,
+            Type=RASSquashToReq,
+        )
+        s.commit_req = CalleeIfcCL(
+            method=s._commit_req_method,
+            rdy=lambda: True,
+            Type=RASCommitReq,
+        )
+
+        # ------------------------------------------------------------------
+        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_ras():
+            if s.reset:
+                for tid in range(s.num_threads):
+                    s.tos[tid] = 0
+                    s.used[tid] = 0
+                    for i in range(s.depth):
+                        s.stack[tid][i] = 0
+                s.ckpt_sram.reset()
+                s._pending_squash_to.clear()
+                s._pending_commits.clear()
+            else:
+                for req in s._pending_squash_to:
+                    s._do_squash_to(req)
+                s._pending_squash_to.clear()
+                for req in s._pending_commits:
+                    s._do_commit_impl(req)
+                s._pending_commits.clear()
+
+        s.up_ras = up_ras
 
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid."""
@@ -99,7 +140,7 @@ class RASCL(Component):
 
         1. Allocate checkpoint at ckpt_tail: save PRE-push tos, used, pushed=True
         2. Push return address: stack[tos] = addr, tos = (tos+1)%depth, used++
-        3. Return RASPushResp with hist_idx
+        3. Return RASPushResp with bb_idx
         """
         tid = req.ras_push_tid
         addr = req.ras_push_return_addr
@@ -114,14 +155,14 @@ class RASCL(Component):
         ckpt_data["poped"] = False
         ckpt_data["saved_tos_addr"] = 0
 
-        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
+        bb_idx = s.ckpt_sram.alloc(tid, ckpt_data)
 
         # Push the address
         s.stack[tid][s.tos[tid]] = addr
         s.tos[tid] = (s.tos[tid] + 1) % s.depth
         s.used[tid] += 1
 
-        return RASPushResp(ras_push_hist_idx=hist_idx)
+        return RASPushResp(ras_push_bb_idx=bb_idx)
 
     # ------------------------------------------------------------------
     # Pop (combinational — @update_once semantics)
@@ -133,13 +174,13 @@ class RASCL(Component):
         1. If empty, return empty=True
         2. Allocate checkpoint: save PRE-pop tos, used, poped=True, saved_tos_addr
         3. Pop: tos = (tos-1)%depth, used--, target = stack[tos]
-        4. Return RASPopResp with target, empty, hist_idx
+        4. Return RASPopResp with target, empty, bb_idx
         """
         tid = req.ras_pop_tid
 
         if s.used[tid] == 0:
             return RASPopResp(
-                ras_pop_target=0, ras_pop_empty=True, ras_pop_hist_idx=0
+                ras_pop_target=0, ras_pop_empty=True, ras_pop_bb_idx=0
             )
 
         # Save PRE-pop state in checkpoint
@@ -160,7 +201,7 @@ class RASCL(Component):
             saved_addr if s.checkpoint_with_addr else 0
         )
 
-        hist_idx = s.ckpt_sram.alloc(tid, ckpt_data)
+        bb_idx = s.ckpt_sram.alloc(tid, ckpt_data)
 
         # Pop: decrement tos, decrement used, read target
         s.tos[tid] = pop_idx
@@ -170,76 +211,47 @@ class RASCL(Component):
         return RASPopResp(
             ras_pop_target=target,
             ras_pop_empty=False,
-            ras_pop_hist_idx=hist_idx,
+            ras_pop_bb_idx=bb_idx,
         )
 
     # ------------------------------------------------------------------
-    # Squash (deferred — buffers for @update_ff processing)
+    # Squash-to (deferred — buffers for @update_ff processing)
     # ------------------------------------------------------------------
 
-    def _do_squash(s, req):
-        """Buffer a squash request for @update_ff processing."""
-        s._squash_buf.append(req)
-
-    def _process_squash(s, req):
-        """Process a squash request: restore RAS state from checkpoint.
-
-        1. Restore tos[tid] and used[tid] from checkpoint (PRE-operation state)
-        2. If checkpoint_with_addr and poped: restore stack[(tos-1)%depth]
-           from saved_tos_addr
-        3. Invalidate this checkpoint and all subsequent ones
-        4. Set ckpt_tail = hist_idx, decrement ckpt_count by invalidated count
-        """
-        hist_idx = req.ras_squash_hist_idx
-        tid = req.ras_squash_tid
-
-        ckpt = s.ckpt_sram.get_by_index(hist_idx)
-        if not ckpt["valid"]:
-            return
-
-        # Restore PRE-operation state
-        s.tos[tid] = ckpt["tos"]
-        s.used[tid] = ckpt["used"]
-
-        # If this was a pop checkpoint with address, restore the address
-        if s.checkpoint_with_addr and ckpt["poped"]:
-            restore_idx = (s.tos[tid] - 1) % s.depth
-            s.stack[tid][restore_idx] = ckpt["saved_tos_addr"]
-
-        # Invalidate this checkpoint and all subsequent ones (from hist_idx to ckpt_tail)
-        s.ckpt_sram.squash_to(tid, hist_idx)
-
-    def _do_squash_to(s, hist_idx):
-        """Bulk squash: restore RAS state from checkpoint, invalidate from hist_idx to tail.
+    def _squash_to_req_method(s, req):
+        """Buffer a bulk squash_to request for @update_ff.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        O(1) for prediction restart — read checkpoint, restore tos/used,
-        update tail pointer.
+        O(1) bulk squash — restores RAS tos/used from checkpoint.
         """
-        if hist_idx < 0 or hist_idx >= s.ckpt_sram.depth:
+        if req.ras_squash_to_valid:
+            s._pending_squash_to.append(req)
+
+    def _do_squash_to(s, req):
+        """Bulk squash: restore RAS state from checkpoint, invalidate from bb_idx to tail.
+
+        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        """
+        tid = req.ras_squash_to_tid
+        bb_idx = req.ras_squash_to_bb_idx
+        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth:
             return
-        # Read checkpoint and restore RAS state
-        ckpt = s.ckpt_sram.get_by_index(hist_idx)
-        if ckpt["valid"]:
-            tid = ckpt["tid"]
-            s.tos[tid] = ckpt["tos"]
-            s.used[tid] = ckpt["used"]
-            # If this was a pop checkpoint with address, restore the address
-            if s.checkpoint_with_addr and ckpt["poped"]:
-                restore_idx = (s.tos[tid] - 1) % s.depth
-                s.stack[tid][restore_idx] = ckpt["saved_tos_addr"]
-            # Invalidate all entries from hist_idx to tail
-            s.ckpt_sram.squash_to(tid, hist_idx)
+        entry = s.ckpt_sram.get_by_index(bb_idx)
+        if entry["valid"]:
+            s.tos[tid] = entry["tos"]
+            s.used[tid] = entry["used"]
+        s.ckpt_sram.squash_to(tid, bb_idx)
 
     # ------------------------------------------------------------------
     # Commit (deferred — buffers for @update_ff processing)
     # ------------------------------------------------------------------
 
-    def _do_commit(s, req):
-        """Buffer a commit request for @update_ff processing."""
-        s._commit_buf.append(req)
+    def _commit_req_method(s, req):
+        """Buffer a commit request for @update_ff."""
+        if req.ras_commit_valid:
+            s._pending_commits.append(req)
 
-    def _process_commit(s, req):
+    def _do_commit_impl(s, req):
         """Process a commit request: release checkpoint.
 
         1. Release the oldest checkpoint for this thread (release_head)
