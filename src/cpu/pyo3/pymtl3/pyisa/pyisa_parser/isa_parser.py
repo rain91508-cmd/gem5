@@ -583,6 +583,18 @@ class InstObjParams:
         if base_class == 'StoreCond':
             return 'LSU_LR_SC'
 
+        # Pseudo-instructions (gem5 m5ops — no-op in Python backend)
+        if base_class == 'PseudoOp':
+            return 'PSEUDO_OP'
+
+        # ZCMP push/pop multi-register operations (complex, impure)
+        if base_class == 'Instruction' and 'IsInteger' in flags_set:
+            return 'ZCMP_STACK'
+
+        # ZCMP multi-register move (cm.mva01s, cm.mvsa01) — complex, impure
+        if base_class == 'Instruction':
+            return 'ZCMP_MV'
+
         # Fence instructions — detect by barrier flags or FenceOp format
         # FenceOp uses 'ImmOp<...>' as base_class, so check flags instead
         if 'IsReadBarrier' in flags_set or 'IsWriteBarrier' in flags_set:

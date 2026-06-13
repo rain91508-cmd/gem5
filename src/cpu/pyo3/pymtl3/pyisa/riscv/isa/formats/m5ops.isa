@@ -49,7 +49,7 @@
 // your specific use case.
 def format M5Op() {{
     iop = InstObjParams(name, Name, 'PseudoOp', '''        # M5Op - gem5 pseudo-instruction (no-op in Python backend)''', [])
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BasicExecute.subst(iop)

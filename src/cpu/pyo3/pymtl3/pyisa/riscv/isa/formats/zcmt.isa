@@ -29,7 +29,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Python-compatible ZCMT (Table Jump) instruction formats
-// C++ templates removed - Python backend uses JumpDeclare/JumpExecute
+// C++ templates removed - Python backend uses JumpPhasedDeclare/JumpExecute
 
 def format CmJalt(code, *flags) {{
     # cm.jalt/cm.jt - Table jump instructions using JVT (Jump Vector Table) register
@@ -39,7 +39,7 @@ def format CmJalt(code, *flags) {{
     imm_code = '        # imm computed in execute block'
     iop = InstObjParams(name, Name, 'Jump',
         {'code': code, 'imm_code': imm_code}, flags)
-    header_output = JumpDeclare.subst(iop)
+    header_output = JumpPhasedDeclare.subst(iop)
     decoder_output = JumpConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};

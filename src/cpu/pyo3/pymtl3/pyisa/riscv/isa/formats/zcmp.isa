@@ -37,7 +37,7 @@ def format CmPush(*flags) {{
         xc.set_int_reg(2, sp)
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     # exec_output not used - Python backend ignores it
@@ -72,7 +72,7 @@ def format CmPop(*flags) {{
         xc.set_int_reg(2, sp)
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -109,7 +109,7 @@ def format CmPopretz(*flags) {{
         NPC = return_addr
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -145,7 +145,7 @@ def format CmPopret(*flags) {{
         NPC = return_addr
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -165,7 +165,7 @@ def format CmMva01s(*flags) {{
         xc.set_int_reg(11, val_s1)
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -185,7 +185,7 @@ def format CmMvsa01(*flags) {{
         xc.set_int_reg(rdrs2 + 8, val_a1)
     '''
     iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
