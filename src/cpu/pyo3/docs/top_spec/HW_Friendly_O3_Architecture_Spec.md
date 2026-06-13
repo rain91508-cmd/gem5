@@ -54,17 +54,6 @@ provides prediction results when queried by Fetch (which drives PC updates via
 `bac->updatePC()`; see [fetch.cc:1291](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1291)).
 Processes squash signals to redirect the frontend.
 
-> **Note on linked-list StorageManager:** In the hardware model, the frontend
-> uses five instances of a unified linked-list `StorageManager` (see
-> [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 2.2):
-> FTQ, hist_buf, cPred checkpoint, RAS checkpoint, and iPred checkpoint.
-> A single `bb_idx` (allocated at `predict()` time) is the universal index
-> across all five SRAMs. Squash is O(1) via `squash_to(tid, bb_idx)` —
-> tail pointer update in one cycle, with a background FSM freeing entries
-> over multiple cycles. Commit walks the hist_buf linked list from
-> `head[tid]` in program order, processing up to `commitWidth` entries per
-> cycle.
-
 > **Note on BAC-to-Fetch communication:** In gem5, BAC declares a
 > `TimeBuffer<FetchStruct>::wire toFetch` ([bac.hh:358](file:///home/cp/gem5/src/cpu/o3/bac.hh#L358)),
 > but this wire is **never written to** in `bac.cc`. BAC communicates to Fetch
@@ -126,14 +115,6 @@ Processes squash signals to redirect the frontend.
 **Function:** Per-thread queue holding predicted fetch targets (start PC, end PC,
 predicted target, branch flags). Decouples branch prediction from instruction
 fetch. Supports squash, lock, and invalidate operations.
-
-> **Note on linked-list StorageManager:** In the hardware model, the FTQ is one
-> of five `StorageManager` instances in the frontend (see
-> [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 2.1).
-> Each FTQ entry carries a `bb_idx` field — the `bb_idx` that links to
-> the corresponding hist_buf entry and sub-predictor checkpoints. Squash is
-> O(1) via `squash_to(tid, bb_idx)` — tail pointer update in one cycle,
-> with a background FSM freeing entries over multiple cycles.
 
 > **Note on `popHead()` failure semantics:** The FTQ's `popHead()` method at
 > [ftq.cc:237-265](file:///home/cp/gem5/src/cpu/o3/ftq.cc#L237-L265) can fail
@@ -208,12 +189,9 @@ rename history for squash/commit recovery. Handles serializing instructions.
 > that must not allow younger instructions to execute until they commit (e.g.,
 > writes to serializing control registers); these pass through Rename but are
 > marked so that younger instructions are held until the serializing instruction
-> commits. A hardware implementation should provide a `bc_rename_serialize_stall`
+> commits. A hardware implementation must provide a `bc_rename_serialize_stall`
 > signal (or equivalent) that gates Rename's output while in `SerializeStall`,
-> preventing any instructions from being emitted until the ROB drains. This
-> signal is **optional** — a minimal implementation can use `bc_rename_block`
-> alone (see the Rename block spec, Section 3.2.3, for the classification
-> rationale).
+> preventing any instructions from being emitted until the ROB drains.
 >
 > **HW Implementation Note on `SerializeAfter`:** Unlike `SerializeBefore`
 > (which stalls in Rename), `SerializeAfter` instructions pass through the
@@ -321,10 +299,8 @@ rename history for squash/commit recovery. Handles serializing instructions.
 ### 2.7 Commit
 **Function:** Commits instructions in program order from the ROB head. Handles
 precise exceptions, traps, interrupts by squashing younger instructions. Updates
-architectural RenameMap at commit (via `setEntry()`). Directly reclaims old
-physical registers to the FreeList via `cmt_fl_free_req` signals (see Section
-3.3.14 for the full `freeingInProgress` protocol — this deviates from gem5
-where Rename performs reclamation indirectly via `removeFromHistory()`).
+architectural RenameMap at commit (via `setEntry()`). Signals `doneSeqNum` to
+the Rename stage, which reclaims old physical registers back to FreeList.
 Signals committed sequence number (`doneSeqNum`) to IEW, which initiates store
 writeback to memory via `commitStores()` (see [iew.cc:1494](file:///home/cp/gem5/src/cpu/o3/iew.cc#L1494)).
 Triggers pipeline squashes.
@@ -384,7 +360,8 @@ Handles squashing (removes younger instructions). Manages SMT partitioning.
 ### 2.9 IQ — Instruction Queue
 **Function:** Holds dispatched instructions awaiting operand readiness. Maintains
 a dependency graph tracking producer-consumer relationships between physical
-registers. Maintains an internal scoreboard (`regScoreboard`) — a separate structure from the main Scoreboard that receives the same update events — to track register readiness within the IQ — this avoids querying
+registers. Maintains an internal scoreboard (`regScoreboard`) that shadows the
+main Scoreboard to track register readiness within the IQ — this avoids querying
 the main Scoreboard on the critical scheduling path. Schedules ready instructions
 to FUs (age-ordered priority queues per op-class). Handles non-speculative
 instructions, barriers, and memory replay.
@@ -478,14 +455,6 @@ dependencies.
 **Function:** Predicts branch direction and target address. Updates prediction
 history on resolution. Used by BAC stage.
 
-> **Note on linked-list StorageManager:** In the hardware model, the BPU's
-> speculative history is stored across four `StorageManager` instances:
-> hist_buf (prediction metadata), cPred checkpoint (GHR snapshot), RAS
-> checkpoint (tos/used), and iPred checkpoint (GHR+path_hist). All four
-> share the same `bb_idx` index space. The BTB is a separate structure
-> (not checkpointed). See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
-> Sections 2.1, 4.1, and 4.2.
-
 ---
 
 ## 3. Interface Signal Bundles
@@ -508,49 +477,41 @@ These replace gem5's TimeBuffer<FetchStruct>, TimeBuffer<DecodeStruct>, etc.
 | `ftq_pred_target` | PCStateWidth | Predicted target PC. **Note:** In gem5 this is `unique_ptr<PCStateBase>` at [ftq.hh:97](file:///home/cp/gem5/src/cpu/o3/ftq.hh#L97), not a raw `Addr`. Valid for all entries. For branch entries, carries the predicted target PC. For non-branch entries, carries the next sequential PC (`end_pc`). The 'Only valid when ftq_is_branch == 1' constraint applied to an earlier design where non-branch entries did not populate this field; the current design always populates it (see FTQ block spec Section 2.1). Requires fixed-width encoding for HW — see Section 5.5. |
 | `ftq_is_branch` | 1 | Basic block ends with a branch |
 | `ftq_branch_taken` | 1 | Branch predicted taken |
-| `ftq_bb_idx` | BasicBlockIdxWidth | Branch prediction `bb_idx` — universal index across all 5 frontend StorageManager instances (FTQ, hist_buf, cPred ckpt, RAS ckpt, iPred ckpt). Allocated at `predict()` time. |
+| `ftq_bpred_hist` | HistPtrWidth | Branch prediction history checkpoint index |
 
-> **HW Design Note — hist_buf Entry (Linked-List StorageManager):** In the
-> hardware model, gem5's heap-allocated `PredictorHistory` objects are replaced
-> by a fixed-depth **hist_buf** SRAM managed by the linked-list
-> `StorageManager` (see [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
-> Section 2.2). Each hist_buf entry is allocated at `predict()` time and
-> carries only the fields needed for commit training and squash recovery.
-> Fields that move to the ROB (e.g., `pc`, `actuallyTaken`, `target`) are
-> read from the ROB entry at commit/squash time instead of being duplicated
-> in hist_buf.
+> **HW Design Note:** In gem5, `FetchTarget::bpuHistory` is a
+> `BPredUnit::PredictorHistory*` — a pointer to a struct
+> ([bpred_unit.hh:272-363](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L272-L363))
+> containing branch predictor metadata. The full field list is:
 >
-> **hist_buf entry payload (slimmed-down PredictorHistory):**
+> | Field | Type | Description |
+> |-------|------|-------------|
+> | `seqNum` | InstSeqNum | Instruction sequence number |
+> | `tid` | ThreadID | Thread ID |
+> | `pc` | Addr | PC of the branch |
+> | `inst` | StaticInstPtr | The branch instruction (**Not stored in HW** — HW extracts `instSize` and branch metadata at prediction time) |
+> | `instSize` | uint8_t | Instruction size (extracted from `StaticInstPtr` at prediction time; needed for next-PC computation) |
+> | `type` | BranchType | Branch type enum (conditional, unconditional, indirect, return, etc.) |
+> | `call` | bool | Whether the instruction was a call |
+> | `uncond` | bool | Whether the instruction was unconditional control flow |
+> | `predTaken` | bool | Whether it was predicted taken |
+> | `actuallyTaken` | bool | Actual outcome of the branch (resolved at execute) |
+> | `condPred` | bool | Raw output of the conditional predictor (distinct from `predTaken` which may incorporate other factors) |
+> | `btbHit` | bool | Whether the BTB hit at prediction time |
+> | `targetProvider` | TargetProvider enum | Which BPU sub-component provided the target |
+> | ~~`resteered`~~ | ~~bool~~ | ~~Removed in HW — dead code in C++ (initialized to `false`, never set to `true`)~~ |
+> | `mispredict` | bool | Whether the branch was mispredicted (set at resolution) |
+> | `target` | `unique_ptr<PCStateBase>` | The predicted target PC |
+> | `bpHistory` | `void*` | Opaque pointer to conditional predictor history |
+> | `indirectHistory` | `void*` | Opaque pointer to indirect predictor history |
+> | `rasHistory` | `void*` | Opaque pointer to RAS history |
 >
-> | Field | Width | Description |
-> |-------|-------|-------------|
-> | `type` | BranchTypeWidth | Branch type (conditional, unconditional, indirect, return, etc.) |
-> | `call` | 1 | Whether the instruction was a call |
-> | `uncond` | 1 | Whether the instruction was unconditional control flow |
-> | `mispredict` | 1 | Whether the branch was mispredicted (set at squash resolution) |
-> | `condHistIdx` | BasicBlockIdxWidth | Index into cPred checkpoint SRAM for GHR restore |
-> | `rasHistIdx` | BasicBlockIdxWidth | Index into RAS checkpoint SRAM for tos/used restore |
-> | `indHistIdx` | BasicBlockIdxWidth | Index into iPred checkpoint SRAM for GHR+path_hist restore |
->
-> **Fields removed from hist_buf (now read from ROB entry at commit/squash):**
->
-> | Field | Why Removed |
-> |-------|-------------|
-> | `seqNum` | Commit/squash walk follows linked-list order; seqnum comparison not needed |
-> | `tid` | Per-thread `head`/`tail` pointers in StorageManager; no tid field needed |
-> | `pc` | Read from ROB entry at commit/squash time |
-> | `inst` / `instSize` | Not stored in HW; extracted from StaticInst at prediction time |
-> | `predTaken` / `condPred` | Not needed for commit training; actual outcome from ROB |
-> | `actuallyTaken` | Read from ROB entry at commit/squash time |
-> | `btbHit` / `targetProvider` | Not needed for commit training |
-> | `target` | Read from ROB entry at commit/squash time |
-> | `bpHistory` / `indirectHistory` / `rasHistory` | Replaced by checkpoint indices (`condHistIdx`, `indHistIdx`, `rasHistIdx`) into separate checkpoint SRAMs |
->
-> The `ftq_bb_idx` signal carries a `bb_idx` — a universal index across
-> all five StorageManager instances (FTQ, hist_buf, cPred ckpt, RAS ckpt,
-> iPred ckpt). The `bb_idx` is allocated at `predict()` time and flows
-> through the pipeline: FTQ entry → ROB entry → commit/squash signal.
-> Width: `BasicBlockIdxWidth = log2(MaxBPUHistoryDepth+1)`.
+> It is a plain struct with **no** linked-list pointers
+> (`next`/`prev`); the BPU manages `PredictorHistory` objects in its own
+> internal container. It is **not** a simple fixed-width history register.
+> The `HistPtrWidth` signal above reflects the chosen anchor/index encoding
+> (Option 3): the BPU keeps the history internally and the FTQ entry carries
+> only an anchor/index pointer of width `log2(MaxBPUHistoryDepth+1)`.
 
 #### 3.1.2 FTQ → Fetch: `ftq_to_fetch`
 | Signal | Width | Description |
@@ -668,12 +629,11 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request flag (gem5: `squash`) — valid flag for any IEW-initiated squash (branch mispredict or memory violation) |
-| `ic_squash_is_mispredict[MaxThreads]` | MaxThreads | Squash type discriminator: 1 = branch mispredict, 0 = memory violation. Required hardware encoding replacing the gem5 null-pointer convention on `ic_mispredict_inst` (see IEW block spec Section 3.3). |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (valid only when `ic_squash_is_mispredict = 1`; don't-care when 0). **Note:** Only branch-specific fields are needed (see Section 3.4.5) — narrower than full `DynInstWidth`. |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (non-null = branch mispredict; null = memory violation). Gem5: `mispredictInst` — discriminates between branch mispredict and memory violation squashes. **Note:** Only branch-specific fields are needed (see Section 3.4.5) — narrower than full `DynInstWidth`. |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC state after mispredict (gem5: `pc`). **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). |
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all younger than this seqNum (gem5: `squashedSeqNum`) |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction in squash (gem5: `includeSquashInst`) |
-| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (gem5: `branchTaken`). **Only valid when `ic_squash_is_mispredict = 1`** (i.e., branch mispredict squash). For memory violation squashes (`ic_squash_is_mispredict = 0`), this signal is undefined/Don't-Care. |
+| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (gem5: `branchTaken`). **Only valid when `ic_mispredict_inst != null`** (i.e., branch mispredict squash). For memory violation squashes (`ic_mispredict_inst == null`), this signal is undefined/Don't-Care. |
 
 > **HW Deviation Note:** In gem5's `IEWStruct`, the squash mechanism uses two
 > separate fields: `squash[MaxThreads]` is the valid flag (set to `true` on both
@@ -693,8 +653,7 @@ eliminating the Commit read path — see Section 3.1.6 for rationale.
 > are **dead code** — they are only ever cleared to `false`/`0` during thread
 > cleanup and never set to meaningful values. This spec omits these dead fields
 > and maps the squash valid flag to the single `ic_squash` signal, using
-> `ic_squash_is_mispredict` as the explicit hardware-compatible mispredict indicator
-> (replacing gem5's null-pointer convention on `ic_mispredict_inst`).
+> `ic_mispredict_inst != null` as the mispredict indicator.
 
 > **HW Design Note on squash signal flow:** IEW-originated squashes follow a
 > two-hop path through the pipeline in gem5. IEW writes squash information
@@ -797,22 +756,22 @@ with annotations showing their gem5 origin.
 
 | Signal | Width | Description | gem5 Origin |
 |--------|-------|-------------|-------------|
-| `bc_fetch_squash[MaxThreads]` | MaxThreads | Squash and redirect frontend. **Note:** This signal originates from Fetch's `bacResteer()` (not from IEW directly). IEW-originated squashes reach BAC via `bc_commit_pc` and the Commit-originated squash path. **HW: Superseded by `bac_resteer`** — hardware implementations should use the dedicated `bac_resteer` point-to-point bundle (Section 3.3.22a) instead of these shared backward bus wires, and omit `bc_fetch_squash`/`bc_fetch_next_pc` from the hardware backward bus (see BAC block spec Section 3.3.3). | `FetchComm.squash` |
-| `bc_fetch_next_pc[MaxThreads]` | PCStateWidth | New PC after Fetch-initiated redirect. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). **HW: Superseded by `bac_resteer`** — see note above. | `FetchComm.nextPC` |
+| `bc_fetch_squash[MaxThreads]` | MaxThreads | Squash and redirect frontend. **Note:** This signal originates from Fetch's `bacResteer()` (not from IEW directly). IEW-originated squashes reach BAC via `bc_commit_pc` and the Commit-originated squash path. | `FetchComm.squash` |
+| `bc_fetch_next_pc[MaxThreads]` | PCStateWidth | New PC after Fetch-initiated redirect. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `FetchComm.nextPC` |
 | `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after mispredict/squash. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW. | `CommitComm.pc` (*F) |
 | `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Instruction that mispredicted (branch mispredict — `mispredictInst != null` indicates the squash is due to a branch mispredict; the mispredicting instruction is **excluded** from the squash: `includeSquashInst = false`). **Note:** Only branch-specific fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.mispredictInst` (*F) |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction associated with the squash. Set for **all** IEW-originated squashes (both branch mispredicts and memory violations — [commit.cc:835-836](file:///home/cp/gem5/src/cpu/o3/commit.cc#L835-L836)), to `squashAfterInst[tid]` for squashAfter squashes ([commit.cc:581](file:///home/cp/gem5/src/cpu/o3/commit.cc#L581)), and to `NULL` for trap/TC squashes ([commit.cc:532](file:///home/cp/gem5/src/cpu/o3/commit.cc#L532)). The squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally (its identity is carried by `bc_mispredict_inst` instead); for traps/TC writes, the faulting instruction itself is also squashed. **Note:** For branch mispredicts, both `bc_mispredict_inst` and `bc_squash_inst` are non-NULL; the frontend should prefer `bc_mispredict_inst` for branch-specific handling (BPU update) and use `bc_squash_inst` for general re-steer information. Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction causing non-mispredict squash (trap, TC write, `squashAfter` — `squashInst != null` indicates a non-branch squash; the squashing instruction is **included** in the squash: `includeSquashInst = true`. This asymmetry means: for branch mispredicts, the mispredicting branch itself survives and commits normally; for traps/TC writes, the faulting instruction itself is also squashed). **Note:** Only minimal identification fields are needed (see Section 3.4.6) — narrower than full `DynInstWidth`. | `CommitComm.squashInst` (*F) |
 | `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum (consumed by Fetch and IEW; Rename uses separate `bc_rename_commit_seqnum`/`bc_rename_squash_seqnum` derived signals — see Rename section below) | `CommitComm.doneSeqNum` (*F, I, R) |
 | `bc_branch_taken[MaxThreads]` | MaxThreads | Branch actually taken (only meaningful when accompanied by a branch mispredict squash) | `CommitComm.branchTaken` (*F) |
 | `bc_interrupt_pending[MaxThreads]` | MaxThreads | Interrupt is pending | `CommitComm.interruptPending` (*F) |
 | `bc_clear_interrupt[MaxThreads]` | MaxThreads | Clear pending interrupt | `CommitComm.clearInterrupt` (*F) |
 | `bc_trap_pending[MaxThreads]` | MaxThreads | Trap is pending | `CommitComm.trapPending` (*F) |
 | `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode-detected squash (redirects Fetch) | `DecodeComm.squash` |
-| `bc_decode_squash_inst_to_fetch[MaxThreads]` | SquashInfoWidth | Decode squash-causing instruction (consumed by BAC for BPU recovery via `squashFromDecode` and by Fetch for PC redirect). Only minimal identification fields are needed (seqNum + pc + tid) — narrower than full `DynInstWidth`. **Note:** This maps to `DecodeComm.squashInst`, NOT `DecodeComm.mispredictInst` — the latter is dead code (written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer; see Appendix A.2). | `DecodeComm.squashInst` |
+| `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode squash-causing instruction (consumed by BAC for BPU recovery via `squashFromDecode` and by Fetch for PC redirect). **Note:** This maps to `DecodeComm.squashInst`, NOT `DecodeComm.mispredictInst` — the latter is dead code (written at [decode.cc:319](file:///home/cp/gem5/src/cpu/o3/decode.cc#L319) but never read by any consumer; see Appendix A.2). | `DecodeComm.squashInst` |
 | `bc_decode_branch_mispredict_to_fetch[MaxThreads]` | MaxThreads | Decode-detected branch mispredict flag (consumed by BAC for branch predictor recovery at [bac.cc:347](file:///home/cp/gem5/src/cpu/o3/bac.cc#L347)) | `DecodeComm.branchMispredict` |
 | `bc_decode_branch_taken_to_fetch[MaxThreads]` | MaxThreads | Decode-detected branch taken flag (consumed by BAC for branch predictor update at [bac.cc:351](file:///home/cp/gem5/src/cpu/o3/bac.cc#L351)) | `DecodeComm.branchTaken` |
 | `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | SeqNum of decode-squashed instruction (used by BAC to squash BP state at [bac.cc:349](file:///home/cp/gem5/src/cpu/o3/bac.cc#L349) and [bac.cc:355](file:///home/cp/gem5/src/cpu/o3/bac.cc#L355)) | `DecodeComm.doneSeqNum` |
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Corrected PC from decode mispredict. This is a **single wire** fanned out to BAC (redirect at [bac.cc:344](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344)) and Fetch (PC update at [fetch.cc:957](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L957)). Decode writes this signal but does **not** read it back — the `setPredTarg()` update at [decode.cc:741](file:///home/cp/gem5/src/cpu/o3/decode.cc#L741) writes to the instruction object (SW-only bookkeeping), not to the backward bus. **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `DecodeComm.nextPC` |
+| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Corrected PC from decode mispredict. This is a **single wire** fanned out to three consumers: BAC (redirect at [bac.cc:344](file:///home/cp/gem5/src/cpu/o3/bac.cc#L344)), Fetch (PC update at [fetch.cc:957](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L957)), and Decode itself ([decode.cc](file:///home/cp/gem5/src/cpu/o3/decode.cc)). In gem5, all three read `DecodeComm.nextPC` at [comm.hh:127](file:///home/cp/gem5/src/cpu/o3/comm.hh#L127). **Note:** polymorphic `PCStateBase` in gem5 — requires fixed-width encoding for HW (see Section 5.5). | `DecodeComm.nextPC` |
 | `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode signals Fetch to stop sending instructions (backpressure from Decode's skid buffer). **Produced by Decode** at [decode.cc:282](file:///home/cp/gem5/src/cpu/o3/decode.cc#L282), **consumed by Fetch** at [fetch.cc:922-928](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L928). | `TimeStruct.decodeBlock` |
 | `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode signals Fetch to resume sending instructions (skid buffer drained). **Produced by Decode** at [decode.cc:298](file:///home/cp/gem5/src/cpu/o3/decode.cc#L298), **consumed by Fetch** at [fetch.cc:922-928](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L922-L928). | `TimeStruct.decodeUnblock` |
 
@@ -934,7 +893,7 @@ and `IewComm`/`CommitComm`):
 > the shared bus adds unnecessary arbitration complexity and timing pressure.
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal for IEW | `CommitComm.squash` (*I) |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is in squash mode | `CommitComm.robSquashing` (*I) |
-| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The signal is listed in this backward bus section for organizational context, but the `bc_` prefix is omitted to reflect its status as a dedicated point-to-point wire, not a backward bus broadcast signal (see Commit block spec Section 3.6). | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
+| `bc_iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending writeback to D-cache. Consumed by Commit for the `emptyROB` four-way conjunction (Section 2.7). In gem5, this is a **cross-stage direct pointer call** `iewStage->hasStoresToWB(tid)` at [commit.cc:887,1133,1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L887) — not a TimeBuffer signal. The call chain is Commit→`IEW::hasStoresToWB()`→`LSQ::hasStoresToWB()`→`LSQUnit::hasStoresToWB()`→`storesToWB` (int counter at [lsq_unit.hh:478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.hh#L478)). **HW note:** In hardware, this must be a dedicated IEW→Commit wire (not routed through the shared backward bus), since it is a real-time status signal needed for cycle-by-cycle commit decisions. The `bc_` prefix is retained in this table for historical consistency with the backward bus section organization, but the preferred naming in block specs is `iew_has_stores_to_wb` (see Commit block spec Section 3.6). | `IEW::hasStoresToWB()` (cross-stage pointer call, not a TimeBuffer signal) |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Non-speculative instruction seqNum — triggers scheduling of non-speculative instructions held in the IQ. In gem5, this signal is asserted when **(a)** no instructions have been committed yet this cycle (`inst_num == 0` — where `inst_num` counts already-committed instructions in the current `commitInsts()` loop) **and (b)** there are no stores pending writeback (`!iewStage->hasStoresToWB(tid)`), at [commit.cc:1133](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1133). Both conditions must hold: condition (a) avoids live-lock (the non-speculative instruction itself is **not** committed — it is scheduled for execution via `scheduleNonSpec()` and the `commitHead()` function returns `false`), and condition (b) ensures memory ordering correctness — non-speculative instructions must not be scheduled for execution until all prior stores have completed writeback. **Note on dual guard reuse:** The same two-condition guard (no-commits-yet-this-cycle + no-stores-pending-WB) appears at [commit.cc:1189](file:///home/cp/gem5/src/cpu/o3/commit.cc#L1189), but there it gates **fault handling** (whether to process a faulting instruction's exception), not non-speculative scheduling. The guard ensures fault processing does not proceed while stores from earlier committed instructions are still in flight to the D-cache. The two uses share the same condition pattern but serve distinct purposes. | `CommitComm.nonSpecSeqNum` (*I) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly ordered load to replay (narrower than full `DynInstWidth` — see Section 3.4.6 for sub-field breakdown: `bc_sol_inst_seqnum` + `bc_sol_inst_tid` + `bc_sol_inst_pc`) | `CommitComm.strictlyOrderedLoad` (*I) |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly ordered flag | `CommitComm.strictlyOrdered` (*I) |
@@ -1031,12 +990,6 @@ Source: [rename_map.hh:L122](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L122)
 
 Source: [rename_map.hh:L135](file:///home/cp/gem5/src/cpu/o3/rename_map.hh#L135). Used by both Rename (squash recovery) and Commit (commit update).
 
-> **Note on RenameMap checkpoint signals:** The RenameMap checkpoint save/restore
-> signals (`rmap_ckpt_*`) are defined in Section 3.3.22b. They are cross-referenced
-> here for discoverability. Similarly, the FreeList checkpoint signals (`fl_ckpt_*`)
-> are defined in Section 3.3.22b and are required for atomic checkpoint save/restore
-> (the RenameMap and FreeList checkpoint signals must be asserted simultaneously).
-
 ---
 
 #### 3.3.2 Rename ↔ FreeList Interface
@@ -1063,8 +1016,8 @@ for all destination registers across all instructions renamed in a cycle:
 |--------|-------|-------------|
 | `fl_alloc_resp_valid[MaxWidth × MaxDestRegs]` | `MaxWidth × MaxDestRegs` | Per-slot allocation result valid. Deasserted if class is empty. |
 | `fl_alloc_resp_phys_reg[MaxWidth × MaxDestRegs]` | `PhysRegIdWidth × MaxWidth × MaxDestRegs` | Allocated physical register per slot |
-| `fl_alloc_empty[NumRegClasses_renameable]` | `NumRegClasses_renameable` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
-| `fl_alloc_count[NumRegClasses_renameable]` | `ceil(log2(NumPhysRegs_max + 1)) × NumRegClasses_renameable` | Per-class free register count. Always valid — not gated by any request. Used by `canRenameBundle()` for bundle-level admission control. See FreeList block spec Section 3.1.3 for full specification. |
+| `fl_alloc_empty[NumRegClasses]` | `NumRegClasses` | Per-class empty flag. Always valid — not gated by any request. Used by `canRename()`. |
+| `fl_alloc_count[NumRegClasses]` | `ceil(log2(NumPhysRegs_max + 1)) × NumRegClasses` | Per-class free register count. Always valid — not gated by any request. Used by `canRenameBundle()` for bundle-level admission control. See FreeList block spec Section 3.1.3 for full specification. |
 
 ###### gem5 Function Call Mapping
 
@@ -1173,7 +1126,7 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 |--------|-------|-------------|
 | `rob_insert_ack[InsertWidth]` | InsertWidth | Per-instruction insertion acknowledged. Array index `i` corresponds to `rob_insert_req_valid[i]`. |
 | `rob_free_entries` | log2(ROBSize+1) | Number of free ROB entries |
-| `rob_is_full` | MaxThreads | Per-thread ROB fullness. `rob_is_full[tid] = 1` when thread `tid` cannot insert more instructions. Per-thread vector allows per-partition fullness tracking across SMT threads. |
+| `rob_is_full` | 1 | ROB is full (per thread or total) |
 | `rob_is_empty` | 1 | ROB is empty (simple structural check — `rob->isEmpty(tid)`). Used by Rename for ROB capacity hazard checking. **Do not confuse with `bc_rob_empty`** (Section 3.2.1), which is the four-way conjunction signal (`checkEmptyROB && rob->isEmpty && !hasStoresToWB && !committedStores`) used for `SerializeStall` exit detection. The simple `rob_is_empty` is insufficient for `SerializeStall` exit because it does not account for in-flight store writebacks. |
 
 ##### Rename → ROB (squash recovery read)
@@ -1193,7 +1146,6 @@ Source: [scoreboard.hh:L95-L97](file:///home/cp/gem5/src/cpu/o3/scoreboard.hh#L9
 | `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | Previous physical register (for `rmap_set_req`) |
 | `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × SquashWidth × MaxDestRegs | Allocated physical register (for `freeingInProgress`) |
 | `rob_squash_walk_done` | 1 | Walk complete (all entries from start to tail processed) |
-| `rob_squash_walk_abort` | 1 | Abort current walk. Asserted when a superseding squash targets an earlier seqNum while a walk is in progress. See ROB block spec §2.7.2 for superseding squash behavior. |
 
 > **Note on ROB walk interface purpose:** This interface is required for the
 > ROB-based squash recovery algorithm (Section 3.3.14). In gem5, squash recovery
@@ -1366,8 +1318,8 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 > **Note on timing:** This interface initializes source operand readiness for each instruction as it is dispatched into the IQ. This is an **intentional deviation from gem5** for hardware efficiency.
 >
 > **What gem5 actually does:** In gem5, the IQ has its own internal `regScoreboard`
-> ([inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)) — a separate structure
-> from the main Scoreboard that receives the same update events. At insert time, the IQ performs a **two-level
+> ([inst_queue.hh:533](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L533)) — a shadow copy
+> that mirrors the main Scoreboard. At insert time, the IQ performs a **two-level
 > check** ([inst_queue.cc:1466-1475](file:///home/cp/gem5/src/cpu/o3/inst_queue.cc#L1466-L1475)):
 > 1. First checks the instruction's own `_readySrcIdx` bits (set by Rename
 >    querying the main Scoreboard at [rename.cc:1099-1113](file:///home/cp/gem5/src/cpu/o3/rename.cc#L1099-L1113))
@@ -1405,7 +1357,7 @@ Source: Triggered by `CommitComm.nonSpecSeqNum` in gem5.
 > reclaimed and eventually re-allocated, at which point `addToProducers()` will
 > set them busy again); (2) the main Scoreboard's squash recovery `setReg` calls
 > (Section 3.3.3) restore correct readiness state for non-squashed producers.
-> The IQ's `regScoreboard` is a **separate structure** from the main Scoreboard that receives the same update events: it is updated on the
+> The IQ's `regScoreboard` is a **write-through** shadow: it is updated on the
 > same events as the main Scoreboard (producer dispatch clears, writeback sets),
 > so squash recovery of the main Scoreboard does not require a separate IQ-side
 > recovery pass.
@@ -1437,7 +1389,7 @@ This section is the authoritative top-level reference for the FUPool interface. 
 | `fu_alloc_inst_seqnum` | SeqNumWidth | Combinational | Sequence number of the requesting instruction. Stored in the FUPool's per-FU `completionSeqNum` register at allocation time for later completion signaling. |
 | `fu_free_req_valid` | 1 | Combinational | Free a functional unit (appended to `unitsToBeFreed`; actual free at end of cycle via `processFreeUnits()`). All frees are deferred to end-of-cycle — the deferred-free behavior is an implicit design invariant of this interface. |
 | `fu_free_fu_idx` | FUIdxWidth | Combinational | FU index to free |
-| `fu_squash_valid` | 1 | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. **Safe only for full pipeline flushes** — for per-thread squashes in SMT, the IQ must not assert this signal (see squash note below). |
+| `fu_squash_valid` | 1 | Combinational | Pipeline squash — cancel in-flight FU operations and free all busy FUs. Derived from backward bus `bc_iew_squash[tid]`. |
 | `fu_squash_seqnum` | SeqNumWidth | Combinational | Squash all instructions younger than this sequence number. The FUPool compares against `completionSeqNum[fu_idx]` for each active FU. |
 
 ##### FUPool → IQ (response)
@@ -1465,7 +1417,7 @@ This section is the authoritative top-level reference for the FUPool interface. 
 
 > **Note on `fu_complete_free_fu` flag:** In gem5, the `FUCompletion` event carries a `freeFU` flag ([inst_queue.hh:203](file:///home/cp/gem5/src/cpu/o3/inst_queue.hh#L203)) that controls whether the FU is freed when the completion event fires. In hardware, `fu_complete_free_fu` is an **indicative signal** derived from the per-FU `completionPipelined[fu_idx]` register (stored at allocation time from `fu_alloc_fu_pipelined`), not the pool-level `pipelined[opClass]` flag. For **non-pipelined FUs** (`completionPipelined[fu_idx] == false`), `fu_complete_free_fu = 1` — the FUPool is freeing the FU as part of the completion process; the IQ must **not** issue a separate `fu_free_req_valid`. For **pipelined FUs** (`completionPipelined[fu_idx] == true`), `fu_complete_free_fu = 0` — the FU was already freed at issue time via `fu_free_req_valid`; no additional free action is needed. This per-FU derivation replaces gem5's pool-level `pipelined[opClass]` flag, eliminating the conservative treatment of pipelined FUs in mixed pools. See FUPool block spec Sections 2.4, 2.8, and 3.5.
 
-> **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. **SMT limitation:** Because sequence numbers are globally unique across all threads, `fu_squash_valid` frees ALL FUs with `completionSeqNum > fu_squash_seqnum` regardless of thread — it is safe only for **full pipeline flushes** where all threads are squashed. For per-thread squashes in SMT systems, the IQ must not assert `fu_squash_valid` and must instead ignore completions for squashed instructions (matching gem5's C++ behavior). See FUPool block spec Sections 2.9, 3.4, and 7.8.
+> **Note on squash:** The FUPool uses an **eager-free** squash policy: when `fu_squash_valid` is asserted, all in-flight FU operations for instructions younger than `fu_squash_seqnum` are cancelled immediately, completion counters are cleared, and busy flags are released. This differs from gem5's lazy-free behavior where squashed FUCompletion events still fire and FUs are freed lazily. See FUPool block spec Sections 3.4 and 7.8.
 
 ###### gem5 Function Call Mapping
 
@@ -1585,13 +1537,11 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 | `lsq_insert_store_inst` | DynInstWidth | Store instruction |
 | `lsq_insert_is_atomic` | 1 | Insert as atomic (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_store_cond`. |
 | `lsq_insert_is_store_cond` | 1 | Insert as store conditional (non-speculative store; goes to SQ + IQ non-speculative). Mutually exclusive with `lsq_insert_is_atomic`. In gem5, store conditionals are a subset of stores — both go to SQ via `insertStore()` — but store conditionals use `insertNonSpec()` for IQ insertion instead of `insert()`. |
-| `lsq_insert_thread` | ThreadIdWidth | Thread ID for the inserted instruction |
 | `lsq_execute_req_valid` | 1 | Request load/store execution |
 | `lsq_execute_is_load` | 1 | 1=Load execution, 0=Store execution (selects internal LSQ path: loads perform store-to-load forwarding check before D-cache; stores compute address and wait for commit) |
 | `lsq_execute_inst` | DynInstWidth | Instruction to execute |
 | `lsq_commit_load_seqnum` | SeqNumWidth | Commit loads up to this seqNum |
 | `lsq_commit_store_seqnum` | SeqNumWidth | Commit stores up to this seqNum |
-| `lsq_commit_thread` | ThreadIdWidth | Thread ID for commit operations |
 | `lsq_writeback_req` | 1 | Request store writeback to D-cache |
 | `lsq_squash_seqnum` | SeqNumWidth | Sequence number for squash operation. All instructions with `seqNum > lsq_squash_seqnum` are invalidated in the LQ and SQ (subject to `canWB` survival for committed stores). |
 | `lsq_squash_thread` | ThreadIdWidth | Thread ID for the squash operation |
@@ -1627,7 +1577,7 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 |--------|-------|-------------|
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
 | `lsq_insert_full` | 1 | LSQ full (insertion rejected) |
-| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path** (6 timing classes; see LSQ block spec Section 3.2 for the authoritative timing classification table): (1) **Store-to-load forwarding (SQ hit):** combinational, `DTLB_HIT_CYCLES + FORWARDING_LATENCY` cycles after request. (2) **D-cache load (no SQ hit):** asynchronous, `DCACHE_HIT_CYCLES` cycles (hit) or variable (miss). (3) **Store execute:** combinational, 0 cycles (same cycle, address compute only). (4) **AMO execute:** combinational, 0 cycles (address compute) + asynchronous second response with old memory value via `recvTimingResp()`. (5) **Predicated-false load:** combinational, 0 cycles (no D-cache access). (6) **Load prefetch:** asynchronous, same as D-cache load. `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5). See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
+| `lsq_execute_resp_valid` | 1 | Execute result valid. **Timing depends on execution path:** For D-cache loads, asserted `DCACHE_HIT_CYCLES` cycles after `lsq_execute_req_valid` (asynchronous from D-cache). For stores, asserted in the same cycle as the request (combinational — stores only compute the effective address). For store-to-load forwarding (SQ hit), asserted `DTLB_HIT_CYCLES + FORWARDING_LATENCY` cycles after request (physical address must be available before forwarding scan). `FORWARDING_LATENCY = 1` is recommended for `SQSize ≥ 16` (see LSQ block spec Section 2.24.5). See Section 3.3.9 for the `DCACHE_HIT_CYCLES` design parameter. |
 | `lsq_execute_resp_is_load` | 1 | Response is for a load (1) or store (0). Distinguishes response semantics: for loads, `lsq_execute_result` carries the loaded data (arriving asynchronously from D-cache via `completeAcc()`); for stores, `lsq_execute_result` is unused and only `lsq_execute_fault` is meaningful (the store computed its effective address but does not return data). AMOs follow the store path but also produce a load-like result (previous memory value) in `lsq_execute_result`. |
 | `lsq_execute_fault` | FaultWidth | Fault from memory access |
 | `lsq_execute_result` | DataWidth | Load result data (valid only for loads and AMOs; unused for stores) |
@@ -1649,7 +1599,6 @@ Source: [fu_pool.hh:198](file:///home/cp/gem5/src/cpu/o3/fu_pool.hh#L198)
 | `lsq_update_next_cycle` | 1 | LSQ internal state changed this cycle; IEW must update LSQ-related state on the next cycle |
 | `lsq_drain_done` | MaxThreads | Per-thread drain status. Asserted when both LQ and SQ are empty and no in-flight requests exist |
 | `lsq_squash_complete` | MaxThreads | Per-thread squash walk completion handshake for multi-cycle squash |
-| `mdu_violation_valid` | 1 | Violation notification from LSQ to IEW for StoreSet predictor training. This is a side-channel distinct from `lsq_store_violation` (which triggers the pipeline squash via `bc_mem_violation`). The full routing path is: LSQ → IEW (this signal) → IQ → MemDepUnit (see Section 3.3.15 for the IQ→MemDepUnit segment). Valid for one cycle per violation event. See LSQ block spec Section 3.2 for the detailed routing diagram. |
 
 ###### gem5 Function Call Mapping
 
@@ -1947,9 +1896,6 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `rob_find_req` | 1 | Find instruction by seqNum |
 | `rob_find_thread` | ThreadIdWidth | Thread ID for find operation |
 | `rob_find_seqnum` | SeqNumWidth | Sequence number to find |
-| `rob_clear_can_commit_req` | 1 | Clear `canCommit` flag on head instruction (used when non-speculative instruction at ROB head has not yet executed) |
-| `rob_clear_can_commit_thread` | ThreadIdWidth | Thread ID for clear canCommit |
-| `rob_clear_can_commit_seqnum` | SeqNumWidth | Sequence number of the entry to clear (always the head instruction's seqnum — ROB block spec §2.6.3 mandates head_ptr short-circuit, bypassing associative lookup) |
 
 ##### ROB → Commit (response)
 | Signal | Width | Description |
@@ -1963,10 +1909,6 @@ Source: Called from [iew.cc](file:///home/cp/gem5/src/cpu/o3/iew.cc) during tick
 | `rob_find_inst` | DynInstWidth | Found instruction |
 | `rob_can_commit` | 1 | Some head is committable |
 | `rob_free_entries` | log2(ROBSize+1) | Free ROB entries (per thread) |
-| `rob_youngest_seqnum` | SeqNumWidth | Sequence number of the youngest (most recently inserted) instruction per thread. Used by Commit for squash validation (`squashedSeqNum <= rob_youngest_seqnum`). See ROB block spec §2.2 for ownership rationale. |
-| `rob_entries_changed` | MaxThreads | Per-thread pulsed signal asserted for one cycle when `count[tid]` changes (insert, retire, squash completion). Used by Commit to gate `checkEmptyROB` and broadcast free-entry counts to IEW. See ROB block spec §2.10 for capture requirement. |
-| `rob_head_ready_per_thread[MaxThreads]` | MaxThreads | Per-thread head readiness vector. Replaces global `rob_head_ready` for SMT thread selection. See ROB block spec §2.3.1 for the global pointer elimination rationale. |
-| `rob_head_valid_per_thread[MaxThreads]` | MaxThreads | Per-thread head validity vector. Replaces global `rob_head_valid` for SMT thread selection. |
 
 ###### gem5 Function Call Mapping
 
@@ -2004,10 +1946,10 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 ##### Commit → RenameMap (update committed mapping)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `cmt_map_set_req_valid[commitWidth × MaxDestRegs]` | `commitWidth × MaxDestRegs` | Per-slot set committed mapping. Each slot corresponds to one destination register of one committing instruction. |
-| `cmt_map_arch_reg[commitWidth × MaxDestRegs]` | `RegIdWidth × commitWidth × MaxDestRegs` | Architectural register per slot (flattened index across all register classes) |
-| `cmt_map_phys_reg[commitWidth × MaxDestRegs]` | `PhysRegIdWidth × commitWidth × MaxDestRegs` | Physical register per slot (committed mapping) |
-| `cmt_map_is_commit` | 1 | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. **Granularity:** This is a **global cycle qualifier** (1 bit for all slots), not a per-slot signal. In any given cycle, either all `setEntry` operations are commit updates (Commit driving `cmt_map_set_req_valid`) or all are squash-recovery updates (Rename driving `rmap_set_*`), never both simultaneously for the same thread. See RenameMap block spec Section 3.2.1. |
+| `cmt_map_set_req_valid` | 1 | Set committed mapping (one request per dest register) |
+| `cmt_map_arch_reg` | RegIdWidth | Architectural register (flattened index across all register classes) |
+| `cmt_map_phys_reg` | PhysRegIdWidth | Physical register (committed mapping) |
+| `cmt_map_is_commit` | 1 | When asserted, this `setEntry()` is a commit update — update both speculative and architectural maps. See RenameMap block spec Section 3.2.1. |
 
 ##### RenameMap → Commit (response)
 | Signal | Width | Description |
@@ -2134,10 +2076,11 @@ Source: [rob.hh](file:///home/cp/gem5/src/cpu/o3/rob.hh) (squash method)
 > **Commit drains the buffer** (when squash is confirmed complete). This
 > deviation is a deliberate hardware simplification — it eliminates the need
 > for Rename to also drive `freeList->addReg()` signals, consolidating all
-> FreeList reclamation in Commit. The buffer is physically located in Commit
-> (since Commit drives the `cmt_fl_free_req` signals to the FreeList and
-> performs the drain), with Rename writing entries via the `cmt_fip_write_*`
-> interface (Section 3.3.4). The mechanism
+> FreeList reclamation in Commit. The buffer can be physically located in either
+> Rename or Commit — the key constraint is that Rename writes entries and
+> Commit reads/drains them. A practical hardware choice is to locate the buffer
+> in Commit (since Commit drives the `cmt_fl_free_req` signals to the FreeList),
+> with Rename writing entries via the ROB walk response interface (Section 3.3.4). The mechanism
 > works as a three-phase protocol: **Squash detect → Delayed hold → Safe free**.
 > 1. When a squash occurs, Rename walks the ROB (or history buffer) and
 >    identifies physical registers that were allocated to squashed instructions.
@@ -2177,13 +2120,13 @@ via the vectorized `cmt_fl_free_req_*` interface) when drain is active.
 > larger than 64 entries. The checkpoint mechanism is implementation-specific and
 > not part of gem5's O3 model (gem5 uses the history buffer approach exclusively).
 > A hardware implementation using checkpointing needs: (1) a checkpoint save
-> interface (`rmap_ckpt_save_valid`, `rmap_ckpt_save_id`) triggered at
+> interface (`rmap_checkpoint_save_valid`, `rmap_checkpoint_id`) triggered at
 > branch prediction points, (2) a checkpoint restore interface
-> (`rmap_ckpt_restore_valid`, `rmap_ckpt_restore_id`) triggered on squash,
+> (`rmap_checkpoint_restore_valid`, `rmap_checkpoint_id`) triggered on squash,
 > which bulk-restores the rename map from the checkpoint SRAM, and (3) a
 > parallel `freeingInProgress` walk of the ROB (between the checkpoint and the
 > squash point) to identify squashed physical registers for delayed reclamation.
-> The checkpoint SRAM holds `NumArchRegs × NumRegClasses_renameable` physical register
+> The checkpoint SRAM holds `NumArchRegs × NumRegClasses` physical register
 > mappings per checkpoint. The RenameMap checkpoint signals are defined in
 > Section 3.3.22b. The FreeList checkpoint signals (`fl_ckpt_save_valid`,
 > `fl_ckpt_save_id`, `fl_ckpt_restore_valid`, `fl_ckpt_restore_id`,
@@ -2206,17 +2149,6 @@ No response channel exists from FreeList back to Commit. Reclamation is a
 fire-and-forget operation: the FreeList unconditionally accepts all valid
 free requests. The `fl_alloc_resp_valid` channel is exclusively for the
 FreeList → Rename allocation response (Section 3.3.2).
-
-##### Rename → Commit (FIP buffer population)
-
-Rename writes squashed physical registers into the `freeingInProgress` buffer
-(located in Commit) during the ROB walk for squash recovery:
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `cmt_fip_write_valid[SquashWidth × MaxDestRegs]` | `SquashWidth × MaxDestRegs` | Per-slot FIP buffer write valid. Each slot corresponds to one destination register of one squashed instruction. |
-| `cmt_fip_write_phys_reg[SquashWidth × MaxDestRegs]` | `PhysRegIdWidth × SquashWidth × MaxDestRegs` | Physical register to add to `freeingInProgress` buffer per slot. |
-| `cmt_fip_write_thread` | ThreadIdWidth | Thread ID for FIP buffer write |
 
 ---
 
@@ -2497,66 +2429,44 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 
 > **Note on BAC-BPredUnit relationship:** In gem5, BAC owns a `BPredUnit *bpu` pointer ([bac.hh:340](file:///home/cp/gem5/src/cpu/o3/bac.hh#L340)) and acts as the interface layer between the pipeline and the branch predictor. The BPredUnit encapsulates BTB, direction predictor, RAS, and history register management. This interface is critical for hardware since the BAC stage's timing is dominated by the BPredUnit lookup latency.
 >
-> **Note on unified prediction interface:** The hardware model consolidates
-> gem5's separate `predict()`, `BTBValid()`, `branchPlaceholder()`, and
-> `insertPredictorHistory()` calls into a single `predict_req` interface.
-> BTB lookup is part of the unified prediction pipeline. Placeholder entries
-> are eliminated — `updatePreDecode` calls `predict()` directly for BTB-miss
-> branches. `insertPredictorHistory()` is eliminated — hist_buf entries are
-> allocated at `predict()` time. See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
-> Sections 6.6 and 7.4 for the full rationale.
->
 > **HW Design Note on critical vs non-critical signals:** The signals in this
 > interface fall into two timing categories:
 > - **Critical path (prediction):** `bpu_predict_req_valid`/`bpu_predict_pc` →
->   `bpu_predict_resp_valid`/`bpu_predict_taken`/`bpu_predict_target` are on
->   the **fetch critical path** — they determine the next-cycle fetch address.
->   These must complete within one cycle (or be pipelined with the FTQ
->   absorbing the latency).
+>   `bpu_predict_resp_valid`/`bpu_predict_taken`/`bpu_predict_target` and
+>   `bpu_btb_lookup_*` signals are on the **fetch critical path** — they
+>   determine the next-cycle fetch address. These must complete within one
+>   cycle (or be pipelined with the FTQ absorbing the latency).
 > - **Non-critical path (update/squash):** `bpu_update_*`, `bpu_squash_*`,
->   and `bpu_squash_history_*` signals are **training/recovery** operations
->   that happen off the critical path. They can be registered (multi-cycle)
->   without affecting performance.
+>   `bpu_squash_history_*`, `bpu_insert_history_*`, and `bpu_placeholder_*`
+>   signals are **training/recovery** operations that happen off the critical
+>   path. They can be registered (multi-cycle) without affecting performance.
 
 ##### BAC → BPredUnit (prediction request)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bpu_predict_req_valid` | 1 | Request branch prediction (unified: BTB lookup + cPred + RAS + iPred). Returns `bb_idx`. |
+| `bpu_predict_req_valid` | 1 | Request branch prediction |
 | `bpu_predict_pc` | AddrWidth | PC to predict |
 | `bpu_predict_tid` | ThreadIdWidth | Thread ID |
-| `bpu_predict_seqnum` | SeqNumWidth | Sequence number for this prediction (allocates hist_buf entry + checkpoints) |
+| `bpu_predict_seqnum` | SeqNumWidth | Sequence number for this prediction (allocates a history checkpoint) |
 | `bpu_predict_req_branch_type` | BranchTypeWidth | Branch type from pre-decode (request direction). Valid when `requiresBTBHit=false` |
 
-##### BAC → BPredUnit (squash — corrective)
+##### BAC → BPredUnit (squash)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bpu_squash_valid` | 1 | Corrective squash: carries `bb_idx` of mispredicted branch |
-| `bpu_squash_bb_idx` | BasicBlockIdxWidth | `bb_idx` of the mispredicted branch entry in hist_buf |
+| `bpu_squash_valid` | 1 | Squash predictor state |
+| `bpu_squash_type` | SquashTypeWidth | Squash type: `0=Simple` (redirect only), `1=Corrective` (update predictor + redirect) |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
-| `bpu_squash_target` | PCStateWidth | Corrected target PC after squash |
-| `bpu_squash_taken` | 1 | Actual branch direction for RAS correction |
+| `bpu_squash_seqnum` | SeqNumWidth | Sequence number of squashing instruction |
+| `bpu_squash_target` | PCStateWidth | Corrected target PC after squash (valid when `type=Corrective`) |
+| `bpu_squash_taken` | 1 | Actual branch direction for RAS correction (valid when `type=Corrective`) |
 | `bpu_squash_from_commit` | 1 | Whether corrective squash originates from Commit (vs. Decode). `[Optional — HW may omit]` (statistics attribution only) |
 
-##### BAC → BPredUnit (squash — bulk FTQ-anchored)
+##### BAC → BPredUnit (update — batch commit model)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bpu_squash_history_valid` | 1 | Bulk squash of FTQ-anchored speculative histories |
-| `bpu_squash_history_oldest_anchor` | BasicBlockIdxWidth | `bb_idx` of the oldest FTQ-anchored bpu_history. All sub-predictors and hist_buf execute `squash_to(tid, oldest_anchor)` — O(1) tail pointer update. |
-
-##### BAC → BPredUnit (update — multi-cycle linked-list commit walk)
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `bpu_update_valid` | 1 | Commit training: walk hist_buf linked list from `head[tid]`, process up to `commitWidth` entries per cycle |
+| `bpu_update_valid` | 1 | Commit all outstanding history entries up to `done_seqnum` |
+| `bpu_update_done_seqnum` | SeqNumWidth | All predictions with `seqNum <= done_seqnum` are committed (batch model matching C++ `update(done_sn, tid)`) |
 | `bpu_update_tid` | ThreadIdWidth | Thread ID |
-| `bpu_update_done` | 1 | Commit walk complete for this cycle (all entries with committed seqnum processed) |
-
-> **Note on update flow:** Unlike gem5's batch `update(done_sn, tid)` which
-> walks the deque comparing seqnums, the hardware model walks the hist_buf
-> linked list from `head[tid]` in program order. Each cycle processes up to
-> `commitWidth` entries. For each entry, the BPU reads the ROB entry (via
-> `bb_idx`) to get `pc`, `actuallyTaken`, and `target`, then trains
-> sub-predictors and releases checkpoints via `release_head(tid)`. See
-> [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Section 3.4.
 
 ##### BPredUnit → BAC (prediction response)
 | Signal | Width | Description |
@@ -2566,25 +2476,37 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `bpu_predict_target` | PCStateWidth | Predicted target PC |
 | `bpu_predict_is_branch` | 1 | BTB hit — instruction is a branch |
 | `bpu_predict_resp_branch_type` | BranchTypeWidth | Branch type from BTB (response direction) |
-| `bpu_predict_bb_idx` | BasicBlockIdxWidth | Universal `bb_idx` — index across all 5 StorageManager instances (hist_buf, cPred ckpt, RAS ckpt, iPred ckpt, FTQ). Allocated at `predict()` time. |
-| `bpu_hist_full` | 1 | hist_buf / checkpoint SRAM full — BAC must not assert `bpu_predict_req_valid` until deasserted |
+| `bpu_predict_hist_ptr` | HistPtrWidth | Prediction history checkpoint index for rollback |
+| `bpu_hist_full` | 1 | History checkpoint buffer full — BAC must not assert `bpu_predict_req_valid` until deasserted |
 | `bpu_predict_req_ready` | 1 | BPU ready to accept new prediction request. `[Optional — multi-cycle BPU only]` |
 
-##### Eliminated Interfaces (vs. gem5 C++)
+##### Additional BPU → BAC / BPU → Fetch signals
 
-| gem5 Interface | Why Eliminated |
-|----------------|---------------|
-| `bpu_btb_lookup_req` (standalone) | Merged into `predict_req`. BTB lookup is part of the unified prediction pipeline. |
-| `bpu_placeholder_*` | Eliminated. `updatePreDecode` calls `predict()` directly for BTB-miss branches instead of a separate lightweight placeholder. |
-| `bpu_insert_history_*` | Eliminated. hist_buf entries are allocated at `predict()` time via `StorageManager.alloc()`, not inserted later. |
+These gem5 BPredUnit methods are used by BAC and Fetch. They map to the
+following hardware signals:
 
-> **Note on `BasicBlockIdxWidth`:** The `bpu_predict_bb_idx`, `bpu_squash_bb_idx`,
-> and `bpu_squash_history_oldest_anchor` signals carry `bb_idx` values —
-> universal indices across all five StorageManager instances. In hardware,
-> these are indices into fixed-depth SRAMs managed by the linked-list
-> `StorageManager`, not full history structures. The width is
-> `log2(MaxBPUHistoryDepth+1)`. See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md)
-> Section 3.1 for the full `bb_idx` lifecycle.
+| Signal | Width | Direction | Description | gem5 Method |
+|--------|-------|-----------|-------------|-------------|
+| `bpu_btb_lookup_req_valid` | 1 | BAC→BPU | BTB lookup request | `BTBValid(tid, pc)` at [bpred_unit.hh:136](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L136) |
+| `bpu_btb_lookup_pc` | AddrWidth | BAC→BPU | PC to look up in BTB | `BTBValid(tid, pc)` |
+| `bpu_btb_lookup_resp_valid` | 1 | BPU→BAC | BTB has an entry for this PC | `BTBValid()` return |
+| `bpu_btb_lookup_inst_type` | BranchTypeWidth | BPU→BAC | Branch instruction type from BTB | `BTBGetInst(tid, pc)` at [bpred_unit.hh:166](file:///home/cp/gem5/src/cpu/pred/bpred_unit.hh#L166) |
+| `bpu_squash_history_valid` | 1 | BAC→BPU | Roll back speculative predictor history | `squashHistory(tid, history)` at [bpred_unit.cc:428](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L428) |
+| `bpu_squash_history_anchor` | HistPtrWidth | BAC→BPU | Anchor/index identifying the history point to roll back to | `squashHistory()` parameter |
+| `bpu_placeholder_valid` | 1 | Fetch→BPU | Allocate a placeholder history entry for a non-branch instruction | `branchPlaceholder(tid, pc, uncond, bpHistory)` at [bpred_unit.cc:618](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L618) |
+| `bpu_placeholder_pc` | AddrWidth | Fetch→BPU | PC of the non-branch instruction | `branchPlaceholder()` parameter |
+| `bpu_placeholder_is_uncond` | 1 | Fetch→BPU | Whether the instruction is unconditional control | `branchPlaceholder()` parameter |
+| `bpu_placeholder_resp_hist` | HistPtrWidth | BPU→Fetch | Pointer/index to the allocated placeholder history entry | `branchPlaceholder()` output parameter |
+| `bpu_insert_history_valid` | 1 | BAC→BPU | Insert a newly allocated history entry | `insertPredictorHistory(tid, bpu_history)` at [bpred_unit.cc:115](file:///home/cp/gem5/src/cpu/pred/bpred_unit.cc#L115) |
+| `bpu_insert_history_ptr` | HistPtrWidth | BAC→BPU | Pointer/index to the history entry to insert | `insertPredictorHistory()` parameter |
+
+> **Note on `HistPtrWidth`:** The `bpu_predict_hist_ptr`, `bpu_squash_history_anchor`,
+> `bpu_insert_history_ptr`, `bpu_placeholder_resp_hist`, and `bpu_update_*_hist`
+> signals carry references to BPU-internal history state. In hardware, these
+> are indices into a history FIFO or checkpoint SRAM within the BPU, not full
+> history structures. The width is `log2(MaxBPUHistoryDepth+1)`. The canonical
+> name `HistPtrWidth` replaces the generic `HistWidth` used in earlier versions
+> of this spec, reflecting the chosen anchor/index encoding (see Section 5.3).
 
 #### 3.3.22 WB → ROB Interface
 
@@ -2611,7 +2533,6 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `wb_rob_update_set_completed[MaxWidth]` | 1 | Mark instruction as execution-complete (gem5: `setExecuted()`) |
 | `wb_rob_update_set_can_commit[MaxWidth]` | 1 | Mark instruction as commit-ready (gem5: `setCanCommit()`) |
 | `wb_rob_update_misc_reg_val[MaxWidth][MaxMiscRegs]` | DataWidth × MaxMiscRegs | Misc register destination values (gem5: `inst->destMiscRegVal[i]`). Written to ROB entry `dest_misc_reg_val[]` for commit-time `updateMiscRegs()`. |
-| `wb_rob_update_misc_reg_idx[MaxWidth][MaxMiscRegs]` | RegIdWidth × MaxMiscRegs | Misc register destination indices (gem5: `inst->destMiscRegIdx[i]`). Identifies which misc register each value corresponds to. Used by Commit to dispatch `updateMiscRegs()` to the correct CSR. See IEW block spec Section 3.11. |
 | `wb_rob_update_branch_taken[MaxWidth]` | 1 | Actual branch direction (resolved at execute) |
 | `wb_rob_update_branch_mispredict[MaxWidth]` | 1 | Branch mispredict detected |
 | `wb_rob_update_effective_addr[MaxWidth]` | AddrWidth | Effective address for load/store (for store-forwarding and fault reporting) |
@@ -2644,9 +2565,8 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 | `bac_resteer_ack` | 1 | Acknowledged (BAC has processed the redirect) |
 
 > **Protocol:** Fetch asserts `bac_resteer_req_valid` with the new PC. BAC
-> processes it on the next cycle by calling `squashBpuHistories(tid)` (bulk
-> `squash_to(tid, oldest_anchor)` across all 5 StorageManager instances) +
-> `ftq.squash(tid)`. If `bac_resteer_req_invalidate_ftq` is set, BAC also
+> processes it on the next cycle by calling `squashBpuHistories(tid)` +
+> `squash(new_pc, tid)`. If `bac_resteer_req_invalidate_ftq` is set, BAC also
 > calls `ftq->squash(tid)`. BAC asserts `bac_resteer_ack` when the squash is
 > complete (after the one-cycle `Squashing` → `Running` transition). Fetch
 > **must not** issue a new `bac_resteer_req_valid` request until the previous
@@ -2676,35 +2596,34 @@ Source: [mem_dep_unit.hh:L133](file:///home/cp/gem5/src/cpu/o3/mem_dep_unit.hh#L
 ##### Rename → RenameMap (checkpoint save)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_ckpt_save_valid` | 1 | Save current rename map state to checkpoint SRAM |
-| `rmap_ckpt_save_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID to save into |
-| `rmap_ckpt_tid` | ThreadIdWidth | Thread ID |
+| `rmap_checkpoint_save_valid` | 1 | Save current rename map state to checkpoint SRAM |
+| `rmap_checkpoint_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to save into |
+| `rmap_checkpoint_tid` | ThreadIdWidth | Thread ID |
 
 ##### RenameMap → Rename (checkpoint save acknowledgment)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_ckpt_save_done` | 1 | Checkpoint save complete |
-| `rmap_ckpt_save_done_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID that was saved |
+| `rmap_checkpoint_save_ack` | 1 | Checkpoint save complete |
+| `rmap_checkpoint_save_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was saved |
 
 ##### Rename → RenameMap (checkpoint restore)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_ckpt_restore_valid` | 1 | Restore rename map from checkpoint SRAM |
-| `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID to restore from |
-| `rmap_ckpt_restore_tid` | ThreadIdWidth | Thread ID |
+| `rmap_checkpoint_restore_valid` | 1 | Restore rename map from checkpoint SRAM |
+| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID to restore from |
+| `rmap_checkpoint_restore_tid` | ThreadIdWidth | Thread ID |
 
 ##### RenameMap → Rename (checkpoint restore acknowledgment)
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rmap_ckpt_restore_done` | 1 | Checkpoint restore complete |
-| `rmap_ckpt_restore_done_id` | `ceil(log2(NumCheckpoints))` | Checkpoint slot ID that was restored |
+| `rmap_checkpoint_restore_ack` | 1 | Checkpoint restore complete |
+| `rmap_checkpoint_restore_id` | log2(MaxCheckpoints+1) | Checkpoint slot ID that was restored |
 
-> **Design parameter: `NumCheckpoints`** — number of rename map
+> **Design parameter: `MaxCheckpoints`** — maximum number of rename map
 > checkpoints per thread. Must be at least as large as the maximum number of
 > in-flight branch predictions. Typical values: 32–128 (one per predicted
-> branch). Each checkpoint holds `NumArchRegs × NumRegClasses_renameable` physical
-> register mappings plus FreeList state (head, tail, count per class).
-> The checkpoint SRAM is indexed by `rmap_ckpt_save_id`.
+> branch). Each checkpoint holds `NumArchRegs × NumRegClasses` physical
+> register mappings. The checkpoint SRAM is indexed by `rmap_checkpoint_id`.
 >
 > **Checkpoint save trigger:** Checkpoints are saved at branch prediction
 > points (each predicted branch allocates a checkpoint slot). The checkpoint
@@ -2904,16 +2823,10 @@ creation time (see [buildInst](file:///home/cp/gem5/src/cpu/o3/fetch.cc#L1005)).
 | `fd_inst_is_uncond` | 1 | Whether this instruction is an unconditional control transfer. | Fetch |
 | `fd_inst_branch_type` | BranchTypeWidth (3) | Encoded branch type (NotBranch=0, Conditional=1, Unconditional=2, Call=3, Return=4, Indirect=5). | Fetch |
 | `fd_inst_fault` | FaultWidth | Embedded fault object (NoFault if no fault). Primary fault communication mechanism. | Fetch |
-| `fd_inst_not_an_inst` | 1 | Instruction is a fault-carrying NOP, not a real instruction (`instruction->notAnInst`) | Fetch |
-| `fd_inst_cur_macroop` | MacroopIdWidth | Parent macro-op identifier (null/0 if not a micro-op) | Fetch |
-| `fd_inst_is_delayed_commit` | 1 | Instruction has delayed commit semantics (gates interrupt handling) | Fetch |
-| `fd_inst_is_last_microop` | 1 | Instruction is the last micro-op of a macro-op sequence | Fetch |
-| `fd_inst_micro_pc` | MicroPCWidth | Micro-op PC within a macro-op sequence | Fetch |
-| `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs to the faulting PC) | Fetch |
 | `fd_inst_fetch_tick` | TickWidth (48-64) | Cycle counter at fetch time. Optional -- may omit if no performance monitoring. | Fetch |
 | `fd_inst_size` | InstSizeWidth (8) | Instruction size in bytes. Optional -- derivable from opcode. | Fetch |
 
-**Note:** The Fetch block spec (Section 3.3) is the authoritative source for the complete `fd_insts` field set. The table above includes the union of fields from both the original top-level spec and the Fetch block spec. Fields `fd_inst_not_an_inst`, `fd_inst_cur_macroop`, `fd_inst_is_delayed_commit`, `fd_inst_is_last_microop`, `fd_inst_micro_pc`, and `fd_inst_pred_targ` were added from the Fetch block spec to complete the interface documentation.
+**Note:** The fields above were added from the Fetch block spec (Section 3.3) to complete the top-level interface documentation. Previously, only 10 of 19 fields were listed. The Fetch block spec is the authoritative source for the complete field set.
 
 #### 3.4.2 Decode → Rename: `dr_insts` DynInst Fields
 
@@ -2991,7 +2904,7 @@ fields are needed.
 | `bc_misp_inst_tid` | ThreadIdWidth | Thread ID |
 | `bc_misp_inst_pc` | AddrWidth | PC of mispredicting branch |
 
-**`bc_squash_inst`** — instruction causing the squash (set for **all** IEW-originated squashes, including branch mispredicts and memory violations; NULL for trap/TC squashes — see Section 3.2 signal table for full semantics):
+**`bc_squash_inst`** — instruction causing non-mispredict squash:
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -3293,7 +3206,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
 | Rename→ROB insert | `rob_insert_*` | **Combinational** (same-cycle) | Must take effect in same cycle for commit to see the ROB state. **Timing concern:** If Rename inserts and Commit reads the ROB head in the same cycle, a read-after-write hazard may arise. A hardware implementation may use a half-cycle boundary (Rename writes in first phase, Commit reads in second phase) or register the insertion (visible to Commit next cycle) with a corresponding adjustment to the structural hazard check. |
 | Commit→RenameMap | `cmt_rmap_set_*` | **Combinational** (same-cycle) | Architectural state update must be visible for next fetch/rename cycle |
 | Commit→FreeList | `cmt_fl_free_*` | **Combinational** (same-cycle) | PhysReg reclamation must be visible to Rename in next cycle |
-| BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU) | BPU lookup latency may span multiple cycles; pipeline accordingly. `bb_idx` allocated at `predict()` time, flows through pipeline. |
+| BAC↔BPredUnit | prediction request/response | **Combinational** (same-cycle request, registered for multi-cycle BPU) | BPU lookup latency may span multiple cycles; pipeline accordingly |
 
 > **Note on timing closure:** The IQ wakeup (CAM match) + select (arbitration)
 > path is the dominant critical path in O3 processors. If timing cannot close
@@ -3301,9 +3214,7 @@ The pipeline operates on a single-cycle tick. In each cycle:
 > signals (pipeStage=1 cycle), at the cost of one additional cycle of latency
 > for back-to-back dependent instructions.
 
-1. **BAC** generates fetch targets using BPredUnit (unified `predict_req` — BTB
-   lookup + cPred + RAS + iPred), allocates `bb_idx` across all 5
-   StorageManager instances, places fetch targets in the FTQ.
+1. **BAC** generates fetch targets using BPredUnit, places them in the FTQ.
 2. **Fetch** reads FTQ entries, accesses I-cache, creates DynInst entries,
    outputs to Decode via `fetch_to_decode`.
 3. **Decode** reads `fetch_to_decode`, performs decode, outputs to Rename
@@ -3385,7 +3296,7 @@ This parameter must be defined alongside `MaxWidth`, `ROBSize`, `IQSize`, etc.
 >    most real O3 processors (e.g., ARM Cortex-A series, Intel P6-family) because
 >    it bounds squash recovery latency to `checkpoint_interval + SquashWidth`
 >    cycles regardless of ROB size. The checkpoint SRAM area is modest: one
->    checkpoint holds `NumArchRegs × NumRegClasses_renameable` physical register mappings
+>    checkpoint holds `NumArchRegs × NumRegClasses` physical register mappings
 >    (typically 200–400 entries × log2(NumPhysRegs) bits each). With per-branch
 >    checkpointing, squash recovery completes in `SquashWidth` cycles (just the
 >    `freeingInProgress` walk). See Section 3.3.14 for the `freeingInProgress`
@@ -3434,28 +3345,29 @@ processors.
 
 ### 5.3 FTQ History Encoding
 
-As noted in Section 3.1.1, the `ftq_bb_idx` signal carries a `bb_idx` —
-a universal index across all five frontend `StorageManager` instances (FTQ,
-hist_buf, cPred checkpoint, RAS checkpoint, iPred checkpoint). This replaces
+As noted in Section 3.1.1, the `ftq_bpred_hist` signal is a simplification of
 gem5's `PredictorHistory` object, which contains branch predictor metadata
 including opaque pointers to sub-predictor state (`bpHistory`, `indirectHistory`,
-`rasHistory`).
+`rasHistory`). A hardware implementation must choose an encoding strategy.
 
-**This spec's chosen approach — linked-list `bb_idx`.** The `bb_idx` is
-allocated at `predict()` time and flows through the pipeline: FTQ entry →
-ROB entry → commit/squash signal. All five StorageManager instances share the
-same index space, synchronized at the same `bb_idx`. On squash,
-`squash_to(tid, bb_idx)` updates the tail pointer in one cycle (O(1)
-restart), and a background FSM frees entries over multiple cycles. On commit,
-the linked list is walked from `head[tid]` in program order, processing up to
-`commitWidth` entries per cycle. This approach:
-- Eliminates seqnum comparisons (program order is explicit in `next` pointers)
-- Eliminates per-entry `tid` fields (per-thread `head`/`tail` pointers)
-- Provides O(1) squash restart latency
-- Supports middle insertion for placeholder entries (via `insert_after()`)
+**This spec's chosen approach — Option 1: Anchor/index.** The BPU maintains
+speculative history internally; the FTQ entry carries only an anchor/index. On
+squash, the BPU rewinds to the anchor point. This minimizes FTQ entry width and
+delegates history management to the BPU, which is the natural owner of predictor
+state. The `bpu_squash_history_anchor` and `bpu_insert_history_ptr` signals
+(Section 3.3.21) carry these indices. This approach requires the BPU to support
+checkpoint/restore of its internal history state.
 
-See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Sections 2.2
-and 3.1 for the full `StorageManager` specification and `bb_idx` lifecycle.
+**Alternative approaches (not adopted by this spec):**
+
+2. **Variable-length encoding in FTQ:** Each FTQ entry carries a variable-length
+   history structure. This is straightforward but complicates FTQ design (variable
+   entry size, fragmentation).
+
+3. **Fixed-width compressed encoding:** The history is compressed into a fixed-width
+   representation (e.g., a global history register + BHB index + RAS snapshot).
+   This is hardware-friendly but may lose predictor-specific metadata that gem5's
+   pointer-based approach preserves.
 
 ### 5.4 Register File Port Arbitration
 
@@ -3495,7 +3407,7 @@ carefully designed for timing closure:
 | **Wakeup→Select** | WB writes result → IQ CAM matches dest against consumer src regs → ready bits set → select arbiter picks oldest ready per op-class | CAM match + priority arbiter | (1) Pipeline wakeup and select across 2 cycles (adds 1 cycle of issue latency); (2) Bank the IQ by op-class for parallel CAM; (3) Use age-ordered pickers with prefix-sum instead of full priority arbiter |
 | **Store→Load Forwarding** | Load address computed → SQ CAM for address match → size/offset overlap check → forwarding mux | SQ content-addressable memory (CAM) | (1) Partition SQ into sub-banks searched in parallel; (2) Limit forwarding to most recent N stores; (3) Use bloom filters for fast negative match |
 | **Rename** | Read map table → allocate free physical registers → check scoreboard readiness → check structural hazards (ROB/IQ/LSQ occupancy) → write map table | Map table read + free list allocation + structural hazard comparison | (1) Pre-compute hazard checks from previous cycle's occupancy values; (2) Pipeline rename across 2 cycles (rename + dispatch); (3) Use register cache to reduce map table port pressure |
-| **BPU Lookup** | BAC provides PC → unified `predict_req` (BTB + cPred + RAS + iPred) → returns `bb_idx` + target | BTB address translation + RAM access | (1) Decoupled front-end with FTQ absorbing BPU latency; (2) Override BTB with next-line predictor for faster access; (3) Use smaller L0 BTB with single-cycle access |
+| **BPU Lookup** | BAC provides PC → BTB lookup → direction predictor → RAS → generate next PC | BTB address translation + RAM access | (1) Decoupled front-end with FTQ absorbing BPU latency; (2) Override BTB with next-line predictor for faster access; (3) Use smaller L0 BTB with single-cycle access |
 | **Forward Bus Squash** | IEW detects mispredict → squash sent to Commit forward bus → Commit writes backward bus → all stages receive | Broadcast fan-out across all pipeline stages | (1) Fan out squash directly from IEW to backward bus (bypass Commit); (2) Use dedicated global squash wire instead of shared bus; (3) Pipeline squash propagation across 2 cycles |
 
 > **Note on timing budget allocation:** In a typical 1 GHz design (1 ns cycle
@@ -3564,19 +3476,6 @@ before beginning RTL design.
 
 Squashes can originate from Decode (control mispredict), IEW (branch mispredict
 at execute, memory ordering violation), or Commit (trap, interrupt).
-
-> **Note on frontend squash flow:** In the hardware model, frontend squashes
-> use the linked-list `StorageManager`'s `squash_to(tid, bb_idx)` operation:
-> the tail pointer is updated in **one cycle** (O(1) restart), and a background
-> FSM frees entries from the old tail to `bb_idx` over multiple cycles.
-> For FTQ-anchored squashes (`squashBpuHistories`), all five StorageManager
-> instances (FTQ, hist_buf, cPred ckpt, RAS ckpt, iPred ckpt) execute
-> `squash_to(tid, oldest_anchor)` simultaneously. For corrective squashes
-> (commit/decode mispredict), the `bb_idx` of the mispredicted branch is
-> carried in the squash signal, and the BPU corrects that entry then squashes
-> all younger entries via `squash_to(tid, bb_idx)`. See
-> [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) Sections 3.5
-> and 7.2 for the full flow and rationale.
 
 The squash signal propagates immediately as a combinational path through the
 backward control bus (see Section 3.2.1 for full signal definitions). Key signals:
@@ -3768,14 +3667,6 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 `ftq_to_fetch` interface carries fetch targets, and BAC populates FTQ via
 `bac_to_ftq`. The FTQ is a per-thread structure with squash/lock support.
 
-> **Note on linked-list StorageManager:** In the hardware model, the FTQ is
-> one of five `StorageManager` instances in the frontend. All five share the
-> same `bb_idx` index space. The `ftq_bb_idx` field in each FTQ entry
-> carries the `bb_idx` that links to the corresponding hist_buf entry and
-> sub-predictor checkpoints. Squash is O(1) via `squash_to(tid, bb_idx)`.
-> See [Frontend_Block_Spec.md](../block_spec/Frontend_Block_Spec.md) for the
-> full frontend subsystem specification.
-
 ---
 
 ## 7. Summary of Interfaces
@@ -3804,7 +3695,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | Execute | RegFile | `exec_to_regfile` + `rf_to_exec` | `cpu->getReg/setReg()` | Bidirectional |
 | WB (IEW) | ROB | `wb_to_rob` | Implicit via shared `DynInstPtr` in gem5; explicit interface required for HW (Section 3.3.22) | Forward |
 | Fetch | BAC | `bac_resteer` | `bacResteer()` — Fetch-initiated redirect (decoupled mode); defined in BAC block spec Section 3.6, top-level spec Section 3.3.22a | Bidirectional |
-| Rename | RenameMap | `rmap_ckpt` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
+| Rename | RenameMap | `rmap_checkpoint` | Checkpoint save/restore for rename map (not in gem5 O3; mandatory for ROB > 64 entries per Section 5.1; Section 3.3.22b) | Bidirectional |
 | IQ | Scoreboard | `iq_to_scoreboard` | IQ dispatch-time readiness query (Section 3.3.6) | Bidirectional |
 | CPU Control | Scoreboard | `cpu_to_scoreboard_reset` | `sb_reset_valid` — Scoreboard reset for runtime reset or power-up initialization (Section 3.3.3) | Forward |
 | Commit | ROB | `commit_to_rob` + `rob_to_commit` | `rob->readHeadInst/retireHead/squash()` | Bidirectional |
@@ -3816,7 +3707,7 @@ In decoupled mode, the critical path BAC→FTQ→Fetch replaces BAC→Fetch. The
 | LSQ | DTLB | `dtlb_req` + `dtlb_resp` | `LSQRequest` translation (async callback) | Bidirectional |
 | D-Cache | LSQ | `snoop_inv` + `snoop_resp` | `checkSnoop()` snoop invalidation path | Bidirectional |
 | D-Cache | LSQ | `dcache_load_ports_free` + `dcache_store_ports_free` | `cacheLoadPorts` / `cacheStorePorts` port availability | Forward |
-| BAC | BPredUnit | `bpu_predict` + `bpu_update` + `bpu_squash` + `bpu_squash_history` | `bpu->predict()` (unified: BTB + cPred + RAS + iPred), `bpu->update()` (multi-cycle linked-list commit walk), `bpu->squash()` (corrective, carries `bb_idx`), `bpu->squashHistory()` (bulk FTQ-anchored, carries `oldest_anchor`). Eliminated vs. gem5: `BTBValid()` (merged into predict), `branchPlaceholder()` (replaced by predict), `insertPredictorHistory()` (allocated at predict time). | Bidirectional |
+| BAC | BPredUnit | `bpu_predict` + `bpu_update` + `bpu_squash` | `bpu->predict()`, `bpu->update()`, `bpu->squash()`, `BTBValid()`, `BTBGetInst()` | Bidirectional |
 | IEW | BAC | Via `backward_control` | Redirect signals | Backward |
 | Commit | Exception Handler | (out of scope) | `generateTrapEvent()` / `handleInterrupt()` — ISA-specific, see Section 3.3.23 | Forward |
 | D-Cache | Coherence Controller | (out of scope) | L2/memory bus interface — coherence-protocol-specific, see Section 3.3.24 | Bidirectional |
@@ -3918,7 +3809,7 @@ spec to address them.
 - **Changes:**
   1. Added Section 3.3.22a (Fetch → BAC: `bac_resteer`) with full signal table, protocol description, and timing diagram. Cross-referenced BAC block spec Section 3.6.
   2. Added Section 3.3.22b (RenameMap Checkpoint Save/Restore Interface) with full signal tables for save and restore operations, design parameter `MaxCheckpoints`, and trigger conditions.
-  3. Updated Summary of Interfaces (Section 7) to include three previously missing entries: Fetch→BAC (`bac_resteer`), Rename→RenameMap (`rmap_ckpt`), and IQ→Scoreboard (`iq_to_scoreboard`).
+  3. Updated Summary of Interfaces (Section 7) to include three previously missing entries: Fetch→BAC (`bac_resteer`), Rename→RenameMap (`rmap_checkpoint`), and IQ→Scoreboard (`iq_to_scoreboard`).
   4. Added `MaxCheckpoints` parameter to Design Parameter Summary (Section 5.7).
 
 ### B.3 Kimi Review Issues
