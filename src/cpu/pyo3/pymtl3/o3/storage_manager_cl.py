@@ -1,6 +1,6 @@
 """StorageManager — Unified linked-list storage for frontend speculative state.
 
-Spec reference: Frontend Block Spec v2.0 Section 2.2
+Spec reference: Frontend Block Spec Section 2.2
 
 Provides a fixed-depth SRAM with per-thread linked lists for all five
 frontend speculative structures:
@@ -18,20 +18,13 @@ StorageManager replaces gem5's heap-allocated void* pointers and STL
 deques with a fixed-depth hardware SRAM design.
 """
 
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
-
 from pymtl3 import *
 
 
 class StorageManager:
     """Fixed-depth linked-list SRAM manager with per-thread head/tail pointers.
 
-    Spec reference: Frontend Block Spec v2.0 Section 2.2.1, 2.2.2
+    Spec reference: Frontend Block Spec Section 2.2.1, 2.2.2
 
     Fields:
         depth:       int — total capacity (must be power of 2)
@@ -86,8 +79,8 @@ class StorageManager:
 
         # Pending allocation buffer — alloc() reserves an index and buffers
         # the allocation; commit_pending_allocs() writes to SRAM in @update_ff.
-        self._pending_allocs = []       # [(tid, idx, data), ...]
-        self._alloc_reserved = set()    # indices reserved in current cycle
+        self._pending_allocs = []  # [(tid, idx, data), ...]
+        self._alloc_reserved = set()  # indices reserved in current cycle
 
     # ------------------------------------------------------------------
     # Allocate
@@ -96,7 +89,7 @@ class StorageManager:
     def alloc(self, tid, data=None):
         """Reserve a free entry for thread tid's linked list.
 
-        Spec reference: Frontend Block Spec v2.0 Section 2.2.2 alloc(tid)
+        Spec reference: Frontend Block Spec Section 2.2.2 alloc(tid)
         Returns the index (bb_idx).
 
         CL discipline: This method only reserves the index and buffers
@@ -201,7 +194,7 @@ class StorageManager:
     def squash_to(self, tid, anchor_idx):
         """Bulk squash: discard all entries younger than anchor_idx.
 
-        Spec reference: Section 2.2.2 squash_to(tid, bb_idx)
+        Spec reference: Frontend Block Spec Section 2.2.2 squash_to(tid, bb_idx)
         O(1) for prediction restart: tail pointer update.
         Background FSM frees entries over multiple cycles.
 
@@ -255,7 +248,7 @@ class StorageManager:
         """Full reset of entries.
 
         If tid is None, reset all threads.
-        Spec reference: Section 2.2.2 reset(tid)
+        Spec reference: Frontend Block Spec Section 2.2.2 reset(tid)
         Must be called from @update_ff.
         """
         tids = range(self.num_threads) if tid is None else [tid]

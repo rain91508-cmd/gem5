@@ -1,18 +1,12 @@
 """BPredUnitCL — Branch Predictor Unit orchestrator (CL implementation).
 
-Spec reference: Frontend Block Spec v2.0, BPredUnit Sections 2.3–2.5
+Spec reference: BPredUnit Block Spec Sections 2.3–2.5
 
 Orchestrates BTB, RAS, conditional predictor, and indirect predictor
 sub-components to provide a unified branch prediction interface.
 """
 
-import os
-import sys
 from enum import IntEnum
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -72,6 +66,7 @@ class BranchType(IntEnum):
     IndirectCond = 6
     IndirectUncond = 7
 
+
 # TargetProvider enum
 class TargetProvider(IntEnum):
     NoTarget = 0
@@ -83,7 +78,7 @@ class TargetProvider(IntEnum):
 def _make_hist_entry():
     """Factory for a default PredictorHistory entry.
 
-    Spec reference: Frontend Block Spec v2.0 — slimmed from 16 fields to 12.
+    Spec reference: BPredUnit Block Spec Section 2.2 — PredictorHistory entry.
     Core 7 fields: type, call, uncond, mispredict, condBbIdx, rasBbIdx, indBbIdx.
     Pragmatic additions for training: pc, target, actuallyTaken, seqnum.
     """
@@ -133,16 +128,6 @@ class BPredUnitCL(Component):
         If True, BTB is updated at squash time; otherwise at commit.
     speculativeHistUpdate : bool
         If True, conditional predictor history is updated speculatively.
-
-    Architectural note — direct sub-component calls
-    ------------------------------------------------
-    This component directly calls sub-component methods (e.g.,
-    ``s.btb.access_req()``, ``s.cpred.lookup_req()``) instead of
-    going through CallerIfcCL/CalleeIfcCL interfaces. This is an
-    accepted pattern for CL simulation where the parent has full
-    ownership of sub-components. For RTL conversion, these direct
-    calls must be replaced with proper CallerIfcCL/CalleeIfcCL
-    connections to enable signal-level inter-component communication.
     """
 
     def construct(
@@ -239,10 +224,6 @@ class BPredUnitCL(Component):
         )
 
         # --- Buffered operations for @update_ff ---
-        # RTL convertibility note: these use dynamic Python lists with
-        # .append()/.clear(). For RTL conversion, replace with fixed-size
-        # arrays + valid flags (max per-cycle ops bounded by
-        # fetch_width * max_threads).
         s._pending_updates = []
         s._pending_squashes = []
         s._pending_squash_to = []
@@ -263,9 +244,15 @@ class BPredUnitCL(Component):
         s._next_pipe_stage1 = None
 
         # --- Interface ports ---
-        s.predict_req = CalleeIfcCL(method=s._predict, rdy=lambda: True, Type=BPUPredictResp)
-        s.update_req = CalleeIfcCL(method=s._buffer_update, rdy=lambda: True, Type=None)
-        s.squash_req = CalleeIfcCL(method=s._buffer_squash, rdy=lambda: True, Type=None)
+        s.predict_req = CalleeIfcCL(
+            method=s._predict, rdy=lambda: True, Type=BPUPredictResp
+        )
+        s.update_req = CalleeIfcCL(
+            method=s._buffer_update, rdy=lambda: True, Type=None
+        )
+        s.squash_req = CalleeIfcCL(
+            method=s._buffer_squash, rdy=lambda: True, Type=None
+        )
         s.drain_complete_req = CalleeIfcCL(
             method=s._buffer_drain_complete, rdy=lambda: True, Type=None
         )
@@ -587,20 +574,25 @@ class BPredUnitCL(Component):
                 )
 
         # Step 8: Allocate PredictorHistory entry via StorageManager
-        bb_idx = s.hist_buf.alloc(tid, data={
-            "valid": True,
-            "type": branch_type if branch_detected else BranchType.NoBranch,
-            "call": is_call,
-            "uncond": is_uncond,
-            "mispredict": False,
-            "condBbIdx": cond_bb_idx,
-            "rasBbIdx": ras_hist_idx,
-            "indBbIdx": ind_hist_idx,
-            "pc": pc,
-            "target": target,
-            "actuallyTaken": pred_taken,
-            "seqnum": seqnum,
-        })
+        bb_idx = s.hist_buf.alloc(
+            tid,
+            data={
+                "valid": True,
+                "type": (
+                    branch_type if branch_detected else BranchType.NoBranch
+                ),
+                "call": is_call,
+                "uncond": is_uncond,
+                "mispredict": False,
+                "condBbIdx": cond_bb_idx,
+                "rasBbIdx": ras_hist_idx,
+                "indBbIdx": ind_hist_idx,
+                "pc": pc,
+                "target": target,
+                "actuallyTaken": pred_taken,
+                "seqnum": seqnum,
+            },
+        )
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(
@@ -649,7 +641,7 @@ class BPredUnitCL(Component):
     def _buffer_squash_to(s, req):
         """Buffer a squash_to request for @update_ff processing.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         Bulk O(1) squash.
         """
         s._pending_squash_to.append(req)
@@ -690,7 +682,7 @@ class BPredUnitCL(Component):
     # ------------------------------------------------------------------
 
     def _do_update(s, req):
-        """Spec Section 2.4: Update (commit) flow.
+        """BPredUnit Block Spec Section 2.4: Update (commit) flow.
 
         Walk history from head forward using StorageManager linked list,
         commit entries until we reach the entry with seqnum <= done_seqnum.
@@ -765,7 +757,11 @@ class BPredUnitCL(Component):
                     not s.requiresBTBHit
                     and s.ipred is not None
                     and entry["type"]
-                    in (BranchType.IndirectCond, BranchType.IndirectUncond, BranchType.CallIndirect)
+                    in (
+                        BranchType.IndirectCond,
+                        BranchType.IndirectUncond,
+                        BranchType.CallIndirect,
+                    )
                 ):
                     skip_btb_update = True
 
@@ -778,10 +774,16 @@ class BPredUnitCL(Component):
                             btb_update_target=entry["target"],
                             btb_update_type=entry["type"],
                             btb_update_is_call=entry["call"],
-                            btb_update_is_return=(entry["type"] == BranchType.Return),
+                            btb_update_is_return=(
+                                entry["type"] == BranchType.Return
+                            ),
                             btb_update_is_indirect=(
                                 entry["type"]
-                                in (BranchType.IndirectCond, BranchType.IndirectUncond, BranchType.CallIndirect)
+                                in (
+                                    BranchType.IndirectCond,
+                                    BranchType.IndirectUncond,
+                                    BranchType.CallIndirect,
+                                )
                             ),
                             btb_update_is_uncond=entry["uncond"],
                             btb_update_inst_size=4,
@@ -796,14 +798,14 @@ class BPredUnitCL(Component):
             s.hist_buf.release_head(tid)
 
     def _do_squash_to(s, req):
-        """Spec Section 3.5.2: Bulk squash_to — O(1) BPU state restore.
+        """Frontend Block Spec Section 3.5.2: Bulk squash_to — O(1) BPU state restore.
 
         Reads the history buffer entry at the bb_idx to find
         sub-predictor checkpoint indices, then calls squash_to on
         each sub-predictor's checkpoint SRAM. Also releases all
         history buffer entries after bb_idx via StorageManager.squash_to.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         """
         if not req.bpu_squash_to_valid:
             return
@@ -853,9 +855,9 @@ class BPredUnitCL(Component):
         s.hist_buf.squash_to(tid, bb_idx)
 
     def _do_squash(s, req):
-        """Spec Section 3.5.3: Squash flow.
+        """Frontend Block Spec Section 3.5.3: Squash flow.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.3.
+        Spec reference: Frontend Block Spec Section 3.5.3.
 
         Simple squash (type=0): Use O(1) bulk squash_to to discard all
         entries after bb_idx and restore sub-predictor state.
@@ -966,7 +968,9 @@ class BPredUnitCL(Component):
                         btb_update_target=req.bpu_squash_target,
                         btb_update_type=entry["type"],
                         btb_update_is_call=entry["call"],
-                        btb_update_is_return=(entry["type"] == BranchType.Return),
+                        btb_update_is_return=(
+                            entry["type"] == BranchType.Return
+                        ),
                         btb_update_is_indirect=(
                             entry["type"]
                             in (
@@ -981,7 +985,7 @@ class BPredUnitCL(Component):
                 )
 
     def _ras_correct(s, entry, req, tid):
-        """RAS correction logic (Spec Section 2.5 case table).
+        """RAS correction logic (BPredUnit Block Spec Section 2.5.2).
 
         After bulk squash_to restores RAS state to the checkpoint at
         bb_idx, only actuallyTaken=True cases need correction:

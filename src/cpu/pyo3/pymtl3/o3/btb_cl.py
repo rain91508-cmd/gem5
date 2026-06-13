@@ -2,7 +2,7 @@
 
 Set-associative BTB indexed by PC with LRU replacement policy.
 
-Spec reference: Frontend Block Spec Section 4.1 / BPredUnit Block Spec Section 3.8.1
+Spec reference: BPredUnit Block Spec Section 3.8.1
 
 Note: Per Frontend Block Spec Section 4.1, the BTB is updated at commit time
 (or at squash time if updateBTBAtSquash is enabled). Mispredict tracking is
@@ -23,12 +23,6 @@ State invariants:
 """
 
 import math
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -81,9 +75,9 @@ class BTBCL(Component):
         s.num_threads = num_threads
 
         # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)
-        assert s.num_sets > 0 and (s.num_sets & (s.num_sets - 1)) == 0, (
-            f"BTBCL: num_sets={s.num_sets} is not a power of 2"
-        )
+        assert (
+            s.num_sets > 0 and (s.num_sets & (s.num_sets - 1)) == 0
+        ), f"BTBCL: num_sets={s.num_sets} is not a power of 2"
 
         # Per-set storage: list of ways, each way is an entry dict
         s.entries = [
@@ -97,14 +91,20 @@ class BTBCL(Component):
         # --- Pending operations (buffered, consumed in up_btb @update_ff) ---
         # NOTE: Each interface method is expected to be called at most once per cycle.
         # If called multiple times, only the last call's pending operation is preserved.
-        s._pending_update = None          # BTBUpdateReq — entry installation
-        s._pending_flush = False          # bool — invalidate all entries
-        s._pending_mru_update = None      # (set_idx, way) — from _access
+        s._pending_update = None  # BTBUpdateReq — entry installation
+        s._pending_flush = False  # bool — invalidate all entries
+        s._pending_mru_update = None  # (set_idx, way) — from _access
 
         # --- Interface methods ---
-        s.access_req = CalleeIfcCL(method=s._access, rdy=lambda: True, Type=BTBAccessResp)
-        s.update_req = CalleeIfcCL(method=s._buffer_update, rdy=lambda: True, Type=BTBUpdateReq)
-        s.flush_req = CalleeIfcCL(method=s._buffer_flush, rdy=lambda: True, Type=None)
+        s.access_req = CalleeIfcCL(
+            method=s._access, rdy=lambda: True, Type=BTBAccessResp
+        )
+        s.update_req = CalleeIfcCL(
+            method=s._buffer_update, rdy=lambda: True, Type=BTBUpdateReq
+        )
+        s.flush_req = CalleeIfcCL(
+            method=s._buffer_flush, rdy=lambda: True, Type=None
+        )
 
         # ------------------------------------------------------------------
         # @update_ff — sequential state updates driven by sim_tick()
@@ -268,8 +268,3 @@ class BTBCL(Component):
     def _buffer_flush(s):
         """Buffer a flush request for up_btb @update_ff processing."""
         s._pending_flush = True
-
-    # ------------------------------------------------------------------
-    # Sequential logic — all state mutation happens in up_btb (@update_ff)
-    # defined inside construct() above
-    # ------------------------------------------------------------------

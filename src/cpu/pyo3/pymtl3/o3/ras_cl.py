@@ -1,6 +1,6 @@
 """RASCL — Return Address Stack (CL implementation).
 
-Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.4
+Spec reference: BPredUnit Block Spec Section 3.8.4
 
 Circular stack tracking call/return pairs with checkpoint-based
 speculative update and rollback support.
@@ -16,13 +16,6 @@ Interface Contract
                  from checkpoint, invalidates from bb_idx to tail
 - commit_req   : buffered (@update_ff); releases checkpoint (no restore)
 """
-
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -99,8 +92,12 @@ class RASCL(Component):
         s._pending_stack_writes = []
 
         # --- Interface ports ---
-        s.push_req = CalleeIfcCL(method=s._do_push, rdy=lambda: True, Type=RASPushReq)
-        s.pop_req = CalleeIfcCL(method=s._do_pop, rdy=lambda: True, Type=RASPopReq)
+        s.push_req = CalleeIfcCL(
+            method=s._do_push, rdy=lambda: True, Type=RASPushReq
+        )
+        s.pop_req = CalleeIfcCL(
+            method=s._do_pop, rdy=lambda: True, Type=RASPopReq
+        )
         s.squash_to_req = CalleeIfcCL(
             method=s._squash_to_req_method,
             rdy=lambda: True,
@@ -112,9 +109,7 @@ class RASCL(Component):
             Type=RASCommitReq,
         )
 
-        # ------------------------------------------------------------------
         # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
-        # ------------------------------------------------------------------
 
         @update_ff
         def up_ras():
@@ -162,9 +157,7 @@ class RASCL(Component):
         """Return the number of checkpoint entries for thread tid."""
         return s.ckpt_sram.count[tid]
 
-    # ------------------------------------------------------------------
     # Push (combinational — @update_once semantics)
-    # ------------------------------------------------------------------
 
     def _do_push(s, req):
         """Push a return address onto the RAS.
@@ -202,9 +195,7 @@ class RASCL(Component):
 
         return RASPushResp(ras_push_bb_idx=bb_idx)
 
-    # ------------------------------------------------------------------
     # Pop (combinational — @update_once semantics)
-    # ------------------------------------------------------------------
 
     def _do_pop(s, req):
         """Pop the top entry from the RAS.
@@ -268,14 +259,12 @@ class RASCL(Component):
                 return wv
         return s.stack[tid][index]
 
-    # ------------------------------------------------------------------
     # Squash-to (deferred — buffers for @update_ff processing)
-    # ------------------------------------------------------------------
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) bulk squash — restores RAS tos/used from checkpoint.
         """
         if req.ras_squash_to_valid:
@@ -284,7 +273,7 @@ class RASCL(Component):
     def _do_squash_to(s, req):
         """Bulk squash: restore RAS state from checkpoint, invalidate from bb_idx to tail.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         """
         tid = req.ras_squash_to_tid
         bb_idx = req.ras_squash_to_bb_idx
@@ -296,9 +285,7 @@ class RASCL(Component):
             s.used[tid] = entry["used"]
         s.ckpt_sram.squash_to(tid, bb_idx)
 
-    # ------------------------------------------------------------------
     # Commit (deferred — buffers for @update_ff processing)
-    # ------------------------------------------------------------------
 
     def _commit_req_method(s, req):
         """Buffer a commit request for @update_ff."""

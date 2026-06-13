@@ -1,19 +1,12 @@
 """Bimodal conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.2
+Spec reference: BPredUnit Block Spec Section 3.8.2
 
 Bimodal predictor: PC indexes a table of 2-bit saturating counters.
 No GHR — update_hist_req is a no-op.
 Index: (pc >> inst_shift) % num_entries
 Counter rules: >=2 = taken, 0-3 saturating.
 """
-
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -154,6 +147,7 @@ class BimodalCL(Component):
         s.up_bimodal = up_bimodal
 
         # ------------------------------------------------------------------
+
     # Index computation
     # ------------------------------------------------------------------
 
@@ -238,7 +232,7 @@ class BimodalCL(Component):
         bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
-            # Corrective squash: release checkpoint, do NOT update counter
+            # Corrective squash: release checkpoint per BPredUnit Block Spec Section 3.5.2, do NOT update counter
             if bb_idx < s._chkpt.depth:
                 s._chkpt.release_head(tid)
         else:
@@ -255,7 +249,7 @@ class BimodalCL(Component):
     def _do_squash_to(s, req):
         """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) for prediction restart — tail pointer update.
         Bimodal has no GHR, so no state restoration needed — only
         checkpoint release is performed.

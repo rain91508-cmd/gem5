@@ -1,10 +1,3 @@
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
-
 from enum import IntEnum
 
 from pymtl3 import *
@@ -910,7 +903,9 @@ class PerThreadFetchCL(Component):
                 result.append(s._fetch_queue_entries[idx])
                 s._fetch_queue_valid[idx] = False
                 s._fetch_queue_entries[idx] = None
-                s._fetch_queue_head = (s._fetch_queue_head + 1) % s._fetch_queue_size
+                s._fetch_queue_head = (
+                    s._fetch_queue_head + 1
+                ) % s._fetch_queue_size
                 s._fetch_queue_count -= 1
         return result
 
@@ -1093,5 +1088,7 @@ def _fq_next_push(s, inst):
     idx = s._next_fetch_queue_tail
     s._next_fetch_queue_entries[idx] = inst
     s._next_fetch_queue_valid[idx] = True
-    s._next_fetch_queue_tail = (s._next_fetch_queue_tail + 1) % s._fetch_queue_size
+    s._next_fetch_queue_tail = (
+        s._next_fetch_queue_tail + 1
+    ) % s._fetch_queue_size
     s._next_fetch_queue_count += 1

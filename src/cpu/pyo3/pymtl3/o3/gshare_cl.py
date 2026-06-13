@@ -1,6 +1,6 @@
 """Gshare conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: Frontend Block Spec v2.0 Section 3.8.2
+Spec reference: BPredUnit Block Spec Section 3.8.2
 
 Gshare predictor: XOR of PC and GHR indexes a counter table.
 2-bit saturating counters (0-3): >=2 = taken, <2 = not-taken.
@@ -9,13 +9,6 @@ GHR (Global History Register): shifted left by 1 on each branch, LSB = taken.
 Note: _do_squash_to is called by BPredUnitCL for O(1) bulk squash
 per Section 3.5.2.
 """
-
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -212,8 +205,6 @@ class GshareCL(Component):
         """Buffer a bulk squash_to request for @update_ff.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        O(1) bulk squash — restores GHR from checkpoint, invalidates
-        from bb_idx to tail.
         """
         if req.cPred_squash_to_valid:
             s._pending_updates.append(("squash_to", req))
@@ -239,7 +230,7 @@ class GshareCL(Component):
         When squashed=True (corrective squash):
           1. Restore GHR from checkpoint at bb_idx
           2. Release younger entries (squash_to keeps bb_idx, frees younger)
-          3. If speculativeHistUpdate: replay correct direction into GHR
+          3. Spec reference: BPredUnit Block Spec Section 2.12 — speculativeHistUpdate gates cPred GHR replay
           4. DO NOT update counter tables
 
         When squashed=False (commit):
@@ -256,7 +247,7 @@ class GshareCL(Component):
                 entry = s._chkpt.get_by_index(bb_idx)
                 if entry["valid"]:
                     s.ghr[tid] = entry["ghr"]
-                # Step 2: Release younger entries (keeps bb_idx, frees younger)
+                # Step 2: squash_to — bulk release younger entries (keeps bb_idx, frees younger) per Frontend Block Spec Section 3.5.2
                 s._chkpt.squash_to(tid, bb_idx)
             # Step 3: Replay correct direction into GHR
             s.ghr[tid] = (

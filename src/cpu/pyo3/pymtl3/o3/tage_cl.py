@@ -1,6 +1,6 @@
 """TAGE conditional predictor — CL (cycle-level) implementation.
 
-Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.2
+Spec reference: BPredUnit Block Spec Section 3.8.2
 
 TAGE (TAgged GEometric history length) predictor:
 - Base table: bimodal predictor (2-bit counters), indexed by PC
@@ -9,13 +9,6 @@ TAGE (TAgged GEometric history length) predictor:
 - Lookup: find longest-matching tagged table hit; if none, use base table
 - GHR and path history for indexing tagged tables
 """
-
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -352,7 +345,7 @@ class TAGECL(Component):
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) bulk squash — restores GHR and path_hist from checkpoint,
         invalidates from bb_idx to tail.
         """
@@ -408,9 +401,9 @@ class TAGECL(Component):
                 if entry["valid"]:
                     s.ghr[tid] = entry["ghr"]
                     s.path_hist[tid] = entry["path_hist"]
-                # Step 2: Release checkpoint (squash_to — like squash)
+                # Step 2: Release checkpoint (squash_to — Frontend Block Spec Section 3.5.2)
                 s._chkpt.squash_to(tid, bb_idx)
-            # Step 3: If speculative_hist_update, replay correct direction
+            # Step 3: If speculative_hist_update (BPredUnit Block Spec Section 2.12), replay correct direction
             if s.speculative_hist_update:
                 s.ghr[tid] = (
                     (s.ghr[tid] << 1) | (1 if taken else 0)
@@ -455,7 +448,7 @@ class TAGECL(Component):
     def _do_squash_to(s, req):
         """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR and
         path_hist, update tail pointer.
         """

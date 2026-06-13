@@ -1,6 +1,6 @@
 """SimpleIndirectPredictorCL — Indirect branch target predictor (CL implementation).
 
-Spec reference: Frontend Block Spec v2.0, BPredUnit Section 3.8.3
+Spec reference: BPredUnit Block Spec Section 3.8.3
 
 Set-associative target cache indexed by PC ^ GHR ^ path_history.
 GHR: per-thread global history register.
@@ -34,13 +34,6 @@ State Invariants
 4. Target cache index = ((pc >> inst_shift) ^ ghr ^ path_hist) & index_mask,
    which requires AND-mask indexing — hence the power-of-2 constraint.
 """
-
-import os
-import sys
-
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
 
@@ -115,7 +108,9 @@ class SimpleIndirectPredictorCL(Component):
                 f"num_sets ({s.num_sets}) must be a power of 2 for AND-mask indexing. "
                 f"Adjust num_entries ({num_entries}) or assoc ({assoc})."
             )
-        s.log2_num_sets = (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
+        s.log2_num_sets = (
+            (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
+        )
 
         s._index_mask = s.num_sets - 1
         s._tag_mask = (1 << tag_bits) - 1
@@ -147,10 +142,6 @@ class SimpleIndirectPredictorCL(Component):
         )
 
         # Buffered operations for @update_ff
-        # RTL convertibility note: _pending_updates uses dynamic Python list
-        # with .append()/.clear(). For RTL conversion, replace with a
-        # fixed-size array + valid flags (max per-cycle ops bounded by
-        # fetch_width * max_threads).
         s._pending_updates = []
 
         # --- Interfaces ---
@@ -306,7 +297,7 @@ class SimpleIndirectPredictorCL(Component):
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) bulk squash — restores GHR+path_hist from checkpoint.
         """
         if req.iPred_squash_to_valid:
@@ -344,7 +335,7 @@ class SimpleIndirectPredictorCL(Component):
         """Corrective operation: restore from checkpoint, update histories,
         install correct target.
 
-        CRITICAL ORDER:
+        CRITICAL ORDER (BPredUnit Block Spec Section 2.5.2):
         1. Read checkpoint values (ckpt_ghr, ckpt_path_hist)
         2. Release checkpoint
         3. Compute final GHR and path_hist from checkpoint values
@@ -390,7 +381,7 @@ class SimpleIndirectPredictorCL(Component):
     def _do_squash_to(s, req):
         """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from bb_idx to tail.
 
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+        Spec reference: Frontend Block Spec Section 3.5.2.
         """
         tid = req.iPred_squash_to_tid
         bb_idx = req.iPred_squash_to_bb_idx
