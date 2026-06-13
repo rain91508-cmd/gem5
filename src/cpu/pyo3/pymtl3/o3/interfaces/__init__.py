@@ -3,8 +3,6 @@
 from .bpu_btb_ifc import (
     BTBAccessReq,
     BTBAccessResp,
-    BTBLookupReq,
-    BTBLookupResp,
     BTBUpdateReq,
 )
 from .bpu_cpred_ifc import (

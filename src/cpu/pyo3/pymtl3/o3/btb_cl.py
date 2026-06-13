@@ -17,7 +17,7 @@ State invariants:
     All ways 0..assoc-1 appear exactly once per set.
   - All state mutation occurs exclusively in the @update_ff block
     (up_btb), which is invoked automatically by sim_tick().
-    Interface methods (_access, _lookup, _buffer_*) only read state
+    Interface methods (_access, _buffer_*) only read state
     or buffer pending operations via _pending_* variables.
   - num_sets MUST be a power of 2 (enforced by assert).
 """
@@ -35,8 +35,6 @@ from pymtl3 import *
 from .interfaces.bpu_btb_ifc import (
     BTBAccessReq,
     BTBAccessResp,
-    BTBLookupReq,
-    BTBLookupResp,
     BTBUpdateReq,
 )
 
@@ -61,7 +59,6 @@ class BTBCL(Component):
 
     Operations:
       - access: lookup with MRU update (buffered, processed in @update_ff)
-      - lookup: lookup without MRU update (combinational)
       - update: install entry (buffered, processed in @update_ff)
       - flush: invalidate all entries (buffered, processed in @update_ff)
 
@@ -106,7 +103,6 @@ class BTBCL(Component):
 
         # --- Interface methods ---
         s.access_req = CalleeIfcCL(method=s._access, rdy=lambda: True, Type=BTBAccessResp)
-        s.lookup_req = CalleeIfcCL(method=s._lookup, rdy=lambda: True, Type=BTBLookupResp)
         s.update_req = CalleeIfcCL(method=s._buffer_update, rdy=lambda: True, Type=BTBUpdateReq)
         s.flush_req = CalleeIfcCL(method=s._buffer_flush, rdy=lambda: True, Type=None)
 
@@ -260,16 +256,6 @@ class BTBCL(Component):
                 btb_access_inst_size=entry["inst_size"],
             )
         return BTBAccessResp(btb_access_hit=False)
-
-    def _lookup(s, req):
-        """BTB lookup: lookup without MRU update. Returns BTBLookupResp."""
-        set_idx = s._index(req.btb_lookup_pc)
-        tag = s._tag(req.btb_lookup_pc)
-        way = s._find_way(set_idx, tag)
-
-        if way >= 0:
-            return BTBLookupResp(btb_lookup_hit=True)
-        return BTBLookupResp(btb_lookup_hit=False)
 
     # ------------------------------------------------------------------
     # Buffer methods (called via CalleeIfcCL — set pending flags)

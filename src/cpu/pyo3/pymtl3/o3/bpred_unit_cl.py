@@ -134,16 +134,6 @@ class BPredUnitCL(Component):
     speculativeHistUpdate : bool
         If True, conditional predictor history is updated speculatively.
 
-    Eliminated legacy interfaces (Spec Section 6.6)
-    ------------------------------------------------
-    The following interfaces from earlier spec versions have been
-    removed and their functionality merged into predict_req:
-      - placeholder_req: replaced by predict_req for BTB-miss branches
-      - insert_req: hist_buf entry now allocated at predict() time
-      - standalone btb_lookup_req: BAC accesses BTB directly via
-        s.bpu.btb for branch scanning; unified predict_req handles
-        BTB lookup internally during prediction
-
     Architectural note — direct sub-component calls
     ------------------------------------------------
     This component directly calls sub-component methods (e.g.,
@@ -242,8 +232,6 @@ class BPredUnitCL(Component):
 
         # --- PredictorHistory StorageManager (linked-list SRAM, per-thread head/tail) ---
         # Spec reference: Frontend Block Spec v2.0 Section 2.2
-        # Replaces circular buffer with StorageManager for O(1) bulk squash
-        # and linked-list traversal.
         s.hist_buf = StorageManager(
             depth=max_hist_depth,
             num_threads=num_threads,
@@ -260,19 +248,21 @@ class BPredUnitCL(Component):
         s._pending_squash_to = []
 
         # --- Performance counters ---
-        # Performance counters: written but not yet exposed via interface. TODO: add read interface.
         s.perf_branches = 0
         s.perf_mispredicts = 0
         s._pending_perf_branches = 0  # buffered for @update_ff
 
         # --- 2-cycle pipeline registers ---
-        s._pipe_occupied = False
-        s._pipe_resp = BPUPredictResp()  # pipeline stage 2 register
-        s._pipe_stage1 = None            # pipeline stage 1 register (2-cycle mode)
+        # _reg_* is only written by @update_ff (registered state).
+        # _next_* is written by _predict (next-state wires).
+        s._reg_pipe_occupied = False
+        s._reg_pipe_resp = BPUPredictResp()
+        s._reg_pipe_stage1 = None
+        s._next_pipe_occupied = False
+        s._next_pipe_resp = BPUPredictResp()
+        s._next_pipe_stage1 = None
 
         # --- Interface ports ---
-        # Spec Section 6.6: placeholder_req, insert_req, and standalone
-        # btb_lookup_req are eliminated — merged into predict_req.
         s.predict_req = CalleeIfcCL(method=s._predict, rdy=lambda: True, Type=BPUPredictResp)
         s.update_req = CalleeIfcCL(method=s._buffer_update, rdy=lambda: True, Type=None)
         s.squash_req = CalleeIfcCL(method=s._buffer_squash, rdy=lambda: True, Type=None)
@@ -310,18 +300,30 @@ class BPredUnitCL(Component):
                 s.perf_mispredicts = 0
                 s._pending_perf_branches = 0
 
-                # Reset pipeline registers
-                s._pipe_occupied = False
-                s._pipe_resp = BPUPredictResp()
+                # Reset pipeline registers (both _reg_ and _next_)
+                s._reg_pipe_occupied = False
+                s._reg_pipe_resp = BPUPredictResp()
+                s._reg_pipe_stage1 = None
+                s._next_pipe_occupied = False
+                s._next_pipe_resp = BPUPredictResp()
+                s._next_pipe_stage1 = None
             else:
+                # Commit pending allocations to hist_buf SRAM
+                s.hist_buf.commit_pending_allocs()
+
+                # Commit next-state pipeline registers
+                s._reg_pipe_occupied = s._next_pipe_occupied
+                s._reg_pipe_resp = s._next_pipe_resp
+                s._reg_pipe_stage1 = s._next_pipe_stage1
+
                 # Advance 2-cycle pipeline if occupied
                 if (
                     s.bpu_latency == 2
-                    and s._pipe_occupied
-                    and s._pipe_stage1 is not None
+                    and s._reg_pipe_occupied
+                    and s._reg_pipe_stage1 is not None
                 ):
-                    stg1 = s._pipe_stage1
-                    s._pipe_resp = s._complete_prediction(
+                    stg1 = s._reg_pipe_stage1
+                    s._next_pipe_resp = s._complete_prediction(
                         stg1["pc"],
                         stg1["tid"],
                         stg1["seqnum"],
@@ -335,7 +337,7 @@ class BPredUnitCL(Component):
                         stg1["cond_taken"],
                         stg1["cond_bb_idx"],
                     )
-                    s._pipe_stage1 = None
+                    s._next_pipe_stage1 = None
 
                 # Process squash_to requests (highest priority — bulk O(1) squash)
                 for req in s._pending_squash_to:
@@ -391,7 +393,7 @@ class BPredUnitCL(Component):
             )
 
         # In 2-cycle mode, reject if pipeline is occupied
-        if s.bpu_latency == 2 and s._pipe_occupied:
+        if s.bpu_latency == 2 and s._next_pipe_occupied:
             return BPUPredictResp(
                 bpu_predict_resp_valid=False,
                 bpu_predict_req_ready=False,
@@ -428,9 +430,9 @@ class BPredUnitCL(Component):
 
         # In 2-cycle mode, latch Stage 1 results and defer Stage 2
         if s.bpu_latency == 2:
-            s._pipe_occupied = True
-            s._pipe_resp = BPUPredictResp(bpu_predict_resp_valid=False)
-            s._pipe_stage1 = {
+            s._next_pipe_occupied = True
+            s._next_pipe_resp = BPUPredictResp(bpu_predict_resp_valid=False)
+            s._next_pipe_stage1 = {
                 "pc": pc,
                 "tid": tid,
                 "seqnum": seqnum,
@@ -444,7 +446,7 @@ class BPredUnitCL(Component):
                 "cond_taken": cond_taken,
                 "cond_bb_idx": cond_bb_idx,
             }
-            return s._pipe_resp
+            return s._next_pipe_resp
 
         # --- 1-cycle mode: complete prediction immediately ---
         return s._complete_prediction(
@@ -619,18 +621,18 @@ class BPredUnitCL(Component):
 
         In 2-cycle mode, call this after sim_tick() to retrieve
         the completed prediction. Clears the pipeline occupied flag.
+
+        Reads from _next_pipe_* (same-cycle visibility after @update_ff
+        commits and advances the pipeline).
         """
-        resp = s._pipe_resp
-        if s._pipe_occupied and resp.bpu_predict_resp_valid:
-            s._pipe_occupied = False
+        resp = s._next_pipe_resp
+        if s._next_pipe_occupied and resp.bpu_predict_resp_valid:
+            s._next_pipe_occupied = False
         return resp
 
     # ------------------------------------------------------------------
-    # btb_lookup (combinational — for BAC BTB scan, via direct sub-component access)
-    # ------------------------------------------------------------------
-    # Spec Section 6.6: standalone btb_lookup_req is eliminated.
     # BAC accesses BTB directly via s.bpu.btb for branch scanning.
-    # The unified predict_req handles BTB lookup internally during prediction.
+    # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
     # Buffered operations (for @update_ff processing)
@@ -648,7 +650,7 @@ class BPredUnitCL(Component):
         """Buffer a squash_to request for @update_ff processing.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        Bulk O(1) squash — replaces per-entry squashHistory().
+        Bulk O(1) squash.
         """
         s._pending_squash_to.append(req)
 
@@ -802,7 +804,6 @@ class BPredUnitCL(Component):
         history buffer entries after bb_idx via StorageManager.squash_to.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        Replaces per-entry squashHistory() (Section 2.6, eliminated).
         """
         if not req.bpu_squash_to_valid:
             return

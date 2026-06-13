@@ -65,6 +65,8 @@ class TestRASPush:
             ras_push_return_addr=addr,
         )
         ras.push_req(req)
+        # Stack writes are buffered — must tick to commit
+        ras.sim_tick()
         # The address should be at the bottom of the stack (tos was 0 before push)
         assert ras.stack[0][0] == addr
 
@@ -91,6 +93,8 @@ class TestRASPush:
             ras_push_return_addr=0x1000,
         )
         resp = ras.push_req(req)
+        # alloc only reserves — must tick to commit to SRAM
+        ras.sim_tick()
         # Checkpoint should exist at the returned hist_idx
         ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_bb_idx)
         assert ckpt["valid"] is True
@@ -284,6 +288,8 @@ class TestRASCommit:
             )
         )
         hist_idx = push_resp.ras_push_bb_idx
+        # alloc only reserves — must tick to commit to SRAM
+        ras.sim_tick()
         # Verify checkpoint is valid
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt["valid"] is True

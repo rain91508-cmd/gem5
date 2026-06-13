@@ -78,6 +78,7 @@ class TestGshareLookup:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(req)
+        g.sim_tick()
         # A checkpoint should have been allocated
         assert g._chkpt.count[0] == 1
         # The checkpoint should store the current GHR (0)
@@ -200,6 +201,7 @@ class TestGshareTrain:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
+        g.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
         assert g._chkpt.count[0] == 1
 
@@ -259,6 +261,7 @@ class TestGshareSquash:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
+        g.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
         assert g._chkpt.count[0] == 1
 
@@ -380,6 +383,7 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
+        gshare.sim_tick()
         idx = resp.cPred_lookup_bb_idx
         assert gshare._chkpt.count[0] == 1
         gshare.train_req(

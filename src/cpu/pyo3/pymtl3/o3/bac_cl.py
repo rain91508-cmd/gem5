@@ -130,7 +130,6 @@ class BACCL(Component):
       - update_req
       - squash_req
       - squash_to_req
-      - btb_lookup
 
     State invariants:
       - _reg_* is only written by @update_ff (registered state)
@@ -221,8 +220,6 @@ class BACCL(Component):
         s._tick_resp = [BACTickResp() for _ in range(num_threads)]
 
         # --- BPU split interface callers (BAC -> BPU) ---
-        # Spec Section 6.6: placeholder_req, insert_req, and standalone
-        # btb_lookup_req are eliminated — merged into predict_req.
         # BAC accesses BTB directly via s.bpu.btb for branch scanning.
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
@@ -268,27 +265,6 @@ class BACCL(Component):
 
         # Wire BPU drain complete
         s.bpu_drain_complete //= s.bpu.drain_complete_req
-
-        # ===================================================================
-        # @update_once — Initialize next-state from registered state
-        # (Runs during sim_reset to re-initialize _next_* from _reg_*)
-        # ===================================================================
-        @update_once
-        def up_init_next_state():
-            """Copy registered state to next-state wires.
-
-            Only runs during reset (s.reset=True) to re-initialize _next_*
-            from _reg_* after up_bac clears _reg_*.  During normal
-            sim_tick() this is a no-op so that bac_resteer / up_tick
-            writes to _next_* are preserved.
-            """
-            if not s.reset:
-                return
-            for tid in range(s._num_threads):
-                s._next_bacPC[tid] = s._reg_bacPC[tid]
-                s._next_bacStatus[tid] = s._reg_bacStatus[tid]
-                s._next_pending_resteer_ack[tid] = s._reg_pending_resteer_ack[tid]
-                s._next_resteer_ack_output[tid] = s._reg_resteer_ack_output[tid]
 
         # ===================================================================
         # Core BAC methods
@@ -548,8 +524,7 @@ class BACCL(Component):
 
                 # BTB scan loop (Section 2.3 inner loop)
                 # Bounded by fetch_target_width / min_inst_size (Checklist Item 2)
-                # Spec Section 6.6: BAC accesses BTB directly via s.bpu.btb
-                # (standalone btb_lookup_req eliminated, merged into predict_req)
+                # BAC accesses BTB directly via s.bpu.btb
                 max_scan_steps = s._fetch_target_width // s._min_inst_size
                 for _ in range(max_scan_steps):
                     # BTB lookup at search_addr via direct sub-component access
@@ -665,8 +640,7 @@ class BACCL(Component):
             """Bulk squash all FTQ-anchored BPU histories — O(1) per sub-predictor.
 
             Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-            Replaces the former O(N) per-entry squashHistory() approach
-            (BPredUnit Spec Section 2.6/2.7, eliminated in hardware).
+            O(1) per sub-predictor bulk squash.
 
             Algorithm:
               1. Find oldest FTQ entry with bpu_history_valid=True
@@ -879,7 +853,7 @@ class BACCL(Component):
             if req.updatepc_ft_ptr != 0:
                 # Check if this instruction is the exit of the current FT
                 # or if FTQ became invalid
-                # O(N) _count_for_tid scan inside read_head — Parallel scan: OK for small FTQ (N<=64)
+                # read_head scans StorageManager linked list — OK for small FTQ (N<=64)
                 ft_entry = s.ftq_read_head(tid).head_entry
                 if ft_entry is not None:
                     is_exit = req.updatepc_inst_pc == ft_entry.end_pc and (
@@ -903,8 +877,7 @@ class BACCL(Component):
             """Reconcile pre-decoded branch with BPU prediction in FTQ.
 
             Spec reference: Section 2.5 Pre-Decode Reconciliation.
-            Spec Section 6.6: placeholder_req and insert_req eliminated.
-            All cases now use predict_req for BTB-miss/non-exit branches.
+            All cases use predict_req for BTB-miss/non-exit branches.
 
             Cases (in spec order):
               1. Normal match: exit branch with valid history
@@ -939,7 +912,6 @@ class BACCL(Component):
                     )
             if ft_entry is None or not ft_entry.get("valid", False):
                 # No FTQ entry — predict directly (Section 2.5 no history)
-                # Spec Section 6.6: use predict_req instead of placeholder_req
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
@@ -956,8 +928,7 @@ class BACCL(Component):
 
             # --- Case 1: Normal match (Section 2.5 Case 1) ---
             # Exit branch with valid history AND BTB type matches pre-decoded type.
-            # Spec Section 6.6: insert_req eliminated — hist_buf entry already
-            # exists from predict() time. Just clear FTQ's bb_idx/bpu_history_valid.
+            # hist_buf entry already exists from predict() time. Just clear FTQ's bb_idx/bpu_history_valid.
             if (
                 is_exit
                 and ft_entry.get("bpu_history_valid", False)
@@ -982,7 +953,7 @@ class BACCL(Component):
                 s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
-                # Fresh prediction for the branch (replaces placeholder_req)
+                # Fresh prediction for the branch
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
@@ -1007,7 +978,7 @@ class BACCL(Component):
 
             # --- Case 4: No history at exit — BTB miss (Section 2.5 Case 4) ---
             elif is_exit and not ft_entry.get("bpu_history_valid", False):
-                # Spec Section 6.6: use predict_req for BTB-miss branches
+                # Predict directly for BTB-miss branches
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
@@ -1016,7 +987,7 @@ class BACCL(Component):
             # --- Case 5: Non-exit branch (Section 2.5 Case 5) ---
             elif not is_exit:
                 # Branch within FT but not the predicted exit
-                # Spec Section 6.6: use predict_req for non-exit branches
+                # Predict directly for non-exit branches
                 taken, target = _do_predict_for_predecode(
                     tid, req.updatepd_inst_pc, req.updatepd_branch_type
                 )
@@ -1032,7 +1003,6 @@ class BACCL(Component):
         def _do_predict_for_predecode(tid, pc, branch_type):
             """Helper: call predict_req for updatePreDecode cases.
 
-            Spec Section 6.6: replaces placeholder_req + insert_req.
             Returns (taken, target) tuple.
             """
             pred_req = BPUPredictReq(
@@ -1109,11 +1079,8 @@ class BACCL(Component):
             method=s.deactivate_thread, rdy=lambda: True
         )
 
-        # NOTE: s.backward_ctrl CalleeIfcCL removed — backward bus signals
-        # come through tick_req, not a separate interface.
-
         # ===================================================================
-        # @update_ff — Next-state commit (Checklist Item 1)
+        # @update_ff — Next-state commit
         # ===================================================================
         @update_ff
         def up_bac():
@@ -1139,6 +1106,5 @@ class BACCL(Component):
                     s._reg_resteer_ack_output[tid] = s._next_resteer_ack_output[tid]
 
         # Expose update blocks for mock sim_tick/sim_reset
-        s.up_init_next_state = up_init_next_state
         s.up_tick = up_tick
         s.up_bac = up_bac

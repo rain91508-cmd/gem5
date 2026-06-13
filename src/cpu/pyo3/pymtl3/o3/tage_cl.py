@@ -227,6 +227,8 @@ class TAGECL(Component):
                 s._pending_updates.clear()
                 return
 
+            # Commit pending allocations (write checkpoint data to SRAM)
+            s._chkpt.commit_pending_allocs()
             # Normal cycle: process all pending operations
             for op_type, req in s._pending_updates:
                 if op_type == "update_hist":

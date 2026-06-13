@@ -216,6 +216,7 @@ class TestRAS:
         assert bpu.ras.tos[0] == 1
         assert bpu.ras.used[0] == 1
         # The pushed address should be pc+4 = 0x1004
+        bpu.sim_tick()  # commit pending stack writes
         assert bpu.ras.stack[0][0] == 0x1004
 
     def test_predict_return_pops_ras(self):
@@ -386,6 +387,9 @@ class TestSquash:
             )
         )
 
+        # Commit pending allocs before checking count
+        bpu.sim_tick()
+
         # Should have 2 history entries
         assert sum(bpu.hist_buf.count) == 2
 
@@ -487,6 +491,9 @@ class TestUpdate:
                 bpu_predict_tid=0,
             )
         )
+
+        # Commit pending allocs before checking count
+        bpu.sim_tick()
 
         assert sum(bpu.hist_buf.count) == 2
 
@@ -682,6 +689,7 @@ class TestDrainComplete:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         assert bpu.drain_complete_req(None) is False
 
     def test_drain_complete_true_after_commit(self):
@@ -699,6 +707,7 @@ class TestDrainComplete:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         assert bpu.drain_complete_req(None) is False
 
         # Commit the entry using done_seqnum (not bb_idx)
@@ -729,6 +738,7 @@ class TestDrainComplete:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         # The cpred checkpoint should be non-empty
         assert sum(bpu.cpred._chkpt.count) > 0
         assert bpu.drain_complete_req(None) is False
@@ -760,6 +770,7 @@ class TestDrainComplete:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         assert bpu.drain_complete_req(None) is False
 
 
@@ -792,6 +803,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -800,6 +812,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending alloc
         assert sum(bpu.hist_buf.count) == 2  # buffer is full
 
         # Third prediction should return hist_full
@@ -1135,7 +1148,7 @@ class TestBPU2CyclePipeline:
             )
         )
         # Pipeline is now occupied
-        assert bpu._pipe_occupied is True
+        assert bpu._next_pipe_occupied is True
 
     def test_2cycle_req_ready_reasserted_after_tick(self):
         """In 2-cycle mode, req_ready is True after pipeline completes.
@@ -1154,7 +1167,7 @@ class TestBPU2CyclePipeline:
         )
         bpu.sim_tick()
         bpu.get_pipeline_response()  # consume the response
-        assert bpu._pipe_occupied is False
+        assert bpu._next_pipe_occupied is False
 
     def test_1cycle_response_is_immediate(self):
         """In 1-cycle mode, prediction response is valid immediately.
@@ -1209,6 +1222,7 @@ class TestBPUSquashTo:
                 bpu_predict_tid=0,
             )
         )
+        bpu.sim_tick()  # commit pending allocs
         assert sum(bpu.hist_buf.count) == 2
 
         # Squash to the first entry's anchor (keeps first, frees second)

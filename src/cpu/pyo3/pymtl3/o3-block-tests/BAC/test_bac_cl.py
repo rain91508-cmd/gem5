@@ -1790,6 +1790,8 @@ class TestBPUSMTAndValidation:
         idx0 = bpu.hist_buf.alloc(0)
         # Allocate for thread 1
         idx1 = bpu.hist_buf.alloc(1)
+        # Commit pending allocs (alloc() only reserves; commit writes to SRAM)
+        bpu.hist_buf.commit_pending_allocs()
 
         # Both should succeed
         assert idx0 >= 0, "hist_buf.alloc for tid=0 should succeed"

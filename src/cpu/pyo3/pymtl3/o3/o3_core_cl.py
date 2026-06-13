@@ -172,8 +172,6 @@ class O3CoreCL(Component):
         # The backward ctrl bus is a shared TimeBuffer that carries signals
         # from Commit/Decode/IEW/Rename back to Fetch. When the TimeBuffer
         # infrastructure is implemented, connect:
-        #   commit.backward_ctrl_out //= s.fetch.backward_ctrl
-        #   decode.backward_ctrl_out //= s.fetch.backward_ctrl
         # For now, Fetch receives backward ctrl via its CalleeIfcCL port.
 
         # Rename <-> RenameMap checkpoint interface

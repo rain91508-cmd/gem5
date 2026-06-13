@@ -94,6 +94,7 @@ class TestTAGELookup:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(req)
+        t.sim_tick()
         # A checkpoint should have been allocated
         assert t._chkpt.count[0] == 1
         # The checkpoint should store the current GHR (0) and path_hist (0)
@@ -185,6 +186,7 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
+        t.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
         assert t._chkpt.count[0] == 1
 
@@ -308,6 +310,7 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
+        t.sim_tick()
         idx = resp.cPred_lookup_bb_idx
         assert t._chkpt.count[0] == 1
         t.train_req(

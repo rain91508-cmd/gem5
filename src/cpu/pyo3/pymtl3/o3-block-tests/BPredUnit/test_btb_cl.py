@@ -14,8 +14,6 @@ from o3.btb_cl import BTBCL
 from o3.interfaces.bpu_btb_ifc import (
     BTBAccessReq,
     BTBAccessResp,
-    BTBLookupReq,
-    BTBLookupResp,
     BTBUpdateReq,
 )
 
@@ -171,52 +169,6 @@ class TestBTBUpdate:
         resp = btb.access_req(access_req)
         assert resp.btb_access_hit is True
         assert resp.btb_access_target == 0x2000
-
-
-class TestBTBLookup:
-    """Spec Section 3.8.1: BTB lookup (no MRU update)."""
-
-    def test_lookup_miss(self):
-        """Looking up an empty BTB should return a miss."""
-        btb = make_btb()
-        req = BTBLookupReq(
-            btb_lookup_req_valid=True,
-            btb_lookup_pc=0x1000,
-            btb_lookup_tid=0,
-        )
-        resp = btb.lookup_req(req)
-        assert resp.btb_lookup_hit is False
-
-    def test_lookup_hit_after_install(self):
-        """Lookup should hit after an entry is installed, without MRU update."""
-        btb = make_btb()
-        # Install an entry
-        update_req = BTBUpdateReq(
-            btb_update_valid=True,
-            btb_update_pc=0x1000,
-            btb_update_tid=0,
-            btb_update_target=0x2000,
-            btb_update_type=1,
-        )
-        btb.update_req(update_req)
-        btb.sim_tick()
-
-        # Lookup should hit
-        lookup_req = BTBLookupReq(
-            btb_lookup_req_valid=True,
-            btb_lookup_pc=0x1000,
-            btb_lookup_tid=0,
-        )
-        resp = btb.lookup_req(lookup_req)
-        assert resp.btb_lookup_hit is True
-
-        # Verify lookup does NOT update MRU: install a second entry in the
-        # same set, then access the first entry (making it MRU), then lookup
-        # the second entry. If lookup had updated MRU, the second entry would
-        # be MRU and the first would not be evicted. We verify the distinction
-        # by checking that after filling the set and accessing one entry,
-        # lookup on the other does not change LRU order.
-        # (This is implicitly verified by the separate access/lookup paths.)
 
 
 class TestBTBFlush:

@@ -141,6 +141,8 @@ class BimodalCL(Component):
                 s._chkpt.reset()
                 s._pending_updates.clear()
             else:
+                # Commit pending allocations (write checkpoint data to SRAM)
+                s._chkpt.commit_pending_allocs()
                 # Process all buffered operations
                 for op_type, req in s._pending_updates:
                     if op_type == "train":

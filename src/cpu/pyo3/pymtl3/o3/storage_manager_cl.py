@@ -12,7 +12,7 @@ frontend speculative structures:
 
 Uses singly-linked lists with per-thread head/tail pointers for O(1)
 program-order traversal, O(1) bulk squash (tail pointer update), and
-support for middle insertion (placeholder entries during updatePreDecode).
+support for mid-list insertion during updatePreDecode.
 
 StorageManager replaces gem5's heap-allocated void* pointers and STL
 deques with a fixed-depth hardware SRAM design.
@@ -51,8 +51,11 @@ class StorageManager:
         - valid[i] == 1 iff entry i is reachable from some thread's head
 
     CL state-update discipline:
-        All mutating methods (alloc, release_head, squash_to, reset) MUST
-        be called from @update_ff blocks of the hosting Component.
+        alloc() only reserves an index and buffers the allocation data.
+        The hosting Component must call commit_pending_allocs() from its
+        @update_ff block to actually write to the SRAM. All other
+        mutating methods (release_head, squash_to, reset) MUST also be
+        called from @update_ff blocks.
     """
 
     INVALID = -1  # Sentinel for empty linked list pointers
@@ -81,15 +84,24 @@ class StorageManager:
         self.tail = [self.INVALID] * num_threads
         self.count = [0] * num_threads
 
+        # Pending allocation buffer — alloc() reserves an index and buffers
+        # the allocation; commit_pending_allocs() writes to SRAM in @update_ff.
+        self._pending_allocs = []       # [(tid, idx, data), ...]
+        self._alloc_reserved = set()    # indices reserved in current cycle
+
     # ------------------------------------------------------------------
     # Allocate
     # ------------------------------------------------------------------
 
     def alloc(self, tid, data=None):
-        """Allocate a new entry at the tail of thread tid's linked list.
+        """Reserve a free entry for thread tid's linked list.
 
         Spec reference: Frontend Block Spec v2.0 Section 2.2.2 alloc(tid)
         Returns the index (bb_idx).
+
+        CL discipline: This method only reserves the index and buffers
+        the allocation. The actual SRAM write happens in
+        commit_pending_allocs(), which must be called from @update_ff.
 
         Raises RuntimeError if no free entry available.
         """
@@ -99,32 +111,48 @@ class StorageManager:
                 f"StorageManager: no free entries (depth={self.depth})"
             )
 
-        self.valid[free_idx] = True
-        self.next_ptr[free_idx] = self.INVALID
-
-        # Write payload if provided
-        if data is not None:
-            self.data[free_idx] = data
-
-        # Link into thread's list
-        if self.count[tid] > 0:
-            self.next_ptr[self.tail[tid]] = free_idx
-        else:
-            self.head[tid] = free_idx
-
-        self.tail[tid] = free_idx
-        self.count[tid] += 1
+        self._alloc_reserved.add(free_idx)
+        self._pending_allocs.append((tid, free_idx, data))
         return free_idx
+
+    def commit_pending_allocs(self):
+        """Process all pending allocations — write to SRAM.
+
+        Must be called from @update_ff. After this, all reserved
+        entries are written to the SRAM and the pending buffer is cleared.
+        """
+        for tid, idx, data in self._pending_allocs:
+            self._alloc_reserved.discard(idx)
+
+            self.valid[idx] = True
+            self.next_ptr[idx] = self.INVALID
+
+            # Write payload if provided
+            if data is not None:
+                self.data[idx] = data
+
+            # Link into thread's list
+            if self.count[tid] > 0:
+                self.next_ptr[self.tail[tid]] = idx
+            else:
+                self.head[tid] = idx
+
+            self.tail[tid] = idx
+            self.count[tid] += 1
+
+        self._pending_allocs.clear()
+        self._alloc_reserved.clear()
 
     def _find_free(self, tid):
         """Priority encoder: find a free entry.
 
         Prefers entries not exceeding this thread's soft quota when
-        contention exists (Section 2.2.4).
+        contention exists (Section 2.2.4). Skips entries that are
+        reserved but not yet committed (in _alloc_reserved).
         """
         # Parallel scan: OK for small depth (<=64 entries)
         for i in range(self.depth):
-            if not self.valid[i]:
+            if not self.valid[i] and i not in self._alloc_reserved:
                 return i
         return self.INVALID
 
@@ -247,13 +275,17 @@ class StorageManager:
             self.tail[t] = self.INVALID
             self.count[t] = 0
 
+        # Clear pending allocations and reservations
+        self._pending_allocs.clear()
+        self._alloc_reserved.clear()
+
     # ------------------------------------------------------------------
     # Status queries
     # ------------------------------------------------------------------
 
     def is_full(self):
-        """Check if SRAM is at capacity (global)."""
-        return sum(self.count) >= self.depth
+        """Check if SRAM is at capacity (global, including reserved)."""
+        return sum(self.count) + len(self._alloc_reserved) >= self.depth
 
     def is_empty(self, tid):
         """Check if SRAM is empty for a given thread."""
@@ -264,14 +296,14 @@ class StorageManager:
         return self.depth - sum(self.count)
 
     # ------------------------------------------------------------------
-    # Insert after (for placeholder entries during updatePreDecode)
+    # Insert after (for mid-list insertion during updatePreDecode)
     # ------------------------------------------------------------------
 
     def insert_after(self, tid, new_idx, pred_idx, data=None):
         """Insert a new entry after pred_idx in thread tid's list.
 
         Spec reference: Section 2.2.2 insert_after(tid, new_idx, pred_idx)
-        Used for placeholder entries during updatePreDecode.
+        Used for mid-list insertion during updatePreDecode.
 
         new_idx must already be valid (allocated via alloc()).
         pred_idx must be valid and reachable from tid's head.

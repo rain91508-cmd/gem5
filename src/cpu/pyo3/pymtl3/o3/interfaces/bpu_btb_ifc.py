@@ -1,63 +1,15 @@
 """BPredUnit Block Spec Section 3.8.1 — BTB internal interface."""
 
-from dataclasses import (
-    dataclass,
-    field,
-)
+from dataclasses import dataclass
 from typing import (
     Any,
     Dict,
-    List,
 )
 
-from ..params import O3Params as P
 from .types import (
     _u8,
-    _u48,
     _u64,
 )
-
-
-@dataclass
-class BTBLookupReq:
-    """BTB lookup request."""
-
-    btb_lookup_req_valid: bool = False  # request valid
-    btb_lookup_pc: int = 0  # program counter (AddrWidth)
-    btb_lookup_tid: int = 0  # thread ID
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "btb_lookup_req_valid": bool(self.btb_lookup_req_valid),
-            "btb_lookup_pc": _u64(self.btb_lookup_pc),
-            "btb_lookup_tid": self.btb_lookup_tid,
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BTBLookupReq":
-        return cls(
-            btb_lookup_req_valid=d.get("btb_lookup_req_valid", False),
-            btb_lookup_pc=d.get("btb_lookup_pc", 0),
-            btb_lookup_tid=d.get("btb_lookup_tid", 0),
-        )
-
-
-@dataclass
-class BTBLookupResp:
-    """BTB lookup response."""
-
-    btb_lookup_hit: bool = False  # lookup hit
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "btb_lookup_hit": bool(self.btb_lookup_hit),
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BTBLookupResp":
-        return cls(
-            btb_lookup_hit=d.get("btb_lookup_hit", False),
-        )
 
 
 @dataclass

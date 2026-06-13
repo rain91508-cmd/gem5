@@ -208,6 +208,10 @@ class SimpleIndirectPredictorCL(Component):
                 # Clear pending updates
                 s._pending_updates.clear()
             else:
+                # Commit pending allocations first — writes reserved
+                # checkpoint data to SRAM before any correct/squash_to
+                # operations try to read it.
+                s._ckpt_sram.commit_pending_allocs()
                 # Process all buffered operations
                 for op_type, req in s._pending_updates:
                     if op_type == "spec_update":

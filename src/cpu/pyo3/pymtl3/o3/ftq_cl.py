@@ -670,6 +670,10 @@ class FTQCL(Component):
                         )
                         s._head_valid[tid] = True
 
+                # Commit pending allocations to SRAM (alloc only reserves;
+                # commit_pending_allocs writes data, updates head/tail/count)
+                s._sm.commit_pending_allocs()
+
                 # --- Phase 2: Process pops ---
                 # Cross-phase priority: Phase 2 (pops) processes before Phase 3
                 # (status control). If both pop and squash arrive for the same

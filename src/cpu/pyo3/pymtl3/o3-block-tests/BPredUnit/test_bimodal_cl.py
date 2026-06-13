@@ -147,6 +147,7 @@ class TestBimodalSquash:
             cPred_lookup_tid=0,
         )
         resp = b.lookup_req(lookup_req)
+        b.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
         assert b._chkpt.count[0] == 1
 
@@ -207,6 +208,7 @@ class TestBimodalTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
+        b.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
         assert b._chkpt.count[0] == 1
         b.train_req(

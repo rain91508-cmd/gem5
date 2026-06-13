@@ -60,14 +60,13 @@ class BPUSquashReq:
 class BPUSquashToReq:
     """BPU bulk squash_to request (Frontend Spec Section 3.5.2).
 
-    Replaces per-entry squashHistory() with O(1) bulk squash.
+    Bulk squash to a given anchor point in the history buffer.
     The anchor is a hist_ptr (index into BPredUnit's history buffer).
     BPredUnit looks up the history entry at anchor to find the
     sub-predictor checkpoint indices, then calls squash_to on
     each sub-predictor's checkpoint SRAM.
 
-    Spec reference: Frontend_Block_Spec.md Section 3.5.2, BPredUnit
-    Block Spec Section 2.6 (squashHistory eliminated), Section 2.7
+    Spec reference: Frontend_Block_Spec.md Section 3.5.2, Section 2.7
     (squashBpuHistories eliminated).
     """
 

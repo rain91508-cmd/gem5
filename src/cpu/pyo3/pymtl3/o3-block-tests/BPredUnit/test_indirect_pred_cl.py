@@ -79,6 +79,8 @@ class TestIPredLookup:
         resp = ipred.lookup_req(req)
         # bb_idx should be a valid index into the checkpoint SRAM
         assert 0 <= resp.iPred_lookup_bb_idx < ipred._ckpt_sram.depth
+        # alloc() only reserves; must tick to commit the checkpoint data
+        ipred.sim_tick()
         # A checkpoint should have been allocated
         assert ipred._ckpt_sram.count[0] == 1
 
@@ -202,6 +204,8 @@ class TestIPredCommit:
         )
         resp = ipred.lookup_req(lookup_req)
         bb_idx = resp.iPred_lookup_bb_idx
+        # alloc() only reserves; must tick to commit the checkpoint data
+        ipred.sim_tick()
         assert ipred._ckpt_sram.count[0] == 1
 
         # Commit the checkpoint
