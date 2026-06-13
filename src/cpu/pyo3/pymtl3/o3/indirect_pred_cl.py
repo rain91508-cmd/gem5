@@ -7,6 +7,19 @@ GHR: per-thread global history register.
 Path history: compressed sequence of previous indirect branch targets.
 Checkpoint: saves GHR and path_hist at lookup time.
 
+Unified Checkpoint Scheme (Frontend Block Spec)
+------------------------------------------------
+- Checkpoints use the unified bb_idx / StorageManager linked-list scheme.
+  Each lookup allocates a checkpoint indexed by bb_idx; StorageManager
+  maintains per-thread linked lists enabling O(1) bulk squash_to.
+- O(1) bulk squash_to per Frontend Block Spec Section 3.5.2: squash_to
+  restores GHR+path_hist from the checkpoint at bb_idx and invalidates
+  all younger entries in a single StorageManager operation — no per-entry
+  walk required.
+- bb_idx is used for iPred internal tracking.  All interface signals
+  carry bb_idx (e.g., iPred_lookup_bb_idx, iPred_correct_bb_idx,
+  iPred_squash_to_bb_idx).
+
 Interface Contract
 ------------------
 - lookup_req   : combinational; returns hit/miss + target + checkpoint index

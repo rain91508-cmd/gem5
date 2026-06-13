@@ -20,7 +20,26 @@ import types
 # Step 1: Import real pymtl3 FIRST — must be in sys.modules before any
 #         local path manipulation so that `from pymtl3 import *` inside
 #         o3 CL files resolves to the real package.
+#
+#         The local pymtl3/ directory shadows the real package, so we
+#         must ensure the real pymtl3_submodule path is searched first.
 # ---------------------------------------------------------------------------
+
+# Ensure real pymtl3 is found before the local shadow package
+# Path: BPredUnit -> o3-block-tests -> pymtl3 -> pyo3 -> cpu -> src -> gem5
+_pymtl3_submodule = os.path.join(
+    os.path.dirname(__file__),
+    "..",
+    "..",
+    "..",
+    "..",
+    "..",
+    "..",
+    "pymtl3_submodule",
+)
+_pymtl3_submodule = os.path.abspath(_pymtl3_submodule)
+if _pymtl3_submodule not in sys.path:
+    sys.path.insert(0, _pymtl3_submodule)
 
 import pymtl3
 

@@ -422,9 +422,8 @@ class FetchCL(Component):
             _drain_fetch_queues()
 
             # Step 7: Activity tracking (Fetch Block Spec Section 2.20 step 7)
-            if s._next_wrote_to_time_buffer:
-                # Signal activity to time buffer
-                pass
+            # Activity signal is tracked via _next_wrote_to_time_buffer;
+            # the time buffer consumer reads this flag externally.
 
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()

@@ -8,6 +8,12 @@ GHR (Global History Register): shifted left by 1 on each branch, LSB = taken.
 
 Note: _do_squash_to is called by BPredUnitCL for O(1) bulk squash
 per Section 3.5.2.
+
+Checkpoint scheme (Frontend Block Spec):
+- Uses the unified bb_idx / StorageManager linked-list checkpoint scheme
+  for speculative history management.
+- O(1) bulk squash_to per Frontend Block Spec Section 3.5.2.
+- bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
 from pymtl3 import *

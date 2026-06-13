@@ -1,12 +1,21 @@
 """BTBCL — Branch Target Buffer (CL level).
 
-Set-associative BTB indexed by PC with LRU replacement policy.
+Set-associative BTB indexed by PC with LRU replacement policy, operating
+under the unified bb_idx scheme from the Frontend Block Spec.  The BTB
+is looked up as part of the unified predict_req pipeline inside
+BPredUnitCL.  The BAC also scans the BTB directly during
+generateFetchTargets() per the BAC Block Spec Section 2.3.
 
 Spec reference: BPredUnit Block Spec Section 3.8.1
 
-Note: Per Frontend Block Spec Section 4.1, the BTB is updated at commit time
-(or at squash time if updateBTBAtSquash is enabled). Mispredict tracking is
-handled by the hist_buf in BPredUnitCL, not by the BTB itself.
+Notes on the checkpoint scheme:
+  - Per Frontend Block Spec Section 4.1, the BTB has **no checkpoint SRAM**.
+    BTB updates happen at commit time (or at squash time if
+    updateBTBAtSquash is enabled), so speculative checkpointing is
+    unnecessary.
+  - BTB lookup is part of the unified predict_req pipeline within
+    BPredUnitCL, which drives BTB, RAS, and direction predictor lookups
+    in lockstep.
 
 State invariants:
   - s.entries: list[list[dict]], fixed size num_sets × assoc.
@@ -56,9 +65,11 @@ class BTBCL(Component):
       - update: install entry (buffered, processed in @update_ff)
       - flush: invalidate all entries (buffered, processed in @update_ff)
 
-    Per Frontend Block Spec Section 4.1, the BTB is updated at commit time
-    (or at squash time if updateBTBAtSquash is enabled). Mispredict tracking
-    is handled by the hist_buf in BPredUnitCL, not by the BTB itself.
+    Per Frontend Block Spec Section 4.1, in the new scheme BTB updates
+    happen at commit time (or at squash time if updateBTBAtSquash is
+    enabled), and mispredict tracking is handled by the hist_buf in
+    BPredUnitCL, not by the BTB itself.  The BTB has no checkpoint SRAM
+    because updates are non-speculative.
 
     All state mutation is deferred to the @update_ff block (up_btb),
     which is invoked automatically by sim_tick(). Interface methods
@@ -71,7 +82,6 @@ class BTBCL(Component):
         s.num_sets = num_entries // assoc
         s.tag_bits = tag_bits
         s.inst_shift = inst_shift
-        # num_threads — RESERVED for future multi-threading support; NOT USED in current model
         s.num_threads = num_threads
 
         # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)

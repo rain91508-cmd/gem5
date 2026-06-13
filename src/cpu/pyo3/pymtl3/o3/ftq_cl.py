@@ -6,6 +6,23 @@ Linked-list SRAM (StorageManager) with per-thread head/tail pointers,
 per-thread head registers for combinational read, SRAM read bubble
 after pop, and per-thread status tracking (Valid/Invalid/Locked).
 
+Unified Checkpoint Scheme (Frontend Block Spec)
+------------------------------------------------
+- The FTQ uses the unified bb_idx / StorageManager linked-list scheme.
+  Each FTQ entry carries a bb_idx field (BasicBlockIdx) allocated by
+  BPU during predict(). StorageManager maintains per-thread linked lists
+  so that bulk operations (squash_to, release) are O(1).
+- O(1) bulk squash via squash_to per Frontend Block Spec Section 3.5.2:
+  squash_to restores all sub-predictor state from the checkpoint at
+  bb_idx in a single operation — no per-entry walk required.
+- bb_idx is the universal checkpoint index per Frontend Block Spec
+  Section 3.1. It indexes into StorageManager across all frontend
+  structures (FTQ, BPU sub-predictors).
+- get_oldest_bpu_anchor provides O(1) anchor lookup for
+  squashBpuHistories: it walks the linked list from head to find the
+  first entry with bpu_history_valid=True and returns its bb_idx,
+  which serves as the anchor for the subsequent squash_to call.
+
 Interface Contract:
   - insert(tid, req) -> bool:  BAC pushes fetch targets (buffered)
   - pop_head(req) -> PopHeadResp: Fetch requests pop (combinational)

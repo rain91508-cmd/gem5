@@ -2,7 +2,10 @@
 
 Decoupled frontend with requiresBTBHit=true (RISC-V).
 Omitted per spec: bpu_predict_is_branch, bpu_predict_resp_branch_type,
-bpu_predict_req_branch_type (redundant in decoupled mode).
+bpu_predict_req_branch_type (redundant in decoupled mode — BAC knows
+branch type from BTB scan per BAC Block Spec Section 2.3),
+bpu_predict_seqnum (bb_idx is the universal index for BPU-internal
+tracking; done_seqnum in BPUUpdateReq is the commit walk boundary).
 bb_idx is allocated internally by BPU during predict() and returned in the response.
 """
 
@@ -18,7 +21,6 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
-    _u48,
     _u8,
     _u64,
 )
@@ -31,14 +33,12 @@ class BPUPredictReq:
     bpu_predict_req_valid: bool = False  # request valid
     bpu_predict_pc: int = 0  # PC to predict, AddrWidth=64
     bpu_predict_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
-    bpu_predict_seqnum: int = 0  # SeqNumWidth=48, instruction sequence number
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bpu_predict_req_valid": bool(self.bpu_predict_req_valid),
             "bpu_predict_pc": _u64(self.bpu_predict_pc),
             "bpu_predict_tid": self.bpu_predict_tid,
-            "bpu_predict_seqnum": _u48(self.bpu_predict_seqnum),
         }
 
     @classmethod
@@ -47,7 +47,6 @@ class BPUPredictReq:
             bpu_predict_req_valid=d.get("bpu_predict_req_valid", False),
             bpu_predict_pc=d.get("bpu_predict_pc", 0),
             bpu_predict_tid=d.get("bpu_predict_tid", 0),
-            bpu_predict_seqnum=d.get("bpu_predict_seqnum", 0),
         )
 
 

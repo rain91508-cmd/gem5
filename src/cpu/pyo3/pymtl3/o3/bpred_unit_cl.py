@@ -81,6 +81,10 @@ def _make_hist_entry():
     Spec reference: BPredUnit Block Spec Section 2.2 — PredictorHistory entry.
     Core 7 fields: type, call, uncond, mispredict, condBbIdx, rasBbIdx, indBbIdx.
     Pragmatic additions for training: pc, target, actuallyTaken, seqnum.
+    Note: seqnum is populated from the ROB at commit time, not at predict time.
+    In the new scheme, bb_idx replaces seqnum for BPU-internal tracking
+    (squash, checkpoint access). done_seqnum in BPUUpdateReq remains for
+    the commit walk boundary.
     """
     return {
         "valid": False,
@@ -313,7 +317,6 @@ class BPredUnitCL(Component):
                     s._next_pipe_resp = s._complete_prediction(
                         stg1["pc"],
                         stg1["tid"],
-                        stg1["seqnum"],
                         stg1["btb_hit"],
                         stg1["btb_target"],
                         stg1["branch_type"],
@@ -364,13 +367,14 @@ class BPredUnitCL(Component):
         (RAS + iPred + target mux) runs in the next cycle via the
         @update_ff block (up_bpu). The initial response has
         resp_valid=False.
+
+        bb_idx is used for BPU-internal tracking (squash, checkpoint access).
         """
         if not req.bpu_predict_req_valid:
             return BPUPredictResp()
 
         pc = req.bpu_predict_pc
         tid = req.bpu_predict_tid
-        seqnum = req.bpu_predict_seqnum
 
         # Spec Section 5.2.1: Check history buffer full BEFORE any sub-predictor ops
         if s.hist_buf.is_full():
@@ -422,7 +426,6 @@ class BPredUnitCL(Component):
             s._next_pipe_stage1 = {
                 "pc": pc,
                 "tid": tid,
-                "seqnum": seqnum,
                 "btb_hit": btb_hit,
                 "btb_target": btb_target,
                 "branch_type": branch_type,
@@ -439,7 +442,6 @@ class BPredUnitCL(Component):
         return s._complete_prediction(
             pc,
             tid,
-            seqnum,
             btb_hit,
             btb_target,
             branch_type,
@@ -455,7 +457,6 @@ class BPredUnitCL(Component):
         s,
         pc,
         tid,
-        seqnum,
         btb_hit,
         btb_target,
         branch_type,
@@ -590,7 +591,7 @@ class BPredUnitCL(Component):
                 "pc": pc,
                 "target": target,
                 "actuallyTaken": pred_taken,
-                "seqnum": seqnum,
+                "seqnum": 0,
             },
         )
 
@@ -621,10 +622,6 @@ class BPredUnitCL(Component):
         if s._next_pipe_occupied and resp.bpu_predict_resp_valid:
             s._next_pipe_occupied = False
         return resp
-
-    # ------------------------------------------------------------------
-    # BAC accesses BTB directly via s.bpu.btb for branch scanning.
-    # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
     # Buffered operations (for @update_ff processing)
@@ -687,6 +684,12 @@ class BPredUnitCL(Component):
         Walk history from head forward using StorageManager linked list,
         commit entries until we reach the entry with seqnum <= done_seqnum.
         For each: cPred train, iPred commit, RAS commit, BTB update.
+
+        In the new scheme, the linked list maintains program order.
+        done_seqnum (from BPUUpdateReq) is the commit walk boundary
+        provided by the backward control bus. bb_idx is used for
+        direct checkpoint access (no seqnum comparison needed for
+        squash or checkpoint operations).
         """
         if not req.bpu_update_valid:
             return

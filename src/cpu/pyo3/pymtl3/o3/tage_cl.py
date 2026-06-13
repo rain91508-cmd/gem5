@@ -8,6 +8,12 @@ TAGE (TAgged GEometric history length) predictor:
 - Each tagged entry: tag, counter (2-3 bits), useful bits
 - Lookup: find longest-matching tagged table hit; if none, use base table
 - GHR and path history for indexing tagged tables
+
+Checkpoint scheme (Frontend Block Spec):
+- Uses the unified bb_idx / StorageManager linked-list checkpoint scheme
+  for speculative history management.
+- O(1) bulk squash_to per Frontend Block Spec Section 3.5.2.
+- bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
 from pymtl3 import *

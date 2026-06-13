@@ -6,6 +6,12 @@ Bimodal predictor: PC indexes a table of 2-bit saturating counters.
 No GHR — update_hist_req is a no-op.
 Index: (pc >> inst_shift) % num_entries
 Counter rules: >=2 = taken, 0-3 saturating.
+
+Checkpoint scheme (Frontend Block Spec):
+- Uses the unified bb_idx / StorageManager linked-list checkpoint scheme
+  for speculative history management.
+- O(1) bulk squash_to per Frontend Block Spec Section 3.5.2.
+- bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
 from pymtl3 import *

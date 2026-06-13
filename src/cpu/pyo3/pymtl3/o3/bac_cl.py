@@ -571,7 +571,6 @@ class BACCL(Component):
                         bpu_predict_req_valid=True,
                         bpu_predict_pc=end_pc,
                         bpu_predict_tid=tid,
-                        bpu_predict_seqnum=0,
                     )
                     pred_resp = s.bpu_predict_req(pred_req)
 
@@ -1010,7 +1009,6 @@ class BACCL(Component):
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=pc,
                 bpu_predict_tid=tid,
-                bpu_predict_seqnum=0,
             )
             pred_resp = s.bpu_predict_req(pred_req)
             if pred_resp is not None and pred_resp.bpu_predict_resp_valid:

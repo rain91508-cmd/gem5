@@ -6,10 +6,8 @@ TDD: Each test is written BEFORE the implementation code.
 Red-Green-Refactor cycle is followed strictly.
 """
 
-import pytest
 import pymtl3
-from pymtl3 import DefaultPassGroup
-
+import pytest
 from o3.bpred_unit_cl import (
     BPredUnitCL,
     BranchType,
@@ -25,6 +23,7 @@ from o3.interfaces.bpu_squash_ifc import (
     BPUSquashToReq,
 )
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
+from pymtl3 import DefaultPassGroup
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -141,7 +140,6 @@ class TestBasicPrediction:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -169,7 +167,6 @@ class TestBasicPrediction:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -207,7 +204,6 @@ class TestRAS:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -239,7 +235,6 @@ class TestRAS:
         call_req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x1000,
-            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         bpu.predict_req(call_req)
@@ -257,7 +252,6 @@ class TestRAS:
         ret_req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x2000,
-            bpu_predict_seqnum=2,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(ret_req)
@@ -297,7 +291,6 @@ class TestTargetPriority:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -316,7 +309,6 @@ class TestTargetPriority:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -334,7 +326,6 @@ class TestTargetPriority:
         req = BPUPredictReq(
             bpu_predict_req_valid=True,
             bpu_predict_pc=0x5000,
-            bpu_predict_seqnum=1,
             bpu_predict_tid=0,
         )
         resp = bpu.predict_req(req)
@@ -367,7 +358,6 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -382,7 +372,6 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -422,7 +411,6 @@ class TestSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -459,9 +447,12 @@ class TestUpdate:
     def test_update_commits_oldest_entries(self):
         """Update commits entries from head up to done_seqnum boundary.
 
-        Predict two branches with distinct seqnums, then update with
-        the first entry's seqnum as done_seqnum. The first entry should
-        be committed and released.
+        Predict two branches, then simulate ROB populating seqnum on
+        each hist_buf entry. Update with done_seqnum=10 commits only
+        the first entry (seqnum=10 <= 10), leaving the second (seqnum=20).
+
+        In the new scheme, seqnum is populated from the ROB at commit
+        time, not at predict time (bpu_predict_seqnum is eliminated).
         """
         bpu = make_bpu()
         install_btb_entry(
@@ -473,7 +464,6 @@ class TestUpdate:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=10,
                 bpu_predict_tid=0,
             )
         )
@@ -483,11 +473,10 @@ class TestUpdate:
         )
         idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
         bpu.cpred.counters[idx2] = 2
-        bpu.predict_req(
+        resp2 = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=20,
                 bpu_predict_tid=0,
             )
         )
@@ -496,6 +485,12 @@ class TestUpdate:
         bpu.sim_tick()
 
         assert sum(bpu.hist_buf.count) == 2
+
+        # Simulate ROB populating seqnum on hist_buf entries
+        # (in the real system, the ROB writes seqnum back to the
+        # hist_buf entry at bb_idx when the instruction retires)
+        bpu.hist_buf.get_by_index(resp1.bpu_predict_bb_idx)["seqnum"] = 10
+        bpu.hist_buf.get_by_index(resp2.bpu_predict_bb_idx)["seqnum"] = 20
 
         # Update: commit entries up to and including the first entry
         # done_seqnum=10 commits all entries with seqnum <= 10
@@ -538,7 +533,6 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -584,7 +578,6 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -624,7 +617,6 @@ class TestBTBUpdateAtSquash:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -685,7 +677,6 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -703,7 +694,6 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -734,7 +724,6 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -766,7 +755,6 @@ class TestDrainComplete:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -799,7 +787,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -808,7 +795,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -820,7 +806,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x3000,
-                bpu_predict_seqnum=3,
                 bpu_predict_tid=0,
             )
         )
@@ -839,7 +824,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -850,7 +834,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -879,7 +862,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -890,7 +872,6 @@ class TestHistFullBackPressure:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x2000,
-                bpu_predict_seqnum=2,
                 bpu_predict_tid=0,
             )
         )
@@ -936,7 +917,6 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x500,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -955,7 +935,6 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1006,7 +985,6 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1050,7 +1028,6 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1106,7 +1083,6 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1124,7 +1100,6 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1143,7 +1118,6 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1161,7 +1135,6 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1180,7 +1153,6 @@ class TestBPU2CyclePipeline:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x1000,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1210,7 +1182,6 @@ class TestBPUSquashTo:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1218,7 +1189,6 @@ class TestBPUSquashTo:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x200,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
@@ -1259,7 +1229,6 @@ class TestBPUPerfCounters:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_seqnum=1,
                 bpu_predict_tid=0,
             )
         )
@@ -1273,7 +1242,6 @@ class TestBPUPerfCounters:
             BPUPredictReq(
                 bpu_predict_req_valid=True,
                 bpu_predict_pc=0x100,
-                bpu_predict_seqnum=0,
                 bpu_predict_tid=0,
             )
         )
