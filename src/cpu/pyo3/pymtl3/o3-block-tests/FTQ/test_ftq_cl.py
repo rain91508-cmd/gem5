@@ -1,7 +1,7 @@
 """Comprehensive tests for FTQCL component.
 
 Tests cover all 16 groups: construction/reset, insert, readHead, popHead,
-squash, invalidate, lock/unlock, resetState, status queries,
+squash, invalidate, lock, resetState, status queries,
 control signal arbitration, head register / SRAM read bubble,
 SMT multi-thread, recovery timing, FTQ entry computed properties,
 concurrent operations, and edge cases.
@@ -42,13 +42,13 @@ class TestConstructionAndReset:
         """After construction: empty, not full, ready, not locked."""
         ftq = make_ftq()
         assert ftq.size(0) == 0
-        assert ftq.is_full() is False
+        assert ftq.is_full(0) is False
         assert ftq.is_ready(0) is True
         assert ftq.is_locked(0) is False
         assert ftq.is_head_ready(0) is False
-        assert ftq.get_count() == 0
-        assert ftq.num_free_entries() == 8
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq.size(0) == 0
+        assert ftq.num_free_entries(0) == 8
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_reset_clears_all(self):
         """Reset clears all entries and state."""
@@ -56,12 +56,12 @@ class TestConstructionAndReset:
         req = make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000)
         ftq.insert(0, req)
         ftq.sim_tick()
-        assert ftq.get_count() == 1
+        assert ftq.size(0) == 1
 
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq.size(0) == 0
-        assert ftq.get_count() == 0
+        assert ftq.size(0) == 0
 
     def test_reset_initial_signals(self):
         """After reset_state: valid, not locked, head not valid."""
@@ -73,7 +73,7 @@ class TestConstructionAndReset:
 
         ftq.reset_state(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.is_locked(0) is False
         assert ftq.is_ready(0) is True
         assert ftq._head_valid[0] is False
@@ -105,7 +105,7 @@ class TestInsertOperations:
         assert result is True
         ftq.sim_tick()
         assert ftq.size(0) == 1
-        assert ftq.get_count() == 1
+        assert ftq.size(0) == 1
 
     def test_insert_multiple(self):
         """Insert multiple entries up to capacity."""
@@ -118,7 +118,7 @@ class TestInsertOperations:
             assert result is True
             ftq.sim_tick()
         assert ftq.size(0) == 4
-        assert ftq.get_count() == 4
+        assert ftq.size(0) == 4
 
     def test_insert_full_fails(self):
         """Insert when FTQ is full is rejected by _process_update_ff."""
@@ -127,14 +127,14 @@ class TestInsertOperations:
         ftq.sim_tick()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         ftq.sim_tick()
-        assert ftq.is_full() is True
+        assert ftq.is_full(0) is True
 
         # Insert returns True (buffers the request), but _process_update_ff
         # will reject it because the queue is full
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x3000))
         ftq.sim_tick()
         # Count should still be 2
-        assert ftq.get_count() == 2
+        assert ftq.size(0) == 2
 
     def test_insert_invalid_fails(self):
         """Insert when FTQ status is INVALID is rejected."""
@@ -143,12 +143,12 @@ class TestInsertOperations:
         ftq.sim_tick()
         ftq.invalidate(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         ftq.sim_tick()
         # Should not have increased
-        assert ftq.get_count() == 1
+        assert ftq.size(0) == 1
 
     def test_insert_fields(self):
         """Inserted entry has correct field values."""
@@ -160,7 +160,6 @@ class TestInsertOperations:
             ftq_pred_target=0x2000,
             ftq_is_branch=True,
             ftq_branch_taken=True,
-            ftq_bpu_history_valid=True,
         )
         ftq.insert(0, req)
         ftq.sim_tick()
@@ -191,11 +190,11 @@ class TestInsertOperations:
         ftq = make_ftq(ftq_entries=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.is_full() is False
+        assert ftq.is_full(0) is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.is_full() is True
+        assert ftq.is_full(0) is True
 
     def test_insert_locked_accepted(self):
         """Insert when FTQ is LOCKED is accepted (LOCKED != INVALID).
@@ -208,28 +207,27 @@ class TestInsertOperations:
         ftq.sim_tick()
         ftq.lock(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
 
         # Insert should be accepted (LOCKED is not INVALID)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         ftq.sim_tick()
-        assert ftq.get_count() == 2
+        assert ftq.size(0) == 2
 
     def test_insert_bpu_history_valid_default(self):
-        """bpu_history_valid defaults to False on FTQInsertReq.
+        """bpu_history_valid is implicit True at insertion (Section 2.1).
 
-        Spec reference: Frontend Block Spec v2.0 - bpu_history_valid
-        is an explicit field on bac_to_ftq (not implicit). BAC sets
-        it to True when a BPU anchor exists for this basic block.
+        Spec reference: Section 2.1 - bpu_history_valid is implicit True
+        at insertion. Use clear_head_history(tid) to clear it.
         """
         ftq = make_ftq()
-        # Insert without setting bpu_history_valid - defaults to False
+        # Insert without setting bpu_history_valid - implicit True per Section 2.1
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
-        assert resp.head_entry.bpu_history_valid is False
+        assert resp.head_entry.bpu_history_valid is True
 
     def test_insert_bb_idx_forwarding(self):
         """ft_bb_idx is forwarded from bac_to_ftq to head register.
@@ -373,7 +371,8 @@ class TestPopHeadOperations:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
 
-        # bpu_history_valid defaults to False, so pop can succeed
+        # Clear bpu_history_valid so pop can succeed
+        ftq.clear_head_history(0)
         req = make_pop_head_req(tid=0)
         resp = ftq.pop_head(req)
         assert resp.valid is True
@@ -390,11 +389,10 @@ class TestPopHeadOperations:
         Entry is NOT removed, FTQ transitions to INVALID.
         """
         ftq = make_ftq()
-        # bpu_history_valid is implicit True at insertion
+        # bpu_history_valid is implicit True at insertion (Section 2.1)
         req = make_ftq_insert_req(
             ftq_tid=0,
             ftq_start_pc=0x1000,
-            ftq_bpu_history_valid=True,
         )
         ftq.insert(0, req)
         ftq.sim_tick()
@@ -409,7 +407,7 @@ class TestPopHeadOperations:
         # Entry should NOT be removed (Case 1)
         assert ftq.size(0) == 1
         # Status should be INVALID
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
         # head_valid should be deasserted (Gap 1a fix)
         assert ftq._head_valid[0] is False
         # sram_read_pending should be cleared (Gap 1b fix)
@@ -437,7 +435,7 @@ class TestPopHeadOperations:
         # Entry IS removed (Case 2)
         assert ftq.size(0) == 0
         # Status should be INVALID
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
     def test_pop_head_fail_reason(self):
         """Verify fail_reason encoding: 0=bpu_history_valid, 1=Locked."""
@@ -445,7 +443,7 @@ class TestPopHeadOperations:
         # Case 1: bpu_history_valid (implicit True at insertion)
         ftq.insert(
             0,
-            make_ftq_insert_req(ftq_tid=0, ftq_bpu_history_valid=True),
+            make_ftq_insert_req(ftq_tid=0),
         )
         ftq.sim_tick()
         resp = ftq.pop_head(make_pop_head_req(tid=0))
@@ -476,9 +474,8 @@ class TestPopHeadOperations:
         )
         ftq.sim_tick()
 
-        # Clear bpu_history_valid on first entry so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        # Clear bpu_history_valid on head entry so pop succeeds
+        ftq.clear_head_history(0)
 
         # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -513,8 +510,7 @@ class TestPopHeadOperations:
         ftq.sim_tick()
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         # Pop head
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -538,14 +534,13 @@ class TestPopHeadOperations:
         ftq.sim_tick()
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
         assert ftq.size(0) == 0
-        assert ftq.get_count() == 0
+        assert ftq.size(0) == 0
 
     def test_pop_head_fifo_order(self):
         """Entries are popped in FIFO order."""
@@ -559,11 +554,8 @@ class TestPopHeadOperations:
             )
             ftq.sim_tick()
 
-        # Clear bpu_history_valid so pops succeed
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
-
         for i in range(3):
+            ftq.clear_head_history(0)
             resp = ftq.read_head(0)
             assert resp.head_valid is True
             assert resp.head_entry.start_pc == 0x1000 + i * 0x100
@@ -578,11 +570,11 @@ class TestPopHeadOperations:
         deasserts head_valid (FTQ → Invalid, consumption blocked).
         """
         ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bpu_history_valid=True))
+        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
         assert ftq._head_valid[0] is True
 
-        # popHead Case 1: bpu_history_valid=True
+        # popHead Case 1: bpu_history_valid=True (implicit at insertion)
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
@@ -596,7 +588,7 @@ class TestPopHeadOperations:
         No SRAM read is needed since the entry is not removed.
         """
         ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bpu_history_valid=True))
+        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
 
         # popHead Case 1
@@ -627,7 +619,7 @@ class TestSquashOperations:
         ftq.squash(0)
         ftq.sim_tick()
         assert ftq.size(0) == 0
-        assert ftq.get_count() == 0
+        assert ftq.size(0) == 0
 
     def test_squash_sets_valid(self):
         """Squash sets status to VALID."""
@@ -636,11 +628,11 @@ class TestSquashOperations:
         ftq.sim_tick()
         ftq.invalidate(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_squash_resets_pointers(self):
         """Squash resets StorageManager head/tail/count for the thread."""
@@ -662,11 +654,11 @@ class TestSquashOperations:
         ftq.sim_tick()
         ftq.invalidate(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
     def test_squash_from_locked(self):
@@ -676,11 +668,11 @@ class TestSquashOperations:
         ftq.sim_tick()
         ftq.lock(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
 
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
     def test_squash_preserves_other_thread(self):
@@ -719,7 +711,7 @@ class TestSquashOperations:
         ftq.sim_tick()
         # All cleared in one tick
         assert ftq.size(0) == 0
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_squash_preserves_other_thread_head_reg(self):
         """Squashing one thread preserves the other thread's head_reg.
@@ -764,7 +756,7 @@ class TestInvalidateOperations:
 
         ftq.invalidate(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
         assert ftq.is_ready(0) is False
 
     def test_invalidate_empty_noop(self):
@@ -773,7 +765,7 @@ class TestInvalidateOperations:
         ftq.invalidate(0)
         ftq.sim_tick()
         # Should remain VALID since queue is empty
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_invalidate_preserves_entries(self):
         """Invalidate does NOT remove entries (only blocks consumption)."""
@@ -785,7 +777,7 @@ class TestInvalidateOperations:
         ftq.sim_tick()
         # Entries still exist
         assert ftq.size(0) == 1
-        assert ftq.get_count() == 1
+        assert ftq.size(0) == 1
 
     def test_invalidate_blocks_read_head(self):
         """Invalidate makes read_head return head_valid=False."""
@@ -810,7 +802,7 @@ class TestInvalidateOperations:
         ftq.invalidate(0)
         ftq.sim_tick()
 
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
         assert ftq.size(0) == 1
 
     def test_invalidate_deasserts_head_valid(self):
@@ -840,11 +832,11 @@ class TestInvalidateOperations:
 
         # Should remain False (no change)
         assert ftq._head_valid[0] is False
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
 
 # =====================================================================
-# Group 7: Lock/Unlock Operations
+# Group 7: Lock Operations
 # =====================================================================
 
 
@@ -856,7 +848,7 @@ class TestLockOperations:
         ftq = make_ftq()
         ftq.lock(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
         assert ftq.is_locked(0) is True
 
     def test_lock_head_accessible(self):
@@ -903,17 +895,17 @@ class TestLockOperations:
         ftq.sim_tick()
         ftq.lock(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
 
         # popHead on locked FTQ fails, sets INVALID
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         # Squash restores VALID
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
 
@@ -935,7 +927,7 @@ class TestResetStateOperations:
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq.size(0) == 0
-        assert ftq.get_count() == 0
+        assert ftq.size(0) == 0
 
     def test_reset_state_sets_valid(self):
         """reset_state sets status to VALID."""
@@ -947,11 +939,11 @@ class TestResetStateOperations:
 
         ftq.reset_state(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.is_ready(0) is True
 
-    def test_reset_state_unlocks(self):
-        """reset_state unlocks if LOCKED."""
+    def test_reset_state_clears_lock(self):
+        """reset_state clears LOCKED status, sets VALID."""
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
@@ -961,7 +953,7 @@ class TestResetStateOperations:
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq.is_locked(0) is False
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_reset_state_preserves_other_thread(self):
         """reset_state for one thread preserves other thread's entries."""
@@ -986,17 +978,17 @@ class TestStatusQueries:
     """Group 9: FTQ status query methods."""
 
     def test_is_full(self):
-        """is_full reflects global buffer capacity."""
+        """is_full reflects per-thread buffer capacity."""
         ftq = make_ftq(ftq_entries=2)
-        assert ftq.is_full() is False
+        assert ftq.is_full(0) is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.is_full() is False
+        assert ftq.is_full(0) is False
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.is_full() is True
+        assert ftq.is_full(0) is True
 
     def test_is_ready(self):
         """is_ready returns True when status != INVALID."""
@@ -1023,7 +1015,8 @@ class TestStatusQueries:
         ftq.sim_tick()
         assert ftq.is_locked(0) is True
 
-        # unlock is a no-op, so we use reset_state
+        # unlock removed (lock resolves through popHead failure path),
+        # so we use reset_state
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq.is_locked(0) is False
@@ -1044,15 +1037,15 @@ class TestStatusQueries:
     def test_num_free_entries(self):
         """num_free_entries returns correct count."""
         ftq = make_ftq(ftq_entries=4)
-        assert ftq.num_free_entries() == 4
+        assert ftq.num_free_entries(0) == 4
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.num_free_entries() == 3
+        assert ftq.num_free_entries(0) == 3
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        assert ftq.num_free_entries() == 2
+        assert ftq.num_free_entries(0) == 2
 
     def test_size(self):
         """size returns per-thread entry count."""
@@ -1082,7 +1075,8 @@ class TestStatusQueries:
         ftq.sim_tick()
         assert ftq.is_empty(0) is False
 
-        # bpu_history_valid defaults to False, so pop will succeed
+        # Clear bpu_history_valid so pop will succeed
+        ftq.clear_head_history(0)
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         # After pop, queue is empty
@@ -1122,7 +1116,7 @@ class TestControlSignalArbitration:
         ftq.sim_tick()
 
         # Squash wins: status is VALID, entries cleared
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
     def test_squash_overrides_lock(self):
@@ -1136,7 +1130,7 @@ class TestControlSignalArbitration:
         ftq.sim_tick()
 
         # Squash wins: status is VALID, not LOCKED
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.is_locked(0) is False
         assert ftq.size(0) == 0
 
@@ -1151,7 +1145,7 @@ class TestControlSignalArbitration:
         ftq.sim_tick()
 
         # Lock wins: status is LOCKED
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
         # Entries preserved
         assert ftq.size(0) == 1
 
@@ -1166,7 +1160,7 @@ class TestControlSignalArbitration:
         ftq.sim_tick()
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
         # From LOCKED
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
@@ -1175,7 +1169,7 @@ class TestControlSignalArbitration:
         ftq.sim_tick()
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
 
 # =====================================================================
@@ -1217,8 +1211,7 @@ class TestHeadRegisterAndBubble:
         ftq.sim_tick()
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()  # Process pop, sets _sram_read_pending
@@ -1326,8 +1319,8 @@ class TestSMTMultiThread:
 
         assert ftq.size(0) == 0
         assert ftq.size(1) == 1
-        assert ftq.get_status(0) == FTQCL.VALID
-        assert ftq.get_status(1) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
+        assert ftq._ftq_status[1] == FTQCL.VALID
 
     def test_dequeue_correct_thread(self):
         """pop_head for a thread removes only that thread's head entry."""
@@ -1340,8 +1333,7 @@ class TestSMTMultiThread:
         ftq.sim_tick()
 
         # Clear bpu_history_valid for tid=0
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
@@ -1361,17 +1353,18 @@ class TestSMTMultiThread:
         assert ftq.size(0) == 0
         assert ftq.size(1) == 1
 
-    def test_is_full_global(self):
-        """is_full is based on global buffer capacity."""
+    def test_is_full_per_thread(self):
+        """is_full is per-thread based on per-thread count."""
         ftq = make_ftq(ftq_entries=2, max_threads=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
 
-        # Buffer is full globally
-        assert ftq.is_full() is True
-        assert ftq.is_full() is True
+        # tid=0 is full (2 entries for tid=0 in a 2-entry buffer)
+        assert ftq.is_full(0) is True
+        # tid=1 is NOT full (0 entries for tid=1)
+        assert ftq.is_full(1) is False
 
     def test_insert_rejected_when_invalid(self):
         """Insert is rejected when FTQ status is INVALID for that tid."""
@@ -1415,8 +1408,8 @@ class TestSMTMultiThread:
         ftq.invalidate(0)
         ftq.sim_tick()
 
-        assert ftq.get_status(0) == FTQCL.INVALID
-        assert ftq.get_status(1) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
+        assert ftq._ftq_status[1] == FTQCL.VALID
 
     def test_per_thread_head_reg(self):
         """Each thread has an independent head register."""
@@ -1450,7 +1443,7 @@ class TestRecoveryTiming:
         ftq.squash(0)
         ftq.sim_tick()
 
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
         # Can accept new inserts
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x5000))
@@ -1464,11 +1457,11 @@ class TestRecoveryTiming:
         ftq.sim_tick()
         ftq.invalidate(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         ftq.reset_state(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
         # Can accept new inserts
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x5000))
@@ -1482,11 +1475,11 @@ class TestRecoveryTiming:
         ftq.sim_tick()
         ftq.lock(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.LOCKED
+        assert ftq._ftq_status[0] == FTQCL.LOCKED
 
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
     def test_pop_head_failure_triggers_invalidate(self):
@@ -1496,7 +1489,6 @@ class TestRecoveryTiming:
             0,
             make_ftq_insert_req(
                 ftq_tid=0,
-                ftq_bpu_history_valid=True,
             ),
         )
         ftq.sim_tick()
@@ -1505,12 +1497,12 @@ class TestRecoveryTiming:
         resp = ftq.pop_head(make_pop_head_req(tid=0))
         assert resp.success is False
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
         # Recovery via reset_state
         ftq.reset_state(0)
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
 
 # =====================================================================
@@ -1598,8 +1590,7 @@ class TestConcurrentOperations:
         ftq.sim_tick()
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         # Insert and pop in same cycle
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x3000))
@@ -1622,7 +1613,7 @@ class TestConcurrentOperations:
         # Insert is processed first (Phase 2), then squash (Phase 4)
         # Squash clears everything including the just-inserted entry
         assert ftq.size(0) == 0
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_concurrent_pop_invalidate(self):
         """Pop and invalidate in same cycle: pop processes first."""
@@ -1633,15 +1624,14 @@ class TestConcurrentOperations:
         ftq.sim_tick()
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.invalidate(0)
         ftq.sim_tick()
 
         # Pop removes one entry, invalidate sets INVALID on remaining
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
         assert ftq.size(0) == 1
 
 
@@ -1660,15 +1650,14 @@ class TestEdgeCases:
         ftq.sim_tick()
 
         assert ftq.size(0) == 1
-        assert ftq.is_full() is True
+        assert ftq.is_full(0) is True
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x1000
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
@@ -1687,12 +1676,9 @@ class TestEdgeCases:
             )
             ftq.sim_tick()
 
-        # Clear bpu_history_valid so pops succeed
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
-
-        # Pop all entries
+        # Pop all entries (clear head history before each pop)
         for _ in range(4):
+            ftq.clear_head_history(0)
             ftq.pop_head(make_pop_head_req(tid=0))
             ftq.sim_tick()
 
@@ -1739,18 +1725,17 @@ class TestEdgeCases:
         ftq.squash(0)
         ftq.sim_tick()
         assert ftq.size(0) == 0
-        assert ftq.get_status(0) == FTQCL.VALID
+        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_bpu_history_valid_lifecycle(self):
-        """bpu_history_valid lifecycle: implicit True at insert, cleared by backward iter, triggers pop failure."""
+        """bpu_history_valid lifecycle: implicit True at insert, cleared by clear_head_history, triggers pop failure."""
         ftq = make_ftq()
-        # Insert with bpred_hist (bpu_history_valid implicit True)
+        # Insert (bpu_history_valid implicit True at insertion per Section 2.1)
         ftq.insert(
             0,
             make_ftq_insert_req(
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
-                ftq_bpu_history_valid=True,
             ),
         )
         ftq.sim_tick()
@@ -1760,9 +1745,9 @@ class TestEdgeCases:
         assert resp.success is False
         assert resp.fail_reason == 0
         ftq.sim_tick()
-        assert ftq.get_status(0) == FTQCL.INVALID
+        assert ftq._ftq_status[0] == FTQCL.INVALID
 
-        # Clear bpu_history via backward iteration
+        # Clear bpu_history via clear_head_history
         ftq.reset_state(0)
         ftq.sim_tick()
         ftq.insert(
@@ -1770,15 +1755,12 @@ class TestEdgeCases:
             make_ftq_insert_req(
                 ftq_tid=0,
                 ftq_start_pc=0x1000,
-                ftq_bpu_history_valid=True,
             ),
         )
         ftq.sim_tick()
 
-        # Clear history via backward iteration
-        for entry in ftq.get_all_entries(0):
-            if entry["bpu_history_valid"]:
-                entry["bpu_history_valid"] = False
+        # Clear history via clear_head_history
+        ftq.clear_head_history(0)
 
         # Now pop should succeed
         resp = ftq.pop_head(make_pop_head_req(tid=0))
@@ -1811,8 +1793,7 @@ class TestEdgeCases:
         assert resp.head_entry.ft_bb_idx == 10
 
         # Clear bpu_history_valid so pop succeeds
-        for entry in ftq.get_all_entries(0):
-            entry["bpu_history_valid"] = False
+        ftq.clear_head_history(0)
 
         # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))

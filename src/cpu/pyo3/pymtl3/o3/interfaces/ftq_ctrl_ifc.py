@@ -44,7 +44,9 @@ class FTQInsertReq:
     )
     ftq_is_branch: bool = False  # Basic block ends with a branch (BTB hit)
     ftq_branch_taken: bool = False  # Branch predicted taken
-    ftq_bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8
+    ftq_bb_idx: int = (
+        0  # Basic block index (StorageManager index), BasicBlockIdxWidth=8
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,7 +57,7 @@ class FTQInsertReq:
             "ftq_pred_target": _u64(self.ftq_pred_target),
             "ftq_is_branch": bool(self.ftq_is_branch),
             "ftq_branch_taken": bool(self.ftq_branch_taken),
-            "ftq_bpred_hist": _u8(self.ftq_bpred_hist),
+            "ftq_bb_idx": _u8(self.ftq_bb_idx),
         }
 
     @classmethod
@@ -68,7 +70,7 @@ class FTQInsertReq:
             ftq_pred_target=d.get("ftq_pred_target", 0),
             ftq_is_branch=d.get("ftq_is_branch", False),
             ftq_branch_taken=d.get("ftq_branch_taken", False),
-            ftq_bpred_hist=d.get("ftq_bpred_hist", 0),
+            ftq_bb_idx=d.get("ftq_bb_idx", 0),
         )
 
 
@@ -90,7 +92,9 @@ class FTQStatusResp:
     ftq_is_ready: List[bool] = field(
         default_factory=lambda: [True] * P.MaxThreads
     )  # FTQ is valid/ready (not Invalid)
-    ftq_entry_count: int = 0  # Number of entries currently in FTQ, log2(FTQSize+1) bits
+    ftq_entry_count: int = (
+        0  # Number of entries currently in FTQ, log2(FTQSize+1) bits
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

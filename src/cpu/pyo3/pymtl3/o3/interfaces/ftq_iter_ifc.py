@@ -27,7 +27,9 @@ class IterEntryResp:
     pred_target: int = 0  # Predicted target PC, PCStateWidth=64
     is_branch: bool = False  # Basic block ends with a branch
     branch_taken: bool = False  # Branch predicted taken
-    bpred_hist: int = 0  # BPU history anchor/index, HistPtrWidth=8
+    bb_idx: int = (
+        0  # Basic block index (StorageManager index), BasicBlockIdxWidth=8
+    )
     bpu_history_valid: bool = False  # BPU history anchor is valid
 
     def to_dict(self) -> Dict[str, Any]:
@@ -37,7 +39,7 @@ class IterEntryResp:
             "pred_target": self.pred_target,
             "is_branch": bool(self.is_branch),
             "branch_taken": bool(self.branch_taken),
-            "bpred_hist": self.bpred_hist & 0xFF,
+            "bb_idx": self.bb_idx & 0xFF,
             "bpu_history_valid": bool(self.bpu_history_valid),
         }
 
@@ -49,6 +51,6 @@ class IterEntryResp:
             pred_target=d.get("pred_target", 0),
             is_branch=d.get("is_branch", False),
             branch_taken=d.get("branch_taken", False),
-            bpred_hist=d.get("bpred_hist", 0),
+            bb_idx=d.get("bb_idx", 0),
             bpu_history_valid=d.get("bpu_history_valid", False),
         )

@@ -937,7 +937,7 @@ class BACCL(Component):
                 taken = ft_entry.get("branch_taken", False)
                 target = ft_entry.get("pred_target", 0)
                 hist_assigned = True
-                # Clear bpred_hist after consumption (prevent stale references)
+                # Clear bb_idx after consumption (prevent stale references)
                 s.ftq.clear_bpu_history_ifc(ft_entry.get("bb_idx", 0), tid)
 
             # --- Case 2: Type mismatch (BAC Block Spec Section 2.5 Case 2) ---
