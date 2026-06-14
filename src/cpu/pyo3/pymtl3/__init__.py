@@ -1,23 +1,80 @@
 """
 PyMTL3 models for PyO3CPU
+
+This local package shares the name 'pymtl3' with the installed PyMTL3
+hardware modeling library.  We replace ourselves with the installed
+library in sys.modules and add our local extensions to it.
 """
 
-# Add pyisa parent path to sys.path before any imports
-# Note: We need the PARENT of pyisa, not pyisa itself
 import sys
 import os
-_pymtl3_dir = os.path.dirname(__file__)
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
+import importlib
+import importlib.util
 
-# Also add pyisa/out for generated riscv module
+# Add pyisa paths
+_pymtl3_dir = os.path.dirname(__file__)
 _pyisa_out_path = os.path.join(_pymtl3_dir, 'pyisa', 'out')
 if _pyisa_out_path not in sys.path:
     sys.path.insert(0, _pyisa_out_path)
 
-from .utils import unified_print
-from .pl2_cache import PyO3PL2CacheCL
-from .pyo3_cpu_cl import PyO3CPUCL
-from .simple_pipeline import SimplePipelineCL
+# ---------------------------------------------------------------------------
+# Replace ourselves with the installed pymtl3 library.
+# This ensures there's only ONE copy of pymtl3 classes (Component, MetadataKey,
+# etc.), avoiding isinstance() failures from duplicate class hierarchies.
+# ---------------------------------------------------------------------------
+_installed_pymtl3_init = '/home/cp/gem5/pymtl3_submodule/pymtl3/__init__.py'
+_installed_pymtl3_dir = os.path.dirname(_installed_pymtl3_init)
 
-__all__ = ["PyO3CPUCL", "PyO3PL2CacheCL", "SimplePipelineCL", "unified_print"]
+# Save and clear all pymtl3 entries from sys.modules
+_saved = {}
+for key in list(sys.modules.keys()):
+    if key == 'pymtl3' or key.startswith('pymtl3.'):
+        _saved[key] = sys.modules.pop(key)
+
+# Load the installed library as 'pymtl3'
+_spec = importlib.util.spec_from_file_location(
+    'pymtl3',
+    _installed_pymtl3_init,
+    submodule_search_locations=[_installed_pymtl3_dir]
+)
+_installed = importlib.util.module_from_spec(_spec)
+_installed.__name__ = 'pymtl3'
+_installed.__package__ = 'pymtl3'
+sys.modules['pymtl3'] = _installed
+_spec.loader.exec_module(_installed)
+
+# Add our local utils to the installed module
+import importlib.util as _ilu
+_utils_path = os.path.join(_pymtl3_dir, 'utils.py')
+if os.path.exists(_utils_path):
+    _utils_spec = _ilu.spec_from_file_location('pymtl3.utils', _utils_path)
+    _utils_mod = _ilu.module_from_spec(_utils_spec)
+    sys.modules['pymtl3.utils'] = _utils_mod
+    _utils_spec.loader.exec_module(_utils_mod)
+    _installed.unified_print = _utils_mod.unified_print
+
+# Add our local o3 package path to the installed module's __path__
+# so that `from pymtl3.o3.bac_cl import BACCL` works
+_o3_path = os.path.join(_pymtl3_dir, 'o3')
+if os.path.isdir(_o3_path) and _o3_path not in _installed.__path__:
+    _installed.__path__.append(_o3_path)
+
+# Also add our local interfaces path
+_ifc_path = os.path.join(_pymtl3_dir, 'o3', 'interfaces')
+# This will be found via the o3 package path above
+
+# Add our local pyisa path
+_pyisa_path = os.path.join(_pymtl3_dir, 'pyisa')
+if os.path.isdir(_pyisa_path) and _pyisa_path not in _installed.__path__:
+    _installed.__path__.append(_pyisa_path)
+
+# Add other local subpackages to the installed module's __path__
+for _subdir in os.listdir(_pymtl3_dir):
+    _subpath = os.path.join(_pymtl3_dir, _subdir)
+    if os.path.isdir(_subpath) and os.path.isfile(os.path.join(_subpath, '__init__.py')):
+        if _subpath not in _installed.__path__:
+            _installed.__path__.append(_subpath)
+
+# Make sure our local directory is on sys.path for `from o3 import` style imports
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)

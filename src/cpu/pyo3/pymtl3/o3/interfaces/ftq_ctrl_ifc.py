@@ -78,7 +78,7 @@ class FTQInsertReq:
 class FTQStatusResp:
     """FTQ status response — BAC reads FTQ status flags.
 
-    Spec reference: Section 3.5 ftq_is_full/locked/ready signals.
+    Spec reference: Section 3.5 ftq_is_full/ready signals.
     All status flags are combinational (same-cycle reads).
     Note: ftq_is_empty omitted per spec Section 9.3 (redundant with entry_count).
     """
@@ -86,9 +86,6 @@ class FTQStatusResp:
     ftq_is_full: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # FTQ is full (back-pressure)
-    ftq_is_locked: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # FTQ is locked (complex instruction)
     ftq_is_ready: List[bool] = field(
         default_factory=lambda: [True] * P.MaxThreads
     )  # FTQ is valid/ready (not Invalid)
@@ -99,7 +96,6 @@ class FTQStatusResp:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ftq_is_full": list(self.ftq_is_full),
-            "ftq_is_locked": list(self.ftq_is_locked),
             "ftq_is_ready": list(self.ftq_is_ready),
             "ftq_entry_count": self.ftq_entry_count,
         }
@@ -108,7 +104,6 @@ class FTQStatusResp:
     def from_dict(cls, d: Dict[str, Any]) -> "FTQStatusResp":
         return cls(
             ftq_is_full=d.get("ftq_is_full", [False] * P.MaxThreads),
-            ftq_is_locked=d.get("ftq_is_locked", [False] * P.MaxThreads),
             ftq_is_ready=d.get("ftq_is_ready", [True] * P.MaxThreads),
             ftq_entry_count=d.get("ftq_entry_count", 0),
         )

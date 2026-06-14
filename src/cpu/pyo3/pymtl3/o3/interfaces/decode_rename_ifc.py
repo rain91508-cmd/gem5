@@ -29,12 +29,14 @@ class DynInstDecodeRename:
     dr_inst_pred_pc: int = 0
     dr_inst_is_macroop: bool = False
     dr_inst_static_opcode: int = 0
+    dr_inst_op_class: int = 0
     dr_inst_num_srcs: int = 0
     dr_inst_num_dests: int = 0
     dr_inst_flat_dest_reg: List[RegId] = field(
         default_factory=lambda: [RegId()] * P.MaxDestRegs
     )
     dr_inst_is_nop: bool = False
+    dr_inst_can_issue: bool = False
     dr_inst_pred_taken: bool = False
     dr_inst_is_branch: bool = False
     dr_inst_is_call: bool = False
@@ -53,12 +55,14 @@ class DynInstDecodeRename:
             "dr_inst_pred_pc": _u64(self.dr_inst_pred_pc),
             "dr_inst_is_macroop": bool(self.dr_inst_is_macroop),
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
+            "dr_inst_op_class": self.dr_inst_op_class & 0xF,
             "dr_inst_num_srcs": self.dr_inst_num_srcs,
             "dr_inst_num_dests": self.dr_inst_num_dests,
             "dr_inst_flat_dest_reg": [
                 r.to_dict() for r in self.dr_inst_flat_dest_reg
             ],
             "dr_inst_is_nop": bool(self.dr_inst_is_nop),
+            "dr_inst_can_issue": bool(self.dr_inst_can_issue),
             "dr_inst_pred_taken": bool(self.dr_inst_pred_taken),
             "dr_inst_is_branch": bool(self.dr_inst_is_branch),
             "dr_inst_is_call": bool(self.dr_inst_is_call),
@@ -79,6 +83,7 @@ class DynInstDecodeRename:
             dr_inst_pred_pc=d.get("dr_inst_pred_pc", 0),
             dr_inst_is_macroop=d.get("dr_inst_is_macroop", False),
             dr_inst_static_opcode=d.get("dr_inst_static_opcode", 0),
+            dr_inst_op_class=d.get("dr_inst_op_class", 0),
             dr_inst_num_srcs=d.get("dr_inst_num_srcs", 0),
             dr_inst_num_dests=d.get("dr_inst_num_dests", 0),
             dr_inst_flat_dest_reg=[
@@ -89,6 +94,7 @@ class DynInstDecodeRename:
                 )
             ],
             dr_inst_is_nop=d.get("dr_inst_is_nop", False),
+            dr_inst_can_issue=d.get("dr_inst_can_issue", False),
             dr_inst_pred_taken=d.get("dr_inst_pred_taken", False),
             dr_inst_is_branch=d.get("dr_inst_is_branch", False),
             dr_inst_is_call=d.get("dr_inst_is_call", False),

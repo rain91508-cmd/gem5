@@ -1,6 +1,6 @@
 """Tests for PerThreadFetchCL component.
 
-Spec reference: Fetch Block Spec Sections 2.2–2.13, 5.1–5.4.
+Spec reference: Fetch Block Spec Sections 2.2-2.13, 5.1-5.4.
 Test plan: Fetch_Test_Plan.md PT-1 through PT-50 (initial batch).
 """
 
@@ -55,15 +55,11 @@ class TestConstruction:
         pt = make_per_thread_fetch()
         assert pt.get_fetch_buffer_valid() is False
 
-    def test_pt6_initial_cache_not_blocked(self):
-        """PT-6: Initial cacheBlocked is False (Section 5.4)."""
-        pt = make_per_thread_fetch()
-        assert pt.get_cache_blocked() is False
+    # REMOVED: PT-6 initial_cache_not_blocked — get_cache_blocked() removed
+    # (cache_blocked concept removed; I-cache retry handled by linked buffer)
 
-    def test_pt7_initial_mem_req_id_zero(self):
-        """PT-7: Initial memReqId is 0 (Section 5.4)."""
-        pt = make_per_thread_fetch()
-        assert pt.get_mem_req_id() == 0
+    # REMOVED: PT-7 initial_mem_req_id_zero — get_mem_req_id() removed
+    # (mem_req_id replaced by I-cache linked buffer txn_id system)
 
     def test_pt8_initial_no_delayed_commit(self):
         """PT-8: Initial delayedCommit is False (Section 5.4)."""
@@ -126,7 +122,6 @@ class TestResetClearStates:
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         pt._fetch_offset = 4
-        pt._cache_blocked = True
         pt._delayed_commit = True
         pt._fault_pending_valid = True
         pt._resteering = True
@@ -138,8 +133,6 @@ class TestResetClearStates:
         assert pt.get_pc() == 0
         assert pt.get_fetch_offset() == 0
         assert pt.get_fetch_buffer_valid() is False
-        assert pt.get_cache_blocked() is False
-        assert pt.get_mem_req_id() == 0
         assert pt.get_delayed_commit() is False
         assert pt.get_fault_pending_valid() is False
         assert pt.get_resteering() is False
@@ -150,10 +143,10 @@ class TestResetClearStates:
     def test_pt21_clear_states(self):
         """PT-21: clear_states() resets per-thread state (Section 5.4)."""
         pt = make_per_thread_fetch()
-        pt._fetch_buffer_pc = 0x1000
-        pt._fetch_buffer_valid = True
+        active = pt._fetch_buf_active
+        pt._fetch_buf_pc[active] = 0x1000
+        pt._fetch_buf_valid[active] = True
         pt._fetch_offset = 8
-        pt._mem_req_id = 5
         pt._cache_line_valid = True
         pt._cache_line_pc = 0x2000
 
@@ -162,21 +155,20 @@ class TestResetClearStates:
         assert pt.get_fetch_buffer_pc() == 0
         assert pt.get_fetch_buffer_valid() is False
         assert pt.get_fetch_offset() == 0
-        assert pt.get_mem_req_id() == 0
         assert pt.get_cache_line_valid() is False
         assert pt.get_cache_line_pc() == 0
 
     def test_pt22_clear_states_preserves_status(self):
         """PT-22: clear_states() does NOT reset fetchStatus."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._next_status = FetchStatus.Running
         pt.clear_states()
         assert pt.get_status() == FetchStatus.Running
 
     def test_pt23_clear_states_preserves_pc(self):
         """PT-23: clear_states() does NOT reset PC."""
         pt = make_per_thread_fetch()
-        pt._pc = 0x1000
+        pt._next_pc = 0x1000
         pt.clear_states()
         assert pt.get_pc() == 0x1000
 
@@ -210,9 +202,8 @@ class TestFetchStatus:
         """PT-32: Squashing has value 2 (Section 5.1)."""
         assert FetchStatus.Squashing == 2
 
-    def test_pt33_blocked_value(self):
-        """PT-33: Blocked has value 3 (Section 5.1)."""
-        assert FetchStatus.Blocked == 3
+    # REMOVED: PT-33 Blocked value — FetchStatus.Blocked removed
+    # (drain stall now transitions to Idle instead of Blocked)
 
     def test_pt34_trap_pending_value(self):
         """PT-34: TrapPending has value 5 (Section 5.1)."""
@@ -222,17 +213,14 @@ class TestFetchStatus:
         """PT-35: QuiescePending has value 6 (Section 5.1)."""
         assert FetchStatus.QuiescePending == 6
 
-    def test_pt36_itlb_wait_value(self):
-        """PT-36: ItlbWait has value 7 (Section 5.1)."""
-        assert FetchStatus.ItlbWait == 7
+    # REMOVED: PT-36 ItlbWait value — FetchStatus.ItlbWait removed
+    # (ITLB handling moved to I-cache)
 
-    def test_pt37_icache_wait_response_value(self):
-        """PT-37: IcacheWaitResponse has value 8 (Section 5.1)."""
-        assert FetchStatus.IcacheWaitResponse == 8
+    # REMOVED: PT-37 IcacheWaitResponse value — FetchStatus.IcacheWaitResponse removed
+    # (I-cache wait handling now external to Fetch)
 
-    def test_pt38_icache_wait_retry_value(self):
-        """PT-38: IcacheWaitRetry has value 9 (Section 5.1)."""
-        assert FetchStatus.IcacheWaitRetry == 9
+    # REMOVED: PT-38 IcacheWaitRetry value — FetchStatus.IcacheWaitRetry removed
+    # (I-cache retry handling now external to Fetch)
 
     def test_pt39_icache_access_complete_value(self):
         """PT-39: IcacheAccessComplete has value 10 (Section 5.1)."""
@@ -275,21 +263,11 @@ class TestDoSquash:
         pt.do_squash(0x2000, 0)
         assert pt.get_fetch_offset() == 0
 
-    def test_pt52_squash_nulls_mem_req_id(self):
-        """PT-52: do_squash() nulls memReqId (Section 2.11 step 5)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._mem_req_id = 5
-        pt.do_squash(0x2000, 0)
-        assert pt.get_mem_req_id() == 0
+    # REMOVED: PT-52 squash_nulls_mem_req_id — _mem_req_id removed
+    # (replaced by I-cache linked buffer txn_id system)
 
-    def test_pt53_squash_clears_cache_blocked(self):
-        """PT-53: do_squash() clears cacheBlocked (per-thread deviation)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._cache_blocked = True
-        pt.do_squash(0x2000, 0)
-        assert pt.get_cache_blocked() is False
+    # REMOVED: PT-53 squash_clears_cache_blocked — _cache_blocked removed
+    # (I-cache retry handling now external to Fetch)
 
     def test_pt54_squash_sets_squashing_status(self):
         """PT-54: do_squash() sets status to Squashing (Section 2.11 step 7)."""
@@ -328,7 +306,7 @@ class TestDoSquash:
         """PT-58: do_squash() invalidates fetch buffer."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
-        pt._fetch_buffer_valid = True
+        pt._fetch_buf_valid[pt._fetch_buf_active] = True
         pt.do_squash(0x2000, 0)
         assert pt.get_fetch_buffer_valid() is False
 
@@ -439,20 +417,14 @@ class TestIsDrained:
     def test_pt72_not_drained_with_fault_pending(self):
         """PT-72: Not drained when fault is pending (Section 2.3)."""
         pt = make_per_thread_fetch()
-        pt._fault_pending_valid = True
+        pt._next_fault_pending_valid = True
         assert pt.is_drained() is False
 
-    def test_pt73_not_drained_with_cache_blocked(self):
-        """PT-73: Not drained when cache is blocked (Section 2.2)."""
-        pt = make_per_thread_fetch()
-        pt._cache_blocked = True
-        assert pt.is_drained() is False
+    # REMOVED: PT-73 not_drained_with_cache_blocked — _cache_blocked removed
+    # (I-cache retry handling now external to Fetch)
 
-    def test_pt74_not_drained_with_outstanding_request(self):
-        """PT-74: Not drained when memReqId is non-zero."""
-        pt = make_per_thread_fetch()
-        pt._mem_req_id = 5
-        assert pt.is_drained() is False
+    # REMOVED: PT-74 not_drained_with_outstanding_request — _mem_req_id removed
+    # (replaced by I-cache linked buffer txn_id system)
 
 
 # ======================================================================
@@ -514,31 +486,24 @@ class TestTickBasic:
     def test_pt100_tick_idle_no_op(self):
         """PT-100: tick() on Idle thread returns no changes (Section 2.8)."""
         pt = make_per_thread_fetch()
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Idle)
+        # _next_status is Idle after sim_reset
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp is not None
         assert resp.pt_new_fetch_status == FetchStatus.Idle
 
-    def test_pt101_tick_running_with_buffer_miss(self):
-        """PT-101: tick() on Running with buffer miss initiates ITLB request."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        # No valid fetch buffer → buffer miss
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
-        resp = pt.tick(req)
-        # Should request ITLB translation
-        assert resp.pt_itlb_req_valid is True
-        assert resp.pt_new_fetch_status == FetchStatus.ItlbWait
+    # REMOVED: PT-101 tick_running_with_buffer_miss — tested ITLB request
+    # behavior; ITLB handling moved to I-cache
 
     def test_pt102_tick_running_with_valid_buffer(self):
         """PT-102: tick() on Running with valid buffer extracts instructions."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000  # Aligned to cache block
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
+        active = pt._next_fetch_buf_active
+        pt._next_fetch_buf_valid[active] = True
+        pt._next_fetch_buf_pc[active] = 0x1000  # Aligned to cache block
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # Should extract instructions
         assert resp.pt_new_num_inst > 0
@@ -547,11 +512,9 @@ class TestTickBasic:
     def test_pt103_tick_icache_access_complete(self):
         """PT-103: IcacheAccessComplete transitions to Running (FETCH-N1)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheAccessComplete
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.IcacheAccessComplete
-        )
+        pt._next_status = FetchStatus.IcacheAccessComplete
+        pt._next_pc = 0x1000
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
         assert resp.pt_new_fetch_status == FetchStatus.Running
@@ -560,32 +523,27 @@ class TestTickBasic:
         """PT-104: tick() on Squashing thread does not fetch."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Squashing
+        pt._next_status = FetchStatus.Squashing
         pt._pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Squashing)
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # No instructions fetched
         assert resp.pt_new_num_inst == 0
 
-    def test_pt105_tick_itlb_wait_no_fetch(self):
-        """PT-105: tick() on ItlbWait thread does not fetch."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.ItlbWait)
-        resp = pt.tick(req)
-        assert resp.pt_new_num_inst == 0
+    # REMOVED: PT-105 tick_itlb_wait_no_fetch — FetchStatus.ItlbWait removed
+    # (ITLB handling moved to I-cache)
 
     def test_pt106_tick_drain_stall_blocks(self):
-        """PT-106: drain stall transitions to Blocked (Section 2.11 P5)."""
+        """PT-106: drain stall transitions to Idle (Section 2.11 P5)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
+        pt._next_status = FetchStatus.Running
         pt._pc = 0x1000
         req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.Running,
             pt_stalls_drain=True,
         )
-        resp = pt.tick(req)
-        assert resp.pt_new_fetch_status == FetchStatus.Blocked
+        resp = pt._tick_dispatch(req)
+        assert resp.pt_new_fetch_status == FetchStatus.Idle
 
 
 # ======================================================================
@@ -600,49 +558,32 @@ class TestCheckSignalsPriority:
         """PT-110: trap_pending sets TrapPending status (P3)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
+        pt._next_status = FetchStatus.Running
         pt._pc = 0x1000
         pt._trap_pending = True
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
-        resp = pt.tick(req)
+        req = make_per_thread_tick_req()
+        resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
 
-    def test_pt111_drain_stall_does_not_block_wait_states(self):
-        """PT-111: drain stall does not block threads in wait states (P5)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.IcacheWaitResponse,
-            pt_stalls_drain=True,
-        )
-        resp = pt.tick(req)
-        # Should NOT transition to Blocked
-        assert resp.pt_new_fetch_status != FetchStatus.Blocked
+    # REMOVED: PT-111 drain_stall_does_not_block_wait_states — tested
+    # IcacheWaitResponse behavior; FetchStatus.IcacheWaitResponse removed
+    # (I-cache wait handling now external to Fetch)
 
     def test_pt112_squashing_to_running(self):
-        """PT-112: Squashing → Running when no stall (P6)."""
+        """PT-112: Squashing -> Running when no stall (P6)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Squashing
         pt._pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Squashing)
-        resp = pt.tick(req)
+        req = make_per_thread_tick_req()
+        resp = pt._tick_dispatch(req)
         # Should transition to Running or FtqWait
         assert resp.pt_new_fetch_status in (
             FetchStatus.Running,
             FetchStatus.FtqWait,
         )
 
-    def test_pt113_blocked_to_running(self):
-        """PT-113: Blocked → Running when drain released (P6)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Blocked
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Blocked)
-        resp = pt.tick(req)
-        assert resp.pt_new_fetch_status in (
-            FetchStatus.Running,
-            FetchStatus.FtqWait,
-        )
+    # REMOVED: PT-113 blocked_to_running — FetchStatus.Blocked removed
+    # (drain stall now transitions to Idle instead of Blocked)
 
 
 # ======================================================================
@@ -678,20 +619,16 @@ class TestLatchState:
         assert pt.get_fetch_offset() == 8
 
     def test_pt123_latch_buffer_valid(self):
-        """PT-123: latch_state() latches _next_fetch_buffer_valid."""
+        """PT-123: latch_state() latches _next_fetch_buf_valid."""
         pt = make_per_thread_fetch()
-        pt._fetch_buffer_valid = False
-        pt._next_fetch_buffer_valid = True
+        active = pt._fetch_buf_active
+        pt._fetch_buf_valid[active] = False
+        pt._next_fetch_buf_valid[active] = True
         pt.latch_state()
         assert pt.get_fetch_buffer_valid() is True
 
-    def test_pt124_latch_cache_blocked(self):
-        """PT-124: latch_state() latches _next_cache_blocked."""
-        pt = make_per_thread_fetch()
-        pt._cache_blocked = False
-        pt._next_cache_blocked = True
-        pt.latch_state()
-        assert pt.get_cache_blocked() is True
+    # REMOVED: PT-124 latch_cache_blocked — _next_cache_blocked removed
+    # (cache_blocked concept removed; I-cache retry handled by linked buffer)
 
 
 # ======================================================================
@@ -699,35 +636,8 @@ class TestLatchState:
 # ======================================================================
 
 
-class TestApplyTickResp:
-    """PT-130 through PT-135: apply_tick_resp() tests."""
-
-    def test_pt130_apply_status(self):
-        """PT-130: apply_tick_resp() updates status from response."""
-        pt = make_per_thread_fetch()
-        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-
-        resp = PerThreadFetchTickResp(pt_new_fetch_status=FetchStatus.Running)
-        pt.apply_tick_resp(resp)
-        assert pt.get_status() == FetchStatus.Running
-
-    def test_pt131_apply_pc(self):
-        """PT-131: apply_tick_resp() updates PC from response."""
-        pt = make_per_thread_fetch()
-        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-
-        resp = PerThreadFetchTickResp(pt_new_pc=0x3000)
-        pt.apply_tick_resp(resp)
-        assert pt.get_pc() == 0x3000
-
-    def test_pt132_apply_cache_blocked(self):
-        """PT-132: apply_tick_resp() updates cacheBlocked from response."""
-        pt = make_per_thread_fetch()
-        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-
-        resp = PerThreadFetchTickResp(pt_new_cache_blocked=True)
-        pt.apply_tick_resp(resp)
-        assert pt.get_cache_blocked() is True
+# REMOVED: TestApplyTickResp class (PT-130 through PT-135)
+# — apply_tick_resp() removed; state commits handled by @update_ff.
 
 
 # ======================================================================
@@ -749,8 +659,9 @@ class TestInternalHelpers:
     def test_pt141_buffer_hit_valid(self):
         """PT-141: _buffer_hit() returns True for valid buffer hit."""
         pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000
+        active = pt._next_fetch_buf_active
+        pt._next_fetch_buf_valid[active] = True
+        pt._next_fetch_buf_pc[active] = 0x1000
         assert pt._buffer_hit(0x1000) is True
         assert pt._buffer_hit(0x1010) is True
         assert pt._buffer_hit(0x103F) is True
@@ -758,14 +669,14 @@ class TestInternalHelpers:
     def test_pt142_buffer_hit_invalid(self):
         """PT-142: _buffer_hit() returns False for invalid buffer."""
         pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._fetch_buffer_valid = False
+        pt._fetch_buf_valid[pt._fetch_buf_active] = False
         assert pt._buffer_hit(0x1000) is False
 
     def test_pt143_buffer_hit_miss(self):
         """PT-143: _buffer_hit() returns False for PC outside buffer."""
         pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000
+        pt._fetch_buf_valid[pt._fetch_buf_active] = True
+        pt._fetch_buf_pc[pt._fetch_buf_active] = 0x1000
         assert pt._buffer_hit(0x0FC0) is False
         assert pt._buffer_hit(0x1040) is False
 
@@ -778,87 +689,32 @@ class TestInternalHelpers:
 
 
 # ======================================================================
-# PT-150: _process_cache_completion() stale checks
+# PT-150: _process_cache_completion()
+# REMOVED: PT-150 through PT-152 — tested _process_cache_completion() with
+# IcacheWaitResponse status; FetchStatus.IcacheWaitResponse removed.
+# I-cache response handling now uses linked buffer txn_id system.
 # ======================================================================
 
+# REMOVED: TestProcessCacheCompletion class (PT-150 through PT-155)
+# — FetchStatus.IcacheWaitResponse removed; _process_cache_completion()
+# now uses I-cache linked buffer txn_id system instead of status-based checks.
 
-class TestProcessCacheCompletion:
-    """PT-150 through PT-155: _process_cache_completion() tests."""
-
-    def test_pt150_stale_response_discarded(self):
-        """PT-150: Stale I-cache response is discarded (Section 2.2 step 4)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running  # Not IcacheWaitResponse
-        pt._pc = 0x1000
-        # Create a mock I-cache response
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(icache_resp_valid=True)
-        # Should be silently discarded
-        pt._process_cache_completion(resp)
-        assert pt.get_fetch_buffer_valid() is False
-
-    def test_pt151_valid_response_fills_buffer(self):
-        """PT-151: Valid I-cache response fills fetch buffer (Section 2.2)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(icache_resp_valid=True)
-        pt._process_cache_completion(resp)
-        assert pt._next_fetch_buffer_valid is True
-        assert pt._next_status == FetchStatus.IcacheAccessComplete
-
-    def test_pt152_nack_sets_cache_blocked(self):
-        """PT-152: I-cache NACK sets cacheBlocked (Section 2.2)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(
-            icache_resp_valid=True, icache_resp_retry=True
-        )
-        pt._process_cache_completion(resp)
-        assert pt._next_cache_blocked is True
+# REMOVED: PT-150 stale_response_discarded — used IcacheWaitResponse status
+# REMOVED: PT-151 valid_response_fills_buffer — used IcacheWaitResponse status
+# REMOVED: PT-152 nack_sets_cache_blocked — used IcacheWaitResponse and
+#   _next_cache_blocked; both removed
 
 
 # ======================================================================
 # PT-160: _pipeline_icache_accesses()
+# REMOVED: PT-160 through PT-165 — tested pipelined I-cache access
+# suppression in ItlbWait/IcacheWaitResponse states; those states removed.
+# ITLB handling moved to I-cache.
 # ======================================================================
 
-
-class TestPipelineIcacheAccesses:
-    """PT-160 through PT-165: _pipeline_icache_accesses() tests."""
-
-    def test_pt160_suppressed_in_itlb_wait(self):
-        """PT-160: Pipelined access suppressed in ItlbWait (Section 2.12)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._resp = PerThreadFetchTickResp()
-        pt._pipeline_icache_accesses()
-        assert pt._resp.pt_itlb_req_valid is False
-
-    def test_pt161_suppressed_in_icache_wait(self):
-        """PT-161: Pipelined access suppressed in IcacheWaitResponse."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        pt._resp = PerThreadFetchTickResp()
-        pt._pipeline_icache_accesses()
-        assert pt._resp.pt_itlb_req_valid is False
-
-    def test_pt162_suppressed_when_resteering(self):
-        """PT-162: Pipelined access suppressed when resteering (Section 2.12)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._resteering = True
-        pt._resp = PerThreadFetchTickResp()
-        pt._pipeline_icache_accesses()
-        assert pt._resp.pt_itlb_req_valid is False
+# REMOVED: TestPipelineIcacheAccesses class (PT-160 through PT-165)
+# — FetchStatus.ItlbWait and IcacheWaitResponse removed;
+# ITLB handling moved to I-cache.
 
 
 # ======================================================================
@@ -869,13 +725,8 @@ class TestPipelineIcacheAccesses:
 class TestSquashHandling:
     """PT-200 through PT-220: Squash handling tests (Section 2.11)."""
 
-    def test_pt200_squash_clears_itlb_req_pc(self):
-        """PT-200: After do_squash(), _itlb_req_pc should be 0 (invalidated)."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._itlb_req_pc = 0x1000
-        pt.do_squash(0x2000, 0)
-        assert pt._itlb_req_pc == 0
+    # REMOVED: PT-200 squash_clears_itlb_req_pc — _itlb_req_pc removed
+    # (ITLB handling moved to I-cache)
 
     def test_pt201_squash_clears_fault_pending(self):
         """PT-201: After do_squash(), fault_pending_valid should be False."""
@@ -886,346 +737,135 @@ class TestSquashHandling:
         pt.do_squash(0x2000, 0)
         assert pt.get_fault_pending_valid() is False
 
-    def test_pt202_squash_from_itlb_wait(self):
-        """PT-202: do_squash() from ItlbWait state clears mem_req_id and transitions to Squashing."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._mem_req_id = 5
-        pt.do_squash(0x2000, 0)
-        assert pt.get_mem_req_id() == 0
-        assert pt.get_status() == FetchStatus.Squashing
+    # REMOVED: PT-202 squash_from_itlb_wait — FetchStatus.ItlbWait removed
+    # (ITLB handling moved to I-cache)
 
-    def test_pt203_squash_from_icache_wait(self):
-        """PT-203: do_squash() from IcacheWaitResponse state clears mem_req_id and transitions to Squashing."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        pt._mem_req_id = 7
-        pt.do_squash(0x2000, 0)
-        assert pt.get_mem_req_id() == 0
-        assert pt.get_status() == FetchStatus.Squashing
+    # REMOVED: PT-203 squash_from_icache_wait — FetchStatus.IcacheWaitResponse
+    # removed (I-cache wait handling now external to Fetch)
 
     def test_pt204_trap_pending_in_tick(self):
         """PT-204: When _trap_pending is True, tick() transitions to TrapPending (Priority 3)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
+        pt._next_status = FetchStatus.Running
         pt._pc = 0x1000
         pt._trap_pending = True
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
-        resp = pt.tick(req)
+        req = make_per_thread_tick_req()
+        resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
 
     def test_pt205_trap_pending_cleared_after_tick(self):
         """PT-205: After tick() processes trap_pending, _trap_pending is cleared."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
+        pt._next_status = FetchStatus.Running
         pt._pc = 0x1000
         pt._trap_pending = True
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
-        pt.tick(req)
+        req = make_per_thread_tick_req()
+        pt._tick_dispatch(req)
         assert pt._trap_pending is False
 
     def test_pt206_interrupt_pending_blocks_fetch(self):
         """PT-206: When _interrupt_pending is True and not delayed_commit, fetch transitions to TrapPending."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
         pt._interrupt_pending = True
-        pt._delayed_commit = False
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
+        pt._next_delayed_commit = False
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
 
     def test_pt207_interrupt_with_delayed_commit(self):
         """PT-207: When _interrupt_pending is True but delayed_commit is True, fetch continues."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
         pt._interrupt_pending = True
-        pt._delayed_commit = True
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
+        pt._next_delayed_commit = True
+        active = pt._next_fetch_buf_active
+        pt._next_fetch_buf_valid[active] = True
+        pt._next_fetch_buf_pc[active] = 0x1000
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # Should NOT transition to TrapPending
         assert resp.pt_new_fetch_status != FetchStatus.TrapPending
 
-    def test_pt208_fault_deferral_with_delayed_commit(self):
-        """PT-208: When ITLB fault arrives and delayed_commit is True, fault is deferred and stays in ItlbWait."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._delayed_commit = True
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-        from o3.interfaces.types import FaultInfo
+    # REMOVED: PT-208 fault_deferral_with_delayed_commit — tested ITLB fault
+    # deferral via _finish_translation(); ITLB handling moved to I-cache
 
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=42),
-        )
-        pt._finish_translation(itlb_resp)
-        assert pt._next_fault_pending_valid is True
-        assert pt._next_fault_pending_data == 42
-        assert pt._next_status == FetchStatus.ItlbWait
-
-    def test_pt209_fault_without_delayed_commit(self):
-        """PT-209: When ITLB fault arrives and delayed_commit is False, fault DynInst is created and transitions to TrapPending."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._delayed_commit = False
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-        from o3.interfaces.types import FaultInfo
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=42),
-        )
-        pt._finish_translation(itlb_resp)
-        pt.latch_state()
-        assert pt.get_fetch_queue_size() == 1
-        fault_insts = pt.drain_fetch_queue(1)
-        assert fault_insts[0].fd_inst_fault == 42
-        assert pt._next_status == FetchStatus.TrapPending
+    # REMOVED: PT-209 fault_without_delayed_commit — tested ITLB fault
+    # immediate handling via _finish_translation(); ITLB handling moved to I-cache
 
     def test_pt210_squashing_to_ftq_wait(self):
         """PT-210: When Squashing -> FtqWait if fetch_queue is empty and no decode stall."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Squashing
         pt._pc = 0x1000
+        # _next_fetch_queue_count is 0 after reset
         req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.Squashing,
-            pt_fetch_queue_size=0,
             pt_stalls_decode=False,
             pt_stalls_drain=False,
         )
-        resp = pt.tick(req)
+        resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.FtqWait
 
-    def test_pt211_blocked_to_ftq_wait(self):
-        """PT-211: When Blocked -> FtqWait if fetch_queue is empty and no decode stall."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Blocked
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.Blocked,
-            pt_fetch_queue_size=0,
-            pt_stalls_decode=False,
-            pt_stalls_drain=False,
-        )
-        resp = pt.tick(req)
-        assert resp.pt_new_fetch_status == FetchStatus.FtqWait
+    # REMOVED: PT-211 blocked_to_ftq_wait — FetchStatus.Blocked removed
+    # (drain stall now transitions to Idle instead of Blocked)
 
     def test_pt212_squashing_delayed_commit_cleared(self):
         """PT-212: When Squashing -> Running, delayed_commit is cleared."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Squashing
         pt._pc = 0x1000
-        pt._delayed_commit = True
-        # Non-empty fetch queue so it goes to Running, not FtqWait
+        pt._next_delayed_commit = True
+        # Add an instruction to make fetch_queue non-empty so it goes
+        # to Running instead of FtqWait
+        pt.build_inst(pc=0x1000, next_pc=0x1004)
         req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.Squashing,
-            pt_fetch_queue_size=1,
             pt_stalls_decode=False,
             pt_stalls_drain=False,
         )
-        resp = pt.tick(req)
+        resp = pt._tick_dispatch(req)
         assert resp.pt_new_delayed_commit is False
 
 
 # ======================================================================
 # PT-230: _finish_translation()
+# REMOVED: PT-230 through PT-245 — _finish_translation() removed.
+# ITLB handling moved to I-cache.
 # ======================================================================
 
-
-class TestFinishTranslation:
-    """PT-230 through PT-245: _finish_translation() tests (Section 2.3)."""
-
-    def test_pt230_stale_itlb_response_discarded(self):
-        """PT-230: If status != ItlbWait, _finish_translation() is no-op."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True, itlb_resp_paddr=0x1000
-        )
-        pt._finish_translation(itlb_resp)
-        # Should not issue I-cache request
-        assert pt._resp.pt_icache_req_valid is False
-
-    def test_pt231_stale_itlb_response_pc_mismatch(self):
-        """PT-231: If PC was redirected (squash), _itlb_req_pc != _pc, response is stale."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x2000  # PC was redirected by squash
-        pt._itlb_req_pc = 0x1000  # Original request PC
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True, itlb_resp_paddr=0x1000
-        )
-        pt._finish_translation(itlb_resp)
-        # Stale response should be discarded
-        assert pt._resp.pt_icache_req_valid is False
-
-    def test_pt232_itlb_fault_deferred(self):
-        """PT-232: With delayed_commit=True and ITLB fault, fault is deferred."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._delayed_commit = True
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-        from o3.interfaces.types import FaultInfo
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=7),
-        )
-        pt._finish_translation(itlb_resp)
-        assert pt._next_fault_pending_valid is True
-        assert pt._next_fault_pending_data == 7
-
-    def test_pt233_itlb_fault_immediate(self):
-        """PT-233: With delayed_commit=False and ITLB fault, creates fault DynInst and transitions to TrapPending."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._delayed_commit = False
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-        from o3.interfaces.types import FaultInfo
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_fault=FaultInfo(fault_valid=True, fault_code=7),
-        )
-        pt._finish_translation(itlb_resp)
-        pt.latch_state()
-        assert pt.get_fetch_queue_size() == 1
-        fault_insts = pt.drain_fetch_queue(1)
-        assert fault_insts[0].fd_inst_fault == 7
-        assert pt._next_status == FetchStatus.TrapPending
-
-    def test_pt234_itlb_success_issues_icache_req(self):
-        """PT-234: Successful translation issues I-cache request and transitions to IcacheWaitResponse."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_paddr=0xABCD,
-        )
-        pt._finish_translation(itlb_resp)
-        assert pt._resp.pt_icache_req_valid is True
-        assert pt._next_status == FetchStatus.IcacheWaitResponse
-
-    def test_pt235_itlb_success_sets_paddr(self):
-        """PT-235: Successful translation sets pt_icache_req_paddr in response."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.ItlbWait
-        pt._pc = 0x1000
-        pt._itlb_req_pc = 0x1000
-        pt._resp = PerThreadFetchTickResp()
-        from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-
-        itlb_resp = ITLBToFetchResp(
-            itlb_resp_valid=True,
-            itlb_resp_paddr=0xABCD,
-        )
-        pt._finish_translation(itlb_resp)
-        assert pt._resp.pt_icache_req_paddr == 0xABCD
+# REMOVED: TestFinishTranslation class (PT-230 through PT-245)
+# — _finish_translation() removed; ITLB handling moved to I-cache.
+# REMOVED: PT-230 stale_itlb_response_discarded
+# REMOVED: PT-231 stale_itlb_response_pc_mismatch
+# REMOVED: PT-232 itlb_fault_deferred
+# REMOVED: PT-233 itlb_fault_immediate
+# REMOVED: PT-234 itlb_success_issues_icache_req
+# REMOVED: PT-235 itlb_success_sets_paddr
 
 
 # ======================================================================
 # PT-250: _process_cache_completion() additional
+# REMOVED: PT-250 through PT-252 — tested _process_cache_completion() with
+# IcacheWaitResponse status; FetchStatus.IcacheWaitResponse removed.
 # ======================================================================
 
-
-class TestProcessCacheCompletionAdditional:
-    """PT-250 through PT-260: Additional _process_cache_completion() tests (Section 2.2)."""
-
-    def test_pt250_populates_cache_line_buffer(self):
-        """PT-250: _process_cache_completion() sets _next_cache_line_valid=True and _next_cache_line_pc."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1000
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(icache_resp_valid=True)
-        pt._process_cache_completion(resp)
-        assert pt._next_cache_line_valid is True
-        assert pt._next_cache_line_pc == 0x1000
-
-    def test_pt251_sets_fetch_buffer_pc(self):
-        """PT-251: _process_cache_completion() sets _next_fetch_buffer_pc to aligned PC."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1010  # Not aligned
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(icache_resp_valid=True)
-        pt._process_cache_completion(resp)
-        assert (
-            pt._next_fetch_buffer_pc == 0x1000
-        )  # Aligned to 64-byte boundary
-
-    def test_pt252_sets_fetch_offset(self):
-        """PT-252: _process_cache_completion() sets _next_fetch_offset to pc - aligned_pc."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._status = FetchStatus.IcacheWaitResponse
-        pt._pc = 0x1010  # offset = 0x10 from aligned 0x1000
-        from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
-
-        resp = ICacheToFetchResp(icache_resp_valid=True)
-        pt._process_cache_completion(resp)
-        assert pt._next_fetch_offset == 0x10
+# REMOVED: TestProcessCacheCompletionAdditional class (PT-250 through PT-260)
+# — FetchStatus.IcacheWaitResponse removed; _process_cache_completion()
+# now uses I-cache linked buffer txn_id system.
 
 
 # ======================================================================
 # PT-270: IcacheWaitRetry state
+# REMOVED: PT-270 through PT-275 — FetchStatus.IcacheWaitRetry removed.
+# I-cache retry handling now external to Fetch.
 # ======================================================================
 
-
-class TestIcacheWaitRetry:
-    """PT-270 through PT-275: IcacheWaitRetry state tests (Section 2.2)."""
-
-    def test_pt270_fetch_cache_line_blocked(self):
-        """PT-270: When _cache_blocked is True, _fetch_cache_line() transitions to IcacheWaitRetry."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._cache_blocked = True
-        pt._resp = PerThreadFetchTickResp()
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
-        pt._fetch_cache_line(req)
-        assert pt._next_status == FetchStatus.IcacheWaitRetry
-
-    def test_pt271_icache_wait_retry_no_fetch(self):
-        """PT-271: tick() in IcacheWaitRetry does not fetch instructions."""
-        pt = make_per_thread_fetch()
-        pt._status = FetchStatus.IcacheWaitRetry
-        pt._pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.IcacheWaitRetry
-        )
-        resp = pt.tick(req)
-        assert resp.pt_new_num_inst == 0
+# REMOVED: TestIcacheWaitRetry class (PT-270 through PT-275)
+# — FetchStatus.IcacheWaitRetry and _cache_blocked removed;
+# I-cache retry handling now external to Fetch.
 
 
 # ======================================================================
@@ -1240,8 +880,9 @@ class TestNoGoodAddrAndQuiesce:
         """PT-280: tick() in NoGoodAddr does not fetch."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.NoGoodAddr
+        pt._next_status = FetchStatus.NoGoodAddr
         pt._pc = 0x1000
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.NoGoodAddr)
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
 
@@ -1249,10 +890,9 @@ class TestNoGoodAddrAndQuiesce:
         """PT-281: tick() in QuiescePending does not fetch."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.QuiescePending
+        pt._next_status = FetchStatus.QuiescePending
         pt._pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_fetch_status=FetchStatus.QuiescePending
-        )
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
 
@@ -1276,12 +916,13 @@ class TestPredictedBranch:
     def test_pt290_predicted_branch_stops_fetch(self):
         """PT-290: When _predicted_branch is True, fetch loop stops after current instruction."""
         pt = make_per_thread_fetch(fetch_width=8)
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000
-        pt._predicted_branch = True
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
+        active = pt._next_fetch_buf_active
+        pt._next_fetch_buf_valid[active] = True
+        pt._next_fetch_buf_pc[active] = 0x1000
+        pt._next_predicted_branch = True
+        req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # Should fetch exactly 1 instruction then stop
         assert resp.pt_new_num_inst == 1
@@ -1289,11 +930,12 @@ class TestPredictedBranch:
     def test_pt291_predicted_branch_cleared_after(self):
         """PT-291: After predicted branch stops fetch, _next_predicted_branch is False."""
         pt = make_per_thread_fetch(fetch_width=8)
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._fetch_buffer_valid = True
-        pt._fetch_buffer_pc = 0x1000
-        pt._predicted_branch = True
-        req = make_per_thread_tick_req(pt_fetch_status=FetchStatus.Running)
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
+        active = pt._next_fetch_buf_active
+        pt._next_fetch_buf_valid[active] = True
+        pt._next_fetch_buf_pc[active] = 0x1000
+        pt._next_predicted_branch = True
+        req = make_per_thread_tick_req()
         pt.tick(req)
         assert pt._next_predicted_branch is False

@@ -36,7 +36,6 @@ from .bpu_ras_ifc import (
 )
 from .bpu_squash_ifc import (
     BPUSquashReq,
-    BPUSquashToReq,
 )
 from .bpu_update_ifc import BPUUpdateReq
 from .fetch_bac_ifc import (
@@ -44,6 +43,8 @@ from .fetch_bac_ifc import (
     FetchToBACResteerReq,
 )
 from .per_thread_fetch_ifc import (
+    PerThreadFetchCtrlReq,
+    PerThreadFetchSquashReq,
     PerThreadFetchTickReq,
     PerThreadFetchTickResp,
 )

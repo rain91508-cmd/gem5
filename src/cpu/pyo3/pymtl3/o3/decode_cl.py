@@ -1,41 +1,1407 @@
+"""DecodeCL — Decode stage (CL implementation).
+
+Spec reference: Decode Block Spec Sections 1-7
+
+Decodes fetched instructions, performs early mispredict detection for
+direct PC-relative branches, and pushes decoded instructions to the
+decode-to-rename buffer.
+
+Interface Contract:
+  - CalleeIfcCL: fetch_from, backward_ctrl, dr_pop
+  - CallerIfcCL: decode_to_rename, decode_squash_to_fetch, decode_bpu_correction
+
+State Invariants:
+  - _reg_* is only written by @update_ff (registered state)
+  - _next_* is written by methods (next-state wires)
+  - Squashing is a one-cycle transient: set in cycle N, cleared in N+1
+  - Preload buffer and decode-to-rename buffer use inline StorageManager
+    linked-list pattern (same as FetchCL fetchQueue)
+"""
+
 import os
 import sys
+from dataclasses import dataclass, field
+from enum import IntEnum
+
+# ---------------------------------------------------------------------------
+# Path setup: pymtl3 and pyisa
+# ---------------------------------------------------------------------------
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "..", "util", "pyisa", "out")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+
 from pymtl3 import *
 
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.decode_rename_ifc import DecodeToRenameReq, DynInstDecodeRename
+from .interfaces.fetch_decode_ifc import DynInstFetchDecode, FetchToDecodeReq
+from .interfaces.types import RegId
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# pyisa decoder — per-field decode functions (Spec Section 6)
+# ---------------------------------------------------------------------------
+
+from riscv.decoder import (
+    decode_destRegIdx,
+    decode_numDestRegs,
+    decode_numSrcRegs,
+    decode_opClass,
+)
+from riscv.decoder import Decoder as RiscvDecoder
+
+# ---------------------------------------------------------------------------
+# Decode FSM states (Spec Section 6)
+# ---------------------------------------------------------------------------
+
+
+class DecodeStatus(IntEnum):
+    """Per-thread decode FSM state (Spec Section 6.2).
+
+    Running(0): Normal decode.  Eligible for thread selection.
+    Idle(1):    No instructions.  Functionally identical to Running.
+    Squashing(2): Thread is squashing.  Not eligible for selection.
+    """
+
+    Running = 0
+    Idle = 1
+    Squashing = 2
+
+
+# ---------------------------------------------------------------------------
+# Branch type enum (matches BACCL BranchType, Spec Section 1.3)
+# ---------------------------------------------------------------------------
+
+
+class BranchType(IntEnum):
+    NoBranch = 0
+    Return = 1
+    CallDirect = 2
+    CallIndirect = 3
+    DirectCond = 4
+    DirectUncond = 5
+    IndirectCond = 6
+    IndirectUncond = 7
+
+
+# ---------------------------------------------------------------------------
+# OpClass string → integer mapping (for dr_inst_static_opcode field)
+# ---------------------------------------------------------------------------
+
+_OPCLASS_MAP = {
+    "No_OpClass": 0,
+    "IntAluOp": 1,
+    "IntMultOp": 2,
+    "IntDivOp": 3,
+    "FloatAddOp": 4,
+    "FloatCmpOp": 5,
+    "FloatCvtOp": 6,
+    "FloatMultOp": 7,
+    "FloatDivOp": 8,
+    "FloatSqrtOp": 9,
+    "FloatMemReadOp": 10,
+    "FloatMemWriteOp": 11,
+    "MemReadOp": 12,
+    "MemWriteOp": 13,
+    "IprAccessOp": 14,
+    "InstPrefetchOp": 15,
+    "SimdAddOp": 16,
+    "SimdAddAccOp": 17,
+    "SimdAluOp": 18,
+    "SimdCmpOp": 19,
+    "SimdCvtOp": 20,
+    "SimdMiscOp": 21,
+    "SimdMultOp": 22,
+    "SimdMultAccOp": 23,
+    "SimdShiftOp": 24,
+    "SimdShiftAccOp": 25,
+    "SimdSqrtOp": 26,
+    "SimdFloatAddOp": 27,
+    "SimdFloatAluOp": 28,
+    "SimdFloatCmpOp": 29,
+    "SimdFloatCvtOp": 30,
+    "SimdFloatDivOp": 31,
+    "SimdFloatMiscOp": 32,
+    "SimdFloatMultOp": 33,
+    "SimdFloatMultAccOp": 34,
+    "SimdFloatSqrtOp": 35,
+    "SimdReduceAddOp": 36,
+    "SimdReduceAluOp": 37,
+    "SimdReduceCmpOp": 38,
+    "SimdReduceCvtOp": 39,
+    "SimdReduceDivOp": 40,
+    "SimdReduceMiscOp": 41,
+    "SimdReduceMultOp": 42,
+    "SimdReduceSqrtOp": 43,
+    "VectorAluOp": 44,
+    "VectorCmpOp": 45,
+    "VectorDivOp": 46,
+    "VectorMiscOp": 47,
+    "VectorMultOp": 48,
+    "VectorShiftOp": 49,
+    "VectorFloatAddOp": 50,
+    "VectorFloatCmpOp": 51,
+    "VectorFloatDivOp": 52,
+    "VectorFloatMiscOp": 53,
+    "VectorFloatMultOp": 54,
+    "VectorFloatSqrtOp": 55,
+    "VectorFloatCvtOp": 56,
+    "VectorReduceAddOp": 57,
+    "VectorReduceCmpOp": 58,
+    "VectorReduceDivOp": 59,
+    "VectorReduceMiscOp": 60,
+    "VectorReduceMultOp": 61,
+    "VectorReduceSqrtOp": 62,
+    "VectorReduceCvtOp": 63,
+    "MatrixAluOp": 64,
+    "MatrixCmpOp": 65,
+    "VectorConfigOp": 66,
+    "VectorConfigMovOp": 67,
+}
+
+# ---------------------------------------------------------------------------
+# Internal Frontend signal request types (Spec Sections 1.4, 1.5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DecodeSquashToFetchReq:
+    """Decode -> Fetch internal Frontend squash signals (Spec Section 1.4)."""
+
+    dec_squash_valid: list = field(default_factory=lambda: [False] * P.MaxThreads)
+    dec_squash_next_pc: list = field(default_factory=lambda: [0] * P.MaxThreads)
+    dec_squash_seqnum: list = field(default_factory=lambda: [0] * P.MaxThreads)
+
+
+@dataclass
+class DecodeBPUCorrectionReq:
+    """Decode -> BAC internal Frontend BPU correction signals (Spec Section 1.5)."""
+
+    dec_bpu_squash: list = field(default_factory=lambda: [False] * P.MaxThreads)       # Any decode-initiated squash
+    dec_bpu_mispredict: list = field(default_factory=lambda: [False] * P.MaxThreads)   # Branch mispredict specifically
+    dec_bpu_branch_taken: list = field(default_factory=lambda: [False] * P.MaxThreads)
+    dec_bpu_done_seqnum: list = field(default_factory=lambda: [0] * P.MaxThreads)
+    dec_bpu_redirect_pc: list = field(default_factory=lambda: [0] * P.MaxThreads)
+
+
+@dataclass
+class DecodeRenamePopReq:
+    """Rename -> Decode pop request for DR buffer."""
+
+    tid: int = 0
+    count: int = 0
+
+
+@dataclass
+class DecodeRenamePopResp:
+    """Decode -> Rename pop response from DR buffer."""
+
+    insts: list = field(default_factory=list)
+    count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# RISC-V immediate extraction helpers (Spec Section 3.3 branch target adder)
+# ---------------------------------------------------------------------------
+
+
+def _sign_extend(val, width):
+    """Sign-extend val from width bits to Python int."""
+    if val & (1 << (width - 1)):
+        val -= 1 << width
+    return val
+
+
+def _extract_jal_imm(machInst):
+    """Extract JAL immediate from RISC-V 32-bit instruction encoding.
+
+    imm[20|10:1|11|19:12] = inst[31|30:21|20|19:12]
+    """
+    imm20 = (machInst >> 31) & 1
+    imm10_1 = (machInst >> 21) & 0x3FF
+    imm11 = (machInst >> 20) & 1
+    imm19_12 = (machInst >> 12) & 0xFF
+    imm = (imm20 << 20) | (imm19_12 << 12) | (imm11 << 11) | (imm10_1 << 1)
+    return _sign_extend(imm, 21)
+
+
+def _extract_branch_imm(machInst):
+    """Extract conditional branch immediate from RISC-V 32-bit encoding.
+
+    imm[12|10:5|4:1|11] = inst[31|30:25|11:8|7]
+    """
+    imm12 = (machInst >> 31) & 1
+    imm10_5 = (machInst >> 25) & 0x3F
+    imm4_1 = (machInst >> 8) & 0xF
+    imm11 = (machInst >> 7) & 1
+    imm = (imm12 << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1)
+    return _sign_extend(imm, 13)
+
+
+def _extract_c_j_imm(machInst):
+    """Extract C.J immediate from RISC-V compressed instruction encoding."""
+    imm11 = (machInst >> 12) & 1
+    imm4 = (machInst >> 11) & 1
+    imm9_8 = (machInst >> 9) & 0x3
+    imm10 = (machInst >> 8) & 1
+    imm6 = (machInst >> 7) & 1
+    imm7 = (machInst >> 6) & 1
+    imm3_1 = (machInst >> 3) & 0x7
+    imm5 = (machInst >> 2) & 1
+    imm = (
+        (imm11 << 11)
+        | (imm4 << 4)
+        | (imm9_8 << 8)
+        | (imm10 << 10)
+        | (imm6 << 6)
+        | (imm7 << 7)
+        | (imm3_1 << 1)
+        | (imm5 << 5)
+    )
+    return _sign_extend(imm, 12)
+
+
+def _extract_c_bnez_imm(machInst):
+    """Extract C.BEQZ/C.BNEZ immediate from compressed encoding."""
+    imm8 = (machInst >> 12) & 1
+    imm4_3 = (machInst >> 10) & 0x3
+    imm7_6 = (machInst >> 5) & 0x3
+    imm2_1 = (machInst >> 3) & 0x3
+    imm5 = (machInst >> 2) & 1
+    imm = (
+        (imm8 << 8)
+        | (imm7_6 << 6)
+        | (imm5 << 5)
+        | (imm4_3 << 3)
+        | (imm2_1 << 1)
+    )
+    return _sign_extend(imm, 9)
+
+
+# ---------------------------------------------------------------------------
+# DecodeCL
+# ---------------------------------------------------------------------------
 
 
 class DecodeCL(Component):
-    """Decode stage - decodes fetched instructions for rename."""
+    """Decode stage — decodes fetched instructions for rename.
 
-    def construct(s, decode_width=P.MaxWidth, max_threads=P.MaxThreads):
+    Spec reference: Decode Block Spec Sections 1-7.
 
-        def fetch_from_method(req):
-            pass
+    State invariants:
+      - _reg_* is only written by @update_ff (registered state)
+      - _next_* is written by methods (next-state wires)
+      - Squashing is a one-cycle transient: set in cycle N, cleared in N+1
+      - Preload buffer and decode-to-rename buffer use inline StorageManager
+        linked-list pattern (same as FetchCL fetchQueue)
 
-        def fetch_from_rdy():
+    Interface contract:
+      - CalleeIfcCL: fetch_from (receives FetchToDecodeReq),
+                     backward_ctrl (receives BackwardCtrlBus)
+      - CallerIfcCL: decode_to_rename (sends DecodeToRenameReq),
+                     decode_squash_to_fetch (internal Frontend squash),
+                     decode_bpu_correction (internal Frontend BPU correction)
+    """
+
+    def construct(
+        s,
+        decode_width=P.MaxWidth,
+        max_threads=P.MaxThreads,
+        preload_buf_size=16,
+        decode_rename_buf_size=16,
+    ):
+        s._decode_width = decode_width
+        s._max_threads = max_threads
+        s._preload_buf_size = preload_buf_size
+        s._decode_rename_buf_size = decode_rename_buf_size
+
+        # pyisa decoder instance (Spec Section 6)
+        s._decoder = RiscvDecoder()
+
+        # ===================================================================
+        # Per-thread registered state (Spec Section 2.3, 2.4)
+        # _reg_* is only written by @update_ff
+        # ===================================================================
+
+        s._reg_decode_status = [DecodeStatus.Idle] * max_threads
+        s._reg_stalls_rename = [False] * max_threads
+        s._reg_rr_ptr = 0
+        s._reg_wrote_to_time_buffer = False
+        s._reg_tid_sel = 0
+        s._reg_tid_sel_valid = False
+
+        # Per-thread next-state wires (written by methods, committed by @update_ff)
+        s._next_decode_status = [DecodeStatus.Idle] * max_threads
+        s._next_stalls_rename = [False] * max_threads
+        s._next_rr_ptr = 0
+        s._next_wrote_to_time_buffer = False
+        s._next_tid_sel = 0
+        s._next_tid_sel_valid = False
+
+        # ===================================================================
+        # Preload Buffer — inline StorageManager (Spec Section 2.1)
+        # Shared pool with per-thread linked lists (FetchCL fetchQueue pattern)
+        # ===================================================================
+
+        total_preload = preload_buf_size * max_threads
+        s._pb_data = [None] * (total_preload + 1)  # Index 0 = INVALID
+        s._pb_next = [0] * (total_preload + 1)
+        s._pb_valid = [False] * (total_preload + 1)
+        s._pb_head = [0] * max_threads
+        s._pb_tail = [0] * max_threads
+        s._pb_count = [0] * max_threads
+        s._pb_free_head = 1
+        s._pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
+        s._pb_free_tail = total_preload
+
+        # ===================================================================
+        # Decode-to-Rename Buffer — inline StorageManager (Spec Section 2.2)
+        # ===================================================================
+
+        total_dr = decode_rename_buf_size * max_threads
+        s._dr_data = [None] * (total_dr + 1)
+        s._dr_next = [0] * (total_dr + 1)
+        s._dr_valid = [False] * (total_dr + 1)
+        s._dr_head = [0] * max_threads
+        s._dr_tail = [0] * max_threads
+        s._dr_count = [0] * max_threads
+        s._dr_free_head = 1
+        s._dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
+        s._dr_free_tail = total_dr
+
+        # ===================================================================
+        # Pending buffer wires — written by CalleeIfcCL methods,
+        # consumed by @update_once
+        # ===================================================================
+
+        s._pending_fetch_req = None
+        s._pending_fetch_req_valid = False
+        s._pending_bc = None
+        s._pending_bc_valid = False
+
+        # ===================================================================
+        # CallerIfcCL request buffers — written by @update_once,
+        # dispatched with rdy() checks
+        # ===================================================================
+
+        s._caller_decode_to_rename_req = None
+        s._caller_decode_to_rename_valid = False
+        s._caller_decode_squash_to_fetch_req = None
+        s._caller_decode_squash_to_fetch_valid = False
+        s._caller_decode_bpu_correction_req = None
+        s._caller_decode_bpu_correction_valid = False
+
+        # ===================================================================
+        # CalleeIfcCL — incoming interfaces
+        # ===================================================================
+
+        # Fetch -> Decode (Spec Section 1.1)
+        def _fetch_from_method(req):
+            """Receive FetchToDecodeReq from Fetch. Buffer into pending wire.
+
+            Spec reference: Decode Block Spec Section 1.1.
+            """
+            if req is None:
+                return
+            s._pending_fetch_req = req
+            s._pending_fetch_req_valid = True
+
+        s.fetch_from = CalleeIfcCL(method=_fetch_from_method, rdy=lambda: True)
+
+        # Backward control bus (Spec Section 1.6)
+        def _backward_ctrl_method(req):
+            """Receive BackwardCtrlBus from backward bus. Buffer into pending wire.
+
+            Spec reference: Decode Block Spec Section 1.6.
+            """
+            if req is None:
+                return
+            s._pending_bc = req
+            s._pending_bc_valid = True
+
+        s.backward_ctrl = CalleeIfcCL(method=_backward_ctrl_method, rdy=lambda: True)
+
+        # ===================================================================
+        # CallerIfcCL — outgoing interfaces
+        # ===================================================================
+
+        # Decode -> Rename (Spec Section 1.2)
+        s.decode_to_rename = CallerIfcCL(Type=DecodeToRenameReq)
+
+        # Decode -> Fetch: internal Frontend squash (Spec Section 1.4)
+        s.decode_squash_to_fetch = CallerIfcCL(Type=DecodeSquashToFetchReq)
+
+        # Decode -> BAC: internal Frontend BPU correction (Spec Section 1.5)
+        s.decode_bpu_correction = CallerIfcCL(Type=DecodeBPUCorrectionReq)
+
+        # ===================================================================
+        # CalleeIfcCL — DR buffer pop interface for Rename
+        # ===================================================================
+
+        def _dr_pop_method(req):
+            """Rename pops instructions from the DR buffer for a specific thread."""
+            tid = req.tid
+            count = min(req.count, s._dr_count[tid])
+            insts = []
+            for _ in range(count):
+                inst = _dr_pop_head(tid)
+                if inst is not None:
+                    insts.append(inst)
+            return DecodeRenamePopResp(insts=insts, count=len(insts))
+
+        def _dr_pop_rdy():
+            return True  # Always ready to pop
+
+        s.dr_pop = CalleeIfcCL(method=_dr_pop_method, rdy=_dr_pop_rdy, Type=DecodeRenamePopResp)
+
+        # ===================================================================
+        # Preload Buffer StorageManager methods (Spec Section 2.1)
+        # Same inline linked-list pattern as FetchCL._fq_*
+        # ===================================================================
+
+        def _pb_alloc_index():
+            """Allocate a free index from the free list. Returns 0 if full."""
+            if s._pb_free_head == 0:
+                return 0
+            idx = s._pb_free_head
+            s._pb_free_head = s._pb_free_next[idx]
+            s._pb_free_next[idx] = 0
+            return idx
+
+        def _pb_free_index(idx):
+            """Return an index to the free list."""
+            if s._pb_free_tail == 0:
+                s._pb_free_head = idx
+            else:
+                s._pb_free_next[s._pb_free_tail] = idx
+            s._pb_free_tail = idx
+            s._pb_free_next[idx] = 0
+
+        def _pb_push_tail(tid, inst):
+            """Push DynInstFetchDecode at thread's tail (Spec Section 2.1)."""
+            idx = _pb_alloc_index()
+            if idx == 0:
+                return False
+            s._pb_data[idx] = inst
+            s._pb_valid[idx] = True
+            s._pb_next[idx] = 0
+            if s._pb_count[tid] > 0:
+                s._pb_next[s._pb_tail[tid]] = idx
+            else:
+                s._pb_head[tid] = idx
+            s._pb_tail[tid] = idx
+            s._pb_count[tid] += 1
             return True
 
-        s.fetch_from = CalleeIfcCL(method=fetch_from_method, rdy=fetch_from_rdy)
+        def _pb_pop_head(tid):
+            """Pop DynInstFetchDecode from thread's head (Spec Section 2.1)."""
+            if s._pb_count[tid] == 0:
+                return None
+            idx = s._pb_head[tid]
+            inst = s._pb_data[idx]
+            s._pb_data[idx] = None
+            s._pb_valid[idx] = False
+            s._pb_head[tid] = s._pb_next[idx]
+            s._pb_next[idx] = 0
+            _pb_free_index(idx)
+            s._pb_count[tid] -= 1
+            if s._pb_count[tid] == 0:
+                s._pb_tail[tid] = 0
+            return inst
 
-        def backward_ctrl_method(req):
-            pass
+        def _pb_flush_all(tid):
+            """Clear all entries for thread on squash (Spec Section 2.1)."""
+            idx = s._pb_head[tid]
+            while idx != 0:
+                next_idx = s._pb_next[idx]
+                s._pb_data[idx] = None
+                s._pb_valid[idx] = False
+                s._pb_next[idx] = 0
+                _pb_free_index(idx)
+                idx = next_idx
+            s._pb_head[tid] = 0
+            s._pb_tail[tid] = 0
+            s._pb_count[tid] = 0
 
-        def backward_ctrl_rdy():
+        def _pb_not_empty(tid):
+            return s._pb_count[tid] > 0
+
+        def _pb_not_full(tid):
+            return s._pb_count[tid] < s._preload_buf_size
+
+        def _pb_size(tid):
+            return s._pb_count[tid]
+
+        # ===================================================================
+        # Decode-to-Rename Buffer StorageManager methods (Spec Section 2.2)
+        # ===================================================================
+
+        def _dr_alloc_index():
+            """Allocate a free index from the free list. Returns 0 if full."""
+            if s._dr_free_head == 0:
+                return 0
+            idx = s._dr_free_head
+            s._dr_free_head = s._dr_free_next[idx]
+            s._dr_free_next[idx] = 0
+            return idx
+
+        def _dr_free_index(idx):
+            """Return an index to the free list."""
+            if s._dr_free_tail == 0:
+                s._dr_free_head = idx
+            else:
+                s._dr_free_next[s._dr_free_tail] = idx
+            s._dr_free_tail = idx
+            s._dr_free_next[idx] = 0
+
+        def _dr_push_tail(tid, inst):
+            """Push DynInstDecodeRename at thread's tail (Spec Section 2.2)."""
+            idx = _dr_alloc_index()
+            if idx == 0:
+                return False
+            s._dr_data[idx] = inst
+            s._dr_valid[idx] = True
+            s._dr_next[idx] = 0
+            if s._dr_count[tid] > 0:
+                s._dr_next[s._dr_tail[tid]] = idx
+            else:
+                s._dr_head[tid] = idx
+            s._dr_tail[tid] = idx
+            s._dr_count[tid] += 1
             return True
 
-        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
+        def _dr_pop_head(tid):
+            """Pop DynInstDecodeRename from thread's head (Spec Section 2.2)."""
+            if s._dr_count[tid] == 0:
+                return None
+            idx = s._dr_head[tid]
+            inst = s._dr_data[idx]
+            s._dr_data[idx] = None
+            s._dr_valid[idx] = False
+            s._dr_head[tid] = s._dr_next[idx]
+            s._dr_next[idx] = 0
+            _dr_free_index(idx)
+            s._dr_count[tid] -= 1
+            if s._dr_count[tid] == 0:
+                s._dr_tail[tid] = 0
+            return inst
 
-        s.decode_to_rename = CallerIfcCL(Type=None)
+        def _dr_flush_all(tid):
+            """Clear all entries for thread on squash (Spec Section 2.2)."""
+            idx = s._dr_head[tid]
+            while idx != 0:
+                next_idx = s._dr_next[idx]
+                s._dr_data[idx] = None
+                s._dr_valid[idx] = False
+                s._dr_next[idx] = 0
+                _dr_free_index(idx)
+                idx = next_idx
+            s._dr_head[tid] = 0
+            s._dr_tail[tid] = 0
+            s._dr_count[tid] = 0
+
+        def _dr_not_empty(tid):
+            return s._dr_count[tid] > 0
+
+        def _dr_not_full(tid):
+            return s._dr_count[tid] < s._decode_rename_buf_size
+
+        def _dr_get_count(tid):
+            return s._dr_count[tid]
+
+        # ===================================================================
+        # Helper: convert DynInstFetchDecode → DynInstDecodeRename
+        # (Spec Section 1.3: forward (F) fields, populate (D) fields)
+        # ===================================================================
+
+        def _convert_to_decode_rename(inst):
+            """Convert DynInstFetchDecode to DynInstDecodeRename.
+
+            Spec reference: Decode Block Spec Section 1.3.
+            Copies all fields, changing prefix fd_inst_* → dr_inst_*.
+            """
+            return DynInstDecodeRename(
+                dr_inst_seqnum=inst.fd_inst_seqnum,
+                dr_inst_tid=inst.fd_inst_tid,
+                dr_inst_pc=inst.fd_inst_pc,
+                dr_inst_pred_pc=inst.fd_inst_pred_pc,
+                dr_inst_is_macroop=inst.fd_inst_is_macroop,
+                dr_inst_static_opcode=inst.fd_inst_static_opcode,
+                dr_inst_op_class=inst.fd_inst_op_class,
+                dr_inst_num_srcs=inst.fd_inst_num_srcs,
+                dr_inst_num_dests=inst.fd_inst_num_dests,
+                dr_inst_flat_dest_reg=list(inst.fd_inst_flat_dest_reg),
+                dr_inst_is_nop=inst.fd_inst_is_nop,
+                dr_inst_can_issue=inst.fd_inst_can_issue,
+                dr_inst_pred_taken=inst.fd_inst_pred_taken,
+                dr_inst_is_branch=inst.fd_inst_is_branch,
+                dr_inst_is_call=inst.fd_inst_is_call,
+                dr_inst_is_return=inst.fd_inst_is_return,
+                dr_inst_is_uncond=inst.fd_inst_is_uncond,
+                dr_inst_branch_type=inst.fd_inst_branch_type,
+                dr_inst_fault=inst.fd_inst_fault,
+                dr_inst_fetch_tick=inst.fd_inst_fetch_tick,
+                dr_inst_size=inst.fd_inst_size,
+            )
+
+        # ===================================================================
+        # Helper: populate (D) fields using pyisa decoder
+        # (Spec Section 3.2, Section 6)
+        # ===================================================================
+
+        def _populate_d_fields(inst, machInst):
+            """Populate (D) fields of DynInstFetchDecode from machInst.
+
+            Spec reference: Decode Block Spec Section 3.2, Section 6.
+            Uses pyisa decoder for per-field decode.
+            fd_inst_static_opcode carries the raw machine instruction
+            encoding from Fetch; Decode preserves it and stores the
+            opClass separately in fd_inst_op_class.
+            """
+            if machInst == 0:
+                # No valid encoding — leave (D) fields at defaults
+                return None
+
+            # Full decode via pyisa for instruction flags and branch target
+            decoded = s._decoder.decode_inst(machInst)
+
+            # --- opClass (Spec Section 1.3 dr_inst_op_class) ---
+            op_class_str = decoded.opClass
+            op_class_int = _OPCLASS_MAP.get(op_class_str, 0)
+
+            # --- static_opcode: store decoded opcode integer ---
+            inst.fd_inst_static_opcode = machInst
+            inst.fd_inst_op_class = op_class_int
+
+            # --- Register counts (Spec Section 1.3) ---
+            inst.fd_inst_num_srcs = decoded.numSrcRegs
+            inst.fd_inst_num_dests = decoded.numDestRegs
+
+            # --- Destination register indices (Spec Section 1.3) ---
+            dest_regs = []
+            for j in range(decoded.numDestRegs):
+                try:
+                    reg_idx = decoded.get_dest_reg_idx(j)
+                    # Determine register class from instruction type
+                    if decoded.IsFloating:
+                        reg_class = 1  # REG_CLASS_FLOAT
+                    elif decoded.IsVector:
+                        reg_class = 2  # REG_CLASS_VEC
+                    else:
+                        reg_class = 0  # REG_CLASS_INT
+                    dest_regs.append(RegId(reg_class=reg_class, index=reg_idx))
+                except (IndexError, Exception):
+                    dest_regs.append(RegId())
+            # Pad to MaxDestRegs
+            while len(dest_regs) < P.MaxDestRegs:
+                dest_regs.append(RegId())
+            inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
+
+            # --- isNop (Spec Section 1.3) ---
+            inst.fd_inst_is_nop = op_class_str == "No_OpClass"
+
+            # --- canIssue (Spec Section 1.3) ---
+            inst.fd_inst_can_issue = (decoded.numSrcRegs == 0)
+
+            # --- Branch flags (Spec Section 1.3) ---
+            inst.fd_inst_is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
+            inst.fd_inst_is_call = decoded.IsCall
+            inst.fd_inst_is_return = decoded.IsReturn
+            inst.fd_inst_is_uncond = decoded.IsUncondControl
+
+            # --- Branch type (Spec Section 1.3, matches BACCL BranchType) ---
+            if decoded.IsReturn:
+                inst.fd_inst_branch_type = BranchType.Return
+            elif decoded.IsCall and decoded.IsDirectControl:
+                inst.fd_inst_branch_type = BranchType.CallDirect
+            elif decoded.IsCall and decoded.IsIndirectControl:
+                inst.fd_inst_branch_type = BranchType.CallIndirect
+            elif decoded.IsCondControl and decoded.IsDirectControl:
+                inst.fd_inst_branch_type = BranchType.DirectCond
+            elif decoded.IsUncondControl and decoded.IsDirectControl:
+                inst.fd_inst_branch_type = BranchType.DirectUncond
+            elif decoded.IsCondControl and decoded.IsIndirectControl:
+                inst.fd_inst_branch_type = BranchType.IndirectCond
+            elif decoded.IsUncondControl and decoded.IsIndirectControl:
+                inst.fd_inst_branch_type = BranchType.IndirectUncond
+            else:
+                inst.fd_inst_branch_type = BranchType.NoBranch
+
+            return decoded
+
+        # ===================================================================
+        # Helper: compute branch target for early mispredict
+        # (Spec Section 3.3 branch target adder)
+        # ===================================================================
+
+        def _compute_branch_target(inst, decoded, machInst):
+            """Compute actual branch target for direct PC-relative branches.
+
+            Spec reference: Decode Block Spec Section 3.3.
+            Uses pyisa branch_target(pc) when available, otherwise
+            extracts immediate from RISC-V instruction encoding.
+            Returns None for indirect branches (cannot resolve at decode).
+            """
+            if decoded.IsIndirectControl:
+                # JALR / indirect — cannot resolve without reading register file
+                return None
+
+            pc = inst.fd_inst_pc
+
+            # Try pyisa branch_target method first
+            if hasattr(decoded, "branch_target"):
+                try:
+                    target = decoded.branch_target(pc)
+                    if target is not None:
+                        return target & ((1 << 64) - 1)
+                except Exception:
+                    pass
+
+            # Fallback: manual RISC-V immediate extraction
+            is_compressed = (machInst & 0x3) != 0x3
+            if is_compressed:
+                # 16-bit compressed instruction
+                if decoded.IsUncondControl:
+                    # C.J
+                    imm = _extract_c_j_imm(machInst)
+                elif decoded.IsCondControl:
+                    # C.BEQZ / C.BNEZ
+                    imm = _extract_c_bnez_imm(machInst)
+                else:
+                    return None
+            else:
+                # 32-bit instruction
+                if decoded.IsUncondControl:
+                    # JAL
+                    imm = _extract_jal_imm(machInst)
+                elif decoded.IsCondControl:
+                    # Conditional branch (BEQ, BNE, etc.)
+                    imm = _extract_branch_imm(machInst)
+                else:
+                    return None
+
+            return (pc + imm) & ((1 << 64) - 1)
+
+        # ===================================================================
+        # Helper: check early mispredict (Spec Section 3.3)
+        # ===================================================================
+
+        def _check_early_mispredict(inst, decoded, machInst, tid,
+                                     squash_valid, squash_next_pc,
+                                     squash_seqnum, bpu_squash,
+                                     bpu_mispredict, bpu_branch_taken,
+                                     bpu_done_seqnum, bpu_redirect_pc):
+            """Check for early mispredict detection.
+
+            Spec reference: Decode Block Spec Section 3.3.
+            Returns True if mispredict detected (breaks decode loop).
+
+            Case 1: Control miss — predicted taken but not a control inst.
+                    Sets dec_bpu_squash but NOT dec_bpu_mispredict.
+            Case 2: Direct branch mispredict — actual_target != pred_pc.
+                    Sets both dec_bpu_squash AND dec_bpu_mispredict.
+            """
+            is_control = decoded.IsCondControl or decoded.IsUncondControl or decoded.IsBranch
+
+            # Case 1: Control miss (Spec Section 3.3 Case 1)
+            # NOT a branch mispredict — only set dec_bpu_squash
+            if inst.fd_inst_pred_taken and not is_control:
+                corrected_pc = (inst.fd_inst_pc + inst.fd_inst_size) & ((1 << 64) - 1)
+                _initiate_decode_squash(
+                    inst, tid, corrected_pc,
+                    squash_valid, squash_next_pc, squash_seqnum,
+                    bpu_squash, bpu_mispredict, bpu_branch_taken,
+                    bpu_done_seqnum, bpu_redirect_pc,
+                    is_branch_mispredict=False,
+                )
+                return True
+
+            # Case 2: Direct branch mispredict (Spec Section 3.3 Case 2)
+            # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_mispredict
+            if decoded.IsDirectControl and (decoded.IsUncondControl or inst.fd_inst_pred_taken):
+                actual_target = _compute_branch_target(inst, decoded, machInst)
+                if actual_target is not None and actual_target != (inst.fd_inst_pred_pc & ((1 << 64) - 1)):
+                    _initiate_decode_squash(
+                        inst, tid, actual_target,
+                        squash_valid, squash_next_pc, squash_seqnum,
+                        bpu_squash, bpu_mispredict, bpu_branch_taken,
+                        bpu_done_seqnum, bpu_redirect_pc,
+                        is_branch_mispredict=True,
+                    )
+                    return True
+
+            return False
+
+        # ===================================================================
+        # Helper: initiate decode squash (Spec Section 3.3)
+        # ===================================================================
+
+        def _initiate_decode_squash(inst, tid, corrected_pc,
+                                     squash_valid, squash_next_pc,
+                                     squash_seqnum, bpu_squash,
+                                     bpu_mispredict, bpu_branch_taken,
+                                     bpu_done_seqnum, bpu_redirect_pc,
+                                     is_branch_mispredict):
+            """Initiate decode squash on early mispredict.
+
+            Spec reference: Decode Block Spec Section 3.3
+            initiateDecodeSquash().
+            Drives internal Frontend squash + BPU correction signals,
+            flushes buffers, sets Squashing state.
+
+            is_branch_mispredict: True for branch mispredict (Case 2),
+                False for control miss (Case 1).  dec_bpu_squash is set
+                for any decode-initiated squash; dec_bpu_mispredict is
+                set only for actual branch mispredicts.
+            """
+            # Signal Fetch — internal Frontend (Spec Section 1.4)
+            squash_valid[tid] = True
+            squash_next_pc[tid] = corrected_pc
+            squash_seqnum[tid] = inst.fd_inst_seqnum
+
+            # Signal BAC for BPU correction — internal Frontend (Spec Section 1.5)
+            # dec_bpu_squash: any decode-initiated squash (including control miss)
+            bpu_squash[tid] = True
+            # dec_bpu_mispredict: only for actual branch mispredicts
+            if is_branch_mispredict:
+                bpu_mispredict[tid] = True
+            bpu_branch_taken[tid] = inst.fd_inst_pred_taken
+            bpu_done_seqnum[tid] = inst.fd_inst_seqnum
+            bpu_redirect_pc[tid] = corrected_pc
+
+            # Thread state (Spec Section 6.3)
+            s._next_decode_status[tid] = DecodeStatus.Squashing
+
+            # Flush preload buffer for this thread (Spec Section 3.3)
+            _pb_flush_all(tid)
+
+            # Flush decode-to-rename buffer for this thread (Spec Section 3.3)
+            _dr_flush_all(tid)
+
+            # Activity
+            s._next_wrote_to_time_buffer = True
+
+        # ===================================================================
+        # @update_once — per-cycle dispatch logic (Spec Section 4.1)
+        # ===================================================================
+
+        @update_once
+        def up_dispatch():
+            """Per-cycle Decode dispatch.
+
+            Spec reference: Decode Block Spec Section 4.1 Per-Cycle Phase
+            Ordering.
+
+            Phase 1: Reset activity flag
+            Phase 2: Fetch pull — buffer incoming instructions into preload
+            Phase 3: Thread selection + decode (selectThread + decodeInsts)
+            Phase 4: Status update
+            Phase 5: Activity check + CallerIfcCL dispatch
+            """
+            # -----------------------------------------------------------------
+            # Phase 1: Reset activity flag (Spec Section 4.1 Phase 1)
+            # -----------------------------------------------------------------
+            s._next_wrote_to_time_buffer = False
+            s._next_rr_ptr = s._reg_rr_ptr
+            for tid in range(s._max_threads):
+                s._next_decode_status[tid] = s._reg_decode_status[tid]
+                s._next_stalls_rename[tid] = s._reg_stalls_rename[tid]
+
+            # Reset CallerIfcCL buffers for this cycle
+            s._caller_decode_to_rename_valid = False
+            s._caller_decode_to_rename_req = None
+            s._caller_decode_squash_to_fetch_valid = False
+            s._caller_decode_squash_to_fetch_req = None
+            s._caller_decode_bpu_correction_valid = False
+            s._caller_decode_bpu_correction_req = None
+
+            # Per-thread internal Frontend squash signals (Spec Sections 1.4, 1.5)
+            _dec_squash_valid = [False] * s._max_threads
+            _dec_squash_next_pc = [0] * s._max_threads
+            _dec_squash_seqnum = [0] * s._max_threads
+            _dec_bpu_squash = [False] * s._max_threads
+            _dec_bpu_mispredict = [False] * s._max_threads
+            _dec_bpu_branch_taken = [False] * s._max_threads
+            _dec_bpu_done_seqnum = [0] * s._max_threads
+            _dec_bpu_redirect_pc = [0] * s._max_threads
+
+            # Track which threads have a commit squash this cycle
+            # (used to suppress BPU correction when commit squash takes priority)
+            _commit_squash_tid = [False] * s._max_threads
+
+            # -----------------------------------------------------------------
+            # Process backward ctrl (Spec Section 1.6, 3.4)
+            # Must be processed before thread selection so that stall state
+            # and commit squash are visible in the same cycle.
+            # -----------------------------------------------------------------
+            bc = s._pending_bc if s._pending_bc_valid else None
+            # Clear pending wires after consumption (BACCL pattern)
+            s._pending_bc = None
+            s._pending_bc_valid = False
+            if bc is not None:
+                for tid in range(s._max_threads):
+                    # Update stall state from backward bus (Spec Section 3.1)
+                    if bc.bc_rename_block[tid]:
+                        s._next_stalls_rename[tid] = True
+                    if bc.bc_rename_unblock[tid]:
+                        s._next_stalls_rename[tid] = False
+
+                    # Squash-from-Commit (Spec Section 3.4)
+                    # bc_fetch_squash is the commit squash signal
+                    # (BackwardCtrlBus.bc_fetch_squash maps to bc_commit_squash
+                    #  in the spec — see BackwardCtrlBus field naming)
+                    if bc.bc_fetch_squash[tid]:
+                        s._next_decode_status[tid] = DecodeStatus.Squashing
+                        _pb_flush_all(tid)
+                        _dr_flush_all(tid)
+                        s._next_wrote_to_time_buffer = True
+                        _commit_squash_tid[tid] = True
+
+            # -----------------------------------------------------------------
+            # Phase 2: Fetch pull — buffer incoming instructions into preload
+            # (Spec Section 4.1 Phase 2)
+            # Instructions from Fetch are pushed into the preload buffer.
+            # The preload buffer decouples Fetch's drain order from Decode's
+            # thread selection.
+            # -----------------------------------------------------------------
+            fetch_req = s._pending_fetch_req if s._pending_fetch_req_valid else None
+            # Clear pending wires after consumption (BACCL pattern:
+            # @update_once consumes and clears; @update_ff does not clear)
+            s._pending_fetch_req = None
+            s._pending_fetch_req_valid = False
+            if fetch_req is not None:
+                for i in range(min(fetch_req.fd_size, len(fetch_req.fd_insts))):
+                    if fetch_req.fd_valid[i]:
+                        inst = fetch_req.fd_insts[i]
+                        tid = inst.fd_inst_tid
+                        if tid < s._max_threads:
+                            _pb_push_tail(tid, inst)
+
+            # -----------------------------------------------------------------
+            # Transition Squashing → Running (Spec Section 6.3)
+            # Squashing is a one-cycle transient.  Must gate on _reg_*
+            # (committed state) to guarantee the Squashing transient persists
+            # through at least one @update_ff commit before transitioning.
+            # -----------------------------------------------------------------
+            for tid in range(s._max_threads):
+                if s._reg_decode_status[tid] == DecodeStatus.Squashing:
+                    s._next_decode_status[tid] = DecodeStatus.Running
+
+            # -----------------------------------------------------------------
+            # Phase 3: Thread selection + decode (Spec Section 3.1, 3.2)
+            # -----------------------------------------------------------------
+
+            # Build per-thread "has data from Fetch" flag from the
+            # FetchToDecodeReq.  fq_not_empty[tid] indicates Fetch has
+            # instructions for this thread that will arrive in a future
+            # cycle (or are arriving this cycle via the preload buffer).
+            fq_not_empty = [False] * s._max_threads
+            if fetch_req is not None:
+                # fq_not_empty from FetchToDecodeReq may have fewer entries
+                # than max_threads (it defaults to P.MaxThreads). Pad safely.
+                for i in range(min(len(fetch_req.fq_not_empty), s._max_threads)):
+                    fq_not_empty[i] = fetch_req.fq_not_empty[i]
+
+            # --- selectThread (Spec Section 3.1) ---
+            # Round-robin with decode-to-rename buffer balance check.
+            # Decode processes exactly one thread per cycle.
+            # Thread is eligible if:
+            #   - fq_not_empty[tid] OR _pb_not_empty(tid) (has data)
+            #   - NOT _next_stalls_rename[tid] (rename not stalled)
+            #   - _dr_not_full(tid) (DR buffer has room)
+            #   - _next_decode_status[tid] != DecodeStatus.Squashing
+            selected_tid = -1
+            start = s._next_rr_ptr
+
+            # Reset pull model signals (will be set if a thread is selected)
+            s._next_tid_sel = 0
+            s._next_tid_sel_valid = False
+
+            for i in range(s._max_threads):
+                tid = (start + i) % s._max_threads
+                # Thread eligible: has data (from Fetch or preload buffer),
+                # rename not stalled, decode-to-rename not full, not Squashing
+                if (
+                    (fq_not_empty[tid] or _pb_not_empty(tid))
+                    and not s._next_stalls_rename[tid]
+                    and _dr_not_full(tid)
+                    and s._next_decode_status[tid] != DecodeStatus.Squashing
+                ):
+                    selected_tid = tid
+                    s._next_rr_ptr = (tid + 1) % s._max_threads
+                    s._next_tid_sel = tid
+                    s._next_tid_sel_valid = True
+                    break
+
+            # --- decodeInsts (Spec Section 3.2) ---
+            if selected_tid >= 0:
+                count = 0
+                decoded_insts = []
+                decoded_valid = [False] * s._decode_width
+
+                while count < s._decode_width and _pb_not_empty(selected_tid):
+                    inst = _pb_pop_head(selected_tid)
+                    if inst is None:
+                        break
+
+                    # Skip squashed instructions (Spec Section 3.2)
+                    if inst.fd_inst_squashed:
+                        continue
+
+                    # Save raw machInst for branch target computation.
+                    # fd_inst_static_opcode carries the raw machine instruction
+                    # encoding from Fetch; _populate_d_fields preserves it
+                    # and stores the opClass separately in fd_inst_op_class.
+                    machInst = inst.fd_inst_static_opcode
+
+                    # Populate (D) fields using pyisa decoder (Spec Section 3.2)
+                    decoded = _populate_d_fields(inst, machInst)
+
+                    # Early mispredict check (Spec Section 3.3)
+                    if decoded is not None:
+                        mispredict = _check_early_mispredict(
+                            inst, decoded, machInst, selected_tid,
+                            _dec_squash_valid, _dec_squash_next_pc,
+                            _dec_squash_seqnum, _dec_bpu_squash,
+                            _dec_bpu_mispredict, _dec_bpu_branch_taken,
+                            _dec_bpu_done_seqnum, _dec_bpu_redirect_pc,
+                        )
+                        if mispredict:
+                            # On mispredict, break out of instruction loop
+                            # (Spec Section 3.3: single mispredict per cycle
+                            # per thread — only the first is detected)
+                            break
+
+                    # Convert to DynInstDecodeRename and push to
+                    # decode-to-rename buffer (Spec Section 3.2)
+                    dr_inst = _convert_to_decode_rename(inst)
+                    if _dr_push_tail(selected_tid, dr_inst):
+                        decoded_insts.append(dr_inst)
+                        decoded_valid[count] = True
+                        count += 1
+                        s._next_wrote_to_time_buffer = True
+                    else:
+                        # decode-to-rename buffer full — stop decoding
+                        # Push inst back to preload buffer head
+                        _pb_push_tail(selected_tid, inst)
+                        break
+
+                # Buffer decode_to_rename request (Spec Section 1.2)
+                if count > 0:
+                    # Pad valid flags to decode_width
+                    padded_valid = decoded_valid[:s._decode_width]
+                    s._caller_decode_to_rename_req = DecodeToRenameReq(
+                        dr_valid=padded_valid,
+                        dr_insts=decoded_insts,
+                        dr_size=count,
+                    )
+                    s._caller_decode_to_rename_valid = True
+
+            # -----------------------------------------------------------------
+            # Drive internal Frontend squash signals (Spec Sections 1.4, 1.5)
+            # Buffer for CallerIfcCL dispatch below.
+            #
+            # Commit squash priority: when commit squash and decode mispredict
+            # coincide in the same cycle, suppress the BPU correction signals
+            # since the commit squash takes priority and BPU correction from
+            # a wrong-path mispredict is invalid.
+            # -----------------------------------------------------------------
+            for tid in range(s._max_threads):
+                if _commit_squash_tid[tid]:
+                    _dec_bpu_squash[tid] = False
+                    _dec_bpu_mispredict[tid] = False
+                    _dec_bpu_branch_taken[tid] = False
+                    _dec_bpu_done_seqnum[tid] = 0
+                    _dec_bpu_redirect_pc[tid] = 0
+
+            any_squash = any(_dec_squash_valid)
+            any_bpu = any(_dec_bpu_squash)
+
+            if any_squash:
+                s._caller_decode_squash_to_fetch_req = DecodeSquashToFetchReq(
+                    dec_squash_valid=list(_dec_squash_valid),
+                    dec_squash_next_pc=list(_dec_squash_next_pc),
+                    dec_squash_seqnum=list(_dec_squash_seqnum),
+                )
+                s._caller_decode_squash_to_fetch_valid = True
+
+            if any_bpu:
+                s._caller_decode_bpu_correction_req = DecodeBPUCorrectionReq(
+                    dec_bpu_squash=list(_dec_bpu_squash),
+                    dec_bpu_mispredict=list(_dec_bpu_mispredict),
+                    dec_bpu_branch_taken=list(_dec_bpu_branch_taken),
+                    dec_bpu_done_seqnum=list(_dec_bpu_done_seqnum),
+                    dec_bpu_redirect_pc=list(_dec_bpu_redirect_pc),
+                )
+                s._caller_decode_bpu_correction_valid = True
+
+            # -----------------------------------------------------------------
+            # Phase 4: Status update (Spec Section 4.1 Phase 4)
+            # Update per-thread status based on activity.
+            # Running/Idle distinction is for statistics only (Spec Section 6.2).
+            # -----------------------------------------------------------------
+            for tid in range(s._max_threads):
+                if s._next_decode_status[tid] == DecodeStatus.Running:
+                    if not _pb_not_empty(tid):
+                        s._next_decode_status[tid] = DecodeStatus.Idle
+
+            # -----------------------------------------------------------------
+            # Phase 5: Activity check + CallerIfcCL dispatch
+            # (Spec Section 4.1 Phase 5)
+            # Dispatch buffered CallerIfcCL requests with rdy() checks.
+            # When interface is not connected (standalone testing),
+            # rdy() defaults to True so requests are consumed.
+            # -----------------------------------------------------------------
+
+            # Decode -> Rename (Spec Section 1.2)
+            if s._caller_decode_to_rename_valid:
+                _rdy = s.decode_to_rename.rdy.method is not None and s.decode_to_rename.rdy()
+                if s.decode_to_rename.rdy.method is None or _rdy:
+                    if s.decode_to_rename.rdy.method is not None:
+                        s.decode_to_rename(s._caller_decode_to_rename_req)
+                    s._caller_decode_to_rename_valid = False
+
+            # Decode -> Fetch: internal Frontend squash (Spec Section 1.4)
+            if s._caller_decode_squash_to_fetch_valid:
+                _rdy = s.decode_squash_to_fetch.rdy.method is not None and s.decode_squash_to_fetch.rdy()
+                if s.decode_squash_to_fetch.rdy.method is None or _rdy:
+                    if s.decode_squash_to_fetch.rdy.method is not None:
+                        s.decode_squash_to_fetch(
+                            s._caller_decode_squash_to_fetch_req
+                        )
+                    s._caller_decode_squash_to_fetch_valid = False
+
+            # Decode -> BAC: internal Frontend BPU correction (Spec Section 1.5)
+            if s._caller_decode_bpu_correction_valid:
+                _rdy = s.decode_bpu_correction.rdy.method is not None and s.decode_bpu_correction.rdy()
+                if s.decode_bpu_correction.rdy.method is None or _rdy:
+                    if s.decode_bpu_correction.rdy.method is not None:
+                        s.decode_bpu_correction(s._caller_decode_bpu_correction_req)
+                    s._caller_decode_bpu_correction_valid = False
+
+        # ===================================================================
+        # @update_ff — sequential state updates (Spec Section 4.1)
+        # ===================================================================
 
         @update_ff
         def up_decode():
             if s.reset:
-                pass
+                # Reset all per-thread state (Spec Section 6)
+                for tid in range(s._max_threads):
+                    s._reg_decode_status[tid] = DecodeStatus.Idle
+                    s._reg_stalls_rename[tid] = False
+                    s._next_decode_status[tid] = DecodeStatus.Idle
+                    s._next_stalls_rename[tid] = False
+
+                s._reg_rr_ptr = 0
+                s._reg_wrote_to_time_buffer = False
+                s._next_rr_ptr = 0
+                s._next_wrote_to_time_buffer = False
+                s._reg_tid_sel = 0
+                s._reg_tid_sel_valid = False
+                s._next_tid_sel = 0
+                s._next_tid_sel_valid = False
+
+                # Reset preload buffer (Spec Section 2.1)
+                total_preload = s._preload_buf_size * s._max_threads
+                s._pb_data = [None] * (total_preload + 1)
+                s._pb_next = [0] * (total_preload + 1)
+                s._pb_valid = [False] * (total_preload + 1)
+                s._pb_head = [0] * s._max_threads
+                s._pb_tail = [0] * s._max_threads
+                s._pb_count = [0] * s._max_threads
+                s._pb_free_head = 1
+                s._pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
+                s._pb_free_tail = total_preload
+
+                # Reset decode-to-rename buffer (Spec Section 2.2)
+                total_dr = s._decode_rename_buf_size * s._max_threads
+                s._dr_data = [None] * (total_dr + 1)
+                s._dr_next = [0] * (total_dr + 1)
+                s._dr_valid = [False] * (total_dr + 1)
+                s._dr_head = [0] * s._max_threads
+                s._dr_tail = [0] * s._max_threads
+                s._dr_count = [0] * s._max_threads
+                s._dr_free_head = 1
+                s._dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
+                s._dr_free_tail = total_dr
+
+                # Reset pending wires
+                s._pending_fetch_req_valid = False
+                s._pending_fetch_req = None
+                s._pending_bc_valid = False
+                s._pending_bc = None
+
+                # Reset CallerIfcCL buffers
+                s._caller_decode_to_rename_valid = False
+                s._caller_decode_to_rename_req = None
+                s._caller_decode_squash_to_fetch_valid = False
+                s._caller_decode_squash_to_fetch_req = None
+                s._caller_decode_bpu_correction_valid = False
+                s._caller_decode_bpu_correction_req = None
             else:
-                pass
+                # Commit: copy _next_* to _reg_*
+                for tid in range(s._max_threads):
+                    s._reg_decode_status[tid] = s._next_decode_status[tid]
+                    s._reg_stalls_rename[tid] = s._next_stalls_rename[tid]
+                s._reg_rr_ptr = s._next_rr_ptr
+                s._reg_wrote_to_time_buffer = s._next_wrote_to_time_buffer
+                s._reg_tid_sel = s._next_tid_sel
+                s._reg_tid_sel_valid = s._next_tid_sel_valid
+
+        # Expose update blocks
+        s.up_dispatch = up_dispatch
+        s.up_decode = up_decode
+
+        # ===================================================================
+        # Public accessors (for external wiring / testing)
+        # ===================================================================
+
+        def get_status(tid):
+            """Get per-thread decode status (reads next-state for same-cycle
+            visibility)."""
+            return s._next_decode_status[tid]
+
+        s.get_status = get_status
+
+        def get_preload_count(tid):
+            """Get preload buffer occupancy for thread."""
+            return s._pb_count[tid]
+
+        s.get_preload_count = get_preload_count
+
+        def get_dr_count(tid):
+            """Get decode-to-rename buffer occupancy for thread."""
+            return s._dr_count[tid]
+
+        s.get_dr_count = get_dr_count
+
+        # --- DR buffer status accessors ---
+
+        def get_dr_tid_count(tid):
+            """Per-thread count in DR buffer."""
+            return s._dr_count[tid]
+
+        s.get_dr_tid_count = get_dr_tid_count
+
+        def get_dr_tid_not_empty(tid):
+            """Per-thread has entries in DR buffer."""
+            return s._dr_count[tid] > 0
+
+        s.get_dr_tid_not_empty = get_dr_tid_not_empty
+
+        def get_dr_tid_not_full(tid):
+            """Per-thread has room in DR buffer."""
+            return s._dr_count[tid] < s._decode_rename_buf_size
+
+        s.get_dr_tid_not_full = get_dr_tid_not_full
+
+        # --- Preload buffer status accessors ---
+
+        def get_preload_not_full(tid):
+            """Preload buffer has room for thread."""
+            return s._pb_count[tid] < s._preload_buf_size
+
+        s.get_preload_not_full = get_preload_not_full
+
+        def get_preload_not_empty(tid):
+            """Preload buffer has entries for thread."""
+            return s._pb_count[tid] > 0
+
+        s.get_preload_not_empty = get_preload_not_empty
+
+        # Expose _pb_push_tail for testing (direct preload buffer push)
+        s._pb_push_tail = _pb_push_tail
+
+        # --- Pull model accessors ---
+
+        def get_tid_sel():
+            """Get the selected thread ID for this cycle (same-cycle visibility)."""
+            return s._next_tid_sel
+
+        s.get_tid_sel = get_tid_sel
+
+        def get_tid_sel_valid():
+            """Whether Decode is pulling this cycle (same-cycle visibility)."""
+            return s._next_tid_sel_valid
+
+        s.get_tid_sel_valid = get_tid_sel_valid
+
+        def is_active():
+            """Check if Decode stage is active (any thread Running/Squashing)."""
+            for tid in range(s._max_threads):
+                if s._next_decode_status[tid] in (
+                    DecodeStatus.Running,
+                    DecodeStatus.Squashing,
+                ):
+                    return True
+            return False
+
+        s.is_active = is_active
+
+        def wrote_to_time_buffer():
+            """Check activity flag (Spec Section 2.4)."""
+            return s._next_wrote_to_time_buffer
+
+        s.wrote_to_time_buffer = wrote_to_time_buffer
+
+        def reset_stage():
+            """Full reset of Decode stage (Spec Section 6)."""
+            for tid in range(s._max_threads):
+                s._next_decode_status[tid] = DecodeStatus.Idle
+                s._next_stalls_rename[tid] = False
+                s._reg_decode_status[tid] = DecodeStatus.Idle
+                s._reg_stalls_rename[tid] = False
+            s._next_rr_ptr = 0
+            s._reg_rr_ptr = 0
+            s._next_wrote_to_time_buffer = False
+            s._reg_wrote_to_time_buffer = False
+            s._next_tid_sel = 0
+            s._reg_tid_sel = 0
+            s._next_tid_sel_valid = False
+            s._reg_tid_sel_valid = False
+
+            # Reset preload buffer
+            total_preload = s._preload_buf_size * s._max_threads
+            s._pb_data = [None] * (total_preload + 1)
+            s._pb_next = [0] * (total_preload + 1)
+            s._pb_valid = [False] * (total_preload + 1)
+            s._pb_head = [0] * s._max_threads
+            s._pb_tail = [0] * s._max_threads
+            s._pb_count = [0] * s._max_threads
+            s._pb_free_head = 1
+            s._pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
+            s._pb_free_tail = total_preload
+
+            # Reset decode-to-rename buffer
+            total_dr = s._decode_rename_buf_size * s._max_threads
+            s._dr_data = [None] * (total_dr + 1)
+            s._dr_next = [0] * (total_dr + 1)
+            s._dr_valid = [False] * (total_dr + 1)
+            s._dr_head = [0] * s._max_threads
+            s._dr_tail = [0] * s._max_threads
+            s._dr_count = [0] * s._max_threads
+            s._dr_free_head = 1
+            s._dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
+            s._dr_free_tail = total_dr
+
+            # Reset pending wires
+            s._pending_fetch_req_valid = False
+            s._pending_fetch_req = None
+            s._pending_bc_valid = False
+            s._pending_bc = None
+
+            # Reset CallerIfcCL buffers
+            s._caller_decode_to_rename_valid = False
+            s._caller_decode_to_rename_req = None
+            s._caller_decode_squash_to_fetch_valid = False
+            s._caller_decode_squash_to_fetch_req = None
+            s._caller_decode_bpu_correction_valid = False
+            s._caller_decode_bpu_correction_req = None
+
+        s.reset_stage = reset_stage

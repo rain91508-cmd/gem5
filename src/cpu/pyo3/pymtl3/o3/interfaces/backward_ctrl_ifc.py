@@ -13,6 +13,7 @@ from .types import (
     FaultInfo,
     PhysRegId,
     RegId,
+    _u8,
     _u48,
     _u64,
 )
@@ -130,7 +131,7 @@ class BackwardCtrlBus:
     bc_squash_inst: List[BcSquashInst] = field(
         default_factory=lambda: [BcSquashInst() for _ in range(P.MaxThreads)]
     )
-    bc_done_seqnum: List[int] = field(
+    bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
     bc_branch_taken: List[bool] = field(
@@ -159,7 +160,7 @@ class BackwardCtrlBus:
     bc_decode_branch_taken_to_fetch: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
-    bc_decode_done_seqnum_to_fetch: List[int] = field(
+    bc_decode_bb_idx_to_fetch: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
     bc_decode_next_pc: List[int] = field(
@@ -271,7 +272,7 @@ class BackwardCtrlBus:
                 inst.to_dict() for inst in self.bc_mispredict_inst
             ],
             "bc_squash_inst": [inst.to_dict() for inst in self.bc_squash_inst],
-            "bc_done_seqnum": [_u48(v) for v in self.bc_done_seqnum],
+            "bc_commit_bb_idx": [_u8(v) for v in self.bc_commit_bb_idx],
             "bc_branch_taken": list(self.bc_branch_taken),
             "bc_interrupt_pending": list(self.bc_interrupt_pending),
             "bc_clear_interrupt": list(self.bc_clear_interrupt),
@@ -286,8 +287,8 @@ class BackwardCtrlBus:
             "bc_decode_branch_taken_to_fetch": list(
                 self.bc_decode_branch_taken_to_fetch
             ),
-            "bc_decode_done_seqnum_to_fetch": [
-                _u48(v) for v in self.bc_decode_done_seqnum_to_fetch
+            "bc_decode_bb_idx_to_fetch": [
+                _u8(v) for v in self.bc_decode_bb_idx_to_fetch
             ],
             "bc_decode_next_pc": [_u64(v) for v in self.bc_decode_next_pc],
             "bc_decode_block_to_fetch": list(self.bc_decode_block_to_fetch),
@@ -355,7 +356,7 @@ class BackwardCtrlBus:
                     [BcSquashInst().to_dict() for _ in range(P.MaxThreads)],
                 )
             ],
-            bc_done_seqnum=d.get("bc_done_seqnum", [0] * P.MaxThreads),
+            bc_commit_bb_idx=d.get("bc_commit_bb_idx", [0] * P.MaxThreads),
             bc_branch_taken=d.get("bc_branch_taken", [False] * P.MaxThreads),
             bc_interrupt_pending=d.get(
                 "bc_interrupt_pending", [False] * P.MaxThreads
@@ -383,8 +384,8 @@ class BackwardCtrlBus:
             bc_decode_branch_taken_to_fetch=d.get(
                 "bc_decode_branch_taken_to_fetch", [False] * P.MaxThreads
             ),
-            bc_decode_done_seqnum_to_fetch=d.get(
-                "bc_decode_done_seqnum_to_fetch", [0] * P.MaxThreads
+            bc_decode_bb_idx_to_fetch=d.get(
+                "bc_decode_bb_idx_to_fetch", [0] * P.MaxThreads
             ),
             bc_decode_next_pc=d.get("bc_decode_next_pc", [0] * P.MaxThreads),
             bc_decode_block_to_fetch=d.get(

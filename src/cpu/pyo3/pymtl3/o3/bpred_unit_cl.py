@@ -47,7 +47,6 @@ from .interfaces.bpu_ras_ifc import (
 )
 from .interfaces.bpu_squash_ifc import (
     BPUSquashReq,
-    BPUSquashToReq,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .ras_cl import RASCL
@@ -83,8 +82,7 @@ def _make_hist_entry():
     Pragmatic additions for training: pc, target, actuallyTaken, seqnum.
     Note: seqnum is populated from the ROB at commit time, not at predict time.
     In the new scheme, bb_idx replaces seqnum for BPU-internal tracking
-    (squash, checkpoint access). done_seqnum in BPUUpdateReq remains for
-    the commit walk boundary.
+    (squash, checkpoint access, and commit walk boundary).
     """
     return {
         "valid": False,
@@ -230,7 +228,6 @@ class BPredUnitCL(Component):
         # --- Buffered operations for @update_ff ---
         s._pending_updates = []
         s._pending_squashes = []
-        s._pending_squash_to = []
 
         # --- Performance counters ---
         s.perf_branches = 0
@@ -257,12 +254,6 @@ class BPredUnitCL(Component):
         s.squash_req = CalleeIfcCL(
             method=s._buffer_squash, rdy=lambda: True, Type=None
         )
-        s.drain_complete_req = CalleeIfcCL(
-            method=s._buffer_drain_complete, rdy=lambda: True, Type=None
-        )
-        s.squash_to_req = CalleeIfcCL(
-            method=s._buffer_squash_to, rdy=lambda: True, Type=None
-        )
 
         # ------------------------------------------------------------------
         # @update_ff — sequential state updates driven by sim_tick()
@@ -284,7 +275,6 @@ class BPredUnitCL(Component):
                 # Clear all pending buffers
                 s._pending_updates.clear()
                 s._pending_squashes.clear()
-                s._pending_squash_to.clear()
 
                 # Reset performance counters
                 s.perf_branches = 0
@@ -328,11 +318,6 @@ class BPredUnitCL(Component):
                         stg1["cond_bb_idx"],
                     )
                     s._next_pipe_stage1 = None
-
-                # Process squash_to requests (highest priority — bulk O(1) squash)
-                for req in s._pending_squash_to:
-                    s._do_squash_to(req)
-                s._pending_squash_to.clear()
 
                 # Process squashes (they may remove entries that updates would commit)
                 for req in s._pending_squashes:
@@ -635,40 +620,6 @@ class BPredUnitCL(Component):
         """Buffer a squash request for @update_ff processing."""
         s._pending_squashes.append(req)
 
-    def _buffer_squash_to(s, req):
-        """Buffer a squash_to request for @update_ff processing.
-
-        Spec reference: Frontend Block Spec Section 3.5.2.
-        Bulk O(1) squash.
-        """
-        s._pending_squash_to.append(req)
-
-    def _buffer_drain_complete(s, req):
-        """Return True when all history buffers and checkpoint SRAMs are empty."""
-        # req intentionally unused: drain_complete is a signal-only interface
-        # Check BPU history buffer (per-thread via StorageManager)
-        for tid in range(s.num_threads):
-            if not s.hist_buf.is_empty(tid):
-                return False
-
-        # Check cpred checkpoint SRAM (per-thread)
-        for tid in range(s.num_threads):
-            if s.cpred.checkpoint_count(tid) > 0:
-                return False
-
-        # Check RAS checkpoint SRAM (per-thread)
-        for tid in range(s.num_threads):
-            if s.ras.checkpoint_count(tid) > 0:
-                return False
-
-        # Check ipred checkpoint SRAM (if exists, per-thread)
-        if s.ipred is not None:
-            for tid in range(s.num_threads):
-                if s.ipred.checkpoint_count(tid) > 0:
-                    return False
-
-        return True
-
     # ------------------------------------------------------------------
     # @update_ff — sequential state updates driven by sim_tick/sim_reset
     # (defined inside construct() above)
@@ -682,23 +633,22 @@ class BPredUnitCL(Component):
         """BPredUnit Block Spec Section 2.4: Update (commit) flow.
 
         Walk history from head forward using StorageManager linked list,
-        commit entries until we reach the entry with seqnum <= done_seqnum.
+        commit entries up to and including the entry at the bb_idx boundary.
         For each: cPred train, iPred commit, RAS commit, BTB update.
 
-        In the new scheme, the linked list maintains program order.
-        done_seqnum (from BPUUpdateReq) is the commit walk boundary
-        provided by the backward control bus. bb_idx is used for
-        direct checkpoint access (no seqnum comparison needed for
-        squash or checkpoint operations).
+        bb_idx (from BPUUpdateReq) is the commit walk boundary — a
+        checkpoint index in the StorageManager. The walk commits all
+        entries from head up to and including the entry whose bb_idx
+        matches the requested bb_idx.
         """
         if not req.bpu_update_valid:
             return
 
         tid = req.bpu_update_tid
-        done_seqnum = req.bpu_update_done_seqnum
+        bb_idx = req.bpu_update_bb_idx
 
         # Walk head→tail (oldest→newest) using linked list
-        # Commit entries with seqnum <= done_seqnum
+        # Commit entries up to and including the bb_idx boundary
         for _ in range(s.max_hist_depth):
             if s.hist_buf.is_empty(tid):
                 break
@@ -709,9 +659,8 @@ class BPredUnitCL(Component):
             if not entry["valid"]:
                 break
 
-            # Stop if we've passed the done_seqnum boundary
-            if entry["seqnum"] > done_seqnum:
-                break
+            # Commit entries up to and including the bb_idx boundary
+            at_boundary = (entry.get("bb_idx", 0) == bb_idx and bb_idx != 0)
 
             # Train conditional predictor
             if entry["condBbIdx"] >= 0:
@@ -800,70 +749,22 @@ class BPredUnitCL(Component):
             # Release history entry
             s.hist_buf.release_head(tid)
 
-    def _do_squash_to(s, req):
-        """Frontend Block Spec Section 3.5.2: Bulk squash_to — O(1) BPU state restore.
-
-        Reads the history buffer entry at the bb_idx to find
-        sub-predictor checkpoint indices, then calls squash_to on
-        each sub-predictor's checkpoint SRAM. Also releases all
-        history buffer entries after bb_idx via StorageManager.squash_to.
-
-        Spec reference: Frontend Block Spec Section 3.5.2.
-        """
-        if not req.bpu_squash_to_valid:
-            return
-
-        bb_idx = req.bpu_squash_to_bb_idx
-        tid = req.bpu_squash_to_tid
-
-        if bb_idx < 0 or bb_idx >= s.max_hist_depth:
-            return
-
-        entry = s.hist_buf.get_by_index(bb_idx)
-        if not entry["valid"]:
-            return
-
-        # Step 1: Bulk squash all sub-predictor checkpoint SRAMs
-        # cPred squash_to: restore GHR from checkpoint, invalidate from bb_idx to tail
-        if entry["condBbIdx"] >= 0:
-            s.cpred.squash_to_req(
-                CPredSquashToReq(
-                    cPred_squash_to_valid=True,
-                    cPred_squash_to_tid=tid,
-                    cPred_squash_to_bb_idx=entry["condBbIdx"],
-                )
-            )
-
-        # RAS squash_to: restore tos/used from checkpoint, invalidate from bb_idx to tail
-        if entry["rasBbIdx"] >= 0:
-            s.ras.squash_to_req(
-                RASSquashToReq(
-                    ras_squash_to_valid=True,
-                    ras_squash_to_tid=tid,
-                    ras_squash_to_bb_idx=entry["rasBbIdx"],
-                )
-            )
-
-        # iPred squash_to: restore GHR+path_hist from checkpoint, invalidate from bb_idx to tail
-        if s.ipred is not None and entry["indBbIdx"] >= 0:
-            s.ipred.squash_to_req(
-                IPredSquashToReq(
-                    iPred_squash_to_valid=True,
-                    iPred_squash_to_tid=tid,
-                    iPred_squash_to_bb_idx=entry["indBbIdx"],
-                )
-            )
-
-        # Step 2: Release all history buffer entries after bb_idx
-        s.hist_buf.squash_to(tid, bb_idx)
+            # Stop after committing the entry at bb_idx boundary
+            if at_boundary:
+                break
 
     def _do_squash(s, req):
-        """Frontend Block Spec Section 3.5.3: Squash flow.
+        """Frontend Block Spec Section 3.5.3: Squash flow (merged interface).
 
         Spec reference: Frontend Block Spec Section 3.5.3.
 
-        Simple squash (type=0): Use O(1) bulk squash_to to discard all
-        entries after bb_idx and restore sub-predictor state.
+        Merged squash interface: if bpu_squash_oldest_anchor >= 0,
+        perform bulk squash_to on all sub-predictor checkpoint SRAMs
+        using the history entry at oldest_anchor before processing the
+        corrective/simple squash.
+
+        Simple squash (type=0): Release all history buffer entries after
+        bb_idx via hist_buf.squash_to.
 
         Corrective squash (type=1): Same as simple + correct the
         mispredicted branch entry at bb_idx.
@@ -874,7 +775,44 @@ class BPredUnitCL(Component):
         tid = req.bpu_squash_tid
         bb_idx = req.bpu_squash_bb_idx
         squash_type = req.bpu_squash_type
+        oldest_anchor = req.bpu_squash_oldest_anchor
 
+        # Step 1: Bulk squash all sub-predictor checkpoint SRAMs using oldest_anchor
+        # This restores sub-predictor state to the checkpoint at oldest_anchor
+        if oldest_anchor >= 0 and oldest_anchor < s.max_hist_depth:
+            anchor_entry = s.hist_buf.get_by_index(oldest_anchor)
+            if anchor_entry["valid"]:
+                # cPred squash_to: restore GHR from checkpoint
+                if anchor_entry["condBbIdx"] >= 0:
+                    s.cpred.squash_to_req(
+                        CPredSquashToReq(
+                            cPred_squash_to_valid=True,
+                            cPred_squash_to_tid=tid,
+                            cPred_squash_to_bb_idx=anchor_entry["condBbIdx"],
+                        )
+                    )
+
+                # RAS squash_to: restore tos/used from checkpoint
+                if anchor_entry["rasBbIdx"] >= 0:
+                    s.ras.squash_to_req(
+                        RASSquashToReq(
+                            ras_squash_to_valid=True,
+                            ras_squash_to_tid=tid,
+                            ras_squash_to_bb_idx=anchor_entry["rasBbIdx"],
+                        )
+                    )
+
+                # iPred squash_to: restore GHR+path_hist from checkpoint
+                if s.ipred is not None and anchor_entry["indBbIdx"] >= 0:
+                    s.ipred.squash_to_req(
+                        IPredSquashToReq(
+                            iPred_squash_to_valid=True,
+                            iPred_squash_to_tid=tid,
+                            iPred_squash_to_bb_idx=anchor_entry["indBbIdx"],
+                        )
+                    )
+
+        # Step 2: Validate bb_idx
         if bb_idx < 0 or bb_idx >= s.max_hist_depth:
             return
 
@@ -882,42 +820,10 @@ class BPredUnitCL(Component):
         if not entry["valid"]:
             return
 
-        # Step 1: Bulk squash all sub-predictor checkpoint SRAMs
-        # This restores sub-predictor state to the checkpoint at bb_idx
-        # cPred squash_to
-        if entry["condBbIdx"] >= 0:
-            s.cpred.squash_to_req(
-                CPredSquashToReq(
-                    cPred_squash_to_valid=True,
-                    cPred_squash_to_tid=tid,
-                    cPred_squash_to_bb_idx=entry["condBbIdx"],
-                )
-            )
-
-        # RAS squash_to
-        if entry["rasBbIdx"] >= 0:
-            s.ras.squash_to_req(
-                RASSquashToReq(
-                    ras_squash_to_valid=True,
-                    ras_squash_to_tid=tid,
-                    ras_squash_to_bb_idx=entry["rasBbIdx"],
-                )
-            )
-
-        # iPred squash_to
-        if s.ipred is not None and entry["indBbIdx"] >= 0:
-            s.ipred.squash_to_req(
-                IPredSquashToReq(
-                    iPred_squash_to_valid=True,
-                    iPred_squash_to_tid=tid,
-                    iPred_squash_to_bb_idx=entry["indBbIdx"],
-                )
-            )
-
-        # Step 2: Release all history buffer entries after bb_idx
+        # Step 3: Release all history buffer entries after bb_idx
         s.hist_buf.squash_to(tid, bb_idx)
 
-        # Step 3: Corrective squash — correct the mispredicted branch
+        # Step 4: Corrective squash — correct the mispredicted branch
         if squash_type == 1:
             # Re-read entry (squash_to may have invalidated subsequent
             # entries but the anchor entry at bb_idx is preserved)

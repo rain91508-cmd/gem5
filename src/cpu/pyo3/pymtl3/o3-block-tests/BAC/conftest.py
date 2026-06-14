@@ -11,9 +11,11 @@ import sys
 import types
 
 # ---------------------------------------------------------------------------
-# Step 1: Import real pymtl3 FIRST
+# Step 1: Import pymtl3 (the local __init__.py replaces itself with the
+#         installed library, so this gives us the real pymtl3).
 # ---------------------------------------------------------------------------
 import pymtl3
+from pymtl3 import DefaultPassGroup
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
@@ -39,18 +41,16 @@ _o3_interfaces.__package__ = "o3.interfaces"
 sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-from pymtl3 import DefaultPassGroup
 
 from o3.bac_cl import BACCL, BACStatus, BranchType, SquashType
 from o3.ftq_cl import FTQCL
 from o3.interfaces.bac_ctrl_ifc import BACTickReq
 from o3.interfaces.bpu_predict_ifc import BPUPredictReq
-from o3.interfaces.bpu_squash_ifc import BPUSquashReq, BPUSquashToReq
+from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
 from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
-from o3.interfaces.ftq_read_head_ifc import ReadHeadReq
 from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
 
@@ -105,11 +105,11 @@ def make_ftq_insert_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle (processes pending operations).
 
-    Calls ftq.up_ftq() directly to process buffered inserts, pops,
+    Calls ftq._process_update_ff() directly to process buffered inserts, pops,
     squashes, locks, etc. without running a full sim_tick on the
     parent BAC component.
     """
-    ftq.up_ftq()
+    ftq._process_update_ff()
 
 
 def make_resteer_req(**kwargs):
@@ -123,8 +123,10 @@ def make_predict_req(**kwargs):
 
 
 def make_squash_req(**kwargs):
-    """Create a BPUSquashReq with default values."""
-    return BPUSquashReq(**kwargs)
+    """Create a BPUSquashReq with default values (including oldest_anchor=-1)."""
+    defaults = {"bpu_squash_oldest_anchor": -1}
+    defaults.update(kwargs)
+    return BPUSquashReq(**defaults)
 
 
 def make_update_req(**kwargs):
@@ -135,11 +137,6 @@ def make_update_req(**kwargs):
 def make_pop_head_req(**kwargs):
     """Create a PopHeadReq with default values."""
     return PopHeadReq(**kwargs)
-
-
-def make_read_head_req(**kwargs):
-    """Create a ReadHeadReq with default values."""
-    return ReadHeadReq(**kwargs)
 
 
 def make_fetch(**kwargs):

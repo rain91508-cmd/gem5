@@ -21,23 +21,18 @@ class FetchToBACResteerReq:
 
     Fetch asserts bac_resteer_req_valid with the new PC. BAC processes it
     immediately by calling squashBpuHistories(tid) + squash(new_pc, tid).
-    If bac_resteer_req_invalidate_ftq is set, BAC also calls ftq->invalidate(tid).
     The bac_resteer_ack is deferred to the next cycle (Section 3.6).
     """
 
     bac_resteer_req_valid: bool = False
     bac_resteer_req_pc: int = 0  # PCStateWidth - New PC to redirect to
     bac_resteer_req_tid: int = 0  # ThreadIdWidth - Thread being resteered
-    bac_resteer_req_invalidate_ftq: bool = False  # Also invalidate the FTQ
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bac_resteer_req_valid": bool(self.bac_resteer_req_valid),
             "bac_resteer_req_pc": _u64(self.bac_resteer_req_pc),
             "bac_resteer_req_tid": int(self.bac_resteer_req_tid) & 0xF,
-            "bac_resteer_req_invalidate_ftq": bool(
-                self.bac_resteer_req_invalidate_ftq
-            ),
         }
 
     @classmethod
@@ -46,9 +41,6 @@ class FetchToBACResteerReq:
             bac_resteer_req_valid=d.get("bac_resteer_req_valid", False),
             bac_resteer_req_pc=d.get("bac_resteer_req_pc", 0),
             bac_resteer_req_tid=d.get("bac_resteer_req_tid", 0),
-            bac_resteer_req_invalidate_ftq=d.get(
-                "bac_resteer_req_invalidate_ftq", False
-            ),
         )
 
 

@@ -16,7 +16,6 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
-    _u48,
     _u8,
     _u64,
 )
@@ -37,38 +36,27 @@ class BACTickReq:
     bc_commit_pc: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )  # Corrected PC after mispredict/trap
-    bc_mispredict_inst_valid: List[bool] = field(
+    bc_mispredict_inst: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
-    )  # Mispredict instruction valid (non-null)
-    bc_mispredict_inst_is_control: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # Mispredict instruction is a control instruction
+    )  # Non-null = branch mispredict (corrective squash); null = trap (simple squash)
     bc_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )  # BasicBlockIdxWidth per thread
+    )  # BasicBlockIdxWidth per thread (for squash)
     bc_branch_taken: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )  # Actual branch direction (valid with mispredict)
-    bc_done_seqnum: List[int] = field(
+    bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )  # SeqNumWidth=48, done seqnum for BPU batch commit walk boundary
+    )  # BasicBlockIdxWidth per thread (for training walk boundary)
 
     # --- Decode signals (Section 3.3.2) ---
-    bc_decode_squash: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # Decode squash signal per thread
-    bc_decode_next_pc: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )  # Corrected PC from decode-detected mispredict
-    bc_decode_branch_mispredict: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # Decode detected branch mispredict
-    bc_decode_branch_taken: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # Actual branch direction from decode
-    bc_decode_bb_idx: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )  # BasicBlockIdxWidth per thread from decode
+    # Decode squash can only occur for one thread per cycle (scalar + tid)
+    bc_decode_squash: bool = False  # Decode squash signal
+    bc_decode_tid: int = 0  # Thread being squashed by decode
+    bc_decode_next_pc: int = 0  # Corrected PC from decode-detected mispredict
+    bc_decode_branch_mispredict: bool = False  # Decode detected branch mispredict
+    bc_decode_branch_taken: bool = False  # Actual branch direction from decode
+    bc_decode_bb_idx: int = 0  # BasicBlockIdxWidth from decode
 
     # --- Stall signals (Section 2.9) ---
     bc_drain_stall: List[bool] = field(
@@ -84,20 +72,16 @@ class BACTickReq:
         return {
             "bc_commit_squash": list(self.bc_commit_squash),
             "bc_commit_pc": [_u64(v) for v in self.bc_commit_pc],
-            "bc_mispredict_inst_valid": list(self.bc_mispredict_inst_valid),
-            "bc_mispredict_inst_is_control": list(
-                self.bc_mispredict_inst_is_control
-            ),
+            "bc_mispredict_inst": list(self.bc_mispredict_inst),
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_branch_taken": list(self.bc_branch_taken),
-            "bc_done_seqnum": [_u48(v) for v in self.bc_done_seqnum],
-            "bc_decode_squash": list(self.bc_decode_squash),
-            "bc_decode_next_pc": [_u64(v) for v in self.bc_decode_next_pc],
-            "bc_decode_branch_mispredict": list(
-                self.bc_decode_branch_mispredict
-            ),
-            "bc_decode_branch_taken": list(self.bc_decode_branch_taken),
-            "bc_decode_bb_idx": [_u8(v) for v in self.bc_decode_bb_idx],
+            "bc_commit_bb_idx": [_u8(v) for v in self.bc_commit_bb_idx],
+            "bc_decode_squash": bool(self.bc_decode_squash),
+            "bc_decode_tid": self.bc_decode_tid,
+            "bc_decode_next_pc": _u64(self.bc_decode_next_pc),
+            "bc_decode_branch_mispredict": bool(self.bc_decode_branch_mispredict),
+            "bc_decode_branch_taken": bool(self.bc_decode_branch_taken),
+            "bc_decode_bb_idx": _u8(self.bc_decode_bb_idx),
             "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }
@@ -107,24 +91,18 @@ class BACTickReq:
         return cls(
             bc_commit_squash=d.get("bc_commit_squash", [False] * P.MaxThreads),
             bc_commit_pc=d.get("bc_commit_pc", [0] * P.MaxThreads),
-            bc_mispredict_inst_valid=d.get(
-                "bc_mispredict_inst_valid", [False] * P.MaxThreads
-            ),
-            bc_mispredict_inst_is_control=d.get(
-                "bc_mispredict_inst_is_control", [False] * P.MaxThreads
+            bc_mispredict_inst=d.get(
+                "bc_mispredict_inst", [False] * P.MaxThreads
             ),
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_branch_taken=d.get("bc_branch_taken", [False] * P.MaxThreads),
-            bc_done_seqnum=d.get("bc_done_seqnum", [0] * P.MaxThreads),
-            bc_decode_squash=d.get("bc_decode_squash", [False] * P.MaxThreads),
-            bc_decode_next_pc=d.get("bc_decode_next_pc", [0] * P.MaxThreads),
-            bc_decode_branch_mispredict=d.get(
-                "bc_decode_branch_mispredict", [False] * P.MaxThreads
-            ),
-            bc_decode_branch_taken=d.get(
-                "bc_decode_branch_taken", [False] * P.MaxThreads
-            ),
-            bc_decode_bb_idx=d.get("bc_decode_bb_idx", [0] * P.MaxThreads),
+            bc_commit_bb_idx=d.get("bc_commit_bb_idx", [0] * P.MaxThreads),
+            bc_decode_squash=d.get("bc_decode_squash", False),
+            bc_decode_tid=d.get("bc_decode_tid", 0),
+            bc_decode_next_pc=d.get("bc_decode_next_pc", 0),
+            bc_decode_branch_mispredict=d.get("bc_decode_branch_mispredict", False),
+            bc_decode_branch_taken=d.get("bc_decode_branch_taken", False),
+            bc_decode_bb_idx=d.get("bc_decode_bb_idx", 0),
             bc_drain_stall=d.get("bc_drain_stall", [False] * P.MaxThreads),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )

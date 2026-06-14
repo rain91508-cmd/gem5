@@ -12,7 +12,7 @@ frontend speculative structures:
 
 Uses singly-linked lists with per-thread head/tail pointers for O(1)
 program-order traversal, O(1) bulk squash (tail pointer update), and
-support for mid-list insertion during updatePreDecode.
+support for mid-list insertion.
 
 StorageManager replaces gem5's heap-allocated void* pointers and STL
 deques with a fixed-depth hardware SRAM design.
@@ -289,14 +289,14 @@ class StorageManager:
         return self.depth - sum(self.count)
 
     # ------------------------------------------------------------------
-    # Insert after (for mid-list insertion during updatePreDecode)
+    # Insert after (for mid-list insertion)
     # ------------------------------------------------------------------
 
     def insert_after(self, tid, new_idx, pred_idx, data=None):
         """Insert a new entry after pred_idx in thread tid's list.
 
         Spec reference: Section 2.2.2 insert_after(tid, new_idx, pred_idx)
-        Used for mid-list insertion during updatePreDecode.
+        Used for mid-list insertion.
 
         new_idx must already be valid (allocated via alloc()).
         pred_idx must be valid and reachable from tid's head.
