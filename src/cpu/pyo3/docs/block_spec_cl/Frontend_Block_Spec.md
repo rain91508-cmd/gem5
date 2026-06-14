@@ -1,8 +1,8 @@
 # Frontend — High-Level Block Specification
 
-> **Child specs:** [BAC_Block_Spec.md](BAC_Block_Spec.md), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md), [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md)
+> **Child specs:** [BAC_Block_Spec.md](BAC_Block_Spec.md), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md), [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md), [Decode_Block_Spec.md](Decode_Block_Spec.md)
 > **Parent spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
-> **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`, `src/cpu/o3/ftq.hh`, `src/cpu/o3/ftq.cc`, `src/cpu/o3/fetch.hh`, `src/cpu/o3/fetch.cc`, `src/cpu/pred/bpred_unit.hh`, `src/cpu/pred/bpred_unit.cc`
+> **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`, `src/cpu/o3/ftq.hh`, `src/cpu/o3/ftq.cc`, `src/cpu/o3/fetch.hh`, `src/cpu/o3/fetch.cc`, `src/cpu/o3/decode.hh`, `src/cpu/o3/decode.cc`, `src/cpu/pred/bpred_unit.hh`, `src/cpu/pred/bpred_unit.cc`
 
 ---
 
@@ -12,52 +12,68 @@
 
 This spec describes the **frontend subsystem** of the O3 CPU: the pipeline stages
 and shared resources responsible for branch prediction, fetch target generation,
-and instruction fetch. It covers the interaction between four blocks — BAC, BPU,
-FTQ, and Fetch — and defines the data structures, pointer flow, and event
-handling that span block boundaries.
+instruction fetch, and instruction decode. It covers the interaction between five
+blocks — BAC, BPU, FTQ, Fetch, and Decode — and defines the data structures,
+pointer flow, and event handling that span block boundaries.
+
+The frontend encompasses all **pre-renamed** pipeline stages — stages that operate
+on instruction bytes and architectural-level metadata (PC, branch type, arch
+register indices) but never touch physical register mappings. The boundary between
+Frontend and Control is the `decode_to_rename` interface, where instructions
+transition from architectural to physical register naming.
 
 ### 1.2 Block Hierarchy
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│                        FRONTEND                              │
-│                                                              │
-│  ┌──────┐    bac_to_ftq    ┌─────┐   ftq_to_fetch   ┌─────┐ │
-│  │ BAC  │ ───────────────→ │ FTQ │ ───────────────→ │Fetch│ │
-│  │      │                  │     │                  │     │ │
-│  │      │ ←─────────────── │     │ ←─────────────── │     │ │
-│  │      │  squash/lock     │     │  pop_head        │     │ │
-│  └──┬───┘                  └─────┘                  └──┬──┘ │
-│     │                                                  │    │
-│     │ predict/update/squash/placeholder                │    │
-│     │                                                  │    │
-│  ┌──┴──────────┐                              updatePC│    │
-│  │  BPredUnit  │ ←────────────────────────────────────┘    │
-│  │             │                                           │
-│  │ ┌─────────┐ │                                           │
-│  │ │   BTB   │ │                                           │
-│  │ ├─────────┤ │                                           │
-│  │ │  cPred  │ │  (Gshare / Bimodal / TAGE)                │
-│  │ ├─────────┤ │                                           │
-│  │ │   RAS   │ │                                           │
-│  │ ├─────────┤ │                                           │
-│  │ │  iPred  │ │  (SimpleIndirectPredictor)                │
-│  │ └─────────┘ │                                           │
-│  └─────────────┘                                           │
-│                                                              │
-│  Backward Control Bus (from Commit, Decode, IEW)             │
-│  ─────────────────────────────────────────────────────────→  │
-│       squash signals, doneSeqNum, mispredict info            │
-└──────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                           FRONTEND                               │
+│                                                                  │
+│  ┌──────┐    bac_to_ftq    ┌─────┐   ftq_to_fetch   ┌─────┐    │
+│  │ BAC  │ ───────────────→ │ FTQ │ ───────────────→ │Fetch│    │
+│  │      │                  │     │                  │     │    │
+│  │      │ ←─────────────── │     │ ←─────────────── │     │    │
+│  │      │  squash/lock     │     │  pop_head        │     │    │
+│  └──┬───┘                  └─────┘                  └──┬──┘    │
+│     │                                                  │        │
+│     │ predict/update/squash/placeholder                │        │
+│     │                                                  │        │
+│  ┌──┴──────────┐                              updatePC│        │
+│  │  BPredUnit  │ ←────────────────────────────────────┘        │
+│  │             │                                                │
+│  │ ┌─────────┐ │                                                │
+│  │ │   BTB   │ │                                                │
+│  │ ├─────────┤ │                                                │
+│  │ │  cPred  │ │  (Gshare / Bimodal / TAGE)                    │
+│  │ ├─────────┤ │                                                │
+│  │ │   RAS   │ │                                                │
+│  │ ├─────────┤ │                                                │
+│  │ │  iPred  │ │  (SimpleIndirectPredictor)                    │
+│  │ └─────────┘ │                                                │
+│  └─────────────┘                                                │
+│                                                                  │
+│  ┌─────┐    fetch_to_decode    ┌─────────┐                      │
+│  │Fetch│ ────────────────────→ │  Decode  │                     │
+│  │     │                       │          │                     │
+│  │     │ ←──────────────────── │          │                     │
+│  │     │  squash/block/unblock │          │                     │
+│  └─────┘                       └────┬─────┘                     │
+│                                      │                           │
+│                                      │ decode_to_rename          │
+│                                      └──────────→ to Control    │
+│                                                                  │
+│  Backward Control Bus (from Commit, Rename)                      │
+│  ──────────────────────────────────────────────→                 │
+│       squash signals, doneSeqNum, block/unblock                  │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ### 1.3 Pipeline Position
 
 ```
   [BAC] → FTQ → Fetch → Decode → Rename → IEW → Commit
-    ↕                  ↕           ↕          ↕       ↕
-  BPredUnit         Backward Control Bus (squash, stall, occupancy)
-    ↕
+    ↕                         ↕          ↕        ↕       ↕
+  BPredUnit              Frontend      Backward Control Bus (squash, stall, occupancy)
+    ↕                   boundary
    BTB
 ```
 
@@ -68,11 +84,28 @@ for full decode — returns instruction objects with `IsControl`, `IsBranch`,
 `branch_target(pc, rs1_val)`, `opClass`, `numSrcRegs`, `numDestRegs`
 attributes — and per-field decode functions: `decode_opClass(machInst, rv_type=1)`,
 `decode_numSrcRegs(machInst, rv_type=1)`,
-`decode_srcRegIdx(machInst, rv_type=1)`, etc.). The BPredUnit is a shared resource accessed by
+`decode_srcRegIdx(machInst, rv_type=1)`, etc.). Decode performs full instruction
+decode (populating opClass, register indices, flags) and early PC-relative
+branch mispredict detection. The BPredUnit is a shared resource accessed by
 BAC (prediction, squash, update) and Fetch (via `updatePC` /
 `updatePreDecode`).
 
-### 1.4 Modes of Operation
+The **Frontend→Control boundary** is at the `decode_to_rename` interface.
+Instructions crossing this boundary have complete architectural-level metadata
+but no physical register mappings. All pre-renamed processing (prediction,
+fetch, pre-decode, full decode, early mispredict) is internal to Frontend.
+
+### 1.4 Sub-Block Summary
+
+| Block | Role | Key Data Structures |
+|-------|------|---------------------|
+| **BAC** | Branch target scan, fetch target generation, pre-decode reconciliation | Per-thread status FSM, FTQ write port |
+| **BPU** | Branch prediction (BTB, cPred, RAS, iPred) and checkpoint management | hist_buf, cPred/RAS/iPred checkpoint SRAMs |
+| **FTQ** | Fetch target queue between BAC and Fetch | StorageManager linked list |
+| **Fetch** | I-cache access, instruction extraction, pre-decode, fetchQueue drain | fetchBuffer, fetchQueue (StorageManager), I-cache outstanding request buffer |
+| **Decode** | Full instruction decode (opClass, register indices), early PC-relative mispredict detection, backpressure via skid buffer | Per-thread skid buffer |
+
+### 1.5 Modes of Operation
 
 | Mode | BAC Role | FTQ | BPU Prediction Timing |
 |------|----------|-----|----------------------|
@@ -391,7 +424,7 @@ Commit signals doneSeqNum to BAC → BAC calls BPU.update(doneSeqNum, tid):
 | # | Trigger | Source | FTQ Action | BPU Action | Corrective? |
 |---|---------|--------|-----------|------------|:---:|
 | 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, actually_taken, target, tid, from_commit)` | Yes |
-| 2 | Decode mispredict | Decode | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, actually_taken, target, tid, from_commit)` | Yes |
+| 2 | Decode early mispredict | Decode (internal) | Internal Frontend squash to Fetch; BPU correction via Decode→BAC signals | `squash(bb_idx, actually_taken, target, tid, from_commit=false)` | Yes |
 | 3 | Fetch resteer (popHead fail) | Fetch | `squashBpuHistories` + `ftq.squash` | None (FTQ-anchored only) | No |
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
 | 5 | PreDecode type mismatch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
@@ -603,7 +636,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 |-----------|-----------|---------|---------|
 | `predict_req` | BAC → BPU | `generateFetchTargets()`, `updatePreDecode` Cases 2/3/4 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
 | `update_req` | BAC → BPU | Commit `doneSeqNum` (no squash) | Train predictors, release checkpoints. Multi-cycle. |
-| `squash_req` | BAC → BPU | Commit/decode mispredict | Corrective squash: carries `bb_idx`. |
+| `squash_req` | BAC → BPU | Commit mispredict | Corrective squash: carries `bb_idx`. |
 | `squash_history_req` | BAC → BPU | `squashBpuHistories()` | Bulk squash FTQ-anchored histories. Carries `oldest_anchor`. |
 
 ### 6.2 BAC → FTQ
@@ -631,16 +664,49 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | `updatePC` / `updatePreDecode` | Fetch → BAC | Pre-decode reconciliation (combinational, within Fetch stage) |
 | `bacResteer` | Fetch → BAC | Signal squash after popHead failure |
 
-### 6.5 Backward Control Bus → BAC
+### 6.5 Fetch → Decode (Internal Frontend)
+
+| Interface | Direction | Purpose |
+|-----------|-----------|---------|
+| `fetch_to_decode` | Fetch → Decode | Pre-decoded instructions (registered, 1-cycle). See [Fetch_Block_Spec.md](Fetch_Block_Spec.md) Section 1.3 for signal details. |
+
+### 6.6 Decode → Fetch (Internal Frontend)
+
+| Interface | Direction | Purpose |
+|-----------|-----------|---------|
+| `dec_squash_valid/seqnum/next_pc` | Decode → Fetch | Early PC-relative mispredict squash (internal Frontend signal, not on backward bus) |
+| `dec_block_fetch` / `dec_unblock_fetch` | Decode → Fetch | Backpressure: Rename stall/unstall propagated to Fetch |
+
+### 6.7 Decode → BAC (Internal Frontend)
+
+| Interface | Direction | Purpose |
+|-----------|-----------|---------|
+| `dec_bpu_mispredict` | Decode → BAC | Branch mispredict detected at Decode — trigger BPU correction |
+| `dec_bpu_branch_taken` | Decode → BAC | Branch actually taken (direct branch resolved) |
+| `dec_bpu_done_seqnum` | Decode → BAC | SeqNum of mispredicted instruction (BPU squash point) |
+| `dec_bpu_redirect_pc` | Decode → BAC | Corrected target PC for BAC redirect |
+
+> **Note:** These replace the gem5 backward bus signals `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, `bc_decode_done_seqnum_to_fetch`, and `bc_decode_next_pc` (BAC consumer). Since both Decode and BAC are now in the Frontend, BPU correction is an internal Frontend signal, not a backward bus signal.
+
+### 6.8 Decode → Rename (Frontend→Control Boundary)
+
+| Interface | Direction | Purpose |
+|-----------|-----------|---------|
+| `decode_to_rename` | Decode → Rename | Fully decoded instructions with opClass, register indices, flags. This is the Frontend→Control boundary. See [Decode_Block_Spec.md](Decode_Block_Spec.md) Section 1.2 for signal details. |
+
+### 6.9 Backward Control Bus → Frontend
 
 | Signal | Source | Purpose |
 |--------|--------|---------|
 | `commitInfo[tid].squash` | Commit | Mispredict or pipeline flush |
 | `commitInfo[tid].doneSeqNum` | Commit | Branches to train (no squash) |
-| `decodeInfo[tid].squash` | Decode | Early mispredict detection |
+| `renameInfo[tid].block` | Rename | Rename stall — Decode absorbs into skid buffer |
+| `renameInfo[tid].unblock` | Rename | Rename unstall — Decode drains skid buffer |
 | `stalls[tid].drain` | CPU | Drain for checkpoint/shutdown |
 
-### 6.6 Eliminated Interfaces (vs. gem5 C++)
+> **Note:** Decode-originated signals (early mispredict squash, block/unblock) are now internal Frontend signals (Section 6.6) and no longer appear on the backward control bus.
+
+### 6.10 Eliminated Interfaces (vs. gem5 C++)
 
 | gem5 Interface | Why Eliminated |
 |----------------|---------------|
@@ -737,4 +803,5 @@ order within the linked list.
 - **BPU detailed spec:** [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md) — Sub-predictor architecture, prediction algorithm, checkpoint structures, squash/update algorithms.
 - **FTQ detailed spec:** [FTQ_Block_Spec.md](FTQ_Block_Spec.md) — Entry structure, popHead failure cases, lock/invalidate/squash semantics, SRAM sizing.
 - **Fetch detailed spec:** [Fetch_Block_Spec.md](Fetch_Block_Spec.md) — I-cache access, pre-decode, instruction extraction, fetch queue, state machine.
+- **Decode detailed spec:** [Decode_Block_Spec.md](Decode_Block_Spec.md) — Full instruction decode, early PC-relative mispredict detection, skid buffer, backpressure management.
 - **Top-level spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md) — Pipeline overview, interface signal definitions, global parameters.

@@ -430,6 +430,16 @@ class PerThreadFetchCL(Component):
         # Check FTQ range (decoupled mode, Section 2.1/2.9)
         # Spec reference: Section 2.9 BAC Resteer Protocol
         if tick_req.pt_ftq_head_valid:
+            # Lower-bound check: PC must be within FTQ entry range
+            if s._pc < tick_req.pt_ftq_start_pc:
+                # PC is below FTQ range — resteer to current PC
+                s._resp.pt_bac_resteer_req_valid = True
+                s._resp.pt_bac_resteer_req_pc = s._pc
+                s._resp.pt_bac_resteer_req_invalidate_ftq = True
+                s._resp.pt_ftq_invalidate = True
+                s._next_status = FetchStatus.FtqWait
+                return
+            # Upper-bound check: PC has exceeded FTQ entry
             if s._pc >= tick_req.pt_ftq_end_pc:
                 s._resp.pt_bac_resteer_req_valid = True
                 s._resp.pt_bac_resteer_req_pc = s._pc
@@ -530,9 +540,8 @@ class PerThreadFetchCL(Component):
         Args:
             tick_req: PerThreadFetchTickReq with current per-thread state.
         """
-        # Guard: cache blocked
+        # Guard: cache blocked — already in IcacheWaitRetry, stay there
         if s._cache_blocked:
-            s._next_status = FetchStatus.IcacheWaitRetry
             return
 
         # Guard: pending interrupt (unless delayed_commit)
@@ -594,7 +603,11 @@ class PerThreadFetchCL(Component):
         if itlb_resp.itlb_resp_fault.fault_valid:
             # Translation fault
             # Spec reference: Section 2.3 Fault Handling
-            if s._delayed_commit:
+            # Defer if fetchQueue full OR delayedCommit (micro-op sequence)
+            if (
+                s._fetch_queue_count >= s._fetch_queue_size
+                or s._delayed_commit
+            ):
                 # Defer fault via fault_pending registers
                 # Spec reference: Section 2.3 Fault Deferral
                 s._fault_pending_valid = True
@@ -643,7 +656,17 @@ class PerThreadFetchCL(Component):
         if s._status != FetchStatus.IcacheWaitResponse:
             return
 
-        # Copy data to fetch_buffer
+        # Stale check: mem_req_id must match (Section 2.2)
+        if hasattr(icache_resp, "icache_resp_req_id"):
+            if icache_resp.icache_resp_req_id != s._mem_req_id:
+                return
+
+        # Copy data to fetch_buffer (Section 2.2)
+        if (
+            hasattr(icache_resp, "icache_resp_data")
+            and icache_resp.icache_resp_data is not None
+        ):
+            s._fetch_buffer = icache_resp.icache_resp_data
         s._fetch_buffer_valid = True
         s._fetch_buffer_pc = s._align_to_buffer(s._pc)
         s._fetch_offset = s._pc - s._fetch_buffer_pc
@@ -658,11 +681,6 @@ class PerThreadFetchCL(Component):
         # Transition to IcacheAccessComplete (FETCH-N1)
         # Spec reference: Section 5.1 Single-Phase FSM Update
         s._next_status = FetchStatus.IcacheAccessComplete
-
-        # If I-cache signals retry, set cache_blocked
-        if icache_resp.icache_resp_retry:
-            s._cache_blocked = True
-            s._next_cache_blocked = True
 
     def _pipeline_icache_accesses(s):
         """Issue next I-cache request if buffer boundary crossed.
@@ -816,6 +834,25 @@ class PerThreadFetchCL(Component):
         """
         s._predicted_branch = val
         s._next_predicted_branch = val
+
+    def set_cache_blocked(s, val):
+        """Set the cache blocked flag.
+
+        Spec reference: Section 2.2 I-Cache NACK/Retry.
+        Called by FetchCL when I-cache NACKs a request.
+        """
+        s._cache_blocked = val
+        s._next_cache_blocked = val
+
+    def set_status(s, status):
+        """Set the fetch FSM status.
+
+        Spec reference: Section 5.1 Fetch FSM.
+        Called by FetchCL for status transitions that occur outside
+        the per-thread tick (e.g., I-cache NACK handling).
+        """
+        s._status = status
+        s._next_status = status
 
     # ==================================================================
     # apply_tick_resp() --- apply state changes from tick response

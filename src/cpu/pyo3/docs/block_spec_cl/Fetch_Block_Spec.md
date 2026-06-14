@@ -42,60 +42,44 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 
 ### 1.4 Fetch → Decode: `fd_insts` DynInst Fields
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fd_inst_seqnum` | SeqNumWidth (≥48) | Global instruction sequence number |
-| `fd_inst_tid` | ThreadIdWidth | Thread ID |
-| `fd_inst_pc` | AddrWidth | Instruction PC address |
-| `fd_inst_pred_pc` | AddrWidth | Predicted next PC |
-| `fd_inst_static_opcode` | OpcodeWidth (16–32) | Decoded static instruction / opcode |
-| `fd_inst_op_class` | 4 | Operation class for FU selection |
-| `fd_inst_num_srcs` | log2(MaxSrcRegs+1) | Number of source registers |
-| `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers |
-| `fd_inst_src_reg_idx[MaxSrcRegs]` | RegIdWidth (12–16) | Architectural source register indices |
-| `fd_inst_dest_reg_idx[MaxDestRegs]` | RegIdWidth | Architectural destination register indices |
-| `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices |
-| `fd_inst_is_nop` | 1 | Instruction is a NOP |
-| `fd_inst_is_macroop` | 1 | Part of a macro-op sequence |
-| `fd_inst_fault` | FaultWidth (8–16) | Fault encountered during fetch/translation (`NoFault` for normal) |
-| `fd_inst_not_an_inst` | 1 | Fault-carrying NOP, not a real instruction |
-| `fd_inst_is_delayed_commit` | 1 | Delayed commit semantics (gates interrupt handling) |
-| `fd_inst_is_last_microop` | 1 | Last micro-op of a macro-op sequence |
-| `fd_inst_micro_pc` | MicroPCWidth (8) | Micro-op PC within macro-op sequence |
-| `fd_inst_pred_targ` | AddrWidth | Predicted target address (set on fault-carrying NOPs) |
-| `fd_inst_is_branch` | 1 | Instruction is a branch |
-| `fd_inst_pred_taken` | 1 | Branch predicted taken |
+Per-instruction field bundle. Fields marked with (D) are populated by Decode, not Fetch. Fetch sets only the fields it can produce; remaining fields default to 0/False and are filled downstream.
 
-### 1.5 Fetch ↔ ITLB
+| Signal | Width | Description | Set by |
+|--------|-------|-------------|--------|
+| `fd_inst_seqnum` | SeqNumWidth (≥48) | Global instruction sequence number | Fetch |
+| `fd_inst_tid` | ThreadIdWidth | Thread ID | Fetch |
+| `fd_inst_pc` | AddrWidth | Instruction PC address | Fetch |
+| `fd_inst_pred_pc` | AddrWidth | Predicted next PC | Fetch |
+| `fd_inst_pred_taken` | 1 | Branch predicted taken | Fetch |
+| `fd_inst_fault` | FaultWidth (8–16) | Fault encountered during fetch/translation (`NoFault` for normal) | Fetch |
+| `fd_inst_size` | InstSizeWidth (8) | Instruction byte size | Fetch |
+| `fd_inst_fetch_tick` | TickWidth | Cycle timestamp when fetched | Fetch |
+| `fd_inst_is_macroop` | 1 | Part of a macro-op sequence | Fetch |
+| `fd_inst_static_opcode` | OpcodeWidth (16–32) | Decoded static instruction / opcode | (D) |
+| `fd_inst_op_class` | 4 | Operation class for FU selection | (D) |
+| `fd_inst_num_srcs` | log2(MaxSrcRegs+1) | Number of source registers | (D) |
+| `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | (D) |
+| `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices | (D) |
+| `fd_inst_is_nop` | 1 | Instruction is a NOP | (D) |
+| `fd_inst_is_branch` | 1 | Instruction is a branch | (D) |
+| `fd_inst_is_call` | 1 | Call instruction | (D) |
+| `fd_inst_is_return` | 1 | Return instruction | (D) |
+| `fd_inst_is_uncond` | 1 | Unconditional branch | (D) |
+| `fd_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | (D) |
 
-**Fetch → ITLB (request):**
+### 1.5 Fetch ↔ I-Cache
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `itlb_req_valid` | 1 | Translation request valid |
-| `itlb_req_vaddr` | AddrWidth | Virtual address to translate |
-| `itlb_req_tid` | ThreadIdWidth | Thread ID |
-| `itlb_req_mode` | 2 | Access mode (Execute=0) |
-
-**ITLB → Fetch (response):**
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `itlb_resp_valid` | 1 | Translation complete |
-| `itlb_resp_paddr` | AddrWidth | Translated physical address |
-| `itlb_resp_fault` | FaultWidth | Translation fault (if any) |
-| `itlb_resp_ready` | 1 | Fetch ready to accept response (optional, for clock gating) |
-
-### 1.6 Fetch ↔ I-Cache
+Fetch issues requests with virtual PC addresses. The I-cache handles ITLB translation internally and returns cache line data or fault information in the response. Supports multiple outstanding requests per thread with transaction IDs; responses may arrive out-of-order.
 
 **Fetch → I-Cache (request):**
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `icache_req_valid` | 1 | Cache request valid |
-| `icache_req_ready` | 1 | Cache ready to accept (0 = NACK, save retry) |
-| `icache_req_paddr` | AddrWidth | Physical address (post-ITLB) |
+| `icache_req_ready` | 1 | Cache ready to accept |
+| `icache_req_vaddr` | AddrWidth | Virtual address (cache-line-aligned) |
 | `icache_req_tid` | ThreadIdWidth | Thread ID |
+| `icache_req_txn_id` | TxnIdWidth | Transaction ID for out-of-order response matching |
 
 **I-Cache → Fetch (response):**
 
@@ -104,21 +88,25 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 | `icache_resp_valid` | 1 | Cache line data valid |
 | `icache_resp_ready` | 1 | Fetch ready to accept data |
 | `icache_resp_data` | CacheLineWidth | Cache line data |
+| `icache_resp_txn_id` | TxnIdWidth | Transaction ID (matches request) |
+| `icache_resp_fault` | FaultWidth | Translation fault (0 = no fault) |
 | `icache_resp_retry` | 1 | Cache NACK — retry later |
 
 Valid/Ready handshake:
 
 | `icache_req_valid` | `icache_req_ready` | Action |
 |:---:|:---:|--------|
-| 1 | 1 | Request accepted → `IcacheWaitResponse` |
-| 1 | 0 | NACK → save `retryPkt[tid]`, `cacheBlocked[tid]=1`, `IcacheWaitRetry` |
+| 1 | 1 | Request accepted |
+| 1 | 0 | NACK → `cacheBlocked[tid]=1`, `IcacheWaitRetry` |
 | 0 | X | No request |
 
 | `icache_resp_valid` | `icache_resp_ready` | Action |
 |:---:|:---:|--------|
-| 1 | 1 | Data accepted → copy to `fetchBuffer[tid]` |
-| 1 | 0 | Fetch cannot accept → silently discard stale response |
+| 1 | 1 | Data accepted → write to reorder buffer |
+| 1 | 0 | Fetch cannot accept → I-cache must hold response |
 | 0 | X | No response |
+
+> **Note:** ITLB translation is handled internally by the I-cache. Fetch never sees physical addresses or ITLB states. Translation faults are reported in the I-cache response via `icache_resp_fault`.
 
 ### 1.7 Fetch → BAC: `bac_resteer` (Registered, 1-cycle)
 
@@ -136,11 +124,17 @@ Fetch tracks `resteering[tid]` flag: set on `bac_resteer_req_valid`, cleared on 
 
 ### 1.8 Fetch → BAC: `updatePC` (Combinational, same-cycle)
 
-Queries BAC for the predicted next PC on each extracted instruction. BAC returns whether the branch is predicted taken and the target PC. Combinational within the Fetch stage boundary.
+Reconciles pre-decoded instruction with the BPU prediction already stored in the current FTQ entry. In decoupled mode, BAC made the prediction earlier during `generateFetchTargets()`; `updatePC` reads the prediction result from the FTQ entry and finalizes it (moves BPU history from FTQ into BPU's main tracking structure). BAC returns whether the branch is predicted taken and the target PC. Combinational within the Fetch stage boundary. Only includes signals that Fetch can produce (no pre-decode fields).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `updatepc_inst` | OpcodeWidth | Fetch → BAC | Current instruction's static opcode and PC |
+| `updatepc_req_valid` | 1 | Fetch → BAC | Request valid |
+| `updatepc_inst_pc` | AddrWidth | Fetch → BAC | Current instruction PC |
+| `updatepc_fetch_pc` | PCStateWidth | Fetch → BAC | Fetch stage PC |
+| `updatepc_tid` | ThreadIdWidth | Fetch → BAC | Thread ID |
+| `updatepc_inst_bb_idx` | BasicBlockIdxWidth | Fetch → BAC | `bb_idx` from current FTQ head entry |
+| `updatepc_ft_ptr` | FTQPtrWidth | Fetch → BAC | FTQ pointer (0 = no active FT) |
+| `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction byte size |
 | `updatepc_pred_taken` | 1 | BAC → Fetch | Branch predicted taken |
 | `updatepc_next_pc` | PCStateWidth | BAC → Fetch | Predicted next PC (valid when `updatepc_pred_taken`) |
 
@@ -204,7 +198,7 @@ IEW→Fetch (SMT policy only):
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `fetchStatus[tid]` | 4-bit enum | FSM state (11 states, see Section 6) |
+| `fetchStatus[tid]` | 4-bit enum | FSM state (9 states, see Section 6) |
 | `pc[tid]` | PCStateWidth | Current PC |
 | `fetchOffset[tid]` | AddrWidth | Byte offset from PC to next decoder byte (persistent across cycles) |
 | `fetchBuffer[tid]` | CacheLineWidth bytes | Per-thread instruction byte buffer (full cache line) |
@@ -212,10 +206,7 @@ IEW→Fetch (SMT policy only):
 | `fetchBufferValid[tid]` | 1 | Whether `fetchBuffer[tid]` contains valid data |
 | `cacheLineValid[tid]` | 1 | Full cache line buffer valid (for full-line buffering) |
 | `cacheLinePC[tid]` | AddrWidth | PC of the cached line (for segment matching) |
-| `fetchQueue[tid]` | DynInst FIFO | Per-thread decoded instruction buffer (depth = `fetchQueueSize`) |
-| `cacheBlocked[tid]` | 1 | Per-thread I-cache miss outstanding flag |
-| `memReq[tid]` | ReqIdWidth | Outstanding I-cache request ID (for stale response detection) |
-| `retryPkt[tid]` | PacketWidth | Per-thread saved I-cache retry packet |
+| `cacheBlocked[tid]` | 1 | Per-thread I-cache NACK flag (retry needed) |
 | `macroop[tid]` | MacroopIdWidth | Current macro-op being expanded (0 if none) |
 | `delayedCommit[tid]` | 1 | Prevents interrupt handling during micro-op sequences |
 | `resteering[tid]` | 1 | Outstanding `bac_resteer` awaiting acknowledgment |
@@ -234,15 +225,21 @@ IEW→Fetch (SMT policy only):
 | `wroteToTimeBuffer` | 1 | Activity flag: instructions were fetched or drained |
 | `interruptPending` | 1 | Interrupt pending (FullSystem only) |
 | `globalStatus` | 1 | Active/Inactive (any thread in Running, Squashing, or IcacheAccessComplete) |
+| `fetchQueue` | StorageManager | Shared DynInst FIFO pool with per-thread linked lists (see Section 2.3) |
+| `icacheLinkedBuf` | LinkedBuffer | Shared I-cache outstanding request pool with per-thread linked lists (see Section 2.6) |
+| `nextTxnId` | TxnIdWidth | Global transaction ID counter (globally unique across all threads) |
 
-### 2.3 DynInst Pool
+### 2.3 Fetch Queue (Shared StorageManager)
 
-Globally shared fixed-size instruction buffer pool with credit-based allocation.
+Shared DynInst FIFO pool with per-thread linked lists (same StorageManager design as FTQ/BAC, see Frontend_Block_Spec Section 2.2). All threads share a common SRAM pool with dynamic capacity sharing (soft quota). Each thread has its own head/tail/count for independent FIFO ordering.
 
-- Pool size ≥ `fetchQueueSize × numThreads + MaxWidth`
-- Per-thread credit counter: allocation decrements credit, recycle (squash/commit) increments credit
-- Allocation: free-list head pop (combinational)
-- Deallocation: free-list push
+- Total depth: `fetchQueueSize × numThreads` (shared pool)
+- Soft quota: `fetchQueueSize` entries per thread (may exceed if other threads are below quota)
+- Payload: DynInst fields (Section 1.4)
+- `push_tail(tid, inst)`: Append DynInst at thread's tail (O(1))
+- `pop_head(tid)`: Remove oldest DynInst from thread's head (O(1))
+- `flush_all(tid)`: Clear all entries for thread on squash — set `head[tid]/tail[tid] = INVALID`, `count[tid] = 0`, background FSM clears valid bits
+- No explicit identifier/index needed (unlike FTQ's `bb_idx`) — consumed only by drain logic in program order
 
 ### 2.4 SMT Priority Arbiter
 
@@ -254,18 +251,167 @@ Globally shared fixed-size instruction buffer pool with credit-based allocation.
 
 ### 2.5 Decoder Interface
 
+Pre-decoder for instruction size and type extraction. For RISC-V, supports both 32-bit (base) and 16-bit (compressed RVC) instructions. Fetch needs instruction size to advance PC and instruction type (branch/call/return) to resteer or update BAC.
+
 | Signal | Direction | Width | Description |
 |--------|-----------|-------|-------------|
-| `dec_bytes_in` | Input | `instSize × 8` | Raw instruction bytes from fetch buffer |
+| `dec_bytes_in` | Input | `CacheLineWidth × 8` | Raw cache line bytes from fetch buffer |
 | `dec_bytes_valid` | Input | 1 | Input bytes are valid |
-| `dec_pc` | Input | AddrWidth | Current PC |
+| `dec_pc` | Input | AddrWidth | Current PC (determines byte offset into cache line) |
 | `dec_inst_ready` | Output | 1 | Complete instruction decoded |
-| `dec_need_more_bytes` | Output | 1 | More bytes needed |
-| `dec_op_class` | Output | 4 | Operation class |
-| `dec_num_src_regs` | Output | 3 | Number of source registers |
-| `dec_num_dest_regs` | Output | 3 | Number of destination registers |
-| `dec_src_reg_idx[0..3]` | Output | 6 each | Architectural source register indices |
-| `dec_dest_reg_idx[0..3]` | Output | 6 each | Architectural destination register indices |
+| `dec_inst_size` | Output | 2 | Instruction byte size (2 or 4 for RISC-V) |
+| `dec_is_branch` | Output | 1 | Instruction is a branch (conditional or unconditional) |
+| `dec_is_call` | Output | 1 | Call instruction |
+| `dec_is_return` | Output | 1 | Return instruction |
+| `dec_is_uncond` | Output | 1 | Unconditional branch |
+| `dec_branch_type` | Output | BranchTypeWidth (3) | Branch type encoding |
+
+> **Note:** Register index fields (`num_src_regs`, `num_dest_regs`, `src_reg_idx[]`, `dest_reg_idx[]`), `op_class`, and `is_nop` are NOT produced by Fetch. These are decoded in the Decode stage.
+
+### 2.6 I-Cache Outstanding Request Mechanism
+
+Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` as the link index (globally unique across all threads) and supports two-phase allocation (request → response), bypass to fetchBuffer, and O(1) squash with background cleanup.
+
+**Key properties:**
+- 1 I-cache request per cycle per thread
+- Shared SRAM pool with per-thread linked lists and soft quota
+- `txn_id` is globally unique (across all threads) — I-cache response carries `txn_id` only, no `tid` needed
+- Responses may arrive out-of-order (matched by `txn_id`)
+- Bypass optimization: when response matches thread's head `txn_id`, write directly to fetchBuffer (skip buffer storage)
+- Squash: O(1) — mark all entries Discarded, allocate new head; background FSM frees entries as I-cache responses arrive
+
+**Linked buffer StorageManager:**
+
+Based on the StorageManager design in Frontend_Block_Spec Section 2.2, with modifications for two-phase allocation, discard support, and per-thread linked lists over a shared SRAM pool.
+
+| Component | Description |
+|-----------|-------------|
+| `data[N]` | Payload SRAM: `{vaddr, data[CacheLineWidth], fault[FaultWidth]}` |
+| `next[N]` | Link SRAM: `log2(N)`-bit next-pointer |
+| `state[N]` | 2-bit entry state per entry (see state encoding below) |
+| `head[tid]` | Index of oldest entry for thread `tid` (`INVALID` if empty) |
+| `tail[tid]` | Index of newest entry for thread `tid` (`INVALID` if empty) |
+| `count[tid]` | Number of non-Free entries for thread `tid` |
+| `nextTxnId` | Global transaction ID counter (globally unique, shared across threads) |
+
+**Entry state encoding:**
+
+| State | Code | Description |
+|-------|------|-------------|
+| `Free` | 00 | Entry unoccupied, available for allocation |
+| `Allocated` | 01 | I-cache request sent, waiting for response |
+| `DataValid` | 10 | I-cache response received, data ready for pop |
+| `Discarded` | 11 | Marked for discard on squash; waiting for I-cache response to free |
+
+**Two-phase allocate:**
+
+```
+// Phase 1: Allocate entry and issue I-cache request
+allocate(tid, vaddr) -> txn_id:
+    free_idx = priority_encode(~state[] == Free)    // find free entry
+    state[free_idx] = Allocated
+    data[free_idx].vaddr = vaddr
+    data[free_idx].data = 0
+    data[free_idx].fault = 0
+    // Link into thread's chain
+    if count[tid] > 0:
+        next[tail[tid]] = free_idx
+    else:
+        head[tid] = free_idx
+    next[free_idx] = INVALID
+    tail[tid] = free_idx
+    count[tid]++
+    txn_id = nextTxnId++    // global counter
+    return txn_id
+
+// Phase 2: I-cache response arrives, write data to storage
+writeResponse(txn_id, resp):
+    entry = lookup by txn_id
+
+    if state[entry] == Discarded:
+        // Stale response: ack + free
+        state[entry] = Free
+        count[tid]--
+        return
+
+    // Bypass optimization: if this is the head entry, write directly to fetchBuffer
+    if entry == head[tid]:
+        if resp.fault != 0:
+            handleFault(tid, resp.fault)
+        else:
+            fetchBuffer[tid] = resp.data
+            fetchBufferPC[tid] = resp.vaddr
+            fetchBufferValid[tid] = 1
+            fetchStatus[tid] = IcacheAccessComplete
+        // Free the entry (bypass: no need to store in buffer)
+        state[entry] = Free
+        head[tid] = next[entry]
+        count[tid]--
+        if count[tid] == 0: tail[tid] = INVALID
+        return
+
+    // Normal path: store data in buffer for later pop
+    data[entry].data = resp.data
+    data[entry].fault = resp.fault
+    state[entry] = DataValid
+```
+
+**Pop (head entry with DataValid):**
+
+```
+popHead(tid):
+    // Precondition: state[head[tid]] == DataValid
+    entry = head[tid]
+    if data[entry].fault != 0:
+        handleFault(tid, data[entry].fault)
+    else:
+        fetchBuffer[tid] = data[entry].data
+        fetchBufferPC[tid] = data[entry].vaddr
+        fetchBufferValid[tid] = 1
+        fetchStatus[tid] = IcacheAccessComplete
+    // Free entry
+    state[entry] = Free
+    head[tid] = next[entry]
+    count[tid]--
+    if count[tid] == 0: tail[tid] = INVALID
+```
+
+**Squash (O(1) with background cleanup):**
+
+```
+onSquashOrResteer(tid, new_pc):
+    // Mark ALL entries as Discarded (including head)
+    saved_head = head[tid]
+    saved_chain = walk from head[tid] following next[] pointers
+
+    // Reset: allocate new head for squash PC
+    head[tid] = INVALID
+    tail[tid] = INVALID
+    count[tid] = 0
+
+    // Issue new I-cache request for squash PC
+    txn_id = allocate(tid, fetchBufferAlignPC(new_pc))
+    icache_req_valid = 1
+    icache_req_vaddr = fetchBufferAlignPC(new_pc)
+    icache_req_tid = tid
+    icache_req_txn_id = txn_id
+
+    // Background FSM: walk saved_chain, mark each entry as Discarded
+    // When I-cache response arrives for a Discarded entry: ack + free
+    // Entries that never receive a response remain Discarded until
+    //   background FSM times them out or I-cache guarantees no further responses
+```
+
+**Wait condition:**
+- Pre-decode checks `fetchBufferValid[tid]` (fast path)
+- If invalid, checks if head entry state is `DataValid` → pop
+- If head entry state is `Allocated` → stall (waiting for I-cache response)
+- If no entry for current PC's cache line → issue new I-cache request via `allocate()`
+
+**Buffer sizing:**
+- Total depth `N` = `maxOutstandingIcacheReqs × numThreads` (shared pool)
+- Soft quota: `maxOutstandingIcacheReqs` entries per thread (default 4)
+- `TxnIdWidth` = `log2(N)` bits
 
 ---
 
@@ -308,67 +454,30 @@ if curFT.hasExceeded(pc[tid].instAddr()):
 
 ### 3.2 I-Cache Access
 
-**Description:** Access I-cache to fetch instruction bytes. Uses per-thread `cacheBlocked[tid]` flag and full cache line buffering.
+**Description:** Issue I-cache requests for missing cache lines. Uses virtual PC addresses; ITLB translation is handled by the I-cache. Supports multiple outstanding requests with transaction IDs.
 
-**Trigger:** `fetchBufferValid[tid] == 0` or `fetchBufferPC[tid] != fetchBufferBlockPC` during fetch loop.
+**Trigger:** `fetchBufferValid[tid] == 0` or `fetchBufferPC[tid] != fetchBufferBlockPC` during fetch loop, and no pending request for this cache line.
 
-**Input data:** Aligned fetch address (`fetchBufferAlignPC(vaddr)`).
+**Input data:** Aligned virtual fetch address (`fetchBufferAlignPC(vaddr)`).
 
-**Output data:** `fetchBuffer[tid]` populated with cache line data, `fetchBufferValid[tid] = 1`.
+**Output data:** I-cache request with `txn_id`; response stored in `icacheRespBuffer[tid]`.
 
 **Pseudo code:**
 ```
-fetchCacheLine(tid):
+issueIcacheRequest(tid, vaddr):
     if cacheBlocked[tid]: return
-    if fault_pending_valid[tid]: return   // fault injection has priority
+    aligned_addr = fetchBufferAlignPC(vaddr)
+
+    // Check if request already pending for this cache line
+    if hasPendingRequest(tid, aligned_addr): return
 
     fetchBufferPC[tid] = aligned_addr
     fetchBufferValid[tid] = false
-    memReq[tid] = new_request(aligned_addr, INST_FETCH)
+    issueIcacheRequest(tid, aligned_addr)    // Section 2.6
 
-    // ITLB translate
-    itlb_req_valid = 1
-    itlb_req_vaddr = aligned_addr
-    fetchStatus[tid] = ItlbWait
-
-finishTranslation(tid, fault, paddr):
-    // Three-way stale check
-    if fetchStatus[tid] != ItlbWait: discard; return
-    if req != memReq[tid]: discard; return
-    if req.vaddr != memReq[tid].vaddr: discard; return
-
-    if fault != NoFault:
-        if fetchQueue[tid].size < fetchQueueSize && numInst < fetchWidth:
-            buildInst(tid, NOP, fault=fault)
-            fetchStatus[tid] = TrapPending
-        else:
-            fault_pending_valid[tid] = 1
-            fault_pending_data[tid] = {fault, req}
-        return
-
-    if !isMemAddr(paddr):
-        fetchStatus[tid] = NoGoodAddr
-        return
-
-    // Send I-cache request
-    if icache_req_ready:
-        fetchStatus[tid] = IcacheWaitResponse
-    else:
-        retryPkt[tid] = pkt
-        cacheBlocked[tid] = 1
-        fetchStatus[tid] = IcacheWaitRetry
-
-processCacheCompletion(tid, pkt):
-    // Stale response discard
-    if fetchStatus[tid] != IcacheWaitResponse: discard; return
-    if pkt.req != memReq[tid]: discard; return
-
-    fetchBuffer[tid] = pkt.data
-    fetchBufferValid[tid] = 1
-    if checkStall(tid):
-        fetchStatus[tid] = Blocked
-    else:
-        fetchStatus[tid] = IcacheAccessComplete
+processIcacheResponses():
+    // Process all arrived responses (see Section 2.6 response flow)
+    // Populates fetchBuffer[tid] when next-in-order response arrives
 ```
 
 ### 3.3 Pre-Decode and Instruction Extraction
@@ -467,20 +576,22 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
 ```
 buildInst(tid, staticInst, this_pc, next_pc):
     seq = instSeqNum++
-    inst = DynInstPool.alloc()
+    inst = fetchQueue[tid].push_tail()    // StorageManager alloc
     inst.seqNum = seq
     inst.tid = tid
     inst.pc = this_pc
     inst.predPC = next_pc
-    inst.opClass = decode_opClass(machInst)
-    inst.numSrcRegs = decode_numSrcRegs(machInst)
-    inst.numDestRegs = decode_numDestRegs(machInst)
-    inst.srcRegIdx = decode_srcRegIdx(machInst)
-    inst.destRegIdx = decode_destRegIdx(machInst)
-    inst.isDelayedCommit = staticInst.isDelayedCommit()
-    fetchQueue[tid].push(inst)
-    delayedCommit[tid] = inst.isDelayedCommit
+    inst.size = decoder.instSize
+    inst.isBranch = decoder.isBranch
+    inst.isCall = decoder.isCall
+    inst.isReturn = decoder.isReturn
+    inst.isUncond = decoder.isUncond
+    inst.branchType = decoder.branchType
+    inst.fetchTick = currentTick
+    delayedCommit[tid] = staticInst.isDelayedCommit()
 ```
+
+> **Note:** Register index fields (`numSrcRegs`, `numDestRegs`, `srcRegIdx[]`, `destRegIdx[]`), `opClass`, `staticOpcode`, and `isNop` are NOT set by Fetch. These are populated by the Decode stage.
 
 ### 3.6 Fetch Queue Drain to Decode
 
@@ -551,28 +662,41 @@ doSquash(new_pc, tid):
     fetchOffset[tid] = 0
     macroop[tid] = NULL
     decoder[tid].reset()
-    memReq[tid] = NULL               // stale response will be discarded
     cacheBlocked[tid] = 0            // per-thread: safe to clear on squash
-    retryPkt[tid] = NULL
     fetchStatus[tid] = Squashing
-    fetchQueue[tid].clear()           // synchronous head/tail pointer reset
+    fetchQueue[tid].flush_all()       // StorageManager flush: head/tail reset, background FSM clears valid bits
     delayedCommit[tid] = true         // conservative: prevent interrupts during recovery
+    resteering[tid] = false           // squash invalidates any pending resteer
+    fetchBufferValid[tid] = false     // squash invalidates buffered data
+    faultPendingValid[tid] = false    // squash cancels deferred faults
+    faultPendingData[tid] = 0
+    onSquashOrResteer(tid)            // mark outstanding I-cache txn_ids for discard
 ```
 
 ### 3.9 Fault Handling
 
-**Description:** Translation faults are embedded in a NOP DynInst and flow through the pipeline to Commit. If fetchQueue is full, fault is deferred.
+**Description:** Translation faults (reported by I-cache in `icache_resp_fault`) are embedded in a NOP DynInst and flow through the pipeline to Commit. Faults are deferred if the fetchQueue is full (no room for the fault-carrying NOP) or if `delayedCommit[tid]` is set (during micro-op sequences, faults must wait until the sequence completes).
 
-**Trigger:** `itlb_resp_fault != NoFault` in `finishTranslation()`.
+**Trigger:** `icache_resp_fault != 0` in I-cache response (processed via reorder buffer, Section 2.6).
 
 **Input data:** Fault, request pointer.
 
-**Output data:** NOP DynInst with `fd_inst_fault = fault`, `fd_inst_not_an_inst = 1`.
+**Output data:** NOP DynInst with `fd_inst_fault = fault`, `fd_inst_is_macroop = 0`.
 
 **Deferred fault mechanism:**
 ```
+// In processIcacheResponse() when fault != 0:
+if fault != NoFault:
+    if fetchQueue.size >= fetchQueueSize || delayedCommit[tid]:
+        // Defer: no room or in micro-op sequence
+        fault_pending_valid[tid] = 1
+        fault_pending_data[tid] = {fault, vaddr}
+    else:
+        buildInst(tid, NOP, fault=fault)
+        fetchStatus[tid] = TrapPending
+
 // Each cycle, check deferred fault before normal extraction
-if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fetchWidth:
+if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fetchWidth && !delayedCommit[tid]:
     buildInst(tid, NOP, fault=fault_pending_data[tid].fault)
     fault_pending_valid[tid] = 0
     fetchStatus[tid] = TrapPending
@@ -584,7 +708,7 @@ if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fet
 
 **Trigger:** `issuePipelinedIfetch[tid] == 1` at end of `tick()`.
 
-**Pre-conditions (all must be false):** `IcacheWaitResponse`, `ItlbWait`, `FtqWait`, `IcacheWaitRetry`, `QuiescePending`, `curMacroop`, `isRomMicroPC`, `cacheBlocked[tid]`.
+**Pre-conditions (all must be false):** `FtqWait`, `QuiescePending`, `curMacroop`, `isRomMicroPC`, `cacheBlocked[tid]`.
 
 **Pseudo code:**
 ```
@@ -592,8 +716,8 @@ pipelineIcacheAccesses(tid):
     if cacheBlocked[tid]: return
     if curMacroop: return
     if isRomMicroPC(pc[tid].microPC()): return
-    if fetchStatus[tid] in {IcacheWaitResponse, ItlbWait, IcacheWaitRetry, FtqWait, QuiescePending}: return
-    fetchCacheLine(tid)
+    if fetchStatus[tid] in {FtqWait, QuiescePending}: return
+    issueIcacheRequest(tid, fetchBufferAlignPC(pc[tid]))
 ```
 
 ### 3.11 SMT Fetch Policy
@@ -628,7 +752,7 @@ pipelineIcacheAccesses(tid):
 
 **Release:** `drainResume()` clears `stalls[tid].drain` for all threads.
 
-**Drain sanity:** `isDrained()` checks: all fetchQueues empty, all threads Idle or Blocked with drain set, no `cacheBlocked[tid]`, no `fault_pending_valid[tid]`, no `interruptPending`, all `memReq[tid] == NULL`.
+**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads Idle or Blocked with drain set, no `cacheBlocked[tid]`, no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
 
 ---
 
@@ -638,12 +762,8 @@ pipelineIcacheAccesses(tid):
 
 | Stage | Cycles | Function |
 |-------|--------|----------|
-| **F0: PC Select** | 1 | Select thread (SMT policy), compute `fetchAddr` from `pc[tid] + fetchOffset[tid]` |
-| **F1: Buffer Check** | 1 | Check `fetchBufferValid[tid]` and `fetchBufferPC[tid] == fetchBufferBlockPC`. If miss, initiate I-cache request |
-| **F2: Decode Feed** | 1 | Copy `instSize` bytes from `fetchBuffer[tid]` at `blkOffset` to decoder |
-| **F3: Decode** | 1–2 | Decoder produces `staticInst`. For macro-ops, extract micro-op |
-| **F4: Build Inst** | 1 | Allocate sequence number, create DynInst, push to `fetchQueue[tid]` |
-| **F5: PC Update** | 1 | `bac->updatePC()` + `updatePreDecode()` (combinational within Fetch boundary) |
+| **F0: PC Select + Buffer Check** | 1 | Select thread (SMT policy), compute `fetchAddr` from `pc[tid] + fetchOffset[tid]`. Check `fetchBufferValid[tid]` and `fetchBufferPC[tid] == fetchBufferBlockPC`. If miss, issue I-cache request |
+| **F1: Pre-Decode + Build + PC Update** | 1 | Extract instruction bytes from `fetchBuffer[tid]` at `blkOffset`, pre-decode (size/type), create DynInst, push to `fetchQueue[tid]`, `bac->updatePC()` + `updatePreDecode()` (combinational) |
 
 ### 4.2 Per-Cycle Phase Ordering
 
@@ -653,34 +773,30 @@ Cycle N (tick):
     - Read backward bus signals
     - Update fetchStatus[tid]
     - Process drain stall (same-cycle from Commit)
-  Phase 2: Fetch Execution (fetch)
+  Phase 2: I-Cache Response Processing
+    - Process all arrived I-cache responses (reorder, stale check)
+    - Populate fetchBuffer when next-in-order response available
     - IcacheAccessComplete → Running transition
+  Phase 3: Fetch Execution (fetch)
     - FTQ head read / range check
-    - Inner instruction extraction loop (F0–F5)
-  Phase 3: Pipeline Prefetch (pipelineIcacheAccesses)
+    - Inner instruction extraction loop (F0–F1)
+  Phase 4: Pipeline Prefetch (pipelineIcacheAccesses)
     - Issue next I-cache request if buffer boundary crossed
-  Phase 4: Output Drain
+  Phase 5: Output Drain
     - Drain fetchQueue → toDecode (up to decodeWidth)
     - Round-robin across active, non-stalled threads
 ```
 
 ### 4.3 I-Cache Access Latency
 
-| Event | Latency | State Transitions |
-|-------|---------|-------------------|
-| I-cache hit (L1I=2 cycles) | 3 cycles | `Running` → `ItlbWait` → `IcacheWaitResponse` → `IcacheAccessComplete` → `Running` |
-| I-cache miss | Variable (10–40+) | `Running` → `IcacheWaitResponse` → (stall) → `IcacheAccessComplete` → `Running` |
-| I-cache NACK | 0 (same cycle) | `Running` → `IcacheWaitRetry` → (retry) → `IcacheWaitResponse` |
+| Event | Latency | Notes |
+|-------|---------|-------|
+| I-cache hit (L1I) | 2–3 cycles | Request → response (ITLB + cache access handled by I-cache) |
+| I-cache miss | Variable (10–40+) | Fetch continues with other cache lines; reorder buffer holds pending responses |
+| I-cache NACK | 0 (same cycle) | `cacheBlocked[tid]=1`, retry on next cycle |
+| Multiple outstanding | Pipelined | 1 request/cycle/thread; responses arrive out-of-order, reordered by `txn_id` |
 
-### 4.4 ITLB Access Latency
-
-| Event | Latency |
-|-------|---------|
-| ITLB hit | 1 cycle |
-| ITLB miss (page table walk) | Variable (5–30+ cycles) |
-| ITLB fault | 1+ cycle (deferred if fetchQueue full) |
-
-### 4.5 Backward Bus Signal Delays
+### 4.4 Backward Bus Signal Delays
 
 | Source → Destination | Delay | Notes |
 |---------------------|-------|-------|
@@ -690,7 +806,7 @@ Cycle N (tick):
 | Commit → Fetch (drain) | 0 cycles | Same-cycle wire, bypasses pipeline register |
 | IEW → Fetch (SMT policy) | 1 cycle | `iewToFetchDelay` |
 
-### 4.6 Fetch Redirect Timelines
+### 4.5 Fetch Redirect Timelines
 
 **Commit-originated squash:**
 ```
@@ -720,7 +836,7 @@ BAC.generateFetchTargets() → predict() → FTQ.insert()
     ↓
 FTQ.head → Fetch.readHead() → curFT
     ↓
-Fetch: I-cache request → ITLB translate → I-cache response → fetchBuffer
+Fetch: I-cache request (vaddr, txn_id) → I-cache response → icacheRespBuffer → fetchBuffer
     ↓
 Fetch: Pre-decode → buildInst() → fetchQueue
     ↓
@@ -729,11 +845,14 @@ Fetch: Drain fetchQueue → fetch_to_decode → Decode
 
 ### 5.2 I-Cache Miss Flow
 
+> **Note:** ITLB translation and I-cache miss handling are performed entirely by the external I-cache. Fetch only issues virtual PC requests and consumes responses. Fetch does not track ITLB states or page table walks.
+
 ```
 Fetch detects buffer miss
-    → fetchCacheLine() → ITLB translate → ItlbWait
-    → finishTranslation() → I-cache request → IcacheWaitResponse
-    → processCacheCompletion() → fetchBuffer populated → IcacheAccessComplete
+    → issue I-cache request (vaddr, txn_id) → continue fetching other cache lines
+    → I-cache response arrives (out-of-order, matched by txn_id)
+    → write to icacheRespBuffer at reorder position
+    → when next-in-order response arrives → populate fetchBuffer → IcacheAccessComplete
     → Running → instruction extraction resumes
 ```
 
@@ -759,8 +878,10 @@ Fetch extracts instruction → updatePC() → updatePreDecode()
 
 ### 5.5 Fault Flow
 
+> **Note:** Translation faults are reported by the I-cache in `icache_resp_fault`. Fetch never interfaces directly with the ITLB.
+
 ```
-ITLB translation → fault != NoFault
+I-cache response with fault != 0
     → fetchQueue has room: buildInst(NOP, fault) → TrapPending
     → fetchQueue full: fault_pending_valid=1 → retry next cycle → TrapPending
     → NOP DynInst flows: Fetch → Decode → Rename → IEW → Commit (handles fault)
@@ -770,7 +891,7 @@ ITLB translation → fault != NoFault
 
 ## 6. Control FSM States, Transitions and Actions
 
-### 6.1 Per-Thread Fetch FSM (12 States)
+### 6.1 Per-Thread Fetch FSM (9 States)
 
 ```
                         +-----------+
@@ -781,60 +902,50 @@ ITLB translation → fault != NoFault
           +-------------------+-------------------+     |
           |                   |                   |     |
      +----v----+    +---------v--------+    +-----v-------+
-     | Running  |--->|IcacheWaitResponse|   | Squashing   |<-------+
+     | Running  |--->|IcacheAccessComplete|  | Squashing   |<-------+
      +----+----+    +---------+--------+    +-----+-------+        |
           |                   |                   |                 |
-          | cache miss        | response          | squash done     |
-          |                   v                   |                 |
-          |     +=============================+   |                 |
-          |     |‖IcacheAccessComplete‖(transient)|                 |
-          |     +=============================+   |                 |
-          |                   |                   |                 |
-          | ITLB request      |                   |                 |
-          +---->+--------+    |                   |                 |
-                |ItlbWait|    |                   |                 |
-                +---+----+    |                   |                 |
-                    |         |                   |                 |
-          fault     | translated                   |                 |
-          +---------+-------+                      |                 |
-          |                 |                      |                 |
-          v                 v                      |                 |
-  +----------+    +---------+-----------+          |                 |
-  |TrapPending|   | IcacheWaitRetry     |          |                 |
-  +----------+    +---------+-----------+          |                 |
-          ^                 | retry                |                 |
-          |                 v                      |                 |
-          |     +-----------+--------+             |                 |
-          +-----|    Blocked         |<------------+                 |
-                +--------+----------+              |                 |
-                         |                         |                 |
-                +--------v--------+                |                 |
-                |  FtqWait        |                |                 |
-                +-----------------+                |                 |
-                         |                         |                 |
-                +--------v--------+   squash       |                 |
-                |  NoGoodAddr     |----------------+                 |
-                +-----------------+                                  |
-                         |                                            |
-                +--------v--------+                                  |
-                | QuiescePending  |----------------------------------+
-                +-----------------+    squash
+          | buffer miss       | data ready        | squash done     |
+          | (no pending)      | (next cycle)      |                 |
+          +-------> ?         v                   |                 |
+          |         |    +----+----+               |                 |
+          |         |    | Running |<--------------+                 |
+          |         |    +---------+                                 |
+          |                                                     |
+          +---->+--------+                                      |
+                | Blocked |<-------------------------------------+
+                +---+----+
+                    |
+                +---v--------+
+                | FtqWait    |
+                +------------+
+                    |
+                +---v--------+    squash
+                | NoGoodAddr |-----------+
+                +------------+           |
+                +---v--------+           |
+                |QuiescePending|---------+
+                +------------+     squash
+                +---v--------+
+                |TrapPending |---------+
+                +------------+         |
+                                       |
+                       +---------------+
 ```
+
+> **Note:** `ItlbWait`, `IcacheWaitResponse`, and `IcacheWaitRetry` states are removed. ITLB and I-cache miss handling are external to the Fetch block. Fetch issues I-cache requests and consumes responses via the reorder buffer mechanism (Section 2.6). `IcacheAccessComplete` is the only I-cache-related state — a transient state indicating data is available.
 
 ### 6.2 State Descriptions
 
 | State | Encoding | Description |
 |-------|----------|-------------|
-| `Running` | 0 | Normal fetch. Instructions extracted from fetch buffer, pushed to fetchQueue |
+| `Running` | 0 | Normal fetch. Instructions extracted from fetch buffer, pushed to fetchQueue. May issue I-cache requests for missing cache lines |
 | `Idle` | 1 | No work. Transitions to `Running` on activation |
-| `Squashing` | 2 | Being squashed/redirected. FetchQueue cleared, decoder reset. Transitions to `Running`/`FtqWait` next cycle |
+| `Squashing` | 2 | Being squashed/redirected. FetchQueue flushed, decoder reset. Transitions to `Running`/`FtqWait` next cycle |
 | `Blocked` | 3 | Drain stall from Commit. No fetchQueue drain |
 | `TrapPending` | 5 | Fault pending. Stalls until Commit handles or squash redirects |
 | `QuiescePending` | 6 | Quiesce instruction detected. Woken by `wakeFromQuiesce(tid)` |
-| `ItlbWait` | 7 | ITLB translation in flight |
-| `IcacheWaitResponse` | 8 | I-cache request in flight |
-| `IcacheWaitRetry` | 9 | I-cache NACK'd (MSHR full). `cacheBlocked[tid]=1` |
-| `IcacheAccessComplete` | 10 | Transient: I-cache data available. Resolves to `Running` at next cycle boundary (single-phase FSM) |
+| `IcacheAccessComplete` | 10 | Transient: I-cache data available for the next-in-order cache line. Resolves to `Running` at next cycle boundary |
 | `FtqWait` | 11 | Waiting for FTQ entry (decoupled mode). Transitions to `Running` when FTQ non-empty |
 | `NoGoodAddr` | 12 | Translated address outside physical memory. Stalls until squash |
 
@@ -842,23 +953,13 @@ ITLB translation → fault != NoFault
 
 | Current State | Condition | Next State | Action |
 |---------------|-----------|------------|--------|
-| `Running` | I-cache buffer miss | `ItlbWait` | Issue `fetchCacheLine()` → ITLB |
-| `Running` | ITLB success, I-cache accepts | `IcacheWaitResponse` | `icache_req_valid=1, icache_req_ready=1` |
-| `Running` | ITLB success, I-cache NACK | `IcacheWaitRetry` | Save `retryPkt[tid]`, `cacheBlocked[tid]=1` |
-| `Running` | ITLB fault | `TrapPending` | Create fault-carrying NOP DynInst |
-| `Running` | Physical address out of range | `NoGoodAddr` | Stall |
-| `Running` | Quiesce instruction | `QuiescePending` | Halt fetch |
+| `Running` | I-cache buffer miss, no pending request for this line | `Running` | Issue I-cache request (vaddr, txn_id); continue fetching from other available cache lines |
+| `Running` | I-cache buffer miss, pending request exists | `Running` | Wait for response; continue fetching from other available cache lines |
+| `Running` | I-cache response with fault | `TrapPending` | Create fault-carrying NOP DynInst |
 | `Running` | Commit squash | `Squashing` | `doSquash()` |
 | `Running` | Decode squash | `Squashing` | `doSquash()` |
 | `Running` | Drain stall | `Blocked` | `checkStall()` returns true |
-| `IcacheWaitResponse` | `processCacheCompletion()` | `IcacheAccessComplete` (or `Blocked` if stalled) | Copy data to `fetchBuffer[tid]` |
-| `IcacheWaitResponse` | Squash arrives | `Squashing` | `memReq[tid]=NULL`, stale response discarded |
-| `IcacheWaitRetry` | Retry succeeds | `IcacheWaitResponse` | Clear `cacheBlocked[tid]` |
-| `IcacheWaitRetry` | Squash arrives | `Squashing` | `retryPkt[tid]=NULL`, `cacheBlocked[tid]=0` |
-| `ItlbWait` | Translation callback (success) | `IcacheWaitResponse` or `IcacheWaitRetry` | Depends on I-cache response |
-| `ItlbWait` | Translation callback (fault, queue has room) | `TrapPending` | Build fault NOP |
-| `ItlbWait` | Translation callback (fault, queue full) | `ItlbWait` (deferred) | `fault_pending_valid[tid]=1` |
-| `ItlbWait` | Squash arrives | `Squashing` | `memReq[tid]=NULL` |
+| `Running` | Quiesce instruction | `QuiescePending` | Halt fetch |
 | `IcacheAccessComplete` | Next cycle boundary | `Running` | Single-phase FSM: registered transition |
 | `Squashing` | Next cycle, no squash/block | `Running` or `FtqWait` | `FtqWait` if FTQ empty |
 | `Blocked` | Drain stall released | `Running` or `FtqWait` | `FtqWait` if FTQ empty |
@@ -874,7 +975,7 @@ ITLB translation → fault != NoFault
 | Status | Condition |
 |--------|-----------|
 | `Active` | Any thread in `Running`, `Squashing`, or `IcacheAccessComplete` |
-| `Inactive` | All threads in `Idle`, `Blocked`, `ItlbWait`, `IcacheWaitResponse`, `IcacheWaitRetry`, `FtqWait`, `NoGoodAddr`, `QuiescePending`, or `TrapPending` |
+| `Inactive` | All threads in `Idle`, `Blocked`, `FtqWait`, `NoGoodAddr`, `QuiescePending`, or `TrapPending` |
 
 ### 6.5 Reset and Initialization
 
@@ -886,15 +987,15 @@ ITLB translation → fault != NoFault
 | `fetchBufferPC[tid]` | 0 |
 | `fetchBufferValid[tid]` | false |
 | `cacheBlocked[tid]` | false |
-| `memReq[tid]` | NULL |
-| `retryPkt[tid]` | NULL |
 | `macroop[tid]` | NULL |
 | `delayedCommit[tid]` | false |
 | `stalls[tid].decode` | false |
 | `stalls[tid].drain` | false |
-| `fetchQueue[tid]` | empty |
 | `resteering[tid]` | false |
 | `fault_pending_valid[tid]` | false |
+| `fetchQueue` | empty (all entries Free) |
+| `icacheLinkedBuf` | empty (all entries Free) |
+| `nextTxnId` | 0 |
 | `instSeqNum` | 0 |
 | `interruptPending` | false |
 
@@ -910,14 +1011,17 @@ Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus
 | `decodeWidth` | 8 | Max instructions drained to decode per cycle |
 | `fetchQueueSize` | 32 | Per-thread fetchQueue depth (≥ `2 × MaxWidth`) |
 | `fetchBufferSize` | ≤ cacheBlkSize | Fetch buffer segment size (power of 2) |
-| `numInsts` | `fetchBufferSize / instSize` | Max instruction chunks per segment (derived) |
+| `numInsts` | `fetchBufferSize / minInstSize` | Max instruction chunks per segment (derived, using min inst size for RVC) |
 | `numThreads` | 1 | Hardware threads (≤ `MaxThreads`) |
 | `numFetchingThreads` | numThreads | Threads fetched per cycle |
 | `fetchPolicy` | RoundRobin | SMT arbitration policy |
 | `maxFTPerCycle` | 2 | Max FTQ entries consumed per cycle (FTQ spec defaults to 1; CL model uses 2 for higher throughput) |
 | `maxTakenPredPerCycle` | 2 | Max taken predictions consumed per cycle (FTQ spec defaults to 1; CL model uses 2 for higher throughput) |
-| `instSize` | ISA-dependent | Byte size per decoder feed (4 for RISC-V) |
+| `minInstSize` | 2 | Minimum instruction byte size (2 for RVC, 4 for base RISC-V) |
+| `maxInstSize` | 4 | Maximum instruction byte size |
 | `cacheBlkSize` | 64 | I-cache block size in bytes |
+| `maxOutstandingIcacheReqs` | 4 | Max outstanding I-cache requests per thread |
+| `icacheRespBufferDepth` | `maxOutstandingIcacheReqs` | I-cache response reorder buffer depth per thread |
 | `commitToFetchDelay` | 1 | Pipeline register delay (cycles) |
 | `decodeToFetchDelay` | 1 | Pipeline register delay (cycles) |
 | `fetchToBacDelay` | 1 | Pipeline register delay (cycles) |

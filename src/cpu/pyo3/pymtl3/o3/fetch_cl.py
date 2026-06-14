@@ -616,7 +616,7 @@ class FetchCL(Component):
             """Update global Active/Inactive status.
 
             Spec reference: Fetch Block Spec Section 5.3 Global Stage Status.
-            Active if any thread is Running or IcacheAccessComplete.
+            Active if any thread is Running, Squashing, or IcacheAccessComplete.
             Writes to _next_global_status; latched in @update_ff.
             """
             # Parallel scan: OK for small MaxThreads (<=8)
@@ -625,6 +625,7 @@ class FetchCL(Component):
                 status = pt.get_status()
                 if status in (
                     FetchStatus.Running,
+                    FetchStatus.Squashing,
                     FetchStatus.IcacheAccessComplete,
                 ):
                     s._next_global_status = FetchGlobalStatus.Active
@@ -880,10 +881,24 @@ class FetchCL(Component):
 
         @update_once
         def up_dispatch():
-            """Dispatch buffered CallerIfcCL requests with rdy() checks."""
-            if s._caller_icache_req_valid and s.icache_req.rdy():
-                s.icache_req(s._caller_icache_req)
-                s._caller_icache_req_valid = False
+            """Dispatch buffered CallerIfcCL requests with rdy() checks.
+
+            Spec reference: Fetch Block Spec Section 1.6 I-Cache handshake.
+            When I-cache NACKs (rdy()=False), set cacheBlocked and
+            transition to IcacheWaitRetry.
+            """
+            if s._caller_icache_req_valid:
+                if s.icache_req.rdy():
+                    s.icache_req(s._caller_icache_req)
+                    s._caller_icache_req_valid = False
+                else:
+                    # I-cache NACK: save retryPkt, set cacheBlocked
+                    # Spec reference: Fetch Block Spec Section 1.6
+                    tid = s._caller_icache_req.icache_req_tid
+                    pt = s._per_thread[tid]
+                    pt.set_cache_blocked(True)
+                    pt.set_status(FetchStatus.IcacheWaitRetry)
+                    s._caller_icache_req_valid = False
 
             if s._caller_itlb_req_valid and s.itlb_req.rdy():
                 s.itlb_req(s._caller_itlb_req)

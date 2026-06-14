@@ -1,8 +1,8 @@
 # O3 Control — High-Level Block Specification
 
-> **Child specs:** [Decode_Block_Spec.md](Decode_Block_Spec.md), [Rename_Block_Spec.md](Rename_Block_Spec.md), [Commit_Block_Spec.md](Commit_Block_Spec.md), [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md), [FreeList_Block_Spec.md](FreeList_Block_Spec.md), [ROB_Block_Spec.md](ROB_Block_Spec.md)
+> **Child specs:** [Rename_Block_Spec.md](Rename_Block_Spec.md), [Commit_Block_Spec.md](Commit_Block_Spec.md), [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md), [FreeList_Block_Spec.md](FreeList_Block_Spec.md), [ROB_Block_Spec.md](ROB_Block_Spec.md)
 > **Sibling specs:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md), [O3_Execution_Spec.md](O3_Execution_Spec.md)
-> **gem5 reference:** `src/cpu/o3/decode.hh`, `src/cpu/o3/decode.cc`, `src/cpu/o3/rename.hh`, `src/cpu/o3/rename.cc`, `src/cpu/o3/commit.hh`, `src/cpu/o3/commit.cc`, `src/cpu/o3/rename_map.hh`, `src/cpu/o3/rename_map.cc`, `src/cpu/o3/free_list.hh`, `src/cpu/o3/free_list.cc`, `src/cpu/o3/rob.hh`, `src/cpu/o3/rob.cc`
+> **gem5 reference:** `src/cpu/o3/rename.hh`, `src/cpu/o3/rename.cc`, `src/cpu/o3/commit.hh`, `src/cpu/o3/commit.cc`, `src/cpu/o3/rename_map.hh`, `src/cpu/o3/rename_map.cc`, `src/cpu/o3/free_list.hh`, `src/cpu/o3/free_list.cc`, `src/cpu/o3/rob.hh`, `src/cpu/o3/rob.cc`
 
 ---
 
@@ -10,9 +10,13 @@
 
 ### 1.1 Scope
 
-This spec describes the **O3 control subsystem**: the pipeline stages and shared resources responsible for instruction decode, register renaming, resource management, program-order tracking, and in-order retirement. It covers the Decode, Rename, and Commit pipeline stages, plus the shared control resources: RenameMap, FreeList, and ROB.
+This spec describes the **O3 control subsystem**: the pipeline stages and shared resources responsible for register renaming, resource management, program-order tracking, and in-order retirement. It covers the Rename and Commit pipeline stages, plus the shared control resources: RenameMap, FreeList, and ROB.
+
+> **Note:** The Decode stage was previously part of O3 Control but has been moved to the Frontend subsystem. Decode operates on pre-renamed instructions and its early mispredict detection is now internal to Frontend. See [Frontend_Block_Spec.md](Frontend_Block_Spec.md) and [Decode_Block_Spec.md](Decode_Block_Spec.md).
 
 The control subsystem is the **orchestration layer** of the O3 CPU. It does not perform computation or store register values — instead, it manages the metadata that enables correct out-of-order execution: register mappings, resource availability, program order, and precise exception state.
+
+The **Frontend→Control boundary** is at the `decode_to_rename` interface. Instructions entering Control already carry full architectural-level metadata (opClass, register indices, flags) from the Frontend's Decode stage.
 
 ### 1.2 Block Hierarchy
 
@@ -20,18 +24,18 @@ The control subsystem is the **orchestration layer** of the O3 CPU. It does not 
 ┌──────────────────────────────────────────────────────────────────────┐
 │                          O3 CONTROL                                  │
 │                                                                      │
-│  ┌──────────┐    ┌──────────┐    ┌──────────┐                       │
-│  │  Decode  │───→│  Rename  │───→│  Commit  │                       │
-│  │          │    │          │    │          │                       │
-│  │ - fwd    │    │ - rename │    │ - retire │                       │
-│  │ - early  │    │ - struct │    │ - trap   │                       │
-│  │   mispr  │    │   hazard │    │ - squash │                       │
-│  │ - skid   │    │ - serial │    │ - intr   │                       │
-│  └──────────┘    └────┬─────┘    └────┬─────┘                       │
-│                       │               │                              │
-│          ┌────────────┼───────────────┼──────────────┐              │
-│          │            │               │              │              │
-│          ▼            ▼               ▼              ▼              │
+│  ┌──────────┐    ┌──────────┐                                       │
+│  │  Rename  │───→│  Commit  │                                       │
+│  │          │    │          │                                       │
+│  │ - rename │    │ - retire │                                       │
+│  │ - struct │    │ - trap   │                                       │
+│  │   hazard │    │ - squash │                                       │
+│  │ - serial │    │ - intr   │                                       │
+│  └────┬─────┘    └────┬─────┘                                       │
+│       │               │                                              │
+│          ┌────────────┼───────────────┐                              │
+│          │            │               │                              │
+│          ▼            ▼               ▼                              │
 │  ┌────────────┐ ┌──────────┐ ┌──────────────────────────┐          │
 │  │ RenameMap  │ │ FreeList │ │          ROB             │          │
 │  │            │ │          │ │                          │          │
@@ -42,38 +46,36 @@ The control subsystem is the **orchestration layer** of the O3 CPU. It does not 
 │  └────────────┘ └──────────┘ └──────────────────────────┘          │
 │                                                                      │
 │  Interfaces:                                                         │
-│    fetch_to_decode  ← from Frontend                                 │
-│    decode_to_rename → to Rename                                     │
-│    rename_to_iew    → to Execution                                  │
-│    iew_to_commit    ← from Execution                                │
-│    rename_sb_req    → to Scoreboard (in Execution)                  │
-│    backward_ctrl    ↔ Backward Control Bus (to Frontend, Execution) │
+│    decode_to_rename  ← from Frontend                                │
+│    rename_to_iew     → to Execution                                 │
+│    iew_to_commit     ← from Execution                               │
+│    rename_sb_req     → to Scoreboard (in Execution)                  │
+│    backward_ctrl     ↔ Backward Control Bus (to Frontend, Execution) │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 1.3 Pipeline Position
 
 ```
-  Frontend → [Decode] → [Rename] → IEW → [Commit]
-                 ↑          │        │        │
-                 │          ▼        ▼        │
-                 │     ┌────────────────────┐ │
-                 │     │  Shared Control    │ │
-                 │     │  Resources:        │ │
-                 │     │  RenameMap         │ │
-                 │     │  FreeList          │ │
-                 │     │  ROB               │ │
-                 │     └────────────────────┘ │
-                 └── Backward Control Bus ────┘
+  Frontend → [Rename] → IEW → [Commit]
+                │        │        │
+                ▼        ▼        │
+           ┌────────────────────┐ │
+           │  Shared Control    │ │
+           │  Resources:        │ │
+           │  RenameMap         │ │
+           │  FreeList          │ │
+           │  ROB               │ │
+           └────────────────────┘ │
+           └── Backward Control Bus ──┘
 ```
 
-The control stages form a linear pipeline (Decode → Rename → Commit) that processes instructions in order. The shared control resources sit to the side, consulted and updated by the pipeline stages at each step. The backward control bus carries squash signals, stall signals, and resource occupancy counts from downstream stages back to upstream stages.
+The control stages form a linear pipeline (Rename → Commit) that processes instructions in order. Rename is the entry point, receiving fully decoded instructions from the Frontend's Decode stage via `decode_to_rename`. The shared control resources sit to the side, consulted and updated by the pipeline stages at each step. The backward control bus carries squash signals, stall signals, and resource occupancy counts from downstream stages back to upstream stages (including the Frontend).
 
 ### 1.4 Sub-Block Summary
 
 | Block | Role | Key Data Structures |
 |-------|------|---------------------|
-| **Decode** | Instruction forwarding, early PC-relative branch mispredict detection, backpressure management | Per-thread inst queue, skid buffer |
 | **Rename** | Register renaming (arch→phys), structural hazard checking, serialization handling, squash recovery | Per-thread inst queue, skid buffer, history buffer (gem5) / ROB walk (HW) |
 | **Commit** | In-order retirement, architectural state update, trap/fault handling, squash initiation, interrupt handling | Per-thread PC, youngestSeqNum, trap state |
 | **RenameMap** | Arch→phys register mapping table. Speculative map updated by Rename; architectural map updated by Commit | Per-class per-thread SRAM lookup tables |
@@ -86,10 +88,10 @@ The control stages form a linear pipeline (Decode → Rename → Commit) that pr
 
 ### 2.1 Instruction State Through the Control Subsystem
 
-An instruction enters the control subsystem from Fetch as a `DynInst` carrying the decoded pyisa `Instruction` object (opClass, flags, arch register indices, predicted PC). The control subsystem progressively enriches it:
+An instruction enters the control subsystem from the Frontend's Decode stage as a `DynInst` carrying the fully decoded pyisa `Instruction` object (opClass, flags, arch register indices, predicted PC). The control subsystem progressively enriches it:
 
 ```
-DynInst entering Decode (from Fetch):
+DynInst entering Rename (from Frontend Decode):
   ├── staticInst       (pyisa Instruction: opClass, flags: IsLoad, IsStore, IsControl, IsDirectCtrl, ...)
   ├── seqNum           (unique sequence number)
   ├── pc / predPC      (actual and predicted next PC)
@@ -97,10 +99,8 @@ DynInst entering Decode (from Fetch):
   ├── numSrcRegs       (from decode_numSrcRegs(machInst))
   ├── numDestRegs      (from decode_numDestRegs(machInst))
   ├── srcRegIdx[]      (from decode_srcRegIdx(machInst): architectural source register indices)
-  └── destRegIdx[]     (from decode_destRegIdx(machInst): architectural destination register indices)
-
-State added by Decode:
-  └── canIssue         (set if numSrcRegs == 0)
+  ├── destRegIdx[]     (from decode_destRegIdx(machInst): architectural destination register indices)
+  └── canIssue         (set by Decode if numSrcRegs == 0)
 
 State added by Rename:
   ├── renamedSrcIdx[]  (physical register IDs from RenameMap lookup)
@@ -181,15 +181,7 @@ The ROB supports these operations:
 
 ## 3. Data and Instruction Flow
 
-### 3.1 Decode Flow
-
-Decode is a lightweight pass-through stage. Instructions arrive from Fetch already decoded (the pyisa `Instruction` object was created in Fetch). Decode performs:
-
-1. **Forwarding:** Pass instructions from `fetch_to_decode` to `decode_to_rename`, up to `decodeWidth` per cycle.
-2. **Early mispredict detection:** For direct PC-relative branches (unconditional or predicted-taken conditional), compute the actual branch target via `decoded.branch_target(pc)` and compare against the predicted target. On mismatch, squash immediately via the backward bus to Fetch — bypassing IEW and Commit entirely.
-3. **Backpressure:** If Rename stalls, absorb excess instructions into the per-thread skid buffer and signal Fetch to stop sending.
-
-### 3.2 Rename Flow
+### 3.1 Rename Flow
 
 Rename is the stage where the key control transformation happens — converting architectural register names to physical register names. For each instruction:
 
@@ -218,7 +210,7 @@ For each destination register (from `numDestRegs` / `destRegIdx[i]`):
 **Step 5 — Forward to IEW:**
 Write the fully renamed `DynInst` to the `rename_to_iew` interface.
 
-### 3.3 RenameMap + FreeList Workflow
+### 3.2 RenameMap + FreeList Workflow
 
 The two control resources work together during rename. The Scoreboard (in Execution) is also consulted:
 
@@ -239,7 +231,7 @@ Rename receives instruction with arch src/dest registers
                 └── Record (seqNum, arch_reg, newPhysReg, prevPhysReg)
 ```
 
-### 3.4 Commit Flow
+### 3.3 Commit Flow
 
 Commit retires instructions in program order from the ROB head:
 
@@ -268,7 +260,7 @@ Commit is the central squash coordinator. It processes squashes from:
 
 For each squash, Commit validates the squash sequence number (must be older than the youngest valid ROB instruction), calls `rob->squash()`, and broadcasts the squash to all earlier stages via the backward bus.
 
-### 3.5 Squash and Speculative Restore Workflow
+### 3.4 Squash and Speculative Restore Workflow
 
 When a squash occurs, the control subsystem must restore the RenameMap to the correct pre-squash state and reclaim squashed physical registers. This is a multi-stage process:
 
@@ -302,7 +294,7 @@ The delay is necessary because squashed instructions may still be executing in I
 
 As squashed instructions reach the ROB head, Commit silently retires them (removes from ROB without architectural effect).
 
-### 3.6 Normal Commit-Time Register Reclamation
+### 3.5 Normal Commit-Time Register Reclamation
 
 Separately from squashes, when instructions commit normally, the old physical register (`prevPhysReg`) is freed:
 
@@ -372,10 +364,12 @@ This is how the FreeList is replenished during normal operation — each committ
 
 | Aspect | Description |
 |--------|-------------|
-| **Trigger** | Branch mispredict (IEW), memory violation (IEW), trap/fault (Commit), TC write (external), SquashAfter (Commit), or early mispredict (Decode) |
+| **Trigger** | Branch mispredict (IEW), memory violation (IEW), trap/fault (Commit), TC write (external), SquashAfter (Commit) |
 | **Pre-condition** | Squash sequence number is valid (older than youngest valid ROB instruction) |
 | **Actions** | Commit validates and broadcasts squash; ROB marks instructions as squashed; Rename restores RenameMap and updates Scoreboard; IEW invalidates IQ/LSQ entries; Frontend redirects Fetch to new PC |
 | **Post-condition** | Pipeline flushed of all instructions younger than squash point; RenameMap restored to pre-squash state; physical registers queued for reclamation |
+
+> **Note:** Early PC-relative mispredict detection is now handled internally by the Frontend's Decode stage. It does not broadcast to the backward control bus because the mispredicted branch has not left the Frontend yet. See [Decode_Block_Spec.md](Decode_Block_Spec.md) Section 3.2.
 
 ### 4.7 Trap Handling
 
@@ -385,15 +379,6 @@ This is how the FreeList is replenished during normal operation — each committ
 | **Pre-condition** | All prior stores have written back; no prior uncommitted instructions |
 | **Actions** | Call `cpu->trap()` to update ISA state (PC, cause register); set `commitStatus = TrapPending`; schedule trap squash event after `trapLatency` cycles |
 | **Post-condition** | Pipeline squashed; execution resumes at trap handler PC |
-
-### 4.8 Early Decode Mispredict
-
-| Aspect | Description |
-|--------|-------------|
-| **Trigger** | Direct PC-relative branch target mismatch detected at Decode |
-| **Pre-condition** | Instruction is `decoded.IsDirectCtrl` and (`decoded.IsUncondCtrl` or predicted taken) |
-| **Actions** | Decode writes squash directly to `toFetch` wire (bypasses IEW and Commit); Fetch redirects to correct target |
-| **Post-condition** | Pipeline squashed from Decode backward; younger instructions discarded before reaching Rename |
 
 ---
 
@@ -413,14 +398,13 @@ The control subsystem feeds renamed instructions into the execution subsystem an
 
 ### 5.2 Control ↔ Frontend
 
-The control subsystem sends squash and stall signals to the frontend via the backward bus:
+The control subsystem sends squash and stall signals to the frontend via the backward bus. Decode-originated signals (early mispredict, block/unblock) are now internal to the Frontend and no longer appear on the backward bus.
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
-| `toFetch.decodeInfo` | Decode → Frontend | Early mispredict squash, block/unblock |
-| `toFetch.renameInfo` | Rename → Frontend | Rename stall signals |
+| `decode_to_rename` | Frontend → Control | Fully decoded instructions from Frontend Decode (Frontend→Control boundary) |
 | `toFetch.commitInfo` | Commit → Frontend | Squash signals, `doneSeqNum`, PC redirect |
-| `fromFetch` | Frontend → Decode | Fetched instructions |
+| `toFetch.renameInfo` | Rename → Frontend | Rename stall signals (block/unblock) |
 
 ### 5.3 Backward Control Bus
 
@@ -428,12 +412,14 @@ The backward control bus is the central communication channel from downstream st
 
 | Signal | Source | Consumers | Purpose |
 |--------|--------|-----------|---------|
-| `squash` | Commit | Fetch, Decode, Rename, IEW | Initiate pipeline flush |
-| `robSquashing` | Commit | Fetch, Decode, Rename, IEW | Multi-cycle squash in progress |
+| `squash` | Commit | Frontend (Fetch), Rename, IEW | Initiate pipeline flush |
+| `robSquashing` | Commit | Frontend (Fetch), Rename, IEW | Multi-cycle squash in progress |
 | `doneSeqNum` | Commit | Rename, IEW | Committed sequence number for resource reclamation |
 | `nonSpecSeqNum` | Commit | IEW | Release non-speculative instruction |
 | `freeROBEntries` | Commit | Rename | ROB capacity for structural hazard check |
 | `freeIQEntries` | IEW | Rename | IQ capacity for structural hazard check |
 | `freeLQEntries` / `freeSQEntries` | IEW | Rename | LSQ capacity for structural hazard check |
-| `block` / `unblock` | Rename, IEW | Decode, Fetch | Backpressure signals |
-| `branchMispredict` | Decode, Commit | Fetch | Early/late mispredict redirect |
+| `block` / `unblock` | Rename, IEW | Frontend (Decode) | Backpressure signals (Rename stall → Decode skid buffer) |
+| `branchMispredict` | Commit | Frontend (Fetch) | Late mispredict redirect |
+
+> **Note:** Decode-originated backward bus signals (`decodeInfo.squash`, `decodeInfo.block/unblock`, `branchMispredict` from Decode) have been removed. Early mispredict detection is now internal to the Frontend. The `block`/`unblock` signals from Rename now go to Frontend's Decode stage (via the backward bus) rather than to a Decode stage within Control.

@@ -24,23 +24,20 @@ from .types import (
 class UpdatePreDecodeReq:
     """updatePreDecode request — pre-decoded branch info for reconciliation.
 
-    Spec reference: Section 2.5 cases handled.
+    Spec reference: Fetch Block Spec Section 1.9 updatePreDecode.
+    Only includes signals Fetch can produce (no pre-decode classification
+    fields for RISC-V simplified mode).
     """
 
     updatepd_req_valid: bool = False  # Request valid
     updatepd_tid: int = 0  # Thread ID
-    updatepd_bb_idx: int = 0  # Basic block index, BasicBlockIdxWidth=8
-    updatepd_inst_pc: int = 0  # Branch instruction PC, AddrWidth=64
-    updatepd_branch_type: int = 0  # Pre-decoded branch type, BranchTypeWidth=3
-    updatepd_is_call: bool = False  # Branch is a call
-    updatepd_is_return: bool = False  # Branch is a return
-    updatepd_is_uncond: bool = False  # Branch is unconditional
-    updatepd_is_microop: bool = False  # Branch is a microop
-    updatepd_is_last_microop: bool = (
-        False  # Microop is the last in its macroop
+    updatepd_bb_idx: int = (
+        0  # Basic block index from FTQ head, BasicBlockIdxWidth=8
     )
+    updatepd_inst_pc: int = 0  # Branch instruction PC, AddrWidth=64
+    updatepd_is_branch: bool = False  # Pre-decoded instruction is a branch
+    updatepd_branch_type: int = 0  # Pre-decoded branch type, BranchTypeWidth=3
     updatepd_inst_size: int = 4  # Instruction size in bytes (RISC-V: 4)
-    updatepd_ft_idx: int = 0  # FTQPtrWidth=log2(FTQEntries)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -48,14 +45,9 @@ class UpdatePreDecodeReq:
             "updatepd_tid": self.updatepd_tid,
             "updatepd_bb_idx": _u8(self.updatepd_bb_idx),
             "updatepd_inst_pc": _u64(self.updatepd_inst_pc),
+            "updatepd_is_branch": bool(self.updatepd_is_branch),
             "updatepd_branch_type": self.updatepd_branch_type & 0x7,
-            "updatepd_is_call": bool(self.updatepd_is_call),
-            "updatepd_is_return": bool(self.updatepd_is_return),
-            "updatepd_is_uncond": bool(self.updatepd_is_uncond),
-            "updatepd_is_microop": bool(self.updatepd_is_microop),
-            "updatepd_is_last_microop": bool(self.updatepd_is_last_microop),
             "updatepd_inst_size": self.updatepd_inst_size,
-            "updatepd_ft_idx": self.updatepd_ft_idx,
         }
 
     @classmethod
@@ -65,14 +57,9 @@ class UpdatePreDecodeReq:
             updatepd_tid=d.get("updatepd_tid", 0),
             updatepd_bb_idx=d.get("updatepd_bb_idx", 0),
             updatepd_inst_pc=d.get("updatepd_inst_pc", 0),
+            updatepd_is_branch=d.get("updatepd_is_branch", False),
             updatepd_branch_type=d.get("updatepd_branch_type", 0),
-            updatepd_is_call=d.get("updatepd_is_call", False),
-            updatepd_is_return=d.get("updatepd_is_return", False),
-            updatepd_is_uncond=d.get("updatepd_is_uncond", False),
-            updatepd_is_microop=d.get("updatepd_is_microop", False),
-            updatepd_is_last_microop=d.get("updatepd_is_last_microop", False),
             updatepd_inst_size=d.get("updatepd_inst_size", 4),
-            updatepd_ft_idx=d.get("updatepd_ft_idx", 0),
         )
 
 
@@ -80,29 +67,40 @@ class UpdatePreDecodeReq:
 class UpdatePreDecodeResp:
     """updatePreDecode response — reconciliation result.
 
-    Spec reference: Section 2.5 cases handled.
+    Spec reference: Fetch Block Spec Section 1.9 updatePreDecode response.
     """
 
-    updatepd_taken: bool = False  # Branch predicted taken after reconciliation
-    updatepd_target: int = 0  # Predicted target PC, AddrWidth=64
-    updatepd_ft_locked: bool = (
-        False  # FTQ was locked (type mismatch or multi-branch uOp)
+    upd_predec_ftq_cleared: bool = (
+        False  # FTQ entry's bb_idx cleared (Cases 1, 4)
     )
-    updatepd_hist_assigned: bool = False  # History was assigned to FTQ entry
+    upd_predec_squash_required: bool = (
+        False  # squashBpuHistories() + FTQ lock required (Cases 2, 3)
+    )
+    upd_predec_new_bb_idx: int = (
+        0  # New bb_idx allocated by predict() (Cases 2-4)
+    )
+    upd_predec_pred_taken: bool = False  # New prediction result (Cases 2-4)
+    upd_predec_pred_target: int = 0  # New predicted target PC (Cases 2-4)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "updatepd_taken": bool(self.updatepd_taken),
-            "updatepd_target": _u64(self.updatepd_target),
-            "updatepd_ft_locked": bool(self.updatepd_ft_locked),
-            "updatepd_hist_assigned": bool(self.updatepd_hist_assigned),
+            "upd_predec_ftq_cleared": bool(self.upd_predec_ftq_cleared),
+            "upd_predec_squash_required": bool(
+                self.upd_predec_squash_required
+            ),
+            "upd_predec_new_bb_idx": _u8(self.upd_predec_new_bb_idx),
+            "upd_predec_pred_taken": bool(self.upd_predec_pred_taken),
+            "upd_predec_pred_target": _u64(self.upd_predec_pred_target),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "UpdatePreDecodeResp":
         return cls(
-            updatepd_taken=d.get("updatepd_taken", False),
-            updatepd_target=d.get("updatepd_target", 0),
-            updatepd_ft_locked=d.get("updatepd_ft_locked", False),
-            updatepd_hist_assigned=d.get("updatepd_hist_assigned", False),
+            upd_predec_ftq_cleared=d.get("upd_predec_ftq_cleared", False),
+            upd_predec_squash_required=d.get(
+                "upd_predec_squash_required", False
+            ),
+            upd_predec_new_bb_idx=d.get("upd_predec_new_bb_idx", 0),
+            upd_predec_pred_taken=d.get("upd_predec_pred_taken", False),
+            upd_predec_pred_target=d.get("upd_predec_pred_target", 0),
         )
