@@ -168,12 +168,12 @@ The following LSU-related categories are **incompatible** with phased execution 
 ```python
 def execute_phased(inst, xc, trace_data=None):
     cat = getattr(inst, 'category', None)
-    
+
     # Fallback for incompatible categories
     if cat is None or cat not in _PHASED_COMPATIBLE_CATEGORIES:
         inst.execute(xc, trace_data)  # Monolithic fallback
         return None
-    
+
     # ... phased execution path
 ```
 

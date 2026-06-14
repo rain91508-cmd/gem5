@@ -1868,10 +1868,10 @@ The per-thread state machine governs BAC's fetch target generation behavior.
      |          +----------- Running
      |
      +--- drain stall (from any state)
-     
+
      Running --[ftq->isLocked()]--> FTQLocked
      FTQLocked --[!ftq->isLocked()]--> Running
-     
+
      Any state --[squash signal]--> Squashing --[next cycle]--> Running
 ```
 
@@ -1895,7 +1895,7 @@ BAC actions:         squashBpuHistories()     bacResteer() called
                      ftq->lock(tid)           clearStates(tid)
                      (by updatePreDecode)     ftq->resetState(tid)
                                                → unlocks FTQ
-                                             
+
 Fetch actions:                          completes complex  calls
                                         instruction         bacResteer()
 

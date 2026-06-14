@@ -820,7 +820,7 @@ The RenameMap operates in the core clock domain. All combinational read operatio
 ```
 Cycle:     0         1         2         3   ...   N        N+1
            |---------|---------|---------|-----|---------|---------|
-           
+
 Rename:    [rename ops]  [rename ops]  [rename ops]  ... [rename ops]  [stalled]
                 |            |            |                  |
                 v            v            v                  v
@@ -829,7 +829,7 @@ Lookup:    [combinational read from SRAM + bypass]
                 v
 ckpt_save: [ckpt save triggered at cycle 0, copies CkptSaveWidth entries/cycle]
            |-- save copy phase (N cycles, Rename NOT stalled) --|
-           
+
 Squash:                       [squash detected]
                                    |
                                    v
