@@ -174,6 +174,7 @@ class FetchCL(Component):
         s._priority_idx = 0
         # Global fetch status: Active/Inactive (Fetch Block Spec Section 5.3)
         s._global_status = FetchGlobalStatus.Inactive
+        s._trace_enabled = False
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
         s._stalls = [StallFlags() for _ in range(max_threads)]
         # Per-thread pipelined prefetch flags (Fetch Block Spec Section 2.20 step 5)
@@ -537,6 +538,13 @@ class FetchCL(Component):
 
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
+
+            # Trace: log key events
+            if s._trace_enabled:
+                for tid in range(s._max_threads):
+                    pt = s._per_thread[tid]
+                    if pt._next_status != pt._status:
+                        print(f'  [Fetch] T{tid}: {pt._status.name} -> {pt._next_status.name}')
 
         # --- get_fetching_thread() --- Fetch Block Spec Section 2.10 ---
         def get_fetching_thread():
@@ -1185,3 +1193,21 @@ class FetchCL(Component):
         # Expose update blocks for mock sim_tick/sim_reset
         s.up_dispatch = up_dispatch
         s.up_fetch = up_fetch
+
+    # ------------------------------------------------------------------
+    # Trace helpers
+    # ------------------------------------------------------------------
+
+    def line_trace(s):
+        """Return a formatted string showing Fetch per-thread status.
+
+        Format: Fetch:Active [T0:Running:0x1000 fq=3] [T1:Idle:0x0 fq=0]
+        """
+        parts = []
+        for tid in range(s._max_threads):
+            pt = s._per_thread[tid]
+            status = pt.get_status()
+            pc = pt.get_pc()
+            fq_cnt = s._fq_count[tid]
+            parts.append(f"T{tid}:{status.name}:0x{pc:x}:fq={fq_cnt}")
+        return f"Fetch:{s._global_status.name} [" + " ".join(parts) + "]"

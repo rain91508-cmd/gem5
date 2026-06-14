@@ -162,6 +162,7 @@ class BACCL(Component):
         s._min_inst_size = min_inst_size
         s._max_ft_per_cycle = max_ft_per_cycle
         s._max_taken_pred_per_cycle = max_taken_pred_per_cycle
+        s._trace_enabled = False
 
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL()
@@ -239,6 +240,8 @@ class BACCL(Component):
                 tick_req = s._pending_tick_req[tid]
                 s._pending_tick_req[tid] = None  # Clear after consumption
 
+                old_status = s._next_bacStatus[tid]
+                old_pc = s._next_bacPC[tid]
                 status_change = False
                 activity = False
 
@@ -257,6 +260,10 @@ class BACCL(Component):
                 # Phase 3: updateBACStatus (BAC Block Spec Section 2.1)
                 if status_change:
                     s.update_bac_status()
+
+                # Trace: log status transitions
+                if s._trace_enabled and (s._next_bacStatus[tid] != old_status or s._next_bacPC[tid] != old_pc):
+                    print(f'  [BAC] T{tid}: {old_status.name}:0x{old_pc:x} -> {s._next_bacStatus[tid].name}:0x{s._next_bacPC[tid]:x}')
 
                 s._tick_resp[tid] = BACTickResp(
                     status_change=status_change, activity=activity
@@ -746,3 +753,22 @@ class BACCL(Component):
         # Expose update blocks for mock sim_tick/sim_reset
         s.up_tick = up_tick
         s.up_bac = up_bac
+
+    # ------------------------------------------------------------------
+    # Trace helpers
+    # ------------------------------------------------------------------
+
+    def line_trace(s):
+        """Return a formatted string showing BAC per-thread status.
+
+        Format: BAC:[T0:Running:0x1000:ack=0 FTQ=2] [T1:Idle:0x0:ack=0 FTQ=0] BPU:hist=3
+        """
+        parts = []
+        for tid in range(s._num_threads):
+            status = s._next_bacStatus[tid]
+            pc = s._next_bacPC[tid]
+            ack = s._next_resteer_ack[tid]
+            ftq_cnt = s.ftq._sm.count[tid]
+            parts.append(f"T{tid}:{status.name}:0x{pc:x}:ack={int(ack)}:ftq={ftq_cnt}")
+        bpu_hist = sum(s.bpu.hist_buf.count[tid] for tid in range(s._num_threads))
+        return "BAC:[" + " ".join(parts) + f"] BPU:hist={bpu_hist}"

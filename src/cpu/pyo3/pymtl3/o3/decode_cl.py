@@ -346,6 +346,7 @@ class DecodeCL(Component):
         s._next_rr_ptr = 0
         s._next_wrote_to_time_buffer = False
         s._next_tid_sel = 0
+        s._trace_enabled = False
         s._next_tid_sel_valid = False
 
         # ===================================================================
@@ -1198,6 +1199,12 @@ class DecodeCL(Component):
                         s.decode_drain_sel(s._caller_decode_drain_sel_req)
                     s._caller_decode_drain_sel_valid = False
 
+            # Trace: log status transitions
+            if s._trace_enabled:
+                for tid in range(s._max_threads):
+                    if s._next_decode_status[tid] != s._reg_decode_status[tid]:
+                        print(f'  [Decode] T{tid}: {s._reg_decode_status[tid].name} -> {s._next_decode_status[tid].name}')
+
         # ===================================================================
         # @update_ff — sequential state updates (Spec Section 4.1)
         # ===================================================================
@@ -1421,3 +1428,20 @@ class DecodeCL(Component):
             s._caller_decode_bpu_correction_req = None
 
         s.reset_stage = reset_stage
+
+    # ------------------------------------------------------------------
+    # Trace helpers
+    # ------------------------------------------------------------------
+
+    def line_trace(s):
+        """Return a formatted string showing Decode per-thread status.
+
+        Format: Decode:[T0:Running pb=3 dr=2] [T1:Idle pb=0 dr=0]
+        """
+        parts = []
+        for tid in range(s._max_threads):
+            status = s._next_decode_status[tid]
+            pb_count = s._pb_count[tid]
+            dr_count = s._dr_count[tid]
+            parts.append(f"T{tid}:{status.name}:pb={pb_count}:dr={dr_count}")
+        return "Decode:[" + " ".join(parts) + "]"
