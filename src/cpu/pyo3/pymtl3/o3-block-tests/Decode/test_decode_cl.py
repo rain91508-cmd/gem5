@@ -25,7 +25,7 @@ from conftest import make_decode
 from o3.decode_cl import DecodeCL, DecodeStatus, BranchType, DecodeRenamePopReq
 from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode, FetchToDecodeReq
 from o3.interfaces.decode_rename_ifc import DecodeToRenameReq, DynInstDecodeRename
-from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus, CommitInfo
 from o3.interfaces.types import RegId
 
 
@@ -159,12 +159,21 @@ def make_backward_ctrl(num_threads=1, **kwargs):
     Ensures all per-thread list fields have the correct length for
     the given num_threads. BackwardCtrlBus defaults to P.MaxThreads=1,
     so multi-thread tests must explicitly pad all list fields.
+
+    Spec Change 6: bc_fetch_squash replaced by commit_info[tid].squash.
+    Accepts bc_fetch_squash as a convenience kwarg and maps it to
+    commit_info[tid].squash.
     """
+    from o3.interfaces.backward_ctrl_ifc import CommitInfo
+
+    # Handle bc_fetch_squash -> commit_info mapping (Spec Change 6)
+    bc_fetch_squash_vals = kwargs.pop('bc_fetch_squash', None)
+
     # Build a default bus and override specified fields
     bus = BackwardCtrlBus()
     # Pad all list fields to num_threads if they're too short
     for attr_name in dir(bus):
-        if attr_name.startswith("bc_") or attr_name.startswith("dr_"):
+        if attr_name.startswith("bc_") or attr_name.startswith("dr_") or attr_name in ("stalls_drain",):
             val = getattr(bus, attr_name)
             if isinstance(val, list) and len(val) < num_threads:
                 # Get default value for the element type
@@ -172,9 +181,19 @@ def make_backward_ctrl(num_threads=1, **kwargs):
                     setattr(bus, attr_name, [False] * num_threads)
                 elif val and isinstance(val[0], int):
                     setattr(bus, attr_name, [0] * num_threads)
+    # Pad commit_info and dec_to_fetch to num_threads
+    if len(bus.commit_info) < num_threads:
+        bus.commit_info = [CommitInfo() for _ in range(num_threads)]
+    from o3.interfaces.backward_ctrl_ifc import DecodeToFetchInfo
+    if len(bus.dec_to_fetch) < num_threads:
+        bus.dec_to_fetch = [DecodeToFetchInfo() for _ in range(num_threads)]
     # Apply overrides
     for key, value in kwargs.items():
         setattr(bus, key, value)
+    # Map bc_fetch_squash to commit_info[tid].squash
+    if bc_fetch_squash_vals is not None:
+        for tid, squash_val in enumerate(bc_fetch_squash_vals):
+            bus.commit_info[tid].squash = squash_val
     return bus
 
 
@@ -908,9 +927,9 @@ class TestEarlyMispredict:
         # but the request object persists for inspection)
         squash_req = dut._caller_decode_squash_to_fetch_req
         assert squash_req is not None
-        assert squash_req.dec_squash_valid[0] is True
+        assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 4 = 0x1004
-        assert squash_req.dec_squash_next_pc[0] == 0x1004
+        assert squash_req.dec_squash_next_pc == 0x1004
 
     def test_direct_branch_mispredict_jal_target_mismatch(self):
         """Direct branch mispredict: JAL target mismatch → squash to
@@ -938,9 +957,9 @@ class TestEarlyMispredict:
         # Check squash signals
         squash_req = dut._caller_decode_squash_to_fetch_req
         assert squash_req is not None
-        assert squash_req.dec_squash_valid[0] is True
+        assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 8 = 0x1008
-        assert squash_req.dec_squash_next_pc[0] == 0x1008
+        assert squash_req.dec_squash_next_pc == 0x1008
 
     def test_correct_prediction_no_squash(self):
         """Correct prediction → no squash, instruction decoded normally."""
@@ -1025,9 +1044,9 @@ class TestEarlyMispredict:
 
         squash_req = dut._caller_decode_squash_to_fetch_req
         assert squash_req is not None
-        assert squash_req.dec_squash_valid[0] is True
-        assert squash_req.dec_squash_next_pc[0] == 0x1004  # pc + size
-        assert squash_req.dec_squash_seqnum[0] == 42
+        assert squash_req.dec_squash_valid is True
+        assert squash_req.dec_squash_next_pc == 0x1004  # pc + size
+        assert squash_req.dec_squash_seqnum == 42
 
     def test_mispredict_drives_decode_bpu_correction(self):
         """Mispredict drives decode_bpu_correction signals
@@ -1040,11 +1059,11 @@ class TestEarlyMispredict:
 
         bpu_req = dut._caller_decode_bpu_correction_req
         assert bpu_req is not None
-        # Control miss: dec_bpu_squash=True, dec_bpu_mispredict=False
+        # Control miss: dec_bpu_squash=True, dec_bpu_branch_mispredict=False
         # (Spec Section 1.5: dec_bpu_squash for any decode-initiated squash)
-        assert bpu_req.dec_bpu_squash[0] is True
-        assert bpu_req.dec_bpu_mispredict[0] is False  # Not a branch mispredict
-        assert bpu_req.dec_bpu_redirect_pc[0] == 0x1004  # corrected PC
+        assert bpu_req.dec_bpu_squash is True
+        assert bpu_req.dec_bpu_branch_mispredict is False  # Not a branch mispredict
+        assert bpu_req.dec_bpu_next_pc == 0x1004  # corrected PC
 
     def test_mispredict_squashing_to_running_next_cycle(self):
         """Squashing state transitions to Running/Idle next cycle
@@ -1083,9 +1102,9 @@ class TestEarlyMispredict:
 
         assert dut.get_status(0) == DecodeStatus.Squashing
         squash_req = dut._caller_decode_squash_to_fetch_req
-        assert squash_req.dec_squash_valid[0] is True
+        assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 8 = 0x1008
-        assert squash_req.dec_squash_next_pc[0] == 0x1008
+        assert squash_req.dec_squash_next_pc == 0x1008
 
     def test_conditional_branch_correct_prediction(self):
         """Conditional branch with correct prediction → no squash."""
@@ -1134,7 +1153,7 @@ class TestEarlyMispredict:
         squash_req = dut._caller_decode_squash_to_fetch_req
         if squash_req is not None:
             # Seqnum should be from the first instruction
-            assert squash_req.dec_squash_seqnum[0] == 1
+            assert squash_req.dec_squash_seqnum == 1
 
 
 # ======================================================================
@@ -1684,8 +1703,8 @@ class TestFullPipeline:
         # Should detect mispredict (JAL is unconditional direct control)
         assert dut.get_status(0) == DecodeStatus.Squashing
         squash_req = dut._caller_decode_squash_to_fetch_req
-        assert squash_req.dec_squash_valid[0] is True
-        assert squash_req.dec_squash_next_pc[0] == 0x1008
+        assert squash_req.dec_squash_valid is True
+        assert squash_req.dec_squash_next_pc == 0x1008
 
 
 # ======================================================================
@@ -1725,23 +1744,23 @@ class TestPullModel:
         assert dut.get_tid_sel() == 0
         assert dut.get_tid_sel_valid() is True
 
-    def test_fq_not_empty_used_for_eligibility(self):
-        """Thread selection uses fq_not_empty from FetchToDecodeReq."""
+    def test_fd_has_data_used_for_eligibility(self):
+        """Thread selection uses fd_tid_not_empty from FetchToDecodeReq."""
         dut = make_decode(max_threads=2)
-        # Create a FetchToDecodeReq with fq_not_empty[1]=True
+        # Create a FetchToDecodeReq with fd_tid_not_empty[1]=True
         # but no instructions in preload buffer for thread 1
         req = FetchToDecodeReq(
             fd_valid=[False] * 8,
             fd_insts=[],
             fd_size=0,
             fd_tid=1,
-            fq_not_empty=[False, True],  # Thread 1 has data in Fetch
-            fq_count=[0, 1],
-            fq_not_full=[True, True],
+            fd_tid_not_empty=[False, True],  # Thread 1 has data in Fetch
+            fd_tid_count=[0, 1],
+            fd_tid_not_full=[True, True],
         )
         dut.fetch_from(req)
         dut.sim_tick()
-        # Thread 1 should be eligible (fq_not_empty[1]=True)
+        # Thread 1 should be eligible (fd_has_data[1]=True)
         # but since preload buffer is empty for thread 1, no decode happens
         # The tid_sel should still select thread 1 as eligible
         assert dut.get_tid_sel() == 1
@@ -1801,6 +1820,22 @@ class TestDRBufferInterface:
             dut.fetch_from(req)
             dut.sim_tick()
         assert dut.get_dr_tid_not_full(0) is False
+
+    def test_rename_width_limits_pop(self):
+        """rename_width limits how many instructions Rename can pop per cycle."""
+        dut = make_decode(decode_width=8, rename_width=2)
+        # Push 4 instructions to DR buffer
+        for i in range(4):
+            inst = make_addi_inst(seqnum=i+1)
+            req = make_fetch_req([inst])
+            dut.fetch_from(req)
+            dut.sim_tick()
+        assert dut.get_dr_count(0) == 4
+        # Pop with count=4, but rename_width=2 should limit to 2
+        pop_req = DecodeRenamePopReq(tid=0, count=4)
+        resp = dut.dr_pop(pop_req)
+        assert resp.count == 2
+        assert dut.get_dr_count(0) == 2
 
 
 # ======================================================================
@@ -1908,7 +1943,7 @@ class TestBPUCorrectionSignals:
     """Spec Section 1.5: Decode -> BAC BPU correction signals."""
 
     def test_control_miss_sets_bpu_squash_not_mispredict(self):
-        """Control miss sets dec_bpu_squash but NOT dec_bpu_mispredict."""
+        """Control miss sets dec_bpu_squash but NOT dec_bpu_branch_mispredict."""
         dut = make_decode()
         inst = make_non_ctrl_pred_taken_inst(seqnum=42, pc=0x1000)
         req = make_fetch_req([inst])
@@ -1916,11 +1951,13 @@ class TestBPUCorrectionSignals:
         dut.sim_tick()
         bpu_req = dut._caller_decode_bpu_correction_req
         assert bpu_req is not None
-        assert bpu_req.dec_bpu_squash[0] is True
-        assert bpu_req.dec_bpu_mispredict[0] is False
+        assert bpu_req.dec_bpu_squash is True
+        assert bpu_req.dec_bpu_branch_mispredict is False
+        assert bpu_req.dec_bpu_tid == 0
+        assert bpu_req.dec_bpu_bb_idx == 0
 
     def test_branch_mispredict_sets_both_squash_and_mispredict(self):
-        """Branch mispredict sets both dec_bpu_squash and dec_bpu_mispredict."""
+        """Branch mispredict sets both dec_bpu_squash and dec_bpu_branch_mispredict."""
         dut = make_decode()
         inst = make_jal_mispredict_inst(seqnum=42, pc=0x1000)
         req = make_fetch_req([inst])
@@ -1928,8 +1965,9 @@ class TestBPUCorrectionSignals:
         dut.sim_tick()
         bpu_req = dut._caller_decode_bpu_correction_req
         assert bpu_req is not None
-        assert bpu_req.dec_bpu_squash[0] is True
-        assert bpu_req.dec_bpu_mispredict[0] is True
+        assert bpu_req.dec_bpu_squash is True
+        assert bpu_req.dec_bpu_branch_mispredict is True
+        assert bpu_req.dec_bpu_tid == 0
 
     def test_commit_squash_suppresses_bpu_correction(self):
         """When commit squash and decode mispredict coincide, BPU
@@ -1938,15 +1976,28 @@ class TestBPUCorrectionSignals:
         inst = make_jal_mispredict_inst(seqnum=42, pc=0x1000)
         req = make_fetch_req([inst])
         dut.fetch_from(req)
-        # Also send commit squash
+        # Also send commit squash (Spec Change 6: bc_fetch_squash -> commit_info)
         bc = BackwardCtrlBus()
-        bc.bc_fetch_squash = [True, False]
+        bc.commit_info[0].squash = True
         dut.backward_ctrl(bc)
         dut.sim_tick()
         # Commit squash sets thread to Squashing and flushes preload buffer
         # before decode can run, so no BPU correction is generated.
         bpu_req = dut._caller_decode_bpu_correction_req
         assert bpu_req is None
+
+    def test_bpu_correction_includes_tid_and_bb_idx(self):
+        """BPU correction includes thread ID and basic block index (Spec Section 1.5)."""
+        dut = make_decode()
+        inst = make_jal_mispredict_inst(seqnum=42, pc=0x1000)
+        inst.fd_inst_bb_idx = 7  # Set a specific bb_idx
+        req = make_fetch_req([inst])
+        dut.fetch_from(req)
+        dut.sim_tick()
+        bpu_req = dut._caller_decode_bpu_correction_req
+        assert bpu_req is not None
+        assert bpu_req.dec_bpu_tid == 0
+        assert bpu_req.dec_bpu_bb_idx == 7
 
 
 # ======================================================================

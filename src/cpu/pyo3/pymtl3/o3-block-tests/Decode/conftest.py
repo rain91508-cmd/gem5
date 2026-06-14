@@ -69,6 +69,7 @@ def make_decode(**kwargs):
         "max_threads": 1,
         "preload_buf_size": 16,
         "decode_rename_buf_size": 16,
+        "rename_width": 8,
     }
     defaults.update(kwargs)
     decode = DecodeCL(**defaults)

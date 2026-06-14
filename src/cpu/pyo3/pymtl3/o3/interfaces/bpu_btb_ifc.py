@@ -50,7 +50,7 @@ class BTBAccessResp:
     btb_access_is_return: bool = False  # is return instruction
     btb_access_is_indirect: bool = False  # is indirect branch
     btb_access_is_uncond: bool = False  # is unconditional branch
-    btb_access_inst_size: int = 4  # instruction size in bytes
+    btb_access_inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -91,7 +91,7 @@ class BTBUpdateReq:
     btb_update_is_return: bool = False  # is return instruction
     btb_update_is_indirect: bool = False  # is indirect branch
     btb_update_is_uncond: bool = False  # is unconditional branch
-    btb_update_inst_size: int = 4  # instruction size in bytes
+    btb_update_inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

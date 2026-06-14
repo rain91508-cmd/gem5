@@ -16,6 +16,11 @@ from o3.fetch_cl import (
     InvalidThreadID,
     StallFlags,
 )
+from o3.interfaces.backward_ctrl_ifc import (
+    CommitInfo,
+    DecodeToFetchInfo,
+)
+from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
 from o3.per_thread_fetch_cl import FetchStatus
 
@@ -143,27 +148,40 @@ class TestStallFlags:
 
 
 # ======================================================================
-# F-25: drain_stall() and drain_resume()
+# F-25: stalls_drain from backward bus (Spec Change 6)
 # ======================================================================
 
 
-class TestDrainStallResume:
-    """F-25 through F-30: drain_stall/drain_resume tests (Section 2.9)."""
+class TestStallsDrain:
+    """F-25 through F-30: stalls_drain tests (Spec Change 6).
 
-    def test_f25_drain_stall_sets_flag(self):
-        """F-25: drain_stall() sets _next_stalls_drain[tid] (Section 2.9)."""
+    stalls_drain[tid] level signal from BackwardCtrlBus.
+    """
+
+    def test_f25_stalls_drain_from_bc(self):
+        """F-25: stalls_drain[tid] from BackwardCtrlBus sets _next_stalls_drain[tid] (Spec Change 6)."""
         fetch = make_fetch()
-        fetch.drain_stall(0)
+        bc = make_backward_ctrl_bus()
+        bc.stalls_drain[0] = True
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
         assert fetch._next_stalls_drain[0] is True
 
-    def test_f26_drain_resume_clears_all(self):
-        """F-26: drain_resume() clears drain for all threads (Section 2.9)."""
-        fetch = make_fetch(max_threads=2)
-        fetch.drain_stall(0)
-        fetch.drain_stall(1)
-        fetch.drain_resume()
+    def test_f26_stalls_drain_cleared_when_deasserted(self):
+        """F-26: stalls_drain[tid] cleared when deasserted (Spec Change 6)."""
+        fetch = make_fetch()
+        # Set drain stall via backward bus
+        bc = make_backward_ctrl_bus()
+        bc.stalls_drain[0] = True
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        assert fetch._next_stalls_drain[0] is True
+        # Deassert stalls_drain
+        bc2 = make_backward_ctrl_bus()
+        bc2.stalls_drain[0] = False
+        fetch._bc_snapshot[0] = bc2
+        fetch.sim_tick()
         assert fetch._next_stalls_drain[0] is False
-        assert fetch._next_stalls_drain[1] is False
 
     def test_f27_is_drained_initially(self):
         """F-27: is_drained() returns True after reset."""
@@ -175,6 +193,12 @@ class TestDrainStallResume:
         result = fetch.is_drained()
         # Depends on per-thread initial state
         assert isinstance(result, bool)
+
+    def test_f28_drain_stall_method_removed(self):
+        """F-28: drain_stall() and drain_resume() methods are removed (Spec Change 6)."""
+        fetch = make_fetch()
+        assert not hasattr(fetch, 'drain_stall')
+        assert not hasattr(fetch, 'drain_resume')
 
 
 # ======================================================================
@@ -447,10 +471,10 @@ class TestBuildPerThreadTickReq:
         assert req.pt_stalls_drain is True
 
     def test_f92_includes_interrupt_from_bc(self):
-        """F-92: Includes interrupt from backward ctrl bus."""
+        """F-92: Includes interrupt from backward ctrl bus commit_info."""
         fetch = make_fetch()
         bc = make_backward_ctrl_bus()
-        bc.bc_interrupt_pending[0] = True
+        bc.commit_info[0].interruptPending = True
         fetch._bc_snapshot[0] = bc
         req = fetch._build_tick_req(0)
         assert req.pt_interrupt_pending is True
@@ -465,14 +489,14 @@ class TestSquashAtFetchCL:
     """F-100 through F-115: Squash handling tests at FetchCL level (Section 2.11)."""
 
     def test_f100_commit_squash_calls_do_squash(self):
-        """F-100: When bc_fetch_squash[tid] is True, FetchCL.tick() calls pt.do_squash() with bc_fetch_next_pc[tid]."""
+        """F-100: When commit_info[tid].squash is True, FetchCL.tick() calls pt.do_squash() with commit_info[tid].pc."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         bc = make_backward_ctrl_bus()
-        bc.bc_fetch_squash[0] = True
-        bc.bc_fetch_next_pc[0] = 0x2000
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_pc() == 0x2000
@@ -494,14 +518,14 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f101_decode_squash_calls_do_squash(self):
-        """F-101: When bc_decode_squash_to_fetch[tid] is True, FetchCL.tick() calls pt.do_squash() with bc_decode_next_pc[tid]."""
+        """F-101: When dec_to_fetch[tid].squash_valid is True, FetchCL.tick() calls pt.do_squash() with dec_to_fetch[tid].squash_next_pc."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         bc = make_backward_ctrl_bus()
-        bc.bc_decode_squash_to_fetch[0] = True
-        bc.bc_decode_next_pc[0] = 0x3000
+        bc.dec_to_fetch[0].squash_valid = True
+        bc.dec_to_fetch[0].squash_next_pc = 0x3000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_pc() == 0x3000
@@ -515,49 +539,28 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f102_trap_pending_sets_flag(self):
-        """F-102: When bc_trap_pending[tid] is True, FetchCL.tick() calls pt.set_trap_pending(True)."""
+        """F-102: When commit_info[tid].trapPending is True, FetchCL.tick() calls pt.set_trap_pending(True)."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         bc = make_backward_ctrl_bus()
-        bc.bc_trap_pending[0] = True
+        bc.commit_info[0].trapPending = True
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         # set_trap_pending(True) is called, which causes the per-thread
         # status to transition to TrapPending (processed and cleared in tick)
         assert pt.get_status() == FetchStatus.TrapPending
 
-    def test_f103_decode_block_sets_stall(self):
-        """F-103: When bc_decode_block_to_fetch[tid] is True, stalls[tid].decode is set."""
-        fetch = make_fetch()
-        pt = fetch._per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+    def test_f103_decode_block_removed(self):
+        """F-103: bc_decode_block_to_fetch is removed (Spec Change 6)."""
         bc = make_backward_ctrl_bus()
-        bc.bc_decode_block_to_fetch[0] = True
-        fetch._bc_snapshot[0] = bc
-        fetch.sim_tick()
-        # _next_stalls_decode is set in _process_cycle (combinational),
-        # but _stalls is latched from _next_stalls_decode in @update_ff
-        # which runs at the START of the next sim_tick().
-        assert fetch._next_stalls_decode[0] is True
-        fetch._bc_snapshot[0] = None
-        fetch.sim_tick()
-        assert fetch._stalls[0].decode is True
+        assert not hasattr(bc, 'bc_decode_block_to_fetch')
 
-    def test_f104_decode_unblock_clears_stall(self):
-        """F-104: When bc_decode_unblock_to_fetch[tid] is True, stalls[tid].decode is cleared."""
-        fetch = make_fetch()
-        pt = fetch._per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        fetch._stalls[0].decode = True
+    def test_f104_decode_unblock_removed(self):
+        """F-104: bc_decode_unblock_to_fetch is removed (Spec Change 6)."""
         bc = make_backward_ctrl_bus()
-        bc.bc_decode_unblock_to_fetch[0] = True
-        fetch._bc_snapshot[0] = bc
-        fetch.sim_tick()
-        assert fetch._stalls[0].decode is False
+        assert not hasattr(bc, 'bc_decode_unblock_to_fetch')
 
     def test_f105_commit_squash_priority_over_decode(self):
         """F-105: Both commit and decode squash: commit squash is processed first in tick, but both are applied."""
@@ -566,10 +569,10 @@ class TestSquashAtFetchCL:
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         bc = make_backward_ctrl_bus()
-        bc.bc_fetch_squash[0] = True
-        bc.bc_fetch_next_pc[0] = 0x2000
-        bc.bc_decode_squash_to_fetch[0] = True
-        bc.bc_decode_next_pc[0] = 0x3000
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2000
+        bc.dec_to_fetch[0].squash_valid = True
+        bc.dec_to_fetch[0].squash_next_pc = 0x3000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         # Both do_squash() calls are applied sequentially:
@@ -586,14 +589,14 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f106_squash_redirects_pc(self):
-        """F-106: After commit squash, per-thread PC is updated to bc_fetch_next_pc[tid]."""
+        """F-106: After commit squash, per-thread PC is updated to commit_info[tid].pc."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
         bc = make_backward_ctrl_bus()
-        bc.bc_fetch_squash[0] = True
-        bc.bc_fetch_next_pc[0] = 0x5000
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x5000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_pc() == 0x5000
@@ -609,8 +612,8 @@ class TestSquashAtFetchCL:
         pt.latch_state()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 2
         bc = make_backward_ctrl_bus()
-        bc.bc_fetch_squash[0] = True
-        bc.bc_fetch_next_pc[0] = 0x2000
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         assert pt.get_fetch_queue_size() == 0
@@ -623,8 +626,8 @@ class TestSquashAtFetchCL:
         pt._pc = 0x1000
         assert pt.get_delayed_commit() is False
         bc = make_backward_ctrl_bus()
-        bc.bc_fetch_squash[0] = True
-        bc.bc_fetch_next_pc[0] = 0x2000
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2000
         fetch._bc_snapshot[0] = bc
         fetch.sim_tick()
         # do_squash() sets delayed_commit=True
@@ -704,7 +707,8 @@ class TestDrainFetchQueues:
             insts = pt.drain_fetch_queue(1)
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
-        fetch._drain_fetch_queues()
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
         # Check the buffered request (dispatched by up_dispatch)
         assert fetch._caller_fetch_to_decode_valid is True
         req = fetch._caller_fetch_to_decode_req
@@ -725,7 +729,8 @@ class TestDrainFetchQueues:
             insts = pt.drain_fetch_queue(1)
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
-        fetch._drain_fetch_queues()
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
         assert fetch._caller_fetch_to_decode_valid is True
         assert fetch._caller_fetch_to_decode_req.fd_size == 2
 
@@ -742,7 +747,8 @@ class TestDrainFetchQueues:
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
         fetch._next_stalls_decode[0] = True
-        fetch._drain_fetch_queues()
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
         assert fetch._caller_fetch_to_decode_valid is False
 
     def test_f143_drain_respects_drain_stall(self):
@@ -758,5 +764,451 @@ class TestDrainFetchQueues:
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
         fetch._next_stalls_drain[0] = True
-        fetch._drain_fetch_queues()
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
         assert fetch._caller_fetch_to_decode_valid is False
+
+
+# ======================================================================
+# F-160: _drain_fetch_queues() — Pull model (Spec Change 7)
+# ======================================================================
+
+
+class TestDrainFetchQueuesPullModel:
+    """F-160 through F-175: _drain_fetch_queues() pull model tests (Spec Change 7).
+
+    Drain is now pull-based: Decode selects thread via fd_tid_sel +
+    fd_tid_sel_valid. Fetch drains that thread's queue in response.
+    All instructions in one beat are from the same thread.
+    """
+
+    def _push_insts_to_fq(self, fetch, tid, count, base_pc=0x1000):
+        """Helper: push instructions to shared fetchQueue for a thread."""
+        pt = fetch._per_thread[tid]
+        for i in range(count):
+            pt.build_inst(pc=base_pc + i * 4, next_pc=base_pc + (i + 1) * 4)
+        # Move from per-thread ring buffer to shared pool
+        while pt.get_fetch_queue_size() > 0:
+            insts = pt.drain_fetch_queue(1)
+            for inst in insts:
+                fetch._fq_push_tail(tid, inst)
+
+    def test_f160_no_drain_without_tid_sel_valid(self):
+        """F-160: No drain when fd_tid_sel_valid is False (pull model)."""
+        fetch = make_fetch()
+        self._push_insts_to_fq(fetch, 0, 3)
+        # Call drain WITHOUT decode selecting a thread
+        fetch._drain_fetch_queues()
+        # No request should be buffered (pull model: Decode must select)
+        assert fetch._caller_fetch_to_decode_valid is False
+
+    def test_f161_drain_when_tid_sel_valid(self):
+        """F-161: Drain occurs when fd_tid_sel_valid is True (pull model)."""
+        fetch = make_fetch()
+        self._push_insts_to_fq(fetch, 0, 3)
+        # Decode selects thread 0
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        req = fetch._caller_fetch_to_decode_req
+        assert req.fd_size == 3
+        assert req.fd_tid == 0
+
+    def test_f162_all_insts_same_thread(self):
+        """F-162: All instructions in one beat are from the same thread."""
+        fetch = make_fetch(max_threads=2)
+        self._push_insts_to_fq(fetch, 0, 2, base_pc=0x1000)
+        self._push_insts_to_fq(fetch, 1, 2, base_pc=0x2000)
+        # Decode selects thread 0
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        req = fetch._caller_fetch_to_decode_req
+        assert req.fd_tid == 0
+        for i in range(req.fd_size):
+            assert req.fd_insts[i].fd_inst_tid == 0
+
+    def test_f163_drain_only_selected_thread(self):
+        """F-163: Only the selected thread's queue is drained."""
+        fetch = make_fetch(max_threads=2)
+        self._push_insts_to_fq(fetch, 0, 2, base_pc=0x1000)
+        self._push_insts_to_fq(fetch, 1, 2, base_pc=0x2000)
+        # Decode selects thread 1
+        decode_req = FetchToDecodeReq(fd_tid_sel=1, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        req = fetch._caller_fetch_to_decode_req
+        assert req.fd_tid == 1
+        assert req.fd_size == 2
+        for i in range(req.fd_size):
+            assert req.fd_insts[i].fd_inst_tid == 1
+        # Thread 0's queue should still have its instructions
+        assert fetch._fq_not_empty(0) is True
+
+    def test_f164_drain_respects_decode_width(self):
+        """F-164: At most decode_width instructions drained per beat."""
+        fetch = make_fetch(decode_width=2)
+        self._push_insts_to_fq(fetch, 0, 5)
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        assert fetch._caller_fetch_to_decode_req.fd_size == 2
+
+    def test_f165_drain_empty_selected_thread(self):
+        """F-165: No drain when selected thread has empty queue."""
+        fetch = make_fetch(max_threads=2)
+        self._push_insts_to_fq(fetch, 0, 2)
+        # Decode selects thread 1 which has no instructions
+        decode_req = FetchToDecodeReq(fd_tid_sel=1, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is False
+
+    def test_f166_per_thread_status_always_provided(self):
+        """F-166: Per-thread status (not_empty, count, not_full) is always in the request."""
+        fetch = make_fetch(max_threads=2)
+        self._push_insts_to_fq(fetch, 0, 2)
+        # Verify per-thread status is populated in the drain request
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        req = fetch._caller_fetch_to_decode_req
+        # Per-thread status should be present
+        assert len(req.fd_tid_not_empty) == 2
+        assert len(req.fd_tid_count) == 2
+        assert len(req.fd_tid_not_full) == 2
+        # Thread 0 was drained, so it's now empty
+        assert req.fd_tid_not_empty[0] is False
+        assert req.fd_tid_count[0] == 0
+        # Thread 1 was never populated
+        assert req.fd_tid_not_empty[1] is False
+        assert req.fd_tid_count[1] == 0
+
+    def test_f167_drain_assigns_seqnum(self):
+        """F-167: Drained instructions get global sequence numbers (pull model)."""
+        fetch = make_fetch()
+        self._push_insts_to_fq(fetch, 0, 2)
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is True
+        req = fetch._caller_fetch_to_decode_req
+        assert req.fd_insts[0].fd_inst_seqnum == 1
+        assert req.fd_insts[1].fd_inst_seqnum == 2
+
+    def test_f168_no_drain_priority_counter(self):
+        """F-168: _drain_priority_counter is removed (pull model)."""
+        fetch = make_fetch()
+        # The old round-robin drain counter should not exist
+        assert not hasattr(fetch, '_drain_priority_counter')
+
+    def test_f169_drain_respects_decode_stall_pull(self):
+        """F-169: No drain when decode stall is set (pull model)."""
+        fetch = make_fetch()
+        self._push_insts_to_fq(fetch, 0, 2)
+        fetch._next_stalls_decode[0] = True
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is False
+
+    def test_f170_drain_respects_drain_stall_pull(self):
+        """F-170: No drain when drain stall is set (pull model)."""
+        fetch = make_fetch()
+        self._push_insts_to_fq(fetch, 0, 2)
+        fetch._next_stalls_drain[0] = True
+        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fetch._drain_fetch_queues(decode_req)
+        assert fetch._caller_fetch_to_decode_valid is False
+
+
+# ======================================================================
+# F-200: Spec change 4 — Signal renames
+# ======================================================================
+
+
+class TestSignalRenames:
+    """F-200 through F-205: Signal renames fq_count→fd_tid_count etc (Change 4)."""
+
+    def test_f200_fetch_to_decode_has_fd_tid_count(self):
+        """F-200: FetchToDecodeReq has fd_tid_count (new name)."""
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
+        req = FetchToDecodeReq()
+        assert hasattr(req, "fd_tid_count")
+
+    def test_f201_fetch_to_decode_no_fq_count(self):
+        """F-201: FetchToDecodeReq no longer has fq_count (old name removed)."""
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
+        req = FetchToDecodeReq()
+        assert not hasattr(req, "fq_count"), "fq_count should be removed, renamed to fd_tid_count"
+
+    def test_f202_fetch_to_decode_no_fq_not_empty(self):
+        """F-202: FetchToDecodeReq no longer has fq_not_empty (old name removed)."""
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
+        req = FetchToDecodeReq()
+        assert not hasattr(req, "fq_not_empty"), "fq_not_empty should be removed, renamed to fd_tid_not_empty"
+
+    def test_f203_fetch_to_decode_no_fq_not_full(self):
+        """F-203: FetchToDecodeReq no longer has fq_not_full (old name removed)."""
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
+        req = FetchToDecodeReq()
+        assert not hasattr(req, "fq_not_full"), "fq_not_full should be removed, renamed to fd_tid_not_full"
+
+
+# ======================================================================
+# F-300: Spec Change 6 — Backward bus restructure
+# ======================================================================
+
+
+class TestCommitInfo:
+    """F-300 through F-310: CommitInfo dataclass tests (Spec Change 6)."""
+
+    def test_f300_commit_info_defaults(self):
+        """F-300: CommitInfo has correct default values."""
+        ci = CommitInfo()
+        assert ci.squash is False
+        assert ci.pc == 0
+        assert ci.mispredictInst is None
+        assert ci.doneSeqNum == 0
+        assert ci.branchTaken is False
+        assert ci.interruptPending is False
+        assert ci.clearInterrupt is False
+        assert ci.trapPending is False
+
+    def test_f301_commit_info_squash_and_pc(self):
+        """F-301: CommitInfo squash and pc can be set."""
+        ci = CommitInfo(squash=True, pc=0x2000)
+        assert ci.squash is True
+        assert ci.pc == 0x2000
+
+    def test_f302_commit_info_interrupt_flags(self):
+        """F-302: CommitInfo interrupt/trap flags can be set."""
+        ci = CommitInfo(interruptPending=True, trapPending=True, clearInterrupt=True)
+        assert ci.interruptPending is True
+        assert ci.trapPending is True
+        assert ci.clearInterrupt is True
+
+    def test_f303_commit_info_to_dict(self):
+        """F-303: CommitInfo serializes to dict correctly."""
+        ci = CommitInfo(squash=True, pc=0x1000)
+        d = ci.to_dict()
+        assert d["squash"] is True
+        assert d["pc"] == 0x1000
+        assert d["mispredictInst"] is None
+
+    def test_f304_commit_info_from_dict(self):
+        """F-304: CommitInfo deserializes from dict correctly."""
+        d = {"squash": True, "pc": 0x2000, "interruptPending": True}
+        ci = CommitInfo.from_dict(d)
+        assert ci.squash is True
+        assert ci.pc == 0x2000
+        assert ci.interruptPending is True
+
+
+class TestDecodeToFetchInfo:
+    """F-310 through F-320: DecodeToFetchInfo dataclass tests (Spec Change 6)."""
+
+    def test_f310_decode_to_fetch_info_defaults(self):
+        """F-310: DecodeToFetchInfo has correct default values."""
+        di = DecodeToFetchInfo()
+        assert di.squash_valid is False
+        assert di.squash_next_pc == 0
+        assert di.squash_seqnum == 0
+
+    def test_f311_decode_to_fetch_info_squash(self):
+        """F-311: DecodeToFetchInfo squash fields can be set."""
+        di = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x3000, squash_seqnum=42)
+        assert di.squash_valid is True
+        assert di.squash_next_pc == 0x3000
+        assert di.squash_seqnum == 42
+
+    def test_f312_decode_to_fetch_info_to_dict(self):
+        """F-312: DecodeToFetchInfo serializes to dict correctly."""
+        di = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x4000)
+        d = di.to_dict()
+        assert d["squash_valid"] is True
+        assert d["squash_next_pc"] == 0x4000
+
+    def test_f313_decode_to_fetch_info_from_dict(self):
+        """F-313: DecodeToFetchInfo deserializes from dict correctly."""
+        d = {"squash_valid": True, "squash_next_pc": 0x5000, "squash_seqnum": 10}
+        di = DecodeToFetchInfo.from_dict(d)
+        assert di.squash_valid is True
+        assert di.squash_next_pc == 0x5000
+        assert di.squash_seqnum == 10
+
+
+class TestBackwardCtrlBusRestructure:
+    """F-320 through F-340: BackwardCtrlBus restructure tests (Spec Change 6)."""
+
+    def test_f320_bc_has_commit_info(self):
+        """F-320: BackwardCtrlBus has commit_info list."""
+        bc = make_backward_ctrl_bus()
+        assert hasattr(bc, 'commit_info')
+        assert isinstance(bc.commit_info, list)
+
+    def test_f321_bc_has_dec_to_fetch(self):
+        """F-321: BackwardCtrlBus has dec_to_fetch list."""
+        bc = make_backward_ctrl_bus()
+        assert hasattr(bc, 'dec_to_fetch')
+        assert isinstance(bc.dec_to_fetch, list)
+
+    def test_f322_bc_has_stalls_drain(self):
+        """F-322: BackwardCtrlBus has stalls_drain list."""
+        bc = make_backward_ctrl_bus()
+        assert hasattr(bc, 'stalls_drain')
+        assert isinstance(bc.stalls_drain, list)
+
+    def test_f323_bc_no_old_flat_arrays(self):
+        """F-323: BackwardCtrlBus no longer has old flat arrays."""
+        bc = make_backward_ctrl_bus()
+        assert not hasattr(bc, 'bc_fetch_squash')
+        assert not hasattr(bc, 'bc_fetch_next_pc')
+        assert not hasattr(bc, 'bc_commit_pc')
+        assert not hasattr(bc, 'bc_mispredict_inst')
+        assert not hasattr(bc, 'bc_squash_inst')
+        assert not hasattr(bc, 'bc_branch_taken')
+        assert not hasattr(bc, 'bc_interrupt_pending')
+        assert not hasattr(bc, 'bc_clear_interrupt')
+        assert not hasattr(bc, 'bc_trap_pending')
+        assert not hasattr(bc, 'bc_decode_squash_to_fetch')
+        assert not hasattr(bc, 'bc_decode_squash_inst_to_fetch')
+        assert not hasattr(bc, 'bc_decode_next_pc')
+        assert not hasattr(bc, 'bc_decode_block_to_fetch')
+        assert not hasattr(bc, 'bc_decode_unblock_to_fetch')
+
+    def test_f324_bc_commit_info_per_thread(self):
+        """F-324: BackwardCtrlBus commit_info has per-thread CommitInfo entries."""
+        bc = make_backward_ctrl_bus()
+        for ci in bc.commit_info:
+            assert isinstance(ci, CommitInfo)
+
+    def test_f325_bc_dec_to_fetch_per_thread(self):
+        """F-325: BackwardCtrlBus dec_to_fetch has per-thread DecodeToFetchInfo entries."""
+        bc = make_backward_ctrl_bus()
+        for di in bc.dec_to_fetch:
+            assert isinstance(di, DecodeToFetchInfo)
+
+    def test_f326_bc_stalls_drain_defaults(self):
+        """F-326: BackwardCtrlBus stalls_drain defaults to all False."""
+        bc = make_backward_ctrl_bus()
+        for sd in bc.stalls_drain:
+            assert sd is False
+
+    def test_f327_bc_commit_info_squash_triggers_squash(self):
+        """F-327: Setting commit_info[tid].squash triggers do_squash in FetchCL."""
+        fetch = make_fetch()
+        pt = fetch._per_thread[0]
+        pt._status = FetchStatus.Running
+        pt._pc = 0x1000
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0] = CommitInfo(squash=True, pc=0xABCD)
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        assert pt.get_pc() == 0xABCD
+
+    def test_f328_bc_dec_to_fetch_squash_triggers_squash(self):
+        """F-328: Setting dec_to_fetch[tid].squash_valid triggers do_squash in FetchCL."""
+        fetch = make_fetch()
+        pt = fetch._per_thread[0]
+        pt._status = FetchStatus.Running
+        pt._pc = 0x1000
+        bc = make_backward_ctrl_bus()
+        bc.dec_to_fetch[0] = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0xBEEF)
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        assert pt.get_pc() == 0xBEEF
+
+    def test_f329_bc_stalls_drain_blocks_drain(self):
+        """F-329: stalls_drain[tid] blocks fetch queue drain."""
+        fetch = make_fetch()
+        pt = fetch._per_thread[0]
+        pt._next_status = FetchStatus.Running
+        pt._next_pc = 0x1000
+        pt.build_inst(pc=0x1000, next_pc=0x1004)
+        # Move from per-thread ring buffer to shared pool
+        while pt.get_fetch_queue_size() > 0:
+            insts = pt.drain_fetch_queue(1)
+            for inst in insts:
+                fetch._fq_push_tail(0, inst)
+        # Set stalls_drain via backward bus
+        bc = make_backward_ctrl_bus()
+        bc.stalls_drain[0] = True
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        # After tick, _next_stalls_drain should be True
+        assert fetch._next_stalls_drain[0] is True
+
+    def test_f330_bc_commit_info_interrupt(self):
+        """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending."""
+        fetch = make_fetch()
+        pt = fetch._per_thread[0]
+        pt._status = FetchStatus.Running
+        pt._pc = 0x1000
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0] = CommitInfo(interruptPending=True)
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        assert pt._interrupt_pending is True
+
+    def test_f331_bc_commit_info_clear_interrupt(self):
+        """F-331: commit_info[tid].clearInterrupt clears interrupt."""
+        fetch = make_fetch()
+        pt = fetch._per_thread[0]
+        pt._status = FetchStatus.Running
+        pt._pc = 0x1000
+        pt._interrupt_pending = True
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0] = CommitInfo(clearInterrupt=True)
+        fetch._bc_snapshot[0] = bc
+        fetch.sim_tick()
+        assert pt._interrupt_pending is False
+
+    def test_f332_bc_to_dict_roundtrip(self):
+        """F-332: BackwardCtrlBus to_dict/from_dict roundtrip preserves new fields."""
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0] = CommitInfo(squash=True, pc=0x1000, interruptPending=True)
+        bc.dec_to_fetch[0] = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x2000)
+        bc.stalls_drain[0] = True
+        d = bc.to_dict()
+        bc2 = type(bc).from_dict(d)
+        assert bc2.commit_info[0].squash is True
+        assert bc2.commit_info[0].pc == 0x1000
+        assert bc2.commit_info[0].interruptPending is True
+        assert bc2.dec_to_fetch[0].squash_valid is True
+        assert bc2.dec_to_fetch[0].squash_next_pc == 0x2000
+        assert bc2.stalls_drain[0] is True
+
+
+# ======================================================================
+# F-9: Design parameters maxFTPerCycle and maxTakenPredPerCycle (Spec Change 9)
+# ======================================================================
+
+
+class TestDesignParameters:
+    """Spec Change 9: maxFTPerCycle and maxTakenPredPerCycle params."""
+
+    def test_f340_max_ft_per_cycle_exists(self):
+        """F-340: O3Params has maxFTPerCycle attribute."""
+        from o3.params import O3Params
+
+        assert hasattr(O3Params, "maxFTPerCycle")
+
+    def test_f341_max_ft_per_cycle_default(self):
+        """F-341: O3Params.maxFTPerCycle defaults to 4."""
+        from o3.params import O3Params
+
+        assert O3Params.maxFTPerCycle == 4
+
+    def test_f342_max_taken_pred_per_cycle_exists(self):
+        """F-342: O3Params has maxTakenPredPerCycle attribute."""
+        from o3.params import O3Params
+
+        assert hasattr(O3Params, "maxTakenPredPerCycle")
+
+    def test_f343_max_taken_pred_per_cycle_default(self):
+        """F-343: O3Params.maxTakenPredPerCycle defaults to 1."""
+        from o3.params import O3Params
+
+        assert O3Params.maxTakenPredPerCycle == 1

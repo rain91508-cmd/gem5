@@ -36,6 +36,7 @@ class PerThreadFetchTickReq:
     pt_ftq_start_pc: int = 0
     pt_ftq_end_pc: int = 0
     pt_ftq_predicted_taken: bool = False
+    pt_ftq_is_branch: bool = False
     pt_ftq_bb_idx: int = 0
     pt_issue_pipelined_ifetch: bool = False
 
@@ -49,6 +50,7 @@ class PerThreadFetchTickReq:
             "pt_ftq_start_pc": _u64(self.pt_ftq_start_pc),
             "pt_ftq_end_pc": _u64(self.pt_ftq_end_pc),
             "pt_ftq_predicted_taken": bool(self.pt_ftq_predicted_taken),
+            "pt_ftq_is_branch": bool(self.pt_ftq_is_branch),
             "pt_ftq_bb_idx": _u8(self.pt_ftq_bb_idx),
             "pt_issue_pipelined_ifetch": bool(self.pt_issue_pipelined_ifetch),
         }
@@ -64,6 +66,7 @@ class PerThreadFetchTickReq:
             pt_ftq_start_pc=d.get("pt_ftq_start_pc", 0),
             pt_ftq_end_pc=d.get("pt_ftq_end_pc", 0),
             pt_ftq_predicted_taken=d.get("pt_ftq_predicted_taken", False),
+            pt_ftq_is_branch=d.get("pt_ftq_is_branch", False),
             pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", 0),
             pt_issue_pipelined_ifetch=d.get(
                 "pt_issue_pipelined_ifetch", False
@@ -125,6 +128,7 @@ class PerThreadFetchTickResp:
     pt_bac_resteer_req_valid: bool = False
     pt_bac_resteer_req_pc: int = 0
     pt_ftq_pop_req: bool = False
+    pt_ftq_clear_head_history: bool = False
     pt_dyninsts: List[DynInstFetchDecode] = field(default_factory=list)
     pt_status_change: bool = False
     pt_activity: bool = False
@@ -160,6 +164,7 @@ class PerThreadFetchTickResp:
             "pt_bac_resteer_req_valid": bool(self.pt_bac_resteer_req_valid),
             "pt_bac_resteer_req_pc": _u64(self.pt_bac_resteer_req_pc),
             "pt_ftq_pop_req": bool(self.pt_ftq_pop_req),
+            "pt_ftq_clear_head_history": bool(self.pt_ftq_clear_head_history),
             "pt_dyninsts": [inst.to_dict() for inst in self.pt_dyninsts],
             "pt_status_change": bool(self.pt_status_change),
             "pt_activity": bool(self.pt_activity),
@@ -199,6 +204,7 @@ class PerThreadFetchTickResp:
             pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
+            pt_ftq_clear_head_history=d.get("pt_ftq_clear_head_history", False),
             pt_dyninsts=[
                 DynInstFetchDecode.from_dict(inst)
                 for inst in d.get("pt_dyninsts", [])

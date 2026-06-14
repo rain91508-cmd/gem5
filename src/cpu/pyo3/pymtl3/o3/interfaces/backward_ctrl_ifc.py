@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -17,6 +18,79 @@ from .types import (
     _u48,
     _u64,
 )
+
+
+@dataclass
+class CommitInfo:
+    """Per-thread commit information (Spec Change 6)."""
+
+    squash: bool = False
+    pc: int = 0
+    mispredictInst: Optional["BcMispredictInst"] = None
+    doneSeqNum: int = 0
+    branchTaken: bool = False
+    interruptPending: bool = False
+    clearInterrupt: bool = False
+    trapPending: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "squash": bool(self.squash),
+            "pc": _u64(self.pc),
+            "mispredictInst": (
+                self.mispredictInst.to_dict()
+                if self.mispredictInst is not None
+                else None
+            ),
+            "doneSeqNum": _u48(self.doneSeqNum),
+            "branchTaken": bool(self.branchTaken),
+            "interruptPending": bool(self.interruptPending),
+            "clearInterrupt": bool(self.clearInterrupt),
+            "trapPending": bool(self.trapPending),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CommitInfo":
+        mi = d.get("mispredictInst")
+        return cls(
+            squash=d.get("squash", False),
+            pc=d.get("pc", 0),
+            mispredictInst=(
+                BcMispredictInst.from_dict(mi) if mi is not None else None
+            ),
+            doneSeqNum=d.get("doneSeqNum", 0),
+            branchTaken=d.get("branchTaken", False),
+            interruptPending=d.get("interruptPending", False),
+            clearInterrupt=d.get("clearInterrupt", False),
+            trapPending=d.get("trapPending", False),
+        )
+
+
+@dataclass
+class DecodeToFetchInfo:
+    """Per-thread decode-to-fetch signals (Spec Change 6).
+
+    New signals: dec_squash_valid, dec_squash_next_pc, dec_squash_seqnum.
+    """
+
+    squash_valid: bool = False
+    squash_next_pc: int = 0
+    squash_seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "squash_valid": bool(self.squash_valid),
+            "squash_next_pc": _u64(self.squash_next_pc),
+            "squash_seqnum": _u48(self.squash_seqnum),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DecodeToFetchInfo":
+        return cls(
+            squash_valid=d.get("squash_valid", False),
+            squash_next_pc=d.get("squash_next_pc", 0),
+            squash_seqnum=d.get("squash_seqnum", 0),
+        )
 
 
 @dataclass
@@ -89,70 +163,31 @@ class BcStrictlyOrderedLoad:
 
 
 @dataclass
-class BcDecodeSquashInst:
-    """Decode squash instruction metadata sent to fetch."""
-
-    bc_dsi_seqnum: int = 0
-    bc_dsi_tid: int = 0
-    bc_dsi_pc: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "bc_dsi_seqnum": _u48(self.bc_dsi_seqnum),
-            "bc_dsi_tid": self.bc_dsi_tid,
-            "bc_dsi_pc": _u64(self.bc_dsi_pc),
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BcDecodeSquashInst":
-        return cls(
-            bc_dsi_seqnum=d.get("bc_dsi_seqnum", 0),
-            bc_dsi_tid=d.get("bc_dsi_tid", 0),
-            bc_dsi_pc=d.get("bc_dsi_pc", 0),
-        )
-
-
-@dataclass
 class BackwardCtrlBus:
-    """All backward control bus signals from Section 3.2.1."""
+    """All backward control bus signals from Section 3.2.1.
 
-    bc_fetch_squash: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
+    Spec Change 6: Backward bus restructured.
+    - Per-thread structs: commit_info[tid] (CommitInfo) and
+      dec_to_fetch[tid] (DecodeToFetchInfo).
+    - stalls_drain[tid] level signal for drain control.
+    """
+
+    # --- Restructured per-thread structs (Spec Change 6) ---
+    commit_info: List[CommitInfo] = field(
+        default_factory=lambda: [CommitInfo() for _ in range(P.MaxThreads)]
     )
-    bc_fetch_next_pc: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_commit_pc: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    bc_mispredict_inst: List[BcMispredictInst] = field(
+    dec_to_fetch: List[DecodeToFetchInfo] = field(
         default_factory=lambda: [
-            BcMispredictInst() for _ in range(P.MaxThreads)
+            DecodeToFetchInfo() for _ in range(P.MaxThreads)
         ]
     )
-    bc_squash_inst: List[BcSquashInst] = field(
-        default_factory=lambda: [BcSquashInst() for _ in range(P.MaxThreads)]
+    stalls_drain: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
     )
+
+    # --- Kept fields (used by other stages) ---
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_branch_taken: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_interrupt_pending: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_clear_interrupt: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_trap_pending: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_decode_squash_to_fetch: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_decode_squash_inst_to_fetch: List[BcDecodeSquashInst] = field(
-        default_factory=lambda: [
-            BcDecodeSquashInst() for _ in range(P.MaxThreads)
-        ]
     )
     bc_decode_branch_mispredict_to_fetch: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
@@ -162,15 +197,6 @@ class BackwardCtrlBus:
     )
     bc_decode_bb_idx_to_fetch: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_decode_next_pc: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_decode_block_to_fetch: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_decode_unblock_to_fetch: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
     )
     bc_decode_squash: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
@@ -265,22 +291,10 @@ class BackwardCtrlBus:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "bc_fetch_squash": list(self.bc_fetch_squash),
-            "bc_fetch_next_pc": [_u64(v) for v in self.bc_fetch_next_pc],
-            "bc_commit_pc": [_u64(v) for v in self.bc_commit_pc],
-            "bc_mispredict_inst": [
-                inst.to_dict() for inst in self.bc_mispredict_inst
-            ],
-            "bc_squash_inst": [inst.to_dict() for inst in self.bc_squash_inst],
+            "commit_info": [ci.to_dict() for ci in self.commit_info],
+            "dec_to_fetch": [di.to_dict() for di in self.dec_to_fetch],
+            "stalls_drain": list(self.stalls_drain),
             "bc_commit_bb_idx": [_u8(v) for v in self.bc_commit_bb_idx],
-            "bc_branch_taken": list(self.bc_branch_taken),
-            "bc_interrupt_pending": list(self.bc_interrupt_pending),
-            "bc_clear_interrupt": list(self.bc_clear_interrupt),
-            "bc_trap_pending": list(self.bc_trap_pending),
-            "bc_decode_squash_to_fetch": list(self.bc_decode_squash_to_fetch),
-            "bc_decode_squash_inst_to_fetch": [
-                inst.to_dict() for inst in self.bc_decode_squash_inst_to_fetch
-            ],
             "bc_decode_branch_mispredict_to_fetch": list(
                 self.bc_decode_branch_mispredict_to_fetch
             ),
@@ -290,11 +304,6 @@ class BackwardCtrlBus:
             "bc_decode_bb_idx_to_fetch": [
                 _u8(v) for v in self.bc_decode_bb_idx_to_fetch
             ],
-            "bc_decode_next_pc": [_u64(v) for v in self.bc_decode_next_pc],
-            "bc_decode_block_to_fetch": list(self.bc_decode_block_to_fetch),
-            "bc_decode_unblock_to_fetch": list(
-                self.bc_decode_unblock_to_fetch
-            ),
             "bc_decode_squash": list(self.bc_decode_squash),
             "bc_rename_block": list(self.bc_rename_block),
             "bc_rename_unblock": list(self.bc_rename_unblock),
@@ -336,48 +345,25 @@ class BackwardCtrlBus:
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "BackwardCtrlBus":
         return cls(
-            bc_fetch_squash=d.get("bc_fetch_squash", [False] * P.MaxThreads),
-            bc_fetch_next_pc=d.get("bc_fetch_next_pc", [0] * P.MaxThreads),
-            bc_commit_pc=d.get("bc_commit_pc", [0] * P.MaxThreads),
-            bc_mispredict_inst=[
-                BcMispredictInst.from_dict(x)
+            commit_info=[
+                CommitInfo.from_dict(x)
                 for x in d.get(
-                    "bc_mispredict_inst",
+                    "commit_info",
+                    [CommitInfo().to_dict() for _ in range(P.MaxThreads)],
+                )
+            ],
+            dec_to_fetch=[
+                DecodeToFetchInfo.from_dict(x)
+                for x in d.get(
+                    "dec_to_fetch",
                     [
-                        BcMispredictInst().to_dict()
+                        DecodeToFetchInfo().to_dict()
                         for _ in range(P.MaxThreads)
                     ],
                 )
             ],
-            bc_squash_inst=[
-                BcSquashInst.from_dict(x)
-                for x in d.get(
-                    "bc_squash_inst",
-                    [BcSquashInst().to_dict() for _ in range(P.MaxThreads)],
-                )
-            ],
+            stalls_drain=d.get("stalls_drain", [False] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [0] * P.MaxThreads),
-            bc_branch_taken=d.get("bc_branch_taken", [False] * P.MaxThreads),
-            bc_interrupt_pending=d.get(
-                "bc_interrupt_pending", [False] * P.MaxThreads
-            ),
-            bc_clear_interrupt=d.get(
-                "bc_clear_interrupt", [False] * P.MaxThreads
-            ),
-            bc_trap_pending=d.get("bc_trap_pending", [False] * P.MaxThreads),
-            bc_decode_squash_to_fetch=d.get(
-                "bc_decode_squash_to_fetch", [False] * P.MaxThreads
-            ),
-            bc_decode_squash_inst_to_fetch=[
-                BcDecodeSquashInst.from_dict(x)
-                for x in d.get(
-                    "bc_decode_squash_inst_to_fetch",
-                    [
-                        BcDecodeSquashInst().to_dict()
-                        for _ in range(P.MaxThreads)
-                    ],
-                )
-            ],
             bc_decode_branch_mispredict_to_fetch=d.get(
                 "bc_decode_branch_mispredict_to_fetch", [False] * P.MaxThreads
             ),
@@ -386,13 +372,6 @@ class BackwardCtrlBus:
             ),
             bc_decode_bb_idx_to_fetch=d.get(
                 "bc_decode_bb_idx_to_fetch", [0] * P.MaxThreads
-            ),
-            bc_decode_next_pc=d.get("bc_decode_next_pc", [0] * P.MaxThreads),
-            bc_decode_block_to_fetch=d.get(
-                "bc_decode_block_to_fetch", [False] * P.MaxThreads
-            ),
-            bc_decode_unblock_to_fetch=d.get(
-                "bc_decode_unblock_to_fetch", [False] * P.MaxThreads
             ),
             bc_decode_squash=d.get("bc_decode_squash", [False] * P.MaxThreads),
             bc_rename_block=d.get("bc_rename_block", [False] * P.MaxThreads),

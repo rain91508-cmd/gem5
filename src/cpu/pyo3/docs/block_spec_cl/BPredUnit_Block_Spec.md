@@ -28,7 +28,7 @@ Full prediction pipeline: BTB + cPred + RAS + iPred. Returns taken/not-taken, ta
 | `bpu_predict_resp_valid` | 1 | Prediction result valid |
 | `bpu_predict_taken` | 1 | Branch predicted taken |
 | `bpu_predict_target` | AddrWidth | Predicted target PC |
-| `bpu_predict_hist` | BasicBlockIdxWidth | History anchor index (`bb_idx`) for rollback |
+| `bpu_predict_bb_idx` | BasicBlockIdxWidth | History anchor index (`bb_idx`) for rollback |
 | `bpu_hist_full` | 1 | Checkpoint buffer full; BAC must not assert `bpu_predict_req_valid` |
 | `bpu_predict_req_ready` | 1 | BPU ready for new request. Tied `1` for single-cycle BPU; deasserted when internal pipeline occupied |
 
@@ -36,15 +36,15 @@ Full prediction pipeline: BTB + cPred + RAS + iPred. Returns taken/not-taken, ta
 
 ### 1.2 BAC → BPU: `update_req` (Registered, multi-cycle)
 
-Train predictors with committed ground truth. Walks `hist_buf` from `head[tid]` up to `done_seqnum`.
+Train predictors with committed ground truth. Walks `hist_buf` from `head[tid]` up to `bb_idx`.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_update_valid` | 1 | Update request valid |
-| `bpu_update_done_seqnum` | SeqNumWidth | Commit up to this sequence number |
+| `bpu_update_bb_idx` | BasicBlockIdxWidth | Train predictors from head[tid] up to this `bb_idx` (not seqnum) |
 | `bpu_update_tid` | ThreadIdWidth | Thread ID |
 
-Per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry indexed by `bb_idx`, not carried on this interface.
+Per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry indexed by `bb_idx`, not carried on this interface. Training walk terminates when `curr_idx == bb_idx` (direct index comparison), not seqnum comparison.
 
 ### 1.3 BAC → BPU: `squash_req` (Registered)
 
@@ -55,7 +55,7 @@ Unified squash interface. Type field distinguishes bulk-history-only from correc
 | `bpu_squash_valid` | 1 | Squash request valid |
 | `bpu_squash_type` | 1 | `0` = bulk history only, `1` = corrective (with direction/target/pc correction) |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
-| `bpu_squash_bb_idx` | BasicBlockIdxWidth | `bb_idx` to squash to. For type=0: oldest FTQ anchor (`oldest_anchor`). For type=1: mispredicted branch `bb_idx` |
+| `bpu_squash_bb_idx` | BasicBlockIdxWidth | For type=0: oldest FTQ anchor (`oldest_anchor`). For type=1: mispredicted branch `bb_idx`. BPU performs `squash_to(bb_idx)` on all sub-predictor SRAMs |
 | `bpu_squash_pc` | AddrWidth | Branch PC (valid when `type=1`). Sourced from ROB or Decode |
 | `bpu_squash_target` | AddrWidth | Correct target PC (valid when `type=1`) |
 | `bpu_squash_taken` | 1 | Actual branch direction (valid when `type=1`) |
@@ -274,7 +274,7 @@ Non-participating predictors write `valid=False` at `bb_idx` to keep all SRAMs s
 
 **Input:** `bpu_predict_pc`, `bpu_predict_tid`.
 
-**Output:** `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_hist` (`bb_idx`).
+**Output:** `bpu_predict_taken`, `bpu_predict_target`, `bpu_predict_bb_idx` (`bb_idx`).
 
 **Pseudo code:**
 
@@ -341,23 +341,23 @@ predict(tid, pc):
 
 ### 3.2 `update()` — Commit-Time Training
 
-**Description:** Walk `hist_buf` from `head[tid]`, train predictors with committed ground truth for all entries with `seqnum ≤ done_seqnum`.
+**Description:** Walk `hist_buf` from `head[tid]` to `target_bb_idx`, train predictors with committed ground truth. Terminates when `curr_idx > target_bb_idx` (bb_idx comparison, not seqnum).
 
 **Trigger:** `bpu_update_valid` asserted by BAC.
 
-**Input:** `bpu_update_done_seqnum`, `bpu_update_tid`.
+**Input:** `bpu_update_bb_idx`, `bpu_update_tid`.
 
 **Output:** None (internal state update).
 
 **Pseudo code:**
 
 ```
-update(done_sn, tid):
+update(target_bb_idx, tid):
     curr_idx ← head[tid]
     while curr_idx != INVALID:
         entry ← hist_buf[curr_idx]
         rob_entry ← ROB[curr_idx]
-        if rob_entry.seqnum > done_sn: break
+        if curr_idx > target_bb_idx: break    // bb_idx comparison, not seqnum
         commitBranch(tid, curr_idx, entry, rob_entry)
         curr_idx ← next[curr_idx]
 
@@ -505,7 +505,7 @@ FTQ absorbs multi-cycle BPU latency — pipeline throughput unaffected.
 ### 4.2 Update Path (Non-Critical)
 
 ```
-Cycle M:    bpu_update_valid + bpu_update_done_seqnum
+Cycle M:    bpu_update_valid + bpu_update_bb_idx
             ↓ registered
 Cycle M+K:  Walk hist_buf from head[tid], train sub-predictors
             Per entry: cPred.train + iPred.commit + ras.commit + BTB.update (parallel, 1 cycle)
@@ -566,10 +566,10 @@ BAC.generateFetchTargets()
 ### 5.2 Commit Flow
 
 ```
-Commit.doneSeqNum → BAC → bpu_update_valid + done_seqnum
+Commit sends bb_idx → BAC → bpu_update_valid + bb_idx
   → BPU.update():
       Walk hist_buf from head[tid]
-      For each entry (seqnum ≤ done_sn):
+      For each entry (curr_idx ≤ target_bb_idx):
         Read ROB[bb_idx] → pc, actuallyTaken, target
         cPred.train() + iPred.commit() + ras.commit() + updateBTB()
         hist_buf.release_head(tid)

@@ -53,7 +53,7 @@ def _make_entry():
         "is_return": False,
         "is_indirect": False,
         "is_uncond": False,
-        "inst_size": 4,
+        "inst_size": 1,  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
     }
 
 

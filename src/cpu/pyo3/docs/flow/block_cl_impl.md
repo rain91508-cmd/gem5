@@ -4,7 +4,7 @@ the goal is to implement full functionality of  and its sub-blocks according to 
 
 2. write testplan in that using the test-driven-development and writing-plans skills. And the testplan should cover full functionality in the block spec
 
-3. execute the testplan and implementation using the test-driven-development skills, and the test related code should be in  sub-folder with the block's name
+3. execute the testplan and implementation using the test-driven-development skills, and the test related code should be in  sub-folder with the block's name. and follow test guidelines in pymtl3 skill 
 
 additional requirement when implementing the PyMTL3 components:
 1. if the block has sub-blocks, create PyMTL3 components for the sub-blocks based on the spec. Each sub-component should have its own python files.

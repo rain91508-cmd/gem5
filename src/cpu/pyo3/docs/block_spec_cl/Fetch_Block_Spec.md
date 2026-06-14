@@ -15,7 +15,7 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | FetchTarget struct | Head fetch target: `ft_seqnum`, `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid` |
+| `ftq_head_entry` | FetchTarget struct | Head fetch target: `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid` |
 | `ftq_head_valid` | 1 | Head entry is valid and ready for consumption |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread |
 | `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty |
@@ -29,7 +29,8 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 | `pop_head_req_tid` | ThreadIdWidth | Thread ID |
 | `pop_head_resp_valid` | 1 | Pop completed this cycle |
 | `pop_head_resp_success` | 1 | Pop succeeded (1) or failed (0) |
-| `pop_head_resp_fail_reason` | 2 | 0: bpu_history_valid still set; 1: FTQ locked |
+| `pop_head_resp_fail_reason` | 1 | 0: bpu_history_valid still set |
+| `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on FTQ head entry. Asserted by Fetch before `popHead()` on normal match |
 | `ftq_invalidate[MaxThreads]` | MaxThreads | Invalidate FTQ for this thread. Asserted by `bacResteer()` |
 
 ### 1.3 Fetch → Decode: `fetch_to_decode` (Registered, 1-cycle)
@@ -40,11 +41,11 @@ Carries pre-decoded instructions from Fetch to Decode via round-robin drain. Als
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (see Section 1.4) |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions (optional — derivable from `fd_valid[]` popcount) |
+| `fd_size` | log2(MaxWidth+1) | Number of valid instructions in this beat |
 | `fd_tid` | ThreadIdWidth | Thread ID of drained instructions (all instructions in one cycle are from the same thread) |
-| `fq_count[MaxThreads]` | log2(fetchQueueSize+1) × MaxThreads | Per-thread fetchQueue occupancy (for Decode backpressure / wakeup) |
-| `fq_not_empty[MaxThreads]` | MaxThreads | Per-thread fetchQueue has at least 1 entry (for Decode wakeup) |
-| `fq_not_full[MaxThreads]` | MaxThreads | Per-thread fetchQueue has room (for Fetch stall control) |
+| `fd_tid_not_empty[MaxThreads]` | MaxThreads | Per-thread fetchQueue has at least 1 entry (for Decode selection) |
+| `fd_tid_count[MaxThreads]` | log2(fetchQueueSize+1) × MaxThreads | Per-thread fetchQueue occupancy (for Decode selection balance) |
+| `fd_tid_not_full[MaxThreads]` | MaxThreads | Per-thread fetchQueue has room (for backpressure) |
 
 ### 1.4 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -67,7 +68,7 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 | `fd_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | (D) |
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices | (D) |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP | (D) |
-| `fd_inst_is_branch` | 1 | Instruction is a branch | (D) |
+| `fd_inst_is_branch` | 1 | Instruction is a branch | Fetch |
 | `fd_inst_is_call` | 1 | Call instruction | Fetch |
 | `fd_inst_is_return` | 1 | Return instruction | Fetch |
 | `fd_inst_is_uncond` | 1 | Unconditional branch | Fetch |
@@ -128,31 +129,24 @@ Fetch tracks `resteering[tid]` flag: set on `bac_resteer_req_valid`, cleared on 
 
 ### 1.10 Backward Bus Signals Consumed by Fetch
 
-Squash, redirect, and stall signals from Commit and Decode. Commit squashes carry the corrected PC and latest seqNum; Decode squashes carry the mispredicted instruction and corrected PC. Drain and interrupt signals provide flow control.
+Squash, redirect, and stall signals from Commit. Decode signals are internal Frontend signals (Section 1.11), not on the backward bus. Drain and interrupt signals provide flow control.
 
 | Signal | Width | Source | Description |
 |--------|-------|--------|-------------|
-| `bc_commit_pc[MaxThreads]` | PCStateWidth | Commit | Corrected next PC after squash |
-| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Commit | Squash-causing instruction |
-| `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Commit | Mispredicting branch instruction |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Commit | Latest retired/squashed seqNum |
-| `bc_branch_taken[MaxThreads]` | MaxThreads | Commit | Branch actually taken |
-| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Commit | Interrupt pending (FullSystem only) |
-| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Commit | Clear interrupt (FullSystem only) |
-| `bc_trap_pending[MaxThreads]` | MaxThreads | Commit | Trap pending |
-| `bc_decode_squash_to_fetch[MaxThreads]` | MaxThreads | Decode | Decode-detected squash |
-| `bc_decode_squash_inst_to_fetch[MaxThreads]` | DynInstWidth | Decode | Decode squash-causing instruction |
-| `bc_decode_done_seqnum_to_fetch[MaxThreads]` | SeqNumWidth | Decode | SeqNum of decode-squashed instruction |
-| `bc_decode_next_pc[MaxThreads]` | PCStateWidth | Decode | Corrected PC from decode mispredict |
-| `bc_decode_block_to_fetch[MaxThreads]` | MaxThreads | Decode | Stop draining fetchQueue |
-| `bc_decode_unblock_to_fetch[MaxThreads]` | MaxThreads | Decode | Resume draining fetchQueue |
+| `commitInfo[tid].squash` | 1 | Commit | Squash signal for thread |
+| `commitInfo[tid].pc` | PCStateWidth | Commit | Corrected next PC after squash |
+| `commitInfo[tid].mispredictInst` | BranchInfoWidth | Commit | Mispredicting branch instruction |
+| `commitInfo[tid].doneSeqNum` | SeqNumWidth | Commit | Latest retired/squashed seqNum |
+| `commitInfo[tid].branchTaken` | 1 | Commit | Branch actually taken |
+| `commitInfo[tid].interruptPending` | 1 | Commit | Interrupt pending (FullSystem only) |
+| `commitInfo[tid].clearInterrupt` | 1 | Commit | Clear interrupt (FullSystem only) |
+| `commitInfo[tid].trapPending` | 1 | Commit | Trap pending |
 
 Same-cycle signals (no pipeline register):
 
 | Signal | Source | Description |
 |--------|--------|-------------|
-| `drainStall(tid)` | Commit | Sets `stalls[tid].drain` immediately |
-| `drainResume()` | Commit | Clears `stalls[tid].drain` for all threads |
+| `stalls_drain[tid]` | CPU | Sets `stalls[tid].drain` immediately (asserted; deasserted on resume) |
 | `wakeFromQuiesce(tid)` | CPU | Sets `fetchStatus[tid] = Running` |
 
 IEW→Fetch (SMT policy only):
@@ -161,6 +155,18 @@ IEW→Fetch (SMT policy only):
 |--------|-------|-------------|
 | `iewInfo[tid].iqCount` | — | IQ occupancy for `IQCount` SMT policy |
 | `iewInfo[tid].ldstqCount` | — | LSQ occupancy for `LSQCount` SMT policy |
+
+### 1.11 Decode → Fetch (Internal Frontend)
+
+Internal Frontend signals for early mispredict from Decode. These are NOT on the backward control bus.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `dec_squash_valid` | 1 | Decode-detected mispredict squash (only one thread can squash per cycle) |
+| `dec_squash_next_pc` | PCStateWidth | Corrected PC from decode mispredict |
+| `dec_squash_seqnum` | SeqNumWidth | SeqNum of mispredicted instruction |
+
+> **No block/unblock signals from Decode.** Backpressure is handled by preload buffer capacity — Fetch stops draining when `preload_not_full[tid]` is false.
 
 ---
 
@@ -614,7 +620,7 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
             // Mismatch: resteer BAC with correct target
             bacResteer(actual_target, tid)
             break
-        // Match: continue normally; BAC auto-cleanup on popHead()
+        // Match: continue normally; Fetch calls clear_head_history() before popHead()
     newMacro |= pc[tid].instAddr() != next_pc.instAddr()
     set(pc[tid], next_pc)
 
@@ -664,7 +670,7 @@ reconcilePreDecode(tid, decoder, curFT):
 | Scenario | Condition | Fetch Action | BAC Internal Handling |
 |----------|-----------|--------------|----------------------|
 | Non-branch instruction | `!is_branch` | Continue normally | No action |
-| Prediction matches pre-decode | `actual_taken == pred_taken && target matches` | Continue normally | BAC auto-cleanup on `popHead()` (clears `bb_idx`, `bpu_history_valid`) |
+| Prediction matches pre-decode | `actual_taken == pred_taken && target matches` | Continue normally | Fetch calls `clear_head_history()` then `popHead()` |
 | Unconditional branch target mismatch | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)` | BAC: `squashBpuHistories()` + `predict()` + FTQ invalidate + `generateFetchTargets()` |
 | Conditional branch taken/not-taken mismatch | Conditional, `actual_taken != pred_taken` | `bacResteer(actual_target, tid)` | Same as above |
 
@@ -701,27 +707,32 @@ buildInst(tid, staticInst, this_pc, next_pc):
 
 > **Note:** Register index fields (`numSrcRegs`, `numDestRegs`, `srcRegIdx[]`, `destRegIdx[]`), `opClass`, `staticOpcode`, and `isNop` are NOT set by Fetch. These are populated by the Decode stage.
 
-### 3.6 Fetch Queue Drain to Decode
+### 3.6 Fetch Queue Drain to Decode (Pull Model)
 
-**Description:** Drain up to `decodeWidth` instructions from fetchQueues to `fetch_to_decode` TimeBuffer.
+**Description:** Decode selects which thread to pull from via `fd_tid_sel`. Fetch drains that thread's fetchQueue in response.
 
-**Trigger:** End of `tick()`, phase 4.
+**Trigger:** Decode asserts `fd_tid_sel_valid` with selected `fd_tid_sel`.
 
-**Input data:** `fetchQueue[tid]` front entries.
+**Input data:** `fd_tid_sel`, `fd_tid_sel_valid` from Decode.
 
-**Output data:** `fd_valid[]`, `fd_insts[]`, `fd_size` on `fetch_to_decode`.
+**Output data:** `fd_valid[]`, `fd_insts[]`, `fd_size`, `fd_tid` on `fetch_to_decode`.
 
 **Pseudo code:**
 ```
-drain_count = 0
-for tid in round_robin(active_threads, rotating_start):
-    while drain_count < decodeWidth && !fetchQueue[tid].empty
-          && !stalls[tid].decode:
+// Decode selects thread
+if fd_tid_sel_valid:
+    tid = fd_tid_sel
+    drain_count = 0
+    while drain_count < decodeWidth && !fetchQueue[tid].empty:
         inst = fetchQueue[tid].pop_front()
         fd_valid[drain_count] = 1
         fd_insts[drain_count] = inst
         drain_count++
+    fd_size = drain_count
+    fd_tid = tid
 ```
+
+> **Pull model:** Decode has visibility into per-thread fetchQueue status (`fd_tid_not_empty`, `fd_tid_count`) and selects the thread to drain. All instructions in one beat are from the same thread.
 
 ### 3.7 `bacResteer()` — Fetch Redirect
 
@@ -854,11 +865,11 @@ pipelineIcacheAccesses(tid):
 
 **Description:** Stop fetching from a thread at a safe drain point.
 
-**Trigger:** `drainStall(tid)` from Commit (same-cycle, no pipeline register).
+**Trigger:** `stalls_drain[tid]` from CPU (same-cycle, no pipeline register).
 
 **Action:** `stalls[tid].drain = true`, `fetchStatus[tid] = Blocked`.
 
-**Release:** `drainResume()` clears `stalls[tid].drain` for all threads.
+**Release:** `stalls_drain[tid]` deasserted by CPU.
 
 **Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads Idle or Blocked with drain set, no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
 
@@ -1119,13 +1130,13 @@ Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus
 |-----------|---------|-------------|
 | `fetchWidth` | 8 | Max instructions fetched per cycle (shared across threads) |
 | `decodeWidth` | 8 | Max instructions drained to decode per cycle |
-| `fetchQueueSize` | 32 | Per-thread fetchQueue soft quota (≥ `2 × MaxWidth`) |
+| `fetchQueueSize` | 16 | Per-thread fetchQueue soft quota (≥ `2 × MaxWidth`)
 | `numInsts` | `CacheLineWidth / minInstSize` | Max instruction chunks per cache line (derived) |
 | `numThreads` | 1 | Hardware threads (≤ `MaxThreads`) |
 | `numFetchingThreads` | numThreads | Threads fetched per cycle |
 | `fetchPolicy` | RoundRobin | SMT arbitration policy |
-| `maxFTPerCycle` | 2 | Max FTQ entries consumed per cycle (FTQ spec defaults to 1; CL model uses 2 for higher throughput) |
-| `maxTakenPredPerCycle` | 2 | Max taken predictions consumed per cycle (FTQ spec defaults to 1; CL model uses 2 for higher throughput) |
+| `maxFTPerCycle` | 4 | Max FTQ entries consumed per cycle |
+| `maxTakenPredPerCycle` | 1 | Max taken predictions consumed per cycle |
 | `minInstSize` | 2 | Minimum instruction byte size (2 for RVC, 4 for base RISC-V) |
 | `maxInstSize` | 4 | Maximum instruction byte size |
 | `cacheBlkSize` | 64 | I-cache block size in bytes |

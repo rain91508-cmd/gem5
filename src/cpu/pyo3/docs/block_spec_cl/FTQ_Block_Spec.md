@@ -15,11 +15,10 @@ Carries finalized fetch target entries from BAC to FTQ for enqueue. One entry pe
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_entry_valid` | 1 | Fetch target entry is valid this cycle |
-| `ftq_seqnum` | FTSeqNumWidth | Fetch target sequence number |
 | `ftq_tid` | ThreadIdWidth | Thread ID |
-| `ftq_start_pc` | PCStateWidth | Start PC of the fetch target |
-| `ftq_end_pc` | PCStateWidth | End PC of the fetch target |
-| `ftq_pred_target` | PCStateWidth | Predicted target PC. Always populated by BAC's `finalize()`. Consumed by Fetch only when `ftq_is_branch == 1` |
+| `ftq_start_pc` | AddrWidth | Start PC of the fetch target |
+| `ftq_end_pc` | AddrWidth | End PC of the fetch target |
+| `ftq_pred_target` | AddrWidth | Predicted target PC. Always populated by BAC's `finalize()`. Consumed by Fetch only when `ftq_is_branch == 1` |
 | `ftq_is_branch` | 1 | Fetch target ends with a branch |
 | `ftq_branch_taken` | 1 | Exit branch predicted taken |
 | `ftq_bb_idx` | BasicBlockIdxWidth | Universal checkpoint index into StorageManager SRAM arrays |
@@ -33,7 +32,7 @@ Notes:
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | FetchTarget struct | Head fetch target. Fields: `ft_seqnum`, `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid`. Only valid when `ftq_head_valid == 1` |
+| `ftq_head_entry` | FetchTarget struct | Head fetch target. Fields: `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid`. Only valid when `ftq_head_valid == 1` |
 | `ftq_head_valid` | 1 | Head entry is valid and ready for consumption this cycle |
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread |
 | `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty |
@@ -53,37 +52,38 @@ Notes:
 |--------|-------|-------------|
 | `pop_head_resp_valid` | 1 | Pop operation completed this cycle |
 | `pop_head_resp_success` | 1 | Pop succeeded (`1`) or failed (`0`) |
-| `pop_head_resp_fail_reason` | 2 | Failure reason: `0` = bpu_history_valid still set (Case 1); `1` = FTQ locked (Case 2); `2-3` = reserved |
+| `pop_head_resp_fail_reason` | 1 | Failure reason: `0` = bpu_history_valid still set (Case 1) |
 
 ### 1.5 BAC → FTQ: Control Signals (Combinational)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_squash[MaxThreads]` | MaxThreads | Squash all entries for this thread. Clears all entries and restores `Valid` state |
-| `ftq_lock[MaxThreads]` | MaxThreads | Lock the FTQ for this thread. Head entry remains accessible |
-| `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on the head entry (updatePreDecode normal match) |
 | `ftq_anchor_req[MaxThreads]` | MaxThreads | Request the oldest BPU anchor index |
+
+### 1.5a Fetch → FTQ: Control Signals (Combinational)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on the head entry before `popHead()` |
 
 ### 1.6 FTQ → BAC: Status Signals (Combinational)
 
-Queue status feedback to BAC for flow control (full/ready/locked) and BPU checkpoint queries (anchor index).
+Queue status feedback to BAC for flow control (full/ready) and BPU checkpoint queries (anchor index).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_full[MaxThreads]` | MaxThreads | Per-thread queue full (`count[tid] >= FTQSize`) |
 | `ftq_ready[MaxThreads]` | MaxThreads | Per-thread FTQ is ready (`ftqStatus != Invalid`) |
-| `ftq_locked[MaxThreads]` | MaxThreads | Per-thread FTQ is in Locked state |
 | `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the oldest entry with `bpu_history_valid == True`. `INVALID` if none exists |
 
 ### 1.7 Concurrent Control Signal Arbitration
 
-Priority: `ftq_squash` > `ftq_lock` > `ftq_invalidate`.
+Priority: `ftq_squash` > `ftq_invalidate`.
 
 ```
 if (ftq_squash[tid]):
-    head[tid]=0; tail[tid]=0; count[tid]=0; ftqStatus[tid]=Valid
-elif (ftq_lock[tid]):
-    ftqStatus[tid]=Locked
+    head[tid]=INVALID; tail[tid]=INVALID; count[tid]=0; ftqStatus[tid]=Valid
 elif (ftq_invalidate[tid] && count[tid] > 0):
     ftqStatus[tid]=Invalid
 ```
@@ -183,43 +183,7 @@ Fetch ──▶ popHead() fails ──▶ bacResteer() ──▶ ftq.invalidate(
                                                   ftqStatus = Valid (empty)
 ```
 
-**Path 3: Lock→squash** (branch type mismatch, multi-branch microcoded)
-
-```
-BAC pre-decode ──▶ squashBpuHistories(tid) ──▶ ftq.lock(tid)
-                                                       │
-                                                  ftqStatus = Locked
-                                                  head still accessible
-                                                  insert blocked (ftq_ready=1 but BAC
-                                                  gates on own FTQFull-like state)
-                                                       │
-                                         Fetch ──▶ popHead() on Locked FTQ
-                                                       │
-                                                  ftqStatus = Invalid
-                                                  head entry removed
-                                                  ftq_head_valid = 0
-                                                  NO sram_read_pending (Invalid
-                                                  blocks consumption until squash)
-                                                       │
-                                                  Fetch ──▶ bacResteer()
-                                                       │
-                                                  BAC ──▶ ftq.squash(tid)
-                                                       │
-                                                  ftqStatus = Valid (empty)
-```
-
-**Recovery latency (Lock→Invalid→Valid):**
-
-| Cycle | Event | FTQ State | Notes |
-|-------|-------|-----------|-------|
-| N | BAC: squashBpuHistories() + ftq.lock() | Locked | Head accessible; insert blocked |
-| N+1 | BAC: re-predicts (cannot insert yet) | Locked | BAC generates corrected FT but holds it |
-| N+2 | Fetch: popHead() fail Case 2 | Invalid | Entry removed; ftq_head_valid=0 |
-| N+2 | Fetch: bacResteer() | Invalid | Fetch signals BAC to resteer |
-| N+3 | BAC: ftq.squash() | Valid (empty) | BAC clears FTQ, resumes prediction |
-| N+4 | First new FTQ enqueued | Valid (1 entry) | |
-
-### 2.4 Back-Pressure Flow
+### 2.3 Back-Pressure Flow
 
 ```
 FTQ full (count[tid] >= FTQSize)
@@ -247,10 +211,9 @@ Key: FTQ fullness does NOT directly stall Fetch. Fetch stalls only when FTQ is e
 
 | Field | HW Width | Description |
 |-------|----------|-------------|
-| `ft_seqnum` | FTSeqNumWidth (≥48) | Fetch target sequence number. Pass-through only — never used by FTQ-internal logic. Can bypass SRAM (forward from `bac_to_ftq` directly) |
-| `start_pc` | PCStateWidth | Start address of the fetch target |
-| `end_pc` | PCStateWidth | End address. `MaxAddr` encodes null/invalid (BAC always finalizes before inserting, so this never appears in normal operation) |
-| `pred_target` | PCStateWidth | Predicted target. Always populated by BAC's `finalize()`. Consumed by Fetch only when `is_branch == 1` |
+| `start_pc` | AddrWidth | Start address of the fetch target |
+| `end_pc` | AddrWidth | End address. `MaxAddr` encodes null/invalid (BAC always finalizes before inserting, so this never appears in normal operation) |
+| `pred_target` | AddrWidth | Predicted target. Always populated by BAC's `finalize()`. Consumed by Fetch only when `is_branch == 1` |
 | `is_branch` | 1 | Whether the exit instruction is a branch |
 | `branch_taken` | 1 | Whether the exit branch is predicted taken |
 | `bb_idx` | BasicBlockIdxWidth | Universal checkpoint index. Indexes into all five StorageManager structures |
@@ -291,7 +254,7 @@ SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head rea
 
 | State Variable | Type | Description |
 |----------------|------|-------------|
-| `ftqStatus[tid]` | 2-bit enum | FTQ status: `Invalid=0`, `Valid=1`, `Locked=2`. (`Full` state from gem5 is dead code — omitted; use counter comparison instead) |
+| `ftqStatus[tid]` | 1-bit enum | FTQ status: `Invalid=0`, `Valid=1`. (`Full` and `Locked` states from gem5 are dead code — omitted; use counter comparison for full, squash for mismatch recovery) |
 | `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `resetState()` (invalidated) |
 | `ftq_head_valid[tid]` | 1 bit | Whether `ftq_head_reg` contains valid data. Deasserted during 1-cycle SRAM read bubble after `popHead()`, and when FTQ is Invalid or empty |
 
@@ -304,21 +267,18 @@ Full transition table and actions: see [Section 5](#5-control-fsm--states-transi
     │  Invalid  │◀── popHead fail ────│    Valid     │
     │ (cannot   │    or invalidate    │  (normal     │
     │  consume) │                     │  operation)  │
-    └─────┬─────┘                     └──┬───────────┘
-          │                              │
-          │ ftq_squash (BAC)             │ ftq_lock (BAC)
-          ▼                              ▼
-    ┌──────────────┐              ┌──────────┐
-    │    Valid     │              │  Locked  │
-    │  (empty)     │              │ (head OK,│
-    └──────────────┘              │ rest     │──▶ Invalid (popHead fail Case 2)
-                                  │ stale)   │
-                                  └──────────┘
+    └─────┬─────┘                     └──────────────┘
+          │
+          │ ftq_squash (BAC)
+          ▼
+    ┌──────────────┐
+    │    Valid     │
+    │  (empty)     │
+    └──────────────┘
 ```
 
 - `ftq_squash` / `resetState` transitions from **any** state to `Valid` (empty).
-- No direct `Invalid → Locked` or `Locked → Valid` transitions.
-- Lock resolves through: `popHead()` failure → `Invalid` → BAC `squash()` → `Valid`.
+- No `Locked` state — mismatch recovery uses squash directly.
 
 ---
 
@@ -401,13 +361,6 @@ popHead(tid) -> (success, fail_reason):
         ftqStatus[tid] = Invalid
         return (false, 0)                      // entry NOT removed
 
-    ret_val = true
-
-    // FAILURE CASE 2: FTQ locked
-    if ftqStatus[tid] == Locked:
-        ftqStatus[tid] = Invalid
-        ret_val = false                         // entry IS removed
-
     // Remove entry
     old = head[tid]
     head[tid] = next[old]
@@ -423,7 +376,7 @@ popHead(tid) -> (success, fail_reason):
     else:
         ftq_head_valid[tid] = 0
 
-    return (ret_val, fail_reason_if_any)
+    return (true, 0)
 ```
 
 **Failure semantics:**
@@ -431,7 +384,6 @@ popHead(tid) -> (success, fail_reason):
 | Case | Cause | Entry Removed? | FTQ State | Fetch Action |
 |------|-------|:---:|-----------|-------------|
 | 1 | `bpu_history_valid == 1` | No | → Invalid | `bacResteer()` → BAC squash |
-| 2 | `ftqStatus == Locked` | Yes | → Invalid | `bacResteer()` → BAC squash |
 
 **Timing:** Combinational response in same cycle as request. After successful pop, 1-cycle bubble where `ftq_head_valid` is deasserted while new head is read from SRAM.
 
@@ -458,7 +410,7 @@ squash(tid):
     // Background FSM: walk from old head, clear valid[] bits
 ```
 
-**Timing:** 1 cycle (pointer reset). Background FSM frees entries over multiple cycles. Highest priority control signal — overrides lock and invalidate.
+**Timing:** 1 cycle (pointer reset). Background FSM frees entries over multiple cycles. Highest priority control signal — overrides invalidate.
 
 **Recovery latency (BAC-initiated squash):**
 
@@ -499,38 +451,11 @@ invalidate(tid):
 | N+2 | BAC transitions to Running | Valid (empty) |
 | N+3 | First new FTQ enqueued | Valid (1 entry) |
 
-### 4.6 Lock
+### 4.6 Clear Head History
 
-**Description:** Lock the FTQ for complex instruction handling (branch type mismatch, multi-branch microcoded instruction). Head entry remains accessible.
+**Description:** Clear `bb_idx` and `bpu_history_valid` on the head entry. Called by Fetch before `popHead()` on a correctly-predicted fetch target.
 
-**Trigger:** `ftq_lock[tid] == 1` from BAC's pre-decode logic.
-
-**Pre-condition:** BAC has already called `squashBpuHistories()` (all `bpu_history_valid` flags cleared). FTQ is in `Valid` state.
-
-**Input data:** `tid` (from signal index).
-
-**Output data:** `ftqStatus[tid] = Locked`, `ftq_locked[tid] = 1`.
-
-**Pseudo code:**
-```
-lock(tid):
-    ftqStatus[tid] = Locked
-```
-
-**Timing:** Immediate. **No `unlock()` operation exists.** Lock resolution path (confirmed by C++ `bac.cc`):
-
-1. BAC: `ftq.lock()` → Locked (head accessible, insert blocked)
-2. Fetch: `popHead()` → Case 2 fail → Invalid (entry removed, `ftq_head_valid = 0`, **no SRAM read pending**)
-3. Fetch: `bacResteer()` → BAC
-4. BAC: `ftq.squash()` → Valid (empty)
-
-The C++ comment states: "Unlocking is performed by resetting the BAC stage with a `bacResteer()` call from the fetch stage." There is no direct Locked→Valid transition. See Section 2.3 Path 3 for full recovery latency.
-
-### 4.7 Clear Head History
-
-**Description:** Clear `bb_idx` and `bpu_history_valid` on the head entry. Called by BAC's `updatePreDecode()` on normal match (exit branch type matches prediction).
-
-**Trigger:** `ftq_clear_head_history[tid] == 1` from BAC.
+**Trigger:** `ftq_clear_head_history[tid] == 1` from Fetch.
 
 **Pre-condition:** `count[tid] > 0`.
 
@@ -580,7 +505,6 @@ get_oldest_bpu_anchor(tid) -> bb_idx:
 | `isEmpty(tid)` | `ftq_empty[tid]` | `count[tid] == 0` |
 | `isReady(tid)` | `ftq_ready[tid]` | `ftqStatus[tid] != Invalid` |
 | `isHeadReady(tid)` | `ftq_head_ready[tid]` | `ftqStatus[tid] != Invalid && count[tid] > 0` |
-| `isLocked(tid)` | `ftq_locked[tid]` | `ftqStatus[tid] == Locked` |
 | `numFreeEntries(tid)` | — | `FTQSize - count[tid]` |
 | `size(tid)` | `ftq_entry_count` | `count[tid]` |
 
@@ -608,15 +532,14 @@ resetState(tid):
 
 ## 5. Control FSM — States, Transitions, and Actions
 
-The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 3 states with well-defined transition rules.
+The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 2 states with well-defined transition rules.
 
 ### 5.1 State Definitions
 
-| State | Encoding | count | ftq_head_valid | ftq_ready | ftq_locked | Description |
-|-------|:---:|:---:|:---:|:---:|:---:|-------------|
-| **Valid** | `01` | ≥ 0 | 1 (if count>0) | 1 | 0 | Normal operation. BAC can insert; Fetch can read/pop head |
-| **Invalid** | `00` | ≥ 0 | 0 | 0 | 0 | Frozen. No consumption allowed. Entries may still exist in SRAM (awaiting BAC squash) |
-| **Locked** | `10` | ≥ 1 | 1 | 1 | 1 | Head accessible for Fetch, but popHead will fail (Case 2). Used during BAC pre-decode mismatch handling |
+| State | Encoding | count | ftq_head_valid | ftq_ready | Description |
+|-------|:---:|:---:|:---:|:---:|-------------|
+| **Valid** | `1` | ≥ 0 | 1 (if count>0) | 1 | Normal operation. BAC can insert; Fetch can read/pop head |
+| **Invalid** | `0` | ≥ 0 | 0 | 0 | Frozen. No consumption allowed. Entries may still exist in SRAM (awaiting BAC squash) |
 
 ### 5.2 Complete Transition Table
 
@@ -624,51 +547,44 @@ The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 3 states with well-
 |---|:---:|---|:---:|---|---|
 | T1 | Valid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
 | T2 | Invalid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
-| T3 | Locked | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
-| T4 | Valid | `ftq_lock[tid]` | Locked | ftqStatus = Locked | BAC |
-| T5 | Valid | `ftq_invalidate[tid]` && count>0 | Invalid | ftq_head_valid=0 | Fetch |
-| T6 | Valid | `ftq_invalidate[tid]` && count==0 | Valid | (no-op) | Fetch |
-| T7 | Invalid | `ftq_invalidate[tid]` | Invalid | (no-op, idempotent) | Fetch |
-| T8 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
-| T9 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
-| T10 | Locked | popHead() | Invalid | Remove head entry; ftq_head_valid=0 | Fetch |
-| T11 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
-| T12 | Valid | `resetState()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
-| T13 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
-| T14 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
+| T3 | Valid | `ftq_invalidate[tid]` && count>0 | Invalid | ftq_head_valid=0 | Fetch |
+| T4 | Valid | `ftq_invalidate[tid]` && count==0 | Valid | (no-op) | Fetch |
+| T5 | Invalid | `ftq_invalidate[tid]` | Invalid | (no-op, idempotent) | Fetch |
+| T6 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
+| T7 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
+| T8 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
+| T9 | Valid | `resetState()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
+| T10 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
+| T11 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
 
 ### 5.3 Transition Priority (Same-Cycle Arbitration)
 
 When multiple control signals arrive in the same cycle:
 
 ```
-Priority: ftq_squash > ftq_lock > ftq_invalidate > popHead > insert
+Priority: ftq_squash > ftq_invalidate > popHead > insert
 ```
 
 | Concurrent Signals | Winner | Result |
 |---|---|---|
-| ftq_squash + ftq_lock | ftq_squash | → Valid (empty) |
 | ftq_squash + ftq_invalidate | ftq_squash | → Valid (empty) |
 | ftq_squash + popHead | ftq_squash | → Valid (empty), popHead ignored |
 | ftq_squash + insert | ftq_squash | → Valid (empty), insert ignored |
-| ftq_lock + ftq_invalidate | ftq_lock | → Locked (invalidate deferred) |
-| ftq_lock + popHead | ftq_lock | → Locked; popHead will fail (Case 2) next cycle |
 | ftq_invalidate + insert | ftq_invalidate | → Invalid; insert blocked (BAC gates on ftq_ready) |
 | popHead + insert | Both | popHead removes head; insert adds at tail (independent) |
 
 ### 5.4 State-Dependent Behavior Summary
 
-| Operation | Valid | Invalid | Locked |
-|-----------|:---:|:---:|:---:|
-| insert() | OK | Blocked (BAC gates on ftq_ready) | Blocked (BAC gates on ftq_ready) |
-| readHead() | OK (if count>0) | Blocked (ftq_head_valid=0) | OK (head accessible) |
-| popHead() | OK if bpu_history_valid==0; else → Invalid | Blocked | → Invalid (entry removed) |
-| clear_head_history() | OK | No-op (ftq_head_valid=0) | OK |
-| get_oldest_bpu_anchor() | OK | OK (walks stale entries) | OK |
-| ftq_full output | count >= FTQSize | count >= FTQSize | count >= FTQSize |
-| ftq_ready output | 1 | 0 | 1 |
-| ftq_locked output | 0 | 0 | 1 |
-| ftq_head_ready output | count > 0 | 0 | count > 0 |
+| Operation | Valid | Invalid |
+|-----------|:---:|:---:|
+| insert() | OK | Blocked (BAC gates on ftq_ready) |
+| readHead() | OK (if count>0) | Blocked (ftq_head_valid=0) |
+| popHead() | OK if bpu_history_valid==0; else → Invalid | Blocked |
+| clear_head_history() | OK | No-op (ftq_head_valid=0) |
+| get_oldest_bpu_anchor() | OK | OK (walks stale entries) |
+| ftq_full output | count >= FTQSize | count >= FTQSize |
+| ftq_ready output | 1 | 0 |
+| ftq_head_ready output | count > 0 | 0 |
 
 ### 5.5 Recovery Sequences
 
@@ -679,12 +595,6 @@ Each non-Valid state requires a specific sequence to return to normal operation:
 Invalid ──[BAC: squashBpuHistories()]──▶ Invalid ──[BAC: ftq_squash]──▶ Valid (empty)
 ```
 Latency: 2 cycles (squashBpuHistories + squash). BAC resumes prediction on cycle N+2 after entering Invalid.
-
-**Locked → Valid** (must go through Invalid):
-```
-Locked ──[Fetch: popHead() fail Case 2]──▶ Invalid ──[BAC: ftq_squash]──▶ Valid (empty)
-```
-Latency: 3 cycles (popHead fail + squashBpuHistories + squash). The popHead failure triggers `bacResteer()` which initiates BAC recovery.
 
 **Any → Valid** (direct via squash or reset):
 ```
@@ -700,20 +610,19 @@ Latency: 1 cycle.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `FTQSize` | 8 | Total FTQ entries (shared across threads via StorageManager). Practical range: 4–16. Sizing formula: `FTQSize >= BPU_latency * maxFTPerCycle` |
-| `MaxThreads` | 4 | Maximum hardware threads |
+| `MaxThreads` | 1 | Maximum hardware threads |
 | `PCStateWidth` | 64 | Fixed-width PC encoding (RV64) |
-| `FTSeqNumWidth` | 48 | Fetch target sequence number width (≥48 to avoid wrap-around) |
 | `BasicBlockIdxWidth` | 8 | Universal checkpoint index width (`log2(StorageManagerDepth+1)`) |
 | `fetchTargetWidth` | 32 | Maximum fetch target size in bytes |
-| `maxFTPerCycle` | 1 | Maximum fetch targets consumed per cycle by Fetch |
-| `maxTakenPredPerCycle` | 1 | Maximum taken predictions consumed per cycle |
+| `maxFTPerCycle` | 4 | Maximum fetch targets produced per cycle by BAC |
+| `maxTakenPredPerCycle` | 1 | Maximum taken predictions per cycle |
 
 ---
 
 ## 7. FTQ Entry Lifecycle
 
 ```
-BAC creates FetchTarget(start_pc, seqNum, bb_idx)
+BAC creates FetchTarget(start_pc, bb_idx)
     │
     │ BAC finalize() + insert()
     ▼
@@ -777,6 +686,5 @@ Key rules:
 | Valid + count > 0 | No | Fetch may read at any time |
 | Invalid + count > 0 | No | SRAM entries needed by `squashBpuHistories()` |
 | Invalid + count == 0 | Yes | No active entries |
-| Locked | No | Head entry must remain readable |
 
 Control: `gate_clock[tid] = (ftqStatus == Valid && count == 0) || (ftqStatus == Invalid && count == 0)`

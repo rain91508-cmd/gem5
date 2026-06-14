@@ -41,6 +41,8 @@ class O3Params:
     DCACHE_HIT_CYCLES = 1
     IQ_WAKE_SELECT_CYCLES = 1
     FTQEntries = 8
+    maxFTPerCycle = 4
+    maxTakenPredPerCycle = 1
     IssueWidth = 8
     SquashCheckpointInterval = 16
     FreeInProgressBufDepth = 384

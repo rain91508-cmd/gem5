@@ -19,6 +19,7 @@ Internal Frontend interface. Fetch exposes per-thread instruction availability; 
 |--------|-------|-----------|-------------|
 | `fd_tid_not_empty[MaxThreads]` | MaxThreads | Fetch → Decode | Per-thread: fetchQueue has ≥1 instruction available |
 | `fd_tid_count[MaxThreads]` | log2(fetchQueueSize+1) × MaxThreads | Fetch → Decode | Per-thread: number of instructions available in fetchQueue |
+| `fd_tid_not_full[MaxThreads]` | MaxThreads | Fetch → Decode | Per-thread: fetchQueue has room for more entries |
 
 **Data interface (registered, 1-cycle, pull model):**
 
@@ -85,10 +86,10 @@ Per-instruction field bundle. Fields marked (F) are set by Fetch; fields marked 
 | `dr_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices | (D) |
 | `dr_inst_is_nop` | 1 | Instruction is a NOP | (D) |
 | `dr_inst_is_branch` | 1 | Instruction is a branch | (D) |
-| `dr_inst_is_call` | 1 | Call instruction | (D) |
-| `dr_inst_is_return` | 1 | Return instruction | (D) |
-| `dr_inst_is_uncond` | 1 | Unconditional branch | (D) |
-| `dr_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | (D) |
+| `dr_inst_is_call` | 1 | Call instruction | (F) |
+| `dr_inst_is_return` | 1 | Return instruction | (F) |
+| `dr_inst_is_uncond` | 1 | Unconditional branch | (F) |
+| `dr_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | (F) |
 | `dr_inst_can_issue` | 1 | Can issue immediately (numSrcRegs == 0) | (D) |
 
 > **Note:** `decodeTick` (gem5's `inst->decodeTick = curTick - inst->fetchTick`) is a software-only profiling field with no hardware equivalent. Omit in hardware.
@@ -99,9 +100,9 @@ Internal Frontend signals for early mispredict. These do NOT go through the back
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `dec_squash_valid[MaxThreads]` | MaxThreads | Decode → Fetch | Early mispredict detected — redirect Fetch |
-| `dec_squash_next_pc[MaxThreads]` | PCStateWidth | Decode → Fetch | Corrected PC from decode mispredict |
-| `dec_squash_seqnum[MaxThreads]` | SeqNumWidth | Decode → Fetch | SeqNum of mispredicted instruction |
+| `dec_squash_valid` | 1 | Decode → Fetch | Early mispredict detected — redirect Fetch |
+| `dec_squash_next_pc` | PCStateWidth | Decode → Fetch | Corrected PC from decode mispredict |
+| `dec_squash_seqnum` | SeqNumWidth | Decode → Fetch | SeqNum of mispredicted instruction |
 
 > **No block/unblock signals needed.** Backpressure is handled by the preload buffer's natural capacity — when the preload buffer for a thread is full, Fetch stops draining that thread's fetchQueue. The preload buffer exposes `preload_not_full[tid]` to Fetch.
 
@@ -111,12 +112,14 @@ Internal Frontend signals for BPU correction on early mispredict. BAC consumes t
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `dec_bpu_mispredict[MaxThreads]` | MaxThreads | Decode → BAC | Branch mispredict detected at Decode |
-| `dec_bpu_branch_taken[MaxThreads]` | MaxThreads | Decode → BAC | Branch actually taken (direct branch resolved) |
-| `dec_bpu_done_seqnum[MaxThreads]` | SeqNumWidth | Decode → BAC | SeqNum of mispredicted instruction (BPU squash point) |
-| `dec_bpu_redirect_pc[MaxThreads]` | PCStateWidth | Decode → BAC | Corrected target PC for BAC redirect |
+| `dec_bpu_squash` | 1 | Decode → BAC | Decode-detected mispredict squash valid |
+| `dec_bpu_tid` | ThreadIdWidth | Decode → BAC | Thread being squashed |
+| `dec_bpu_branch_mispredict` | 1 | Decode → BAC | Corrective vs. simple squash |
+| `dec_bpu_branch_taken` | 1 | Decode → BAC | Actual branch direction |
+| `dec_bpu_bb_idx` | BasicBlockIdxWidth | Decode → BAC | `bb_idx` of decode-squashed branch |
+| `dec_bpu_next_pc` | PCStateWidth | Decode → BAC | Corrected PC from decode mispredict |
 
-> **Note:** These replace the gem5 backward bus signals `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, `bc_decode_done_seqnum_to_fetch`, and `bc_decode_next_pc` (BAC consumer). Since both Decode and BAC are now in the Frontend, these are internal Frontend signals.
+> **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. BPU correction uses `bb_idx` directly.
 
 ### 1.6 Backward Bus Signals Consumed by Decode
 
@@ -124,9 +127,9 @@ Signals from Rename and Commit that affect Decode behavior. These arrive via the
 
 | Signal | Width | Source | Timing | Description |
 |--------|-------|--------|--------|-------------|
-| `bc_rename_block[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename stall — Decode should not select this thread |
-| `bc_rename_unblock[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume selecting this thread |
-| `bc_commit_squash[MaxThreads]` | MaxThreads | Commit | Combinational (same-cycle) | Pipeline squash from Commit |
+| `renameInfo[tid].block` | 1 | Rename | Combinational (same-cycle) | Rename stall — Decode should not select this thread |
+| `renameInfo[tid].unblock` | 1 | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume selecting this thread |
+| `commitInfo[tid].squash` | 1 | Commit | Combinational (same-cycle) | Pipeline squash from Commit |
 
 > **Note:** Decode does NOT consume `robSquashing` — only Rename and IEW read it. Backpressure is no longer signaled via `dec_block_fetch`/`dec_unblock_fetch` — the preload buffer and decode-to-rename buffer handle backpressure through their natural capacity management.
 
@@ -302,10 +305,12 @@ checkEarlyMispredict(inst, tid):
     dec_squash_seqnum[tid] = inst.seqNum
 
     // Signal BAC for BPU correction (internal Frontend)
-    dec_bpu_mispredict[tid] = 1
-    dec_bpu_branch_taken[tid] = inst.readPredTaken || inst.isUncondCtrl
-    dec_bpu_done_seqnum[tid] = inst.seqNum
-    dec_bpu_redirect_pc[tid] = corrected_pc
+    dec_bpu_squash = 1
+    dec_bpu_tid = tid
+    dec_bpu_branch_mispredict = 1
+    dec_bpu_branch_taken = inst.readPredTaken || inst.isUncondCtrl
+    dec_bpu_bb_idx = inst.bb_idx
+    dec_bpu_next_pc = corrected_pc
 
     // Thread state
     decodeStatus[tid] = Squashing
@@ -491,6 +496,7 @@ Commit squash → bc_commit_squash[tid] → Decode
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `decodeWidth` | 8 | Max instructions decoded per cycle (all from one thread) |
+| `renameWidth` | 8 | Max instructions sent to Rename per cycle |
 | `MaxWidth` | 8 | Maximum instructions per cycle (pipeline width). `decodeWidth ≤ MaxWidth`. |
 | `MaxThreads` | 1 | Maximum hardware threads |
 | `preloadBufSize` | 16 | Per-thread soft quota for preload buffer (shared pool: `preloadBufSize × numThreads`) |

@@ -171,22 +171,25 @@ _OPCLASS_MAP = {
 
 @dataclass
 class DecodeSquashToFetchReq:
-    """Decode -> Fetch internal Frontend squash signals (Spec Section 1.4)."""
+    """Decode -> Fetch internal Frontend squash signals (Spec Section 1.4).
+    Only one thread can squash per cycle."""
 
-    dec_squash_valid: list = field(default_factory=lambda: [False] * P.MaxThreads)
-    dec_squash_next_pc: list = field(default_factory=lambda: [0] * P.MaxThreads)
-    dec_squash_seqnum: list = field(default_factory=lambda: [0] * P.MaxThreads)
+    dec_squash_valid: bool = False      # Decode-initiated squash valid
+    dec_squash_next_pc: int = 0         # Corrected PC for Fetch redirect
+    dec_squash_seqnum: int = 0          # SeqNum of squashing instruction
 
 
 @dataclass
 class DecodeBPUCorrectionReq:
-    """Decode -> BAC internal Frontend BPU correction signals (Spec Section 1.5)."""
+    """Decode -> BAC internal Frontend BPU correction signals (Spec Section 1.5).
+    Only one thread can squash per cycle."""
 
-    dec_bpu_squash: list = field(default_factory=lambda: [False] * P.MaxThreads)       # Any decode-initiated squash
-    dec_bpu_mispredict: list = field(default_factory=lambda: [False] * P.MaxThreads)   # Branch mispredict specifically
-    dec_bpu_branch_taken: list = field(default_factory=lambda: [False] * P.MaxThreads)
-    dec_bpu_done_seqnum: list = field(default_factory=lambda: [0] * P.MaxThreads)
-    dec_bpu_redirect_pc: list = field(default_factory=lambda: [0] * P.MaxThreads)
+    dec_bpu_squash: bool = False            # Any decode-initiated squash
+    dec_bpu_branch_mispredict: bool = False # Branch mispredict specifically
+    dec_bpu_branch_taken: bool = False      # Branch actually taken
+    dec_bpu_tid: int = 0                    # Thread ID of squashing instruction
+    dec_bpu_bb_idx: int = 0                 # Basic block index for BPU correction
+    dec_bpu_next_pc: int = 0                # Corrected target PC for BAC redirect
 
 
 @dataclass
@@ -314,11 +317,13 @@ class DecodeCL(Component):
         max_threads=P.MaxThreads,
         preload_buf_size=16,
         decode_rename_buf_size=16,
+        rename_width=P.MaxWidth,  # Spec Section 7: rename pipeline width
     ):
         s._decode_width = decode_width
         s._max_threads = max_threads
         s._preload_buf_size = preload_buf_size
         s._decode_rename_buf_size = decode_rename_buf_size
+        s._rename_width = rename_width
 
         # pyisa decoder instance (Spec Section 6)
         s._decoder = RiscvDecoder()
@@ -396,6 +401,10 @@ class DecodeCL(Component):
         s._caller_decode_bpu_correction_req = None
         s._caller_decode_bpu_correction_valid = False
 
+        # Decode→Fetch drain selection buffer (Spec Change 7: pull model)
+        s._caller_decode_drain_sel_req = None
+        s._caller_decode_drain_sel_valid = False
+
         # ===================================================================
         # CalleeIfcCL — incoming interfaces
         # ===================================================================
@@ -439,6 +448,9 @@ class DecodeCL(Component):
         # Decode -> BAC: internal Frontend BPU correction (Spec Section 1.5)
         s.decode_bpu_correction = CallerIfcCL(Type=DecodeBPUCorrectionReq)
 
+        # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
+        s.decode_drain_sel = CallerIfcCL(Type=FetchToDecodeReq)
+
         # ===================================================================
         # CalleeIfcCL — DR buffer pop interface for Rename
         # ===================================================================
@@ -446,7 +458,7 @@ class DecodeCL(Component):
         def _dr_pop_method(req):
             """Rename pops instructions from the DR buffer for a specific thread."""
             tid = req.tid
-            count = min(req.count, s._dr_count[tid])
+            count = min(req.count, s._rename_width, s._dr_count[tid])
             insts = []
             for _ in range(count):
                 inst = _dr_pop_head(tid)
@@ -792,19 +804,16 @@ class DecodeCL(Component):
         # ===================================================================
 
         def _check_early_mispredict(inst, decoded, machInst, tid,
-                                     squash_valid, squash_next_pc,
-                                     squash_seqnum, bpu_squash,
-                                     bpu_mispredict, bpu_branch_taken,
-                                     bpu_done_seqnum, bpu_redirect_pc):
+                                     squash_req, bpu_req):
             """Check for early mispredict detection.
 
             Spec reference: Decode Block Spec Section 3.3.
             Returns True if mispredict detected (breaks decode loop).
 
             Case 1: Control miss — predicted taken but not a control inst.
-                    Sets dec_bpu_squash but NOT dec_bpu_mispredict.
+                    Sets dec_bpu_squash but NOT dec_bpu_branch_mispredict.
             Case 2: Direct branch mispredict — actual_target != pred_pc.
-                    Sets both dec_bpu_squash AND dec_bpu_mispredict.
+                    Sets both dec_bpu_squash AND dec_bpu_branch_mispredict.
             """
             is_control = decoded.IsCondControl or decoded.IsUncondControl or decoded.IsBranch
 
@@ -814,23 +823,19 @@ class DecodeCL(Component):
                 corrected_pc = (inst.fd_inst_pc + inst.fd_inst_size) & ((1 << 64) - 1)
                 _initiate_decode_squash(
                     inst, tid, corrected_pc,
-                    squash_valid, squash_next_pc, squash_seqnum,
-                    bpu_squash, bpu_mispredict, bpu_branch_taken,
-                    bpu_done_seqnum, bpu_redirect_pc,
+                    squash_req, bpu_req,
                     is_branch_mispredict=False,
                 )
                 return True
 
             # Case 2: Direct branch mispredict (Spec Section 3.3 Case 2)
-            # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_mispredict
+            # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_branch_mispredict
             if decoded.IsDirectControl and (decoded.IsUncondControl or inst.fd_inst_pred_taken):
                 actual_target = _compute_branch_target(inst, decoded, machInst)
                 if actual_target is not None and actual_target != (inst.fd_inst_pred_pc & ((1 << 64) - 1)):
                     _initiate_decode_squash(
                         inst, tid, actual_target,
-                        squash_valid, squash_next_pc, squash_seqnum,
-                        bpu_squash, bpu_mispredict, bpu_branch_taken,
-                        bpu_done_seqnum, bpu_redirect_pc,
+                        squash_req, bpu_req,
                         is_branch_mispredict=True,
                     )
                     return True
@@ -842,10 +847,7 @@ class DecodeCL(Component):
         # ===================================================================
 
         def _initiate_decode_squash(inst, tid, corrected_pc,
-                                     squash_valid, squash_next_pc,
-                                     squash_seqnum, bpu_squash,
-                                     bpu_mispredict, bpu_branch_taken,
-                                     bpu_done_seqnum, bpu_redirect_pc,
+                                     squash_req, bpu_req,
                                      is_branch_mispredict):
             """Initiate decode squash on early mispredict.
 
@@ -856,23 +858,24 @@ class DecodeCL(Component):
 
             is_branch_mispredict: True for branch mispredict (Case 2),
                 False for control miss (Case 1).  dec_bpu_squash is set
-                for any decode-initiated squash; dec_bpu_mispredict is
+                for any decode-initiated squash; dec_bpu_branch_mispredict is
                 set only for actual branch mispredicts.
             """
             # Signal Fetch — internal Frontend (Spec Section 1.4)
-            squash_valid[tid] = True
-            squash_next_pc[tid] = corrected_pc
-            squash_seqnum[tid] = inst.fd_inst_seqnum
+            squash_req.dec_squash_valid = True
+            squash_req.dec_squash_next_pc = corrected_pc
+            squash_req.dec_squash_seqnum = inst.fd_inst_seqnum
 
             # Signal BAC for BPU correction — internal Frontend (Spec Section 1.5)
             # dec_bpu_squash: any decode-initiated squash (including control miss)
-            bpu_squash[tid] = True
-            # dec_bpu_mispredict: only for actual branch mispredicts
+            bpu_req.dec_bpu_squash = True
+            # dec_bpu_branch_mispredict: only for actual branch mispredicts
             if is_branch_mispredict:
-                bpu_mispredict[tid] = True
-            bpu_branch_taken[tid] = inst.fd_inst_pred_taken
-            bpu_done_seqnum[tid] = inst.fd_inst_seqnum
-            bpu_redirect_pc[tid] = corrected_pc
+                bpu_req.dec_bpu_branch_mispredict = True
+            bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken
+            bpu_req.dec_bpu_tid = tid
+            bpu_req.dec_bpu_bb_idx = getattr(inst, 'fd_inst_bb_idx', 0)
+            bpu_req.dec_bpu_next_pc = corrected_pc
 
             # Thread state (Spec Section 6.3)
             s._next_decode_status[tid] = DecodeStatus.Squashing
@@ -885,6 +888,31 @@ class DecodeCL(Component):
 
             # Activity
             s._next_wrote_to_time_buffer = True
+
+        # ===================================================================
+        # _select_drain_thread() — Spec Change 7: pull model
+        # Select which thread to drain from Fetch based on per-thread status
+        # ===================================================================
+
+        def _select_drain_thread(fetch_req):
+            """Select which thread to drain next (Spec Change 7: pull model).
+
+            Round-robin among threads with data (fd_tid_not_empty).
+            Returns (tid, valid) tuple.
+            """
+            if fetch_req is None:
+                return 0, False
+            for i in range(s._max_threads):
+                tid = (s._next_rr_ptr + i) % s._max_threads
+                if (
+                    fetch_req.fd_tid_not_empty[tid]
+                    and not s._next_stalls_rename[tid]
+                    and s._next_decode_status[tid] != DecodeStatus.Squashing
+                ):
+                    return tid, True
+            return 0, False
+
+        s._select_drain_thread = _select_drain_thread
 
         # ===================================================================
         # @update_once — per-cycle dispatch logic (Spec Section 4.1)
@@ -919,16 +947,13 @@ class DecodeCL(Component):
             s._caller_decode_squash_to_fetch_req = None
             s._caller_decode_bpu_correction_valid = False
             s._caller_decode_bpu_correction_req = None
+            s._caller_decode_drain_sel_valid = False
+            s._caller_decode_drain_sel_req = None
 
             # Per-thread internal Frontend squash signals (Spec Sections 1.4, 1.5)
-            _dec_squash_valid = [False] * s._max_threads
-            _dec_squash_next_pc = [0] * s._max_threads
-            _dec_squash_seqnum = [0] * s._max_threads
-            _dec_bpu_squash = [False] * s._max_threads
-            _dec_bpu_mispredict = [False] * s._max_threads
-            _dec_bpu_branch_taken = [False] * s._max_threads
-            _dec_bpu_done_seqnum = [0] * s._max_threads
-            _dec_bpu_redirect_pc = [0] * s._max_threads
+            # Only one thread can squash per cycle — scalar fields
+            _squash_req = DecodeSquashToFetchReq()
+            _bpu_req = DecodeBPUCorrectionReq()
 
             # Track which threads have a commit squash this cycle
             # (used to suppress BPU correction when commit squash takes priority)
@@ -952,10 +977,9 @@ class DecodeCL(Component):
                         s._next_stalls_rename[tid] = False
 
                     # Squash-from-Commit (Spec Section 3.4)
-                    # bc_fetch_squash is the commit squash signal
-                    # (BackwardCtrlBus.bc_fetch_squash maps to bc_commit_squash
-                    #  in the spec — see BackwardCtrlBus field naming)
-                    if bc.bc_fetch_squash[tid]:
+                    # commit_info[tid].squash is the commit squash signal
+                    # (Spec Change 6: bc_fetch_squash replaced by commit_info)
+                    if bc.commit_info[tid].squash:
                         s._next_decode_status[tid] = DecodeStatus.Squashing
                         _pb_flush_all(tid)
                         _dr_flush_all(tid)
@@ -997,21 +1021,19 @@ class DecodeCL(Component):
             # -----------------------------------------------------------------
 
             # Build per-thread "has data from Fetch" flag from the
-            # FetchToDecodeReq.  fq_not_empty[tid] indicates Fetch has
+            # FetchToDecodeReq.  fd_has_data[tid] indicates Fetch has
             # instructions for this thread that will arrive in a future
             # cycle (or are arriving this cycle via the preload buffer).
-            fq_not_empty = [False] * s._max_threads
+            fd_has_data = [False] * s._max_threads
             if fetch_req is not None:
-                # fq_not_empty from FetchToDecodeReq may have fewer entries
-                # than max_threads (it defaults to P.MaxThreads). Pad safely.
-                for i in range(min(len(fetch_req.fq_not_empty), s._max_threads)):
-                    fq_not_empty[i] = fetch_req.fq_not_empty[i]
+                for i in range(min(len(fetch_req.fd_tid_not_empty), s._max_threads)):
+                    fd_has_data[i] = fetch_req.fd_tid_not_empty[i]
 
             # --- selectThread (Spec Section 3.1) ---
             # Round-robin with decode-to-rename buffer balance check.
             # Decode processes exactly one thread per cycle.
             # Thread is eligible if:
-            #   - fq_not_empty[tid] OR _pb_not_empty(tid) (has data)
+            #   - fd_has_data[tid] OR _pb_not_empty(tid) (has data)
             #   - NOT _next_stalls_rename[tid] (rename not stalled)
             #   - _dr_not_full(tid) (DR buffer has room)
             #   - _next_decode_status[tid] != DecodeStatus.Squashing
@@ -1027,7 +1049,7 @@ class DecodeCL(Component):
                 # Thread eligible: has data (from Fetch or preload buffer),
                 # rename not stalled, decode-to-rename not full, not Squashing
                 if (
-                    (fq_not_empty[tid] or _pb_not_empty(tid))
+                    (fd_has_data[tid] or _pb_not_empty(tid))
                     and not s._next_stalls_rename[tid]
                     and _dr_not_full(tid)
                     and s._next_decode_status[tid] != DecodeStatus.Squashing
@@ -1066,10 +1088,7 @@ class DecodeCL(Component):
                     if decoded is not None:
                         mispredict = _check_early_mispredict(
                             inst, decoded, machInst, selected_tid,
-                            _dec_squash_valid, _dec_squash_next_pc,
-                            _dec_squash_seqnum, _dec_bpu_squash,
-                            _dec_bpu_mispredict, _dec_bpu_branch_taken,
-                            _dec_bpu_done_seqnum, _dec_bpu_redirect_pc,
+                            _squash_req, _bpu_req,
                         )
                         if mispredict:
                             # On mispredict, break out of instruction loop
@@ -1111,33 +1130,20 @@ class DecodeCL(Component):
             # since the commit squash takes priority and BPU correction from
             # a wrong-path mispredict is invalid.
             # -----------------------------------------------------------------
-            for tid in range(s._max_threads):
-                if _commit_squash_tid[tid]:
-                    _dec_bpu_squash[tid] = False
-                    _dec_bpu_mispredict[tid] = False
-                    _dec_bpu_branch_taken[tid] = False
-                    _dec_bpu_done_seqnum[tid] = 0
-                    _dec_bpu_redirect_pc[tid] = 0
+            if _bpu_req.dec_bpu_squash and any(_commit_squash_tid):
+                if _commit_squash_tid[_bpu_req.dec_bpu_tid]:
+                    _bpu_req.dec_bpu_squash = False
+                    _bpu_req.dec_bpu_branch_mispredict = False
+                    _bpu_req.dec_bpu_branch_taken = False
+                    _bpu_req.dec_bpu_bb_idx = 0
+                    _bpu_req.dec_bpu_next_pc = 0
 
-            any_squash = any(_dec_squash_valid)
-            any_bpu = any(_dec_bpu_squash)
-
-            if any_squash:
-                s._caller_decode_squash_to_fetch_req = DecodeSquashToFetchReq(
-                    dec_squash_valid=list(_dec_squash_valid),
-                    dec_squash_next_pc=list(_dec_squash_next_pc),
-                    dec_squash_seqnum=list(_dec_squash_seqnum),
-                )
+            if _squash_req.dec_squash_valid:
+                s._caller_decode_squash_to_fetch_req = _squash_req
                 s._caller_decode_squash_to_fetch_valid = True
 
-            if any_bpu:
-                s._caller_decode_bpu_correction_req = DecodeBPUCorrectionReq(
-                    dec_bpu_squash=list(_dec_bpu_squash),
-                    dec_bpu_mispredict=list(_dec_bpu_mispredict),
-                    dec_bpu_branch_taken=list(_dec_bpu_branch_taken),
-                    dec_bpu_done_seqnum=list(_dec_bpu_done_seqnum),
-                    dec_bpu_redirect_pc=list(_dec_bpu_redirect_pc),
-                )
+            if _bpu_req.dec_bpu_squash:
+                s._caller_decode_bpu_correction_req = _bpu_req
                 s._caller_decode_bpu_correction_valid = True
 
             # -----------------------------------------------------------------
@@ -1183,6 +1189,14 @@ class DecodeCL(Component):
                     if s.decode_bpu_correction.rdy.method is not None:
                         s.decode_bpu_correction(s._caller_decode_bpu_correction_req)
                     s._caller_decode_bpu_correction_valid = False
+
+            # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
+            if s._caller_decode_drain_sel_valid:
+                _rdy = s.decode_drain_sel.rdy.method is not None and s.decode_drain_sel.rdy()
+                if s.decode_drain_sel.rdy.method is None or _rdy:
+                    if s.decode_drain_sel.rdy.method is not None:
+                        s.decode_drain_sel(s._caller_decode_drain_sel_req)
+                    s._caller_decode_drain_sel_valid = False
 
         # ===================================================================
         # @update_ff — sequential state updates (Spec Section 4.1)
@@ -1244,6 +1258,8 @@ class DecodeCL(Component):
                 s._caller_decode_squash_to_fetch_req = None
                 s._caller_decode_bpu_correction_valid = False
                 s._caller_decode_bpu_correction_req = None
+                s._caller_decode_drain_sel_valid = False
+                s._caller_decode_drain_sel_req = None
             else:
                 # Commit: copy _next_* to _reg_*
                 for tid in range(s._max_threads):

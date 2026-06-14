@@ -1,6 +1,6 @@
 # I-Cache Block — Block Specification
 
-> **Parent spec:** [O3_Control_Spec.md](O3_Control_Spec.md)
+> **Parent spec:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md)
 > **Sibling specs:** [Fetch_Block_Spec.md](Fetch_Block_Spec.md)
 > **gem5 reference:** `src/mem/cache/`, `src/cpu/o3/inst_queue.hh`
 
@@ -31,7 +31,6 @@ Responses may arrive out-of-order relative to requests. Matched by `txn_id`. Inc
 | `icache_resp_data` | CacheLineWidth | Cache line data |
 | `icache_resp_txn_id` | TxnIdWidth | Transaction ID (matches request) |
 | `icache_resp_fault` | FaultWidth | Translation fault (0 = no fault) |
-| `icache_resp_retry` | 1 | NACK — MSHR full, retry later |
 
 ### 1.3 I-Cache → Memory: Request Port
 
@@ -309,15 +308,13 @@ allocateMSHR(req, index, vtag, paddr):
                 mshr[i].waiters[mshr[i].num_waiters] = req.txn_id
                 mshr[i].num_waiters++
             else:
-                // Too many waiters: NACK
-                sendResponse(req.txn_id, retry=1)
-            return
+                // Too many waiters: deassert icache_req_ready
+                return
 
     // Allocate new MSHR
     mshr_id = mshr_free_list.pop()
     if mshr_id == INVALID:
-        // No free MSHRs: NACK
-        sendResponse(req.txn_id, retry=1)
+        // No free MSHRs: deassert icache_req_ready
         return
 
     mshr[mshr_id] = {valid=1, paddr=paddr, vaddr=req.vaddr, index=index,
@@ -433,13 +430,13 @@ processFlush(req):
     flush_ack = 1
 ```
 
-### 3.9 NACK Handling
+### 3.9 Backpressure Handling
 
-**Description:** When all MSHRs are full or waiter list is full, NACK the request. Fetch must retry.
+**Description:** When all MSHRs are full or waiter list is full, the I-cache deasserts `icache_req_ready` to stall Fetch. Fetch retries naturally via the valid/ready handshake.
 
 **Trigger:** MSHR allocation failure in `allocateMSHR()`.
 
-**Action:** `sendResponse(txn_id, retry=1)`. Fetch sets `cacheBlocked[tid]=1` and retries later.
+**Action:** Deassert `icache_req_ready`. Fetch holds the request until `icache_req_ready` is reasserted.
 
 ---
 
@@ -478,7 +475,7 @@ processFlush(req):
 |----------|-----------|-------|
 | Cache hit | 1 request/cycle | Pipelined: C0/C1/C2 can process 3 requests simultaneously |
 | Cache miss (MSHR available) | 1 request/cycle | MSHR allocated, pipeline continues |
-| MSHR full | 0 requests | NACK all incoming requests until MSHR freed |
+| MSHR full | 0 requests | Deassert `icache_req_ready` until MSHR freed |
 | ITLB miss | 1 request/cycle | Other requests with ITLB hits continue |
 
 ### 4.5 Per-Cycle Phase Ordering
@@ -499,7 +496,6 @@ Cycle N (tick):
     - Process page table walk response (ITLB fill + retry)
   Phase 4: Response Send
     - Send hit/fault responses to Fetch
-    - Send NACK responses to Fetch
   Phase 5: Flush Processing
     - Process pending flush request (if any)
 ```

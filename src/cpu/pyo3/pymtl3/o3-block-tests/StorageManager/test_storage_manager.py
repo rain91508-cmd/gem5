@@ -166,40 +166,6 @@ class TestStorageManagerReset:
         assert sm.count[0] == 0
 
 
-class TestStorageManagerInsertAfter:
-    """insert_after() per Section 2.2.2."""
-
-    def test_insert_after_middle(self):
-        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
-        idx0 = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0})
-        sm.commit_pending_allocs()
-        idx1 = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
-        sm.commit_pending_allocs()
-        # Insert after idx0 — should go between idx0 and idx1
-        new_idx = sm.alloc(tid=0)  # Create a temp free slot
-        sm.commit_pending_allocs()
-        # Release it so we can use it for insert_after
-        sm.release_head(tid=0)  # releases idx0
-        sm.release_head(tid=0)  # releases the temp
-        # Reset and try again properly
-        pass
-
-    def test_insert_after_promotes_to_tail(self):
-        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
-        idx0 = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 0})
-        sm.commit_pending_allocs()
-        # Manually allocate a new entry for insert_after
-        # We need an already-allocated new_idx. Use alloc() then
-        # clear it so we can reuse via insert_after
-        new_idx = sm.alloc(tid=0)
-        sm.commit_pending_allocs()
-        # Release the new tail entry, but new_idx should still be valid
-        # Hmm, this is tricky — insert_after requires new_idx to already
-        # be valid. Let me use a different approach: allocate all, then
-        # squash_to to make room, then insert_after.
-        pass
-
-
 class TestStorageManagerNumFree:
     """num_free() counts free entries globally."""
 

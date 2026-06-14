@@ -69,7 +69,7 @@ def make_bac(**kwargs):
         "num_threads": 1,
         "ftq_entries": 8,
         "fetch_target_width": 32,
-        "max_ft_per_cycle": 1,
+        "max_ft_per_cycle": 4,
         "max_taken_pred_per_cycle": 1,
     }
     defaults.update(kwargs)
@@ -123,8 +123,8 @@ def make_predict_req(**kwargs):
 
 
 def make_squash_req(**kwargs):
-    """Create a BPUSquashReq with default values (including oldest_anchor=-1)."""
-    defaults = {"bpu_squash_oldest_anchor": -1}
+    """Create a BPUSquashReq with default values."""
+    defaults = {"bpu_squash_pc": 0}
     defaults.update(kwargs)
     return BPUSquashReq(**defaults)
 

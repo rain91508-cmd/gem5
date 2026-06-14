@@ -31,14 +31,12 @@ class BPUPredictReq:
     bpu_predict_req_valid: bool = False  # request valid
     bpu_predict_pc: int = 0  # PC to predict, AddrWidth=64
     bpu_predict_tid: int = 0  # ThreadIdWidth=log2(MaxThreads)
-    bpu_predict_req_branch_type: int = 0  # Branch type hint from BTB hit, BranchTypeWidth=3
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bpu_predict_req_valid": bool(self.bpu_predict_req_valid),
             "bpu_predict_pc": _u64(self.bpu_predict_pc),
             "bpu_predict_tid": self.bpu_predict_tid,
-            "bpu_predict_req_branch_type": self.bpu_predict_req_branch_type & 0x7,
         }
 
     @classmethod
@@ -47,7 +45,6 @@ class BPUPredictReq:
             bpu_predict_req_valid=d.get("bpu_predict_req_valid", False),
             bpu_predict_pc=d.get("bpu_predict_pc", 0),
             bpu_predict_tid=d.get("bpu_predict_tid", 0),
-            bpu_predict_req_branch_type=d.get("bpu_predict_req_branch_type", 0),
         )
 
 

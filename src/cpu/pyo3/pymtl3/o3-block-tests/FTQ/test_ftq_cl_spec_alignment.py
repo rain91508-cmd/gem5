@@ -409,31 +409,30 @@ class TestControlSignalPriority:
 
         In the current implementation, insert is processed in Phase 2
         before control signals in Phase 4. This means the insert IS
-        processed, setting _head_seqnum and other state, before squash
-        clears the head register. The spec requires that when squash is
-        pending, the insert should be completely skipped.
+        processed, incrementing _sm.count[0], before squash clears it.
+        The spec requires that when squash is pending, the insert should
+        be completely skipped.
 
-        We verify this by checking _head_seqnum: if the insert was
-        processed, _head_seqnum[0] would be set to the insert's seqnum.
-        If squash correctly takes priority, _head_seqnum[0] should
-        remain 0.
+        We verify this by checking _sm.count[0]: if the insert was
+        processed, _sm.count[0] would be 1. If squash correctly takes
+        priority, _sm.count[0] should remain 0.
         """
         ftq = make_ftq()
         ftq.insert(
             0,
             make_ftq_insert_req(
-                ftq_tid=0, ftq_start_pc=0x1000, ftq_seqnum=99
+                ftq_tid=0, ftq_start_pc=0x1000
             ),
         )
         ftq.squash(0)
         ftq.sim_tick()
 
         # Spec: insert not processed when squash is pending,
-        # so _head_seqnum should remain 0
-        assert ftq._head_seqnum[0] == 0, (
-            "Insert should not set _head_seqnum when squash is pending "
+        # so _sm.count[0] should remain 0
+        assert ftq._sm.count[0] == 0, (
+            "Insert should not increment _sm.count when squash is pending "
             "(priority: squash > insert). Currently insert is processed "
-            "first in Phase 2, setting _head_seqnum before squash runs "
+            "first in Phase 2, incrementing count before squash runs "
             "in Phase 4."
         )
 
@@ -471,84 +470,7 @@ class TestControlSignalPriority:
 
 
 # =====================================================================
-# Difference 7: Seqnum width configurable
-# =====================================================================
-
-
-class TestSeqnumWidthConfigurable:
-    """Difference 7: FTSeqNumWidth should be a configurable pymtl3 parameter.
-
-    Spec reference: Section 9.2 - FTSeqNumWidth is a design parameter.
-    """
-
-    def test_construct_accepts_ft_seqnum_width(self):
-        """FTQCL.construct should accept a ft_seqnum_width parameter.
-
-        Spec reference: Section 9.2 - FTSeqNumWidth is configurable.
-        """
-        ftq = make_ftq(ft_seqnum_width=48)
-        assert hasattr(ftq, "_ft_seqnum_width"), (
-            "FTQCL should store ft_seqnum_width parameter"
-        )
-
-    def test_ft_seqnum_width_default_is_48(self):
-        """The default ft_seqnum_width should be 48.
-
-        Spec reference: Section 9.2 - FTSeqNumWidth default is 48
-        (matches SeqNumWidth, not the current FTSeqNumWidth=16 in params).
-        """
-        ftq = make_ftq()
-        assert ftq._ft_seqnum_width == 48, (
-            "Default ft_seqnum_width should be 48 "
-            "(currently FTSeqNumWidth=16 in params.py)"
-        )
-
-
-# =====================================================================
-# Difference 8: No SRAM read pending after Locked popHead Case 2
-# =====================================================================
-
-
-class TestNoSramReadPendingAfterLockedPopHeadCase2:
-    """Difference 8: No SRAM read pending after Locked popHead Case 2.
-
-    After popHead fails on a Locked FTQ (Case 2), _sram_read_pending
-    should NOT be set. Currently it's set to True.
-
-    Spec reference: Section 2.3.2 Failure Case 2 - popHead on Locked FTQ
-    removes the entry and sets INVALID. No SRAM read is needed because
-    the FTQ transitions to INVALID (consumption blocked).
-    """
-
-    def test_no_sram_read_pending_after_locked_pophead_case2(self):
-        """After lock -> popHead Case 2, _sram_read_pending[0] should be False.
-
-        Spec reference: Section 2.3.2 - Case 2 sets INVALID, no SRAM
-        read bubble needed.
-
-        Currently _sram_read_pending is set to True in Case 2, which is
-        incorrect because the FTQ transitions to INVALID and no further
-        head read is needed.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        # popHead on Locked FTQ: Case 2 failure
-        ftq.pop_head(make_pop_head_req(tid=0))
-        ftq.sim_tick()
-
-        assert ftq._sram_read_pending[0] is False, (
-            "_sram_read_pending[0] should be False after popHead Case 2 "
-            "(Locked). No SRAM read bubble is needed because the FTQ "
-            "transitions to INVALID. Currently it is set to True."
-        )
-
-
-# =====================================================================
-# Difference 9: is_full per-thread
+# Difference 8: is_full per-thread
 # =====================================================================
 
 

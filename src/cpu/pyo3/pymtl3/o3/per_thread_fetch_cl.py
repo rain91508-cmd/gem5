@@ -169,6 +169,10 @@ class PerThreadFetchCL(Component):
         # Per-cycle response accumulator
         s._resp = None
 
+        # Per-cycle FTQ is_branch flag (set by _fetch, read by build_inst)
+        # Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ head
+        s._current_ftq_is_branch = False
+
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
         # ===================================================================
@@ -374,6 +378,7 @@ class PerThreadFetchCL(Component):
             pt_bac_resteer_req_valid=False,
             pt_bac_resteer_req_pc=0,
             pt_ftq_pop_req=False,
+            pt_ftq_clear_head_history=False,
             pt_dyninsts=[],
             pt_status_change=False,
             pt_activity=False,
@@ -567,6 +572,9 @@ class PerThreadFetchCL(Component):
         """
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
         # boundary (Section 5.1, single-phase FSM update)
+
+        # Spec change 5: Set is_branch from FTQ head entry for build_inst()
+        s._current_ftq_is_branch = tick_req.pt_ftq_is_branch
         if s._next_status == FetchStatus.IcacheAccessComplete:
             s._next_status = FetchStatus.Running
             return
@@ -583,6 +591,7 @@ class PerThreadFetchCL(Component):
                 pc=s._next_pc,
                 next_pc=s._next_pc + s._inst_size,
                 fault=s._next_fault_pending_data,
+                is_branch=s._current_ftq_is_branch,
             )
             s._next_fault_pending_valid = False
             s._resp.pt_activity = True
@@ -609,6 +618,7 @@ class PerThreadFetchCL(Component):
                 s._resp.pt_bac_resteer_req_valid = True
                 s._resp.pt_bac_resteer_req_pc = s._next_pc
                 s._resp.pt_ftq_pop_req = True
+                s._resp.pt_ftq_clear_head_history = True
                 s._next_status = FetchStatus.FtqWait
                 return
 
@@ -649,7 +659,7 @@ class PerThreadFetchCL(Component):
                 if s._next_fetch_buf_merge_valid:
                     # Use merge register data as machInst
                     next_pc = current_pc + s._inst_size
-                    inst = s.build_inst(pc=current_pc, next_pc=next_pc)
+                    inst = s.build_inst(pc=current_pc, next_pc=next_pc, is_branch=s._current_ftq_is_branch)
                     insts_fetched += 1
                     s._resp.pt_activity = True
                     s._next_fetch_buf_merge_valid = False
@@ -676,7 +686,7 @@ class PerThreadFetchCL(Component):
 
             # Create DynInst via build_inst()
             # Spec reference: Section 2.5 DynInst Creation
-            inst = s.build_inst(pc=current_pc, next_pc=next_pc)
+            inst = s.build_inst(pc=current_pc, next_pc=next_pc, is_branch=s._current_ftq_is_branch)
 
             insts_fetched += 1
             s._resp.pt_activity = True
@@ -705,11 +715,13 @@ class PerThreadFetchCL(Component):
                 s._resp.pt_new_issue_pipelined_ifetch = True
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
+            # Spec change 3/8: clear_head_history before popHead on normal match
             if (
                 tick_req.pt_ftq_head_valid
                 and current_pc >= tick_req.pt_ftq_end_pc
             ):
                 s._resp.pt_ftq_pop_req = True
+                s._resp.pt_ftq_clear_head_history = True
 
         s._resp.pt_new_num_inst = insts_fetched
 
@@ -821,6 +833,7 @@ class PerThreadFetchCL(Component):
                     pc=s._next_pc,
                     next_pc=s._next_pc + s._inst_size,
                     fault=resp_fault,
+                    is_branch=s._current_ftq_is_branch,
                 )
                 s._next_status = FetchStatus.TrapPending
 
@@ -890,16 +903,19 @@ class PerThreadFetchCL(Component):
     # Writes to _next_fetch_queue_* (combinational within tick).
     # ==================================================================
 
-    def build_inst(s, pc, next_pc, static_inst=None, fault=None):
+    def build_inst(s, pc, next_pc, static_inst=None, fault=None, is_branch=False):
         """Create a DynInst and push it to the fetch queue.
 
         Spec reference: Section 2.5 DynInst Creation.
+        Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ
+        head entry's is_branch field.
 
         Args:
             pc: Current instruction PC.
             next_pc: Predicted next PC.
             static_inst: Static instruction (unused in RISC-V simplified path).
             fault: Fault code (0 if no fault).
+            is_branch: Whether this instruction is a branch (from FTQ head).
 
         Returns:
             The created DynInstFetchDecode.
@@ -915,7 +931,7 @@ class PerThreadFetchCL(Component):
             fd_inst_num_dests=0,  # Not decoded yet
             fd_inst_is_nop=False,
             fd_inst_pred_taken=s._next_predicted_branch,
-            fd_inst_is_branch=False,  # Not decoded yet
+            fd_inst_is_branch=is_branch,  # Set by Fetch (Spec change 5)
             fd_inst_is_call=False,
             fd_inst_is_return=False,
             fd_inst_is_uncond=False,

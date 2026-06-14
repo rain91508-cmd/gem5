@@ -27,6 +27,7 @@ class DynInstFetchDecode:
     fd_inst_pc: int = 0
     fd_inst_pred_pc: int = 0
     fd_inst_is_macroop: bool = False
+    fd_inst_bb_idx: int = 0  # Basic block index for BPU correction (Spec Section 1.5)
     fd_inst_static_opcode: int = 0
     fd_inst_op_class: int = 0
     fd_inst_num_srcs: int = 0
@@ -54,6 +55,7 @@ class DynInstFetchDecode:
             "fd_inst_pc": _u64(self.fd_inst_pc),
             "fd_inst_pred_pc": _u64(self.fd_inst_pred_pc),
             "fd_inst_is_macroop": bool(self.fd_inst_is_macroop),
+            "fd_inst_bb_idx": self.fd_inst_bb_idx,
             "fd_inst_static_opcode": _u32(self.fd_inst_static_opcode),
             "fd_inst_op_class": self.fd_inst_op_class & 0xF,
             "fd_inst_num_srcs": self.fd_inst_num_srcs,
@@ -83,6 +85,7 @@ class DynInstFetchDecode:
             fd_inst_pc=d.get("fd_inst_pc", 0),
             fd_inst_pred_pc=d.get("fd_inst_pred_pc", 0),
             fd_inst_is_macroop=d.get("fd_inst_is_macroop", False),
+            fd_inst_bb_idx=d.get("fd_inst_bb_idx", 0),
             fd_inst_static_opcode=d.get("fd_inst_static_opcode", 0),
             fd_inst_op_class=d.get("fd_inst_op_class", 0),
             fd_inst_num_srcs=d.get("fd_inst_num_srcs", 0),
@@ -111,15 +114,24 @@ class DynInstFetchDecode:
 
 @dataclass
 class FetchToDecodeReq:
-    """Fetch → Decode request (Section 3.1.3)"""
+    """Fetch → Decode request (Section 3.1.3).
+
+    Pull model (Spec Change 7): Decode selects thread via fd_tid_sel +
+    fd_tid_sel_valid. Fetch drains that thread's queue in response.
+    All instructions in one beat are from the same thread.
+    """
 
     fd_valid: List[bool] = field(default_factory=lambda: [False] * P.MaxWidth)
     fd_insts: List[DynInstFetchDecode] = field(default_factory=list)
     fd_size: int = 0
     fd_tid: int = 0
-    fq_count: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    fq_not_empty: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
-    fq_not_full: List[bool] = field(default_factory=lambda: [True] * P.MaxThreads)
+    # Pull model signals (Spec Change 7): Decode→Fetch
+    fd_tid_sel: int = 0           # Selected thread for draining (from Decode)
+    fd_tid_sel_valid: bool = False  # Decode has selected a thread
+    # Per-thread status (always populated for Decode's thread selection)
+    fd_tid_not_empty: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
+    fd_tid_count: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
+    fd_tid_not_full: List[bool] = field(default_factory=lambda: [True] * P.MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -127,9 +139,11 @@ class FetchToDecodeReq:
             "fd_insts": [inst.to_dict() for inst in self.fd_insts],
             "fd_size": self.fd_size,
             "fd_tid": self.fd_tid,
-            "fq_count": list(self.fq_count),
-            "fq_not_empty": [bool(v) for v in self.fq_not_empty],
-            "fq_not_full": [bool(v) for v in self.fq_not_full],
+            "fd_tid_sel": self.fd_tid_sel,
+            "fd_tid_sel_valid": bool(self.fd_tid_sel_valid),
+            "fd_tid_not_empty": [bool(v) for v in self.fd_tid_not_empty],
+            "fd_tid_count": list(self.fd_tid_count),
+            "fd_tid_not_full": [bool(v) for v in self.fd_tid_not_full],
         }
 
     @classmethod
@@ -141,7 +155,9 @@ class FetchToDecodeReq:
             ],
             fd_size=d.get("fd_size", 0),
             fd_tid=d.get("fd_tid", 0),
-            fq_count=d.get("fq_count", [0] * P.MaxThreads),
-            fq_not_empty=d.get("fq_not_empty", [False] * P.MaxThreads),
-            fq_not_full=d.get("fq_not_full", [True] * P.MaxThreads),
+            fd_tid_sel=d.get("fd_tid_sel", 0),
+            fd_tid_sel_valid=d.get("fd_tid_sel_valid", False),
+            fd_tid_not_empty=d.get("fd_tid_not_empty", [False] * P.MaxThreads),
+            fd_tid_count=d.get("fd_tid_count", [0] * P.MaxThreads),
+            fd_tid_not_full=d.get("fd_tid_not_full", [True] * P.MaxThreads),
         )

@@ -174,8 +174,6 @@ class FetchCL(Component):
         s._priority_idx = 0
         # Global fetch status: Active/Inactive (Fetch Block Spec Section 5.3)
         s._global_status = FetchGlobalStatus.Inactive
-        # Rotating priority counter for drain (Fetch Block Spec Section 2.7)
-        s._drain_priority_counter = 0
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
         s._stalls = [StallFlags() for _ in range(max_threads)]
         # Per-thread pipelined prefetch flags (Fetch Block Spec Section 2.20 step 5)
@@ -216,7 +214,6 @@ class FetchCL(Component):
         s._next_priority_list = list(s._priority_list)
         s._next_priority_idx = 0
         s._next_global_status = s._global_status
-        s._next_drain_priority_counter = 0
         s._next_stalls_decode = [False] * max_threads
         s._next_stalls_drain = [False] * max_threads
         s._next_issue_pipelined_ifetch = [False] * max_threads
@@ -237,6 +234,7 @@ class FetchCL(Component):
         s._pending_bc_valid = False
         s._pending_bac_resteer_ack = [None] * max_threads
         s._pending_bac_resteer_ack_valid = [False] * max_threads
+        s._pending_ftq_clear_head_history = [False] * max_threads
 
         # ===================================================================
         # CallerIfcCL request buffers --- written by tick(),
@@ -251,6 +249,14 @@ class FetchCL(Component):
         s._caller_bac_resteer_req_valid = False
         s._caller_fetch_to_decode_req = None
         s._caller_fetch_to_decode_valid = False
+
+        # ===================================================================
+        # Decode→Fetch pull model buffer (Spec Change 7)
+        # Decode selects thread via fd_tid_sel + fd_tid_sel_valid
+        # ===================================================================
+
+        s._pending_decode_drain_req = None
+        s._pending_decode_drain_req_valid = False
 
         # ===================================================================
         # CalleeIfcCL --- incoming interfaces (buffer into pending wires)
@@ -335,6 +341,22 @@ class FetchCL(Component):
             method=bac_resteer_from_bac_method, rdy=lambda: True
         )
 
+        # Decode→Fetch drain selection (Spec Change 7: pull model)
+        def decode_drain_sel_method(req):
+            """Receive thread selection from Decode for pull-model drain.
+
+            Spec reference: Spec Change 7 — Fetch Queue Drain Changed to Pull Model.
+            Decode selects thread via fd_tid_sel + fd_tid_sel_valid.
+            """
+            if req is None:
+                return
+            s._pending_decode_drain_req = req
+            s._pending_decode_drain_req_valid = True
+
+        s.decode_drain_sel = CalleeIfcCL(
+            method=decode_drain_sel_method, rdy=lambda: True
+        )
+
         # ===================================================================
         # CallerIfcCL --- outgoing interfaces
         # ===================================================================
@@ -376,7 +398,6 @@ class FetchCL(Component):
             s._next_seq_num_counter = s._seq_num_counter
             s._next_priority_list = list(s._priority_list)
             s._next_priority_idx = s._priority_idx
-            s._next_drain_priority_counter = s._drain_priority_counter
             s._next_global_status = s._global_status
             for tid in range(s._max_threads):
                 s._next_stalls_decode[tid] = s._stalls[tid].decode
@@ -406,10 +427,11 @@ class FetchCL(Component):
 
                 # GAP-01: Commit squash (Priority 2)
                 # Spec reference: Fetch Block Spec Section 2.11 Priority 2
-                if bc.bc_fetch_squash[tid]:
+                ci = bc.commit_info[tid]
+                if ci.squash:
                     s._pt_squash[tid](
                         PerThreadFetchSquashReq(
-                            new_pc=bc.bc_fetch_next_pc[tid], tid=tid
+                            new_pc=ci.pc, tid=tid
                         )
                     )
                     s._fq_flush_all(tid)
@@ -417,21 +439,21 @@ class FetchCL(Component):
 
                 # GAP-02: Decode squash (Priority 4)
                 # Spec reference: Fetch Block Spec Section 2.11 Priority 4
-                if bc.bc_decode_squash_to_fetch[tid]:
+                di = bc.dec_to_fetch[tid]
+                if di.squash_valid:
                     s._pt_squash[tid](
                         PerThreadFetchSquashReq(
-                            new_pc=bc.bc_decode_next_pc[tid], tid=tid
+                            new_pc=di.squash_next_pc, tid=tid
                         )
                     )
                     s._fq_flush_all(tid)
                     s._thread_skip[tid] = True
 
-                # GAP-03: Decode block/unblock (Priority 1)
-                # Spec reference: Fetch Block Spec Section 2.11 Priority 1
-                if bc.bc_decode_block_to_fetch[tid]:
-                    s._next_stalls_decode[tid] = True
-                if bc.bc_decode_unblock_to_fetch[tid]:
-                    s._next_stalls_decode[tid] = False
+                # GAP-03: Drain stall from backward bus (Spec Change 6)
+                if bc.stalls_drain[tid]:
+                    s._next_stalls_drain[tid] = True
+                else:
+                    s._next_stalls_drain[tid] = False
 
             # Step 3: Process interrupt handling
             # (Fetch Block Spec Section 2.20 step 3, Section 3.3)
@@ -440,16 +462,17 @@ class FetchCL(Component):
                 bc = s._bc_snapshot[tid]
                 if bc is None:
                     continue
-                if bc.bc_interrupt_pending[tid]:
+                ci = bc.commit_info[tid]
+                if ci.interruptPending:
                     s._pt_control[tid](
                         PerThreadFetchCtrlReq(cmd="set_interrupt", val=True)
                     )
-                if bc.bc_clear_interrupt[tid]:
+                if ci.clearInterrupt:
                     s._pt_control[tid](
                         PerThreadFetchCtrlReq(cmd="set_interrupt", val=False)
                     )
                 # Trap handling (Fetch Block Spec Section 3.3)
-                if bc.bc_trap_pending[tid]:
+                if ci.trapPending:
                     s._pt_control[tid](
                         PerThreadFetchCtrlReq(cmd="set_trap", val=True)
                     )
@@ -484,8 +507,14 @@ class FetchCL(Component):
                         for inst in insts:
                             s._fq_push_tail(tid, inst)
 
-            # Step 6b: Drain shared fetch queues to decode
-            _drain_fetch_queues()
+            # Step 6b: Drain shared fetch queues to decode (pull model)
+            # (Spec Change 7: Decode selects thread via fd_tid_sel + fd_tid_sel_valid)
+            decode_drain_req = None
+            if s._pending_decode_drain_req_valid:
+                decode_drain_req = s._pending_decode_drain_req
+                s._pending_decode_drain_req = None
+                s._pending_decode_drain_req_valid = False
+            _drain_fetch_queues(decode_drain_req)
 
             # Step 7: Dispatch buffered CallerIfcCL requests with rdy() checks
             # (Fetch Block Spec Section 1.6 I-Cache handshake)
@@ -575,28 +604,6 @@ class FetchCL(Component):
 
         s.get_and_increment_inst_seq = get_and_increment_inst_seq
 
-        # --- drain_stall() --- Fetch Block Spec Section 2.9 ---
-        def drain_stall(tid):
-            """Set stalls[tid].drain = true.
-
-            Spec reference: Fetch Block Spec Section 2.9 Stall Sources.
-            """
-            s._next_stalls_drain[tid] = True
-
-        s.drain_stall = drain_stall
-
-        # --- drain_resume() --- Fetch Block Spec Section 2.9 ---
-        def drain_resume():
-            """Clear stalls[tid].drain for all threads.
-
-            Spec reference: Fetch Block Spec Section 2.9 Stall Sources.
-            """
-            # Parallel scan: OK for small MaxThreads (<=8)
-            for tid in range(s._max_threads):
-                s._next_stalls_drain[tid] = False
-
-        s.drain_resume = drain_resume
-
         # --- is_drained() --- Fetch Block Spec Section 2.9 ---
         def is_drained():
             """Check all threads drained.
@@ -664,7 +671,6 @@ class FetchCL(Component):
             s._next_priority_list = list(range(s._max_threads))
             s._next_priority_idx = 0
             s._next_global_status = FetchGlobalStatus.Inactive
-            s._next_drain_priority_counter = 0
             for tid in range(s._max_threads):
                 s._per_thread[tid].reset_stage()
                 s._next_stalls_decode[tid] = False
@@ -725,11 +731,12 @@ class FetchCL(Component):
             component (backward ctrl bus, FTQ head, global counters).
             """
             bc = s._bc_snapshot[tid]
+            ci = bc.commit_info[tid] if bc is not None else None
             return PerThreadFetchTickReq(
                 pt_stalls_decode=s._next_stalls_decode[tid],
                 pt_stalls_drain=s._next_stalls_drain[tid],
                 pt_interrupt_pending=(
-                    bc.bc_interrupt_pending[tid] if bc is not None else False
+                    ci.interruptPending if ci is not None else False
                 ),
                 pt_num_inst=s._next_num_inst,
                 pt_ftq_head_valid=(s._ftq_head[tid] is not None),
@@ -745,6 +752,11 @@ class FetchCL(Component):
                 ),
                 pt_ftq_predicted_taken=(
                     s._ftq_head[tid].branch_taken
+                    if s._ftq_head[tid] is not None
+                    else False
+                ),
+                pt_ftq_is_branch=(
+                    s._ftq_head[tid].is_branch
                     if s._ftq_head[tid] is not None
                     else False
                 ),
@@ -816,6 +828,10 @@ class FetchCL(Component):
                 )
                 s._caller_bac_resteer_req_valid = True
 
+            # Buffer FTQ clear_head_history signal (Spec change 3/8)
+            if resp.pt_ftq_clear_head_history:
+                s._pending_ftq_clear_head_history[tid] = True
+
             # Update global instruction count (Fetch Block Spec Section 2.6)
             s._next_num_inst += resp.pt_new_num_inst
 
@@ -843,62 +859,76 @@ class FetchCL(Component):
         s._count_fetching_threads = _count_fetching_threads
 
         # --- _drain_fetch_queues() --- Fetch Block Spec Section 2.7, 2.20 step 6 ---
-        def _drain_fetch_queues():
-            """Drain per-thread fetchQueues into fetch_to_decode.
+        def _drain_fetch_queues(decode_req=None):
+            """Drain per-thread fetchQueues into fetch_to_decode (pull model).
 
-            Spec reference: Fetch Block Spec Section 2.7 FetchQueue Drain, Fetch Block Spec Section 2.20 step 6.
-            Uses shared StorageManager pool (B2) via _fq_pop_head().
-            Buffers request into _caller_fetch_to_decode_*; dispatched in
-            @update_once with rdy() check.
+            Spec reference: Fetch Block Spec Section 2.7 FetchQueue Drain,
+            Fetch Block Spec Section 2.20 step 6, Spec Change 7.
+            Pull model: Decode selects thread via fd_tid_sel + fd_tid_sel_valid.
+            Fetch drains that thread's queue in response.
+            All instructions in one beat are from the same thread.
+            Per-thread status (fd_tid_not_empty, fd_tid_count, fd_tid_not_full)
+            is always populated for Decode's thread selection logic.
             """
-            total_drained = 0
+            # Build per-thread status (always populated)
+            fd_tid_not_empty = [False] * s._max_threads
+            fd_tid_count = [0] * s._max_threads
+            fd_tid_not_full = [True] * s._max_threads
+            for i in range(s._max_threads):
+                fd_tid_not_empty[i] = s._fq_not_empty(i)
+                fd_tid_count[i] = s._fq_size(i)
+                fd_tid_not_full[i] = s._fq_not_full(i)
+
+            # Pull model: only drain if Decode has selected a thread
+            if decode_req is None or not decode_req.fd_tid_sel_valid:
+                # No thread selected — still populate per-thread status
+                # but don't drain any instructions
+                return
+
+            tid = decode_req.fd_tid_sel
+
+            # Check stall conditions for selected thread
+            if s._next_stalls_drain[tid] or s._next_stalls_decode[tid]:
+                return
+
+            # Check if selected thread has instructions
+            if s._fq_is_empty(tid):
+                return
+
+            # Drain instructions from selected thread only
+            drain_count = 0
             max_drain = s._decode_width
-
-            # Build list of threads with non-empty fetch queues
-            # and not stalled (Fetch Block Spec Section 2.7)
-            drainable_threads = []
-            for offset in range(s._max_threads):
-                # Rotating priority (Fetch Block Spec Section 2.7)
-                tid = (
-                    offset + s._next_drain_priority_counter
-                ) % s._max_threads
-                if (
-                    s._fq_not_empty(tid)
-                    and not s._next_stalls_drain[tid]
-                    and not s._next_stalls_decode[tid]
-                ):
-                    drainable_threads.append(tid)
-
-            # Drain instructions from eligible threads (Fetch Block Spec Section 2.7)
             valid_insts = []
             valid_flags = [False] * s._decode_width
 
-            for tid in drainable_threads:
-                if total_drained >= max_drain:
+            while drain_count < max_drain and not s._fq_is_empty(tid):
+                inst = s._fq_pop_head(tid)
+                if inst is None:
                     break
-                while total_drained < max_drain and s._fq_not_empty(tid):
-                    inst = s._fq_pop_head(tid)
-                    if inst is None:
-                        break
-                    # Assign global sequence number (Fetch Block Spec Section 2.6)
-                    inst.fd_inst_seqnum = get_and_increment_inst_seq()
-                    valid_insts.append(inst)
-                    valid_flags[total_drained] = True
-                    total_drained += 1
-                    s._next_wrote_to_time_buffer = True
+                # Assign global sequence number (Fetch Block Spec Section 2.6)
+                inst.fd_inst_seqnum = get_and_increment_inst_seq()
+                valid_insts.append(inst)
+                valid_flags[drain_count] = True
+                drain_count += 1
+                s._next_wrote_to_time_buffer = True
 
-            # Rotate drain priority counter (Fetch Block Spec Section 2.7)
-            s._next_drain_priority_counter = (
-                s._next_drain_priority_counter + 1
-            ) % s._max_threads
+            # Update per-thread status after draining
+            for i in range(s._max_threads):
+                fd_tid_not_empty[i] = s._fq_not_empty(i)
+                fd_tid_count[i] = s._fq_size(i)
+                fd_tid_not_full[i] = s._fq_not_full(i)
 
             # Buffer fetch_to_decode request for @update_once dispatch
             # (Fetch Block Spec Section 3.1.3)
-            if total_drained > 0:
+            if drain_count > 0:
                 s._caller_fetch_to_decode_req = FetchToDecodeReq(
                     fd_valid=valid_flags,
                     fd_insts=valid_insts,
-                    fd_size=total_drained,
+                    fd_size=drain_count,
+                    fd_tid=tid,
+                    fd_tid_not_empty=list(fd_tid_not_empty),
+                    fd_tid_count=list(fd_tid_count),
+                    fd_tid_not_full=list(fd_tid_not_full),
                 )
                 s._caller_fetch_to_decode_valid = True
 
@@ -1034,7 +1064,6 @@ class FetchCL(Component):
                 s._priority_list = list(range(s._max_threads))
                 s._priority_idx = 0
                 s._global_status = FetchGlobalStatus.Inactive
-                s._drain_priority_counter = 0
                 for tid in range(s._max_threads):
                     # Direct call during reset (bypasses CallerIfcCL since
                     # @update_ff cannot call CL method ports)
@@ -1055,7 +1084,6 @@ class FetchCL(Component):
                 s._next_priority_list = list(range(s._max_threads))
                 s._next_priority_idx = 0
                 s._next_global_status = FetchGlobalStatus.Inactive
-                s._next_drain_priority_counter = 0
                 for tid in range(s._max_threads):
                     s._next_stalls_decode[tid] = False
                     s._next_stalls_drain[tid] = False
@@ -1084,6 +1112,10 @@ class FetchCL(Component):
                 s._caller_itlb_req = None
                 s._caller_bac_resteer_req = None
                 s._caller_fetch_to_decode_req = None
+
+                # Reset Decode→Fetch drain selection buffer (Spec Change 7)
+                s._pending_decode_drain_req = None
+                s._pending_decode_drain_req_valid = False
 
                 # Reset shared fetchQueue StorageManager (B2)
                 total_size = s._fetch_queue_size * s._max_threads
@@ -1139,7 +1171,6 @@ class FetchCL(Component):
                 s._priority_list = list(s._next_priority_list)
                 s._priority_idx = s._next_priority_idx
                 s._global_status = s._next_global_status
-                s._drain_priority_counter = s._next_drain_priority_counter
                 for tid in range(s._max_threads):
                     s._stalls[tid].decode = s._next_stalls_decode[tid]
                     s._stalls[tid].drain = s._next_stalls_drain[tid]

@@ -25,6 +25,10 @@ from o3.bac_cl import (
     BACStatus,
     BranchType,
 )
+from o3.interfaces.backward_ctrl_ifc import (
+    BcMispredictInst,
+    CommitInfo,
+)
 
 
 class TestBACConstruction:
@@ -76,8 +80,7 @@ class TestBACThreadStatusFSM:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -175,10 +178,8 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[True],
+            commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst(), branchTaken=True)],
             bc_bb_idx=[100],
-            bc_branch_taken=[True],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -192,8 +193,7 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -221,12 +221,12 @@ class TestCheckSignalsAndUpdate:
         bac.set_status(0, BACStatus.Running)
 
         tick_req = make_tick_req(
-            bc_decode_squash=True,
-            bc_decode_next_pc=0x3000,
-            bc_decode_branch_mispredict=True,
-            bc_decode_branch_taken=True,
-            bc_decode_bb_idx=50,
-            bc_decode_tid=0,
+            dec_bpu_squash=True,
+            dec_bpu_next_pc=0x3000,
+            dec_bpu_branch_mispredict=True,
+            dec_bpu_branch_taken=True,
+            dec_bpu_bb_idx=50,
+            dec_bpu_tid=0,
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -239,11 +239,11 @@ class TestCheckSignalsAndUpdate:
         bac.set_status(0, BACStatus.Running)
 
         tick_req = make_tick_req(
-            bc_decode_squash=True,
-            bc_decode_next_pc=0x3000,
-            bc_decode_branch_mispredict=False,
-            bc_decode_bb_idx=50,
-            bc_decode_tid=0,
+            dec_bpu_squash=True,
+            dec_bpu_next_pc=0x3000,
+            dec_bpu_branch_mispredict=False,
+            dec_bpu_bb_idx=50,
+            dec_bpu_tid=0,
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -257,13 +257,12 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
-            bc_decode_squash=True,
-            bc_decode_next_pc=0x3000,
-            bc_decode_bb_idx=50,
-            bc_decode_tid=0,
+            dec_bpu_squash=True,
+            dec_bpu_next_pc=0x3000,
+            dec_bpu_bb_idx=50,
+            dec_bpu_tid=0,
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
@@ -277,8 +276,7 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -317,8 +315,8 @@ class TestSquashHandling:
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
-    def test_squash_passes_oldest_anchor(self):
-        """Commit squash calls bpu_squash_req with oldest FTQ anchor."""
+    def test_squash_passes_pc_and_bb_idx(self):
+        """Commit squash calls bpu_squash_req with pc and bb_idx."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
         call_log = []
@@ -342,19 +340,19 @@ class TestSquashHandling:
         )
         tick_ftq(bac.ftq)
 
-        # Trigger a commit squash which calls bpu_squash_req with oldest_anchor
+        # Trigger a commit squash which calls bpu_squash_req with pc and bb_idx
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # Should have called bpu_squash_req once with the oldest anchor
+        # Should have called bpu_squash_req once with pc and bb_idx
         assert len(call_log) == 1
-        assert call_log[0].bpu_squash_oldest_anchor == 10
+        assert call_log[0].bpu_squash_pc == 0x2000
+        assert call_log[0].bpu_squash_bb_idx == 10
         assert call_log[0].bpu_squash_valid is True
 
 
@@ -508,7 +506,7 @@ class TestGenerateFetchTargets:
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac()
+        bac = make_bac(max_ft_per_cycle=1)
 
         # Track call counts for mocking
         btb_call_count = [0]
@@ -634,7 +632,7 @@ class TestGenerateFetchTargets:
         bac = self._make_bac_with_mock_bpu(btb_hits=set())
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
-        # Default max_ft_per_cycle=1, so only one FT per cycle
+        # max_ft_per_cycle=1 (from _make_bac_with_mock_bpu), so only one FT per cycle
         bac._generate_fetch_targets(0)
         tick_ftq(bac.ftq)
         assert bac.ftq.read_head(0).entry_count == 1
@@ -644,7 +642,7 @@ class TestGenerateFetchTargets:
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac(max_ft_per_cycle=1, max_taken_pred_per_cycle=1)
+        bac = make_bac(max_ft_per_cycle=4, max_taken_pred_per_cycle=1)
         # Set up mock BPU — all BTB hits, predict returns taken
         pred_call_count = [0]
 
@@ -667,7 +665,7 @@ class TestGenerateFetchTargets:
 
         bac._generate_fetch_targets(0)
 
-        # With max_ft_per_cycle=1, only 1 FT is generated, so 1 prediction
+        # With max_ft_per_cycle=4, only 1 FT is generated (single BTB hit path), so 1 prediction
         # The max_taken_pred_per_cycle=1 limit is respected
         assert pred_call_count[0] == 1
 
@@ -695,6 +693,111 @@ class TestGenerateFetchTargets:
         bac.tick_req_ifc(make_tick_req())
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.FTQFull
+
+
+class TestNonBranchFTQEntries:
+    """Group 4.1: Non-branch FTQ entries from BTB miss.
+
+    When BTB misses, BAC should insert an FTQ entry with is_branch=False.
+    The entry should have start_pc = current PC, end_pc = current PC + maxFTSize.
+    """
+
+    def test_btb_miss_creates_non_branch_entry(self):
+        """BTB miss -> FTQ entry with is_branch=False."""
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
+
+        bac = make_bac(max_ft_per_cycle=1)
+        pred_call_count = [0]
+
+        def mock_btb_access(req):
+            return BTBAccessResp(btb_access_hit=False)
+
+        def mock_predict(req):
+            pred_call_count[0] += 1
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_bb_idx=pred_call_count[0],
+            )
+
+        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_predict_req.method = mock_predict
+        bac.set_status(0, BACStatus.Running)
+        bac.set_pc(0, 0x1000)
+
+        bac._generate_fetch_targets(0)
+        tick_ftq(bac.ftq)
+
+        resp = bac.ftq.read_head(0)
+        assert resp.entry_count == 1
+        entry = resp.head_entry
+        assert entry.is_branch is False
+        assert entry.branch_taken is False
+
+    def test_btb_miss_end_pc_is_start_pc_plus_max_ft_size(self):
+        """BTB miss -> end_pc = start_pc + fetch_target_width (maxFTSize)."""
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
+
+        bac = make_bac(max_ft_per_cycle=1, fetch_target_width=32)
+        pred_call_count = [0]
+
+        def mock_btb_access(req):
+            return BTBAccessResp(btb_access_hit=False)
+
+        def mock_predict(req):
+            pred_call_count[0] += 1
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_bb_idx=pred_call_count[0],
+            )
+
+        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_predict_req.method = mock_predict
+        bac.set_status(0, BACStatus.Running)
+        bac.set_pc(0, 0x1000)
+
+        bac._generate_fetch_targets(0)
+        tick_ftq(bac.ftq)
+
+        entry = bac.ftq.read_head(0).head_entry
+        assert entry.start_pc == 0x1000
+        assert entry.end_pc == 0x1000 + 32  # start_pc + maxFTSize (fetch_target_width)
+
+    def test_btb_miss_non_branch_entry_pc_advances(self):
+        """After BTB miss, bacPC advances to end_pc for next cycle."""
+        from o3.interfaces.bpu_btb_ifc import BTBAccessResp
+        from o3.interfaces.bpu_predict_ifc import BPUPredictResp
+
+        bac = make_bac(max_ft_per_cycle=1, fetch_target_width=32)
+        pred_call_count = [0]
+
+        def mock_btb_access(req):
+            return BTBAccessResp(btb_access_hit=False)
+
+        def mock_predict(req):
+            pred_call_count[0] += 1
+            return BPUPredictResp(
+                bpu_predict_resp_valid=True,
+                bpu_predict_taken=False,
+                bpu_predict_target=0,
+                bpu_predict_bb_idx=pred_call_count[0],
+            )
+
+        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_predict_req.method = mock_predict
+        bac.set_status(0, BACStatus.Running)
+        bac.set_pc(0, 0x1000)
+
+        bac._generate_fetch_targets(0)
+        tick_ftq(bac.ftq)
+
+        # bacPC should advance to start_pc + fetch_target_width
+        assert bac.get_pc(0) == 0x1000 + 32
 
 
 class TestBacResteerAck:
@@ -780,18 +883,22 @@ class TestBacResteerAck:
         assert bac._next_resteer_ack[0] is False
 
 
-class TestBPUSquashWithAnchor:
-    """Group 5.1: bpu_squash_req with oldest_anchor (Section 2.7.1, 3.4.5).
+class TestBPUSquashSemantics:
+    """Group 5.1: bpu_squash_req semantics (Section 2.7.1, 3.4.5).
 
-    The merged squash interface passes oldest_anchor in BPUSquashReq
-    instead of using a separate bpu_squash_to call.
+    BPUSquashReq carries bpu_squash_pc and bpu_squash_bb_idx.
+    - Corrective squash (mispredict): bb_idx = mispredicted branch's bb_idx,
+      pc = corrected PC.
+    - Simple squash (non-mispredict): bb_idx = ftq_anchor_idx (from
+      get_oldest_bpu_anchor), pc = redirect PC.
     """
 
-    def test_squash_with_anchor_passes_oldest_anchor(self):
-        """Commit squash passes oldest_anchor from FTQ to bpu_squash_req.
+    def test_corrective_squash_uses_mispredicted_bb_idx(self):
+        """Corrective squash: bb_idx = mispredicted branch's bb_idx, pc = corrected PC.
 
-        Spec reference: Section 2.7.1 — uses get_oldest_bpu_anchor to find
-        the oldest entry, then passes it as bpu_squash_oldest_anchor.
+        Spec reference: Section 2.7.1 — for a mispredicted branch,
+        bpu_squash_bb_idx is the mispredicted branch's bb_idx and
+        bpu_squash_pc is the corrected PC.
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
@@ -801,7 +908,57 @@ class TestBPUSquashWithAnchor:
             call_log.append(
                 {
                     "valid": req.bpu_squash_valid,
-                    "anchor": req.bpu_squash_oldest_anchor,
+                    "pc": req.bpu_squash_pc,
+                    "bb_idx": req.bpu_squash_bb_idx,
+                }
+            )
+
+        bac.bpu_squash_req.method = mock_squash_req
+
+        # Insert FTQ entries with bpred_hist
+        bac.ftq.insert(
+            0,
+            make_ftq_insert_req(ftq_bb_idx=1),
+        )
+        tick_ftq(bac.ftq)
+        bac.ftq.insert(
+            0,
+            make_ftq_insert_req(ftq_bb_idx=2),
+        )
+        tick_ftq(bac.ftq)
+
+        # Trigger a corrective commit squash (mispredict)
+        tick_req = make_tick_req(
+            bc_commit_squash=[True],
+            commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst(), branchTaken=True)],
+            bc_bb_idx=[100],
+        )
+        bac.tick_req_ifc(tick_req)
+        bac.sim_tick()
+
+        # Should have called bpu_squash_req with bb_idx = mispredicted
+        # branch's bb_idx (100) and pc = corrected PC (0x2000)
+        assert len(call_log) == 1
+        assert call_log[0]["bb_idx"] == 100
+        assert call_log[0]["pc"] == 0x2000
+        assert call_log[0]["valid"] is True
+
+    def test_simple_squash_uses_ftq_anchor_bb_idx(self):
+        """Simple squash: bb_idx = ftq_anchor_idx, pc = redirect PC.
+
+        Spec reference: Section 2.7.1 — for a simple (non-mispredict)
+        squash, bpu_squash_bb_idx comes from get_oldest_bpu_anchor and
+        bpu_squash_pc is the redirect PC.
+        """
+        bac = make_bac()
+        bac.set_status(0, BACStatus.Running)
+        call_log = []
+
+        def mock_squash_req(req):
+            call_log.append(
+                {
+                    "valid": req.bpu_squash_valid,
+                    "pc": req.bpu_squash_pc,
                     "bb_idx": req.bpu_squash_bb_idx,
                 }
             )
@@ -822,33 +979,32 @@ class TestBPUSquashWithAnchor:
         )
         tick_ftq(bac.ftq)
 
-        # Trigger a commit squash
+        # Trigger a simple commit squash (no mispredict)
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # Should have called bpu_squash_req once with the oldest anchor
+        # Should have called bpu_squash_req with bb_idx = ftq_anchor_idx
+        # (from get_oldest_bpu_anchor = 10) and pc = redirect PC (0x2000)
         assert len(call_log) == 1
-        assert call_log[0]["anchor"] == 10
+        assert call_log[0]["bb_idx"] == 10
+        assert call_log[0]["pc"] == 0x2000
         assert call_log[0]["valid"] is True
 
-    def test_squash_anchor_skips_invalid_history(self):
-        """Entries with bpu_history_valid=False are skipped by get_oldest_bpu_anchor."""
+    def test_squash_pc_passed_correctly(self):
+        """bpu_squash_pc is the redirect PC from the squash source."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
         call_log = []
 
         def mock_squash_req(req):
-            call_log.append(req.bpu_squash_oldest_anchor)
+            call_log.append(req)
 
         bac.bpu_squash_req.method = mock_squash_req
-        # Mock ftq.get_oldest_bpu_anchor to return the anchor of the entry
-        # with bpred_hist=5, skipping the entry with bpred_hist=0
         bac.ftq.get_oldest_bpu_anchor = lambda tid: 5
 
         bac.ftq.insert(
@@ -856,105 +1012,28 @@ class TestBPUSquashWithAnchor:
             make_ftq_insert_req(ftq_bb_idx=1),
         )
         tick_ftq(bac.ftq)
-        # Manually clear bpu_history_valid on the first entry
-        bac.ftq._sm.entries[bac.ftq._sm.head[0]].bpu_history_valid = False
 
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
-
-        # Trigger a commit squash
+        # Trigger a commit squash with redirect PC = 0x5000
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x5000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # Should have called bpu_squash_req once with anchor=5
-        # (entry with bpu_history_valid=False is skipped)
         assert len(call_log) == 1
-        assert call_log[0] == 5
+        assert call_log[0].bpu_squash_pc == 0x5000
 
-    def test_squash_req_includes_anchor(self):
-        """After commit squash, bpu_squash_req is called with the oldest anchor."""
+    def test_squash_bb_idx_matches_ftq_anchor_for_simple(self):
+        """The bb_idx in bpu_squash_req matches FTQ's get_oldest_bpu_anchor
+        for simple squash."""
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
         call_log = []
 
         def mock_squash_req(req):
-            call_log.append(req)
-
-        bac.bpu_squash_req.method = mock_squash_req
-        # Mock ftq.get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq.get_oldest_bpu_anchor = lambda tid: 10
-
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
-
-        # Trigger a commit squash
-        tick_req = make_tick_req(
-            bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
-            bc_bb_idx=[100],
-        )
-        bac.tick_req_ifc(tick_req)
-        bac.sim_tick()
-
-        # bpu_squash_req should have been called once with the oldest anchor
-        assert len(call_log) == 1
-        assert call_log[0].bpu_squash_oldest_anchor == 10
-        assert call_log[0].bpu_squash_valid is True
-
-    def test_squash_empty_ftq_anchor_is_minus_one(self):
-        """When FTQ is empty, oldest_anchor is -1."""
-        bac = make_bac()
-        bac.set_status(0, BACStatus.Running)
-        call_log = []
-
-        def mock_squash_req(req):
-            call_log.append(req)
-
-        bac.bpu_squash_req.method = mock_squash_req
-
-        # FTQ is empty — get_oldest_bpu_anchor returns -1
-        bac.ftq.get_oldest_bpu_anchor = lambda tid: -1
-
-        # Trigger a commit squash
-        tick_req = make_tick_req(
-            bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
-            bc_bb_idx=[100],
-        )
-        bac.tick_req_ifc(tick_req)
-        bac.sim_tick()
-
-        # Should have called bpu_squash_req with oldest_anchor=-1
-        assert len(call_log) == 1
-        assert call_log[0].bpu_squash_oldest_anchor == -1
-
-    def test_anchor_matches_ftq_get_oldest_bpu_anchor(self):
-        """The anchor value in bpu_squash_req matches FTQ's get_oldest_bpu_anchor."""
-        bac = make_bac()
-        bac.set_status(0, BACStatus.Running)
-        call_log = []
-
-        def mock_squash_req(req):
-            call_log.append(req.bpu_squash_oldest_anchor)
+            call_log.append(req.bpu_squash_bb_idx)
 
         bac.bpu_squash_req.method = mock_squash_req
 
@@ -967,17 +1046,16 @@ class TestBPUSquashWithAnchor:
 
         expected_anchor = bac.ftq.get_oldest_bpu_anchor(0)
 
-        # Trigger a commit squash
+        # Trigger a simple commit squash
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
         bac.sim_tick()
 
-        # The anchor in bpu_squash_req should match what FTQ returns
+        # The bb_idx in bpu_squash_req should match what FTQ returns
         assert len(call_log) == 1
         assert call_log[0] == expected_anchor
 
@@ -1010,8 +1088,7 @@ class TestSpecCrossCheckGaps:
         # Trigger a commit squash
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -1045,8 +1122,7 @@ class TestSpecCrossCheckGaps:
         # Trigger a commit squash for thread 1
         tick_req = make_tick_req(
             bc_commit_squash=[False, True],
-            bc_commit_pc=[0, 0x2000],
-            bc_mispredict_inst=[False, False],
+            commit_info=[CommitInfo(), CommitInfo(pc=0x2000)],
             bc_bb_idx=[0, 100],
         )
         bac.tick_req_ifc(tick_req)
@@ -1065,7 +1141,7 @@ class TestSpecCrossCheckGaps:
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac(ftq_entries=8, max_ft_per_cycle=1)
+        bac = make_bac(ftq_entries=8, max_ft_per_cycle=4)
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
@@ -1295,7 +1371,7 @@ class TestBPUSMTAndValidation:
             bpu_squash_valid=False,
             bpu_squash_bb_idx=idx,
             bpu_squash_tid=0,
-            bpu_squash_oldest_anchor=-1,
+            bpu_squash_pc=0,
         )
         bpu._do_squash(req)
 
@@ -1341,8 +1417,7 @@ class TestBPUSMTAndValidation:
         # Trigger a commit squash
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            bc_commit_pc=[0x2000],
-            bc_mispredict_inst=[False],
+            commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -1353,7 +1428,7 @@ class TestBPUSMTAndValidation:
             f"Expected 1 bpu_squash_req call for bpu_history_valid=True "
             f"entry, got {len(call_log)}"
         )
-        assert call_log[0].bpu_squash_oldest_anchor == 1
+        assert call_log[0].bpu_squash_pc == 0x2000
 
 
 class TestBACSpecGapsRound2:
@@ -1369,7 +1444,7 @@ class TestBACSpecGapsRound2:
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac()
+        bac = make_bac(max_ft_per_cycle=1)
 
         # Mock BTB to hit at PC 0x1004 (not at start 0x1000)
         def mock_btb_access(req):

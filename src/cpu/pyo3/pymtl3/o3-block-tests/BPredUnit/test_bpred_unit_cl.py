@@ -20,7 +20,6 @@ from o3.interfaces.bpu_predict_ifc import (
 )
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
-    BPUSquashToReq,
 )
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 from pymtl3 import DefaultPassGroup
@@ -101,7 +100,7 @@ def install_btb_entry(
                 is_return=is_return,
                 is_indirect=is_indirect,
                 is_uncond=is_uncond,
-                inst_size=4,
+                inst_size=1,
             )
             bpu.btb.lru[set_idx].append(way)
             return
@@ -422,6 +421,7 @@ class TestSquash:
             bpu_squash_type=1,  # corrective squash
             bpu_squash_bb_idx=resp.bpu_predict_bb_idx,
             bpu_squash_tid=0,
+            bpu_squash_pc=0x1000,
             bpu_squash_target=0x1004,  # fallthrough
             bpu_squash_taken=False,
         )
@@ -433,7 +433,6 @@ class TestSquash:
         entry = bpu.hist_buf.get_by_index(hist_ptr)
         assert entry["mispredict"] is True
         assert entry["actuallyTaken"] is False
-        assert entry["target"] == 0x1004
 
 
 # ===========================================================================
@@ -445,14 +444,11 @@ class TestUpdate:
     """Spec Section 2.4: Update (commit) flow."""
 
     def test_update_commits_oldest_entries(self):
-        """Update commits entries from head up to done_seqnum boundary.
+        """Update commits entries from head up to bb_idx boundary.
 
-        Predict two branches, then simulate ROB populating seqnum on
-        each hist_buf entry. Update with done_seqnum=10 commits only
-        the first entry (seqnum=10 <= 10), leaving the second (seqnum=20).
-
-        In the new scheme, seqnum is populated from the ROB at commit
-        time, not at predict time (bpu_predict_seqnum is eliminated).
+        Predict two branches, then update with bb_idx of the first
+        entry. The walk commits entries from head up to and including
+        the entry at bb_idx, leaving the second entry.
         """
         bpu = make_bpu()
         install_btb_entry(
@@ -486,23 +482,17 @@ class TestUpdate:
 
         assert sum(bpu.hist_buf.count) == 2
 
-        # Simulate ROB populating seqnum on hist_buf entries
-        # (in the real system, the ROB writes seqnum back to the
-        # hist_buf entry at bb_idx when the instruction retires)
-        bpu.hist_buf.get_by_index(resp1.bpu_predict_bb_idx)["seqnum"] = 10
-        bpu.hist_buf.get_by_index(resp2.bpu_predict_bb_idx)["seqnum"] = 20
-
         # Update: commit entries up to and including the first entry
-        # done_seqnum=10 commits all entries with seqnum <= 10
+        # bb_idx is the checkpoint index of the first prediction
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_done_seqnum=10,
+            bpu_update_bb_idx=resp1.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
         bpu.sim_tick()
 
-        # Only the second entry should remain (seqnum=20 > done_seqnum=10)
+        # Only the second entry should remain
         assert sum(bpu.hist_buf.count) == 1
 
 
@@ -544,6 +534,7 @@ class TestBTBUpdateAtSquash:
             bpu_squash_type=1,  # corrective
             bpu_squash_bb_idx=resp.bpu_predict_bb_idx,
             bpu_squash_tid=0,
+            bpu_squash_pc=0x1000,
             bpu_squash_target=0x3000,
             bpu_squash_taken=True,
         )
@@ -589,6 +580,7 @@ class TestBTBUpdateAtSquash:
             bpu_squash_type=1,
             bpu_squash_bb_idx=resp.bpu_predict_bb_idx,
             bpu_squash_tid=0,
+            bpu_squash_pc=0x1000,
             bpu_squash_target=0x1004,
             bpu_squash_taken=False,
         )
@@ -628,6 +620,7 @@ class TestBTBUpdateAtSquash:
             bpu_squash_type=1,
             bpu_squash_bb_idx=resp.bpu_predict_bb_idx,
             bpu_squash_tid=0,
+            bpu_squash_pc=0x1000,
             bpu_squash_target=0x3000,
             bpu_squash_taken=True,
         )
@@ -700,10 +693,10 @@ class TestDrainComplete:
         bpu.sim_tick()  # commit pending alloc
         assert bpu.drain_complete_req(None) is False
 
-        # Commit the entry using done_seqnum (not bb_idx)
+        # Commit the entry using bb_idx
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_done_seqnum=1,
+            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
@@ -952,7 +945,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit both entries
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_done_seqnum=resp2.bpu_predict_bb_idx,
+            bpu_update_bb_idx=resp2.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
@@ -1002,7 +995,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit the entry
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
+            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
@@ -1045,7 +1038,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         # Commit the entry
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
-            bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
+            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
@@ -1167,11 +1160,10 @@ class TestBPU2CyclePipeline:
 class TestBPUSquashTo:
     """Spec Section 3.5.2: Bulk squash_to by anchor index.
 
-    The squash_to interface performs an O(1) bulk squash starting from
-    the entry identified by its anchor (hist_ptr) index. BPredUnit
-    looks up the history entry at the anchor to find the sub-predictor
-    checkpoint indices, then calls squash_to on each sub-predictor's
-    checkpoint SRAM.
+    The unified squash_req interface with type=0 performs a bulk
+    squash_to starting from the entry identified by bb_idx.
+    BPredUnit calls squash_to on each sub-predictor's checkpoint
+    SRAM, then does hist_buf.squash_to.
     """
 
     def test_squash_to_removes_entries_from_anchor(self):
@@ -1195,12 +1187,13 @@ class TestBPUSquashTo:
         bpu.sim_tick()  # commit pending allocs
         assert sum(bpu.hist_buf.count) == 2
 
-        # Squash to the first entry's anchor (keeps first, frees second)
-        bpu.squash_to_req(
-            BPUSquashToReq(
-                bpu_squash_to_valid=True,
-                bpu_squash_to_tid=0,
-                bpu_squash_to_bb_idx=resp1.bpu_predict_bb_idx,
+        # Simple squash (type=0): keep the first entry, free the second
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=0,  # simple/bulk squash
+                bpu_squash_bb_idx=resp1.bpu_predict_bb_idx,
+                bpu_squash_tid=0,
             )
         )
         bpu.sim_tick()
@@ -1252,6 +1245,7 @@ class TestBPUPerfCounters:
                 bpu_squash_type=1,
                 bpu_squash_bb_idx=resp.bpu_predict_bb_idx,
                 bpu_squash_tid=0,
+                bpu_squash_pc=0x100,
                 bpu_squash_target=0x200,
                 bpu_squash_taken=True,
             )
@@ -1261,7 +1255,7 @@ class TestBPUPerfCounters:
         bpu.update_req(
             BPUUpdateReq(
                 bpu_update_valid=True,
-                bpu_update_done_seqnum=resp.bpu_predict_bb_idx,
+                bpu_update_bb_idx=resp.bpu_predict_bb_idx,
                 bpu_update_tid=0,
             )
         )

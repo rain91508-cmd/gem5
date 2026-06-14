@@ -145,16 +145,16 @@ class BACCL(Component):
         ftq_entries=P.FTQEntries,
         fetch_target_width=32,
         min_inst_size=4,
-        max_ft_per_cycle=1,
+        max_ft_per_cycle=4,
         max_taken_pred_per_cycle=1,
     ):
         assert fetch_target_width % min_inst_size == 0, (
             f"fetchTargetWidth ({fetch_target_width}) must be a multiple of "
             f"minInstSize ({min_inst_size})"
         )
-        assert max_ft_per_cycle <= 1, (
-            f"max_ft_per_cycle must be <= 1: FTQ insert buffer holds only "
-            f"one entry per tid per cycle; values > 1 silently drop targets"
+        assert max_ft_per_cycle <= 4, (
+            f"max_ft_per_cycle must be <= 4: FTQ insert buffer holds only "
+            f"one entry per tid per cycle; values > 4 silently drop targets"
         )
         s._num_threads = num_threads
         s._ftq_entries = ftq_entries
@@ -283,10 +283,9 @@ class BACCL(Component):
             # Priority 1: Commit squash (BAC Block Spec Section 3.3.1)
             if tick_req.bc_commit_squash[tid]:
                 # Determine squash type
-                corrected_pc = tick_req.bc_commit_pc[tid]
-                oldest_anchor = s.ftq.get_oldest_bpu_anchor(tid)
+                corrected_pc = tick_req.commit_info[tid].pc
 
-                if tick_req.bc_mispredict_inst[tid]:
+                if tick_req.commit_info[tid].mispredictInst is not None:
                     # Corrective squash — branch mispredict (BAC Block Spec Section 2.2 priority 1)
                     s._squash(corrected_pc, tid)
                     s.bpu_squash_req(
@@ -296,8 +295,8 @@ class BACCL(Component):
                             bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
                             bpu_squash_tid=tid,
                             bpu_squash_target=corrected_pc,
-                            bpu_squash_taken=tick_req.bc_branch_taken[tid],
-                            bpu_squash_oldest_anchor=oldest_anchor,
+                            bpu_squash_taken=tick_req.commit_info[tid].branchTaken,
+                            bpu_squash_pc=tick_req.commit_info[tid].pc,
                         )
                     )
                 else:
@@ -307,9 +306,9 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
+                            bpu_squash_bb_idx=s.ftq.get_oldest_bpu_anchor(tid),
                             bpu_squash_tid=tid,
-                            bpu_squash_oldest_anchor=oldest_anchor,
+                            bpu_squash_pc=tick_req.commit_info[tid].pc,
                         )
                     )
                 return s._next_bacStatus[tid] != old_status
@@ -330,12 +329,11 @@ class BACCL(Component):
                 # Does NOT return — falls through to lower priorities
 
             # Priority 3: Decode squash (BAC Block Spec Section 3.3.2)
-            if tick_req.bc_decode_squash and tick_req.bc_decode_tid == tid:
-                corrected_pc = tick_req.bc_decode_next_pc
-                bb_idx = tick_req.bc_decode_bb_idx
-                oldest_anchor = s.ftq.get_oldest_bpu_anchor(tid)
+            if tick_req.dec_bpu_squash and tick_req.dec_bpu_tid == tid:
+                corrected_pc = tick_req.dec_bpu_next_pc
+                bb_idx = tick_req.dec_bpu_bb_idx
 
-                if tick_req.bc_decode_branch_mispredict:
+                if tick_req.dec_bpu_branch_mispredict:
                     # Corrective squash from decode
                     s._squash(corrected_pc, tid)
                     s.bpu_squash_req(
@@ -345,8 +343,8 @@ class BACCL(Component):
                             bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
                             bpu_squash_target=corrected_pc,
-                            bpu_squash_taken=tick_req.bc_decode_branch_taken,
-                            bpu_squash_oldest_anchor=oldest_anchor,
+                            bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_pc=tick_req.dec_bpu_next_pc,
                         )
                     )
                 else:
@@ -356,9 +354,9 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            bpu_squash_bb_idx=bb_idx,
+                            bpu_squash_bb_idx=s.ftq.get_oldest_bpu_anchor(tid),
                             bpu_squash_tid=tid,
-                            bpu_squash_oldest_anchor=oldest_anchor,
+                            bpu_squash_pc=tick_req.dec_bpu_next_pc,
                         )
                     )
                 return s._next_bacStatus[tid] != old_status
@@ -370,14 +368,13 @@ class BACCL(Component):
 
             # Priority 5: Drain stall (BAC Block Spec Section 2.9)
             if tick_req.bc_drain_stall[tid]:
-                oldest_anchor = s.ftq.get_oldest_bpu_anchor(tid)
                 s.bpu_squash_req(
                     BPUSquashReq(
                         bpu_squash_valid=True,
                         bpu_squash_type=SquashType.Simple,
-                        bpu_squash_bb_idx=0,
+                        bpu_squash_bb_idx=s.ftq.get_oldest_bpu_anchor(tid),
                         bpu_squash_tid=tid,
-                        bpu_squash_oldest_anchor=oldest_anchor,
+                        bpu_squash_pc=0,
                     )
                 )
                 s.ftq_squash(tid)
@@ -504,7 +501,6 @@ class BACCL(Component):
                         bpu_predict_req_valid=True,
                         bpu_predict_pc=end_pc,
                         bpu_predict_tid=tid,
-                        bpu_predict_req_branch_type=btb_resp.btb_access_type,
                     )
                     pred_resp = s.bpu_predict_req(pred_req)
 
@@ -523,23 +519,35 @@ class BACCL(Component):
                         # BPU not ready or no response — use fallthrough
                         next_pc = end_pc + s._min_inst_size
 
-                # Create FTQ entry
-                ftq_req = FTQInsertReq(
-                    ftq_bb_idx=bb_idx,
-                    ftq_tid=tid,
-                    ftq_start_pc=start_addr,
-                    ftq_end_pc=end_pc,
-                    # BAC Block Spec Section 2.3: ftq_pred_target = next_pc (target if
-                    # taken, fallthrough if not-taken). Always carries the
-                    # branch target regardless of taken/not-taken (BAC Block Spec Section 3.7).
-                    ftq_pred_target=next_pc if branch_found else 0,
-                    ftq_is_branch=branch_found,
-                    ftq_branch_taken=predict_taken,
-                )
-
-                # Insert into FTQ (buffered — always returns True;
-                # actual validation happens in @update_ff)
-                s.ftq_insert(ftq_req)
+                    # Create FTQ entry for branch hit
+                    ftq_req = FTQInsertReq(
+                        ftq_bb_idx=bb_idx,
+                        ftq_tid=tid,
+                        ftq_start_pc=start_addr,
+                        ftq_end_pc=end_pc,
+                        # BAC Block Spec Section 2.3: ftq_pred_target = next_pc (target if
+                        # taken, fallthrough if not-taken). Always carries the
+                        # branch target regardless of taken/not-taken (BAC Block Spec Section 3.7).
+                        ftq_pred_target=next_pc,
+                        ftq_is_branch=True,
+                        ftq_branch_taken=predict_taken,
+                    )
+                    s.ftq_insert(ftq_req)
+                else:
+                    # BTB miss — insert non-branch FTQ entry
+                    # (BAC Block Spec Section 2.3: no branch found in scan range)
+                    max_ft_size = s._fetch_target_width
+                    ftq_req = FTQInsertReq(
+                        ftq_bb_idx=0,
+                        ftq_tid=tid,
+                        ftq_start_pc=start_addr,
+                        ftq_end_pc=start_addr + max_ft_size,
+                        ftq_pred_target=0,
+                        ftq_is_branch=False,
+                        ftq_branch_taken=False,
+                    )
+                    s.ftq_insert(ftq_req)
+                    next_pc = start_addr + max_ft_size
 
                 num_ft += 1
 
@@ -581,7 +589,7 @@ class BACCL(Component):
             squash from being processed while BAC is already in the one-cycle
             Squashing transient (handles stale-target window of time buffer).
             Fetch asserts bac_resteer_req_valid with the new PC.
-            BAC processes: bpu_squash(oldest_anchor) + squash.
+            BAC processes: bpu_squash(bb_idx=ftq_anchor) + squash.
             bac_resteer_ack is a single-cycle registered pulse (set here, cleared by up_bac).
             """
             if not req.bac_resteer_req_valid:
@@ -595,15 +603,14 @@ class BACCL(Component):
                 return BACToFetchResteerResp()
             new_pc = req.bac_resteer_req_pc
 
-            # Step 1: bpu_squash with oldest_anchor (merged history + simple squash)
-            oldest_anchor = s.ftq.get_oldest_bpu_anchor(tid)
+            # Step 1: bpu_squash with bb_idx=ftq_anchor (merged history + simple squash)
             s.bpu_squash_req(
                 BPUSquashReq(
                     bpu_squash_valid=True,
                     bpu_squash_type=SquashType.Simple,
-                    bpu_squash_bb_idx=0,
+                    bpu_squash_bb_idx=s.ftq.get_oldest_bpu_anchor(tid),
                     bpu_squash_tid=tid,
-                    bpu_squash_oldest_anchor=oldest_anchor,
+                    bpu_squash_pc=req.bac_resteer_req_pc,
                 )
             )
 

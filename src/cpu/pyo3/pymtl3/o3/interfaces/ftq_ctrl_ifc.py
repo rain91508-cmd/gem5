@@ -19,7 +19,6 @@ from typing import (
 from ..params import O3Params as P
 from .types import (
     _u8,
-    _u16,
     _u64,
 )
 
@@ -33,9 +32,9 @@ class FTQInsertReq:
     Note: actually_taken is stored in BPU metadata, not in FTQ entry (Section 7.1).
     Note: bpu_history_valid is implicit at insertion (always True per spec Section 2.1).
     Note: branch_type is omitted per spec Section 9.3 (not in spec's FTQ entry structure).
+    Note: ft_seqnum removed per spec — not stored in FTQ entry (bypass path eliminated).
     """
 
-    ftq_seqnum: int = 0  # Fetch target sequence number, FTSeqNumWidth=16
     ftq_tid: int = 0  # Thread ID, MaxThreadBits (4 bits max)
     ftq_start_pc: int = 0  # Start PC of the basic block, AddrWidth=64
     ftq_end_pc: int = 0  # End PC of the basic block, AddrWidth=64
@@ -50,7 +49,6 @@ class FTQInsertReq:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "ftq_seqnum": _u16(self.ftq_seqnum),
             "ftq_tid": self.ftq_tid,
             "ftq_start_pc": _u64(self.ftq_start_pc),
             "ftq_end_pc": _u64(self.ftq_end_pc),
@@ -63,7 +61,6 @@ class FTQInsertReq:
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "FTQInsertReq":
         return cls(
-            ftq_seqnum=d.get("ftq_seqnum", 0),
             ftq_tid=d.get("ftq_tid", 0),
             ftq_start_pc=d.get("ftq_start_pc", 0),
             ftq_end_pc=d.get("ftq_end_pc", 0),

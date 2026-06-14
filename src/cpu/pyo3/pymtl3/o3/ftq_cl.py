@@ -9,15 +9,15 @@ Design decisions: Grilling session (see ADR).
 State Invariants:
   - _sm manages per-thread linked lists in a shared SRAM
   - _sm.valid[idx] == True  <=>  entry is allocated to some thread
-  - _ftq_status[tid] in {INVALID, VALID, LOCKED}
+  - _ftq_status[tid] in {INVALID, VALID}
   - _head_valid[tid] == True   <=>  _head_reg[tid] holds valid data
   - _sram_read_pending[tid]    <=>  1-cycle bubble after popHead
   - All state mutations occur only in @update_ff (via pending buffers)
 
 Interface Contract:
-  - CalleeIfcCL (read): read_head, is_full, is_ready, is_locked,
+  - CalleeIfcCL (read): read_head, is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty
-  - CalleeIfcCL (write): insert, pop_head, squash, invalidate, lock,
+  - CalleeIfcCL (write): insert, pop_head, squash, invalidate,
     reset_state
   - CallerIfcCL (output): ftq_to_fetch, ftq_full (placeholders, required by
     spec Sections 3.2 and 3.6, pending Fetch/BAC component implementation)
@@ -35,13 +35,10 @@ from pymtl3 import *
 
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
-    FTQStatusResp,
 )
 from .interfaces.ftq_fetch_ifc import (
     FtqHeadEntry,
-    FtqToFetchReq,
 )
-from .interfaces.ftq_iter_ifc import IterEntryResp
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
     PopHeadResp,
@@ -205,22 +202,20 @@ class FTQCL(Component):
     """Fetch Target Queue — buffers fetch targets from BAC for the Fetch stage.
 
     Per-thread StorageManager linked-lists in shared SRAM.
-    Per-thread status tracking (VALID, INVALID, LOCKED).
+    Per-thread status tracking (VALID, INVALID).
 
     Spec reference: Sections 2-3, 9.
     """
 
     # FTQ status enum per thread (Section 5.3)
-    # HW encoding: Invalid=0, Valid=1, Locked=2
+    # HW encoding: Invalid=0, Valid=1 (1-bit FSM)
     INVALID = 0  # Prevents Fetch consumption; entries not cleared
     VALID = 1  # Normal operation
-    LOCKED = 2  # Complex instruction; BAC halted
 
     def construct(
         s,
         ftq_entries=P.FTQEntries,
         max_threads=P.MaxThreads,
-        ft_seqnum_width=48,
     ):
         # Power-of-2 check: modulo indexing requires power-of-2 for
         # efficient RTL conversion (Section 9.6)
@@ -230,7 +225,6 @@ class FTQCL(Component):
 
         s._ftq_entries = ftq_entries
         s._max_threads = max_threads
-        s._ft_seqnum_width = ft_seqnum_width
 
         # --- StorageManager (Section 9.6) ---
         s._sm = StorageManager(ftq_entries, max_threads)
@@ -247,11 +241,6 @@ class FTQCL(Component):
             False
         ] * max_threads  # SRAM read bubble after popHead
 
-        # --- Per-thread seqnum forwarding register (Section 9.2) ---
-        # ft_seqnum is bypassed: not stored in SRAM, forwarded from bac_to_ftq
-        # to ftq_to_fetch. Stored in a per-thread register for head_reg.
-        s._head_seqnum = [0] * max_threads
-
         # --- Pending state-update signals (processed in @update_ff) ---
         # All state mutations go through these pending variables,
         # then processed in _process_update_ff(). This ensures no state
@@ -259,7 +248,6 @@ class FTQCL(Component):
         s._pending_insert = None  # FTQInsertReq or None
         s._pending_pop_tid = None  # int or None: tid of pending pop request
         s._pending_squash = [False] * max_threads
-        s._pending_lock = [False] * max_threads
         s._pending_invalidate = [False] * max_threads
         s._pending_reset_state = [False] * max_threads
 
@@ -267,14 +255,11 @@ class FTQCL(Component):
         # Internal helpers
         # ------------------------------------------------------------------
 
-        def _entry_to_head_entry(entry, seqnum=0):
+        def _entry_to_head_entry(entry):
             """Convert an FTQEntry to an FTQHeadEntry for the head register.
 
-            Spec reference: Section 2.1, Section 9.2 (seqnum bypass).
-            seqnum is forwarded from the pending insert, not from SRAM.
+            Spec reference: Section 2.1.
             bb_idx is wired to ft_bb_idx (Section 9.2).
-            Note: FTQHeadEntry does not have ft_seqnum; seqnum is stored
-            separately in _head_seqnum[tid].
             """
             return FTQHeadEntry(
                 ft_bb_idx=entry.bb_idx,
@@ -288,13 +273,11 @@ class FTQCL(Component):
 
         s._entry_to_head_entry = _entry_to_head_entry
 
-        def _entry_to_ftq_head_entry(entry, seqnum=0):
+        def _entry_to_ftq_head_entry(entry):
             """Convert an FTQEntry to a FtqHeadEntry for ftq_to_fetch interface.
 
-            Spec reference: Section 2.1, Section 9.2 (seqnum bypass).
+            Spec reference: Section 2.1.
             bb_idx is wired to ft_bb_idx (Section 9.2).
-            Note: FtqHeadEntry does not have ft_seqnum; seqnum is stored
-            separately in _head_seqnum[tid].
             """
             return FtqHeadEntry(
                 ft_bb_idx=entry.bb_idx,
@@ -375,15 +358,6 @@ class FTQCL(Component):
 
         s.is_ready = CalleeIfcCL(method=is_ready_method)
 
-        def is_locked_method(tid):
-            """Check if FTQ is locked.
-
-            Spec reference: Section 2.8.
-            """
-            return s._ftq_status[tid] == FTQCL.LOCKED
-
-        s.is_locked = CalleeIfcCL(method=is_locked_method)
-
         def is_head_ready_method(tid):
             """Check if head entry is ready for consumption.
 
@@ -446,6 +420,7 @@ class FTQCL(Component):
 
             Spec reference: Section 2.3.2.
             Returns PopHeadResp indicating success/failure.
+            fail_reason is 1-bit: 0=bpu_history_valid (only failure case).
             """
             tid = req.tid
             s._pending_pop_tid = tid
@@ -455,10 +430,6 @@ class FTQCL(Component):
             head_entry = s._sm.peek_front(tid)
             if head_entry is None:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
-            # Failure Case 2: LOCKED -> set INVALID, entry IS removed
-            # Spec reference: Section 2.3.2 - Case 2 takes priority over Case 1
-            if s._ftq_status[tid] == FTQCL.LOCKED:
-                return PopHeadResp(valid=True, success=False, fail_reason=1)
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
             if head_entry.bpu_history_valid:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
@@ -497,18 +468,6 @@ class FTQCL(Component):
             method=invalidate_method, rdy=invalidate_rdy
         )
 
-        def lock_method(tid):
-            """Buffer a lock request for @update_ff processing.
-
-            Spec reference: Section 2.6.1.
-            """
-            s._pending_lock[tid] = True
-
-        def lock_rdy():
-            return True
-
-        s.lock = CalleeIfcCL(method=lock_method, rdy=lock_rdy)
-
         def reset_state_method(tid):
             """Buffer a reset_state request for @update_ff processing.
 
@@ -531,7 +490,8 @@ class FTQCL(Component):
         def clear_head_history(tid):
             """Clear bb_idx and bpu_history_valid on the head entry for tid.
 
-            Spec reference: Section 2.11 - clear_head_history clears bb_idx
+            Called by Fetch before popHead() on a correctly-predicted fetch target.
+            Spec reference: Section 4.6 - clear_head_history clears bb_idx
             and bpu_history_valid on the head entry.
             """
             if s._sm.count[tid] > 0:
@@ -580,9 +540,7 @@ class FTQCL(Component):
                     s._head_reg[tid] = None
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
-                    s._head_seqnum[tid] = 0
                     s._pending_squash[tid] = False
-                    s._pending_lock[tid] = False
                     s._pending_invalidate[tid] = False
                     s._pending_reset_state[tid] = False
                 s._pending_insert = None
@@ -598,9 +556,9 @@ class FTQCL(Component):
             """Process pending state updates with arbitration priority.
 
             Phase order: SRAM bubble → control signals → pop → insert.
-            Control signal arbitration: reset_state > squash > lock > invalidate.
-            When squash/lock/invalidate is pending for a tid, insert is skipped
-            for that tid (priority: squash > lock > invalidate > popHead > insert).
+            Control signal arbitration: reset_state > squash > invalidate.
+            When squash/invalidate is pending for a tid, insert is skipped
+            for that tid (priority: squash > invalidate > popHead > insert).
 
             Spec reference: Section 2.10 - control signal arbitration priority.
             """
@@ -617,7 +575,7 @@ class FTQCL(Component):
                         s._head_valid[tid] = False
 
             # --- Phase 2: Apply pending control signals ---
-            # Arbitration priority: reset_state > squash > lock > invalidate
+            # Arbitration priority: reset_state > squash > invalidate
             # Track which tids had control signals so insert can be skipped
             _control_signal_tids = set()
             for tid in range(s._max_threads):
@@ -626,7 +584,6 @@ class FTQCL(Component):
                     s._pending_reset_state[tid] = False
                     # reset_state supersedes all other pending signals
                     s._pending_squash[tid] = False
-                    s._pending_lock[tid] = False
                     s._pending_invalidate[tid] = False
                     # Clear all entries for tid, set VALID
                     s._sm.clear(tid)
@@ -638,7 +595,6 @@ class FTQCL(Component):
                 elif s._pending_squash[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_squash[tid] = False
-                    s._pending_lock[tid] = False
                     s._pending_invalidate[tid] = False
                     # Clear all entries for tid, set VALID
                     s._sm.clear(tid)
@@ -646,10 +602,6 @@ class FTQCL(Component):
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
-                elif s._pending_lock[tid]:
-                    _control_signal_tids.add(tid)
-                    s._pending_lock[tid] = False
-                    s._ftq_status[tid] = FTQCL.LOCKED
                 elif s._pending_invalidate[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_invalidate[tid] = False
@@ -664,20 +616,10 @@ class FTQCL(Component):
                 s._pending_pop_tid = None
                 head_entry = s._sm.peek_front(tid)
                 if head_entry is not None:
-                    # Failure Case 2: LOCKED
-                    # -> set INVALID, entry IS removed
-                    # Spec reference: Section 2.3.2 Failure Case 2.
-                    # Case 2 takes priority over Case 1 (LOCKED check first)
-                    if s._ftq_status[tid] == FTQCL.LOCKED:
-                        s._sm.pop_front(tid)
-                        s._ftq_status[tid] = FTQCL.INVALID
-                        s._head_valid[tid] = False
-                        # No _sram_read_pending (Section 2.3.2 Case 2:
-                        # FTQ transitions to INVALID, no further head read needed)
                     # Failure Case 1: bpu_history_valid=1
                     # -> set INVALID, entry NOT removed
                     # Spec reference: Section 2.3.2 Failure Case 1.
-                    elif head_entry.bpu_history_valid:
+                    if head_entry.bpu_history_valid:
                         s._ftq_status[tid] = FTQCL.INVALID
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = False
@@ -689,7 +631,7 @@ class FTQCL(Component):
 
             # --- Phase 4: Process pending insert ---
             # Insert is skipped for tids that had control signals
-            # (priority: squash > lock > invalidate > popHead > insert)
+            # (priority: squash > invalidate > popHead > insert)
             if s._pending_insert is not None:
                 req = s._pending_insert
                 s._pending_insert = None
@@ -720,9 +662,8 @@ class FTQCL(Component):
                                 and not s._head_valid[tid]
                             ):
                                 s._head_reg[tid] = _entry_to_head_entry(
-                                    entry, seqnum=req.ftq_seqnum
+                                    entry
                                 )
-                                s._head_seqnum[tid] = req.ftq_seqnum
                                 s._head_valid[tid] = True
 
         s._process_update_ff = _process_update_ff

@@ -1,7 +1,7 @@
 """Comprehensive tests for FTQCL component.
 
-Tests cover all 16 groups: construction/reset, insert, readHead, popHead,
-squash, invalidate, lock, resetState, status queries,
+Tests cover all 15 groups: construction/reset, insert, readHead, popHead,
+squash, invalidate, resetState, status queries,
 control signal arbitration, head register / SRAM read bubble,
 SMT multi-thread, recovery timing, FTQ entry computed properties,
 concurrent operations, and edge cases.
@@ -39,12 +39,11 @@ class TestConstructionAndReset:
         assert ftq._max_threads == 2
 
     def test_initial_state(self):
-        """After construction: empty, not full, ready, not locked."""
+        """After construction: empty, not full, ready."""
         ftq = make_ftq()
         assert ftq.size(0) == 0
         assert ftq.is_full(0) is False
         assert ftq.is_ready(0) is True
-        assert ftq.is_locked(0) is False
         assert ftq.is_head_ready(0) is False
         assert ftq.size(0) == 0
         assert ftq.num_free_entries(0) == 8
@@ -64,29 +63,25 @@ class TestConstructionAndReset:
         assert ftq.size(0) == 0
 
     def test_reset_initial_signals(self):
-        """After reset_state: valid, not locked, head not valid."""
+        """After reset_state: valid, head not valid."""
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        ftq.lock(0)
         ftq.sim_tick()
 
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.is_locked(0) is False
         assert ftq.is_ready(0) is True
         assert ftq._head_valid[0] is False
 
     def test_status_enum_values(self):
         """Status enum values match spec Section 5.3 HW recommendation.
 
-        Spec reference: Section 5.3 - Invalid=0, Valid=1, Locked=2.
-        The C++ Full=2 is omitted (dead code), Locked remapped from 3 to 2.
+        Spec reference: Section 5.3 - Invalid=0, Valid=1.
+        FSM is 2-state (1-bit): LOCKED removed.
         """
         assert FTQCL.INVALID == 0
         assert FTQCL.VALID == 1
-        assert FTQCL.LOCKED == 2
 
 
 # =====================================================================
@@ -196,24 +191,6 @@ class TestInsertOperations:
         ftq.sim_tick()
         assert ftq.is_full(0) is True
 
-    def test_insert_locked_accepted(self):
-        """Insert when FTQ is LOCKED is accepted (LOCKED != INVALID).
-
-        Spec reference: Section 2.6.1 - BAC prevents insertion via FTQLocked
-        state, but the FTQ itself does not reject inserts in LOCKED state.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-
-        # Insert should be accepted (LOCKED is not INVALID)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
-        ftq.sim_tick()
-        assert ftq.size(0) == 2
-
     def test_insert_bpu_history_valid_default(self):
         """bpu_history_valid is implicit True at insertion (Section 2.1).
 
@@ -295,18 +272,6 @@ class TestReadHeadOperations:
         assert resp.head_valid is False
         assert resp.head_ready is False
 
-    def test_read_head_locked(self):
-        """read_head when LOCKED returns head_valid=True (LOCKED != INVALID)."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        resp = ftq.read_head(0)
-        assert resp.head_valid is True
-        assert resp.head_entry is not None
-
     def test_read_head_correct_thread(self):
         """read_head returns the correct thread's head entry."""
         ftq = make_ftq(max_threads=2)
@@ -366,7 +331,7 @@ class TestPopHeadOperations:
     """Group 4: FTQ pop_head operations."""
 
     def test_pop_head_success(self):
-        """pop_head succeeds when head entry is valid and not locked."""
+        """pop_head succeeds when head entry is valid and bpu_history_valid is cleared."""
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
@@ -412,53 +377,6 @@ class TestPopHeadOperations:
         assert ftq._head_valid[0] is False
         # sram_read_pending should be cleared (Gap 1b fix)
         assert ftq._sram_read_pending[0] is False
-
-    def test_pop_head_failure_case2(self):
-        """pop_head fails with reason 1 when FTQ is LOCKED.
-
-        Spec reference: Section 2.3.2 Failure Case 2.
-        Entry IS removed, FTQ transitions to INVALID.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        pop_req = make_pop_head_req(tid=0)
-        resp = ftq.pop_head(pop_req)
-        assert resp.valid is True
-        assert resp.success is False
-        assert resp.fail_reason == 1
-
-        ftq.sim_tick()
-        # Entry IS removed (Case 2)
-        assert ftq.size(0) == 0
-        # Status should be INVALID
-        assert ftq._ftq_status[0] == FTQCL.INVALID
-
-    def test_pop_head_fail_reason(self):
-        """Verify fail_reason encoding: 0=bpu_history_valid, 1=Locked."""
-        ftq = make_ftq()
-        # Case 1: bpu_history_valid (implicit True at insertion)
-        ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_tid=0),
-        )
-        ftq.sim_tick()
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.fail_reason == 0
-        ftq.sim_tick()
-
-        # Reset and test Case 2: Locked
-        ftq.reset_state(0)
-        ftq.sim_tick()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.fail_reason == 1
 
     def test_pop_head_advances_head(self):
         """pop_head removes the head and next read_head returns the next entry."""
@@ -661,20 +579,6 @@ class TestSquashOperations:
         assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
-    def test_squash_from_locked(self):
-        """Squash from LOCKED state sets VALID and clears entries."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-
-        ftq.squash(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.size(0) == 0
-
     def test_squash_preserves_other_thread(self):
         """Squashing one thread preserves entries of another thread."""
         ftq = make_ftq(max_threads=2)
@@ -836,80 +740,6 @@ class TestInvalidateOperations:
 
 
 # =====================================================================
-# Group 7: Lock Operations
-# =====================================================================
-
-
-class TestLockOperations:
-    """Group 7: FTQ lock operations."""
-
-    def test_lock_sets_locked(self):
-        """Lock sets FTQ status to LOCKED."""
-        ftq = make_ftq()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-        assert ftq.is_locked(0) is True
-
-    def test_lock_head_accessible(self):
-        """Head entry is still accessible when LOCKED."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        resp = ftq.read_head(0)
-        assert resp.head_valid is True
-        assert resp.head_entry is not None
-        assert resp.head_entry.start_pc == 0x1000
-
-    def test_lock_is_ready(self):
-        """LOCKED status means is_ready returns True (LOCKED != INVALID)."""
-        ftq = make_ftq()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq.is_ready(0) is True
-
-    def test_lock_pop_head_failure(self):
-        """pop_head when LOCKED fails with fail_reason=1."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.success is False
-        assert resp.fail_reason == 1
-
-    def test_lock_resolves_via_pop_head_squash(self):
-        """Lock resolves through popHead failure → squash path.
-
-        Spec reference: Section 2.6.2 - The lock resolves through
-        the popHead() failure path.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-
-        # popHead on locked FTQ fails, sets INVALID
-        ftq.pop_head(make_pop_head_req(tid=0))
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.INVALID
-
-        # Squash restores VALID
-        ftq.squash(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.size(0) == 0
-
-
-# =====================================================================
 # Group 8: ResetState Operations
 # =====================================================================
 
@@ -941,19 +771,6 @@ class TestResetStateOperations:
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.is_ready(0) is True
-
-    def test_reset_state_clears_lock(self):
-        """reset_state clears LOCKED status, sets VALID."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        ftq.reset_state(0)
-        ftq.sim_tick()
-        assert ftq.is_locked(0) is False
-        assert ftq._ftq_status[0] == FTQCL.VALID
 
     def test_reset_state_preserves_other_thread(self):
         """reset_state for one thread preserves other thread's entries."""
@@ -1005,21 +822,6 @@ class TestStatusQueries:
         ftq.reset_state(0)
         ftq.sim_tick()
         assert ftq.is_ready(0) is True
-
-    def test_is_locked(self):
-        """is_locked returns True when status == LOCKED."""
-        ftq = make_ftq()
-        assert ftq.is_locked(0) is False
-
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq.is_locked(0) is True
-
-        # unlock removed (lock resolves through popHead failure path),
-        # so we use reset_state
-        ftq.reset_state(0)
-        ftq.sim_tick()
-        assert ftq.is_locked(0) is False
 
     def test_is_head_ready(self):
         """is_head_ready is True when status != INVALID and count > 0."""
@@ -1103,7 +905,7 @@ class TestStatusQueries:
 
 
 class TestControlSignalArbitration:
-    """Group 11: Control signal arbitration priority: squash > lock > invalidate."""
+    """Group 11: Control signal arbitration priority: squash > invalidate."""
 
     def test_squash_overrides_invalidate(self):
         """Squash takes priority over invalidate."""
@@ -1119,36 +921,6 @@ class TestControlSignalArbitration:
         assert ftq._ftq_status[0] == FTQCL.VALID
         assert ftq.size(0) == 0
 
-    def test_squash_overrides_lock(self):
-        """Squash takes priority over lock."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.lock(0)
-        ftq.squash(0)
-        ftq.sim_tick()
-
-        # Squash wins: status is VALID, not LOCKED
-        assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.is_locked(0) is False
-        assert ftq.size(0) == 0
-
-    def test_lock_overrides_invalidate(self):
-        """Lock takes priority over invalidate."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.lock(0)
-        ftq.sim_tick()
-
-        # Lock wins: status is LOCKED
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-        # Entries preserved
-        assert ftq.size(0) == 1
-
     def test_squash_from_any_state(self):
         """Squash transitions to VALID from any state."""
         ftq = make_ftq()
@@ -1157,15 +929,6 @@ class TestControlSignalArbitration:
 
         # From INVALID
         ftq.invalidate(0)
-        ftq.sim_tick()
-        ftq.squash(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.VALID
-
-        # From LOCKED
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        ftq.lock(0)
         ftq.sim_tick()
         ftq.squash(0)
         ftq.sim_tick()
@@ -1468,22 +1231,8 @@ class TestRecoveryTiming:
         ftq.sim_tick()
         assert ftq.size(0) == 1
 
-    def test_lock_squash_recovery(self):
-        """Lock followed by squash recovers to VALID."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        ftq.lock(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.LOCKED
-
-        ftq.squash(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.size(0) == 0
-
     def test_pop_head_failure_triggers_invalidate(self):
-        """pop_head failure (Case 1 or 2) sets INVALID, then recovery."""
+        """pop_head failure (bpu_history_valid) sets INVALID, then recovery."""
         ftq = make_ftq()
         ftq.insert(
             0,

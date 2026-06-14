@@ -40,14 +40,14 @@ class PopHeadResp:
     valid: bool = False  # Pop operation completed this cycle
     success: bool = False  # Pop succeeded (true) or failed (false)
     fail_reason: int = (
-        0  # 0=bpu_history_valid(Case1), 1=LOCKED(Case2), 2-3=reserved (2 bits)
+        0  # 0=bpu_history_valid(Case1), 1=reserved (1 bit)
     )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "valid": bool(self.valid),
             "success": bool(self.success),
-            "fail_reason": self.fail_reason & 0x3,
+            "fail_reason": self.fail_reason & 0x1,
         }
 
     @classmethod
