@@ -34,11 +34,17 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 
 ### 1.3 Fetch → Decode: `fetch_to_decode` (Registered, 1-cycle)
 
+Carries pre-decoded instructions from Fetch to Decode via round-robin drain. Also exposes per-thread fetchQueue status for backpressure and wakeup.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
 | `fd_insts[MaxWidth]` | DynInstWidth | Dynamic instruction data (see Section 1.4) |
 | `fd_size` | log2(MaxWidth+1) | Number of valid instructions (optional — derivable from `fd_valid[]` popcount) |
+| `fd_tid` | ThreadIdWidth | Thread ID of drained instructions (all instructions in one cycle are from the same thread) |
+| `fq_count[MaxThreads]` | log2(fetchQueueSize+1) × MaxThreads | Per-thread fetchQueue occupancy (for Decode backpressure / wakeup) |
+| `fq_not_empty[MaxThreads]` | MaxThreads | Per-thread fetchQueue has at least 1 entry (for Decode wakeup) |
+| `fq_not_full[MaxThreads]` | MaxThreads | Per-thread fetchQueue has room (for Fetch stall control) |
 
 ### 1.4 Fetch → Decode: `fd_insts` DynInst Fields
 
@@ -62,10 +68,10 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 | `fd_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices | (D) |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP | (D) |
 | `fd_inst_is_branch` | 1 | Instruction is a branch | (D) |
-| `fd_inst_is_call` | 1 | Call instruction | (D) |
-| `fd_inst_is_return` | 1 | Return instruction | (D) |
-| `fd_inst_is_uncond` | 1 | Unconditional branch | (D) |
-| `fd_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | (D) |
+| `fd_inst_is_call` | 1 | Call instruction | Fetch |
+| `fd_inst_is_return` | 1 | Return instruction | Fetch |
+| `fd_inst_is_uncond` | 1 | Unconditional branch | Fetch |
+| `fd_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | Fetch |
 
 ### 1.5 Fetch ↔ I-Cache
 
@@ -90,14 +96,12 @@ Fetch issues requests with virtual PC addresses. The I-cache handles ITLB transl
 | `icache_resp_data` | CacheLineWidth | Cache line data |
 | `icache_resp_txn_id` | TxnIdWidth | Transaction ID (matches request) |
 | `icache_resp_fault` | FaultWidth | Translation fault (0 = no fault) |
-| `icache_resp_retry` | 1 | Cache NACK — retry later |
 
 Valid/Ready handshake:
 
 | `icache_req_valid` | `icache_req_ready` | Action |
 |:---:|:---:|--------|
 | 1 | 1 | Request accepted |
-| 1 | 0 | NACK → `cacheBlocked[tid]=1`, `IcacheWaitRetry` |
 | 0 | X | No request |
 
 | `icache_resp_valid` | `icache_resp_ready` | Action |
@@ -121,38 +125,6 @@ Redirects BAC to a new PC on misprediction or FTQ mismatch. Also invalidates the
 | `bac_resteer_ack` | 1 | BAC acknowledgment |
 
 Fetch tracks `resteering[tid]` flag: set on `bac_resteer_req_valid`, cleared on `bac_resteer_ack`. While set, no new resteer for same thread.
-
-### 1.8 Fetch → BAC: `updatePC` (Combinational, same-cycle)
-
-Reconciles pre-decoded instruction with the BPU prediction already stored in the current FTQ entry. In decoupled mode, BAC made the prediction earlier during `generateFetchTargets()`; `updatePC` reads the prediction result from the FTQ entry and finalizes it (moves BPU history from FTQ into BPU's main tracking structure). BAC returns whether the branch is predicted taken and the target PC. Combinational within the Fetch stage boundary. Only includes signals that Fetch can produce (no pre-decode fields).
-
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `updatepc_req_valid` | 1 | Fetch → BAC | Request valid |
-| `updatepc_inst_pc` | AddrWidth | Fetch → BAC | Current instruction PC |
-| `updatepc_fetch_pc` | PCStateWidth | Fetch → BAC | Fetch stage PC |
-| `updatepc_tid` | ThreadIdWidth | Fetch → BAC | Thread ID |
-| `updatepc_inst_bb_idx` | BasicBlockIdxWidth | Fetch → BAC | `bb_idx` from current FTQ head entry |
-| `updatepc_ft_ptr` | FTQPtrWidth | Fetch → BAC | FTQ pointer (0 = no active FT) |
-| `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction byte size |
-| `updatepc_pred_taken` | 1 | BAC → Fetch | Branch predicted taken |
-| `updatepc_next_pc` | PCStateWidth | BAC → Fetch | Predicted next PC (valid when `updatepc_pred_taken`) |
-
-### 1.9 Fetch → BAC: `updatePreDecode` (Combinational, same-cycle)
-
-Reconciles pre-decoded instruction type with BPU prediction. BAC may clear the FTQ entry's `bb_idx`, request a squash + new prediction, or allocate a new `bb_idx` for a BTB-miss branch. Called after `updatePC` within F5 stage.
-
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `upd_predec_bb_idx` | BasicBlockIdxWidth | Fetch → BAC | `bb_idx` from current FTQ head entry |
-| `upd_predec_branch_type` | BranchTypeWidth | Fetch → BAC | Pre-decoded branch type |
-| `upd_predec_is_branch` | 1 | Fetch → BAC | Pre-decoded instruction is a branch |
-| `upd_predec_pc` | AddrWidth | Fetch → BAC | PC of the pre-decoded instruction |
-| `upd_predec_ftq_cleared` | 1 | BAC → Fetch | FTQ entry's `bb_idx` cleared (Cases 1, 4) |
-| `upd_predec_squash_required` | 1 | BAC → Fetch | `squashBpuHistories()` + FTQ lock required (Cases 2, 3) |
-| `upd_predec_new_bb_idx` | BasicBlockIdxWidth | BAC → Fetch | New `bb_idx` allocated by `predict()` (Cases 2–4) |
-| `upd_predec_pred_taken` | 1 | BAC → Fetch | New prediction result (Cases 2–4) |
-| `upd_predec_pred_target` | AddrWidth | BAC → Fetch | New predicted target (Cases 2–4) |
 
 ### 1.10 Backward Bus Signals Consumed by Fetch
 
@@ -201,12 +173,13 @@ IEW→Fetch (SMT policy only):
 | `fetchStatus[tid]` | 4-bit enum | FSM state (9 states, see Section 6) |
 | `pc[tid]` | PCStateWidth | Current PC |
 | `fetchOffset[tid]` | AddrWidth | Byte offset from PC to next decoder byte (persistent across cycles) |
-| `fetchBuffer[tid]` | CacheLineWidth bytes | Per-thread instruction byte buffer (full cache line) |
-| `fetchBufferPC[tid]` | AddrWidth | Aligned PC of the buffered cache line |
-| `fetchBufferValid[tid]` | 1 | Whether `fetchBuffer[tid]` contains valid data |
-| `cacheLineValid[tid]` | 1 | Full cache line buffer valid (for full-line buffering) |
-| `cacheLinePC[tid]` | AddrWidth | PC of the cached line (for segment matching) |
-| `cacheBlocked[tid]` | 1 | Per-thread I-cache NACK flag (retry needed) |
+| `fetchBuf[tid][2]` | CacheLineWidth bytes × 2 | Double-buffered instruction byte buffer: `fetchBuf[0]` = active (being consumed by pre-decode), `fetchBuf[1]` = shadow (being filled by I-cache or next line) |
+| `fetchBufPC[tid][2]` | AddrWidth × 2 | Aligned PC of each buffered cache line |
+| `fetchBufValid[tid][2]` | 2 | Per-buffer valid flags |
+| `fetchBufActive[tid]` | 1 | Which buffer is active (0 or 1). Swaps on line boundary crossing |
+| `fetchBufMerge[tid]` | CacheLineWidth bytes | Merge register for instructions spanning cache line boundary |
+| `fetchBufMergeValid[tid]` | 1 | Merge register contains partial tail bytes from previous line |
+| `fetchBufMergeLen[tid]` | log2(CacheLineWidth+1) | Number of valid bytes in merge register |
 | `macroop[tid]` | MacroopIdWidth | Current macro-op being expanded (0 if none) |
 | `delayedCommit[tid]` | 1 | Prevents interrupt handling during micro-op sequences |
 | `resteering[tid]` | 1 | Outstanding `bac_resteer` awaiting acknowledgment |
@@ -270,14 +243,14 @@ Pre-decoder for instruction size and type extraction. For RISC-V, supports both 
 
 ### 2.6 I-Cache Outstanding Request Mechanism
 
-Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` as the link index (globally unique across all threads) and supports two-phase allocation (request → response), bypass to fetchBuffer, and O(1) squash with background cleanup.
+Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` as the link index (globally unique across all threads) and supports two-phase allocation (request → response), bypass to shadow fetchBuf, and O(1) squash with background cleanup.
 
 **Key properties:**
 - 1 I-cache request per cycle per thread
 - Shared SRAM pool with per-thread linked lists and soft quota
 - `txn_id` is globally unique (across all threads) — I-cache response carries `txn_id` only, no `tid` needed
 - Responses may arrive out-of-order (matched by `txn_id`)
-- Bypass optimization: when response matches thread's head `txn_id`, write directly to fetchBuffer (skip buffer storage)
+- Bypass optimization: when response matches thread's head `txn_id`, write directly to shadow fetchBuf (skip buffer storage)
 - Squash: O(1) — mark all entries Discarded, allocate new head; background FSM frees entries as I-cache responses arrive
 
 **Linked buffer StorageManager:**
@@ -334,14 +307,15 @@ writeResponse(txn_id, resp):
         count[tid]--
         return
 
-    // Bypass optimization: if this is the head entry, write directly to fetchBuffer
+    // Bypass optimization: if this is the head entry, write directly to shadow fetchBuf
     if entry == head[tid]:
+        shadow = !fetchBufActive[tid]    // write to inactive (shadow) buffer
         if resp.fault != 0:
             handleFault(tid, resp.fault)
         else:
-            fetchBuffer[tid] = resp.data
-            fetchBufferPC[tid] = resp.vaddr
-            fetchBufferValid[tid] = 1
+            fetchBuf[tid][shadow] = resp.data
+            fetchBufPC[tid][shadow] = resp.vaddr
+            fetchBufValid[tid][shadow] = 1
             fetchStatus[tid] = IcacheAccessComplete
         // Free the entry (bypass: no need to store in buffer)
         state[entry] = Free
@@ -362,12 +336,13 @@ writeResponse(txn_id, resp):
 popHead(tid):
     // Precondition: state[head[tid]] == DataValid
     entry = head[tid]
+    shadow = !fetchBufActive[tid]    // write to inactive (shadow) buffer
     if data[entry].fault != 0:
         handleFault(tid, data[entry].fault)
     else:
-        fetchBuffer[tid] = data[entry].data
-        fetchBufferPC[tid] = data[entry].vaddr
-        fetchBufferValid[tid] = 1
+        fetchBuf[tid][shadow] = data[entry].data
+        fetchBufPC[tid][shadow] = data[entry].vaddr
+        fetchBufValid[tid][shadow] = 1
         fetchStatus[tid] = IcacheAccessComplete
     // Free entry
     state[entry] = Free
@@ -390,11 +365,16 @@ onSquashOrResteer(tid, new_pc):
     count[tid] = 0
 
     // Issue new I-cache request for squash PC
-    txn_id = allocate(tid, fetchBufferAlignPC(new_pc))
+    txn_id = allocate(tid, cacheLineAlignPC(new_pc))
     icache_req_valid = 1
-    icache_req_vaddr = fetchBufferAlignPC(new_pc)
+    icache_req_vaddr = cacheLineAlignPC(new_pc)
     icache_req_tid = tid
     icache_req_txn_id = txn_id
+
+    // Invalidate double buffer
+    fetchBufValid[tid][0] = 0
+    fetchBufValid[tid][1] = 0
+    fetchBufMergeValid[tid] = 0
 
     // Background FSM: walk saved_chain, mark each entry as Discarded
     // When I-cache response arrives for a Discarded entry: ack + free
@@ -403,10 +383,12 @@ onSquashOrResteer(tid, new_pc):
 ```
 
 **Wait condition:**
-- Pre-decode checks `fetchBufferValid[tid]` (fast path)
-- If invalid, checks if head entry state is `DataValid` → pop
+- Pre-decode checks `fetchBufValid[tid][fetchBufActive[tid]]` (fast path)
+- If active buffer invalid, check shadow buffer: if valid, swap `fetchBufActive[tid]`
+- If both invalid, checks if head entry state is `DataValid` → pop to shadow buffer
 - If head entry state is `Allocated` → stall (waiting for I-cache response)
 - If no entry for current PC's cache line → issue new I-cache request via `allocate()`
+- Thread has "enough data" when: `fetchBufValid[tid][active]` AND remaining bytes in active buffer ≥ `minInstSize` (2 for RVC, 4 for standard)
 
 **Buffer sizing:**
 - Total depth `N` = `maxOutstandingIcacheReqs × numThreads` (shared pool)
@@ -454,41 +436,95 @@ if curFT.hasExceeded(pc[tid].instAddr()):
 
 ### 3.2 I-Cache Access
 
-**Description:** Issue I-cache requests for missing cache lines. Uses virtual PC addresses; ITLB translation is handled by the I-cache. Supports multiple outstanding requests with transaction IDs.
+**Description:** Issue I-cache requests for missing cache lines. Uses virtual PC addresses; ITLB translation is handled by the I-cache. Supports multiple outstanding requests with transaction IDs. Double-buffered: I-cache responses fill the shadow buffer while pre-decode consumes the active buffer.
 
-**Trigger:** `fetchBufferValid[tid] == 0` or `fetchBufferPC[tid] != fetchBufferBlockPC` during fetch loop, and no pending request for this cache line.
+**Trigger:** Active buffer invalid or PC doesn't match, and no pending request for this cache line. Also triggered by `prepareMerge()` when shadow buffer needs the next cache line.
 
-**Input data:** Aligned virtual fetch address (`fetchBufferAlignPC(vaddr)`).
+**Input data:** Aligned virtual fetch address (`cacheLineAlignPC(vaddr)`).
 
-**Output data:** I-cache request with `txn_id`; response stored in `icacheRespBuffer[tid]`.
+**Output data:** I-cache request with `txn_id`; response fills shadow `fetchBuf[tid][shadow]` (see Section 2.6 bypass/pop).
 
 **Pseudo code:**
 ```
 issueIcacheRequest(tid, vaddr):
-    if cacheBlocked[tid]: return
-    aligned_addr = fetchBufferAlignPC(vaddr)
+    aligned_addr = cacheLineAlignPC(vaddr)
 
     // Check if request already pending for this cache line
     if hasPendingRequest(tid, aligned_addr): return
 
-    fetchBufferPC[tid] = aligned_addr
-    fetchBufferValid[tid] = false
-    issueIcacheRequest(tid, aligned_addr)    // Section 2.6
+    // Check if shadow buffer already has this line
+    shadow = !fetchBufActive[tid]
+    if fetchBufValid[tid][shadow] && fetchBufPC[tid][shadow] == aligned_addr: return
+
+    // Issue request via linked buffer (Section 2.6)
+    txn_id = allocate(tid, aligned_addr)
+    icache_req_valid = 1
+    icache_req_vaddr = aligned_addr
+    icache_req_tid = tid
+    icache_req_txn_id = txn_id
 
 processIcacheResponses():
     // Process all arrived responses (see Section 2.6 response flow)
-    // Populates fetchBuffer[tid] when next-in-order response arrives
+    // Bypass/pop fills shadow fetchBuf[tid][shadow]
 ```
 
 ### 3.3 Pre-Decode and Instruction Extraction
 
-**Description:** Extract instructions from fetch buffer, feed bytes to decoder, create DynInst entries, push to fetchQueue.
+**Description:** Extract instructions from double-buffered fetch buffer, handle line boundary merging, feed bytes to decoder, create DynInst entries, push to fetchQueue. If a thread lacks enough raw data, skip it and select another thread.
 
-**Trigger:** `fetchStatus[tid] == Running` and `fetchBufferValid[tid] == 1`.
+**Trigger:** `fetchStatus[tid] == Running` and `fetchBufValid[tid][active] == 1` and enough bytes available.
 
-**Input data:** `fetchBuffer[tid]` bytes at `blkOffset * instSize`.
+**Input data:** `fetchBuf[tid][active]` bytes at `blkOffset`, plus `fetchBufMerge[tid]` for spanning instructions.
 
-**Output data:** DynInst entries pushed to `fetchQueue[tid]`.
+**Output data:** DynInst entries pushed to `fetchQueue`.
+
+**"Enough data" check (per thread):**
+```
+hasEnoughData(tid):
+    active = fetchBufActive[tid]
+    if !fetchBufValid[tid][active]: return False
+    remaining = CacheLineWidth - fetchOffset[tid]
+    // Need at least minInstSize bytes (2 for RVC, 4 for standard)
+    if remaining >= minInstSize: return True
+    // Partial: check if merge register has tail bytes + shadow buffer has head bytes
+    if fetchBufMergeValid[tid]: return True    // merge already prepared
+    shadow = !active
+    if remaining > 0 && fetchBufValid[tid][shadow]:
+        // Can merge tail of active + head of shadow
+        return True
+    return False
+```
+
+**Line boundary merge:**
+```
+prepareMerge(tid):
+    active = fetchBufActive[tid]
+    remaining = CacheLineWidth - fetchOffset[tid]
+    if remaining == 0:
+        // Exactly at line boundary: swap buffers
+        fetchBufActive[tid] = !fetchBufActive[tid]
+        fetchOffset[tid] = 0
+        // Issue prefetch for next line into now-shadow buffer
+        nextLinePC = fetchBufPC[tid][active] + CacheLineWidth
+        if !fetchBufValid[tid][!fetchBufActive[tid]] ||
+           fetchBufPC[tid][!fetchBufActive[tid]] != nextLinePC:
+            allocate(tid, nextLinePC)    // prefetch next line
+        return
+
+    if remaining > 0 && remaining < maxInstSize:
+        // Partial instruction at line boundary: merge with next line
+        shadow = !active
+        if fetchBufValid[tid][shadow] &&
+           fetchBufPC[tid][shadow] == fetchBufPC[tid][active] + CacheLineWidth:
+            // Shadow has the next line: build merged instruction bytes
+            fetchBufMerge[tid] = fetchBuf[tid][active][fetchOffset[tid]:] +
+                                 fetchBuf[tid][shadow][0:maxInstSize-remaining]
+            fetchBufMergeLen[tid] = remaining + min(CacheLineWidth, maxInstSize - remaining)
+            fetchBufMergeValid[tid] = 1
+        else:
+            // Shadow not ready: stall this thread, select another
+            stall_thread(tid)
+```
 
 **Loop termination conditions:**
 
@@ -499,68 +535,140 @@ processIcacheResponses():
 | `predictedBranch` | `branch_stall` |
 | `quiesce` | `quiesce_stall` |
 | `blkOffset >= numInsts` | `buf_exhausted` |
-| `!fetchBufferValid` or block mismatch | `buf_miss` |
+| `!fetchBufValid[active]` or block mismatch | `buf_miss` |
+| Not enough data (partial line, shadow not ready) | `data_stall` |
 | FTQ exhausted (decoupled) | `ftq_stall` |
 | Interrupt pending | `intr_stall` |
 
+**Thread selection (SMT):**
+```
+selectThread():
+    for tid in round_robin(active_threads, rotating_start):
+        if fetchStatus[tid] == Running && hasEnoughData(tid):
+            return tid
+    return INVALID    // no thread has enough data
+```
+
 **Pseudo code (inner extraction loop):**
 ```
+tid = selectThread()
+if tid == INVALID: return    // all threads waiting for I-cache data
+
+active = fetchBufActive[tid]
 while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
       && !predictedBranch && !quiesce:
 
-    fetchAddr = (pc[tid].instAddr() + pcOffset) & pcMask
-    blkOffset = (fetchAddr - fetchBufferPC[tid]) / instSize
+    fetchAddr = pc[tid].instAddr()
+    fetchOffset[tid] = fetchAddr - fetchBufPC[tid][active]
+    remaining = CacheLineWidth - fetchOffset[tid]
 
-    if blkOffset >= numInsts:
-        issuePipelinedIfetch[tid] = 1
-        break
-
-    // Feed bytes to decoder
-    memcpy(decoder.moreBytesPtr, fetchBuffer[tid] + blkOffset * instSize, instSize)
-    if decoder.needMoreBytes:
-        pcOffset += instSize
-        blkOffset += 1
-        continue
+    // Handle line boundary
+    if remaining < maxInstSize:
+        if fetchBufMergeValid[tid]:
+            // Use merged bytes spanning line boundary
+            machInst = fetchBufMerge[tid]
+            instSize = decode_inst_size(machInst)
+        else:
+            prepareMerge(tid)
+            if !fetchBufMergeValid[tid]:
+                break    // shadow not ready, stall this thread
+    else:
+        // Normal: extract from active buffer
+        machInst = fetchBuf[tid][active][fetchOffset[tid] : fetchOffset[tid] + maxInstSize]
+        instSize = decode_inst_size(machInst)
 
     // Decode instruction
     staticInst = decoder.decode_inst(machInst)
 
     // Build DynInst
     inst = buildInst(tid, staticInst, pc[tid], next_pc)
-    fetchQueue[tid].push(inst)
+    fetchQueue.push(inst)
     numInst++
+
+    // Advance PC and offset
+    pc[tid] += instSize
+    fetchOffset[tid] += instSize
+    if fetchBufMergeValid[tid] && fetchOffset[tid] >= CacheLineWidth:
+        // Consumed past merge point: swap buffers
+        fetchBufActive[tid] = !fetchBufActive[tid]
+        fetchOffset[tid] = instSize - remaining    // offset into shadow buffer
+        fetchBufMergeValid[tid] = 0
+        // Prefetch next line into now-shadow buffer
+        nextLinePC = fetchBufPC[tid][active] + CacheLineWidth
+        allocate(tid, nextLinePC)
 
     // PC update
     set(next_pc, pc[tid])
     predictedBranch |= pc[tid].branching()
-    predictedBranch |= bac.updatePC(inst, next_pc, curFT)
-    // updatePreDecode reconciliation (4 cases, see Section 3.4)
+    // Pre-decode reconciliation: compare with FTQ entry prediction
+    if decoder.isBranch:
+        if decoder.isUncond || decoder.isCall || decoder.isReturn:
+            // Unconditional: target is known from pre-decode
+            actual_taken = 1
+            actual_target = computeTarget(staticInst, pc[tid])
+        else:
+            // Conditional: taken/not-taken unknown at fetch; trust prediction
+            actual_taken = curFT.pred_taken
+            actual_target = curFT.pred_target
+        if actual_taken != curFT.pred_taken || (actual_taken && actual_target != curFT.pred_target):
+            // Mismatch: resteer BAC with correct target
+            bacResteer(actual_target, tid)
+            break
+        // Match: continue normally; BAC auto-cleanup on popHead()
     newMacro |= pc[tid].instAddr() != next_pc.instAddr()
     set(pc[tid], next_pc)
 
     if newMacro:
         fetchAddr = pc[tid].instAddr() & pcMask
-        blkOffset = (fetchAddr - fetchBufferPC[tid]) / instSize
+        blkOffset = (fetchAddr - fetchBufPC[tid][fetchBufActive[tid]]) / instSize
         pcOffset = 0
         macroop[tid] = NULL
 ```
 
 ### 3.4 Pre-Decode Reconciliation
 
-**Description:** Verify BPU prediction against pre-decoded instruction. 4 cases with different FTQ/BPU actions.
+**Description:** Verify BPU prediction against pre-decoded instruction. Fetch reads the prediction directly from the FTQ entry and compares with pre-decode results. If they disagree, Fetch calls `bacResteer()` with the correct target. BAC handles all BPU state management (bb_idx, hist_buf, bpu_history_valid) internally — Fetch never manipulates these fields.
 
-**Trigger:** After `updatePC()` in F5 stage (combinational, same-cycle).
+**Trigger:** After instruction extraction in F1 stage (combinational, same-cycle).
 
-**Input data:** `upd_predec_bb_idx`, `upd_predec_branch_type`, `upd_predec_is_branch`, `upd_predec_pc`.
+**Input data:** Pre-decoded instruction type from decoder (`is_branch`, `is_call`, `is_return`, `is_uncond`, `branch_type`); FTQ entry prediction (`pred_taken`, `pred_target`).
 
-**Output data:** `upd_predec_ftq_cleared`, `upd_predec_squash_required`, `upd_predec_new_bb_idx`, `upd_predec_pred_taken`, `upd_predec_pred_target`.
+**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7).
 
-| Case | Condition | BAC Action | FTQ Action | Fetch Effect |
-|------|-----------|------------|------------|--------------|
-| 1. Normal match | Exit branch found, type matches BTB | No BPU action | Clear `bb_idx`, set `bpu_history_valid=0` | `popHead()` succeeds |
-| 2. Type mismatch | Exit branch found, type differs | `squashBpuHistories()` + `predict()` | `ftq.lock(tid)` | `upd_predec_squash_required=1`; new prediction |
-| 3. Multi-branch microcoded | Multiple branches in microcoded sequence | `squashBpuHistories()` + `predict()` | `ftq.lock(tid)` | Same as Case 2 |
-| 4. BTB miss branch | Branch not detected during `generateFetchTargets` | `predict()` → new `bb_idx` | Clear `bb_idx`, set `bpu_history_valid=0` | `popHead()` succeeds; new prediction |
+**Reconciliation logic:**
+
+```
+reconcilePreDecode(tid, decoder, curFT):
+    if !decoder.isBranch:
+        return    // non-branch: no reconciliation needed
+
+    // Determine actual behavior from pre-decode
+    if decoder.isUncond || decoder.isCall || decoder.isReturn:
+        // Unconditional branch: target is known from pre-decode
+        actual_taken = 1
+        actual_target = computeTarget(staticInst, pc[tid])
+    else:
+        // Conditional branch: taken/not-taken unknown at fetch time
+        // Trust the BPU prediction; actual resolution happens in Execute
+        actual_taken = curFT.pred_taken
+        actual_target = curFT.pred_target
+
+    // Compare with FTQ entry prediction
+    if actual_taken != curFT.pred_taken
+       || (actual_taken && actual_target != curFT.pred_target):
+        // Mismatch: resteer BAC with correct target
+        bacResteer(actual_target, tid)
+    // else: match — no action needed; BAC auto-cleanup on popHead()
+```
+
+| Scenario | Condition | Fetch Action | BAC Internal Handling |
+|----------|-----------|--------------|----------------------|
+| Non-branch instruction | `!is_branch` | Continue normally | No action |
+| Prediction matches pre-decode | `actual_taken == pred_taken && target matches` | Continue normally | BAC auto-cleanup on `popHead()` (clears `bb_idx`, `bpu_history_valid`) |
+| Unconditional branch target mismatch | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)` | BAC: `squashBpuHistories()` + `predict()` + FTQ invalidate + `generateFetchTargets()` |
+| Conditional branch taken/not-taken mismatch | Conditional, `actual_taken != pred_taken` | `bacResteer(actual_target, tid)` | Same as above |
+
+> **Key design principle:** Fetch never directly manipulates BPU state (`bb_idx`, `hist_buf`, `bpu_history_valid`). All BPU state management is handled internally by BAC. Fetch's only interface to BAC for misprediction recovery is `bacResteer()`.
 
 ### 3.5 DynInst Creation (`buildInst`)
 
@@ -662,12 +770,13 @@ doSquash(new_pc, tid):
     fetchOffset[tid] = 0
     macroop[tid] = NULL
     decoder[tid].reset()
-    cacheBlocked[tid] = 0            // per-thread: safe to clear on squash
     fetchStatus[tid] = Squashing
-    fetchQueue[tid].flush_all()       // StorageManager flush: head/tail reset, background FSM clears valid bits
+    fetchQueue.flush_all(tid)         // StorageManager flush: head/tail reset, background FSM clears valid bits
     delayedCommit[tid] = true         // conservative: prevent interrupts during recovery
     resteering[tid] = false           // squash invalidates any pending resteer
-    fetchBufferValid[tid] = false     // squash invalidates buffered data
+    fetchBufValid[tid][0] = false     // invalidate both double-buffer entries
+    fetchBufValid[tid][1] = false
+    fetchBufMergeValid[tid] = false   // invalidate merge register
     faultPendingValid[tid] = false    // squash cancels deferred faults
     faultPendingData[tid] = 0
     onSquashOrResteer(tid)            // mark outstanding I-cache txn_ids for discard
@@ -708,16 +817,15 @@ if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fet
 
 **Trigger:** `issuePipelinedIfetch[tid] == 1` at end of `tick()`.
 
-**Pre-conditions (all must be false):** `FtqWait`, `QuiescePending`, `curMacroop`, `isRomMicroPC`, `cacheBlocked[tid]`.
+**Pre-conditions (all must be false):** `FtqWait`, `QuiescePending`, `curMacroop`, `isRomMicroPC`.
 
 **Pseudo code:**
 ```
 pipelineIcacheAccesses(tid):
-    if cacheBlocked[tid]: return
     if curMacroop: return
     if isRomMicroPC(pc[tid].microPC()): return
     if fetchStatus[tid] in {FtqWait, QuiescePending}: return
-    issueIcacheRequest(tid, fetchBufferAlignPC(pc[tid]))
+    issueIcacheRequest(tid, cacheLineAlignPC(pc[tid]))
 ```
 
 ### 3.11 SMT Fetch Policy
@@ -752,7 +860,7 @@ pipelineIcacheAccesses(tid):
 
 **Release:** `drainResume()` clears `stalls[tid].drain` for all threads.
 
-**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads Idle or Blocked with drain set, no `cacheBlocked[tid]`, no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
+**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads Idle or Blocked with drain set, no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
 
 ---
 
@@ -762,8 +870,8 @@ pipelineIcacheAccesses(tid):
 
 | Stage | Cycles | Function |
 |-------|--------|----------|
-| **F0: PC Select + Buffer Check** | 1 | Select thread (SMT policy), compute `fetchAddr` from `pc[tid] + fetchOffset[tid]`. Check `fetchBufferValid[tid]` and `fetchBufferPC[tid] == fetchBufferBlockPC`. If miss, issue I-cache request |
-| **F1: Pre-Decode + Build + PC Update** | 1 | Extract instruction bytes from `fetchBuffer[tid]` at `blkOffset`, pre-decode (size/type), create DynInst, push to `fetchQueue[tid]`, `bac->updatePC()` + `updatePreDecode()` (combinational) |
+| **F0: PC Select + Buffer Check** | 1 | Select thread with `hasEnoughData(tid)` (SMT policy). Compute `fetchAddr` from `pc[tid] + fetchOffset[tid]`. Check `fetchBufValid[tid][active]` and PC match. If miss or partial line needing shadow, issue I-cache request |
+| **F1: Pre-Decode + Build + PC Update** | 1 | Extract instruction bytes from `fetchBuf[tid][active]` at `fetchOffset`, merge with shadow if spanning line boundary, pre-decode (size/type), create DynInst, push to `fetchQueue`, compare pre-decode with FTQ entry prediction (combinational). Swap double-buffer on line boundary crossing |
 
 ### 4.2 Per-Cycle Phase Ordering
 
@@ -775,7 +883,7 @@ Cycle N (tick):
     - Process drain stall (same-cycle from Commit)
   Phase 2: I-Cache Response Processing
     - Process all arrived I-cache responses (reorder, stale check)
-    - Populate fetchBuffer when next-in-order response available
+    - Populate shadow fetchBuf when next-in-order response available
     - IcacheAccessComplete → Running transition
   Phase 3: Fetch Execution (fetch)
     - FTQ head read / range check
@@ -793,7 +901,6 @@ Cycle N (tick):
 |-------|---------|-------|
 | I-cache hit (L1I) | 2–3 cycles | Request → response (ITLB + cache access handled by I-cache) |
 | I-cache miss | Variable (10–40+) | Fetch continues with other cache lines; reorder buffer holds pending responses |
-| I-cache NACK | 0 (same cycle) | `cacheBlocked[tid]=1`, retry on next cycle |
 | Multiple outstanding | Pipelined | 1 request/cycle/thread; responses arrive out-of-order, reordered by `txn_id` |
 
 ### 4.4 Backward Bus Signal Delays
@@ -836,9 +943,9 @@ BAC.generateFetchTargets() → predict() → FTQ.insert()
     ↓
 FTQ.head → Fetch.readHead() → curFT
     ↓
-Fetch: I-cache request (vaddr, txn_id) → I-cache response → icacheRespBuffer → fetchBuffer
+Fetch: I-cache request (vaddr, txn_id) → I-cache response → icacheLinkedBuf → shadow fetchBuf
     ↓
-Fetch: Pre-decode → buildInst() → fetchQueue
+Fetch: Pre-decode from active fetchBuf (merge with shadow at line boundary) → buildInst() → fetchQueue
     ↓
 Fetch: Drain fetchQueue → fetch_to_decode → Decode
 ```
@@ -848,12 +955,12 @@ Fetch: Drain fetchQueue → fetch_to_decode → Decode
 > **Note:** ITLB translation and I-cache miss handling are performed entirely by the external I-cache. Fetch only issues virtual PC requests and consumes responses. Fetch does not track ITLB states or page table walks.
 
 ```
-Fetch detects buffer miss
-    → issue I-cache request (vaddr, txn_id) → continue fetching other cache lines
+Fetch detects buffer miss (active fetchBuf invalid or PC mismatch)
+    → issue I-cache request (vaddr, txn_id) via icacheLinkedBuf.allocate()
+    → select other thread with hasEnoughData() — this thread stalls
     → I-cache response arrives (out-of-order, matched by txn_id)
-    → write to icacheRespBuffer at reorder position
-    → when next-in-order response arrives → populate fetchBuffer → IcacheAccessComplete
-    → Running → instruction extraction resumes
+    → bypass: write directly to shadow fetchBuf if head entry
+    → swap active/shadow → IcacheAccessComplete → Running → instruction extraction resumes
 ```
 
 ### 5.3 Mispredict Recovery Flow
@@ -870,10 +977,11 @@ Commit detects mispredict
 ### 5.4 Pre-Decode Reconciliation Flow
 
 ```
-Fetch extracts instruction → updatePC() → updatePreDecode()
-    Case 1 (normal): FTQ bb_idx cleared → popHead() succeeds
-    Case 2/3 (mismatch): squashBpuHistories() + FTQ lock → new predict()
-    Case 4 (BTB miss): predict() allocates new bb_idx → FTQ bb_idx cleared
+Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_uncond, branch_type)
+    -> read prediction from FTQ entry (pred_taken, pred_target)
+    -> compare pre-decode with prediction
+    Match:     continue normally (BAC auto-cleanup on popHead())
+    Mismatch:  bacResteer(correct_target, tid) -> BAC handles all BPU state internally
 ```
 
 ### 5.5 Fault Flow
@@ -984,9 +1092,11 @@ I-cache response with fault != 0
 | `fetchStatus[tid]` | `Idle` |
 | `pc[tid]` | `cpu->pcState(tid)` |
 | `fetchOffset[tid]` | 0 |
-| `fetchBufferPC[tid]` | 0 |
-| `fetchBufferValid[tid]` | false |
-| `cacheBlocked[tid]` | false |
+| `fetchBufPC[tid][0..1]` | 0 |
+| `fetchBufValid[tid][0..1]` | false |
+| `fetchBufActive[tid]` | 0 |
+| `fetchBufMergeValid[tid]` | false |
+| `fetchBufMergeLen[tid]` | 0 |
 | `macroop[tid]` | NULL |
 | `delayedCommit[tid]` | false |
 | `stalls[tid].decode` | false |
@@ -1009,9 +1119,8 @@ Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus
 |-----------|---------|-------------|
 | `fetchWidth` | 8 | Max instructions fetched per cycle (shared across threads) |
 | `decodeWidth` | 8 | Max instructions drained to decode per cycle |
-| `fetchQueueSize` | 32 | Per-thread fetchQueue depth (≥ `2 × MaxWidth`) |
-| `fetchBufferSize` | ≤ cacheBlkSize | Fetch buffer segment size (power of 2) |
-| `numInsts` | `fetchBufferSize / minInstSize` | Max instruction chunks per segment (derived, using min inst size for RVC) |
+| `fetchQueueSize` | 32 | Per-thread fetchQueue soft quota (≥ `2 × MaxWidth`) |
+| `numInsts` | `CacheLineWidth / minInstSize` | Max instruction chunks per cache line (derived) |
 | `numThreads` | 1 | Hardware threads (≤ `MaxThreads`) |
 | `numFetchingThreads` | numThreads | Threads fetched per cycle |
 | `fetchPolicy` | RoundRobin | SMT arbitration policy |
@@ -1020,8 +1129,7 @@ Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus
 | `minInstSize` | 2 | Minimum instruction byte size (2 for RVC, 4 for base RISC-V) |
 | `maxInstSize` | 4 | Maximum instruction byte size |
 | `cacheBlkSize` | 64 | I-cache block size in bytes |
-| `maxOutstandingIcacheReqs` | 4 | Max outstanding I-cache requests per thread |
-| `icacheRespBufferDepth` | `maxOutstandingIcacheReqs` | I-cache response reorder buffer depth per thread |
+| `maxOutstandingIcacheReqs` | 4 | Max outstanding I-cache requests per thread (soft quota in shared linked buffer) |
 | `commitToFetchDelay` | 1 | Pipeline register delay (cycles) |
 | `decodeToFetchDelay` | 1 | Pipeline register delay (cycles) |
 | `fetchToBacDelay` | 1 | Pipeline register delay (cycles) |

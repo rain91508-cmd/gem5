@@ -11,12 +11,11 @@
 
 ### 1.1 BAC → FTQ: `bac_to_ftq` (Registered, 1-cycle)
 
-Carries finalized fetch target entries from BAC to FTQ for enqueue. Decoupled mode only.
+Carries finalized fetch target entries from BAC to FTQ for enqueue.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_entry_valid` | 1 | Fetch target entry is valid this cycle |
-| `ftq_seqnum` | FTSeqNumWidth | Fetch target sequence number |
 | `ftq_tid` | ThreadIdWidth | Thread ID |
 | `ftq_start_pc` | AddrWidth | Start PC of the fetch target |
 | `ftq_end_pc` | AddrWidth | End PC of the fetch target |
@@ -35,11 +34,11 @@ Direct method-call style control signals from BAC to FTQ.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_squash[MaxThreads]` | MaxThreads | Squash all entries for a thread. Called after `squashBpuHistories()` |
-| `ftq_lock[MaxThreads]` | MaxThreads | Lock FTQ for a thread. From BAC pre-decode mismatch (Cases 2, 3) |
-| `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on head entry. From `updatePreDecode()` normal match |
-| `ftq_anchor_req[MaxThreads]` | MaxThreads | Request oldest BPU anchor `bb_idx` for `squashBpuHistories()` |
+| `ftq_squash[MaxThreads]` | MaxThreads | Squash all entries for a thread. Called after `bpu_squash()` |
+| `ftq_anchor_req[MaxThreads]` | MaxThreads | Request oldest BPU anchor `bb_idx` for `bpu_squash(oldest_anchor)` |
 | `ftq_reset[MaxThreads]` | MaxThreads | Reset FTQ to Valid (empty). Called during `clearStates()` / thread init |
+
+Note: `ftq_clear_head_history` is a direct Fetch → FTQ signal (not through BAC). Fetch clears `bpu_history_valid` and `bb_idx` on the FTQ head entry when it finishes consuming a correctly-predicted fetch target.
 
 ### 1.3 FTQ → BAC: Status Signals (Combinational)
 
@@ -47,7 +46,6 @@ Direct method-call style control signals from BAC to FTQ.
 |--------|-------|-------------|
 | `ftq_full[MaxThreads]` | MaxThreads | Per-thread queue full. BAC enters FTQFull state |
 | `ftq_ready[MaxThreads]` | MaxThreads | Per-thread FTQ is ready (`ftqStatus != Invalid`). BAC gates prediction on this |
-| `ftq_locked[MaxThreads]` | MaxThreads | Per-thread FTQ is in Locked state. BAC enters FTQLocked state |
 | `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the oldest entry with `bpu_history_valid == 1` |
 
 ### 1.4 Fetch → BAC: `bac_resteer` (Registered, 1-cycle)
@@ -71,40 +69,7 @@ Fetch-initiated redirect on misprediction or PC mismatch. Uses acknowledgment to
 
 Protocol: Fetch asserts `bac_resteer_req_valid` on cycle N; BAC processes squash on cycle N+1 and asserts `bac_resteer_ack`; BAC returns to Running on cycle N+2.
 
-### 1.5 Fetch ↔ BAC: `updatePC` (Combinational, same-cycle)
-
-Queries BAC for the predicted next PC on each pre-decoded instruction. Combinational within the Fetch stage boundary. The `updatepc_inst` signal from Fetch carries the instruction opcode; BAC decomposes it internally into the fields below for hardware access.
-
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `updatepc_inst` | OpcodeWidth | Fetch → BAC | Current instruction's static opcode and PC (decomposed into fields below for HW) |
-| `updatepc_inst_pc` | AddrWidth | Fetch → BAC | Current instruction PC |
-| `updatepc_inst_is_control` | 1 | Fetch → BAC | Instruction is a control flow instruction |
-| `updatepc_inst_is_last_microop` | 1 | Fetch → BAC | Instruction is the last micro-op |
-| `updatepc_inst_branch_type` | BranchTypeWidth | Fetch → BAC | Pre-decoded branch type |
-| `updatepc_inst_size` | InstSizeWidth | Fetch → BAC | Instruction size in bytes |
-| `updatepc_fetch_pc` | AddrWidth | Fetch → BAC | Current fetch PC |
-| `updatepc_ft_ptr` | BasicBlockIdxWidth | Fetch → BAC | Current FTQ entry `bb_idx` |
-| `updatepc_pred_taken` | 1 | BAC → Fetch | Branch predicted taken |
-| `updatepc_next_pc` | AddrWidth | BAC → Fetch | Predicted next PC (valid when `updatepc_pred_taken`) |
-
-### 1.6 Fetch ↔ BAC: `updatePreDecode` (Combinational, same-cycle)
-
-Reconciles pre-decoded instruction type with BPU prediction. Called after `updatePC` within F5 stage. Decoupled mode only.
-
-| Signal | Width | Direction | Description |
-|--------|-------|-----------|-------------|
-| `upd_predec_bb_idx` | BasicBlockIdxWidth | Fetch → BAC | `bb_idx` from current FTQ head entry |
-| `upd_predec_branch_type` | BranchTypeWidth | Fetch → BAC | Pre-decoded branch type |
-| `upd_predec_is_branch` | 1 | Fetch → BAC | Pre-decoded instruction is a branch |
-| `upd_predec_pc` | AddrWidth | Fetch → BAC | PC of the pre-decoded instruction |
-| `upd_predec_ftq_cleared` | 1 | BAC → Fetch | FTQ entry's `bb_idx` cleared (Cases 1, 4) |
-| `upd_predec_squash_required` | 1 | BAC → Fetch | `squashBpuHistories()` + FTQ lock required (Cases 2, 3) |
-| `upd_predec_new_bb_idx` | BasicBlockIdxWidth | BAC → Fetch | New `bb_idx` allocated by `predict()` (Cases 2–4) |
-| `upd_predec_pred_taken` | 1 | BAC → Fetch | New prediction result (Cases 2–4) |
-| `upd_predec_pred_target` | AddrWidth | BAC → Fetch | New predicted target (Cases 2–4) |
-
-### 1.7 Backward Control Bus → BAC (Registered)
+### 1.5 Backward Control Bus → BAC (Registered)
 
 Squash and redirect signals from downstream pipeline stages.
 
@@ -115,18 +80,21 @@ Squash and redirect signals from downstream pipeline stages.
 | `bc_commit_squash[MaxThreads]` | MaxThreads | Commit-initiated squash (mispredict or trap) |
 | `bc_commit_pc[MaxThreads]` | AddrWidth | Corrected PC after mispredict/trap |
 | `bc_mispredict_inst[MaxThreads]` | 1 | Non-null = branch mispredict (corrective squash); null = trap (simple squash) |
-| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired/squashed seqNum. Triggers BPU training |
+| `bc_commit_bb_idx[MaxThreads]` | BasicBlockIdxWidth | `bb_idx` of committed branch from ROB. Triggers BPU training walk from `head[tid]` to this `bb_idx` |
 | `bc_branch_taken[MaxThreads]` | 1 | Actual branch direction for corrective squash |
 
 **Decode → BAC:**
 
+Decode squash can only occur for one thread per cycle.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bc_decode_squash[MaxThreads]` | MaxThreads | Decode-detected mispredict squash |
-| `bc_decode_next_pc[MaxThreads]` | AddrWidth | Corrected PC from decode-detected mispredict |
-| `bc_decode_branch_mispredict[MaxThreads]` | 1 | Corrective vs. simple squash |
-| `bc_decode_branch_taken[MaxThreads]` | 1 | Actual branch direction |
-| `bc_decode_done_seqnum[MaxThreads]` | SeqNumWidth | Sequence number of decode-squashed instruction |
+| `bc_decode_squash` | 1 | Decode-detected mispredict squash |
+| `bc_decode_tid` | ThreadIdWidth | Thread being squashed |
+| `bc_decode_next_pc` | AddrWidth | Corrected PC from decode-detected mispredict |
+| `bc_decode_branch_mispredict` | 1 | Corrective vs. simple squash |
+| `bc_decode_branch_taken` | 1 | Actual branch direction |
+| `bc_decode_bb_idx` | BasicBlockIdxWidth | `bb_idx` of decode-squashed branch |
 
 **Drain stall:**
 
@@ -134,7 +102,7 @@ Squash and redirect signals from downstream pipeline stages.
 |--------|-------|-------------|
 | `stalls_drain[MaxThreads]` | MaxThreads | Pipeline drain request. BAC enters Idle |
 
-### 1.8 BAC ↔ BPredUnit (Mixed)
+### 1.6 BAC ↔ BPredUnit (Mixed)
 
 BAC owns the BPU and acts as the interface layer between the pipeline and the branch predictor.
 
@@ -162,7 +130,7 @@ BAC owns the BPU and acts as the interface layer between the pipeline and the br
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_update_valid` | 1 | BPU training update valid |
-| `bpu_update_bb_idx` | BasicBlockIdxWidth | Checkpoint index to update |
+| `bpu_update_bb_idx` | BasicBlockIdxWidth | Checkpoint index to train up to |
 | `bpu_update_tid` | ThreadIdWidth | Thread ID |
 
 **Squash (BAC → BPU, recovery):**
@@ -175,14 +143,7 @@ BAC owns the BPU and acts as the interface layer between the pipeline and the br
 | `bpu_squash_tid` | ThreadIdWidth | Thread ID |
 | `bpu_squash_target` | AddrWidth | Corrected target (corrective only) |
 | `bpu_squash_taken` | 1 | Actual direction (corrective only) |
-
-**Squash history / bulk (BAC → BPU):**
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `bpu_squash_history_valid` | 1 | Bulk history squash valid |
-| `bpu_squash_history_tid` | ThreadIdWidth | Thread ID |
-| `bpu_squash_history_oldest_anchor` | BasicBlockIdxWidth | Oldest `bb_idx` with `bpu_history_valid == 1` |
+| `bpu_squash_oldest_anchor` | BasicBlockIdxWidth | Oldest `bb_idx` with `bpu_history_valid == 1` in FTQ. BPU performs `squash_to(oldest_anchor)` on all sub-predictor checkpoint SRAMs before processing the corrective/simple squash |
 
 ---
 
@@ -193,9 +154,8 @@ BAC owns the BPU and acts as the interface layer between the pipeline and the br
 | Structure | Width | Description |
 |-----------|-------|-------------|
 | `bacPC[tid]` | AddrWidth | Current fetch target generation address. Updated by `generateFetchTargets()` and `squash()` |
-| `bacStatus[tid]` | 3-bit enum | Thread status: `Idle=0`, `Running=1`, `Squashing=2`, `Blocked=3`, `FTQFull=4`, `FTQLocked=5` |
+| `bacStatus[tid]` | 2-bit enum | Thread status: `Idle=0`, `Running=1`, `Squashing=2`, `FTQFull=3` |
 | `stalls_drain[tid]` | 1 | Pipeline drain request. Active high |
-| `target_set[tid]` | 1 | Flag for multi-branch microcoded instruction path (Case 3) |
 
 ### 2.2 FTQ Entry Structure (Reference)
 
@@ -244,8 +204,6 @@ tick():
     updateBACStatus()                         // update global Active/Inactive
 ```
 
-**Decoupled mode only.** In coupled mode, BAC is passive — only `checkAndUpdateBPUSignals()` runs, `bacStatus` is forced to Idle, and prediction occurs inline via `updatePC()`.
-
 ### 3.2 Signal Checking (`checkSignalsAndUpdate`)
 
 **Description:** Priority-based evaluation of all incoming signals. Determines thread status transition and triggers squash/training actions. Strict priority ordering ensures deterministic behavior.
@@ -261,71 +219,64 @@ tick():
 checkSignalsAndUpdate(tid):
     // Priority 1: Commit squash (highest)
     if bc_commit_squash[tid]:
-        squashBpuHistories(tid)
-        squash(bc_commit_pc[tid], tid)
+        squash(corrected_pc, tid)
         if bc_mispredict_inst[tid]:           // corrective squash
-            bpu_squash(corrective, bc_commit_pc[tid], bc_branch_taken[tid], tid)
+            bpu_squash(corrective, bc_commit_pc[tid], bc_branch_taken[tid], tid, oldest_anchor=ftq_anchor_idx)
         else:                                 // simple squash (trap)
-            bpu_squash(simple, bc_commit_pc[tid], tid)
+            bpu_squash(simple, bc_commit_pc[tid], tid, oldest_anchor=ftq_anchor_idx)
         bacStatus[tid] = Squashing
         return
 
-    // Priority 2: Commit doneSeqNum (non-exclusive — falls through)
-    if bc_done_seqnum[tid] && !bc_commit_squash[tid]:
-        bpu_update(bc_done_seqnum[tid], tid)  // training
+    // Priority 2: Commit training (non-exclusive — falls through)
+    if bc_commit_bb_idx[tid] && !bc_commit_squash[tid]:
+        bpu_update(bc_commit_bb_idx[tid], tid)  // training walk from head to bb_idx
 
     // Priority 3: Decode squash
-    if bc_decode_squash[tid]:
-        squashBpuHistories(tid)
-        squash(bc_decode_next_pc[tid], tid)
-        if bc_decode_branch_mispredict[tid]:
-            bpu_squash(corrective, bc_decode_next_pc[tid], bc_decode_branch_taken[tid], tid)
+    if bc_decode_squash && bc_decode_tid == tid:
+        squash(bc_decode_next_pc, tid)
+        if bc_decode_branch_mispredict:
+            bpu_squash(corrective, bc_decode_next_pc, bc_decode_branch_taken, tid, oldest_anchor=ftq_anchor_idx)
         else:
-            bpu_squash(simple, bc_decode_next_pc[tid], tid)
+            bpu_squash(simple, bc_decode_next_pc, tid, oldest_anchor=ftq_anchor_idx)
         bacStatus[tid] = Squashing
         return
 
     // Priority 4: Fetch squash (not already Squashing)
     if bac_resteer_req_valid && bac_resteer_req_tid == tid && bacStatus[tid] != Squashing:
-        squashBpuHistories(tid)
         squash(bac_resteer_req_pc, tid)
+        bpu_squash(simple, bac_resteer_req_pc, tid, oldest_anchor=ftq_anchor_idx)
         bac_resteer_ack = 1
         bacStatus[tid] = Squashing
         return
 
     // Priority 5: Drain stall
     if stalls_drain[tid]:
-        squashBpuHistories(tid)
+        bpu_squash(simple, 0, tid, oldest_anchor=ftq_anchor_idx)
         ftq_squash[tid] = 1
         bacStatus[tid] = Idle
         return
 
-    // Priority 6: FTQ locked while Running
-    if ftq_locked[tid] && bacStatus[tid] == Running:
-        bacStatus[tid] = FTQLocked
+    // Priority 6: FTQ not ready while not Idle
+    if !ftq_ready[tid] && bacStatus[tid] != Idle:
+        bacStatus[tid] = Idle
         return
 
-    // Priority 7: FTQ unlocked while FTQLocked
-    if !ftq_locked[tid] && bacStatus[tid] == FTQLocked:
-        bacStatus[tid] = Running
-        return
-
-    // Priority 8: FTQ not full while FTQFull
+    // Priority 7: FTQ not full while FTQFull
     if !ftq_full[tid] && bacStatus[tid] == FTQFull:
         bacStatus[tid] = Running
         return
 
-    // Priority 9: Was Squashing → auto-transition to Running
+    // Priority 8: Was Squashing → auto-transition to Running
     if bacStatus[tid] == Squashing:
         bacStatus[tid] = Running
         return
 
-    // Priority 10: FTQ full
+    // Priority 9: FTQ full
     if ftq_full[tid]:
         bacStatus[tid] = FTQFull
         return
 
-    // Priority 11: FTQ ready + was Idle
+    // Priority 10: FTQ ready + was Idle
     if ftq_ready[tid] && bacStatus[tid] == Idle:
         bacStatus[tid] = Running
         return
@@ -380,11 +331,11 @@ generateFetchTargets(tid):
     bacPC[tid] = pc
 ```
 
-**Timing:** Critical path in decoupled mode. BTB tag compare + data read + RAS + direction prediction + target mux: 460–720 ps (`requiresBTBHit=true`). For >=2 GHz, mandatory mitigation: two-cycle pipelined BTB+RAS (Cycle 1: BTB tag+data; Cycle 2: RAS + direction prediction + target mux), reducing per-cycle critical path to ~360–610 ps.
+**Timing:** Critical path. BTB tag compare + data read + RAS + direction prediction + target mux: 460–720 ps (`requiresBTBHit=true`). For >=2 GHz, mandatory mitigation: two-cycle pipelined BTB+RAS (Cycle 1: BTB tag+data; Cycle 2: RAS + direction prediction + target mux), reducing per-cycle critical path to ~360–610 ps.
 
 ### 3.4 Branch Prediction (`predict`)
 
-**Description:** Wraps BPredUnit's `predict()` for decoupled mode. Allocates `bb_idx` via `hist_buf.alloc()`, performs BTB lookup + direction prediction + RAS access.
+**Description:** Wraps BPredUnit's `predict()`. Allocates `bb_idx` via `hist_buf.alloc()`, performs BTB lookup + direction prediction + RAS access.
 
 **Trigger:** Called by `generateFetchTargets()` on BTB hit.
 
@@ -416,114 +367,19 @@ predict(pc, branch_type, tid):
 
 **Timing:** Prediction response is registered (1-cycle latency in pipelined BPU). BAC must pipeline `generateFetchTargets()` accordingly.
 
-### 3.5 Pre-Decode Reconciliation (`updatePreDecode`)
+### 3.5 Squash Handling
 
-**Description:** Reconciles pre-decoded branch type with BPU prediction stored in FTQ entry. Four cases with different actions. Decoupled mode only.
-
-**Trigger:** Fetch calls `updatePreDecode()` combinationally after `updatePC()` in F5 stage.
-
-**Input data:** `upd_predec_bb_idx`, `upd_predec_branch_type`, `upd_predec_is_branch`, `upd_predec_pc`.
-
-**Output data:** `upd_predec_ftq_cleared`, `upd_predec_squash_required`, `upd_predec_new_bb_idx`, `upd_predec_pred_taken`, `upd_predec_pred_target`.
-
-**Pseudo code:**
-```
-updatePreDecode(bb_idx, branch_type, is_branch, pc, tid):
-    ft_branch_type = hist_buf[bb_idx].type
-
-    // Case 1: Normal match — branch types agree
-    if is_branch && ft_branch_type == branch_type:
-        ftq_clear_head_history[tid] = 1        // clear bb_idx and bpu_history_valid
-        upd_predec_ftq_cleared = 1
-        return
-
-    // Case 2: Type mismatch — exit branch type differs
-    if is_branch && ft_branch_type != branch_type:
-        squashBpuHistories(tid)
-        ftq_lock[tid] = 1
-        bb_idx, taken, target = predict(pc, branch_type, tid)
-        upd_predec_squash_required = 1
-        upd_predec_new_bb_idx = bb_idx
-        upd_predec_pred_taken = taken
-        upd_predec_pred_target = target
-        return
-
-    // Case 3: Multi-branch microcoded instruction
-    if is_branch && is_microop && !is_last_microop:
-        squashBpuHistories(tid)
-        ftq_lock[tid] = 1
-        bb_idx, taken, target = predict(pc, branch_type, tid)
-        target_set[tid] = 1
-        upd_predec_squash_required = 1
-        upd_predec_new_bb_idx = bb_idx
-        upd_predec_pred_taken = taken
-        upd_predec_pred_target = target
-        return
-
-    // Case 4: BTB miss branch — bpu_history_valid == 0
-    if is_branch && !bpu_history_valid:
-        bb_idx, taken, target = predict(pc, branch_type, tid)
-        hist_buf.insert_after(tid, bb_idx, head_bb_idx)
-        ftq_clear_head_history[tid] = 1
-        upd_predec_ftq_cleared = 1
-        upd_predec_new_bb_idx = bb_idx
-        upd_predec_pred_taken = taken
-        upd_predec_pred_target = target
-        return
-```
-
-**Timing:** All BPU operations in `updatePreDecode()` are registered (non-critical) in hardware — they are off the Fetch critical path. Cases 2/3 trigger FTQLocked recovery (3+ cycles).
-
-### 3.6 PC Update (`updatePC`)
-
-**Description:** Combinational interface within Fetch stage boundary. Returns predicted next PC for each pre-decoded instruction. Behavior differs by mode.
-
-**Trigger:** Fetch calls `updatePC()` for each pre-decoded instruction in F5 stage.
-
-**Input data:** `updatepc_inst_pc`, `updatepc_inst_is_control`, `updatepc_inst_is_last_microop`, `updatepc_inst_branch_type`, `updatepc_inst_size`, `updatepc_fetch_pc`, `updatepc_ft_ptr`.
-
-**Output data:** `updatepc_pred_taken`, `updatepc_next_pc`.
-
-**Pseudo code:**
-```
-updatePC(inst, fetch_pc, ft_ptr, tid):
-    if !inst.isControl:
-        // Non-branch: advance PC
-        updatepc_pred_taken = 0
-        updatepc_next_pc = inst.pc + inst.size
-        return
-
-    // Branch instruction
-    if decoupled_mode:
-        // Retrieve prediction from FTQ entry (already in hist_buf)
-        updatePreDecode(ft_ptr, inst.branch_type, 1, inst.pc, tid)
-        updatepc_pred_taken = hist_buf[ft_ptr].taken
-        updatepc_next_pc = hist_buf[ft_ptr].target
-    else:  // coupled mode
-        // Inline BPU prediction
-        bb_idx, taken, target = predict(inst.pc, inst.branch_type, tid)
-        updatepc_pred_taken = taken
-        updatepc_next_pc = target
-```
-
-**Timing:**
-- Decoupled mode: 35–70 ps combinational (FTQ metadata read only).
-- Coupled mode: 405–600 ps combinational (BPU predict on critical path — may not close timing at >=2 GHz).
-
-### 3.7 Squash Handling
-
-**Description:** Two-part squash: (1) `squashBpuHistories()` — bulk revert of speculative BPU state via `squash_to(oldest_anchor)`, O(1) tail pointer update; (2) `squash()` — flush FTQ, redirect `bacPC`, set status to Squashing.
+**Description:** Single squash call combines bulk history revert and corrective/simple squash. BAC queries FTQ for the oldest anchor, then issues one `bpu_squash()` with both the anchor (for `squash_to` on all sub-predictor SRAMs) and the corrective/simple squash parameters. FTQ flush and PC redirect are performed separately by `squash()`.
 
 **Trigger:** Commit/Decode/Fetch squash signal (via `checkSignalsAndUpdate`).
 
 **Pseudo code:**
 ```
-squashBpuHistories(tid):
+squashWithHistories(tid, squash_type, corrected_pc, branch_taken=None):
     oldest_anchor = ftq_anchor_idx              // get oldest bb_idx with bpu_history_valid
-    hist_buf.squash_to(tid, oldest_anchor)      // O(1) tail pointer update
-    cPred.squash_to(tid, oldest_anchor)
-    RAS.squash_to(tid, oldest_anchor)
-    iPred.squash_to(tid, oldest_anchor)
+    bpu_squash(valid=1, type=squash_type, bb_idx=oldest_anchor,
+               tid=tid, target=corrected_pc, taken=branch_taken,
+               oldest_anchor=oldest_anchor)     // BPU does squash_to(anchor) + corrective/simple
 
 squash(corrected_pc, tid):
     ftq_squash[tid] = 1                         // flush FTQ
@@ -531,13 +387,42 @@ squash(corrected_pc, tid):
     bacStatus[tid] = Squashing                  // one-cycle transient
 ```
 
-**Corrective squash** (mispredict) additionally calls `bpu_squash()` with actual branch direction for RAS correction (push/pop/revert). **Simple squash** (trap) calls `bpu_squash()` without RAS correction.
+**Corrective squash** (mispredict) passes `type=1`, `target`, and `taken` for RAS correction. **Simple squash** (trap) passes `type=0` without RAS correction. The `oldest_anchor` field triggers BPU's internal `squash_to()` on all sub-predictor checkpoint SRAMs before processing the corrective/simple squash.
 
-**Timing:** `squashBpuHistories()` is O(1) — single tail pointer update. Squash-to-Running latency: 2 cycles (Commit), 1 cycle (Decode/Fetch).
+**Timing:** `bpu_squash(anchor)` is O(1) — BPU performs single tail pointer update via `squash_to()`. Squash-to-Running latency: 2 cycles (Commit), 1 cycle (Decode/Fetch).
 
-### 3.8 BAC Reset (`clearStates`)
+### 3.6 BPU Training (`bpu_update`)
 
-**Description:** Resets BAC state for thread initialization or recovery after FTQLocked.
+**Description:** Training walk from `head[tid]` to the committed `bb_idx`. The ROB stores `bb_idx` for each branch; Commit sends `bc_commit_bb_idx` to BAC, which initiates the walk.
+
+**Trigger:** `bc_commit_bb_idx[tid]` valid and no commit squash signal.
+
+**Input data:** `bc_commit_bb_idx[tid]`.
+
+**Output data:** BPU training side effects (cPred train, iPred commit, RAS commit, BTB update, `release_head()`).
+
+**Pseudo code:**
+```
+bpu_update(commit_bb_idx, tid):
+    curr_idx = head[tid]
+    while curr_idx != INVALID:
+        entry = hist_buf[curr_idx]
+        rob_entry = ROB[curr_idx]
+        // Train sub-predictors
+        cPred.train(rob_entry.pc, rob_entry.actuallyTaken, entry.condHistIdx)
+        iPred.commit(entry.indHistIdx)
+        RAS.commit(entry.rasHistIdx, entry.mispredict, entry.type)
+        BTB.update(rob_entry.pc, rob_entry.target, entry.type)
+        hist_buf.release_head(tid)              // advance head, clear valid bit
+        if curr_idx == commit_bb_idx: break     // reached committed branch
+        curr_idx = next[curr_idx]
+```
+
+**Timing:** Multi-cycle background walk. One entry per cycle. Non-critical path.
+
+### 3.7 BAC Reset (`clearStates`)
+
+**Description:** Resets BAC state for thread initialization or recovery.
 
 **Trigger:** CPU initialization, thread activation, or `bacResteer()` recovery.
 
@@ -547,34 +432,14 @@ clearStates(tid):
     bacStatus[tid] = Running
     bacPC[tid] = cpu_committed_pc[tid]          // reload from CPU committed state
     stalls_drain[tid] = 0
-    target_set[tid] = 0
     ftq_reset[tid] = 1
-```
-
-### 3.9 Coupled-Mode BPU Signal Processing
-
-**Description:** In coupled mode, BAC is passive. Only processes BPU-relevant signals (priorities 1–4 of `checkSignalsAndUpdate`). No FTQ operations, no BAC state transitions, no `bacResteer()` path. Prediction is inline via `updatePC()`.
-
-**Trigger:** Coupled mode active.
-
-**Pseudo code:**
-```
-checkAndUpdateBPUSignals(tid):
-    // Only commit/decode squash and training
-    if bc_commit_squash[tid]:
-        bpu_squash(...)
-    if bc_done_seqnum[tid]:
-        bpu_update(...)
-    if bc_decode_squash[tid]:
-        bpu_squash(...)
-    bacStatus[tid] = Idle  // forced
 ```
 
 ---
 
 ## 4. Timing Information
 
-### 4.1 Pipeline Stage Timing (Decoupled Mode)
+### 4.1 Pipeline Stage Timing
 
 ```
 Phase 1 (combinational): checkSignalsAndUpdate()          — 50–100 ps
@@ -584,13 +449,10 @@ Phase 3 (registered):     FTQ write + bacPC latch + status — 80–150 ps
 
 ### 4.2 Critical Path Budget
 
-| Mode / Path | Worst-Case (ps) | Notes |
-|-------------|:---:|-------|
-| Decoupled, `requiresBTBHit=true` | 460–720 | BTB tag → BTB data → RAS → Dir Pred → Target Mux |
-| Decoupled, `requiresBTBHit=false` | 380–550 | BTB tag+data ∥ RAS+Dir Pred → Target Mux |
-| Coupled, branch (`updatePC`) | 405–600 | isControl → BPU predict → setPredTarg |
-| Coupled, non-branch | 25–50 | isControl → advancePC |
-| Decoupled, `updatePC` (non-critical) | 35–70 | isControl → FTQ metadata read |
+| Path | Worst-Case (ps) | Notes |
+|------|:---:|-------|
+| `requiresBTBHit=true` | 460–720 | BTB tag → BTB data → RAS → Dir Pred → Target Mux |
+| `requiresBTBHit=false` | 380–550 | BTB tag+data ∥ RAS+Dir Pred → Target Mux |
 
 **Mitigation for >=2 GHz:** Two-cycle pipelined BTB+RAS reduces per-cycle critical path to ~360–610 ps.
 
@@ -602,19 +464,15 @@ Phase 3 (registered):     FTQ write + bacPC latch + status — 80–150 ps
 
 | Source | Latency | Sequence |
 |--------|:---:|-------|
-| Commit squash | 2 cycles | Cycle N: squash signal → Cycle N+1: squashBpuHistories + ftq.squash → Cycle N+2: Running |
+| Commit squash | 2 cycles | Cycle N: squash signal → Cycle N+1: bpu_squash(anchor) + ftq.squash → Cycle N+2: Running |
 | Decode squash | 1 cycle | Cycle N: squash signal → Cycle N+1: Running |
-| Fetch squash (bacResteer) | 2 cycles | Cycle N: bac_resteer_req → Cycle N+1: squashBpuHistories + ftq.squash + ack → Cycle N+2: Running |
-
-### 4.5 FTQLocked Recovery Latency
-
-Minimum 3 cycles: lock detection (N) → halt (N+1) → bacResteer/clearStates/unlock (N+K) → Running (N+K+1).
+| Fetch squash (bacResteer) | 2 cycles | Cycle N: bac_resteer_req → Cycle N+1: bpu_squash(anchor) + ftq.squash + ack → Cycle N+2: Running |
 
 ---
 
 ## 5. Major Data Flows
 
-### 5.1 Normal Decoupled-Mode Fetch Target Generation
+### 5.1 Normal Fetch Target Generation
 
 ```
 BAC reads backward bus signals → checkSignalsAndUpdate() → if Running:
@@ -631,41 +489,21 @@ BAC reads backward bus signals → checkSignalsAndUpdate() → if Running:
 | N+1 | — | Read `bac_to_ftq`, insert entry | Read `ftq_head_entry`, begin I-cache access |
 | N+2 | — | — | Consume instructions within FT range |
 
-### 5.2 Squash Flow (Commit/Decode)
+### 5.2 Squash Flow (Commit/Decode/Fetch)
 
 ```
-Commit/Decode squash signal → checkSignalsAndUpdate() priority 1/3:
-  squashBpuHistories(tid) → squash_to(oldest_anchor) on all 4 BPU SRAMs
+Commit/Decode/Fetch squash signal → checkSignalsAndUpdate() priority 1/3/4:
+  bpu_squash(anchor) → BPU internally does squash_to(oldest_anchor) on all 4 SRAMs, then corrective/simple squash
   squash(corrected_pc, tid) → flush FTQ, redirect bacPC, set Squashing
-  bpu_squash() → revert BPU main history (corrective or simple)
 Next cycle: Squashing → Running, generateFetchTargets() resumes from corrected PC
 ```
 
-### 5.3 Pre-Decode Reconciliation Flow
+### 5.3 BPU Training Flow (Commit Walk)
 
 ```
-Fetch pre-decodes branch → updatePC() → updatePreDecode():
-  Case 1 (normal match): clear bpu_history_valid on FTQ head
-  Case 2/3 (mismatch/multi-branch): squashBpuHistories() + lock FTQ + predict()
-  Case 4 (BTB miss): predict() for new branch, insert_after into hist_buf
-```
-
-### 5.4 FTQLocked Recovery Flow
-
-```
-Cycle N:   updatePreDecode() detects mismatch → squashBpuHistories() + ftq_lock
-Cycle N+1: BAC detects ftq_locked → FTQLocked, halts
-Cycle N+K: Fetch completes complex instruction → bacResteer() → clearStates() → ftq reset (unlocks)
-Cycle N+K+1: BAC resumes Running
-```
-
-### 5.5 BPU Training Flow (Commit Walk)
-
-```
-Commit signals doneSeqNum → BAC maps to bb_idx via ROB
-BAC sends bpu_update_valid + bpu_update_bb_idx + bpu_update_tid
-BPU walks hist_buf from head[tid] to commit_bb_idx:
+Commit sends bc_commit_bb_idx → BAC initiates training walk from head[tid] to commit_bb_idx:
   For each entry: train cPred, commit iPred, commit RAS, update BTB, release_head
+  Walk terminates when curr_idx == commit_bb_idx
 ```
 
 ---
@@ -674,40 +512,37 @@ BPU walks hist_buf from head[tid] to commit_bb_idx:
 
 ### 6.1 Per-Thread Status FSM
 
-States: **Idle**, **Running**, **Squashing**, **Blocked** (unreachable in current implementation), **FTQFull**, **FTQLocked**.
+States: **Idle**, **Running**, **Squashing**, **FTQFull**.
 
 #### State Definitions
 
 | State | Encoding | bacPC | FTQ Activity | Description |
 |-------|:---:|:---:|---|-------------|
-| **Idle** | `000` | Held | No insert | Thread inactive or drain stalled |
-| **Running** | `001` | Advancing | Insert active | Actively generating fetch targets |
-| **Squashing** | `010` | Redirected | Squash issued | One-cycle transient; auto-transitions to Running |
-| **Blocked** | `011` | Held | No insert | Unreachable in current implementation |
-| **FTQFull** | `100` | Held | No insert | Back-pressure from FTQ; waiting for space |
-| **FTQLocked** | `101` | Held | No insert | Pre-decode mismatch; waiting for bacResteer recovery |
+| **Idle** | `00` | Held | No insert | Thread inactive or drain stalled |
+| **Running** | `01` | Advancing | Insert active | Actively generating fetch targets |
+| **Squashing** | `10` | Redirected | Squash issued | One-cycle transient; auto-transitions to Running |
+| **FTQFull** | `11` | Held | No insert | Back-pressure from FTQ; waiting for space |
 
 #### Complete Transition Table
 
 | # | Current State | Condition | Next State | Actions | Source |
 |---|:---:|---|:---:|---|---|
-| T1 | Any | `bc_commit_squash[tid]` | Squashing | `squashBpuHistories()` + `squash()` + `bpu_squash()` | Commit |
-| T2 | Any | `bc_decode_squash[tid]` | Squashing | `squashBpuHistories()` + `squash()` + `bpu_squash()` | Decode |
-| T3 | Any ≠ Squashing | `bac_resteer_req_valid` | Squashing | `squashBpuHistories()` + `squash()` + `bac_resteer_ack` | Fetch |
-| T4 | Any | `stalls_drain[tid]` | Idle | `squashBpuHistories()` + `ftq_squash` | Control |
-| T5 | Running | `ftq_locked[tid]` | FTQLocked | Halt generation | FTQ |
-| T6 | FTQLocked | `!ftq_locked[tid]` | Running | Resume generation | FTQ |
-| T7 | FTQFull | `!ftq_full[tid]` | Running | Resume generation | FTQ |
-| T8 | Squashing | (automatic, next cycle) | Running | Resume from corrected `bacPC` | Self |
-| T9 | Running | `ftq_full[tid]` | FTQFull | Halt generation | FTQ |
-| T10 | Idle | `ftq_ready[tid]` | Running | Begin generation | FTQ |
+| T1 | Any | `bc_commit_squash[tid]` | Squashing | `bpu_squash(anchor)` + `squash()` | Commit |
+| T2 | Any | `bc_decode_squash && bc_decode_tid == tid` | Squashing | `bpu_squash(anchor)` + `squash()` | Decode |
+| T3 | Any ≠ Squashing | `bac_resteer_req_valid` | Squashing | `bpu_squash(anchor)` + `squash()` + `bac_resteer_ack` | Fetch |
+| T4 | Any | `stalls_drain[tid]` | Idle | `bpu_squash(anchor)` + `ftq_squash` | Control |
+| T5 | Running/Squashing/FTQFull | `!ftq_ready[tid]` | Idle | Halt generation | FTQ |
+| T6 | FTQFull | `!ftq_full[tid]` | Running | Resume generation | FTQ |
+| T7 | Squashing | (automatic, next cycle) | Running | Resume from corrected `bacPC` | Self |
+| T8 | Running | `ftq_full[tid]` | FTQFull | Halt generation | FTQ |
+| T9 | Idle | `ftq_ready[tid]` | Running | Begin generation | FTQ |
 
 #### Transition Priority (Same-Cycle Arbitration)
 
 When multiple signals arrive in the same cycle, `bacStatus[tid]` uses a priority encoder:
 
 ```
-Priority: Commit squash > Decode squash > Fetch resteer > Drain > FTQ locked > FTQ unlocked
+Priority: Commit squash > Decode squash > Fetch resteer > Drain > FTQ not ready
           > FTQ not full > Squashing auto > FTQ full > FTQ ready
 ```
 
@@ -716,8 +551,6 @@ Priority: Commit squash > Decode squash > Fetch resteer > Drain > FTQ locked > F
 | Commit squash + Decode squash | Commit squash | → Squashing (commit PC wins) |
 | Commit squash + Drain | Commit squash | → Squashing |
 | Decode squash + Fetch resteer | Decode squash | → Squashing |
-| FTQ full + FTQ locked | FTQ locked | → FTQLocked |
-| FTQ not full + FTQ unlocked | FTQ not full | → Running |
 
 ### 6.2 Global Stage Activity FSM
 
@@ -734,7 +567,7 @@ Updated by `updateBACStatus()` at end of each cycle.
 
 ### 6.3 Hardware Write Arbitration for `bacStatus[tid]`
 
-In hardware, `bacStatus[tid]` must use a **priority encoder** on the write side. The priority order matches Section 3.2: squash signals (priorities 1–4) > drain (5) > FTQ status checks (6–9) > auto-transition (10) > restart (11). The `generateFetchTargets()` FTQ-full write has lower priority than any squash signal.
+In hardware, `bacStatus[tid]` must use a **priority encoder** on the write side. The priority order matches Section 3.2: squash signals (priorities 1–4) > drain (5) > FTQ not ready (6) > FTQ status checks (7–8) > auto-transition (9) > restart (10). The `generateFetchTargets()` FTQ-full write has lower priority than any squash signal.
 
 ---
 
@@ -748,4 +581,4 @@ In hardware, `bacStatus[tid]` must use a **priority encoder** on the write side.
 | `minInstSize` | 4 | — | Minimum instruction size in bytes (ISA-specific) |
 | `FTQSize` | 8 | — | FTQ entries per thread. Must satisfy: `FTQSize >= BPU_latency * maxFTPerCycle + Fetch_consumption_latency` |
 | `BasicBlockIdxWidth` | 8 | 8 | Bit width of `bb_idx` checkpoint index |
-| `MaxThreads` | 1 | — | Maximum number of SMT threads (decoupled mode limited to 1) |
+| `MaxThreads` | 1 | — | Maximum number of SMT threads |

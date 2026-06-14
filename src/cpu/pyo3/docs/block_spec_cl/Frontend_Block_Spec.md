@@ -37,8 +37,8 @@ transition from architectural to physical register naming.
 │     │                                                  │        │
 │     │ predict/update/squash/placeholder                │        │
 │     │                                                  │        │
-│  ┌──┴──────────┐                              updatePC│        │
-│  │  BPredUnit  │ ←────────────────────────────────────┘        │
+│  ┌──┴──────────┐                                       │        │
+│  │  BPredUnit  │ ←─────────────────────────────────────┘        │
 │  │             │                                                │
 │  │ ┌─────────┐ │                                                │
 │  │ │   BTB   │ │                                                │
@@ -87,8 +87,10 @@ attributes — and per-field decode functions: `decode_opClass(machInst, rv_type
 `decode_srcRegIdx(machInst, rv_type=1)`, etc.). Decode performs full instruction
 decode (populating opClass, register indices, flags) and early PC-relative
 branch mispredict detection. The BPredUnit is a shared resource accessed by
-BAC (prediction, squash, update) and Fetch (via `updatePC` /
-`updatePreDecode`).
+BAC (prediction, squash, update). Fetch does not directly access BPU;
+instead, Fetch reads predictions from FTQ entries and calls `bacResteer()`
+when pre-decode disagrees with a prediction, and BAC handles all BPU state
+management internally.
 
 The **Frontend→Control boundary** is at the `decode_to_rename` interface.
 Instructions crossing this boundary have complete architectural-level metadata
@@ -99,11 +101,11 @@ fetch, pre-decode, full decode, early mispredict) is internal to Frontend.
 
 | Block | Role | Key Data Structures |
 |-------|------|---------------------|
-| **BAC** | Branch target scan, fetch target generation, pre-decode reconciliation | Per-thread status FSM, FTQ write port |
+| **BAC** | Branch target scan, fetch target generation, pre-decode reconciliation (internal via `bacResteer()`) | Per-thread status FSM, FTQ write port |
 | **BPU** | Branch prediction (BTB, cPred, RAS, iPred) and checkpoint management | hist_buf, cPred/RAS/iPred checkpoint SRAMs |
 | **FTQ** | Fetch target queue between BAC and Fetch | StorageManager linked list |
 | **Fetch** | I-cache access, instruction extraction, pre-decode, fetchQueue drain | fetchBuffer, fetchQueue (StorageManager), I-cache outstanding request buffer |
-| **Decode** | Full instruction decode (opClass, register indices), early PC-relative mispredict detection, backpressure via skid buffer | Per-thread skid buffer |
+| **Decode** | Full instruction decode (opClass, register indices), early PC-relative mispredict detection, thread selection with RR+balance arbitration | Per-thread preload buffer (StorageManager), decode-to-rename buffer (StorageManager) |
 
 ### 1.5 Modes of Operation
 
@@ -200,7 +202,7 @@ index (used as `bb_idx` / checkpoint index).
 **`insert_after(tid, new_idx, pred_idx)`**
 
 Inserts a new entry after `pred_idx` in thread `tid`'s linked list. Used when
-placeholder entries are allocated during `updatePreDecode` (which occurs after
+placeholder entries are allocated during `bacResteer()` (which occurs after
 `predict()` allocations for subsequent fetch targets).
 
 ```
@@ -285,7 +287,7 @@ The linked list is chosen because:
 1. It supports **dynamic sharing** between threads — no wasted capacity when
    threads are unbalanced.
 2. It supports **middle insertion** for placeholder entries allocated during
-   `updatePreDecode` (which occur after `predict()` allocations for subsequent
+   `bacResteer()` (which occur after `predict()` allocations for subsequent
    fetch targets).
 3. The `next` array cost (N × log2(N) bits) is comparable to or less than the
    per-thread index queue alternative (T × N × log2(N) bits).
@@ -328,18 +330,17 @@ predict() → alloc() → bb_idx
     │
     ├── stored in FTQ entry as bb_idx
     │       │
-    │       └── updatePreDecode() reads bb_idx
+    │       └── Fetch reads FTQ entry predictions
     │               │
-    │               ├── Case 1 (normal match): bb_idx already in hist_buf
-    │               │       → clear bb_idx from FTQ entry
+    │               ├── Case 1 (normal match): popHead() auto-clears
+    │               │       bb_idx and bpu_history_valid on consumed entry
     │               │
-    │               ├── Case 2 (type mismatch): squashBpuHistories + lock FTQ + predict()
+    │               ├── Cases 2/3 (mismatch): bacResteer() → BAC internally
+    │               │       calls squashBpuHistories() + predict()
     │               │       → insert_after(pred_idx) into hist_buf linked list
     │               │
-    │               ├── Case 3 (multi-branch microcoded): squashBpuHistories + lock FTQ + predict()
-    │               │       → for non-last microops with no history
-    │               │
-    │               └── Case 4 (BTB miss branch): predict() allocates new bb_idx
+    │               └── Case 4 (BTB miss): bacResteer() → BAC internally
+    │                       calls predict() to allocate new bb_idx
     │                       → insert_after(pred_idx) into hist_buf linked list
     │
     └── bb_idx flows through pipeline:
@@ -372,27 +373,27 @@ BAC.generateFetchTargets():
 ### 3.3 Pre-Decode Reconciliation Flow
 
 ```
-Fetch processes instructions → calls BAC.updatePC() → BAC.updatePreDecode():
+Fetch reads predictions from FTQ entry → if pre-decode disagrees: bacResteer():
 
   Case 1 — Normal match (exit branch, type matches):
-    bb_idx = ft_entry.bb_idx
+    popHead() auto-clears bb_idx and bpu_history_valid on consumed FTQ entry
     // hist_buf entry already exists (allocated during predict())
     // No action needed on hist_buf
-    ft_entry.bb_idx = 0
-    ft_entry.bpu_history_valid = False
-    → popHead() succeeds
 
-  Case 2 — Type mismatch (exit branch, type differs):
-    squashBpuHistories(tid) → squash_to(oldest_bb_idx)
-    ftq.lock(tid)
-    predict() for corrected branch → new bb_idx
-    insert_after(pred_idx, new_bb_idx) into hist_buf linked list
+  Cases 2/3 — Mismatch (exit branch, type differs / multi-branch microcoded):
+    Fetch calls bacResteer(pc, tid)
+    BAC internally:
+      squashBpuHistories(tid) → squash_to(oldest_bb_idx)
+      ftq.lock(tid)
+      predict() for corrected branch → new bb_idx
+      insert_after(pred_idx, new_bb_idx) into hist_buf linked list
 
   Case 4 — BTB miss branch (branch not detected during generateFetchTargets):
-    predict(pc, seqnum, tid) → new bb_idx
-    insert_after(ft_entry.bb_idx, new_bb_idx) into hist_buf linked list
-    ft_entry.bb_idx = 0
-    ft_entry.bpu_history_valid = False
+    Fetch calls bacResteer(pc, tid)
+    BAC internally:
+      predict(pc, seqnum, tid) → new bb_idx
+      insert_after(ft_entry.bb_idx, new_bb_idx) into hist_buf linked list
+      popHead() auto-clears bb_idx and bpu_history_valid on consumed FTQ entry
 ```
 
 ### 3.4 Commit Flow
@@ -427,8 +428,8 @@ Commit signals doneSeqNum to BAC → BAC calls BPU.update(doneSeqNum, tid):
 | 2 | Decode early mispredict | Decode (internal) | Internal Frontend squash to Fetch; BPU correction via Decode→BAC signals | `squash(bb_idx, actually_taken, target, tid, from_commit=false)` | Yes |
 | 3 | Fetch resteer (popHead fail) | Fetch | `squashBpuHistories` + `ftq.squash` | None (FTQ-anchored only) | No |
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
-| 5 | PreDecode type mismatch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
-| 6 | PreDecode multi-branch | BAC (self) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
+| 5 | PreDecode type mismatch | BAC (via `bacResteer()`) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
+| 6 | PreDecode multi-branch | BAC (via `bacResteer()`) | `squashBpuHistories` + `ftq.lock` | None (fresh predict follows) | No |
 
 #### 3.5.2 FTQ-Level Squash (`squashBpuHistories`)
 
@@ -448,7 +449,7 @@ squashBpuHistories(tid):
        hist_buf.squash_to(tid, oldest_anchor) // set tail=oldest_anchor
   3. // FTQ cleanup is performed separately by the caller:
      //   - For squash types 1-4: ftq.squash(tid) clears all FTQ entries
-     //   - For PreDecode types 5-6: ftq.lock(tid) locks the FTQ instead
+     //   - For bacResteer() types 5-6: ftq.lock(tid) locks the FTQ instead
 ```
 
 **Key property**: Steps 2 is O(1) for prediction restart. The sub-predictor
@@ -459,7 +460,7 @@ checkpoint at `oldest_anchor`. The background FSM frees entries from
 **Note**: `squashBpuHistories()` only restores BPU state. FTQ cleanup
 (`ftq.squash` or `ftq.lock`) is performed by the caller (BAC) after
 `squashBpuHistories()` returns, because the FTQ action depends on the squash
-type (squash vs. lock for PreDecode cases).
+type (squash vs. lock for `bacResteer()` mismatch cases).
 
 #### 3.5.3 BPU-Level Squash (Corrective)
 
@@ -524,11 +525,12 @@ GHR state.
               └────────┬────────┘
                        │
           ┌────────────┼────────────┐
-          │ updatePreDecode         │ fetch resteer / drain
-          │ (normal match)          │
+          │ popHead()              │ fetch resteer / drain
+          │ (normal match:         │
+          │  auto-cleanup)         │
           ▼                         ▼
-   FTQ.bb_idx = 0      squashBpuHistories()
-   FTQ.bpu_history_valid   → squash_to(oldest_anchor)
+   bb_idx = 0            squashBpuHistories()
+   bpu_history_valid        → squash_to(oldest_anchor)
      = False                → ftq.squash(tid)
           │
           ▼
@@ -598,7 +600,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 |-------|-----|-----|-------|-----|
 | N | `generateFetchTargets()` → `predict()` → insert into FTQ | Enqueue | — | `predict()` allocates hist_buf + checkpoints |
 | N+1 | `generateFetchTargets()` (next FT) | — | `readHead()` → I-cache access | — |
-| N+2 | — | — | Pre-decode → `updatePC()` → `updatePreDecode()` | — |
+| N+2 | — | — | Pre-decode → read FTQ predictions → if mismatch: `bacResteer()` | — |
 | N+3 | — | `popHead()` | Next FT | — |
 | ... | ... | ... | ... | ... |
 | N+K | `checkSignalsAndUpdate()` → `update(doneSeqNum)` | — | — | Commit walk: train predictors, release checkpoints |
@@ -634,10 +636,9 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 | Interface | Direction | Trigger | Purpose |
 |-----------|-----------|---------|---------|
-| `predict_req` | BAC → BPU | `generateFetchTargets()`, `updatePreDecode` Cases 2/3/4 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
+| `predict_req` | BAC → BPU | `generateFetchTargets()`, `bacResteer()` Cases 2/3/4 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
 | `update_req` | BAC → BPU | Commit `doneSeqNum` (no squash) | Train predictors, release checkpoints. Multi-cycle. |
-| `squash_req` | BAC → BPU | Commit mispredict | Corrective squash: carries `bb_idx`. |
-| `squash_history_req` | BAC → BPU | `squashBpuHistories()` | Bulk squash FTQ-anchored histories. Carries `oldest_anchor`. |
+| `squash_req` | BAC → BPU | Commit mispredict, fetch resteer, drain | Unified squash: type=0 (bulk history, carries `oldest_anchor`), type=1 (corrective, carries `bb_idx`+`pc`+`taken`+`target`). Corrective subsumes bulk history since `bb_idx ≥ oldest_anchor`. |
 
 ### 6.2 BAC → FTQ
 
@@ -647,7 +648,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | `squash` | BAC → FTQ | Clear all entries for thread |
 | `lock` | BAC → FTQ | Lock FTQ for complex instruction handling |
 | `invalidate` | Fetch → FTQ | Block Fetch consumption (transition to Invalid) |
-| `clear_head_history` | BAC → FTQ | Clear bb_idx and bpu_history_valid on head entry (updatePreDecode normal match) |
+| `clear_head_history` | BAC → FTQ | Clear bb_idx and bpu_history_valid on head entry (auto-cleanup on `popHead()` for normal match) |
 
 ### 6.3 FTQ → Fetch
 
@@ -661,21 +662,27 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
-| `updatePC` / `updatePreDecode` | Fetch → BAC | Pre-decode reconciliation (combinational, within Fetch stage) |
-| `bacResteer` | Fetch → BAC | Signal squash after popHead failure |
+| `bacResteer` | Fetch → BAC | Signal pre-decode mismatch or popHead failure; BAC handles BPU state management internally (squashBpuHistories + predict) |
 
-### 6.5 Fetch → Decode (Internal Frontend)
+### 6.5 Fetch → Decode (Internal Frontend, Pull Model)
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
-| `fetch_to_decode` | Fetch → Decode | Pre-decoded instructions (registered, 1-cycle). See [Fetch_Block_Spec.md](Fetch_Block_Spec.md) Section 1.3 for signal details. |
+| `fd_tid_not_empty[MaxThreads]` | Fetch → Decode | Per-thread: fetchQueue has instructions available |
+| `fd_tid_count[MaxThreads]` | Fetch → Decode | Per-thread: number of instructions available |
+| `fd_tid_sel` | Decode → Fetch | Thread selected by Decode for this cycle's pull |
+| `fd_tid_sel_valid` | Decode → Fetch | Decode is pulling instructions this cycle |
+| `fd_valid[MaxWidth]` / `fd_insts[MaxWidth]` | Fetch → Decode | Instruction data (all from selected thread) |
+
+> **Pull model:** Decode selects which thread to accept. Fetch drains that thread's fetchQueue. All instructions in one beat belong to the same thread — no sorting needed.
 
 ### 6.6 Decode → Fetch (Internal Frontend)
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
 | `dec_squash_valid/seqnum/next_pc` | Decode → Fetch | Early PC-relative mispredict squash (internal Frontend signal, not on backward bus) |
-| `dec_block_fetch` / `dec_unblock_fetch` | Decode → Fetch | Backpressure: Rename stall/unstall propagated to Fetch |
+
+> **No block/unblock signals.** Backpressure is handled by the preload buffer's natural capacity — `preload_not_full[tid]` feeds back to Fetch. When the preload buffer for a thread is full, Fetch stops draining that thread's fetchQueue.
 
 ### 6.7 Decode → BAC (Internal Frontend)
 
@@ -688,11 +695,18 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 > **Note:** These replace the gem5 backward bus signals `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, `bc_decode_done_seqnum_to_fetch`, and `bc_decode_next_pc` (BAC consumer). Since both Decode and BAC are now in the Frontend, BPU correction is an internal Frontend signal, not a backward bus signal.
 
-### 6.8 Decode → Rename (Frontend→Control Boundary)
+### 6.8 Decode → Rename (Frontend→Control Boundary, StorageManager Buffer)
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
-| `decode_to_rename` | Decode → Rename | Fully decoded instructions with opClass, register indices, flags. This is the Frontend→Control boundary. See [Decode_Block_Spec.md](Decode_Block_Spec.md) Section 1.2 for signal details. |
+| `dr_push_valid/tid/insts/count` | Decode → Buffer | Push decoded instructions for selected thread |
+| `dr_pop_tid[MaxThreads]` | Rename → Buffer | Per-thread pop request |
+| `dr_pop_insts[MaxThreads][renameWidth]` | Buffer → Rename | Per-thread popped instruction data |
+| `dr_tid_count[MaxThreads]` | Buffer → Decode, Rename | Per-thread occupancy (for Decode balance + Rename availability) |
+| `dr_tid_not_empty[MaxThreads]` | Buffer → Decode, Rename | Per-thread has entries |
+| `dr_tid_not_full[MaxThreads]` | Buffer → Decode, Rename | Per-thread has room |
+
+> **StorageManager buffer:** Shared SRAM pool with per-thread linked lists and soft quota (same pattern as fetchQueue). Replaces the gem5 TimeBuffer. Supports per-thread count queries for both Decode (thread selection balance) and Rename (instruction availability). See [Decode_Block_Spec.md](Decode_Block_Spec.md) Section 1.2. |
 
 ### 6.9 Backward Control Bus → Frontend
 
@@ -700,17 +714,17 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 |--------|--------|---------|
 | `commitInfo[tid].squash` | Commit | Mispredict or pipeline flush |
 | `commitInfo[tid].doneSeqNum` | Commit | Branches to train (no squash) |
-| `renameInfo[tid].block` | Rename | Rename stall — Decode absorbs into skid buffer |
-| `renameInfo[tid].unblock` | Rename | Rename unstall — Decode drains skid buffer |
+| `renameInfo[tid].block` | Rename | Rename stall — Decode skips this thread in selection |
+| `renameInfo[tid].unblock` | Rename | Rename unstall — Decode may resume selecting this thread |
 | `stalls[tid].drain` | CPU | Drain for checkpoint/shutdown |
 
-> **Note:** Decode-originated signals (early mispredict squash, block/unblock) are now internal Frontend signals (Section 6.6) and no longer appear on the backward control bus.
+> **Note:** Decode-originated signals (early mispredict squash) are now internal Frontend signals (Section 6.6). Backpressure is handled by the preload buffer's natural capacity — no separate block/unblock signals from Decode to Fetch.
 
 ### 6.10 Eliminated Interfaces (vs. gem5 C++)
 
 | gem5 Interface | Why Eliminated |
 |----------------|---------------|
-| `placeholder_req` | Merged into `predict_req`. `updatePreDecode` calls `predict()` for BTB-miss branches instead of a separate lightweight placeholder. |
+| `placeholder_req` | Merged into `predict_req`. `bacResteer()` calls `predict()` for BTB-miss branches instead of a separate lightweight placeholder. |
 | `insert_req` | Eliminated. hist_buf entries are allocated at `predict()` time, not inserted later. |
 | `btb_lookup_req` (standalone) | Merged into `predict_req`. BTB lookup is part of the unified prediction pipeline. |
 
@@ -763,11 +777,11 @@ commit walk.
 ### 7.4 Why Placeholder Is Eliminated
 
 In gem5, `branchPlaceholder()` is a lightweight operation that allocates only a
-cPred checkpoint (no RAS, no iPred, no BTB lookup). It's called during
-`updatePreDecode` when a branch is discovered that the BTB missed during
-`generateFetchTargets`.
+cPred checkpoint (no RAS, no iPred, no BTB lookup). It's called during the
+gem5 `updatePreDecode` flow when a branch is discovered that the BTB missed
+during `generateFetchTargets`.
 
-In the hardware model, `updatePreDecode` simply calls `predict()` for the
+In the hardware model, `bacResteer()` internally calls `predict()` for the
 BTB-miss branch. The cost is identical:
 - BTB lookup: returns miss (fast — the BTB was already checked)
 - cPred lookup: allocates checkpoint (same as placeholder)

@@ -9,25 +9,59 @@
 
 ## 1. Interfaces and Signals
 
-### 1.1 Fetch → Decode: `fetch_to_decode` (Registered, 1-cycle)
+### 1.1 Fetch → Decode: Per-Thread Availability + Data Interface
 
-Internal Frontend interface. Instructions arrive from Fetch already pre-decoded (size, type, branch metadata).
+Internal Frontend interface. Fetch exposes per-thread instruction availability; Decode pulls instructions from a selected thread. Instructions arrive already pre-decoded (size, type, branch metadata).
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fd_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Dynamic instruction data |
-| `fd_size` | log2(MaxWidth+1) | Number of valid instructions (derivable from `fd_valid[]` popcount) |
+**Availability signals (combinational, from Fetch's fetchQueue):**
 
-### 1.2 Decode → Rename: `decode_to_rename` (Registered, 1-cycle)
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `fd_tid_not_empty[MaxThreads]` | MaxThreads | Fetch → Decode | Per-thread: fetchQueue has ≥1 instruction available |
+| `fd_tid_count[MaxThreads]` | log2(fetchQueueSize+1) × MaxThreads | Fetch → Decode | Per-thread: number of instructions available in fetchQueue |
 
-Frontend→Control boundary interface. Fully decoded instructions with register indices and opClass populated.
+**Data interface (registered, 1-cycle, pull model):**
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `dr_valid[MaxWidth]` | MaxWidth | Per-instruction valid signals |
-| `dr_insts[MaxWidth]` | MaxWidth × DynInstWidth | Dynamic instruction data |
-| `dr_size` | log2(MaxWidth+1) | Number of valid instructions (derivable from `dr_valid[]` popcount) |
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `fd_tid_sel` | log2(MaxThreads) | Decode → Fetch | Thread selected by Decode for this cycle's pull |
+| `fd_tid_sel_valid` | 1 | Decode → Fetch | Decode is pulling instructions this cycle |
+| `fd_valid[MaxWidth]` | MaxWidth | Fetch → Decode | Per-instruction valid signals (all from selected thread) |
+| `fd_insts[MaxWidth]` | MaxWidth × DynInstWidth | Fetch → Decode | Dynamic instruction data |
+| `fd_size` | log2(MaxWidth+1) | Fetch → Decode | Number of valid instructions |
+
+> **Pull model:** Decode selects which thread to accept (`fd_tid_sel`). Fetch drains that thread's fetchQueue and presents the data on `fd_valid`/`fd_insts`. All instructions in one beat belong to the same thread — no sorting needed.
+
+### 1.2 Decode → Rename: `decode_to_rename` Buffer Interface
+
+Frontend→Control boundary. A shared StorageManager-based buffer with per-thread linked lists (same pattern as fetchQueue). Decode pushes to the selected thread's tail; Rename pops from its thread's head.
+
+**Data write port (from Decode):**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `dr_push_valid` | 1 | Decode → Buffer | Push valid this cycle |
+| `dr_push_tid` | log2(MaxThreads) | Decode → Buffer | Thread to push instructions for |
+| `dr_push_insts[decodeWidth]` | decodeWidth × DynInstWidth | Decode → Buffer | Decoded instruction data |
+| `dr_push_count` | log2(decodeWidth+1) | Decode → Buffer | Number of instructions pushed |
+
+**Data read port (for Rename):**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `dr_pop_tid[MaxThreads]` | MaxThreads | Rename → Buffer | Per-thread pop request |
+| `dr_pop_insts[MaxThreads][renameWidth]` | MaxThreads × renameWidth × DynInstWidth | Buffer → Rename | Per-thread popped instruction data |
+| `dr_pop_count[MaxThreads]` | log2(renameWidth+1) × MaxThreads | Buffer → Rename | Per-thread: number of instructions popped |
+
+**Per-thread status (combinational, for both Decode and Rename):**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `dr_tid_count[MaxThreads]` | log2(decodeRenameBufSize+1) × MaxThreads | Buffer → Decode, Rename | Per-thread: number of entries in buffer |
+| `dr_tid_not_empty[MaxThreads]` | MaxThreads | Buffer → Decode, Rename | Per-thread: buffer has ≥1 entry |
+| `dr_tid_not_full[MaxThreads]` | MaxThreads | Buffer → Decode, Rename | Per-thread: buffer has room for more entries |
+
+> **StorageManager design:** Shared SRAM pool with per-thread linked lists and soft quota (same pattern as fetchQueue, see [Fetch_Block_Spec.md](Fetch_Block_Spec.md) Section 2.3). Total depth: `decodeRenameBufSize × numThreads`. Soft quota: `decodeRenameBufSize` entries per thread.
 
 ### 1.3 DynInst Fields at the Decode→Rename Boundary
 
@@ -59,19 +93,17 @@ Per-instruction field bundle. Fields marked (F) are set by Fetch; fields marked 
 
 > **Note:** `decodeTick` (gem5's `inst->decodeTick = curTick - inst->fetchTick`) is a software-only profiling field with no hardware equivalent. Omit in hardware.
 
-### 1.4 Decode → Fetch: Internal Frontend Squash/Backpressure Signals
+### 1.4 Decode → Fetch: Internal Frontend Squash Signals
 
-Internal Frontend signals for early mispredict and backpressure. These do NOT go through the backward control bus.
+Internal Frontend signals for early mispredict. These do NOT go through the backward control bus.
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `dec_squash_valid[MaxThreads]` | MaxThreads | Decode → Fetch | Early mispredict detected — redirect Fetch |
 | `dec_squash_next_pc[MaxThreads]` | PCStateWidth | Decode → Fetch | Corrected PC from decode mispredict |
 | `dec_squash_seqnum[MaxThreads]` | SeqNumWidth | Decode → Fetch | SeqNum of mispredicted instruction |
-| `dec_block_fetch[MaxThreads]` | MaxThreads | Decode → Fetch | Stop draining fetchQueue (Rename stall) |
-| `dec_unblock_fetch[MaxThreads]` | MaxThreads | Decode → Fetch | Resume draining fetchQueue |
 
-> **Block/unblock encoding:** Prefer a 2-bit encoded signal: `00` = no change, `01` = block, `10` = unblock, `11` = reserved. This avoids simultaneous block+unblock on the same thread.
+> **No block/unblock signals needed.** Backpressure is handled by the preload buffer's natural capacity — when the preload buffer for a thread is full, Fetch stops draining that thread's fetchQueue. The preload buffer exposes `preload_not_full[tid]` to Fetch.
 
 ### 1.5 Decode → BAC: Internal Frontend BPU Correction Signals
 
@@ -84,7 +116,7 @@ Internal Frontend signals for BPU correction on early mispredict. BAC consumes t
 | `dec_bpu_done_seqnum[MaxThreads]` | SeqNumWidth | Decode → BAC | SeqNum of mispredicted instruction (BPU squash point) |
 | `dec_bpu_redirect_pc[MaxThreads]` | PCStateWidth | Decode → BAC | Corrected target PC for BAC redirect |
 
-> **Note:** These signals replace the gem5 backward bus signals `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, `bc_decode_done_seqnum_to_fetch`, and `bc_decode_next_pc` (BAC consumer). Since both Decode and BAC are now in the Frontend, these are internal Frontend signals, not backward bus signals.
+> **Note:** These replace the gem5 backward bus signals `bc_decode_branch_mispredict_to_fetch`, `bc_decode_branch_taken_to_fetch`, `bc_decode_done_seqnum_to_fetch`, and `bc_decode_next_pc` (BAC consumer). Since both Decode and BAC are now in the Frontend, these are internal Frontend signals.
 
 ### 1.6 Backward Bus Signals Consumed by Decode
 
@@ -92,128 +124,152 @@ Signals from Rename and Commit that affect Decode behavior. These arrive via the
 
 | Signal | Width | Source | Timing | Description |
 |--------|-------|--------|--------|-------------|
-| `bc_rename_block[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename stall — Decode must absorb instructions |
-| `bc_rename_unblock[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume forwarding |
+| `bc_rename_block[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename stall — Decode should not select this thread |
+| `bc_rename_unblock[MaxThreads]` | MaxThreads | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume selecting this thread |
 | `bc_commit_squash[MaxThreads]` | MaxThreads | Commit | Combinational (same-cycle) | Pipeline squash from Commit |
 
-> **Note:** Decode does NOT consume `robSquashing` — only Rename and IEW read it.
+> **Note:** Decode does NOT consume `robSquashing` — only Rename and IEW read it. Backpressure is no longer signaled via `dec_block_fetch`/`dec_unblock_fetch` — the preload buffer and decode-to-rename buffer handle backpressure through their natural capacity management.
 
 ---
 
 ## 2. Internal Data Structures
 
-### 2.1 Per-Thread State
+### 2.1 Preload Buffer (Shared StorageManager)
+
+Replaces the gem5 `insts[tid]` and `skidBuffer[tid]` with a single unified buffer using the same StorageManager pattern as fetchQueue (see [Fetch_Block_Spec.md](Fetch_Block_Spec.md) Section 2.3).
+
+Shared DynInst FIFO pool with per-thread linked lists. All threads share a common SRAM pool with dynamic capacity sharing (soft quota). Each thread has its own head/tail/count for independent FIFO ordering.
+
+- **Total depth:** `preloadBufSize × numThreads` (shared pool)
+- **Soft quota:** `preloadBufSize` entries per thread (may exceed if other threads are below quota)
+- **Payload:** DynInst fields (same as fetchQueue)
+- **Operations:**
+  - `push_tail(tid, inst)`: Append DynInst at thread's tail (O(1)) — from Fetch pull
+  - `pop_head(tid)`: Remove oldest DynInst from thread's head (O(1)) — to Decode processing
+  - `flush_all(tid)`: Clear all entries for thread on squash — set `head/tail = INVALID`, `count = 0`, background FSM clears valid bits
+- **Status signals:**
+  - `preload_not_empty[tid]`: Per-thread has ≥1 entry (for Decode thread selection)
+  - `preload_count[tid]`: Per-thread occupancy (for Decode thread selection balance)
+  - `preload_not_full[tid]`: Per-thread has room (for Fetch backpressure)
+
+> **Role:** The preload buffer is the staging area between Fetch and Decode processing. It can be bypassed (instructions flow directly from Fetch to Decode in the same cycle) or used as a true staging buffer that cuts the path from the Fetch interface to Decode logic. When Decode selects a thread, it pops instructions from the preload buffer and processes them in the same cycle.
+
+### 2.2 Decode-to-Rename Buffer (Shared StorageManager)
+
+Same StorageManager pattern as preload buffer. Decode pushes decoded instructions; Rename pops them.
+
+- **Total depth:** `decodeRenameBufSize × numThreads` (shared pool)
+- **Soft quota:** `decodeRenameBufSize` entries per thread
+- **Operations:**
+  - `push_tail(tid, inst)`: From Decode
+  - `pop_head(tid)`: From Rename
+  - `flush_all(tid)`: On squash
+- **Status signals:**
+  - `dr_tid_not_empty[tid]`: Per-thread has ≥1 entry (for Rename)
+  - `dr_tid_count[tid]`: Per-thread occupancy (for Decode thread selection balance and Rename)
+  - `dr_tid_not_full[tid]`: Per-thread has room (for Decode push decision)
+
+### 2.3 Per-Thread State
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `decodeStatus[tid]` | 3-bit enum | FSM state (5 states, see Section 6) |
-| `stalls[tid].rename` | 1 | Rename backpressure active |
-| `insts[tid]` | FIFO ≤ MaxWidth entries | Per-thread instruction queue from current cycle's `fetch_to_decode`. Populated by `sortInsts()`. Sized for `MaxWidth` (not `decodeWidth`) because Fetch may deliver up to `MaxWidth` instructions for a single thread. |
-| `skidBuffer[tid]` | FIFO ≤ SkidBufferMax entries | Overflow buffer for instructions that cannot be forwarded due to downstream stall. Drained during Unblocking. |
-| `skidBufferEmpty[tid]` | 1 | Skid buffer is empty |
+| `decodeStatus[tid]` | 2-bit enum | FSM state (3 states: Running, Idle, Squashing — see Section 6) |
+| `stalls[tid].rename` | 1 | Rename backpressure active (from `bc_rename_block`) |
 
-### 2.2 Skid Buffer
-
-The skid buffer absorbs instructions when Rename stalls. It is a register-based circular buffer with the following properties:
-
-- **Depth:** `SkidBufferMax = (FetchToDecodeDelay + 1) × decodeWidth`. Derivation: when Decode asserts `dec_block_fetch[tid]`, Fetch stops sending, but instructions already in the `fetch_to_decode` pipeline registers continue to arrive. The TimeBuffer has `FetchToDecodeDelay + 1` slots, each carrying up to `decodeWidth` instructions. In the worst case, all slots contain valid instructions for the blocked thread.
-- **Purpose:** When Rename asserts `bc_rename_block`, Decode cannot forward instructions. Incoming instructions from Fetch are absorbed into the skid buffer. When Rename unstalls (`bc_rename_unblock`), the skid buffer is drained first before new instructions are forwarded.
-- **Squash behavior:** On squash (from Commit or internal early mispredict), the skid buffer is flushed entirely.
-- **Implementation:** Single write port (from `skidInsert`), single read port (to Rename during Unblocking). Head/tail pointers and occupancy counter (`log2(SkidBufferMax + 1)` bits).
-
-### 2.3 Global State
+### 2.4 Global State
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `toRenameIndex` | log2(MaxWidth+1) | Global instruction slot counter for `decode_to_rename` output. Shared across all threads — total instructions forwarded per cycle cannot exceed `decodeWidth`. |
-| `wroteToTimeBuffer` | 1 | Activity flag: Decode produced output or drove backward signals this cycle |
+| `rr_ptr` | log2(MaxThreads) | Round-robin arbitration pointer for thread selection |
+| `wroteToTimeBuffer` | 1 | Activity flag: Decode produced output or drove signals this cycle |
 
 ---
 
 ## 3. Functionalities
 
-### 3.1 Instruction Sorting (`sortInsts`)
+### 3.1 Thread Selection (`selectThread`)
 
-**Description:** Partition incoming `fd_insts[]` into per-thread `insts[tid]` queues based on each instruction's `tid` field. Executed at the start of each cycle before signal processing.
+**Description:** Select which thread to decode this cycle using round-robin arbitration with decode-to-rename buffer balance check. Decode processes exactly one thread per cycle — all `decodeWidth` slots go to the selected thread.
 
-**Trigger:** Start of cycle (phase 2).
+**Trigger:** Start of decode phase (phase 3).
 
-**Input data:** `fd_valid[]`, `fd_insts[]` from `fetch_to_decode`.
+**Input data:** `fd_tid_not_empty[tid]`, `dr_tid_not_full[tid]`, `dr_tid_count[tid]`, `bc_rename_block[tid]`, `bc_rename_unblock[tid]`, `rr_ptr`.
 
-**Output data:** Per-thread `insts[tid]` queues populated.
-
-**Pseudo code:**
-```
-for i in 0..MaxWidth-1:
-    if fd_valid[i]:
-        tid = fd_insts[i].tid
-        insts[tid].push(fd_insts[i])
-```
-
-### 3.2 Stall Signal Processing (`readStallSignals`)
-
-**Description:** Read backward bus signals from Rename each cycle. Update per-thread stall state.
-
-**Trigger:** Start of signal processing (phase 3).
-
-**Input data:** `bc_rename_block[tid]`, `bc_rename_unblock[tid]`.
-
-**Output data:** `stalls[tid].rename` updated.
+**Output data:** `fd_tid_sel`, `fd_tid_sel_valid`.
 
 **Pseudo code:**
 ```
-if bc_rename_block[tid]:
-    stalls[tid].rename = true
-if bc_rename_unblock[tid]:
-    stalls[tid].rename = false
+selectThread():
+    // Update stall state from backward bus
+    for tid in 0..MaxThreads-1:
+        if bc_rename_block[tid]:   stalls[tid].rename = true
+        if bc_rename_unblock[tid]: stalls[tid].rename = false
+
+    // Round-robin with balance check
+    start = rr_ptr
+    for i in 0..MaxThreads-1:
+        tid = (start + i) % MaxThreads
+        // Thread eligible: has data, rename not stalled, decode-to-rename not full
+        if fd_tid_not_empty[tid]
+           && !stalls[tid].rename
+           && dr_tid_not_full[tid]:
+            fd_tid_sel = tid
+            fd_tid_sel_valid = 1
+            rr_ptr = (tid + 1) % MaxThreads   // advance for next cycle
+            return tid
+
+    // No eligible thread
+    fd_tid_sel_valid = 0
+    return -1
 ```
 
-> **Mutual exclusion:** `bc_rename_block` and `bc_rename_unblock` must not be simultaneously asserted for the same thread. Spurious unblock (when `stalls[tid].rename == false`) is a no-op in hardware.
+> **Balance consideration:** Threads with fewer entries in the decode-to-rename buffer (`dr_tid_count[tid]` is lower) are naturally preferred because `dr_tid_not_full[tid]` is more likely to be true. For finer-grained balance, the arbiter can skip threads whose `dr_tid_count[tid]` exceeds a threshold (e.g., skip if `dr_tid_count[tid] > decodeRenameBufSize / 2`).
 
-### 3.3 Instruction Forwarding (`decodeInsts`)
+### 3.2 Instruction Accept + Process (`decodeInsts`)
 
-**Description:** Forward instructions from `insts[tid]` (or `skidBuffer[tid]` if Unblocking) to `decode_to_rename`, up to `decodeWidth` per cycle globally. For each instruction, populate (D) fields from the instruction encoding.
+**Description:** Pull instructions from the selected thread's preload buffer (or directly from Fetch), populate (D) fields from the instruction encoding, perform early mispredict check, and push to the decode-to-rename buffer. All in the same cycle.
 
-**Trigger:** `decodeStatus[tid] == Running` or `Unblocking`, and instructions available.
+**Trigger:** `selectThread()` returned a valid tid.
 
-**Input data:** `insts[tid]` (Running) or `skidBuffer[tid]` (Unblocking).
+**Input data:** `fd_valid[]`, `fd_insts[]` from Fetch (for selected thread), or `preloadBuffer[tid]` head entries.
 
-**Output data:** `dr_valid[]`, `dr_insts[]` on `decode_to_rename`.
+**Output data:** Decoded instructions pushed to `decode_to_rename` buffer.
 
 **Pseudo code:**
 ```
-source = (decodeStatus[tid] == Unblocking) ? skidBuffer[tid] : insts[tid]
+decodeInsts(tid):
+    count = 0
 
-while toRenameIndex < decodeWidth && !source.empty:
-    inst = source.pop()
+    // Source: preload buffer head entries (may include data from this cycle's Fetch pull)
+    while count < decodeWidth && preloadBuffer[tid].count > 0:
+        inst = preloadBuffer[tid].pop_head()
 
-    // Skip squashed instructions
-    if inst.isSquashed(): continue
+        // Skip squashed instructions
+        if inst.isSquashed(): continue
 
-    // Populate (D) fields from instruction encoding
-    inst.opClass      = decode_opClass(machInst)
-    inst.numSrcRegs   = decode_numSrcRegs(machInst)
-    inst.numDestRegs  = decode_numDestRegs(machInst)
-    inst.flatDestReg[] = decode_destRegIdx(machInst)
-    inst.isNop        = (inst.opClass == No_OpClass)
-    inst.canIssue     = (inst.numSrcRegs == 0)
+        // Populate (D) fields from instruction encoding
+        inst.opClass       = decode_opClass(machInst)
+        inst.numSrcRegs    = decode_numSrcRegs(machInst)
+        inst.numDestRegs   = decode_numDestRegs(machInst)
+        inst.flatDestReg[] = decode_destRegIdx(machInst)
+        inst.isNop         = (inst.opClass == No_OpClass)
+        inst.canIssue      = (inst.numSrcRegs == 0)
 
-    // Forward to rename
-    dr_valid[toRenameIndex] = 1
-    dr_insts[toRenameIndex] = inst
-    toRenameIndex++
+        // Early mispredict check (Section 3.3)
+        if checkEarlyMispredict(inst, tid): break
 
-    // Early mispredict check (Section 3.4)
-    if checkEarlyMispredict(inst, tid): break
+        // Push to decode-to-rename buffer
+        decodeToRenameBuf.push_tail(tid, inst)
+        count++
 ```
 
-> **SMT bandwidth:** `decodeWidth` is a global budget shared across all threads. The `toRenameIndex` counter is shared — total instructions forwarded per cycle across all threads cannot exceed `decodeWidth`. Use round-robin arbitration across active threads for fair sharing.
+> **Same-cycle accept + process:** Instructions pulled from Fetch this cycle are pushed to the preload buffer first, then immediately popped by `decodeInsts()`. The preload buffer can be bypassed (combinational path) for the selected thread — instructions flow directly from Fetch through decode logic to the decode-to-rename buffer without intermediate register staging.
 
-### 3.4 Early Mispredict Detection
+### 3.3 Early Mispredict Detection
 
 **Description:** For direct PC-relative branches, compute the actual branch target and compare against the predicted target. On mismatch, squash Fetch and correct BPU internally within Frontend. Also detect control-miss (non-control instruction predicted as taken).
 
-**Trigger:** During `decodeInsts()`, for each instruction after forwarding.
+**Trigger:** During `decodeInsts()`, for each instruction after populating (D) fields.
 
 **Input data:** Current instruction's `isDirectCtrl`, `isUncondCtrl`, `readPredTaken`, `readPredTarg`, `pc`, encoded branch offset.
 
@@ -225,20 +281,20 @@ checkEarlyMispredict(inst, tid):
     // Case 1: Control miss — predicted taken but not a control instruction
     if inst.readPredTaken && !inst.isControl:
         corrected_pc = inst.pc + inst.size    // fallthrough
-        initiateDecodeSquash(inst, tid, corrected_pc, control_miss=true)
+        initiateDecodeSquash(inst, tid, corrected_pc)
         return true
 
     // Case 2: Direct branch mispredict
     if inst.isDirectCtrl && (inst.isUncondCtrl || inst.readPredTaken):
         actual_target = inst.pc + sign_extend(inst.branch_offset)  // branch target adder
         if actual_target != inst.readPredTarg:
-            initiateDecodeSquash(inst, tid, actual_target, control_miss=false)
+            initiateDecodeSquash(inst, tid, actual_target)
             return true
 
     return false
 ```
 
-**`initiateDecodeSquash(inst, tid, corrected_pc, control_miss)`:**
+**`initiateDecodeSquash(inst, tid, corrected_pc)`:**
 ```
     // Signal Fetch (internal Frontend)
     dec_squash_valid[tid] = 1
@@ -251,29 +307,23 @@ checkEarlyMispredict(inst, tid):
     dec_bpu_done_seqnum[tid] = inst.seqNum
     dec_bpu_redirect_pc[tid] = corrected_pc
 
-    // Clear backpressure if Blocked/Unblocking
-    if decodeStatus[tid] in {Blocked, Unblocking}:
-        dec_unblock_fetch[tid] = 1
-
     // Thread state
     decodeStatus[tid] = Squashing
 
-    // Mark younger instructions in current bundle as squashed
-    for younger_inst in insts[tid] where younger_inst.seqNum > inst.seqNum:
-        younger_inst.setSquashed()
+    // Flush preload buffer for this thread
+    preloadBuffer.flush_all(tid)
 
-    // Drain queues
-    insts[tid].clear()
-    skidBuffer[tid].clear()
+    // Flush decode-to-rename buffer entries for this thread
+    decodeToRenameBuf.flush_all(tid)
 ```
 
-> **Why no backward bus broadcast?** The mispredicted branch is still in Decode — it has not reached Rename yet. All younger wrong-path instructions are still in the Fetch→Decode pipeline (fetchQueue, insts, skid buffer). No wrong-path instructions exist in Rename/ROB/IEW, so there is nothing for Rename or Commit to squash. BPU correction is handled internally within Frontend via Decode→BAC signals.
+> **Why no backward bus broadcast?** The mispredicted branch is still in Decode — it has not reached Rename yet. All younger wrong-path instructions are still in the Frontend (fetchQueue, preload buffer). No wrong-path instructions exist in Rename/ROB/IEW, so there is nothing for Rename or Commit to squash.
 
-> **Single mispredict per cycle per thread:** On mispredict, `decodeInsts()` breaks out of the instruction loop immediately. Only the first (lowest seqNum) mispredict is detected per thread per cycle. Younger mispredicts are discarded by the queue drain.
+> **Single mispredict per cycle per thread:** On mispredict, `decodeInsts()` breaks out of the instruction loop immediately. Only the first (lowest seqNum) mispredict is detected per thread per cycle.
 
 > **Branch target adder:** A dedicated hardware adder computes `PC + sign_extended_immediate`. For `decodeWidth ≥ 8`, gate the adder with `isDirectCtrl` to reduce active adder count to 1–2 per cycle. For high-frequency targets, consider pipelining the adder at the cost of 1 additional cycle of mispredict detection latency.
 
-### 3.5 Squash-from-Commit Processing
+### 3.4 Squash-from-Commit Processing
 
 **Description:** When `bc_commit_squash[tid]` is asserted, Decode enters Squashing state for that thread.
 
@@ -281,70 +331,24 @@ checkEarlyMispredict(inst, tid):
 
 **Input data:** `bc_commit_squash[tid]`.
 
-**Output data:** `dec_unblock_fetch[tid]` (if was Blocked/Unblocking), `decodeStatus[tid] = Squashing`.
+**Output data:** `decodeStatus[tid] = Squashing`, preload buffer and decode-to-rename buffer flushed for tid.
 
 **Pseudo code:**
 ```
 squashFromCommit(tid):
-    // Clear backpressure if Blocked/Unblocking
-    if decodeStatus[tid] in {Blocked, Unblocking}:
-        dec_unblock_fetch[tid] = 1
-
     decodeStatus[tid] = Squashing
-
-    // Mark all instructions in current bundle for this thread as squashed
-    for inst in insts[tid]:
-        inst.setSquashed()
-
-    // Drain queues
-    insts[tid].clear()
-    skidBuffer[tid].clear()
+    preloadBuffer.flush_all(tid)
+    decodeToRenameBuf.flush_all(tid)
 ```
 
-> **Squash priority:** When both `bc_commit_squash[tid]` and a decode-initiated mispredict are detected in the same cycle, the commit squash takes priority. Evaluation order: (1) commit squash, (2) rename stall, (3) decode mispredict.
+> **Squash priority:** When both `bc_commit_squash[tid]` and a decode-initiated mispredict are detected in the same cycle, the commit squash takes priority.
 
-### 3.6 Backpressure Management (Skid Buffer Protocol)
-
-**Description:** When Rename stalls, absorb excess instructions into the skid buffer and signal Fetch to stop sending. When Rename unstalls, drain the skid buffer before forwarding new instructions.
-
-**Trigger:** `bc_rename_block[tid]` or `bc_rename_unblock[tid]` from backward bus.
-
-**Input data:** `bc_rename_block[tid]`, `bc_rename_unblock[tid]`, `insts[tid]`, `skidBuffer[tid]`.
-
-**Output data:** `dec_block_fetch[tid]`, `dec_unblock_fetch[tid]`, `skidBuffer[tid]` updated.
-
-**Pseudo code:**
-```
-block(tid):
-    // Move all remaining insts[tid] to skid buffer
-    while !insts[tid].empty:
-        skidBuffer[tid].push(insts[tid].pop())
-    // Signal Fetch to stop (unless unblock already pending)
-    if !dec_unblock_fetch[tid]:
-        dec_block_fetch[tid] = 1
-    else:
-        dec_unblock_fetch[tid] = 0   // clear pending unblock instead
-
-unblock(tid):
-    if skidBuffer[tid].empty:
-        dec_unblock_fetch[tid] = 1
-        decodeStatus[tid] = Running
-    else:
-        decodeStatus[tid] = Unblocking
-```
-
-**Skid buffer while Blocked:** Each cycle, `sortInsts()` populates `insts[tid]` with new Fetch arrivals, then `block(tid)` moves them to `skidBuffer[tid]`. No instructions are lost.
-
-**Skid buffer while Unblocking:** Instructions are drained from `skidBuffer[tid]` (up to `decodeWidth`). New Fetch arrivals are also moved to `skidBuffer[tid]` via `skidInsert()`. When skid buffer empties, assert `dec_unblock_fetch[tid]` and transition to `Running`.
-
-> **Block/unblock mutual exclusion:** When `block(tid)` transitions to Blocked, if a pending `dec_unblock_fetch[tid]` is already set, clear the unblock instead of asserting block. This prevents simultaneous block+unblock on the same cycle.
-
-### 3.7 Micro-Op and Serialization Pass-Through
+### 3.5 Micro-Op and Serialization Pass-Through
 
 **Description:** Decode does not perform micro-op expansion (happens in Fetch) or serialization handling (happens in Rename). Both pass through unchanged.
 
-- **Micro-ops:** Each micro-op is an independent `DynInst` with its own `seqNum`, indistinguishable from non-micro-op instructions. The `fd_inst_is_macroop` flag passes through unchanged.
-- **Serialization:** `SerializeBefore`/`SerializeAfter` flags are ISA-level immutable properties. Rename detects them and handles serialization logic. Decode does not inspect or modify them. A `SerializeBefore` instruction causes Rename to assert `bc_rename_block`, which stalls Decode via the normal backpressure path.
+- **Micro-ops:** Each micro-op is an independent `DynInst` with its own `seqNum`, indistinguishable from non-micro-op instructions.
+- **Serialization:** `SerializeBefore`/`SerializeAfter` flags are ISA-level immutable properties. Rename detects them and handles serialization. A `SerializeBefore` instruction causes Rename to assert `bc_rename_block`, which prevents Decode from selecting that thread.
 
 ---
 
@@ -354,21 +358,18 @@ unblock(tid):
 
 | Phase | Action | Signals Read | Signals Written |
 |-------|--------|-------------|-----------------|
-| 1. Reset | Clear `wroteToTimeBuffer`, `toRenameIndex` | — | — |
-| 2. Input sort | `sortInsts()` — partition `fetch_to_decode` into per-thread `insts[tid]` | `fd_valid[]`, `fd_insts[]` | `insts[tid]` |
-| 3. Signal check (per thread) | `checkSignalsAndUpdate(tid)` — read backward bus, update state machine | `bc_commit_squash[tid]`, `bc_rename_block[tid]`, `bc_rename_unblock[tid]` | `dec_block_fetch[tid]`, `dec_unblock_fetch[tid]`, `decodeStatus[tid]` |
-| 4. Decode (per thread) | `decodeInsts(tid)` — forward or stall | `decodeStatus[tid]`, `insts[tid]`, `skidBuffer[tid]` | `dr_valid[]`, `dr_insts[]`, `dec_squash_*`, `dec_bpu_*` |
-| 5. Status update | `updateStatus()` — global Active/Inactive | `decodeStatus[]` | Global `_status` |
-| 6. Activity check | If `wroteToTimeBuffer`, notify CPU | `wroteToTimeBuffer` | — |
-
-> **Ordering constraint:** `checkSignalsAndUpdate(tid)` runs before `decodeInsts(tid)` for each thread. When a stall is detected, `block(tid)` (which calls `skidInsert(tid)`) executes before `decode()` inspects the thread state. By the time `decode()` sees `Blocked`, the skid buffer has already absorbed the current cycle's instructions.
+| 1. Reset | Clear `wroteToTimeBuffer` | — | — |
+| 2. Fetch pull | If thread selected, pull instructions from Fetch into preload buffer | `fd_tid_not_empty[]`, `dr_tid_not_full[]` | `fd_tid_sel`, `fd_tid_sel_valid`, preload buffer write |
+| 3. Thread selection + decode | `selectThread()` + `decodeInsts(tid)` — select thread, process instructions | `bc_commit_squash[]`, `bc_rename_block[]`, `bc_rename_unblock[]`, preload buffer, decode-to-rename buffer status | `decodeStatus[]`, decode-to-rename buffer write, `dec_squash_*`, `dec_bpu_*` |
+| 4. Status update | `updateStatus()` — global Active/Inactive | `decodeStatus[]` | Global `_status` |
+| 5. Activity check | If `wroteToTimeBuffer`, notify CPU | `wroteToTimeBuffer` | — |
 
 ### 4.2 Pipeline Latency Summary
 
 | Path | Latency | Notes |
 |------|---------|-------|
-| Fetch → Decode | `FetchToDecodeDelay` cycles (registered) | Forward pipeline register |
-| Decode → Rename | `DecodeToRenameDelay` cycles (registered) | Forward pipeline register |
+| Fetch → Decode (preload buffer) | 0 cycles (bypass) or 1 cycle (staged) | Preload buffer can be bypassed or used as staging register |
+| Decode → Rename (decode-to-rename buffer) | 0 cycles (combinational read) | Rename reads directly from buffer head |
 | Rename → Decode (block/unblock) | Combinational (same-cycle) | Per top-level spec timing recommendation |
 | Commit → Decode (squash) | Combinational (same-cycle) | Per top-level spec timing recommendation |
 | Decode → Fetch (squash/redirect) | Combinational (same-cycle) | Internal Frontend signal |
@@ -377,21 +378,22 @@ unblock(tid):
 ### 4.3 Early Mispredict Recovery Timeline
 
 ```
-Cycle N (phase 4):   Detect mispredict during decodeInsts()
+Cycle N (phase 3):   Detect mispredict during decodeInsts()
                      Drive dec_squash_* and dec_bpu_* signals (combinational)
                      Fetch and BAC see signals same cycle
                      Set decodeStatus[tid] = Squashing
-                     Drain insts[tid] and skidBuffer[tid]
+                     Flush preload buffer and decode-to-rename buffer for tid
 
 Cycle N+1:           decodeStatus[tid] = Running (if no commit squash, no rename stall)
                      Fetch resumes from corrected PC
                      BAC resumes generateFetchTargets() from corrected PC
 
-Cycle N+1+FetchToDecodeDelay:
-                     First instructions from corrected PC arrive at Decode
+Cycle N+1+FetchLatency:
+                     First instructions from corrected PC arrive in fetchQueue
+                     → available for Decode selection
 ```
 
-**Total mispredict penalty:** 1 cycle of Squashing + `FetchToDecodeDelay` cycles of fetch bubble.
+**Total mispredict penalty:** 1 cycle of Squashing + fetch latency until corrected-path instructions are available.
 
 ---
 
@@ -400,11 +402,11 @@ Cycle N+1+FetchToDecodeDelay:
 ### 5.1 Normal Decode Flow
 
 ```
-Fetch → fetch_to_decode (registered) → sortInsts() → insts[tid]
-    ↓
-decodeInsts(): populate (D) fields, forward to decode_to_rename
-    ↓
-decode_to_rename (registered) → Rename
+Fetch (fetchQueue) → fd_tid_not_empty[] → Decode selectThread()
+    ↓ (pull selected thread)
+Preload buffer (bypass or staged) → decodeInsts()
+    ↓ populate (D) fields, early mispredict check
+Decode-to-rename buffer → Rename (pop_head)
 ```
 
 ### 5.2 Early Mispredict Flow
@@ -415,7 +417,7 @@ Decode detects direct PC-relative branch target mismatch
     → dec_bpu_*[tid] = 1 (internal Frontend signal to BAC for BPU correction)
     → Fetch: doSquash(corrected_pc) on next cycle
     → BAC: squashBpuHistories() + bpu.squash() + redirect
-    → Decode: drain insts[tid] and skidBuffer[tid]
+    → Decode: flush preload buffer + decode-to-rename buffer for tid
     → No backward bus broadcast needed
 ```
 
@@ -423,115 +425,64 @@ Decode detects direct PC-relative branch target mismatch
 
 ```
 Rename stalls → bc_rename_block[tid] → Decode
-    → block(tid): absorb insts[tid] into skidBuffer[tid]
-    → dec_block_fetch[tid] = 1 → Fetch stops draining fetchQueue
+    → Decode skips this thread in selectThread()
+    → Preload buffer for tid accumulates instructions from Fetch
+    → When preload buffer full: Fetch stops draining that thread's fetchQueue
+      (natural backpressure via preload_not_full[tid])
 
 Rename unstalls → bc_rename_unblock[tid] → Decode
-    → Unblocking: drain skidBuffer[tid] first (up to decodeWidth/cycle)
-    → When skidBuffer empty: dec_unblock_fetch[tid] = 1 → Fetch resumes
-    → Transition to Running
+    → Decode may select this thread again in selectThread()
+    → Preload buffer drains naturally as Decode processes the thread
 ```
 
 ### 5.4 Commit Squash Flow
 
 ```
 Commit squash → bc_commit_squash[tid] → Decode
-    → If Blocked/Unblocking: dec_unblock_fetch[tid] = 1
     → decodeStatus[tid] = Squashing
-    → Flush insts[tid] and skidBuffer[tid]
-    → Next cycle: Running (or Blocked if rename stall persists)
+    → Flush preload buffer and decode-to-rename buffer for tid
+    → Next cycle: Running (if rename not stalled)
 ```
 
 ---
 
 ## 6. Control FSM States, Transitions and Actions
 
-### 6.1 Per-Thread Decode FSM (5 States)
+### 6.1 Per-Thread Decode FSM (3 States)
 
 ```
-        ┌──────────────────────────────────────────────────┐
-        │                                                  │
-        ▼                                                  │
-   ┌─────────┐  stall from     ┌─────────┐  skid drained  │
-   │ Running  │───Rename──────►│ Blocked  │────────────────┤
-   └─────────┘                 └─────────┘                │
-        │ ▲                        │ ▲                    │
-        │ │  squash from           │ │ stall cleared      │
-        │ │  Commit                ▼ │                    │
-        │ │                   ┌───────────┐               │
-        │ │◄──────────────────│Unblocking │               │
-        │ │   skid drained    └───────────┘               │
-        │ │                    (drains skid)              │
-        │ │                                               │
-        │ │   squash from    ┌───────────┐                │
-        │ └────Commit────────│ Squashing │                │
-        │   (or decode       └───────────┘                │
-        │    mispredict)          │                       │
-        │                         │ next cycle            │
-        │                         ▼                       │
-        │                    ┌─────────┐                  │
-        └────────────────────│ Running │──────────────────┘
-                             └─────────┘
-                              (resume normal)
-
-  Note: Squashing may also transition directly to Blocked
-  if a rename stall persists (see transition table below).
+   ┌─────────┐    squash from     ┌───────────┐
+   │ Running  │───Commit or──────→│ Squashing │
+   │  / Idle  │   decode mispr    └───────────┘
+   └─────────┘                         │
+        ▲                              │ next cycle
+        │                              ▼
+        └────────────────────── ┌─────────┐
+                                 │ Running │
+                                 └─────────┘
 ```
 
 ### 6.2 State Descriptions
 
 | State | Encoding | Description |
 |-------|----------|-------------|
-| `Running` | 0 | Normal decode. Consuming from `insts[tid]`. Forwarding up to `decodeWidth` instructions to Rename. Early mispredict detection active. |
-| `Idle` | 1 | No instructions to process. Functionally identical to `Running` — same code path. Distinction exists for statistics tracking only. |
-| `Squashing` | 2 | Thread is squashing. All queues drained. No instruction processing. |
-| `Blocked` | 3 | Rename backpressure active. Instructions accumulating in skid buffer. No forwarding. |
-| `Unblocking` | 4 | Draining skid buffer. New Fetch arrivals also go to skid buffer. When skid empty, assert unblock and transition to `Running`. |
+| `Running` | 0 | Normal decode. Eligible for thread selection. Preload buffer may have instructions. |
+| `Idle` | 1 | No instructions to process. Functionally identical to `Running` — same code path. Distinction for statistics tracking only. |
+| `Squashing` | 2 | Thread is squashing. Buffers flushed. Not eligible for thread selection. |
+
+> **No Blocked/Unblocking states needed.** When Rename stalls for a thread, Decode simply skips that thread in `selectThread()`. The preload buffer naturally absorbs instructions from Fetch. No separate skid buffer or block/unblock protocol is required.
 
 ### 6.3 State Transition Table
 
 | Current State | Condition | Next State | Actions |
 |---------------|-----------|------------|---------|
-| Running/Idle | `bc_commit_squash[tid]` | Squashing | `squashFromCommit(tid)` — drain queues, signal Fetch unblock if was Blocked/Unblocking |
-| Running/Idle | `stalls[tid].rename` (set by `bc_rename_block[tid]`) | Blocked | `block(tid)` — move insts to skid, assert `dec_block_fetch[tid]` (unless `dec_unblock_fetch[tid]` pending, then clear unblock) |
-| Running/Idle | Early mispredict detected | Squashing | `initiateDecodeSquash()` — drive internal Frontend squash + BPU correction signals, drain queues |
-| Running/Idle | No stall, has instructions | Running | `decodeInsts(tid)` — forward to Rename |
-| Running/Idle | No stall, no instructions | Running | No work this cycle |
-| Blocked | `bc_commit_squash[tid]` | Squashing | Assert `dec_unblock_fetch[tid]`, drain queues |
-| Blocked | `!stalls[tid].rename` (cleared by `bc_rename_unblock[tid]`) | Unblocking | `unblock(tid)` — if skid buffer empty, immediately assert `dec_unblock_fetch[tid]` and transition to `Running` |
-| Blocked | `stalls[tid].rename` still set | Blocked | Stay blocked; `skidInsert(tid)` moves new arrivals to skid buffer |
-| Unblocking | `bc_commit_squash[tid]` | Squashing | Assert `dec_unblock_fetch[tid]`, drain queues |
-| Unblocking | Skid buffer empty | Running | Assert `dec_unblock_fetch[tid]` |
-| Unblocking | Skid buffer not empty | Unblocking | Drain from skid (up to `decodeWidth`), buffer new Fetch arrivals via `skidInsert(tid)` |
-| Squashing | `bc_commit_squash[tid]` deasserted, `!stalls[tid].rename` | Running | Resume normal operation |
-| Squashing | `bc_commit_squash[tid]` deasserted, `stalls[tid].rename` still set | Blocked | Direct transition — `checkStall(tid)` returns true before `Squashing→Running` check is reached |
-| Squashing | `bc_commit_squash[tid]` still set | Squashing | Stay squashing |
+| Running/Idle | `bc_commit_squash[tid]` | Squashing | `squashFromCommit(tid)` — flush preload buffer and decode-to-rename buffer |
+| Running/Idle | Early mispredict detected | Squashing | `initiateDecodeSquash()` — drive internal Frontend squash + BPU correction signals, flush buffers |
+| Running/Idle | No squash, eligible for selection | Running | `selectThread()` + `decodeInsts(tid)` |
+| Running/Idle | No squash, not selected | Running | No work this cycle for this thread |
+| Squashing | Next cycle | Running | Resume normal operation (may be immediately skipped by `selectThread()` if rename stall persists) |
 
-> **Transition priority:** (1) commit squash, (2) rename stall, (3) was Blocked → Unblocking, (4) was Squashing → Running. A commit squash always takes priority over a stall condition or a pending unblock.
-
-### 6.4 `checkSignalsAndUpdate` Logic
-
-```
-readStallSignals(tid)                      // update stalls[tid].rename
-
-if bc_commit_squash[tid]:
-    squashFromCommit(tid)
-    return true                            // status changed
-
-if checkStall(tid):
-    return block(tid)                      // may change status; calls skidInsert
-
-if decodeStatus[tid] == Blocked:
-    decodeStatus[tid] = Unblocking
-    unblock(tid)                           // attempt immediate unblock
-    return true
-
-if decodeStatus[tid] == Squashing:
-    decodeStatus[tid] = Running
-    return false                           // no status change affecting global
-
-return false                               // no change
-```
+> **Transition priority:** Commit squash > decode-initiated mispredict > normal decode.
 
 ---
 
@@ -539,12 +490,9 @@ return false                               // no change
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `decodeWidth` | 8 | Max instructions decoded per cycle (global budget across all threads) |
+| `decodeWidth` | 8 | Max instructions decoded per cycle (all from one thread) |
 | `MaxWidth` | 8 | Maximum instructions per cycle (pipeline width). `decodeWidth ≤ MaxWidth`. |
 | `MaxThreads` | 1 | Maximum hardware threads |
-| `SkidBufferMax` | 2 × decodeWidth | Per-thread skid buffer depth. Computed as `(FetchToDecodeDelay + 1) × decodeWidth`. |
-| `FetchToDecodeDelay` | 1 | Pipeline register delay from Fetch to Decode (cycles) |
-| `DecodeToRenameDelay` | 1 | Pipeline register delay from Decode to Rename (cycles) |
-| `DecodeQueueDepth` | 2 | Depth of Decode-to-Rename pipeline register FIFO. `DecodeToRenameDelay + 1`. |
-| `commitToDecodeDelay` | 0 | Combinational (same-cycle) per top-level spec |
-| `renameToDecodeDelay` | 0 | Combinational (same-cycle) per top-level spec |
+| `preloadBufSize` | 16 | Per-thread soft quota for preload buffer (shared pool: `preloadBufSize × numThreads`) |
+| `decodeRenameBufSize` | 16 | Per-thread soft quota for decode-to-rename buffer (shared pool: `decodeRenameBufSize × numThreads`) |
+| `fetchQueueSize` | 16 | Per-thread soft quota for Fetch's fetchQueue (see [Fetch_Block_Spec.md](Fetch_Block_Spec.md)) |

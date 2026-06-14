@@ -48,45 +48,40 @@ Per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry ind
 
 ### 1.3 BAC → BPU: `squash_req` (Registered)
 
-Corrective or simple squash. Two types distinguished by `bpu_squash_type`.
+Unified squash interface. Type field distinguishes bulk-history-only from corrective squash.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_squash_valid` | 1 | Squash request valid |
-| `bpu_squash_type` | 1 | `0` = simple (no correction), `1` = corrective (with direction/target correction) |
+| `bpu_squash_type` | 1 | `0` = bulk history only, `1` = corrective (with direction/target/pc correction) |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
-| `bpu_squash_bb_idx` | BasicBlockIdxWidth | `bb_idx` of the squashing branch |
+| `bpu_squash_bb_idx` | BasicBlockIdxWidth | `bb_idx` to squash to. For type=0: oldest FTQ anchor (`oldest_anchor`). For type=1: mispredicted branch `bb_idx` |
+| `bpu_squash_pc` | AddrWidth | Branch PC (valid when `type=1`). Sourced from ROB or Decode |
 | `bpu_squash_target` | AddrWidth | Correct target PC (valid when `type=1`) |
 | `bpu_squash_taken` | 1 | Actual branch direction (valid when `type=1`) |
 
-### 1.4 BAC → BPU: `squash_history_req` (Registered)
+**Type semantics:**
+- **type=0 (bulk history only):** `squash_to(bb_idx)` on all 4 BPU SRAMs. Used for fetch resteer, drain, and other non-corrective squash paths. `bb_idx` carries `oldest_anchor` from FTQ.
+- **type=1 (corrective):** `squash_to(bb_idx)` on all 4 BPU SRAMs, then correct the mispredicted entry at `bb_idx`. Subsumes the bulk history squash since `bb_idx ≥ oldest_anchor`. No separate `squashBpuHistories()` call needed — the corrective squash restores BPU state to the checkpoint at `bb_idx` directly.
 
-Bulk squash of FTQ-anchored speculative histories. Replaces per-entry `squashHistory()` with O(1) `squash_to()`.
-
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `bpu_squash_history_valid` | 1 | Bulk history squash valid |
-| `bpu_squash_history_tid` | ThreadIdWidth | Thread to squash |
-| `bpu_squash_history_anchor` | BasicBlockIdxWidth | Oldest FTQ anchor with `bpu_history_valid=1` |
-
-### 1.5 BPU → Pipeline Controller: Drain Status
+### 1.4 BPU → Pipeline Controller: Drain Status
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_drain_complete` | 1 | All BPU internal queues empty and fully drained |
 
-### 1.6 BPU → PMU: Performance Counters
+### 1.5 BPU → PMU: Performance Counters
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_perf_branches` | 1 | Pulse on every prediction request |
 | `bpu_perf_mispredicts` | 1 | Pulse on every committed misprediction |
 
-### 1.7 Internal Sub-Block Interfaces
+### 1.6 Internal Sub-Block Interfaces
 
 The BPredUnit orchestrates four sub-predictors. These are internal signal bundles, not externally visible.
 
-#### 1.7.1 BTB (Branch Target Buffer)
+#### 1.6.1 BTB (Branch Target Buffer)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -100,7 +95,7 @@ The BPredUnit orchestrates four sub-predictors. These are internal signal bundle
 | `btb_access_is_indirect` | 1 | BTB→BPU | Entry is an indirect branch |
 | `btb_access_is_uncond` | 1 | BTB→BPU | Entry is unconditional |
 | `btb_access_branch_type` | BranchTypeWidth | BTB→BPU | Branch type from BTB entry |
-| `btb_access_inst_size` | `log2(MaxInstSize+1)` | BTB→BPU | Instruction size |
+| `btb_access_inst_size` | 1 | BTB→BPU | Instruction size: `0`=16-bit, `1`=32-bit |
 | `btb_update_valid` | 1 | BPU→BTB | Install/update entry |
 | `btb_update_pc` | AddrWidth | BPU→BTB | Branch PC |
 | `btb_update_tid` | ThreadIdWidth | BPU→BTB | Thread ID |
@@ -110,10 +105,10 @@ The BPredUnit orchestrates four sub-predictors. These are internal signal bundle
 | `btb_update_is_return` | 1 | BPU→BTB | Return flag |
 | `btb_update_is_indirect` | 1 | BPU→BTB | Indirect flag |
 | `btb_update_is_uncond` | 1 | BPU→BTB | Unconditional flag |
-| `btb_update_inst_size` | `log2(MaxInstSize+1)` | BPU→BTB | Instruction size |
+| `btb_update_inst_size` | 1 | BPU→BTB | Instruction size: `0`=16-bit, `1`=32-bit |
 | `btb_flush` | 1 | BPU→BTB | Invalidate all entries |
 
-#### 1.7.2 Conditional Predictor (cPred)
+#### 1.6.2 Conditional Predictor (cPred)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -135,7 +130,7 @@ The BPredUnit orchestrates four sub-predictors. These are internal signal bundle
 | `cPred_squash_to_tid` | ThreadIdWidth | BPU→cPred | Thread ID |
 | `cPred_squash_to_bb_idx` | `log2(CondHistDepth)` | BPU→cPred | Checkpoint index to restore and truncate to |
 
-#### 1.7.3 RAS (Return Address Stack)
+#### 1.6.3 RAS (Return Address Stack)
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -156,7 +151,7 @@ The BPredUnit orchestrates four sub-predictors. These are internal signal bundle
 | `ras_commit_bb_idx` | `log2(RASHistDepth)` | BPU→RAS | Checkpoint index |
 | `ras_commit_mispredict` | 1 | BPU→RAS | Statistics only |
 
-#### 1.7.4 Indirect Predictor (iPred) — Optional
+#### 1.6.4 Indirect Predictor (iPred) — Optional
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -226,7 +221,6 @@ Per thread:
 
 **Operations:**
 - `alloc(tid)` → `bb_idx`: Allocate at tail. O(1).
-- `insert_after(tid, new_idx, pred_idx)`: Insert mid-list for BTB-miss branches. O(1).
 - `release_head(tid)`: Advance head on commit. O(1).
 - `squash_to(tid, bb_idx)`: Truncate tail to `bb_idx`. O(1) restart, background FSM cleanup.
 - `get_by_index(idx)`: Direct SRAM read. O(1).
@@ -310,7 +304,7 @@ predict(tid, pc):
     // RAS (gated by branch_detected)
     if ras && branch_detected:
         if btb_is_call:
-            return_addr ← pc + instSize
+            return_addr ← pc + (btb_inst_size ? 4 : 2)   // 1-bit: 0=16-bit, 1=32-bit
             rasHistIdx ← RAS.push(tid, return_addr)
         else if btb_is_return:
             return_addr ← RAS.pop(tid)
@@ -387,44 +381,45 @@ commitBranch(tid, bb_idx, entry, rob_entry):
 
 **Multi-cycle:** Process up to `commitWidth` entries per cycle. Steps 1–4 write independent SRAMs and may be parallelized.
 
-### 3.3 `squash()` — Simple Squash (type=0)
+### 3.3 `squash()` — Bulk History Only (type=0)
 
-**Description:** Bulk squash all entries younger than `bb_idx`. No correction applied to the entry at `bb_idx`.
+**Description:** Bulk squash all FTQ-anchored speculative histories. Restores BPU state to the checkpoint at `oldest_anchor`. Used for fetch resteer, drain, and other non-corrective squash paths.
 
 **Trigger:** `bpu_squash_valid=1` and `bpu_squash_type=0`.
 
-**Input:** `bpu_squash_tid`, `bpu_squash_bb_idx`.
+**Input:** `bpu_squash_tid`, `bpu_squash_bb_idx` (carries `oldest_anchor`).
 
 **Output:** None.
 
 **Pseudo code:**
 
 ```
-squash(tid, bb_idx):
-    hist_buf.squash_to(tid, bb_idx)
-    cPred.squash_to(tid, bb_idx)
-    RAS.squash_to(tid, bb_idx)
-    iPred.squash_to(tid, bb_idx)
-    // Background FSM frees entries from bb_idx+1 to old tail
+squash(tid, oldest_anchor):
+    if oldest_anchor >= 0:
+        hist_buf.squash_to(tid, oldest_anchor)
+        cPred.squash_to(tid, oldest_anchor)
+        RAS.squash_to(tid, oldest_anchor)
+        iPred.squash_to(tid, oldest_anchor)
+    // Background FSM frees entries from oldest_anchor+1 to old tail
 ```
 
 **Key property:** O(1) restart — tail pointer update completes in one cycle.
 
 ### 3.4 `squash()` — Corrective Squash (type=1)
 
-**Description:** Bulk squash younger entries, then correct the mispredicted entry at `bb_idx`.
+**Description:** Squash all entries younger than `bb_idx`, then correct the mispredicted entry at `bb_idx`. Subsumes the bulk history squash since `bb_idx ≥ oldest_anchor` — no separate `squashBpuHistories()` call needed.
 
 **Trigger:** `bpu_squash_valid=1` and `bpu_squash_type=1`.
 
-**Input:** `bpu_squash_tid`, `bpu_squash_bb_idx`, `bpu_squash_taken`, `bpu_squash_target`.
+**Input:** `bpu_squash_tid`, `bpu_squash_bb_idx`, `bpu_squash_pc`, `bpu_squash_taken`, `bpu_squash_target`.
 
 **Output:** None.
 
 **Pseudo code:**
 
 ```
-squash(tid, bb_idx, actually_taken, target):
-    // Step 1: Bulk squash younger entries (must precede correction)
+squash(tid, bb_idx, pc, actually_taken, target):
+    // Step 1: Bulk squash all younger entries (must precede correction)
     hist_buf.squash_to(tid, bb_idx)
     cPred.squash_to(tid, bb_idx)
     RAS.squash_to(tid, bb_idx)
@@ -441,11 +436,13 @@ squash(tid, bb_idx, actually_taken, target):
     // Step 4: Correct iPred — install correct target
     if iPred: iPred.correct(tid, bb_idx, pc, actually_taken, target, entry.type)
 
-    // Step 5: Correct RAS
+    // Step 5: Correct RAS — always apply if actuallyTaken
     if actually_taken:
         if isReturn(entry.type): RAS.pop(tid)
-        elif isCall(entry.type): RAS.push(tid, pc + instSize)
-    // If !actually_taken: no correction needed (squash_to already restored)
+        elif isCall(entry.type): RAS.push(tid, pc + (entry.inst_size ? 4 : 2))
+    // If !actually_taken: no correction needed (squash_to already restored
+    // pre-prediction state, and the branch was not taken so no RAS modification
+    // should exist)
 
     // Step 6: BTB update (if updateBTBAtSquash)
     if actually_taken && updateBTBAtSquash:
@@ -456,33 +453,12 @@ squash(tid, bb_idx, actually_taken, target):
 
 **RAS correction logic after `squash_to`:**
 
-| `actuallyTaken` | Action |
-|-----------------|--------|
-| `true` | Apply correct push (call) or pop (return) — `squash_to` undid prediction-time modification |
-| `false` | No correction — `squash_to` already restored correct pre-prediction state |
+| `actuallyTaken` | Action | Rationale |
+|-----------------|--------|-----------|
+| `true` | Apply correct push (call) or pop (return) | `squash_to` undid prediction-time modification; re-apply with correct direction |
+| `false` | No correction | `squash_to` already restored pre-prediction state; branch was not taken so no RAS modification should exist |
 
-### 3.5 `squashBpuHistories()` — Bulk History Squash
-
-**Description:** Bulk squash all FTQ-anchored speculative histories. Called by BAC before FTQ squash/lock.
-
-**Trigger:** `bpu_squash_history_valid=1`.
-
-**Input:** `bpu_squash_history_tid`, `bpu_squash_history_anchor`.
-
-**Output:** None.
-
-**Pseudo code:**
-
-```
-squashBpuHistories(tid, oldest_anchor):
-    if oldest_anchor >= 0:
-        cPred.squash_to(tid, oldest_anchor)
-        RAS.squash_to(tid, oldest_anchor)
-        iPred.squash_to(tid, oldest_anchor)
-        hist_buf.squash_to(tid, oldest_anchor)
-```
-
-### 3.6 `updateBTB()` — Internal BTB Update
+### 3.5 `updateBTB()` — Internal BTB Update
 
 **Description:** Install/update branch target in BTB with metadata. Called from `commitBranch()` and corrective squash.
 
@@ -491,12 +467,9 @@ squashBpuHistories(tid, oldest_anchor):
 - Skip BTB update for indirect branches when iPred is present (redundant)
 - When iPred is absent, indirect branches ARE installed in BTB as fallback
 
-### 3.7 Return Address Computation
+### 3.6 Return Address Computation
 
-**HW rule:** Always compute return address as `pc + instSize`. Do not implement ISA-specific `buildRetPC()` virtual dispatch — it is not synthesizable.
-
-For fixed-width ISAs (RISC-V): `instSize` is compile-time constant (4), so `return_addr = pc + 4`.
-For variable-width ISAs: `instSize` from BTB entry.
+**HW rule:** Return address = `pc + instSize`, where `instSize` is the 1-bit field from the BTB entry (`0`=16-bit → 2 bytes, `1`=32-bit → 4 bytes). Do not implement ISA-specific `buildRetPC()` virtual dispatch — it is not synthesizable.
 
 ---
 
@@ -606,23 +579,21 @@ Commit.doneSeqNum → BAC → bpu_update_valid + done_seqnum
 
 ```
 Commit/Decode mispredict → BAC
-  → squashBpuHistories(tid, oldest_anchor):
-      cPred/RAS/iPred/hist_buf.squash_to(oldest_anchor)
-  → bpu_squash_valid + type=1 + bb_idx + actually_taken + target
+  → bpu_squash_valid + type=1 + bb_idx + pc + actually_taken + target
   → BPU.squash():
       squash_to(tid, bb_idx) on all 4 SRAMs
       Correct cPred (replay GHR), iPred (install target), RAS (push/pop if actuallyTaken)
   → BAC resumes generateFetchTargets() from corrected PC
 ```
 
-### 5.4 Pre-Decode Reconciliation (BTB-Miss Branch)
+### 5.4 Bulk History Squash Flow (Non-Corrective)
 
 ```
-Fetch.updatePreDecode() discovers branch not in BTB
-  → bpu_predict_req_valid + pc
-  → BPU.predict() → new bb_idx
-  → hist_buf.insert_after(pred_idx, new_bb_idx)
-  → FTQ entry bb_idx cleared
+Fetch resteer / drain → BAC
+  → bpu_squash_valid + type=0 + bb_idx(=oldest_anchor)
+  → BPU.squash():
+      squash_to(tid, oldest_anchor) on all 4 SRAMs
+  → BAC resumes generateFetchTargets()
 ```
 
 ---
@@ -685,6 +656,6 @@ The BPredUnit is not a pipeline stage — it is a shared resource with no per-th
 | `commitWidth` | 8 | Max branches committed per cycle |
 | `instShiftAmt` | 2 | PC shift for predictor indexing (2 for RISC-V 4-byte inst) |
 
-**BTB entry storage (HW decomposition of C++ `StaticInstPtr`):** tag, target PC, BranchType, `is_call`, `is_return`, `is_indirect`, `is_uncond`, `inst_size`. For fixed-width ISAs, `inst_size` may be omitted (compile-time constant).
+**BTB entry storage (HW decomposition of C++ `StaticInstPtr`):** tag, target PC, BranchType, `is_call`, `is_return`, `is_indirect`, `is_uncond`, `inst_size` (1 bit: `0`=16-bit, `1`=32-bit).
 
 **BTB write port arbitration:** When `updateBTBAtSquash=true`, corrective squash BTB write takes priority over commit BTB write. When `false`, only commit path writes BTB (no conflict possible).
