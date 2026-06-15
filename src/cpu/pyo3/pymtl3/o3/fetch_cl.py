@@ -186,6 +186,7 @@ class FetchCL(Component):
         # Fixed-size arrays instead of dynamic dicts for performance
         # ===================================================================
         total_size = fetch_queue_size * max_threads
+        s._fq_total_size = total_size  # compile-time constant for bounded iteration
         s._fq_data = [None] * (total_size + 1)    # Index 0 = INVALID, 1..total_size are entries
         s._fq_next = [0] * (total_size + 1)       # Next pointer (0 = INVALID)
         s._fq_valid = [False] * (total_size + 1)  # Valid flag per entry
@@ -573,9 +574,9 @@ class FetchCL(Component):
             # RoundRobin: rotate through priority_list, find first eligible
             # (Fetch Block Spec Section 2.10 RoundRobin)
             # Use flag-based skip instead of O(N) list.remove()
-            start_idx = s._next_priority_idx % len(s._next_priority_list)
-            for offset in range(len(s._next_priority_list)):
-                idx = (start_idx + offset) % len(s._next_priority_list)
+            start_idx = s._next_priority_idx % s._max_threads
+            for offset in range(s._max_threads):
+                idx = (start_idx + offset) % s._max_threads
                 tid = s._next_priority_list[idx]
                 if s._thread_skip[tid]:
                     continue
@@ -792,8 +793,11 @@ class FetchCL(Component):
                 return
 
             # Drain per-thread fetch queue ring buffer into shared pool (B2)
-            # via CallerIfcCL drain interface
-            while s._per_thread[tid].get_fetch_queue_size() > 0:
+            # via CallerIfcCL drain interface.  Bounded by fetch_queue_size
+            # (compile-time constant) for RTL convertibility.
+            for _ in range(s._fetch_queue_size):
+                if s._per_thread[tid].get_fetch_queue_size() <= 0:
+                    break
                 insts = s._pt_drain[tid](1)
                 for inst in insts:
                     s._fq_push_tail(tid, inst)
@@ -903,13 +907,17 @@ class FetchCL(Component):
             if s._fq_is_empty(tid):
                 return
 
-            # Drain instructions from selected thread only
+            # Drain instructions from selected thread only.
+            # Bounded iteration by decode_width (compile-time constant)
+            # for RTL convertibility.
             drain_count = 0
             max_drain = s._decode_width
             valid_insts = []
             valid_flags = [False] * s._decode_width
 
-            while drain_count < max_drain and not s._fq_is_empty(tid):
+            for _ in range(s._decode_width):
+                if drain_count >= max_drain or s._fq_is_empty(tid):
+                    break
                 inst = s._fq_pop_head(tid)
                 if inst is None:
                     break
@@ -1005,9 +1013,14 @@ class FetchCL(Component):
         s._fq_pop_head = _fq_pop_head
 
         def _fq_flush_all(tid):
-            """Clear all entries for thread on squash."""
+            """Clear all entries for thread on squash.
+            Bounded by fq_total_size (compile-time constant) for RTL
+            convertibility.
+            """
             idx = s._fq_head[tid]
-            while idx != 0:
+            for _ in range(s._fq_total_size):
+                if idx == 0:
+                    break
                 next_idx = s._fq_next[idx]
                 s._fq_data[idx] = None
                 s._fq_valid[idx] = False

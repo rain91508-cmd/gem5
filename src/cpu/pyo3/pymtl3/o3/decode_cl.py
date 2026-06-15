@@ -528,9 +528,14 @@ class DecodeCL(Component):
             return inst
 
         def _pb_flush_all(tid):
-            """Clear all entries for thread on squash (Spec Section 2.1)."""
+            """Clear all entries for thread on squash (Spec Section 2.1).
+            Bounded iteration over the full preload buffer size — RTL
+            convertibility requires compile-time constant loop bounds.
+            """
             idx = s._pb_head[tid]
-            while idx != 0:
+            for _ in range(s._preload_buf_size):
+                if idx == 0:
+                    break
                 next_idx = s._pb_next[idx]
                 s._pb_data[idx] = None
                 s._pb_valid[idx] = False
@@ -605,9 +610,14 @@ class DecodeCL(Component):
             return inst
 
         def _dr_flush_all(tid):
-            """Clear all entries for thread on squash (Spec Section 2.2)."""
+            """Clear all entries for thread on squash (Spec Section 2.2).
+            Bounded iteration over the full decode-rename buffer size — RTL
+            convertibility requires compile-time constant loop bounds.
+            """
             idx = s._dr_head[tid]
-            while idx != 0:
+            for _ in range(s._decode_rename_buf_size):
+                if idx == 0:
+                    break
                 next_idx = s._dr_next[idx]
                 s._dr_data[idx] = None
                 s._dr_valid[idx] = False
@@ -710,8 +720,8 @@ class DecodeCL(Component):
                     dest_regs.append(RegId(reg_class=reg_class, index=reg_idx))
                 except (IndexError, Exception):
                     dest_regs.append(RegId())
-            # Pad to MaxDestRegs
-            while len(dest_regs) < P.MaxDestRegs:
+            # Pad to MaxDestRegs (bounded iteration — compile-time constant)
+            for _ in range(P.MaxDestRegs - len(dest_regs)):
                 dest_regs.append(RegId())
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
@@ -1067,7 +1077,9 @@ class DecodeCL(Component):
                 decoded_insts = []
                 decoded_valid = [False] * s._decode_width
 
-                while count < s._decode_width and _pb_not_empty(selected_tid):
+                for _ in range(s._decode_width):
+                    if count >= s._decode_width or not _pb_not_empty(selected_tid):
+                        break
                     inst = _pb_pop_head(selected_tid)
                     if inst is None:
                         break

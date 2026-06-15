@@ -1,3 +1,22 @@
+"""PerThreadFetchCL — Per-thread fetch state machine (CL implementation).
+
+Spec reference: Fetch Block Spec Sections 5-9.
+
+Per-thread fetch state machine: tracks fetch PC, fetch queue (linked list of
+in-flight cache lines), decode queue (pre-decode buffer), and the
+instruction buffer (output to Decode).
+
+Interface Contract:
+  - tick_req     : CalleeIfcCL — per-cycle tick (advance one cycle)
+  - ctrl_req     : CalleeIfcCL — control signals (PC set, squash, etc.)
+  - squash_req   : CalleeIfcCL — squash in-flight instructions
+  - icache_resp  : CalleeIfcCL — I-cache response
+  - itlb_resp    : CalleeIfcCL — ITLB response
+  - fetch_to_decode: CallerIfcCL — output to Decode
+  - icache_req   : CallerIfcCL — I-cache request
+  - itlb_req     : CallerIfcCL — ITLB request
+"""
+
 from enum import IntEnum
 
 from pymtl3 import *
@@ -630,6 +649,8 @@ class PerThreadFetchCL(Component):
 
         # Inner loop: extract up to fetch_width instructions
         # Spec reference: Section 2.4 Fetch Loop
+        # Bounded iteration by fetch_width (compile-time constant) for
+        # RTL convertibility.
         # Global fetchWidth budget (Section 2.8): numInst is a global
         # counter; fetchWidth is a total per-cycle budget, not per-thread
         remaining_budget = s._fetch_width - tick_req.pt_num_inst
@@ -639,7 +660,9 @@ class PerThreadFetchCL(Component):
         current_pc = s._next_pc
         fetch_offset = s._next_fetch_offset
 
-        while insts_fetched < remaining_budget:
+        for _ in range(s._fetch_width):
+            if insts_fetched >= remaining_budget:
+                break
             # Check fetch queue capacity
             if s._next_fetch_queue_count >= s._fetch_queue_size:
                 break
@@ -1154,8 +1177,12 @@ class PerThreadFetchCL(Component):
             tid: Thread ID.
         """
         # Free all non-Free entries (walk linked list + scan for Discarded)
+        # Bounded by num_icache_entries (compile-time constant) for RTL
+        # convertibility.
         idx = s._icache_buf_head
-        while idx != 0:
+        for _ in range(s._num_icache_entries):
+            if idx == 0:
+                break
             next_idx = s._icache_buf_next[idx]
             s._icache_buf_state[idx] = _ICacheBufState.Free
             s._icache_buf_next[idx] = 0

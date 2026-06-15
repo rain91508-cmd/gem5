@@ -250,10 +250,15 @@ class RASCL(Component):
 
         Checks _pending_stack_writes for the most recent write to (tid, index),
         falling back to s.stack[tid][index]. This handles push-then-pop in
-        the same cycle.
+        the same cycle.  Bounded by RAS depth (compile-time constant) for
+        RTL convertibility.
         """
         # Scan in reverse to find the most recent write to this (tid, index)
-        for i in range(len(s._pending_stack_writes) - 1, -1, -1):
+        # Bounded iteration: iterate up to depth (max possible pending writes
+        # equals RAS depth since each push/pop generates at most one pending write)
+        max_pending = len(s._pending_stack_writes)
+        bound = min(max_pending, s.depth)
+        for i in range(bound - 1, -1, -1):
             wt, wi, wv = s._pending_stack_writes[i]
             if wt == tid and wi == index:
                 return wv

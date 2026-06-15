@@ -105,6 +105,7 @@ class StorageManager:
     INVALID = -1
 
     def __init__(self, ftq_entries, max_threads):
+        self.depth = ftq_entries  # compile-time constant for bounded iteration
         self.entries = [FTQEntry() for _ in range(ftq_entries)]
         self.head = [self.INVALID] * max_threads
         self.tail = [self.INVALID] * max_threads
@@ -171,9 +172,13 @@ class StorageManager:
         return self.entries[self.head[tid]]
 
     def clear(self, tid):
-        """Free all entries for tid, reset head/tail/count."""
+        """Free all entries for tid, reset head/tail/count.
+        Bounded by depth (compile-time constant) for RTL convertibility.
+        """
         idx = self.head[tid]
-        while idx != self.INVALID:
+        for _ in range(self.depth):
+            if idx == self.INVALID:
+                break
             next_idx = self.next[idx]
             self.free(idx)
             idx = next_idx
@@ -183,9 +188,13 @@ class StorageManager:
 
     def find_oldest_bpu_anchor(self, tid):
         """Walk from head, find first entry with bpu_history_valid=True,
-        return its bb_idx. Returns INVALID (-1) if none found."""
+        return its bb_idx. Returns INVALID (-1) if none found.
+        Bounded by depth (compile-time constant) for RTL convertibility.
+        """
         idx = self.head[tid]
-        while idx != self.INVALID:
+        for _ in range(self.depth):
+            if idx == self.INVALID:
+                break
             entry = self.entries[idx]
             if entry.bpu_history_valid:
                 return entry.bb_idx
