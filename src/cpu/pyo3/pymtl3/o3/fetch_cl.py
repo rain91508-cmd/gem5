@@ -40,7 +40,6 @@ from .interfaces.fetch_itlb_ifc import (
 )
 from .interfaces.ftq_fetch_ifc import (
     FtqHeadEntry,
-    FtqToFetchReq,
 )
 from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchCtrlReq,

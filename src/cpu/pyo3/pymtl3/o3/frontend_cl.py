@@ -103,11 +103,6 @@ class FrontendCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # Wiring: BAC.ftq -> Fetch
-        # ------------------------------------------------------------------
-        s.bac.ftq.ftq_to_fetch //= s.fetch.ftq_from
-
-        # ------------------------------------------------------------------
         # Wiring: Fetch -> Decode
         # ------------------------------------------------------------------
         s.fetch.fetch_to_decode //= s.decode.fetch_from
@@ -286,18 +281,6 @@ class FrontendCL(Component):
             method=decode_bpu_correction_sink_method, rdy=decode_bpu_correction_sink_rdy
         )
         s.decode.decode_bpu_correction //= s.decode_bpu_correction_sink
-
-        # FTQ full signal capture
-        def ftq_full_sink_method(req):
-            pass
-
-        def ftq_full_sink_rdy():
-            return True
-
-        s.ftq_full_sink = CalleeIfcCL(
-            method=ftq_full_sink_method, rdy=ftq_full_sink_rdy
-        )
-        s.bac.ftq.ftq_full //= s.ftq_full_sink
 
         # ------------------------------------------------------------------
         # @update_once — interface dispatch logic

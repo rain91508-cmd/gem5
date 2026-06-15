@@ -145,7 +145,7 @@ class BACCL(Component):
         ftq_entries=P.FTQEntries,
         fetch_target_width=32,
         min_inst_size=4,
-        max_ft_per_cycle=4,
+        max_ft_per_cycle=1,
         max_taken_pred_per_cycle=1,
     ):
         assert fetch_target_width % min_inst_size == 0, (

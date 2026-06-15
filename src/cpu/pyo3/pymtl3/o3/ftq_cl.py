@@ -20,8 +20,6 @@ Interface Contract:
     get_oldest_bpu_anchor
   - CalleeIfcCL (write): insert, pop_head, squash, invalidate,
     reset_state, clear_head_history
-  - CallerIfcCL (output): ftq_to_fetch, ftq_full (placeholders, required by
-    spec Sections 3.2 and 3.6, pending Fetch/BAC component implementation)
 """
 
 import os
@@ -35,9 +33,6 @@ from pymtl3 import *
 
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
-)
-from .interfaces.ftq_fetch_ifc import (
-    FtqHeadEntry,
 )
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
@@ -278,24 +273,6 @@ class FTQCL(Component):
 
         s._entry_to_head_entry = _entry_to_head_entry
 
-        def _entry_to_ftq_head_entry(entry):
-            """Convert an FTQEntry to a FtqHeadEntry for ftq_to_fetch interface.
-
-            Spec reference: Section 2.1.
-            bb_idx is wired to ft_bb_idx (Section 9.2).
-            """
-            return FtqHeadEntry(
-                ft_bb_idx=entry.bb_idx,
-                start_pc=entry.start_pc,
-                end_pc=entry.end_pc,
-                pred_target=entry.pred_target,
-                is_branch=entry.is_branch,
-                branch_taken=entry.branch_taken,
-                bpu_history_valid=entry.bpu_history_valid,
-            )
-
-        s._entry_to_ftq_head_entry = _entry_to_ftq_head_entry
-
         # ------------------------------------------------------------------
         # External interfaces (CalleeIfcCL / CallerIfcCL)
         # ------------------------------------------------------------------
@@ -311,12 +288,6 @@ class FTQCL(Component):
         s.bac_to_ftq = CalleeIfcCL(
             method=bac_to_ftq_method, rdy=bac_to_ftq_rdy
         )
-
-        # ftq_to_fetch: Required by spec Section 3.2 (FTQ -> Fetch output).
-        s.ftq_to_fetch = CallerIfcCL(Type=None)
-
-        # ftq_full: Required by spec Section 3.6 (FTQ -> BAC status signal).
-        s.ftq_full = CallerIfcCL(Type=None)
 
         # ------------------------------------------------------------------
         # Combinational read interfaces (CalleeIfcCL, always ready)

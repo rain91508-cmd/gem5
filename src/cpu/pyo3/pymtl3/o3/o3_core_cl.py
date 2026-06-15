@@ -116,7 +116,6 @@ class O3CoreCL(Component):
         s.reg_arch = [0] * 32
 
         s.bac.bac_to_ftq //= s.ftq.bac_to_ftq
-        s.ftq.ftq_to_fetch //= s.fetch.ftq_from
 
         s.fetch.fetch_to_decode //= s.decode.fetch_from
 

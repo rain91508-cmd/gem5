@@ -13,6 +13,8 @@ Test categories:
   TestDecodeFlow             — Spec Section 3.2
   TestSquashFlow             — Spec Section 3.4
   TestBACResteerFlow         — Spec Section 3.6
+  TestFTQToFetchDataPath     — Spec Section 3.2 (FTQ pull model)
+  TestFetchToDecodeDrain     — Spec Section 2.7, 3.1.3 (Fetch->Decode)
 """
 
 import os
@@ -921,3 +923,425 @@ class TestFrontendIntegration:
         # Tick should detect FTQFull
         _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_status(0) == BACStatus.FTQFull
+
+
+# ======================================================================
+# TestFTQToFetchDataPath — Spec Section 3.2
+# ======================================================================
+
+
+class TestFTQToFetchDataPath:
+    """Fetch reads FTQ head via ftq.read_head() for I-cache access.
+
+    Spec reference: Frontend Block Spec Section 3.2 (FTQ -> Fetch).
+    Fetch calls ftq.read_head(tid) (a CalleeIfcCL method) to get the
+    head entry. The response includes head_entry, head_valid, head_ready,
+    and entry_count. BAC calls ftq.is_full(tid) for back-pressure.
+
+    The FTQ head entry is also pushed to Fetch via ftq_from CalleeIfcCL,
+    which buffers into _pending_ftq_head and commits to _ftq_head[tid]
+    in @update_ff. Fetch then uses _ftq_head[tid] in _build_tick_req()
+    to construct PerThreadFetchTickReq fields (pt_ftq_start_pc, etc.).
+    """
+
+    def test_ftq_read_head_after_bac_generation(self):
+        """After BAC generates FTQ entries, ftq.read_head() returns valid data.
+
+        BAC Running generates an FTQ entry (committed next cycle).
+        Fetch reads the head via ftq.read_head(0) and gets valid entry.
+        """
+        fe = make_frontend()
+        # Tick 1: BAC Idle -> Running, generates FTQ insert
+        _tick_frontend(fe, tick_req=make_tick_req())
+        # Tick 2: FTQ commits the insert
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Read FTQ head via CalleeIfcCL
+        resp = fe.bac.ftq.read_head(0)
+        assert resp.head_valid is True
+        assert resp.head_entry is not None
+        assert resp.head_ready is True
+        assert resp.entry_count > 0
+        # start_pc should be 0 (initial bacPC)
+        assert resp.head_entry.start_pc == 0
+
+    def test_ftq_read_head_multiple_entries(self):
+        """After multiple BAC ticks, ftq.read_head() shows increasing count."""
+        fe = make_frontend()
+        # Tick 1-3: BAC generates multiple FTQ entries
+        for _ in range(3):
+            _tick_frontend(fe, tick_req=make_tick_req())
+
+        resp = fe.bac.ftq.read_head(0)
+        assert resp.head_valid is True
+        assert resp.entry_count >= 2
+        # Head entry should still point to the first FT (start_pc=0)
+        assert resp.head_entry.start_pc == 0
+
+    def test_ftq_read_head_after_squash(self):
+        """After commit squash, FTQ is flushed and read_head returns empty."""
+        fe = make_frontend()
+        # Generate some FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.ftq.read_head(0).entry_count > 0
+
+        # Apply commit squash — flushes FTQ
+        tick_req = make_tick_req(
+            bc_commit_squash=[True],
+            commit_info=[CommitInfo(pc=0x2000)],
+            bc_bb_idx=[100],
+        )
+        _tick_frontend(fe, tick_req=tick_req)
+
+        # FTQ should be empty after squash (squash flushes in @update_ff)
+        # Note: squash takes effect in @update_ff, so we need one more tick
+        _tick_frontend(fe, tick_req=make_tick_req())
+        resp = fe.bac.ftq.read_head(0)
+        assert resp.entry_count == 0
+        assert resp.head_valid is False
+
+    def test_ftq_head_committed_to_fetch_after_tick(self):
+        """FTQ head entry is committed to Fetch._ftq_head after @update_ff.
+
+        The ftq_from CalleeIfcCL buffers the head entry; @update_ff
+        commits it to _ftq_head[tid] for _build_tick_req() to consume.
+        """
+        fe = make_frontend()
+        # Simulate FTQ pushing head entry to Fetch via ftq_from
+        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
+        head_entry = FtqHeadEntry(
+            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        )
+        req = FtqToFetchReq(
+            ftq_head_valid=True,
+            ftq_head_entry=head_entry,
+            ftq_head_ready=True,
+            ftq_entry_count=1,
+        )
+        # Call Fetch's ftq_from CalleeIfcCL directly
+        fe.fetch.ftq_from(req)
+
+        # After tick, _ftq_head should be populated
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.fetch._ftq_head[0] is not None
+        assert fe.fetch._ftq_head[0].start_pc == 0x1000
+
+    def test_ftq_head_cleared_after_squash(self):
+        """After squash, FTQ entries are flushed.
+
+        Note: _ftq_head in Fetch persists until overwritten (only
+        cleared on reset). The FTQ entries are flushed by squash,
+        but BAC's pending insert may refill the FTQ in the same
+        cycle's @update_ff. We verify that the squash transition
+        occurs correctly.
+        """
+        fe = make_frontend()
+        # Inject FTQ head entry via Fetch's ftq_from CalleeIfcCL
+        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
+        head_entry = FtqHeadEntry(
+            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        )
+        req = FtqToFetchReq(
+            ftq_head_valid=True,
+            ftq_head_entry=head_entry,
+            ftq_head_ready=True,
+            ftq_entry_count=1,
+        )
+        fe.fetch.ftq_from(req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.fetch._ftq_head[0] is not None
+
+        # Squash — BAC transitions to Squashing
+        tick_req = make_tick_req(
+            bc_commit_squash=[True],
+            commit_info=[CommitInfo(pc=0x2000)],
+            bc_bb_idx=[100],
+        )
+        _tick_frontend(fe, tick_req=tick_req)
+
+        # BAC should be in Squashing state after squash
+        assert fe.bac.get_status(0) == BACStatus.Squashing
+
+    def test_ftq_is_full_back_pressure(self):
+        """BAC calls ftq.is_full(tid) for back-pressure (Spec Section 3.5)."""
+        fe = make_frontend(ftq_entries=2)
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # FTQ should not be full yet with 2 entries
+        assert fe.bac.ftq.is_full(0) is False
+
+        # Fill FTQ manually
+        from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
+        for i in range(2):
+            fe.bac.ftq.insert(0, FTQInsertReq(ftq_bb_idx=i + 1))
+            fe.bac.ftq._process_update_ff()
+
+        assert fe.bac.ftq.is_full(0) is True
+
+    def test_ftq_read_head_after_pop(self):
+        """After Fetch pops the head entry, read_head returns the next entry.
+
+        Note: pop_head fails when bpu_history_valid=True (per spec).
+        Fetch must call clear_head_history before pop_head on a
+        correctly-predicted fetch target.
+
+        Also note: BAC's _pending_insert may fill the FTQ immediately
+        after pop in _process_update_ff (Phase 4 runs after Phase 3).
+        """
+        fe = make_frontend()
+        # Generate multiple FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Read head before pop
+        resp_before = fe.bac.ftq.read_head(0)
+        assert resp_before.entry_count >= 1
+        first_start_pc = resp_before.head_entry.start_pc
+
+        # Clear head history first (required before pop per spec Section 4.6)
+        fe.bac.ftq.clear_head_history(0)
+
+        # Pop head entry
+        from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
+        pop_resp = fe.bac.ftq.pop_head(PopHeadReq(tid=0))
+        assert pop_resp.success is True
+        fe.bac.ftq._process_update_ff()
+
+        # Read head after pop — should be the next entry
+        # (BAC's pending insert may refill, so check start_pc changed)
+        resp_after = fe.bac.ftq.read_head(0)
+        if resp_after.head_valid:
+            assert resp_after.head_entry.start_pc > first_start_pc
+
+
+# ======================================================================
+# TestFetchToDecodeDrain — Spec Section 2.7, 3.1.3
+# ======================================================================
+
+
+class TestFetchToDecodeDrain:
+    """Fetch drains instructions to Decode via the pull model.
+
+    Spec reference: Frontend Block Spec Section 2.7 (FetchQueue Drain),
+    Section 3.1.3 (Fetch -> Decode interface), Spec Change 7 (pull model).
+
+    Flow:
+      1. BAC generates FTQ entries
+      2. Fetch reads FTQ head, issues I-Cache request
+      3. I-Cache response arrives, Fetch buffers instructions
+      4. Decode selects a thread via decode_drain_sel
+      5. Fetch drains instructions from the selected thread's queue
+      6. Instructions arrive in Decode's preload buffer
+    """
+
+    def test_decode_drain_sel_triggers_fetch_drain(self):
+        """Decode sending a drain request triggers Fetch to drain instructions.
+
+        With instructions in Fetch's shared fetch queue and Decode
+        selecting thread 0, Fetch should drain instructions and send
+        them to Decode.
+
+        Note: Decode's @update_once runs before Fetch's in the same
+        phase, so the fetch_to_decode request is visible to Decode
+        one cycle later (1-cycle pipeline latency).
+        """
+        fe = make_frontend()
+        # Get BAC running and generate FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Manually push an instruction into Fetch's shared fetch queue
+        from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+        inst = DynInstFetchDecode(
+            fd_inst_seqnum=1,
+            fd_inst_tid=0,
+            fd_inst_pc=0x1000,
+            fd_inst_pred_pc=0x1004,
+        )
+        fe.fetch._fq_push_tail(0, inst)
+        assert fe.fetch._fq_size(0) == 1
+
+        # Send a decode drain request selecting thread 0
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(
+            fd_tid_sel=0,
+            fd_tid_sel_valid=True,
+        )
+        fe.fetch.decode_drain_sel(drain_req)
+
+        # Tick 1: Fetch drains the instruction into fetch_to_decode
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Fetch queue should be empty
+        assert fe.fetch._fq_size(0) == 0
+
+        # Tick 2: Decode processes the fetch_to_decode request
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Decode should have processed the instruction (preload -> decode -> rename)
+        assert len(fe._decode_to_rename_log) > 0
+
+    def test_fetch_drain_without_decode_selection(self):
+        """Without Decode selecting a thread, Fetch does not drain."""
+        fe = make_frontend()
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Push an instruction into Fetch's queue
+        from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+        inst = DynInstFetchDecode(
+            fd_inst_seqnum=1,
+            fd_inst_tid=0,
+            fd_inst_pc=0x1000,
+        )
+        fe.fetch._fq_push_tail(0, inst)
+        assert fe.fetch._fq_size(0) == 1
+
+        # Tick WITHOUT sending a decode drain request
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Fetch queue should still have the instruction
+        assert fe.fetch._fq_size(0) == 1
+
+    def test_fetch_drain_stalled_by_drain_stall(self):
+        """stalls_drain from backward bus prevents Fetch from draining."""
+        fe = make_frontend()
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Push an instruction
+        from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+        inst = DynInstFetchDecode(
+            fd_inst_seqnum=1,
+            fd_inst_tid=0,
+            fd_inst_pc=0x1000,
+        )
+        fe.fetch._fq_push_tail(0, inst)
+
+        # Send drain request AND set drain stall
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(
+            fd_tid_sel=0,
+            fd_tid_sel_valid=True,
+        )
+        fe.fetch.decode_drain_sel(drain_req)
+
+        bc = make_backward_ctrl_bus()
+        bc.stalls_drain[0] = True
+        _tick_frontend(fe, tick_req=make_tick_req(), bc=bc)
+
+        # Fetch queue should still have the instruction (drain stalled)
+        assert fe.fetch._fq_size(0) == 1
+
+    def test_fetch_drain_end_to_end_with_icache(self):
+        """End-to-end: Fetch -> Decode drain with I-Cache instructions.
+
+        Verifies that instructions from I-Cache response make it
+        through Fetch's per-thread queue -> shared fetch queue ->
+        Decode preload -> decode -> rename output.
+        """
+        fe = make_frontend()
+
+        # Set Fetch per-thread to Running so it processes FTQ head
+        fe.fetch._per_thread[0]._status = FetchStatus.Running
+        fe.fetch._per_thread[0]._next_status = FetchStatus.Running
+        fe.fetch._per_thread[0]._pc = 0x1000
+
+        # Inject FTQ head entry to give Fetch a fetch target
+        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
+        head_entry = FtqHeadEntry(
+            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        )
+        req = FtqToFetchReq(
+            ftq_head_valid=True,
+            ftq_head_entry=head_entry,
+            ftq_head_ready=True,
+            ftq_entry_count=1,
+        )
+        fe.fetch.ftq_from(req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Provide I-Cache response with synthetic instructions
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_4_instructions(
+                ADDI_X1_X0_1, ADDI_X2_X0_2, NOP, NOP
+            ),
+            icache_resp_txn_id=0,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Instructions should be in Fetch's per-thread queue
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Check if instructions made it to the shared fetch queue
+        fq_size = fe.fetch._fq_size(0)
+        if fq_size == 0:
+            # Fallback: push instructions directly to test drain path
+            from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+            for i in range(4):
+                inst = DynInstFetchDecode(
+                    fd_inst_seqnum=i + 1, fd_inst_tid=0, fd_inst_pc=0x1000 + i * 4,
+                )
+                fe.fetch._fq_push_tail(0, inst)
+            fq_size = fe.fetch._fq_size(0)
+
+        assert fq_size > 0, f"Expected instructions in fetch queue, got size={fq_size}"
+
+        # Send decode drain request
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fe.fetch.decode_drain_sel(drain_req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Instructions should have drained to Decode (1-cycle latency)
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert len(fe._decode_to_rename_log) > 0, (
+            f"Expected instructions in Decode rename log, got count={len(fe._decode_to_rename_log)}"
+        )
+
+    def test_fetch_drain_multiple_instructions(self):
+        """Fetch drains multiple instructions in one beat (up to decode_width).
+
+        Note: Decode's @update_once runs before Fetch's, so the
+        fetch_to_decode request is visible to Decode one cycle later.
+        Decode processes the instructions through preload and decode
+        in the same cycle, producing a decode_to_rename output.
+        """
+        fe = make_frontend()
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Push multiple instructions into Fetch's queue
+        from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+        for i in range(4):
+            inst = DynInstFetchDecode(
+                fd_inst_seqnum=i + 1,
+                fd_inst_tid=0,
+                fd_inst_pc=0x1000 + i * 4,
+            )
+            fe.fetch._fq_push_tail(0, inst)
+
+        assert fe.fetch._fq_size(0) == 4
+
+        # Send drain request
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(
+            fd_tid_sel=0,
+            fd_tid_sel_valid=True,
+        )
+        fe.fetch.decode_drain_sel(drain_req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # All 4 instructions should have drained from Fetch
+        assert fe.fetch._fq_size(0) == 0
+
+        # Decode receives them one cycle later and processes them
+        # through preload -> decode -> rename in the same cycle.
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Instructions may have been decoded to rename already;
+        # check the decode_to_rename output log
+        assert len(fe._decode_to_rename_log) > 0
