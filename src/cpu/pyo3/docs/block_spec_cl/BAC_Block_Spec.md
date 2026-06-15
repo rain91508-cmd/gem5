@@ -27,6 +27,10 @@ Carries finalized fetch target entries from BAC to FTQ for enqueue.
 Notes:
 - `bpu_history_valid` is not carried on this interface — it is implicitly `1` at insertion.
 - `end_pc` is always valid at insertion (BAC finalizes before inserting).
+- `bb_idx` semantics:
+  - For branch entries (`is_branch=1`): `bb_idx` = BPU-allocated checkpoint index
+  - For non-branch entries (`is_branch=0`): `bb_idx` = most recent branch entry's `bb_idx` (propagated forward), or -1 if no prior branch exists
+  - This ensures `get_oldest_bpu_anchor()` = head entry's `bb_idx` (O(1) lookup)
 
 ### 1.2 BAC → FTQ: Control Signals (Combinational)
 
@@ -46,7 +50,7 @@ Note: `ftq_clear_head_history` is a direct Fetch → FTQ signal (not through BAC
 |--------|-------|-------------|
 | `ftq_full[MaxThreads]` | MaxThreads | Per-thread queue full. BAC enters FTQFull state |
 | `ftq_ready[MaxThreads]` | MaxThreads | Per-thread FTQ is ready (`ftqStatus != Invalid`). BAC gates prediction on this |
-| `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the oldest entry with `bpu_history_valid == 1` |
+| `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the head entry (O(1) read). Non‑branch entries inherit the most recent branch entry's `bb_idx`, so head's `bb_idx` is always the oldest anchor. |
 
 ### 1.4 Fetch → BAC: `bac_resteer` (Registered, 1-cycle)
 
@@ -373,7 +377,7 @@ predict(pc, branch_type, tid):
 
 ### 3.5 Squash Handling
 
-**Description:** Single squash call combines bulk history revert and corrective/simple squash. BAC queries FTQ for the oldest anchor, then issues one `bpu_squash()` with both the anchor (for `squash_to` on all sub-predictor SRAMs) and the corrective/simple squash parameters. FTQ flush and PC redirect are performed separately by `squash()`.
+**Description:** Single squash call combines bulk history revert and corrective/simple squash. BAC reads `ftq_anchor_idx` (O(1) — head entry's `bb_idx` due to `bb_idx` propagation), then issues one `bpu_squash()` with both the anchor (for `squash_to` on all sub-predictor SRAMs) and the corrective/simple squash parameters. FTQ flush and PC redirect are performed separately by `squash()`.
 
 **Trigger:** Commit/Decode/Fetch squash signal (via `checkSignalsAndUpdate`).
 

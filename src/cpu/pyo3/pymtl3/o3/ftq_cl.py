@@ -187,19 +187,14 @@ class StorageManager:
         self.count[tid] = 0
 
     def find_oldest_bpu_anchor(self, tid):
-        """Walk from head, find first entry with bpu_history_valid=True,
-        return its bb_idx. Returns INVALID (-1) if none found.
-        Bounded by depth (compile-time constant) for RTL convertibility.
+        """Return head entry's bb_idx (O(1) lookup). Non-branch entries inherit
+        the most recent branch entry's bb_idx, so head entry's bb_idx is always
+        the oldest anchor. Returns INVALID (-1) if FTQ is empty.
         """
-        idx = self.head[tid]
-        for _ in range(self.depth):
-            if idx == self.INVALID:
-                break
-            entry = self.entries[idx]
-            if entry.bpu_history_valid:
-                return entry.bb_idx
-            idx = self.next[idx]
-        return self.INVALID
+        if self.count[tid] == 0:
+            return self.INVALID
+        entry = self.entries[self.head[tid]]
+        return entry.bb_idx
 
 
 # ---------------------------------------------------------------------------

@@ -180,6 +180,8 @@ class BACCL(Component):
         # Per-thread resteer_ack next-state wire (Checklist Item 1)
         # Set in bac_resteer, committed by @update_ff, cleared next cycle
         s._next_resteer_ack = [False] * num_threads
+        # Per-thread last valid bb_idx (for non-branch entry propagation)
+        s._last_valid_bb_idx = [-1] * num_threads
 
         # --- Per-thread next-state wires (Checklist Item 1) ---
         # All state mutations write to _next_*; @update_ff commits to _reg_*.
@@ -517,6 +519,8 @@ class BACCL(Component):
                     ):
                         predict_taken = pred_resp.bpu_predict_taken
                         bb_idx = pred_resp.bpu_predict_bb_idx
+                        # Update last_valid_bb_idx for this thread
+                        s._last_valid_bb_idx[tid] = bb_idx
                         if predict_taken:
                             next_pc = pred_resp.bpu_predict_target
                             num_taken += 1
@@ -525,6 +529,7 @@ class BACCL(Component):
                     else:
                         # BPU not ready or no response — use fallthrough
                         next_pc = end_pc + s._min_inst_size
+                        # Keep last_valid_bb_idx as is
 
                     # Create FTQ entry for branch hit
                     ftq_req = FTQInsertReq(
@@ -543,9 +548,11 @@ class BACCL(Component):
                 else:
                     # BTB miss — insert non-branch FTQ entry
                     # (BAC Block Spec Section 2.3: no branch found in scan range)
+                    # Propagate last valid bb_idx or -1 if none exists
                     max_ft_size = s._fetch_target_width
+                    ftq_bb_idx = s._last_valid_bb_idx[tid]
                     ftq_req = FTQInsertReq(
-                        ftq_bb_idx=0,
+                        ftq_bb_idx=ftq_bb_idx,
                         ftq_tid=tid,
                         ftq_start_pc=start_addr,
                         ftq_end_pc=start_addr + max_ft_size,
@@ -583,6 +590,8 @@ class BACCL(Component):
             s._next_bacStatus[tid] = BACStatus.Squashing
             s._next_bacPC[tid] = new_pc
             s.ftq_squash(tid)
+            # Reset last_valid_bb_idx on squash
+            s._last_valid_bb_idx[tid] = -1
 
         s._squash = _squash
 
@@ -741,6 +750,7 @@ class BACCL(Component):
                     s._next_resteer_ack[tid] = False
                     s._pending_tick_req[tid] = None
                     s._tick_resp[tid] = BACTickResp()
+                    s._last_valid_bb_idx[tid] = -1
             else:
                 # Commit: copy _next_* to _reg_*
                 for tid in range(s._num_threads):

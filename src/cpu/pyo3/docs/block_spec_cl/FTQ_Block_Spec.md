@@ -26,6 +26,10 @@ Carries finalized fetch target entries from BAC to FTQ for enqueue. One entry pe
 Notes:
 - `bpu_history_valid` is **not carried** on this interface — it is implicitly `1` at insertion.
 - `end_pc` is always valid at insertion (BAC finalizes before inserting); `nullptr` encoded as `MaxAddr`.
+- `bb_idx` semantics:
+  - For branch entries (`is_branch=1`): `bb_idx` = BPU-allocated checkpoint index
+  - For non-branch entries (`is_branch=0`): `bb_idx` = most recent branch entry's `bb_idx` (propagated forward), or -1 if no prior branch exists
+  - This ensures `get_oldest_bpu_anchor()` = head entry's `bb_idx` (O(1) lookup)
 - All signals are registered (1-cycle pipeline latency between BAC and FTQ).
 
 ### 1.2 FTQ → Fetch: `ftq_to_fetch` (Combinational)
@@ -248,7 +252,7 @@ Per thread:
   count[tid] : log2(N)+1 bits — number of valid entries
 ```
 
-SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head read). Optional 2nd read port for `get_oldest_bpu_anchor()` (can time-multiplex with Fetch read port since Fetch does not consume during squash).
+SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head read). `get_oldest_bpu_anchor()` is O(1) — reads head entry's `bb_idx` which is already available in the head register (no extra SRAM port needed).
 
 ### 3.3 Per-Thread State
 
@@ -482,17 +486,14 @@ clear_head_history(tid):
 
 **Input data:** `tid` (from signal index).
 
-**Output data:** `ftq_anchor_idx` (BasicBlockIdxWidth) — the `bb_idx` of the first entry with `bpu_history_valid == True`, or `INVALID` if none exists.
+**Output data:** `ftq_anchor_idx` (BasicBlockIdxWidth) — the `bb_idx` of the head entry (O(1) read). Non‑branch entries inherit the most recent branch entry's `bb_idx`, so head's `bb_idx` is always the oldest anchor. Returns `INVALID` if the FTQ is empty.
 
 **Pseudo code:**
 ```
 get_oldest_bpu_anchor(tid) -> bb_idx:
-    curr = head[tid]
-    while curr != INVALID:
-        if data[curr].bpu_history_valid == 1:
-            return curr
-        curr = next[curr]
-    return INVALID
+    if head[tid] == INVALID:
+        return INVALID
+    return data[head[tid]].bb_idx  // O(1) — bb_idx propagation ensures correctness
 ```
 
 **Timing:** O(1) common case (head entry typically has `bpu_history_valid == True`). O(count[tid]) worst case if head entries have been cleared by `clear_head_history()`.

@@ -147,7 +147,7 @@ containers.
 
 | # | Structure | Payload | gem5 Equivalent | Purpose |
 |---|-----------|---------|-----------------|---------|
-| 1 | **FTQ** | start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch |
+| 1 | **FTQ** | start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch. Non‑branch entries inherit the most recent branch entry's `bb_idx` (propagation), enabling O(1) `get_oldest_bpu_anchor()`. |
 | 2 | **hist_buf** | type, call, uncond, mispredict, condHistIdx, rasHistIdx, indHistIdx | `std::deque<PredictorHistory*>` (`predHist`) | Branch prediction metadata for commit training and squash |
 | 3 | **cPred Checkpoint** | ghr snapshot | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
 | 4 | **RAS Checkpoint** | tos, used, pushed, poped, saved_tos_addr | `void* rasHistory` (heap object) | RAS stack pointer checkpoint |
