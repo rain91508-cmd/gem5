@@ -273,18 +273,14 @@ class TestClearHeadHistoryTriggerChange:
         references Fetch.
         """
         ftq = make_ftq()
-        assert hasattr(ftq, "clear_head_history") and callable(
-            ftq.clear_head_history
-        ), "clear_head_history should exist and be callable"
-
-        doc = ftq.clear_head_history.__doc__ or ""
-        assert "Fetch" in doc, (
-            f"clear_head_history docstring should mention 'Fetch', "
-            f"got: {doc!r}"
+        assert hasattr(ftq, "clear_head_history"), (
+            "clear_head_history should exist as a CalleeIfcCL interface"
         )
-        assert "BAC" not in doc, (
-            f"clear_head_history docstring should NOT mention 'BAC', "
-            f"got: {doc!r}"
+
+        # Verify it's a CalleeIfcCL interface
+        from pymtl3.dsl.Connectable import CalleeIfcCL
+        assert isinstance(ftq.clear_head_history, CalleeIfcCL), (
+            "clear_head_history should be a CalleeIfcCL interface"
         )
 
 

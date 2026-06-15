@@ -16,12 +16,12 @@ State Invariants:
 
 Interface Contract:
   - CalleeIfcCL (read): read_head, is_full, is_ready,
-    is_head_ready, size, num_free_entries, is_empty
+    is_head_ready, size, num_free_entries, is_empty,
+    get_oldest_bpu_anchor
   - CalleeIfcCL (write): insert, pop_head, squash, invalidate,
-    reset_state
+    reset_state, clear_head_history
   - CallerIfcCL (output): ftq_to_fetch, ftq_full (placeholders, required by
     spec Sections 3.2 and 3.6, pending Fetch/BAC component implementation)
-  - Direct: clear_head_history, get_oldest_bpu_anchor
 """
 
 import os
@@ -254,6 +254,7 @@ class FTQCL(Component):
         s._pending_squash = [False] * max_threads
         s._pending_invalidate = [False] * max_threads
         s._pending_reset_state = [False] * max_threads
+        s._pending_clear_head_history = [False] * max_threads  # tid buffer
 
         # ------------------------------------------------------------------
         # Internal helpers
@@ -435,7 +436,9 @@ class FTQCL(Component):
             if head_entry is None:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
-            if head_entry.bpu_history_valid:
+            # Check _pending_clear_head_history: if clear_head_history was called
+            # before pop_head in the same cycle, treat bpu_history_valid as cleared.
+            if head_entry.bpu_history_valid and not s._pending_clear_head_history[tid]:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Success
             return PopHeadResp(valid=True, success=True, fail_reason=0)
@@ -488,36 +491,35 @@ class FTQCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # Direct methods (not CalleeIfcCL)
+        # CalleeIfcCL interfaces (formerly direct methods)
         # ------------------------------------------------------------------
 
-        def clear_head_history(tid):
-            """Clear bb_idx and bpu_history_valid on the head entry for tid.
+        def clear_head_history_method(tid):
+            """Buffer a clear_head_history request for @update_ff processing.
 
+            Clears bb_idx and bpu_history_valid on the head entry for tid.
             Called by Fetch before popHead() on a correctly-predicted fetch target.
-            Spec reference: Section 4.6 - clear_head_history clears bb_idx
-            and bpu_history_valid on the head entry.
+            Spec reference: Section 4.6.
             """
-            if s._sm.count[tid] > 0:
-                idx = s._sm.head[tid]
-                s._sm.entries[idx].bpu_history_valid = False
-                s._sm.entries[idx].bb_idx = 0
-                # Also update head_reg if it matches
-                if s._head_valid[tid] and s._head_reg[tid] is not None:
-                    s._head_reg[tid].bpu_history_valid = False
-                    s._head_reg[tid].ft_bb_idx = 0
+            s._pending_clear_head_history[tid] = True
 
-        s.clear_head_history = clear_head_history
+        def clear_head_history_rdy():
+            return True
 
-        def get_oldest_bpu_anchor(tid):
+        s.clear_head_history = CalleeIfcCL(
+            method=clear_head_history_method, rdy=clear_head_history_rdy
+        )
+
+        def get_oldest_bpu_anchor_method(tid):
             """Return bb_idx of oldest entry with bpu_history_valid=True.
 
             Returns INVALID (-1) if none found.
+            Pure combinational read (no state mutation).
             Spec reference: Section 2.11 - get_oldest_bpu_anchor.
             """
             return s._sm.find_oldest_bpu_anchor(tid)
 
-        s.get_oldest_bpu_anchor = get_oldest_bpu_anchor
+        s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method)
 
         # ------------------------------------------------------------------
         # @update_ff — sequential state updates
@@ -547,6 +549,7 @@ class FTQCL(Component):
                     s._pending_squash[tid] = False
                     s._pending_invalidate[tid] = False
                     s._pending_reset_state[tid] = False
+                    s._pending_clear_head_history[tid] = False
                 s._pending_insert = None
                 s._pending_pop_tid = None
             else:
@@ -577,6 +580,21 @@ class FTQCL(Component):
                     else:
                         s._head_reg[tid] = None
                         s._head_valid[tid] = False
+
+            # --- Phase 1b: Process pending clear_head_history ---
+            # Must run before pop_head (Phase 3) since pop checks bpu_history_valid.
+            # Also before control signals (Phase 2) since reset/squash clear all entries.
+            for tid in range(s._max_threads):
+                if s._pending_clear_head_history[tid]:
+                    s._pending_clear_head_history[tid] = False
+                    if s._sm.count[tid] > 0:
+                        idx = s._sm.head[tid]
+                        s._sm.entries[idx].bpu_history_valid = False
+                        s._sm.entries[idx].bb_idx = 0
+                        # Also update head_reg if it matches
+                        if s._head_valid[tid] and s._head_reg[tid] is not None:
+                            s._head_reg[tid].bpu_history_valid = False
+                            s._head_reg[tid].ft_bb_idx = 0
 
             # --- Phase 2: Apply pending control signals ---
             # Arbitration priority: reset_state > squash > invalidate
