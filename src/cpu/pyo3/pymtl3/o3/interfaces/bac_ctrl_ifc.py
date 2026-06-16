@@ -52,6 +52,7 @@ class BACTickReq:
     dec_bpu_branch_mispredict: bool = False  # Decode detected branch mispredict
     dec_bpu_branch_taken: bool = False  # Actual branch direction from decode
     dec_bpu_bb_idx: int = 0  # BasicBlockIdxWidth from decode
+    dec_bpu_btb_miss: bool = False  # BTB missed this branch (decode discovered it)
 
     # --- Stall signals (Section 2.9) ---
     bc_drain_stall: List[bool] = field(
@@ -75,6 +76,7 @@ class BACTickReq:
             "dec_bpu_branch_mispredict": bool(self.dec_bpu_branch_mispredict),
             "dec_bpu_branch_taken": bool(self.dec_bpu_branch_taken),
             "dec_bpu_bb_idx": _u8(self.dec_bpu_bb_idx),
+            "dec_bpu_btb_miss": bool(self.dec_bpu_btb_miss),
             "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }

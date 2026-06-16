@@ -34,10 +34,12 @@ class BPUSquashReq:
         the bulk history squash), then corrects the entry at bb_idx.
       - type=0 (simple): bb_idx = ftq_anchor_idx (oldest FTQ anchor).
         BPU does squash_to(bb_idx) to restore to pre-FTQ state.
+      - type=2 (placeholder): anchor_bb_idx = FTQ-derived anchor for
+        insert_after. No redirect — only allocates placeholder entries.
     """
 
     bpu_squash_valid: bool = False  # squash valid
-    bpu_squash_type: int = 0  # 0=simple, 1=corrective (1 bit)
+    bpu_squash_type: int = 0  # 0=simple, 1=corrective, 2=placeholder (2 bits)
     bpu_squash_bb_idx: int = 0  # For type=0: oldest FTQ anchor. For type=1: mispredicted branch bb_idx
     bpu_squash_tid: int = 0  # thread ID
     bpu_squash_pc: int = (
@@ -48,15 +50,25 @@ class BPUSquashReq:
     )
     bpu_squash_taken: bool = False  # Actual direction (valid only when type=1)
 
+    # --- Type=2 (PlaceholderOnly) fields ---
+    bpu_squash_branch_type: int = 0  # BranchType enum (3 bits)
+    bpu_squash_is_call: bool = False  # Is call instruction
+    bpu_squash_is_uncond: bool = False  # Is unconditional branch
+    bpu_squash_inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bpu_squash_valid": bool(self.bpu_squash_valid),
-            "bpu_squash_type": self.bpu_squash_type & 0x1,
+            "bpu_squash_type": self.bpu_squash_type & 0x3,
             "bpu_squash_bb_idx": _u8(self.bpu_squash_bb_idx),
             "bpu_squash_tid": self.bpu_squash_tid,
             "bpu_squash_pc": _u64(self.bpu_squash_pc),
             "bpu_squash_target": _u64(self.bpu_squash_target),
             "bpu_squash_taken": bool(self.bpu_squash_taken),
+            "bpu_squash_branch_type": self.bpu_squash_branch_type & 0x7,
+            "bpu_squash_is_call": bool(self.bpu_squash_is_call),
+            "bpu_squash_is_uncond": bool(self.bpu_squash_is_uncond),
+            "bpu_squash_inst_size": bool(self.bpu_squash_inst_size),
         }
 
     @classmethod
@@ -69,4 +81,29 @@ class BPUSquashReq:
             bpu_squash_pc=d.get("bpu_squash_pc", 0),
             bpu_squash_target=d.get("bpu_squash_target", 0),
             bpu_squash_taken=d.get("bpu_squash_taken", False),
+            bpu_squash_branch_type=d.get("bpu_squash_branch_type", 0),
+            bpu_squash_is_call=d.get("bpu_squash_is_call", False),
+            bpu_squash_is_uncond=d.get("bpu_squash_is_uncond", False),
+            bpu_squash_inst_size=d.get("bpu_squash_inst_size", 1),
+        )
+
+
+@dataclass
+class BPUSquashResp:
+    """BPU squash response — returns allocated bb_idx for type=2 (PlaceholderOnly)."""
+
+    bpu_squash_resp_valid: bool = False  # Response valid
+    bpu_squash_resp_bb_idx: int = -1  # Allocated placeholder bb_idx
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bpu_squash_resp_valid": bool(self.bpu_squash_resp_valid),
+            "bpu_squash_resp_bb_idx": _u8(self.bpu_squash_resp_bb_idx),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "BPUSquashResp":
+        return cls(
+            bpu_squash_resp_valid=d.get("bpu_squash_resp_valid", False),
+            bpu_squash_resp_bb_idx=d.get("bpu_squash_resp_bb_idx", -1),
         )

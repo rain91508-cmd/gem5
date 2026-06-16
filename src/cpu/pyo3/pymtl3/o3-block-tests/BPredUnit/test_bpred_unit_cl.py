@@ -20,6 +20,7 @@ from o3.interfaces.bpu_predict_ifc import (
 )
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
+    BPUSquashResp,
 )
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 from pymtl3 import DefaultPassGroup
@@ -1261,3 +1262,338 @@ class TestBPUPerfCounters:
         )
         bpu.sim_tick()
         assert bpu.perf_mispredicts == 1
+
+
+# ===========================================================================
+# Group 13: Placeholder Allocation (type=2 squash)
+# ===========================================================================
+
+
+class TestPlaceholderAllocation:
+    """BPredUnit Block Spec Section 3.6: Placeholder allocation via type=2 squash.
+
+    Type=2 (PlaceholderOnly) allocates a placeholder hist_buf entry after the
+    anchor bb_idx, clones the cpred checkpoint, and updates the BTB.
+    No pipeline redirect — the actual corrective squash happens at commit time.
+    """
+
+    def test_placeholder_allocates_entry_after_anchor(self):
+        """Type=2 squash inserts a placeholder entry after the anchor.
+
+        Predict two branches (anchor + younger), then issue type=2 squash
+        with bb_idx=anchor. The placeholder should be inserted between the
+        anchor and the younger entry (not at the tail).
+        """
+        bpu = make_bpu(updateBTBAtSquash=True)
+
+        # Predict branch 1 (anchor)
+        install_btb_entry(
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
+        )
+        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx1] = 2
+        resp1 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        anchor_bb_idx = resp1.bpu_predict_bb_idx
+
+        # Predict branch 2 (younger)
+        install_btb_entry(
+            bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
+        )
+        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx2] = 2
+        resp2 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x2000,
+                bpu_predict_tid=0,
+            )
+        )
+        younger_bb_idx = resp2.bpu_predict_bb_idx
+        bpu.sim_tick()  # commit pending allocs
+
+        assert sum(bpu.hist_buf.count) == 2
+
+        # Issue type=2 placeholder squash at anchor
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=2,  # PlaceholderOnly
+                bpu_squash_bb_idx=anchor_bb_idx,  # anchor
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x1000,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=BranchType.DirectCond,
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        bpu.sim_tick()  # commit placeholder (Phase 1: process squash, buffer insert)
+        bpu.sim_tick()  # commit placeholder (Phase 2: commit pending insert)
+
+        # Should have 3 entries: anchor → placeholder → younger
+        assert sum(bpu.hist_buf.count) == 3
+
+        # Verify linked list order: head → anchor → placeholder → younger → INVALID
+        head = bpu.hist_buf.head[0]
+        assert head == anchor_bb_idx, f"Expected head={anchor_bb_idx}, got {head}"
+
+        # anchor's next should be the placeholder (not younger directly)
+        anchor_next = bpu.hist_buf.next_ptr[anchor_bb_idx]
+        assert anchor_next != younger_bb_idx, (
+            "Placeholder should be between anchor and younger"
+        )
+        placeholder_bb_idx = anchor_next
+
+        # placeholder's next should be younger
+        placeholder_next = bpu.hist_buf.next_ptr[placeholder_bb_idx]
+        assert placeholder_next == younger_bb_idx, (
+            f"Expected placeholder->next={younger_bb_idx}, got {placeholder_next}"
+        )
+
+    def test_placeholder_clones_cpred_checkpoint(self):
+        """Type=2 squash clones the cpred checkpoint from the anchor entry.
+
+        The placeholder entry should have condBbIdx pointing to the cloned
+        checkpoint (which has the same GHR as the anchor's checkpoint).
+        """
+        bpu = make_bpu(updateBTBAtSquash=True)
+
+        # Predict branch 1 (anchor)
+        install_btb_entry(
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
+        )
+        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx1] = 2
+        resp1 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        anchor_bb_idx = resp1.bpu_predict_bb_idx
+        bpu.sim_tick()  # commit pending allocs
+
+        # Get anchor's condBbIdx
+        anchor_entry = bpu.hist_buf.get_by_index(anchor_bb_idx)
+        anchor_cond_idx = anchor_entry["condBbIdx"]
+
+        # Issue type=2 placeholder squash
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=2,
+                bpu_squash_bb_idx=anchor_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x1000,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=BranchType.DirectCond,
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        bpu.sim_tick()  # commit placeholder (Phase 1: process squash, buffer insert)
+        bpu.sim_tick()  # commit placeholder (Phase 2: commit pending insert)
+
+        # Find the placeholder entry (anchor's next)
+        placeholder_bb_idx = bpu.hist_buf.next_ptr[anchor_bb_idx]
+        placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
+
+        # Placeholder should have condBbIdx set (cloned from anchor)
+        assert placeholder_entry["condBbIdx"] >= 0, (
+            "Placeholder should have valid condBbIdx"
+        )
+        assert placeholder_entry["mispredict"] is True, (
+            "Placeholder should be marked as mispredict"
+        )
+
+    def test_placeholder_updates_btb(self):
+        """Type=2 squash updates the BTB with the correct target.
+
+        After placeholder allocation, a subsequent BTB lookup at the
+        branch PC should find the newly installed entry.
+        """
+        bpu = make_bpu(updateBTBAtSquash=True)
+
+        # Predict a BTB-miss branch (no BTB entry installed)
+        # First, predict a non-branch entry to get an anchor
+        resp = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        anchor_bb_idx = resp.bpu_predict_bb_idx
+        bpu.sim_tick()
+
+        # Issue type=2 placeholder squash with target=0x4000
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=2,
+                bpu_squash_bb_idx=anchor_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x2000,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=BranchType.DirectCond,
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        bpu.sim_tick()  # process squash (buffer insert, BTB update)
+        bpu.sim_tick()  # commit pending insert
+
+        # Verify BTB now has an entry for 0x2000
+        btb_resp = bpu.btb.access_req(
+            BTBAccessReq(
+                btb_access_req_valid=True,
+                btb_access_pc=0x2000,
+                btb_access_tid=0,
+            )
+        )
+        assert btb_resp.btb_access_hit, "BTB should have the placeholder entry"
+        assert btb_resp.btb_access_target == 0x4000, (
+            f"Expected target=0x4000, got 0x{btb_resp.btb_access_target:x}"
+        )
+
+    def test_placeholder_no_squash_to(self):
+        """Type=2 squash does NOT squash younger entries.
+
+        Unlike type=0/1, type=2 should not remove any existing entries.
+        All entries should remain intact after placeholder allocation.
+        """
+        bpu = make_bpu(updateBTBAtSquash=True)
+
+        # Predict two branches
+        install_btb_entry(
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
+        )
+        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx1] = 2
+        resp1 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        install_btb_entry(
+            bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
+        )
+        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx2] = 2
+        bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x2000,
+                bpu_predict_tid=0,
+            )
+        )
+        bpu.sim_tick()
+        assert sum(bpu.hist_buf.count) == 2
+
+        # Issue type=2 placeholder squash at anchor
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=2,
+                bpu_squash_bb_idx=resp1.bpu_predict_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x1500,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=BranchType.DirectCond,
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        bpu.sim_tick()  # process squash (buffer insert)
+        bpu.sim_tick()  # commit pending insert
+
+        # All original entries should remain (plus the placeholder)
+        assert sum(bpu.hist_buf.count) == 3, (
+            f"Expected 3 entries (2 original + 1 placeholder), got {sum(bpu.hist_buf.count)}"
+        )
+
+    def test_placeholder_commit_time_corrective_squash(self):
+        """After placeholder allocation, commit-time type=1 corrective squash works.
+
+        The placeholder entry has valid condBbIdx from cloning, so the
+        corrective squash can restore GHR and correct the entry.
+        """
+        bpu = make_bpu(updateBTBAtSquash=True)
+
+        # Predict branch 1 (anchor)
+        install_btb_entry(
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
+        )
+        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        bpu.cpred.counters[idx1] = 2
+        resp1 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        anchor_bb_idx = resp1.bpu_predict_bb_idx
+        bpu.sim_tick()
+
+        # Issue type=2 placeholder squash
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=2,
+                bpu_squash_bb_idx=anchor_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x1500,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=BranchType.DirectCond,
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        bpu.sim_tick()  # process squash (buffer insert)
+        bpu.sim_tick()  # commit pending insert
+
+        # Find placeholder bb_idx
+        placeholder_bb_idx = bpu.hist_buf.next_ptr[anchor_bb_idx]
+
+        # Now issue type=1 corrective squash at placeholder bb_idx
+        # (as commit would do)
+        bpu.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=1,  # corrective
+                bpu_squash_bb_idx=placeholder_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x1500,
+                bpu_squash_target=0x4000,
+                bpu_squash_taken=True,
+            )
+        )
+        bpu.sim_tick()
+
+        # The placeholder entry should be marked as mispredict
+        placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
+        assert placeholder_entry["mispredict"] is True
+        assert placeholder_entry["actuallyTaken"] is True
+
+        # Only the anchor + placeholder should remain (younger squashed)
+        assert sum(bpu.hist_buf.count) == 2

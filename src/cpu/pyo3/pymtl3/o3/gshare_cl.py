@@ -277,12 +277,32 @@ class GshareCL(Component):
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) for prediction restart — read checkpoint, restore GHR,
         update tail pointer.
+
+        When clone=True: read checkpoint at bb_idx, insert a copy after it
+        (for placeholder allocation). No GHR restore, no invalidation.
         """
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s._chkpt.depth:
             return
-        # Read checkpoint and restore GHR
+
+        # Clone mode: read checkpoint, insert copy after it
+        if req.cPred_squash_to_clone:
+            entry = s._chkpt.get_by_index(bb_idx)
+            if not entry["valid"]:
+                return
+            s._chkpt.insert_after(
+                tid,
+                bb_idx,
+                {
+                    "valid": True,
+                    "tid": tid,
+                    "ghr": entry["ghr"],
+                },
+            )
+            return
+
+        # Normal squash_to: read checkpoint and restore GHR
         entry = s._chkpt.get_by_index(bb_idx)
         if entry["valid"]:
             s.ghr[tid] = entry["ghr"]

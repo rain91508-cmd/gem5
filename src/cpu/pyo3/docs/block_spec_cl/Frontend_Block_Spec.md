@@ -35,7 +35,7 @@ transition from architectural to physical register naming.
 │  │      │  squash          │     │  pop_head        │     │    │
 │  └──┬───┘                  └─────┘                  └──┬──┘    │
 │     │                                                  │        │
-│     │ predict/update/squash/placeholder                │        │
+│     │ predict/update/squash                            │        │
 │     │                                                  │        │
 │  ┌──┴──────────┐                                       │        │
 │  │  BPredUnit  │ ←─────────────────────────────────────┘        │
@@ -341,8 +341,12 @@ predict() → alloc() → bb_idx
     │               │       → insert_after(pred_idx) into hist_buf linked list
     │               │
     │               └── Case 4 (BTB miss): bacResteer() → BAC internally
-    │                       calls predict() to allocate new bb_idx
-    │                       → insert_after(pred_idx) into hist_buf linked list
+    │                       issues bpu_squash_req(type=2, anchor_bb_idx=ft_entry.bb_idx, ...)
+    │                       → BPU allocates placeholder via insert_after()
+    │                       → returns squash_resp(bb_idx=new_bb_idx)
+    │                       → Fetch calls clear_head_history() then popHead() succeeds
+    │                       → Commit time: bc_commit_squash[tid] with bc_bb_idx[tid]=new_bb_idx
+    │                         triggers actual corrective squash (type=1)
     │
     └── bb_idx flows through pipeline:
             FTQ entry → ROB entry → commit/squash signal
@@ -392,10 +396,14 @@ Fetch reads predictions from FTQ entry → if pre-decode disagrees: bacResteer()
   Case 4 — BTB miss branch (branch not detected during generateFetchTargets):
     Fetch calls bacResteer(pc, tid)
     BAC internally:
-      predict(pc, tid) → new bb_idx
-      insert_after(ft_entry.bb_idx, new_bb_idx) into hist_buf linked list
+      bpu_squash_req(type=2, anchor_bb_idx=ft_entry.bb_idx, ...)
+        → BPU allocates placeholder via insert_after() in hist_buf
+        → BPU returns squash_resp(bb_idx=new_bb_idx) — the allocated placeholder index
+      NO pipeline redirect, NO ftq squash
       Fetch calls clear_head_history() to clear bb_idx and bpu_history_valid on FTQ head entry,
       then popHead() succeeds
+    Commit time:
+      bc_commit_squash[tid] with bc_bb_idx[tid]=new_bb_idx triggers actual corrective squash (type=1)
 ```
 
 ### 3.4 Commit Flow
@@ -433,6 +441,7 @@ Commit signals `bb_idx` to BAC → BAC calls BPU.update(bb_idx, tid):
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
 | 5 | PreDecode type mismatch | BAC (via `bacResteer()`) | `squashBpuHistories` + `ftq.squash` | None (fresh predict follows) | No |
 | 6 | PreDecode multi-branch | BAC (via `bacResteer()`) | `squashBpuHistories` + `ftq.squash` | None (fresh predict follows) | No |
+| 7 | Decode BTB-miss placeholder | Decode (via BAC) | None (no redirect) | `squash(type=2, anchor_bb_idx)` → allocate placeholder + BTB update | No |
 
 #### 3.5.2 FTQ-Level Squash (`squashBpuHistories`)
 
@@ -616,6 +625,11 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | N+1 | BAC resumes `generateFetchTargets()` from corrected PC |
 | N+1... | Background FSM frees entries from `oldest_anchor` to old tail |
 
+**Note:** Commit also handles the deferred corrective squash for BTB-miss placeholders
+(type=2). When the placeholder's `bb_idx` reaches commit, `bc_commit_squash[tid]` fires
+with `bc_bb_idx[tid]=new_bb_idx`, triggering a type=1 squash that performs the actual
+pipeline redirect and BPU correction. See Section 5.4.
+
 ### 5.3 Fetch Resteer (popHead Failure)
 
 | Cycle | Action |
@@ -627,6 +641,34 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | N+1 | BAC: `ftq.squash(tid)` |
 | N+2 | BAC resumes `generateFetchTargets()` |
 
+### 5.4 BTB-Miss Placeholder Flow (Type-2 Squash)
+
+When pre-decode discovers a branch that the BTB missed during
+`generateFetchTargets()`, BAC issues a type=2 squash to allocate a placeholder
+entry without redirecting the pipeline. The actual correction is deferred to
+commit time.
+
+| Cycle | Action |
+|-------|--------|
+| N | Fetch: pre-decode detects BTB-miss branch → `bacResteer(pc, tid)` |
+| N | BAC: `bpu.squash_req(type=2, anchor_bb_idx=ft_entry.bb_idx, pc, tid)` → BPU allocates placeholder via `insert_after()` in hist_buf, returns `squash_resp(bb_idx=new_bb_idx)` |
+| N | Fetch: `clear_head_history()` → `popHead()` succeeds (no pipeline redirect) |
+| N+1 | BAC resumes `generateFetchTargets()` from next FTQ entry |
+| ... | ... |
+| N+K | Commit: placeholder `bb_idx` reaches commit → `bc_commit_squash[tid]` with `bc_bb_idx[tid]=new_bb_idx` |
+| N+K | BAC: `bpu.squash(type=1, bb_idx=new_bb_idx, pc, taken, tid)` → full corrective squash with pipeline redirect |
+| N+K | BAC: `ftq.squash(tid)` |
+| N+K+1 | BAC resumes `generateFetchTargets()` from corrected PC |
+
+**Key properties:**
+- No pipeline redirect at decode time — Fetch continues consuming FTQ entries
+- The placeholder is inserted in program order via `insert_after()`, maintaining
+  linked-list ordering
+- BTB is updated at placeholder allocation time (type=2), so subsequent
+  `generateFetchTargets()` iterations see the corrected BTB entry
+- The deferred type=1 squash at commit time performs the actual pipeline redirect
+  and full BPU correction (cPred, RAS, iPred)
+
 ---
 
 ## 6. Interface Summary
@@ -635,9 +677,10 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 | Interface | Direction | Trigger | Purpose |
 |-----------|-----------|---------|---------|
-| `predict_req` | BAC → BPU | `generateFetchTargets()`, `bacResteer()` Cases 2/3/4 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
+| `predict_req` | BAC → BPU | `generateFetchTargets()`, `bacResteer()` Cases 2/3 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
 | `update_req` | BAC → BPU | Commit `bb_idx` (no squash) | Train predictors, release checkpoints. Multi-cycle. |
-| `squash_req` | BAC → BPU | Commit mispredict, fetch resteer, drain | Unified squash: type=0 (bulk history only), type=1 (corrective). Both use `bb_idx` field - for type=0 it carries `oldest_anchor`, for type=1 it carries mispredicted branch `bb_idx`. Includes `target` and `taken` for type=1. |
+| `squash_req` | BAC → BPU | Commit mispredict, fetch resteer, drain, BTB-miss placeholder | Unified squash: type=0 (bulk history only), type=1 (corrective), type=2 (placeholder only). All use `bb_idx` field — for type=0 it carries `oldest_anchor`, for type=1 it carries mispredicted branch `bb_idx`, for type=2 it carries `anchor_bb_idx` for `insert_after()`. Includes `target` and `taken` for type=1. |
+| `squash_resp` | BPU → BAC | Response to `squash_req` (type=2 only) | Returns allocated `bb_idx` for the placeholder entry. Used by BAC to track the placeholder index for commit-time deferred squash. |
 
 ### 6.2 BAC → FTQ
 
@@ -736,8 +779,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 
 | gem5 Interface | Why Eliminated |
 |----------------|---------------|
-| `placeholder_req` | Merged into `predict_req`. `bacResteer()` calls `predict()` for BTB-miss branches instead of a separate lightweight placeholder. |
-| `insert_req` | Eliminated. hist_buf entries are allocated at `predict()` time, not inserted later. |
+| `insert_req` | Eliminated. hist_buf entries are allocated at `predict()` or placeholder time, not inserted via a separate interface. `insert_after()` is an internal StorageManager operation. |
 | `btb_lookup_req` (standalone) | Merged into `predict_req`. BTB lookup is part of the unified prediction pipeline. |
 
 ---
@@ -753,7 +795,7 @@ cleared and the head/tail pointer is advanced. The entry data is not cleared
 | `squashBpuHistories()` iterates FTQ backward, calls `squashHistory()` per entry | O(N) per-entry squash is too slow for timing | Bulk `squash_to()` — O(1) tail pointer update |
 | `squash()` walks deque comparing `seqnum` | Seqnum comparison requires CAM or scan | `bb_idx` carried through pipeline — direct index |
 | `update()` walks deque from back comparing `seqnum` | Same seqnum comparison issue | Commit walk from `head[tid]` via linked list |
-| `branchPlaceholder()` allocates lightweight checkpoint, `insertPredictorHistory()` later | Two-step allocation adds complexity | `predict()` called directly for BTB-miss branches |
+| `branchPlaceholder()` allocates lightweight checkpoint, `insertPredictorHistory()` later | Two-step allocation adds complexity | Type=2 squash on unified `squash_req` interface: single-step placeholder allocation via `insert_after()` with deferred pipeline redirect |
 | Per-entry `tid` field for thread identification | Requires tid comparison on every access | Per-thread `head`/`tail` pointers — no tid field needed |
 
 ### 7.2 Why O(1) Squash Matters
@@ -786,23 +828,41 @@ This eliminates all seqnum comparisons. The BPU accesses `hist_buf[bb_idx]`
 directly — a single SRAM read. The linked list maintains program order for the
 commit walk.
 
-### 7.4 Why Placeholder Is Eliminated
+### 7.4 Why Placeholder Is Re-Introduced via Type-2 Squash
 
 In gem5, `branchPlaceholder()` is a lightweight operation that allocates only a
-cPred checkpoint (no RAS, no iPred, no BTB lookup). It's called during the
-gem5 `updatePreDecode` flow when a branch is discovered that the BTB missed
-during `generateFetchTargets`.
+cPred checkpoint (no RAS, no iPred, no BTB lookup) during the `updatePreDecode`
+flow when a BTB-miss branch is discovered.
 
-In the hardware model, `bacResteer()` internally calls `predict()` for the
-BTB-miss branch. The cost is identical:
-- BTB lookup: returns miss (fast — the BTB was already checked)
-- cPred lookup: allocates checkpoint (same as placeholder)
-- RAS/iPred: skipped (not a call/return/indirect)
-- Returns not-taken (same as placeholder)
+In the initial hardware model, this was eliminated by calling `predict()`
+directly in `bacResteer()`. However, this approach has a fundamental problem:
+BTB-miss branches are discovered at **decode time** (during pre-decode
+reconciliation), after `predict()` has already been called for subsequent fetch
+targets. Calling `predict()` again would allocate a new `bb_idx` at the tail of
+the linked list, breaking program order — the BTB-miss branch is older than the
+fetch targets that follow it.
 
-The benefit is one less interface and one less code path. The `bb_idx` is
-allocated immediately, and `insert_after()` places it in the correct program
-order within the linked list.
+The solution is to re-introduce the placeholder concept via **type=2 on the
+unified `squash_req` interface**:
+
+1. **Program-order insertion**: The type=2 squash carries `anchor_bb_idx` (the
+   `bb_idx` of the FTQ entry that contained the BTB-miss branch). BPU uses
+   `insert_after(anchor_bb_idx)` to place the placeholder at the correct
+   position in the hist_buf linked list, maintaining program order.
+
+2. **No pipeline redirect**: Unlike type=0/1 squashes, type=2 does not redirect
+   the pipeline. Fetch continues consuming FTQ entries normally. The BTB is
+   updated immediately so subsequent `generateFetchTargets()` iterations see the
+   corrected entry.
+
+3. **Deferred correction**: The actual pipeline redirect is deferred to commit
+   time, when the placeholder's `bb_idx` reaches commit and triggers a type=1
+   corrective squash.
+
+This design reuses the existing `squash_req` interface (no new dedicated
+interface needed) while solving the program-order problem that `predict()`
+directly could not. The `insert_after()` operation, already supported by the
+linked-list StorageManager, makes the middle insertion O(1).
 
 ---
 

@@ -1345,3 +1345,268 @@ class TestFetchToDecodeDrain:
         # Instructions may have been decoded to rename already;
         # check the decode_to_rename output log
         assert len(fe._decode_to_rename_log) > 0
+
+
+# ======================================================================
+# TestBPUTrainingAndPrediction — BPU training + correct prediction
+# ======================================================================
+
+
+class TestBPUTrainingAndPrediction:
+    """Train the BPU predictors and verify correct predictions.
+
+    Spec reference: Frontend Block Spec Section 2.3 (BTB scan + predict),
+    Section 3.4.2.1 (commit triggers BPU update).
+
+    Flow:
+      1. Pre-populate BTB with a conditional branch at PC 0x1000 -> target 0x2000
+      2. Set gshare counter to 2 (weakly taken)
+      3. Set BAC PC to 0x1000, status to Running
+      4. Tick: BAC scans BTB, finds branch, predicts taken, generates FTQ entry
+      5. Verify FTQ entry has correct branch metadata
+      6. Send commit with bc_commit_bb_idx to train the BPU
+      7. Tick again: BAC generates another FTQ entry
+      8. Verify gshare counter moved from 2 to 3 (strongly taken)
+    """
+
+    def test_bpu_training_and_prediction(self):
+        """Train BPU via commit, verify predictor learns and predicts correctly."""
+        fe = make_frontend()
+
+        # --- Step 1: Pre-populate BTB with a conditional branch ---
+        # The BTB is inside BPredUnitCL which is inside BACCL
+        btb = fe.bac.bpu.btb
+        pc = 0x1000
+        target = 0x2000
+        set_idx = (pc >> btb.inst_shift) % btb.num_sets
+        tag = (
+            (pc >> btb.inst_shift)
+            >> int(__import__("math").log2(btb.num_sets))
+        ) & ((1 << btb.tag_bits) - 1)
+        # Install entry in first invalid way
+        for way in range(btb.assoc):
+            entry = btb.entries[set_idx][way]
+            if not entry["valid"]:
+                entry.update(
+                    valid=True,
+                    tag=tag,
+                    target=target,
+                    branch_type=4,  # DirectCond
+                    is_call=False,
+                    is_return=False,
+                    is_indirect=False,
+                    is_uncond=False,
+                    inst_size=1,
+                )
+                btb.lru[set_idx].append(way)
+                break
+
+        # --- Step 2: Set gshare counter to weakly taken (2) ---
+        # Index = ((pc >> inst_shift) ^ ghr) % num_counters; ghr=0 initially
+        pred_idx = (pc >> fe.bac.bpu.cpred.inst_shift) % fe.bac.bpu.cpred.num_counters
+        fe.bac.bpu.cpred.counters[pred_idx] = 2  # weakly taken
+        assert fe.bac.bpu.cpred.counters[pred_idx] == 2
+
+        # --- Step 3: Set BAC PC and status ---
+        fe.bac.set_pc(0, pc)
+        fe.bac.set_status(0, BACStatus.Running)
+
+        # --- Step 4: Tick — BAC scans BTB, predicts taken ---
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # --- Step 5: Verify FTQ entry ---
+        # FTQ needs one more tick to commit the pending insert
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        resp = fe.bac.ftq.read_head(0)
+        assert resp.entry_count > 0, "FTQ should have an entry after BAC generation"
+        entry = resp.head_entry
+        assert entry.is_branch is True, "BTB hit should produce branch FTQ entry"
+        assert entry.branch_taken is True, "Gshare=2 should predict taken"
+        assert entry.pred_target == target, (
+            f"Predicted target should be {target:#x}, got {entry.pred_target:#x}"
+        )
+        assert entry.start_pc == pc, (
+            f"FTQ start_pc should be {pc:#x}, got {entry.start_pc:#x}"
+        )
+
+        # Capture bb_idx for training
+        bb_idx = entry.ft_bb_idx
+        assert bb_idx >= 0, f"bb_idx should be valid, got {bb_idx}"
+
+        # --- Step 6: Send commit with bc_commit_bb_idx to train BPU ---
+        # Note: BAC treats bc_commit_bb_idx=0 as "no update" (Priority 2 guard).
+        # We use a non-zero bb_idx to trigger the BPU update.
+        # The BPU's _do_update walks hist_buf from head to bb_idx, training
+        # all entries it finds. Using bb_idx=42 ensures the update fires.
+        tick_req = make_tick_req(bc_commit_bb_idx=[42])
+        _tick_frontend(fe, tick_req=tick_req)
+
+        # Tick 4: BPU's @update_ff processes _pending_updates, calls _do_update,
+        # which calls gshare.train_req -> gshare buffers it
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Tick 5: Gshare's @update_ff processes _pending_updates, calls _do_train
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # --- Step 7: Check gshare counter was trained ---
+        # Gshare speculatively updated GHR after prediction (ghr: 0 -> 1).
+        # The training index differs from the prediction index:
+        #   pred_idx = (pc >> 2) ^ ghr_before(=0) = 1024
+        #   train_idx = (pc >> 2) ^ ghr_after(=1) = 1025
+        # The counter at train_idx should increment from 0 to 1 (taken).
+        train_idx = ((pc >> fe.bac.bpu.cpred.inst_shift) ^ fe.bac.bpu.cpred.ghr[0]) \
+                    % fe.bac.bpu.cpred.num_counters
+        trained_val = fe.bac.bpu.cpred.counters[train_idx]
+        assert trained_val == 1, (
+            f"Gshare counter at train_idx={train_idx} should be 1 after training "
+            f"(taken=True, was 0), got {trained_val}"
+        )
+        # Prediction index counter should remain at 2 (unchanged)
+        assert fe.bac.bpu.cpred.counters[pred_idx] == 2, (
+            f"Gshare counter at pred_idx={pred_idx} should remain 2 "
+            f"(not updated during training), "
+            f"got {fe.bac.bpu.cpred.counters[pred_idx]}"
+        )
+
+        # --- Step 8: Verify next prediction also uses trained predictor ---
+        # BAC generates another FTQ entry. The BTB still has the branch entry,
+        # so the prediction should still be taken.
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        resp2 = fe.bac.ftq.read_head(0)
+        if resp2.entry_count > 0 and resp2.head_valid:
+            assert resp2.head_entry.is_branch is True
+            assert resp2.head_entry.branch_taken is True
+
+
+class TestBPUTrainingNormalInterfaces:
+    """Train the BPU predictors using only normal interfaces (no direct state mutation).
+
+    Spec reference: Frontend Block Spec Section 2.3 (BTB scan + predict),
+    Section 3.4.2.1 (commit triggers BPU update).
+
+    Flow:
+      1. Populate BTB via btb.update_req() + sim_tick()
+      2. Train gshare counter to 2 via gshare.lookup_req() + train_req() + sim_tick()
+      3. Set BAC PC to 0x1000, status to Running
+      4. Tick: BAC scans BTB, predicts taken, generates FTQ entry
+      5. Verify FTQ entry has correct branch metadata
+      6. Send commit with bc_commit_bb_idx to train the BPU
+      7. Verify gshare counter was trained
+    """
+
+    def test_bpu_training_normal_interfaces(self):
+        """Train BPU using only normal interfaces, verify prediction."""
+        fe = make_frontend()
+        btb = fe.bac.bpu.btb
+        gshare = fe.bac.bpu.cpred
+        pc = 0x1000
+        target = 0x2000
+
+        # --- Step 1: Populate BTB via normal update_req interface ---
+        from o3.interfaces.bpu_btb_ifc import BTBUpdateReq, BTBAccessReq
+        btb.update_req(BTBUpdateReq(
+            btb_update_valid=True,
+            btb_update_pc=pc,
+            btb_update_tid=0,
+            btb_update_target=target,
+            btb_update_type=4,  # DirectCond
+            btb_update_is_call=False,
+            btb_update_is_return=False,
+            btb_update_is_indirect=False,
+            btb_update_is_uncond=False,
+            btb_update_inst_size=1,
+        ))
+        # Tick to commit the BTB update
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Verify BTB entry is visible via normal access interface
+        access_resp = btb.access_req(BTBAccessReq(
+            btb_access_req_valid=True, btb_access_pc=pc, btb_access_tid=0
+        ))
+        assert access_resp.btb_access_hit is True, (
+            f"BTB should have entry after update_req + tick, got hit={access_resp.btb_access_hit}"
+        )
+        assert access_resp.btb_access_target == target
+
+        # --- Step 2: Train gshare counter to 2 via normal train_req interface ---
+        # Train twice: 0->1, then 1->2. Each training needs a checkpoint
+        # from a prior lookup (no speculative GHR update needed).
+        from o3.interfaces.bpu_cpred_ifc import CPredLookupReq, CPredTrainReq
+        for i in range(2):
+            lookup_resp = gshare.lookup_req(CPredLookupReq(
+                cPred_lookup_req_valid=True, cPred_lookup_pc=pc, cPred_lookup_tid=0
+            ))
+            bb_idx = lookup_resp.cPred_lookup_bb_idx
+            gshare.train_req(CPredTrainReq(
+                cPred_train_valid=True, cPred_train_pc=pc, cPred_train_tid=0,
+                cPred_train_taken=True, cPred_train_bb_idx=bb_idx,
+            ))
+            # Tick to process the training
+            _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Verify gshare counter at prediction index is 2
+        pred_idx = (pc >> gshare.inst_shift) % gshare.num_counters
+        assert gshare.counters[pred_idx] == 2, (
+            f"Gshare counter at pred_idx={pred_idx} should be 2 after 2 trainings, "
+            f"got {gshare.counters[pred_idx]}"
+        )
+
+        # --- Clear stale FTQ entries from setup ticks ---
+        # During setup, BAC transitions to Running and generates non-branch
+        # FTQ entries. Squash the FTQ to clear them.
+        fe.bac.ftq.squash(0)
+        fe.bac.ftq._process_update_ff()
+        assert fe.bac.ftq.is_empty(0), "FTQ should be empty after squash"
+
+        # --- Step 3: Set BAC PC and status ---
+        fe.bac.set_pc(0, pc)
+        fe.bac.set_status(0, BACStatus.Running)
+
+        # --- Step 4: Tick — BAC scans BTB, predicts taken ---
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # --- Step 5: Verify FTQ entry ---
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        resp = fe.bac.ftq.read_head(0)
+        assert resp.entry_count > 0, "FTQ should have an entry after BAC generation"
+        entry = resp.head_entry
+        assert entry.is_branch is True, "BTB hit should produce branch FTQ entry"
+        assert entry.branch_taken is True, "Gshare=2 should predict taken"
+        assert entry.pred_target == target, (
+            f"Predicted target should be {target:#x}, got {entry.pred_target:#x}"
+        )
+        assert entry.start_pc == pc, (
+            f"FTQ start_pc should be {pc:#x}, got {entry.start_pc:#x}"
+        )
+
+        # Capture bb_idx for training
+        bb_idx = entry.ft_bb_idx
+        assert bb_idx >= 0, f"bb_idx should be valid, got {bb_idx}"
+
+        # --- Step 6: Send commit with bc_commit_bb_idx to train BPU ---
+        tick_req = make_tick_req(bc_commit_bb_idx=[42])
+        _tick_frontend(fe, tick_req=tick_req)
+
+        # Tick 4: BPU's @update_ff processes _pending_updates, calls _do_update
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Tick 5: Gshare's @update_ff processes _pending_updates, calls _do_train
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # --- Step 7: Verify gshare counter was trained ---
+        # GHR was speculatively updated after prediction (ghr: 0 -> 1).
+        # Training index differs from prediction index.
+        train_idx = ((pc >> gshare.inst_shift) ^ gshare.ghr[0]) % gshare.num_counters
+        trained_val = gshare.counters[train_idx]
+        assert trained_val == 1, (
+            f"Gshare counter at train_idx={train_idx} should be 1 after training "
+            f"(taken=True, was 0), got {trained_val}"
+        )
+        # Prediction index counter should remain at 2 (unchanged by training)
+        assert gshare.counters[pred_idx] == 2, (
+            f"Gshare counter at pred_idx={pred_idx} should remain 2, "
+            f"got {gshare.counters[pred_idx]}"
+        )

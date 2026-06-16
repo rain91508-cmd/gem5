@@ -38,6 +38,7 @@ from .interfaces.bpu_predict_ifc import (
 )
 from .interfaces.bpu_squash_ifc import (
     BPUSquashReq,
+    BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .interfaces.fetch_bac_ifc import (
@@ -94,10 +95,11 @@ class BranchType(IntEnum):
 
 
 class SquashType(IntEnum):
-    """Squash type enum (1 bit). Spec reference: BAC Block Spec Section 3.4.3."""
+    """Squash type enum (2 bits). Spec reference: BAC Block Spec Section 3.4.3."""
 
     Simple = 0  # History-only rollback (trap, interrupt, non-control)
     Corrective = 1  # Direction + target correction (branch mispredict)
+    PlaceholderOnly = 2  # BTB-miss placeholder allocation (no redirect)
 
 
 class BACCL(Component):
@@ -199,11 +201,13 @@ class BACCL(Component):
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
         s.bpu_squash_req = CallerIfcCL(Type=None)
+        s.bpu_squash_resp = CallerIfcCL(Type=BPUSquashResp)
 
         # Wire BAC callers to BPU callees
         s.bpu_predict_req //= s.bpu.predict_req
         s.bpu_update_req //= s.bpu.update_req
         s.bpu_squash_req //= s.bpu.squash_req
+        s.bpu_squash_resp //= s.bpu.squash_resp
 
         # --- FTQ interface callers (BAC -> FTQ) ---
         # FTQ CalleeIfcCL interfaces: bac_to_ftq (insert), squash, reset_state.
@@ -263,9 +267,7 @@ class BACCL(Component):
                 if status_change:
                     s.update_bac_status()
 
-                # Trace: log status transitions
-                if s._trace_enabled and (s._next_bacStatus[tid] != old_status or s._next_bacPC[tid] != old_pc):
-                    print(f'  [BAC] T{tid}: {old_status.name}:0x{old_pc:x} -> {s._next_bacStatus[tid].name}:0x{s._next_bacPC[tid]:x}')
+
 
                 s._tick_resp[tid] = BACTickResp(
                     status_change=status_change, activity=activity
@@ -341,6 +343,29 @@ class BACCL(Component):
             if tick_req.dec_bpu_squash and tick_req.dec_bpu_tid == tid:
                 corrected_pc = tick_req.dec_bpu_next_pc
                 bb_idx = tick_req.dec_bpu_bb_idx
+
+                if tick_req.dec_bpu_branch_mispredict and tick_req.dec_bpu_btb_miss:
+                    # Priority 3b: BTB-miss placeholder (type=2)
+                    # No pipeline redirect — only allocate placeholder entries.
+                    # The actual corrective squash happens at commit time.
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.PlaceholderOnly,
+                            bpu_squash_bb_idx=bb_idx,  # anchor bb_idx from FTQ
+                            bpu_squash_tid=tid,
+                            bpu_squash_pc=tick_req.dec_bpu_next_pc,
+                            bpu_squash_target=corrected_pc,
+                            bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_branch_type=0,  # DirectCond
+                            bpu_squash_is_call=False,
+                            bpu_squash_is_uncond=False,
+                            bpu_squash_inst_size=1,
+                        )
+                    )
+                    # NO _squash() — no FTQ flush, no PC redirect
+                    # BAC stays in Running state
+                    return False
 
                 if tick_req.dec_bpu_branch_mispredict:
                     # Corrective squash from decode

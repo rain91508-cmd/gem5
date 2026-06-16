@@ -80,6 +80,9 @@ class StorageManager:
         # Pending allocation buffer — alloc() reserves an index and buffers
         # the allocation; commit_pending_allocs() writes to SRAM in @update_ff.
         self._pending_allocs = []  # [(tid, idx, data), ...]
+        # Pending insert-after buffer — insert_after() reserves and buffers;
+        # commit_pending_allocs() writes to SRAM in @update_ff.
+        self._pending_inserts = []  # [(tid, anchor_idx, new_idx, data), ...]
         self._alloc_reserved = set()  # indices reserved in current cycle
 
     # ------------------------------------------------------------------
@@ -108,12 +111,47 @@ class StorageManager:
         self._pending_allocs.append((tid, free_idx, data))
         return free_idx
 
+    def insert_after(self, tid, anchor_idx, data=None):
+        """Reserve a free entry and insert it after anchor_idx.
+
+        Algorithm (linked-list insertion):
+          1. Read next_ptr[anchor_idx] → NEXT
+          2. Allocate new free entry NEW
+          3. Link: next_ptr[NEW] = NEXT, next_ptr[anchor_idx] = NEW
+          4. If anchor_idx was tail, update tail[tid] = NEW
+
+        If anchor_idx is INVALID, inserts at the head of the list
+        (before the current head). This handles the case where the
+        thread's list is empty.
+
+        CL discipline: Same as alloc() — only reserves and buffers.
+        commit_pending_allocs() writes to SRAM in @update_ff.
+
+        Returns the index of the newly inserted entry.
+        Raises RuntimeError if no free entry available.
+        """
+        free_idx = self._find_free(tid)
+        if free_idx == self.INVALID:
+            raise RuntimeError(
+                f"StorageManager: no free entries (depth={self.depth})"
+            )
+
+        self._alloc_reserved.add(free_idx)
+        self._pending_inserts.append((tid, anchor_idx, free_idx, data))
+        return free_idx
+
     def commit_pending_allocs(self):
-        """Process all pending allocations — write to SRAM.
+        """Process all pending allocations and insertions — write to SRAM.
+
+        Phase 1: Regular allocs (append at tail via next_ptr[tail] = idx).
+
+        Phase 2: Insert-after allocs (splice into linked list at
+        anchor_idx: anchor → NEW → NEXT, where NEXT = old next_ptr[anchor]).
 
         Must be called from @update_ff. After this, all reserved
-        entries are written to the SRAM and the pending buffer is cleared.
+        entries are written to the SRAM and the pending buffers are cleared.
         """
+        # --- Phase 1: Regular allocs (append at tail) ---
         for tid, idx, data in self._pending_allocs:
             self._alloc_reserved.discard(idx)
 
@@ -134,6 +172,41 @@ class StorageManager:
             self.count[tid] += 1
 
         self._pending_allocs.clear()
+
+        # --- Phase 2: Insert-after allocs (splice at anchor_idx) ---
+        for tid, anchor_idx, new_idx, data in self._pending_inserts:
+            self._alloc_reserved.discard(new_idx)
+
+            self.valid[new_idx] = True
+
+            # Write payload if provided
+            if data is not None:
+                self.data[new_idx] = data
+
+            if anchor_idx == self.INVALID or self.count[tid] == 0:
+                # Insert at head: new entry becomes the new head
+                old_head = self.head[tid]
+                self.next_ptr[new_idx] = old_head
+                self.head[tid] = new_idx
+                if self.count[tid] == 0:
+                    self.tail[tid] = new_idx
+            else:
+                # Step 1: Save the old next pointer at anchor_idx → NEXT
+                old_next = self.next_ptr[anchor_idx]
+
+                # Step 2: Link new entry's next to old_next
+                self.next_ptr[new_idx] = old_next
+
+                # Step 3: Link anchor_idx's next to new entry
+                self.next_ptr[anchor_idx] = new_idx
+
+                # Step 4: If anchor_idx was the tail, update tail
+                if self.tail[tid] == anchor_idx:
+                    self.tail[tid] = new_idx
+
+            self.count[tid] += 1
+
+        self._pending_inserts.clear()
         self._alloc_reserved.clear()
 
     def _find_free(self, tid):
@@ -268,8 +341,9 @@ class StorageManager:
             self.tail[t] = self.INVALID
             self.count[t] = 0
 
-        # Clear pending allocations and reservations
+        # Clear pending allocations, insertions, and reservations
         self._pending_allocs.clear()
+        self._pending_inserts.clear()
         self._alloc_reserved.clear()
 
     # ------------------------------------------------------------------

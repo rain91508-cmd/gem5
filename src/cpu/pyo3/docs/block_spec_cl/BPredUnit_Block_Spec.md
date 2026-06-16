@@ -48,21 +48,37 @@ Per-branch data (`pc`, `actuallyTaken`, `target`) is read from the ROB entry ind
 
 ### 1.3 BAC → BPU: `squash_req` (Registered)
 
-Unified squash interface. Type field distinguishes bulk-history-only from corrective squash.
+Unified squash interface. Type field distinguishes bulk-history-only, corrective, and placeholder-only operations.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `bpu_squash_valid` | 1 | Squash request valid |
-| `bpu_squash_type` | 1 | `0` = bulk history only, `1` = corrective (with direction/target/pc correction) |
+| `bpu_squash_type` | 2 | `0` = bulk history only, `1` = corrective (with direction/target/pc correction), `2` = placeholder-only allocation |
 | `bpu_squash_tid` | ThreadIdWidth | Thread to squash |
-| `bpu_squash_bb_idx` | BasicBlockIdxWidth | For type=0: oldest FTQ anchor (`oldest_anchor`). For type=1: mispredicted branch `bb_idx`. BPU performs `squash_to(bb_idx)` on all sub-predictor SRAMs |
-| `bpu_squash_pc` | AddrWidth | Branch PC (valid when `type=1`). Sourced from ROB or Decode |
-| `bpu_squash_target` | AddrWidth | Correct target PC (valid when `type=1`) |
-| `bpu_squash_taken` | 1 | Actual branch direction (valid when `type=1`) |
+| `bpu_squash_bb_idx` | BasicBlockIdxWidth | For type=0: oldest FTQ anchor (`oldest_anchor`). For type=1: mispredicted branch `bb_idx`. For type=2: anchor `bb_idx` after which to insert the placeholder. BPU performs `squash_to(bb_idx)` on all sub-predictor SRAMs |
+| `bpu_squash_pc` | AddrWidth | Branch PC (valid when `type=1` or `type=2`). Sourced from ROB or Decode |
+| `bpu_squash_target` | AddrWidth | Correct target PC (valid when `type=1` or `type=2`) |
+| `bpu_squash_taken` | 1 | Actual branch direction (valid when `type=1` or `type=2`) |
+| `bpu_squash_branch_type` | BranchTypeWidth | Branch type (valid when `type=2`) |
+| `bpu_squash_is_call` | 1 | Instruction is a call (valid when `type=2`) |
+| `bpu_squash_is_uncond` | 1 | Instruction is unconditional (valid when `type=2`) |
+| `bpu_squash_inst_size` | 1 | Instruction size: `0`=16-bit, `1`=32-bit (valid when `type=2`) |
 
 **Type semantics:**
 - **type=0 (bulk history only):** `squash_to(bb_idx)` on all 4 BPU SRAMs. Used for fetch resteer, drain, and other non-corrective squash paths. `bb_idx` carries `oldest_anchor` from FTQ.
 - **type=1 (corrective):** `squash_to(bb_idx)` on all 4 BPU SRAMs, then correct the mispredicted entry at `bb_idx`. Subsumes the bulk history squash since `bb_idx ≥ oldest_anchor`. No separate `squashBpuHistories()` call needed — the corrective squash restores BPU state to the checkpoint at `bb_idx` directly.
+- **type=2 (placeholder-only):** Allocate a placeholder `hist_buf` entry after `bb_idx` (the anchor) without squashing younger entries. Used when Decode detects a BTB miss on a taken branch — the placeholder provides a valid `bb_idx` for the ROB entry before the full corrective squash arrives at commit time. No sub-predictor `squash_to` is performed. Returns the allocated `bb_idx` via `squash_resp`.
+
+### 1.3a BPU → BAC: `squash_resp` (Registered)
+
+Response interface for placeholder-only allocation requests.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bpu_squash_resp_valid` | 1 | Response valid |
+| `bpu_squash_resp_bb_idx` | BasicBlockIdxWidth | Allocated placeholder `bb_idx` (valid for type=2) |
+
+**Protocol:** BPU asserts `bpu_squash_resp_valid` in the cycle after processing a type=2 squash request. BAC uses the returned `bb_idx` to allocate the corresponding ROB entry.
 
 ### 1.4 BPU → Pipeline Controller: Drain Status
 
@@ -129,6 +145,7 @@ The BPredUnit orchestrates four sub-predictors. These are internal signal bundle
 | `cPred_squash_to_valid` | 1 | BPU→cPred | Bulk squash: restore from checkpoint |
 | `cPred_squash_to_tid` | ThreadIdWidth | BPU→cPred | Thread ID |
 | `cPred_squash_to_bb_idx` | `log2(CondHistDepth)` | BPU→cPred | Checkpoint index to restore and truncate to |
+| `cPred_squash_to_clone` | 1 | BPU→cPred | Clone mode: read checkpoint at `bb_idx`, insert copy after it (for placeholder allocation) |
 
 #### 1.6.3 RAS (Return Address Stack)
 
@@ -458,6 +475,8 @@ squash(tid, bb_idx, pc, actually_taken, target):
 | `true` | Apply correct push (call) or pop (return) | `squash_to` undid prediction-time modification; re-apply with correct direction |
 | `false` | No correction | `squash_to` already restored pre-prediction state; branch was not taken so no RAS modification should exist |
 
+**Placeholder compatibility:** The type=1 corrective squash at commit time works unchanged when the mispredicted entry is a placeholder allocated by type=2. The placeholder entry at `new_bb_idx` is valid with proper `condHistIdx` (cloned from the anchor entry), so `squash_to(bb_idx)` and subsequent correction steps operate correctly.
+
 ### 3.5 `updateBTB()` — Internal BTB Update
 
 **Description:** Install/update branch target in BTB with metadata. Called from `commitBranch()` and corrective squash.
@@ -467,7 +486,50 @@ squash(tid, bb_idx, pc, actually_taken, target):
 - Skip BTB update for indirect branches when iPred is present (redundant)
 - When iPred is absent, indirect branches ARE installed in BTB as fallback
 
-### 3.6 Return Address Computation
+### 3.6 `squash_placeholder()` — Placeholder Allocation (type=2)
+
+**Description:** Allocate a placeholder `hist_buf` entry after `anchor_bb_idx` without squashing younger entries. Used when Decode detects a BTB miss on a taken branch — the placeholder provides a valid `bb_idx` for the ROB entry before the full corrective squash arrives at commit time.
+
+**Trigger:** `bpu_squash_valid=1` and `bpu_squash_type=2`.
+
+**Input:** `bpu_squash_tid`, `bpu_squash_pc`, `bpu_squash_target`, `bpu_squash_taken`, `bpu_squash_branch_type`, `bpu_squash_is_call`, `bpu_squash_is_uncond`, `bpu_squash_inst_size`, `bpu_squash_anchor_bb_idx`.
+
+**Output:** `bpu_squash_resp_valid=1` + `bpu_squash_resp_bb_idx`.
+
+**Pseudo code:**
+
+```
+squash_placeholder(tid, anchor_bb_idx, pc, target, taken, branch_type,
+                   is_call, is_uncond, inst_size):
+    // 1. Read anchor entry to get condHistIdx
+    anchor_entry ← hist_buf[anchor_bb_idx]
+    if !anchor_entry.valid: return
+
+    // 2. Clone cpred checkpoint
+    cpred.squash_to_req(clone=True, tid=tid,
+                        bb_idx=anchor_entry.condHistIdx) → new_cond_idx
+
+    // 3. Allocate hist_buf placeholder via insert_after
+    new_bb_idx ← hist_buf.insert_after(tid, anchor_bb_idx, {
+        type=branch_type, call=is_call, uncond=is_uncond,
+        mispredict=True, condHistIdx=new_cond_idx, ...})
+
+    // 4. Update BTB with the correct target
+    btb.update_req(pc=pc, target=target, tid=tid, type=branch_type,
+                   is_call=is_call, is_uncond=is_uncond,
+                   inst_size=inst_size, ...)
+
+    // 5. Return new_bb_idx via squash_resp
+    return new_bb_idx
+```
+
+**Key properties:**
+- No sub-predictor `squash_to` is performed — younger speculative state is preserved.
+- The placeholder entry is marked `mispredict=True` so the commit-time corrective squash treats it correctly.
+- The cPred checkpoint is cloned (not squashed) to give the placeholder a valid `condHistIdx`.
+- BTB is updated immediately so subsequent predictions for this PC hit.
+
+### 3.7 Return Address Computation
 
 **HW rule:** Return address = `pc + instSize`, where `instSize` is the 1-bit field from the BTB entry (`0`=16-bit → 2 bytes, `1`=32-bit → 4 bytes). Do not implement ISA-specific `buildRetPC()` virtual dispatch — it is not synthesizable.
 
@@ -594,6 +656,22 @@ Fetch resteer / drain → BAC
   → BPU.squash():
       squash_to(tid, oldest_anchor) on all 4 SRAMs
   → BAC resumes generateFetchTargets()
+```
+
+### 5.5 Placeholder Allocation Flow
+
+```
+Decode detects BTB-miss taken branch → BAC
+  → bpu_squash_valid + type=2 + pc + target + taken + branch_type
+    + is_call + is_uncond + inst_size + anchor_bb_idx
+  → BPU.squash_placeholder():
+      Read hist_buf[anchor_bb_idx] → anchor_entry
+      cPred.squash_to_req(clone=True, tid, anchor_entry.condHistIdx) → new_cond_idx
+      hist_buf.insert_after(tid, anchor_bb_idx, placeholder_entry) → new_bb_idx
+      BTB.update(pc, target, ...)
+  → bpu_squash_resp_valid + bpu_squash_resp_bb_idx
+  → BAC allocates ROB entry at new_bb_idx
+  → Later at commit: corrective squash (type=1) at new_bb_idx
 ```
 
 ---

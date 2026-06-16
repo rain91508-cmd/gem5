@@ -236,3 +236,177 @@ class TestStorageManagerPendingAllocs:
         assert len(sm._pending_allocs) == 0
         assert len(sm._alloc_reserved) == 0
         assert sm.count[0] == 0
+
+
+class TestStorageManagerInsertAfter:
+    """Insert-after operations — splice new entry at a given anchor_idx."""
+
+    def test_insert_after_mid_list(self):
+        """Insert between two entries: A → NEW → B"""
+        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
+        idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
+        sm.commit_pending_allocs()
+        idx_b = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 3})
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 2
+        assert sm.head[0] == idx_a
+        assert sm.tail[0] == idx_b
+        assert sm.next_ptr[idx_a] == idx_b
+        assert sm.next_ptr[idx_b] == sm.INVALID
+
+        # Insert after A: A → NEW → B
+        idx_new = sm.insert_after(tid=0, anchor_idx=idx_a,
+                                  data={"valid": True, "tid": 0, "ghr": 2})
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 3
+
+        # Verify links: A → NEW → B
+        assert sm.next_ptr[idx_a] == idx_new
+        assert sm.next_ptr[idx_new] == idx_b
+        assert sm.next_ptr[idx_b] == sm.INVALID
+        # Tail unchanged (A was not tail)
+        assert sm.tail[0] == idx_b
+
+        # Verify data in program order
+        assert sm.get_oldest(0)["ghr"] == 1
+        assert sm.get_by_index(idx_new)["ghr"] == 2
+        assert sm.get_by_index(idx_b)["ghr"] == 3
+
+    def test_insert_after_tail(self):
+        """Insert after tail → new entry becomes new tail"""
+        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
+        idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
+        sm.commit_pending_allocs()
+        idx_b = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
+        sm.commit_pending_allocs()
+
+        # Insert after B (tail): A → B → NEW
+        idx_new = sm.insert_after(tid=0, anchor_idx=idx_b,
+                                  data={"valid": True, "tid": 0, "ghr": 3})
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 3
+
+        # Verify links
+        assert sm.next_ptr[idx_a] == idx_b
+        assert sm.next_ptr[idx_b] == idx_new
+        assert sm.next_ptr[idx_new] == sm.INVALID
+        # Tail updated to new entry
+        assert sm.tail[0] == idx_new
+
+    def test_insert_after_head_as_new_head(self):
+        """Insert with INVALID anchor → new entry becomes new head"""
+        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
+        idx_existing = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
+        sm.commit_pending_allocs()
+
+        # Insert at head: NEW → existing
+        idx_new = sm.insert_after(tid=0, anchor_idx=sm.INVALID,
+                                  data={"valid": True, "tid": 0, "ghr": 1})
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 2
+
+        assert sm.head[0] == idx_new
+        assert sm.next_ptr[idx_new] == idx_existing
+        assert sm.next_ptr[idx_existing] == sm.INVALID
+        assert sm.get_oldest(0)["ghr"] == 1
+
+    def test_insert_after_empty_list(self):
+        """Insert with INVALID anchor into empty list → creates head+tail"""
+        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
+        assert sm.count[0] == 0
+
+        idx_new = sm.insert_after(tid=0, anchor_idx=sm.INVALID,
+                                  data={"valid": True, "tid": 0, "ghr": 42})
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 1
+        assert sm.head[0] == idx_new
+        assert sm.tail[0] == idx_new
+        assert sm.next_ptr[idx_new] == sm.INVALID
+        assert sm.get_oldest(0)["ghr"] == 42
+
+    def test_insert_after_preserves_other_thread(self):
+        """Insert after in one thread doesn't affect other thread"""
+        sm = StorageManager(depth=8, num_threads=2, entry_factory=_make_entry)
+        idx_t0 = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 10})
+        sm.commit_pending_allocs()
+        idx_t1 = sm.alloc(tid=1, data={"valid": True, "tid": 1, "ghr": 20})
+        sm.commit_pending_allocs()
+
+        # Insert in thread 0 only
+        idx_new = sm.insert_after(tid=0, anchor_idx=idx_t0,
+                                  data={"valid": True, "tid": 0, "ghr": 15})
+        sm.commit_pending_allocs()
+
+        assert sm.count[0] == 2
+        assert sm.count[1] == 1
+        assert sm.next_ptr[idx_t0] == idx_new
+        # Thread 1 unchanged
+        assert sm.next_ptr[idx_t1] == sm.INVALID
+        assert sm.tail[1] == idx_t1
+
+    def test_insert_after_no_capacity(self):
+        """Insert when full raises RuntimeError"""
+        sm = StorageManager(depth=2, num_threads=1, entry_factory=_make_entry)
+        idx_a = sm.alloc(tid=0)
+        sm.commit_pending_allocs()
+        sm.alloc(tid=0)
+        sm.commit_pending_allocs()
+        assert sm.is_full()
+
+        with pytest.raises(RuntimeError):
+            sm.insert_after(tid=0, anchor_idx=idx_a)
+
+    def test_insert_after_reserves_but_does_not_write(self):
+        """insert_after() reserves but doesn't write until commit (CL discipline)"""
+        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
+        idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
+        sm.commit_pending_allocs()
+
+        idx_new = sm.insert_after(tid=0, anchor_idx=idx_a,
+                                  data={"valid": True, "tid": 0, "ghr": 99})
+
+        # Before commit: reserved but not in list
+        assert idx_new in sm._alloc_reserved
+        assert sm.count[0] == 1
+        assert sm.valid[idx_new] is False
+        assert sm.next_ptr[idx_a] == sm.INVALID  # A still points to nowhere
+
+        # After commit: inserted
+        sm.commit_pending_allocs()
+        assert sm.count[0] == 2
+        assert sm.valid[idx_new] is True
+        assert sm.next_ptr[idx_a] == idx_new
+        assert sm.next_ptr[idx_new] == sm.INVALID
+        assert sm.get_by_index(idx_new)["ghr"] == 99
+
+    def test_insert_after_combined_with_alloc(self):
+        """alloc + insert_after in same cycle, both committed together"""
+        sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
+
+        # Setup: A and C allocated in previous cycles
+        idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
+        sm.commit_pending_allocs()
+        idx_c = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 3})
+        sm.commit_pending_allocs()
+        assert sm.next_ptr[idx_a] == idx_c
+
+        # Same cycle: alloc D at tail + insert B after A
+        idx_d = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 4})
+        idx_b = sm.insert_after(tid=0, anchor_idx=idx_a,
+                                data={"valid": True, "tid": 0, "ghr": 2})
+        sm.commit_pending_allocs()
+
+        # Expected order: A → B → C → D
+        assert sm.count[0] == 4
+        assert sm.head[0] == idx_a
+        assert sm.tail[0] == idx_d
+        assert sm.next_ptr[idx_a] == idx_b
+        assert sm.next_ptr[idx_b] == idx_c
+        assert sm.next_ptr[idx_c] == idx_d
+        assert sm.next_ptr[idx_d] == sm.INVALID
+
+        # Verify data
+        assert sm.get_oldest(0)["ghr"] == 1
+        assert sm.get_by_index(idx_b)["ghr"] == 2
+        assert sm.get_by_index(idx_c)["ghr"] == 3
+        assert sm.get_by_index(idx_d)["ghr"] == 4

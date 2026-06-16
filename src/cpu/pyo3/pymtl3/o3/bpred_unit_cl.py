@@ -47,6 +47,7 @@ from .interfaces.bpu_ras_ifc import (
 )
 from .interfaces.bpu_squash_ifc import (
     BPUSquashReq,
+    BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .ras_cl import RASCL
@@ -229,6 +230,9 @@ class BPredUnitCL(Component):
         s._pending_updates = []
         s._pending_squashes = []
 
+        # --- Squash response (type=2 placeholder returns allocated bb_idx) ---
+        s._squash_resp = BPUSquashResp()
+
         # --- Performance counters ---
         s.perf_branches = 0
         s.perf_mispredicts = 0
@@ -253,6 +257,9 @@ class BPredUnitCL(Component):
         )
         s.squash_req = CalleeIfcCL(
             method=s._buffer_squash, rdy=lambda: True, Type=None
+        )
+        s.squash_resp = CalleeIfcCL(
+            method=lambda: s._squash_resp, rdy=lambda: True, Type=BPUSquashResp
         )
         s.drain_complete_req = CalleeIfcCL(
             method=s._drain_complete, rdy=lambda: True, Type=bool
@@ -796,6 +803,8 @@ class BPredUnitCL(Component):
           - type=1 (corrective): squash_to(bb_idx) on all sub-predictors + hist_buf,
             then correct the mispredicted branch entry at bb_idx.
             A single squash_to(bb_idx) subsumes the bulk history squash.
+          - type=2 (placeholder): allocate placeholder entries after anchor bb_idx.
+            No squash_to — only insert_after + BTB update.
 
         bpu_squash_pc is informational (mispredicted branch PC or
         redirect PC) — used for logging/debugging only.
@@ -807,7 +816,12 @@ class BPredUnitCL(Component):
         bb_idx = req.bpu_squash_bb_idx
         squash_type = req.bpu_squash_type
 
-        # Step 1: Validate bb_idx
+        # Type=2: PlaceholderOnly — allocate placeholder, no squash_to
+        if squash_type == 2:
+            s._do_squash_placeholder(req)
+            return
+
+        # Type=0 or 1: validate bb_idx
         if bb_idx < 0 or bb_idx >= s.max_hist_depth:
             return
 
@@ -953,3 +967,94 @@ class BPredUnitCL(Component):
                         ras_pop_tid=tid,
                     )
                 )
+
+    def _do_squash_placeholder(s, req):
+        """BPredUnit Block Spec Section 3.6: Placeholder allocation (type=2).
+
+        Called from _do_squash when squash_type == 2. Allocates a placeholder
+        hist_buf entry after the anchor bb_idx, clones the cpred checkpoint,
+        and updates the BTB. No pipeline redirect — the actual corrective
+        squash happens at commit time.
+
+        Flow:
+          1. Read anchor entry from hist_buf to get condBbIdx
+          2. Clone cpred checkpoint via insert_after
+          3. Allocate hist_buf placeholder via insert_after
+          4. Update BTB with correct target
+          5. Return new_bb_idx via squash_resp
+        """
+        tid = req.bpu_squash_tid
+        anchor_bb_idx = req.bpu_squash_bb_idx
+
+        # Step 1: Read anchor entry
+        if anchor_bb_idx < 0 or anchor_bb_idx >= s.max_hist_depth:
+            return
+        anchor_entry = s.hist_buf.get_by_index(anchor_bb_idx)
+        if not anchor_entry["valid"]:
+            return
+
+        # Step 2: Clone cpred checkpoint
+        new_cond_idx = -1
+        if anchor_entry["condBbIdx"] >= 0:
+            s.cpred.squash_to_req(
+                CPredSquashToReq(
+                    cPred_squash_to_valid=True,
+                    cPred_squash_to_tid=tid,
+                    cPred_squash_to_bb_idx=anchor_entry["condBbIdx"],
+                    cPred_squash_to_clone=True,
+                )
+            )
+            new_cond_idx = anchor_entry["condBbIdx"] + 1  # Placeholder: next sequential index
+
+        # Step 3: Allocate hist_buf placeholder via insert_after
+        new_bb_idx = s.hist_buf.insert_after(
+            tid,
+            anchor_bb_idx,
+            data={
+                "valid": True,
+                "type": req.bpu_squash_branch_type,
+                "call": req.bpu_squash_is_call,
+                "uncond": req.bpu_squash_is_uncond,
+                "mispredict": True,
+                "condBbIdx": new_cond_idx,
+                "rasBbIdx": -1,
+                "indBbIdx": -1,
+                "pc": req.bpu_squash_pc,
+                "inst_size": req.bpu_squash_inst_size,
+                "actuallyTaken": req.bpu_squash_taken,
+            },
+        )
+
+        # Step 4: Update BTB with correct target
+        if req.bpu_squash_taken and s.updateBTBAtSquash:
+            s.btb.update_req(
+                BTBUpdateReq(
+                    btb_update_valid=True,
+                    btb_update_pc=req.bpu_squash_pc,
+                    btb_update_tid=tid,
+                    btb_update_target=req.bpu_squash_target,
+                    btb_update_type=req.bpu_squash_branch_type,
+                    btb_update_is_call=req.bpu_squash_is_call,
+                    btb_update_is_return=(
+                        req.bpu_squash_branch_type == BranchType.Return
+                    ),
+                    btb_update_is_indirect=(
+                        req.bpu_squash_branch_type
+                        in (
+                            BranchType.IndirectCond,
+                            BranchType.IndirectUncond,
+                            BranchType.CallIndirect,
+                        )
+                    ),
+                    btb_update_is_uncond=req.bpu_squash_is_uncond,
+                    btb_update_inst_size=(
+                        4 if req.bpu_squash_inst_size else 2
+                    ),
+                )
+            )
+
+        # Step 5: Return new_bb_idx via squash_resp
+        s._squash_resp = BPUSquashResp(
+            bpu_squash_resp_valid=True,
+            bpu_squash_resp_bb_idx=new_bb_idx,
+        )

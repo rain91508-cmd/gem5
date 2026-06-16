@@ -142,12 +142,14 @@ class CPredSquashToReq:
     cPred_squash_to_valid: bool = False  # squash_to valid
     cPred_squash_to_tid: int = 0  # thread ID
     cPred_squash_to_bb_idx: int = -1  # basic block index anchor
+    cPred_squash_to_clone: bool = False  # Clone mode: read checkpoint at bb_idx, insert copy after it
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "cPred_squash_to_valid": bool(self.cPred_squash_to_valid),
             "cPred_squash_to_tid": self.cPred_squash_to_tid,
             "cPred_squash_to_bb_idx": self.cPred_squash_to_bb_idx & 0xFF,
+            "cPred_squash_to_clone": bool(self.cPred_squash_to_clone),
         }
 
     @classmethod
@@ -156,4 +158,5 @@ class CPredSquashToReq:
             cPred_squash_to_valid=d.get("cPred_squash_to_valid", False),
             cPred_squash_to_tid=d.get("cPred_squash_to_tid", 0),
             cPred_squash_to_bb_idx=d.get("cPred_squash_to_bb_idx", -1),
+            cPred_squash_to_clone=d.get("cPred_squash_to_clone", False),
         )
