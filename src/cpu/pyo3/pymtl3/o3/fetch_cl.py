@@ -8,8 +8,10 @@ SMT round-robin arbitration. Decoupled front-end mode only.
 Interface Contract:
   - sim_tick():  Drive one cycle (up_dispatch → up_fetch)
   - sim_reset(): Reset state for one cycle
-  - CalleeIfcCL: ftq_from, icache_resp, itlb_resp, backward_ctrl, bac_resteer_from_bac
-  - CallerIfcCL: fetch_to_decode, icache_req, itlb_req, bac_resteer_to_bac, pt_tick_*, pt_squash_*, pt_control_*, pt_drain_*
+  - CalleeIfcCL: ftq_from, icache_resp, backward_ctrl, bac_resteer_from_bac
+  - CallerIfcCL: fetch_to_decode, icache_req, bac_resteer_to_bac,
+    ftq_pop_head, ftq_clear_head_history, pt_tick_*, pt_squash_*,
+    pt_control_*, pt_drain_*
 
 State Invariants:
   - _seq_num_counter monotonically increasing (starts at 1)
@@ -34,12 +36,11 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
-from .interfaces.fetch_itlb_ifc import (
-    FetchToITLBReq,
-    ITLBToFetchResp,
-)
 from .interfaces.ftq_fetch_ifc import (
     FtqHeadEntry,
+)
+from .interfaces.ftq_pop_head_ifc import (
+    PopHeadReq,
 )
 from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchCtrlReq,
@@ -202,7 +203,6 @@ class FetchCL(Component):
         s._ftq_head = [None] * max_threads
         s._bc_snapshot = [None] * max_threads
         s._icache_resp_buf = [None] * max_threads
-        s._itlb_resp_buf = [None] * max_threads
         s._bac_resteer_ack_buf = [None] * max_threads
 
         # ===================================================================
@@ -229,13 +229,12 @@ class FetchCL(Component):
         s._pending_ftq_head_valid = [False] * max_threads
         s._pending_icache_resp = [None] * max_threads
         s._pending_icache_resp_valid = [False] * max_threads
-        s._pending_itlb_resp = [None] * max_threads
-        s._pending_itlb_resp_valid = [False] * max_threads
         s._pending_bc = None
         s._pending_bc_valid = False
         s._pending_bac_resteer_ack = [None] * max_threads
         s._pending_bac_resteer_ack_valid = [False] * max_threads
         s._pending_ftq_clear_head_history = [False] * max_threads
+        s._pending_ftq_pop_req = [False] * max_threads
 
         # ===================================================================
         # CallerIfcCL request buffers --- written by tick(),
@@ -244,8 +243,6 @@ class FetchCL(Component):
 
         s._caller_icache_req = None
         s._caller_icache_req_valid = False
-        s._caller_itlb_req = None
-        s._caller_itlb_req_valid = False
         s._caller_bac_resteer_req = None
         s._caller_bac_resteer_req_valid = False
         s._caller_fetch_to_decode_req = None
@@ -303,20 +300,6 @@ class FetchCL(Component):
             method=icache_resp_method, rdy=lambda: True
         )
 
-        # ITLB -> Fetch (Fetch Block Spec Section 3.3.16)
-        def itlb_resp_method(req):
-            """Receive ITLBToFetchResp from ITLB.  Buffer into pending wires.
-
-            Spec reference: Fetch Block Spec Section 3.3.16 ITLB -> Fetch interface.
-            """
-            if req is None or not req.itlb_resp_valid:
-                return
-            for tid in range(s._max_threads):
-                s._pending_itlb_resp[tid] = req
-                s._pending_itlb_resp_valid[tid] = True
-
-        s.itlb_resp = CalleeIfcCL(method=itlb_resp_method, rdy=lambda: True)
-
         # Backward control bus (Fetch Block Spec Section 3.3)
         def backward_ctrl_method(req):
             """Receive BackwardCtrlBus from backward bus.  Buffer into pending wire.
@@ -372,10 +355,12 @@ class FetchCL(Component):
         s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Fetch Block Spec Section 3.3.17)
         s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
-        # Fetch -> ITLB (Fetch Block Spec Section 3.3.16)
-        s.itlb_req = CallerIfcCL(Type=FetchToITLBReq)
         # Fetch -> BAC resteer (Fetch Block Spec Section 3.6)
         s.bac_resteer_to_bac = CallerIfcCL(Type=FetchToBACResteerReq)
+        # Fetch -> FTQ: pop_head (Fetch Block Spec Section 3.2)
+        s.ftq_pop_head = CallerIfcCL(Type=PopHeadReq)
+        # Fetch -> FTQ: clear_head_history (Fetch Block Spec Section 3.2)
+        s.ftq_clear_head_history = CallerIfcCL(Type=None)
 
         # ===================================================================
         # @update_once --- per-cycle dispatch logic (BACCL pattern)
@@ -413,14 +398,14 @@ class FetchCL(Component):
                     s._issue_pipelined_ifetch[tid]
                 )
                 s._thread_skip[tid] = False
+                s._pending_ftq_clear_head_history[tid] = False
+                s._pending_ftq_pop_req[tid] = False
 
             # Reset CallerIfcCL buffers for this cycle
             s._caller_icache_req_valid = False
-            s._caller_itlb_req_valid = False
             s._caller_bac_resteer_req_valid = False
             s._caller_fetch_to_decode_valid = False
             s._caller_icache_req = None
-            s._caller_itlb_req = None
             s._caller_bac_resteer_req = None
             s._caller_fetch_to_decode_req = None
 
@@ -543,10 +528,6 @@ class FetchCL(Component):
                     s.icache_req(s._caller_icache_req)
                     s._caller_icache_req_valid = False
 
-            if s._caller_itlb_req_valid and s.itlb_req.rdy():
-                s.itlb_req(s._caller_itlb_req)
-                s._caller_itlb_req_valid = False
-
             if s._caller_bac_resteer_req_valid and s.bac_resteer_to_bac.rdy():
                 s.bac_resteer_to_bac(s._caller_bac_resteer_req)
                 s._caller_bac_resteer_req_valid = False
@@ -554,6 +535,20 @@ class FetchCL(Component):
             if s._caller_fetch_to_decode_valid and s.fetch_to_decode.rdy():
                 s.fetch_to_decode(s._caller_fetch_to_decode_req)
                 s._caller_fetch_to_decode_valid = False
+
+            # Dispatch FTQ clear_head_history requests (Fetch Block Spec Section 3.2)
+            # Spec change 3/8: clear_head_history before popHead on correctly predicted targets
+            for tid in range(s._max_threads):
+                if s._pending_ftq_clear_head_history[tid] and s.ftq_clear_head_history.rdy():
+                    s.ftq_clear_head_history(tid)
+                    s._pending_ftq_clear_head_history[tid] = False
+
+            # Dispatch FTQ pop_head requests (Fetch Block Spec Section 3.2)
+            # Pop FTQ head entry after consuming its fetch target range
+            for tid in range(s._max_threads):
+                if s._pending_ftq_pop_req[tid] and s.ftq_pop_head.rdy():
+                    s.ftq_pop_head(PopHeadReq(tid=tid))
+                    s._pending_ftq_pop_req[tid] = False
 
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
@@ -679,7 +674,6 @@ class FetchCL(Component):
             s._next_stalls_drain[tid] = False
             s._ftq_head[tid] = None
             s._icache_resp_buf[tid] = None
-            s._itlb_resp_buf[tid] = None
             s._bac_resteer_ack_buf[tid] = None
             s._next_issue_pipelined_ifetch[tid] = False
             s._fq_flush_all(tid)
@@ -704,7 +698,6 @@ class FetchCL(Component):
                 s._next_stalls_drain[tid] = False
                 s._ftq_head[tid] = None
                 s._icache_resp_buf[tid] = None
-                s._itlb_resp_buf[tid] = None
                 s._bac_resteer_ack_buf[tid] = None
                 s._next_issue_pipelined_ifetch[tid] = False
                 s._thread_skip[tid] = False
@@ -838,16 +831,6 @@ class FetchCL(Component):
                 )
                 s._caller_icache_req_valid = True
 
-            # Buffer ITLB request for @update_once dispatch
-            # (Fetch Block Spec Section 3.3.16)
-            if resp.pt_itlb_req_valid:
-                s._caller_itlb_req = FetchToITLBReq(
-                    itlb_req_valid=True,
-                    itlb_req_vaddr=resp.pt_itlb_req_vaddr,
-                    itlb_req_tid=tid,
-                )
-                s._caller_itlb_req_valid = True
-
             # Buffer BAC resteer request for @update_once dispatch
             # (Fetch Block Spec Section 3.6)
             if resp.pt_bac_resteer_req_valid:
@@ -861,6 +844,10 @@ class FetchCL(Component):
             # Buffer FTQ clear_head_history signal (Spec change 3/8)
             if resp.pt_ftq_clear_head_history:
                 s._pending_ftq_clear_head_history[tid] = True
+
+            # Buffer FTQ pop_head signal (Spec Section 3.2)
+            if resp.pt_ftq_pop_req:
+                s._pending_ftq_pop_req[tid] = True
 
             # Update global instruction count (Fetch Block Spec Section 2.6)
             s._next_num_inst += resp.pt_new_num_inst
@@ -1112,7 +1099,6 @@ class FetchCL(Component):
                     s._ftq_head[tid] = None
                     s._bc_snapshot[tid] = None
                     s._icache_resp_buf[tid] = None
-                    s._itlb_resp_buf[tid] = None
                     s._bac_resteer_ack_buf[tid] = None
                     s._issue_pipelined_ifetch[tid] = False
 
@@ -1135,20 +1121,16 @@ class FetchCL(Component):
                 for tid in range(s._max_threads):
                     s._pending_ftq_head_valid[tid] = False
                     s._pending_icache_resp_valid[tid] = False
-                    s._pending_itlb_resp_valid[tid] = False
                     s._pending_bac_resteer_ack_valid[tid] = False
                     s._pending_ftq_head[tid] = None
                     s._pending_icache_resp[tid] = None
-                    s._pending_itlb_resp[tid] = None
                     s._pending_bac_resteer_ack[tid] = None
 
                 # Reset CallerIfcCL buffers
                 s._caller_icache_req_valid = False
-                s._caller_itlb_req_valid = False
                 s._caller_bac_resteer_req_valid = False
                 s._caller_fetch_to_decode_valid = False
                 s._caller_icache_req = None
-                s._caller_itlb_req = None
                 s._caller_bac_resteer_req = None
                 s._caller_fetch_to_decode_req = None
 
@@ -1181,12 +1163,6 @@ class FetchCL(Component):
                     if s._pending_icache_resp_valid[tid]:
                         s._icache_resp_buf[tid] = s._pending_icache_resp[tid]
                         s._pending_icache_resp_valid[tid] = False
-
-                # ITLB responses (Fetch Block Spec Section 3.3.16)
-                for tid in range(s._max_threads):
-                    if s._pending_itlb_resp_valid[tid]:
-                        s._itlb_resp_buf[tid] = s._pending_itlb_resp[tid]
-                        s._pending_itlb_resp_valid[tid] = False
 
                 # Backward control bus (Fetch Block Spec Section 3.3)
                 if s._pending_bc_valid:

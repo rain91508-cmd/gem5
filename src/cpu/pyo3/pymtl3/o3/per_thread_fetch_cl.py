@@ -505,8 +505,6 @@ class PerThreadFetchCL(Component):
             pt_new_issue_pipelined_ifetch=False,
             pt_icache_req_valid=False,
             pt_icache_req_vaddr=0,
-            pt_itlb_req_valid=False,
-            pt_itlb_req_vaddr=0,
             pt_bac_resteer_req_valid=False,
             pt_bac_resteer_req_pc=0,
             pt_ftq_pop_req=False,

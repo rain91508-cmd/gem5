@@ -324,71 +324,27 @@ class TestMaxThreadsDefaultChange:
 class TestControlSignalPriorityChange:
     """Spec Change 8: ftq_lock removed from priority chain.
 
-    New priority: squash > invalidate > popHead > insert
-    (lock removed from the chain entirely).
+    New priority: reset_state > squash > popHead > insert
+    (lock removed from the chain entirely, invalidate removed).
     """
 
-    def test_priority_is_squash_invalidate_pop_insert(self):
-        """Control signal priority should be: squash > invalidate > popHead > insert.
+    def test_priority_is_reset_state_squash_pop_insert(self):
+        """Control signal priority should be: reset_state > squash > popHead > insert.
 
-        Spec reference: Spec v2 — lock removed from priority chain.
-        The _process_update_ff should not reference lock in priority.
+        Spec reference: Spec v2 — lock removed from priority chain, invalidate removed.
+        The _process_update_ff should not reference lock or invalidate in priority.
         """
         ftq = make_ftq()
         # Check the _process_update_ff docstring for the priority chain
         doc = ftq._process_update_ff.__doc__ or ""
-        # The old docstring says: "squash > lock > invalidate > popHead > insert"
-        # The new spec says: "squash > invalidate > popHead > insert"
-        assert "lock" not in doc.lower() or "squash > invalidate" in doc, (
+        # The new spec says: "reset_state > squash"
+        assert "lock" not in doc.lower(), (
             f"_process_update_ff priority should not include lock. "
             f"Docstring: {doc!r}"
         )
-
-    def test_squash_wins_over_invalidate_same_cycle(self):
-        """When squash and invalidate arrive same cycle, squash wins.
-
-        Spec reference: Spec v2 — squash > invalidate in priority.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-
-        # Both squash and invalidate in same cycle
-        ftq.invalidate(0)
-        ftq.squash(0)
-        ftq.sim_tick()
-
-        # Squash wins: status should be VALID, entries cleared
-        assert ftq._ftq_status[0] == FTQCL.VALID, (
-            "Squash should win over invalidate: status should be VALID"
-        )
-        assert ftq.size(0) == 0, "Squash should win: entries should be cleared"
-
-    def test_invalidate_wins_over_insert_same_cycle(self):
-        """When invalidate and insert arrive same cycle, invalidate wins
-        (insert is blocked).
-
-        Spec reference: Spec v2 — invalidate > insert in priority.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-
-        # Both invalidate and insert in same cycle
-        ftq.invalidate(0)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
-        ftq.sim_tick()
-
-        # Invalidate wins: insert should be blocked
-        # Status should be INVALID, and the new insert should NOT have gone through
-        assert ftq._ftq_status[0] == FTQCL.INVALID, (
-            "Invalidate should win over insert: status should be INVALID"
-        )
-        # The insert should have been blocked (control signal takes priority)
-        # In current impl, invalidate is a control signal so insert is skipped
-        # But let's verify the count hasn't increased from the insert
-        assert ftq.size(0) == 1, (
-            "Insert should be blocked when invalidate is pending same cycle"
+        assert "invalidate" not in doc.lower(), (
+            f"_process_update_ff priority should not include invalidate. "
+            f"Docstring: {doc!r}"
         )
 
 

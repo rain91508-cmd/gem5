@@ -16,10 +16,8 @@ Wiring follows the O3CoreCL pattern:
 External interfaces (CalleeIfcCL for incoming, CallerIfcCL for outgoing):
   - s.backward_ctrl  — receives BackwardCtrlBus
   - s.icache_resp    — receives ICacheToFetchResp
-  - s.itlb_resp      — receives ITLBToFetchResp
   - s.bac_backward_ctrl   — receives BACBackwardCtrlBus
   - s.icache_req     — sends FetchToICacheReq
-  - s.itlb_req       — sends FetchToITLBReq
   - s.decode_to_rename — sends DecodeToRenameReq
 
 State Invariants:
@@ -36,7 +34,6 @@ from .fetch_cl import FetchCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus, BACTickResp
 from .interfaces.fetch_icache_ifc import FetchToICacheReq, ICacheToFetchResp
-from .interfaces.fetch_itlb_ifc import FetchToITLBReq, ITLBToFetchResp
 from .interfaces.fetch_decode_ifc import FetchToDecodeReq
 from .interfaces.decode_rename_ifc import DecodeToRenameReq
 from .params import O3Params as P
@@ -52,8 +49,8 @@ class FrontendCL(Component):
     and DecodeCL per the Frontend Block Spec.
 
     External interfaces:
-      - CalleeIfcCL: backward_ctrl, icache_resp, itlb_resp, bac_backward_ctrl
-      - CallerIfcCL: icache_req, itlb_req, decode_to_rename
+      - CalleeIfcCL: backward_ctrl, icache_resp, bac_backward_ctrl
+      - CallerIfcCL: icache_req, decode_to_rename
 
     State invariants:
       - _pending_* buffers written by CalleeIfcCL methods
@@ -124,6 +121,14 @@ class FrontendCL(Component):
         s.bac.ftq.ftq_to_fetch //= s.fetch.ftq_from
 
         # ------------------------------------------------------------------
+        # Wiring: Fetch -> FTQ (pop_head / clear_head_history)
+        # Fetch dispatches pop_head and clear_head_history requests to FTQ
+        # when per-thread fetch consumes or exceeds FTQ entry ranges.
+        # ------------------------------------------------------------------
+        s.fetch.ftq_pop_head //= s.bac.ftq.pop_head
+        s.fetch.ftq_clear_head_history //= s.bac.ftq.clear_head_history
+
+        # ------------------------------------------------------------------
         # Wiring: Decode -> Fetch squash (internal Frontend)
         # Decode's decode_squash_to_fetch is a CallerIfcCL that needs to be
         # wired to Fetch's backward_ctrl or a dedicated squash interface.
@@ -150,8 +155,6 @@ class FrontendCL(Component):
         s._pending_bc_valid = False
         s._pending_icache_resp = None
         s._pending_icache_resp_valid = False
-        s._pending_itlb_resp = None
-        s._pending_itlb_resp_valid = False
         s._pending_decode_bpu_correction = None
         s._pending_decode_bpu_correction_valid = False
 
@@ -185,18 +188,6 @@ class FrontendCL(Component):
 
         s.icache_resp = CalleeIfcCL(
             method=_icache_resp_method, rdy=lambda: True
-        )
-
-        # ITLB response — forward directly to Fetch
-        def _itlb_resp_method(req):
-            """Receive ITLBToFetchResp.  Forward directly to Fetch."""
-            if req is None:
-                return
-            if s.fetch.itlb_resp.rdy():
-                s.fetch.itlb_resp(req)
-
-        s.itlb_resp = CalleeIfcCL(
-            method=_itlb_resp_method, rdy=lambda: True
         )
 
         # BAC backward control bus — forward directly, but merge with decode correction first
@@ -244,20 +235,6 @@ class FrontendCL(Component):
             method=icache_req_sink_method, rdy=icache_req_sink_rdy
         )
         s.fetch.icache_req //= s.icache_req_sink
-
-        # ITLB request capture
-        s._itlb_req_log = []
-
-        def itlb_req_sink_method(req):
-            s._itlb_req_log.append(req)
-
-        def itlb_req_sink_rdy():
-            return True
-
-        s.itlb_req_sink = CalleeIfcCL(
-            method=itlb_req_sink_method, rdy=itlb_req_sink_rdy
-        )
-        s.fetch.itlb_req //= s.itlb_req_sink
 
         # Decode-to-Rename capture
         s._decode_to_rename_log = []
@@ -312,7 +289,7 @@ class FrontendCL(Component):
             1. Merge Decode BPU correction and external BAC backward
                control bus → forward to BAC
             2. Forward backward_ctrl to Fetch and Decode
-            3. Forward icache_resp and itlb_resp to Fetch
+            3. Forward icache_resp to Fetch
             4. Forward decode_squash_to_fetch (internal Frontend)
             5. Print trace if enabled
             """
@@ -338,7 +315,7 @@ class FrontendCL(Component):
                 if s.decode.backward_ctrl.rdy():
                     s.decode.backward_ctrl(bc)
 
-            # --- 3. Forward icache_resp and itlb_resp to Fetch ---
+            # --- 3. Forward icache_resp to Fetch ---
             if s._pending_icache_resp_valid:
                 resp = s._pending_icache_resp
                 s._pending_icache_resp = None
@@ -346,14 +323,6 @@ class FrontendCL(Component):
 
                 if s.fetch.icache_resp.rdy():
                     s.fetch.icache_resp(resp)
-
-            if s._pending_itlb_resp_valid:
-                resp = s._pending_itlb_resp
-                s._pending_itlb_resp = None
-                s._pending_itlb_resp_valid = False
-
-                if s.fetch.itlb_resp.rdy():
-                    s.fetch.itlb_resp(resp)
 
             # --- 4. Forward decode_squash_to_fetch (internal Frontend) ---
             # decode_bpu_correction is handled in step 1 above (merged into
@@ -376,8 +345,6 @@ class FrontendCL(Component):
                 s._pending_bc_valid = False
                 s._pending_icache_resp = None
                 s._pending_icache_resp_valid = False
-                s._pending_itlb_resp = None
-                s._pending_itlb_resp_valid = False
                 s._pending_decode_bpu_correction = None
                 s._pending_decode_bpu_correction_valid = False
                 s._cycle_count = 0
@@ -433,12 +400,11 @@ class FrontendCL(Component):
 
         # Outgoing interface activity
         ic_reqs = len(s._icache_req_log)
-        it_reqs = len(s._itlb_req_log)
         dr_reqs = len(s._decode_to_rename_log)
         sq_reqs = len(s._decode_squash_log)
         bp_reqs = int(s._pending_decode_bpu_correction_valid)
         parts.append(
-            f"Out:[ic={ic_reqs} it={it_reqs} dr={dr_reqs} sq={sq_reqs} bp={bp_reqs}]"
+            f"Out:[ic={ic_reqs} dr={dr_reqs} sq={sq_reqs} bp={bp_reqs}]"
         )
 
         return " ".join(parts)

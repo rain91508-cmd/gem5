@@ -28,7 +28,6 @@ from conftest import (
     make_tick_req,
     make_backward_ctrl_bus,
     make_icache_resp,
-    make_itlb_resp,
 )
 
 from o3.bac_cl import BACStatus
@@ -78,7 +77,7 @@ def _pack_8_instructions(*insts):
     return result
 
 
-def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None, itlb_resp=None):
+def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None):
     """Drive one FrontendCL cycle: inject all external inputs then tick.
 
     Args:
@@ -86,7 +85,6 @@ def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None, itlb_resp=None)
         tick_req: BACBackwardCtrlBus (or None)
         bc: BackwardCtrlBus (or None)
         icache_resp: ICacheToFetchResp (or None)
-        itlb_resp: ITLBToFetchResp (or None)
     """
     if tick_req is not None:
         fe.bac_backward_ctrl(tick_req)
@@ -94,8 +92,6 @@ def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None, itlb_resp=None)
         fe.backward_ctrl(bc)
     if icache_resp is not None:
         fe.icache_resp(icache_resp)
-    if itlb_resp is not None:
-        fe.itlb_resp(itlb_resp)
     fe.sim_tick()
 
 
@@ -170,14 +166,12 @@ class TestConstructionAndReset:
         # Inject some pending data
         fe._pending_bc_valid = True
         fe._pending_icache_resp_valid = True
-        fe._pending_itlb_resp_valid = True
         fe._pending_decode_bpu_correction_valid = True
         fe._pending_decode_bpu_correction = DecodeBPUCorrectionReq()
         fe.sim_reset()
         # After reset, pending buffers should be cleared
         assert fe._pending_bc_valid is False
         assert fe._pending_icache_resp_valid is False
-        assert fe._pending_itlb_resp_valid is False
         assert fe._pending_decode_bpu_correction_valid is False
 
     def test_line_trace_format(self):
@@ -366,29 +360,16 @@ class TestICacheAccessFlow:
         # (no assertion failure means the response was processed)
 
     def test_itlb_resp_forwarded_to_fetch(self):
-        """ITLBToFetchResp is forwarded from Frontend to Fetch (Section 3.3.16).
+        """ITLBToFetchResp forwarding is removed — ITLB moved to I-cache.
 
-        FrontendCL's CalleeIfcCL forwards itlb_resp directly to
-        Fetch's itlb_resp CalleeIfcCL (no buffering).
-        Verify by checking that the call succeeds without error.
+        ITLB handling is now internal to the I-cache. Fetch no longer
+        has an itlb_resp CalleeIfcCL interface.
         """
-        fe = make_frontend()
-        resp = make_itlb_resp(
-            itlb_resp_valid=True,
-            itlb_resp_paddr=0x1000,
-        )
-        fe.itlb_resp(resp)
+        pass
 
     def test_itlb_resp_consumed_after_tick(self):
-        """ITLB response is processed by Fetch after sim_tick()."""
-        fe = make_frontend()
-        resp = make_itlb_resp(
-            itlb_resp_valid=True,
-            itlb_resp_paddr=0x1000,
-        )
-        fe.itlb_resp(resp)
-        _tick_frontend(fe, tick_req=make_tick_req())
-        # After tick, the response should have been processed by Fetch
+        """ITLB response forwarding removed — ITLB moved to I-cache."""
+        pass
 
     def test_icache_resp_with_synthetic_instructions(self):
         """I-Cache response with ADDI instructions is accepted by Fetch.

@@ -199,8 +199,6 @@ class PerThreadFetchTickResp:
             ),
             pt_icache_req_valid=d.get("pt_icache_req_valid", False),
             pt_icache_req_vaddr=d.get("pt_icache_req_vaddr", 0),
-            pt_itlb_req_valid=d.get("pt_itlb_req_valid", False),
-            pt_itlb_req_vaddr=d.get("pt_itlb_req_vaddr", 0),
             pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),

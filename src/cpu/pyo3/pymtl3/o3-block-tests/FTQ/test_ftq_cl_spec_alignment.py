@@ -394,9 +394,8 @@ class TestForAllBackwardRemoved:
 class TestControlSignalPriority:
     """Difference 6: Control signal priority.
 
-    The spec says squash > lock > invalidate > popHead > insert.
-    The current implementation processes insert before control signals
-    (Phase 2: insert, Phase 4: control signals).
+    The spec says squash > popHead > insert.
+    (invalidate removed, lock removed).
 
     Spec reference: Section 2.10 - control signal arbitration priority.
     """
@@ -407,11 +406,9 @@ class TestControlSignalPriority:
 
         Spec reference: Section 2.10 - priority: squash > insert.
 
-        In the current implementation, insert is processed in Phase 2
-        before control signals in Phase 4. This means the insert IS
-        processed, incrementing _sm.count[0], before squash clears it.
-        The spec requires that when squash is pending, the insert should
-        be completely skipped.
+        In the current implementation, insert is processed in Phase 4
+        after control signals in Phase 2. When squash is pending for a tid,
+        the insert is skipped entirely.
 
         We verify this by checking _sm.count[0]: if the insert was
         processed, _sm.count[0] would be 1. If squash correctly takes
@@ -431,41 +428,7 @@ class TestControlSignalPriority:
         # so _sm.count[0] should remain 0
         assert ftq._sm.count[0] == 0, (
             "Insert should not increment _sm.count when squash is pending "
-            "(priority: squash > insert). Currently insert is processed "
-            "first in Phase 2, incrementing count before squash runs "
-            "in Phase 4."
-        )
-
-    def test_invalidate_overrides_insert(self):
-        """When insert and invalidate arrive in the same cycle, the insert
-        should NOT be processed (invalidate wins).
-
-        Spec reference: Section 2.10 - priority: invalidate > insert.
-
-        This test demonstrates the priority difference observably:
-        after insert + invalidate, the entry count should NOT have
-        increased (insert was rejected). Currently, the insert IS
-        processed first, so the count increases before invalidate sets
-        INVALID status.
-        """
-        ftq = make_ftq()
-        # Insert one entry first
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        assert ftq.size(0) == 1
-
-        # Issue insert + invalidate in the same cycle
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        # Spec: invalidate > insert, so insert should not be processed
-        # size should still be 1 (the original entry)
-        # Current: insert processed first, size becomes 2, then invalidate
-        assert ftq.size(0) == 1, (
-            "Insert should not be processed when invalidate is pending "
-            "(priority: invalidate > insert). Currently insert is "
-            "processed first, increasing size to 2 before invalidate."
+            "(priority: squash > insert)."
         )
 
 

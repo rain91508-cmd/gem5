@@ -65,6 +65,7 @@ def make_jal_inst(seqnum=1, tid=0, pc=0x1000, pred_pc=0x1008, size=4):
         fd_inst_static_opcode=0x0080006F,  # JAL x0, 8
         fd_inst_size=size,
         fd_inst_pred_taken=True,
+        fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
     )
 
 
@@ -84,6 +85,7 @@ def make_branch_inst(seqnum=1, tid=0, pc=0x1000, pred_pc=0x1008,
         fd_inst_static_opcode=0x00000463,  # BEQ x0, x0, 8
         fd_inst_size=size,
         fd_inst_pred_taken=pred_taken,
+        fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
     )
 
 
@@ -137,6 +139,7 @@ def make_jal_mispredict_inst(seqnum=1, tid=0, pc=0x1000, size=4):
         fd_inst_static_opcode=0x0080006F,  # JAL x0, 8
         fd_inst_size=size,
         fd_inst_pred_taken=True,
+        fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
     )
 
 
@@ -945,6 +948,7 @@ class TestEarlyMispredict:
             fd_inst_static_opcode=0x0080006F,  # JAL x0, 8
             fd_inst_size=4,
             fd_inst_pred_taken=True,
+            fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
@@ -1095,6 +1099,7 @@ class TestEarlyMispredict:
             fd_inst_static_opcode=0x00000463,  # BEQ x0, x0, 8
             fd_inst_size=4,
             fd_inst_pred_taken=True,
+            fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
@@ -1119,6 +1124,7 @@ class TestEarlyMispredict:
             fd_inst_static_opcode=0x00000463,  # BEQ x0, x0, 8
             fd_inst_size=4,
             fd_inst_pred_taken=True,
+            fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
@@ -1650,6 +1656,7 @@ class TestFullPipeline:
             fd_inst_static_opcode=0x00000463,  # BEQ x0, x0, 8
             fd_inst_size=4,
             fd_inst_pred_taken=False,
+            fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
@@ -1695,6 +1702,7 @@ class TestFullPipeline:
             fd_inst_static_opcode=0x0080006F,  # JAL x0, 8
             fd_inst_size=4,
             fd_inst_pred_taken=False,  # Predicted not taken
+            fd_inst_ftq_is_branch=True,  # FTQ correctly identified this as a branch
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)

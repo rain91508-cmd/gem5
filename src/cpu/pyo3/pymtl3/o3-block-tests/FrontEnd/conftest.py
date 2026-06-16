@@ -83,9 +83,3 @@ def make_icache_resp(**kwargs):
     """Create an ICacheToFetchResp with default values."""
     from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
     return ICacheToFetchResp(**kwargs)
-
-
-def make_itlb_resp(**kwargs):
-    """Create an ITLBToFetchResp with default values."""
-    from o3.interfaces.fetch_itlb_ifc import ITLBToFetchResp
-    return ITLBToFetchResp(**kwargs)

@@ -18,8 +18,8 @@ Interface Contract:
   - CalleeIfcCL (read): read_head, is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty,
     get_oldest_bpu_anchor
-  - CalleeIfcCL (write): insert, pop_head, squash, invalidate,
-    reset_state, clear_head_history
+  - CalleeIfcCL (write): insert, pop_head, squash, reset_state,
+    clear_head_history
 """
 
 import os
@@ -250,7 +250,6 @@ class FTQCL(Component):
         s._pending_insert = None  # FTQInsertReq or None
         s._pending_pop_tid = None  # int or None: tid of pending pop request
         s._pending_squash = [False] * max_threads
-        s._pending_invalidate = [False] * max_threads
         s._pending_reset_state = [False] * max_threads
         s._pending_clear_head_history = [False] * max_threads  # tid buffer
 
@@ -316,9 +315,9 @@ class FTQCL(Component):
                 ftq_entry_count=s._sm.count[tid],
                 ftq_tid=tid,
             )
-            rdy = s.ftq_to_fetch.rdy()
+            rdy = s.ftq_to_fetch.rdy() if s.ftq_to_fetch.rdy.method is not None else True
             print(f"  [FTQ DEBUG] _push_ftq_to_fetch tid={tid}: valid={s._head_valid[tid]}, ready={head_ready}, rdy={rdy}, entry={s._head_reg[tid]}")
-            if rdy:
+            if rdy and s.ftq_to_fetch.method.method is not None:
                 s.ftq_to_fetch(req)
 
         s._push_ftq_to_fetch = _push_ftq_to_fetch
@@ -465,21 +464,6 @@ class FTQCL(Component):
 
         s.squash = CalleeIfcCL(method=squash_method, rdy=squash_rdy)
 
-        def invalidate_method(tid):
-            """Buffer an invalidate request for @update_ff processing.
-
-            Only sets INVALID if non-empty for that tid (matches spec Section 2.5).
-            Spec reference: Section 2.5.
-            """
-            s._pending_invalidate[tid] = True
-
-        def invalidate_rdy():
-            return True
-
-        s.invalidate = CalleeIfcCL(
-            method=invalidate_method, rdy=invalidate_rdy
-        )
-
         def reset_state_method(tid):
             """Buffer a reset_state request for @update_ff processing.
 
@@ -552,7 +536,6 @@ class FTQCL(Component):
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
                     s._pending_squash[tid] = False
-                    s._pending_invalidate[tid] = False
                     s._pending_reset_state[tid] = False
                     s._pending_clear_head_history[tid] = False
                 s._pending_insert = None
@@ -568,9 +551,9 @@ class FTQCL(Component):
             """Process pending state updates with arbitration priority.
 
             Phase order: SRAM bubble → control signals → pop → insert.
-            Control signal arbitration: reset_state > squash > invalidate.
-            When squash/invalidate is pending for a tid, insert is skipped
-            for that tid (priority: squash > invalidate > popHead > insert).
+            Control signal arbitration: reset_state > squash.
+            When squash is pending for a tid, insert is skipped
+            for that tid (priority: squash > popHead > insert).
 
             Spec reference: Section 2.10 - control signal arbitration priority.
             """
@@ -604,7 +587,7 @@ class FTQCL(Component):
                             s._head_reg[tid].ft_bb_idx = 0
 
             # --- Phase 2: Apply pending control signals ---
-            # Arbitration priority: reset_state > squash > invalidate
+            # Arbitration priority: reset_state > squash
             # Track which tids had control signals so insert can be skipped
             _control_signal_tids = set()
             for tid in range(s._max_threads):
@@ -613,7 +596,6 @@ class FTQCL(Component):
                     s._pending_reset_state[tid] = False
                     # reset_state supersedes all other pending signals
                     s._pending_squash[tid] = False
-                    s._pending_invalidate[tid] = False
                     # Clear all entries for tid, set VALID
                     s._sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
@@ -625,7 +607,6 @@ class FTQCL(Component):
                 elif s._pending_squash[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_squash[tid] = False
-                    s._pending_invalidate[tid] = False
                     # Clear all entries for tid, set VALID
                     s._sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
@@ -633,14 +614,6 @@ class FTQCL(Component):
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
                     _push_ftq_to_fetch(tid)
-                elif s._pending_invalidate[tid]:
-                    _control_signal_tids.add(tid)
-                    s._pending_invalidate[tid] = False
-                    # Only set INVALID if non-empty for that tid (spec Section 2.5)
-                    if s._sm.count[tid] > 0:
-                        s._ftq_status[tid] = FTQCL.INVALID
-                        s._head_valid[tid] = False
-                        _push_ftq_to_fetch(tid)
 
             # --- Phase 3: Process pending pop_head ---
             if s._pending_pop_tid is not None:
@@ -666,7 +639,7 @@ class FTQCL(Component):
 
             # --- Phase 4: Process pending insert ---
             # Insert is skipped for tids that had control signals
-            # (priority: squash > invalidate > popHead > insert)
+            # (priority: squash > popHead > insert)
             if s._pending_insert is not None:
                 req = s._pending_insert
                 s._pending_insert = None

@@ -15,7 +15,7 @@ import types
 #         installed library, so this gives us the real pymtl3).
 # ---------------------------------------------------------------------------
 import pymtl3
-from pymtl3 import DefaultPassGroup
+from pymtl3 import CalleeIfcCL, DefaultPassGroup
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports

@@ -125,9 +125,6 @@ class O3CoreCL(Component):
 
         s.iew.iew_to_commit //= s.commit.iew_from
 
-        s.fetch.itlb_req //= s.mmu_ifetch_request
-        s.mmu_ifetch_response //= s.fetch.itlb_resp
-
         s.fetch.icache_req //= s.ifetch_request
         s.ifetch_response //= s.fetch.icache_resp
 

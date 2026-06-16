@@ -136,7 +136,8 @@ class TestInsertOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True, implicit at insertion)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.INVALID
 
@@ -264,7 +265,8 @@ class TestReadHeadOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
         resp = ftq.read_head(0)
@@ -316,7 +318,8 @@ class TestReadHeadOperations:
         # Has entry: head_ready is True
         assert ftq.is_head_ready(0) is True
 
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         # INVALID: head_ready is False
         assert ftq.is_head_ready(0) is False
@@ -544,7 +547,8 @@ class TestSquashOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.INVALID
 
@@ -570,7 +574,8 @@ class TestSquashOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.INVALID
 
@@ -645,101 +650,6 @@ class TestSquashOperations:
 
 
 # =====================================================================
-# Group 6: Invalidate Operations
-# =====================================================================
-
-
-class TestInvalidateOperations:
-    """Group 6: FTQ invalidate operations."""
-
-    def test_invalidate_non_empty(self):
-        """Invalidate on non-empty queue sets INVALID status."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-        assert ftq._ftq_status[0] == FTQCL.INVALID
-        assert ftq.is_ready(0) is False
-
-    def test_invalidate_empty_noop(self):
-        """Invalidate on empty queue is a no-op (spec: only if non-empty)."""
-        ftq = make_ftq()
-        ftq.invalidate(0)
-        ftq.sim_tick()
-        # Should remain VALID since queue is empty
-        assert ftq._ftq_status[0] == FTQCL.VALID
-
-    def test_invalidate_preserves_entries(self):
-        """Invalidate does NOT remove entries (only blocks consumption)."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-        # Entries still exist
-        assert ftq.size(0) == 1
-        assert ftq.size(0) == 1
-
-    def test_invalidate_blocks_read_head(self):
-        """Invalidate makes read_head return head_valid=False."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        resp = ftq.read_head(0)
-        assert resp.head_valid is False
-
-    def test_invalidate_idempotent(self):
-        """Calling invalidate twice is idempotent."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        assert ftq._ftq_status[0] == FTQCL.INVALID
-        assert ftq.size(0) == 1
-
-    def test_invalidate_deasserts_head_valid(self):
-        """Invalidate deasserts _head_valid when non-empty (Gap 3a/3b fix).
-
-        Spec reference: Section 2.7 truth table - invalidate deasserts
-        head_valid if non-empty.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        assert ftq._head_valid[0] is True
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        # _head_valid should be deasserted
-        assert ftq._head_valid[0] is False
-
-    def test_invalidate_empty_does_not_deassert_head_valid(self):
-        """Invalidate on empty queue does not affect _head_valid."""
-        ftq = make_ftq()
-        assert ftq._head_valid[0] is False
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        # Should remain False (no change)
-        assert ftq._head_valid[0] is False
-        assert ftq._ftq_status[0] == FTQCL.VALID
-
-
-# =====================================================================
 # Group 8: ResetState Operations
 # =====================================================================
 
@@ -764,7 +674,8 @@ class TestResetStateOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
         ftq.reset_state(0)
@@ -812,10 +723,10 @@ class TestStatusQueries:
         ftq = make_ftq()
         assert ftq.is_ready(0) is True
 
-        # Must have entries for invalidate to take effect (spec Section 2.5)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq.is_ready(0) is False
 
@@ -832,7 +743,8 @@ class TestStatusQueries:
         ftq.sim_tick()
         assert ftq.is_head_ready(0) is True
 
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq.is_head_ready(0) is False
 
@@ -905,21 +817,7 @@ class TestStatusQueries:
 
 
 class TestControlSignalArbitration:
-    """Group 11: Control signal arbitration priority: squash > invalidate."""
-
-    def test_squash_overrides_invalidate(self):
-        """Squash takes priority over invalidate."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-
-        ftq.invalidate(0)
-        ftq.squash(0)
-        ftq.sim_tick()
-
-        # Squash wins: status is VALID, entries cleared
-        assert ftq._ftq_status[0] == FTQCL.VALID
-        assert ftq.size(0) == 0
+    """Group 11: Control signal arbitration priority: reset_state > squash."""
 
     def test_squash_from_any_state(self):
         """Squash transitions to VALID from any state."""
@@ -927,8 +825,8 @@ class TestControlSignalArbitration:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
 
-        # From INVALID
-        ftq.invalidate(0)
+        # From INVALID (set via pop_head Case 1)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         ftq.squash(0)
         ftq.sim_tick()
@@ -997,23 +895,6 @@ class TestHeadRegisterAndBubble:
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
-
-    def test_head_reg_deasserted_on_invalidate(self):
-        """Head register is deasserted on invalidate (non-empty FTQ).
-
-        Spec reference: Section 2.7 truth table - invalidate deasserts
-        head_valid if non-empty.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
-        ftq.sim_tick()
-        assert ftq._head_valid[0] is True
-
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        # _head_valid should be deasserted
-        assert ftq._head_valid[0] is False
 
     def test_head_reg_deasserted_on_squash(self):
         """Head register is deasserted on squash."""
@@ -1134,7 +1015,8 @@ class TestSMTMultiThread:
         ftq = make_ftq(max_threads=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
@@ -1168,7 +1050,8 @@ class TestSMTMultiThread:
         ftq.insert(1, make_ftq_insert_req(ftq_tid=1))
         ftq.sim_tick()
 
-        ftq.invalidate(0)
+        # Set INVALID for tid=0 via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
 
         assert ftq._ftq_status[0] == FTQCL.INVALID
@@ -1218,7 +1101,8 @@ class TestRecoveryTiming:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         ftq.sim_tick()
-        ftq.invalidate(0)
+        # Set INVALID via pop_head Case 1 (bpu_history_valid=True)
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.sim_tick()
         assert ftq._ftq_status[0] == FTQCL.INVALID
 
@@ -1363,25 +1247,6 @@ class TestConcurrentOperations:
         # Squash clears everything including the just-inserted entry
         assert ftq.size(0) == 0
         assert ftq._ftq_status[0] == FTQCL.VALID
-
-    def test_concurrent_pop_invalidate(self):
-        """Pop and invalidate in same cycle: pop processes first."""
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
-        ftq.sim_tick()
-
-        # Clear bpu_history_valid so pop succeeds
-        ftq.clear_head_history(0)
-
-        ftq.pop_head(make_pop_head_req(tid=0))
-        ftq.invalidate(0)
-        ftq.sim_tick()
-
-        # Pop removes one entry, invalidate sets INVALID on remaining
-        assert ftq._ftq_status[0] == FTQCL.INVALID
-        assert ftq.size(0) == 1
 
 
 # =====================================================================
