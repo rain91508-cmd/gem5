@@ -400,6 +400,21 @@ class MachInstWrapper:
         )
 
 
+from collections import namedtuple
+
+
+BranchFlags = namedtuple('BranchFlags', [
+    'isBranch',
+    'isCall',
+    'isReturn',
+    'isCondControl',
+    'isUncondControl',
+    'isDirectControl',
+    'isIndirectControl',
+])
+BranchFlags.__new__.__defaults__ = (False,) * 7
+
+
 class Instruction:
     """
     Base instruction object produced by the generator.

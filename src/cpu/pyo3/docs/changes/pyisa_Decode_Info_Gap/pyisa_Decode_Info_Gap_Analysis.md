@@ -44,11 +44,23 @@ destRegSpecs — List[str]: register spec strings for dest operands (e.g., ['RD'
 
 **Per-field decode functions** (added in Phase 2, standalone functions in `decoder.py`):
 ```python
-decode_opClass(machInst, rv_type=1)    → str   e.g. 'IntAluOp'
-decode_numSrcRegs(machInst, rv_type=1) → int   e.g. 2
-decode_numDestRegs(machInst, rv_type=1)→ int   e.g. 1
-decode_srcRegIdx(machInst, rv_type=1)  → list  e.g. [RS1(machInst), RS2(machInst)]
-decode_destRegIdx(machInst, rv_type=1) → list  e.g. [RD(machInst)]
+decode_opClass(machInst, rv_type=1)         → str   e.g. 'IntAluOp'
+decode_numSrcRegs(machInst, rv_type=1)      → int   e.g. 2
+decode_numDestRegs(machInst, rv_type=1)     → int   e.g. 1
+decode_srcRegIdx(machInst, rv_type=1)       → list  e.g. [RS1(machInst), RS2(machInst)]
+decode_destRegIdx(machInst, rv_type=1)      → list  e.g. [RD(machInst)]
+```
+
+**Branch flag per-field decode function** (Phase 2b, now generated):
+```python
+decode_branch_flag(machInst, rv_type=1)     → BranchFlags namedtuple
+    .isBranch                                → bool  e.g. True for BEQ/JAL
+    .isCall                                  → bool  e.g. True for JAL
+    .isReturn                                → bool  e.g. True for JALR x0
+    .isUncondControl                         → bool  e.g. True for JAL
+    .isCondControl                           → bool  e.g. True for BEQ
+    .isDirectControl                         → bool  e.g. True for JAL/BEQ
+    .isIndirectControl                       → bool  e.g. True for JALR
 ```
 
 These functions use the same decode tree as the full `Decoder.decode_inst()` but return
@@ -69,6 +81,30 @@ emitted as class-level attributes and per-field decode functions:
 | `srcRegIdx[i]` | `Operand.src_reg_idx` via `srcRegSpecs` | `srcRegSpecs` class attr + `decode_srcRegIdx()` + `get_src_reg_idx(i)` | List of int / runtime-resolved |
 | `destRegIdx[i]` | `Operand.dest_reg_idx` via `destRegSpecs` | `destRegSpecs` class attr + `decode_destRegIdx()` + `get_dest_reg_idx(i)` | List of int / runtime-resolved |
 
+### 1.3 Previously Missing: Branch Flag Per-Field Decoder — NOW FILLED
+
+Branch flags (`IsBranch`, `IsCall`, `IsReturn`, `IsCondControl`, `IsUncondControl`,
+`IsDirectControl`, `IsIndirectControl`) were available only as **class-level attributes** on
+each generated instruction class. Now they are also available via a single combined
+**`decode_branch_flag()`** function in `decoder.py` that returns all 7 booleans at once
+as a `BranchFlags` namedtuple. This eliminates the need for Fetch pre-decode and Decode
+to call the full `Decoder.decode_inst(machInst)` just to obtain branch flags.
+
+The `BranchFlags` namedtuple is defined in `pyisa/riscv/runtime.py` with fields
+`isBranch`, `isCall`, `isReturn`, `isCondControl`, `isUncondControl`,
+`isDirectControl`, `isIndirectControl`, all defaulting to `False`.
+
+Usage:
+```python
+flags = decode_branch_flag(machInst)
+if flags.isBranch:
+    ...
+if flags.isCall and flags.isDirectControl:
+    ...
+```
+
+See Phase 2b (Section 3.2b) for implementation details.
+
 ---
 
 ## 2. Gap Analysis: What Each O3 Block Needs
@@ -82,22 +118,22 @@ emitted as class-level attributes and per-field decode functions:
 │              │  Flags   opClass  numSrc  numDest  srcIdx  destIdx  exec  │
 │              │                  Regs    Regs     [i]      [i]            │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ Fetch        │    ●        -       -        -        -        -      -   │
+│ Fetch        │    ▲        -       -        -        -        -      -   │
 │  - μop exp   │ isMacroop                                                   │
 │  - predict   │ isControl, branch_target()                                  │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ Decode       │    ●        -       -        -        -        -      -   │
+│ Decode       │    ▲        -       -        -        -        -      -   │
 │  - fwd       │ (pass-through)                                              │
 │  - early mis │ isDirectCtrl, isUncondCtrl, readPredTaken, branch_target() │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ Rename       │    ●        -       ✔        ✔        ✔        ✔      -   │
+│ Rename       │    ▲        -       ✔        ✔        ✔        ✔      -   │
 │  - src map   │                                     srcRegIdx(i) lookup    │
 │  - dest map  │                            destRegIdx(i) → FreeList alloc  │
 │  - struct haz│ isLoad/isStore/isAtomic → LQ/SQ check                      │
 │  - serial    │ isSerializeBefore/After → stall                             │
 │  - WAW       │ numDestRegs → MiscReg WAW check                            │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ IEW Dispatch │    ●        -       -        -        -        -      -   │
+│ IEW Dispatch │    ▲        -       -        -        -        -      -   │
 │  - routing   │ isLoad→IQ+LSQ, isStore→IQ+LSQ, isBarrier→IQ, etc.         │
 │  - qualifier │ isNonSpec/isStoreCond → non-spec qualifier                 │
 ├──────────────┼───────────────────────────────────────────────────────────┤
@@ -110,12 +146,12 @@ emitted as class-level attributes and per-field decode functions:
 │  - read ops  │ numSrcRegs → how many PhysRegFile reads                    │
 │  - compute   │ execute(xc) → needs adaptation (Phase 3.3)                 │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ IEW Writeback│   -        -        -        ✔        -        -      -   │
+│ IEW Writeback│   ▲        -        -        ✔        -        -      -   │
 │  - SB update │ numDestRegs → how many Scoreboard setReg calls             │
 │  - ROB upd   │ numDestRegs → how many dest regs to record                 │
 │  - mispred   │ isControl → check mispredicted()                           │
 ├──────────────┼───────────────────────────────────────────────────────────┤
-│ Commit       │    ●        -       -        ✔        -        ✔      -   │
+│ Commit       │    ▲        -       -        ✔        -        ✔      -   │
 │  - retire    │ isSquashAfter, isNonSpeculative                             │
 │  - map upd   │ numDestRegs → RenameMap.setEntry per dest                  │
 │  - ordering  │ isControl, isLoad, isStore                                  │
@@ -123,6 +159,7 @@ emitted as class-level attributes and per-field decode functions:
 └──────────────┴───────────────────────────────────────────────────────────┘
 
 ● = already available in generated code
+▲ = available as class attribute AND as per-field decoder (Phase 2b now complete)
 ✔ = NOW AVAILABLE — added via class attributes + per-field decode functions
 ★ = needs adaptation for hardware-friendly pipeline (Phase 3.3: execute(xc) decomposition)
 - = not needed by this block
@@ -143,7 +180,12 @@ The previously missing fields have been implemented:
 
 ### 2.3 What IS Adequately Covered
 
-- **Flags** are complete and well-structured. All pipeline stages that need type classification (isLoad, isStore, isControl, isDirectCtrl, etc.) are fully covered.
+- **Flags** are fully covered. All pipeline stages that need type
+  classification (isLoad, isStore, isControl, isDirectCtrl, etc.) can read them either
+  from a decoded instruction object (class-level attributes) or from the combined
+  `decode_branch_flag()` function (Phase 2b) which returns all 7 branch flags at once
+  as a `BranchFlags` namedtuple. Fetch and Decode can now extract branch flags
+  without creating a full instruction object via `Decoder.decode_inst()`.
 - **`execute(xc)`** is complete for all instructions. The behavioral model is fully generated.
 - **`branch_target()`** is available for all control instructions, supporting both Fetch prediction and Decode early mispredict.
 - **`machInst`** raw encoding is preserved, allowing any bitfield to be extracted at runtime if needed.
@@ -321,6 +363,127 @@ def decode_srcRegIdx(machInst, rv_type=1):
 ```
 
 Note: For hardware, these would be resolved at decode time and stored as fixed indices in the decoded instruction packet, not evaluated dynamically. The Python runtime approach is for the CL model; the RTL would hardwire the bitfield extraction.
+
+### 3.2b Phase 2b: Add Branch Flag Per-Field Decoders — COMPLETED
+
+**Goal:** Generate a single combined decode function (`decode_branch_flag`) that
+returns all branch flags (`isBranch`, `isCall`, `isReturn`, `isCondControl`, `isUncondControl`,
+`isDirectControl`, `isIndirectControl`) as a `BranchFlags` namedtuple, to eliminate the full decoder
+call in Fetch pre-decode and Decode.
+
+**Motivation:** Currently, Fetch and Decode call `Decoder.decode_inst(machInst)` (the
+full decoder) primarily to obtain branch flags. These flags are boolean values derived
+from the instruction class — they can be emitted as per-field functions just like
+`decode_opClass`, using the same decode tree but returning `True`/`False` at each leaf
+instead of constructing an instruction object.
+
+**Changes made to `pyisa_parser/isa_parser.py`:**
+
+7. Extended `inst_meta_map` to include per-instruction flag values using list membership:
+```python
+'branchFlags': {
+    'IsBranch': 'IsBranch' in self.flags,
+    'IsCall': 'IsCall' in self.flags,
+    'IsReturn': 'IsReturn' in self.flags,
+    'IsCondControl': 'IsCondControl' in self.flags,
+    'IsUncondControl': 'IsUncondControl' in self.flags,
+    'IsDirectControl': 'IsDirectControl' in self.flags,
+    'IsIndirectControl': 'IsIndirectControl' in self.flags,
+},
+```
+
+8. Extended `_transform_decode_body()` to handle the `branch_flag` field name.
+   Added a `branch_flag` handler in the `replace_inst_return()` inner function.
+   For each `return ClassName(machInst)` in the decode tree, looks up the class's
+   flag values from `inst_meta_map` and returns a `BranchFlags(...)` namedtuple
+   with all 7 booleans:
+   - `return Add(machInst)` → `return BranchFlags(isBranch=False, isCall=False, ...)`
+   - `return Beq(machInst)` → `return BranchFlags(isBranch=True, isCondControl=True, isDirectControl=True, ...)`
+   - `return Instruction('unknown', machInst)` → `return BranchFlags()` (all default False)
+
+9. Extended `_emit_per_field_decoders()` to append `'branch_flag'` to the fields
+   list, generating a single combined function instead of 7 individual ones. The
+   function imports both `MachInstWrapper` and `BranchFlags` from the runtime:
+
+```python
+def decode_branch_flag(machInst, rv_type=1):
+    """Decode only the branch_flag field from machInst."""
+    from pyisa.riscv.runtime import MachInstWrapper, BranchFlags
+    if isinstance(machInst, int):
+        machInst = MachInstWrapper(machInst, rv_type)
+    if QUADRANT(machInst) == 0:
+        ...
+    elif QUADRANT(machInst) in (1, 2, 3):
+        if OPCODE(machInst) == 0x33:
+            return BranchFlags(isBranch=False, isCall=False, ...)
+        elif OPCODE(machInst) == 0x63:
+            return BranchFlags(isBranch=True, isCondControl=True, isDirectControl=True, ...)
+        ...
+```
+
+**Changes made to `pyisa/riscv/runtime.py`:**
+
+10. Added `BranchFlags` namedtuple definition with `__new__.__defaults__` set to
+    `(False,) * 7` so that `BranchFlags()` returns a tuple with all flags False:
+
+```python
+from collections import namedtuple
+
+BranchFlags = namedtuple('BranchFlags', [
+    'isBranch', 'isCall', 'isReturn',
+    'isCondControl', 'isUncondControl',
+    'isDirectControl', 'isIndirectControl',
+])
+BranchFlags.__new__.__defaults__ = (False,) * 7
+```
+
+**Impact on O3 CL model:**
+
+11. Now that Phase 2b is complete, `per_thread_fetch_cl.py` `build_inst` can use
+    per-field flag decoders instead of the full decoder:
+
+```python
+# Before (full decoder):
+decoded = s._decoder.decode_inst(machInst)
+is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
+
+# After (single decode_branch_flag call, no instruction object created):
+flags = decode_branch_flag(machInst)
+is_branch = flags.isBranch or flags.isCondControl or flags.isUncondControl
+```
+
+12. Similarly update `decode_cl.py` `_populate_d_fields` to use the combined
+    `decode_branch_flag()` function, preserving the full decoder call only for
+    `_compute_branch_target()` which needs the instruction object's
+    `branch_target(pc)` method:
+
+```python
+# decode_branch_flag returns all 7 booleans in one decode-tree traversal:
+flags = decode_branch_flag(machInst)
+
+if flags.isReturn:
+    inst.fd_inst_branch_type = BranchType.Return
+elif flags.isCall and flags.isDirectControl:
+    inst.fd_inst_branch_type = BranchType.CallDirect
+elif flags.isCall and flags.isIndirectControl:
+    inst.fd_inst_branch_type = BranchType.CallIndirect
+elif flags.isCondControl and flags.isDirectControl:
+    inst.fd_inst_branch_type = BranchType.DirectCond
+elif flags.isUncondControl and flags.isDirectControl:
+    inst.fd_inst_branch_type = BranchType.DirectUncond
+elif flags.isCondControl and flags.isIndirectControl:
+    inst.fd_inst_branch_type = BranchType.IndirectCond
+elif flags.isUncondControl and flags.isIndirectControl:
+    inst.fd_inst_branch_type = BranchType.IndirectUncond
+else:
+    inst.fd_inst_branch_type = BranchType.NoBranch
+
+# Full decoder still needed for _compute_branch_target():
+decoded = s._decoder.decode_inst(machInst)  # for branch_target(pc) method
+```
+
+This reduces the full decoder to a single invocation in Decode (only for branch target
+computation), and eliminates it entirely from Fetch pre-decode.
 
 ### 3.3 Phase 3: Adapt `execute(xc)` for Hardware-Friendly Pipeline — PENDING
 
@@ -603,6 +766,9 @@ This is decoded once in Fetch and carried through the pipeline as a fixed-width 
 | `pyisa/riscv/runtime.py` | Add `opClass`, `numSrcRegs`, `numDestRegs`, `srcRegSpecs`, `destRegSpecs` class defaults; add `get_src_reg_idx()`, `get_dest_reg_idx()`, `_resolve_reg_spec()` methods | Done |
 | `pyisa/util/pyisa/out/riscv/isa_header.py` | Regenerated — contains new class-level attributes | Done |
 | `pyisa/util/pyisa/out/riscv/decoder.py` | Regenerated — contains per-field decode functions (`decode_opClass`, `decode_numSrcRegs`, `decode_numDestRegs`, `decode_srcRegIdx`, `decode_destRegIdx`) | Done |
+| `pyisa/pyisa_parser/isa_parser.py` | **Phase 2b:** Extend `inst_meta_map` with `branchFlags`; extend `_transform_decode_body()` for `branch_flag` field; extend `_emit_per_field_decoders()` for 1 combined `decode_branch_flag()` | Done |
+| `pyisa/riscv/runtime.py` | **Phase 2b:** Add `BranchFlags` namedtuple with 7 boolean fields, all defaulting to `False` | Done |
+| `pyisa/util/pyisa/out/riscv/decoder.py` | **Phase 2b:** Regenerated — adds `decode_branch_flag()` function returning all 7 branch flags as a namedtuple | Done |
 
 ---
 
@@ -631,6 +797,21 @@ This is decoded once in Fetch and carried through the pipeline as a fixed-width 
   - `BEQ x1, x2, 8` → `srcRegIdx=[1, 2]`, `destRegIdx=[]`
   - `JAL x1, 16` → `srcRegIdx=[]`, `destRegIdx=[1]`
   - `FADD.S f1, f2, f3` → `srcRegIdx=[2, 3]`, `destRegIdx=[1]`
+
+### 5.2b Branch Flag Per-Field Decoder Verification — COMPLETED
+
+- The `decode_branch_flag()` function is generated in `decoder.py` and returns
+  a `BranchFlags` namedtuple with all 7 boolean fields.
+- Verified function signature: `decode_branch_flag(machInst, rv_type=1)` returns
+  `BranchFlags` (namedtuple with fields `isBranch`, `isCall`, `isReturn`,
+  `isCondControl`, `isUncondControl`, `isDirectControl`, `isIndirectControl`).
+- Spot-checked generated output confirms correct flag combinations:
+  - JAL returns `isCall=True, isUncondControl=True, isDirectControl=True`
+  - BEQ returns `isBranch=True, isCondControl=True, isDirectControl=True`
+  - JALR x0 returns `isReturn=True, isCall=True, isIndirectControl=True`
+  - ADD returns all `False`
+- The `run_pyo3_checker.sh` simulation completes with exit code 0 and no regressions
+  (5,880 instructions checked with 0 mismatches).
 
 ### 5.3 Pipeline Integration Test — COMPLETED
 

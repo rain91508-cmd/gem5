@@ -547,6 +547,16 @@ class InstObjParams:
             'numDestRegs': self.operands.numDestRegs,
             'srcRegSpecs': src_specs,
             'destRegSpecs': dest_specs,
+            # Branch flags for per-field flag decoders (Phase 2b)
+            'branchFlags': {
+                'IsBranch': 'IsBranch' in self.flags,
+                'IsCall': 'IsCall' in self.flags,
+                'IsReturn': 'IsReturn' in self.flags,
+                'IsCondControl': 'IsCondControl' in self.flags,
+                'IsUncondControl': 'IsUncondControl' in self.flags,
+                'IsDirectControl': 'IsDirectControl' in self.flags,
+                'IsIndirectControl': 'IsIndirectControl' in self.flags,
+            },
         }
 
         # if 'IsFloating' is set, add call to the FP enable check
@@ -1484,6 +1494,8 @@ del wrap
             'numDestRegs': '0',
             'srcRegIdx': '[]',
             'destRegIdx': '[]',
+            # Branch flag default — all False for unknown
+            'branch_flag': 'BranchFlags()',
         }
 
         # Pattern: return ClassName(machInst) or return ClassName('unknown', machInst)
@@ -1517,13 +1529,20 @@ del wrap
                     return "return []"
                 exprs = [self._reg_spec_to_expr(s) for s in specs]
                 return f"return [{', '.join(exprs)}]"
+            elif field_name == 'branch_flag':
+                bf = m.get('branchFlags', {})
+                args = ', '.join(
+                    f"{k[0].lower() + k[1:]}={v}" for k, v in bf.items()
+                )
+                return f"return BranchFlags({args})"
             return match.group(0)  # no replacement
 
         return inst_return_re.sub(replace_inst_return, raw_body)
 
     def _emit_per_field_decoders(self, raw_decode_body):
         """Generate per-field decode functions and append to decoder.py."""
-        fields = ['opClass', 'numSrcRegs', 'numDestRegs', 'srcRegIdx', 'destRegIdx']
+        fields = ['opClass', 'numSrcRegs', 'numDestRegs', 'srcRegIdx', 'destRegIdx',
+                 'branch_flag']
 
         f = self.get_file("decode_block")
 
@@ -1538,7 +1557,10 @@ del wrap
 
             f.write(f"def decode_{field_name}(machInst, rv_type=1):\n")
             f.write(f"    \"\"\"Decode only the {field_name} field from machInst.\"\"\"\n")
-            f.write("    from pyisa.riscv.runtime import MachInstWrapper\n")
+            if field_name == 'branch_flag':
+                f.write("    from pyisa.riscv.runtime import MachInstWrapper, BranchFlags\n")
+            else:
+                f.write("    from pyisa.riscv.runtime import MachInstWrapper\n")
             f.write("    if isinstance(machInst, int):\n")
             f.write("        machInst = MachInstWrapper(machInst, rv_type)\n")
             f.write(body)

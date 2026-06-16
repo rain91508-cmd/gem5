@@ -39,6 +39,20 @@ from pyisa.riscv.runtime import (
     _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,
     _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,
 )
+from pyisa.riscv.phase_dataclasses import (
+    IntAluRRResult, IntAluRIResult, LuiAuipcResult, IntAluCmMVSAResult,
+    LsuEaResult, LsuStoreComputeResult, LsuIntLoadResult, LsuIntStoreResult,
+    LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,
+    LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,
+    FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,
+    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,
+    FpuFcvtLdResult, FpuFliResult,
+    BranchResult, JumpJalResult, JumpJalrResult,
+    JumpCJResult, JumpCJRResult, JumpCmJaltResult,
+    CsrResult, SystemPrivResult, SystemFenceResult,
+    SystemFenceIResult, SystemVsetvlResult,
+    VecAluVVResult, VecAluVXResult,
+)
 
 def RVTYPE(machInst):
     return getattr(machInst, 'rv_type')
@@ -355,6 +369,8 @@ class C_addi4spn(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_addi4spn', machInst)
@@ -380,6 +396,20 @@ class C_addi4spn(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if imm == 0:
+            raise IllegalInstFault("immediate = 0", self.machInst)
+        Rp2 = rvSext(sp + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rp2)
+
 
 class C_fld(Instruction):
     # Instruction flags
@@ -394,6 +424,10 @@ class C_fld(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['FP2 + 8']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fld', machInst)
@@ -416,6 +450,20 @@ class C_fld(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_lw(Instruction):
     # Instruction flags
@@ -429,6 +477,10 @@ class C_lw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('c_lw', machInst)
@@ -453,6 +505,22 @@ class C_lw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_flw(Instruction):
     # Instruction flags
@@ -467,6 +535,10 @@ class C_flw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['FP2 + 8']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('c_flw', machInst)
@@ -491,6 +563,22 @@ class C_flw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_ld(Instruction):
     # Instruction flags
@@ -504,6 +592,10 @@ class C_ld(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_ld', machInst)
@@ -526,6 +618,20 @@ class C_ld(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+
+
+        EA = Rp1 + offset
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_lbu(Instruction):
     # Instruction flags
@@ -539,6 +645,10 @@ class C_lbu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__('c_lbu', machInst)
@@ -561,6 +671,20 @@ class C_lbu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_lhu(Instruction):
     # Instruction flags
@@ -574,6 +698,10 @@ class C_lhu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('c_lhu', machInst)
@@ -596,6 +724,20 @@ class C_lhu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM2(self.machInst), 0, 0) << 1
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_lh(Instruction):
     # Instruction flags
@@ -609,6 +751,10 @@ class C_lh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP2 + 8']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('c_lh', machInst)
@@ -631,6 +777,20 @@ class C_lh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rp1 = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM2(self.machInst), 0, 0) << 1
+
+
+        EA = rvSext(Rp1 + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_sb(Instruction):
     # Instruction flags
@@ -645,6 +805,10 @@ class C_sb(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_sb', machInst)
@@ -668,6 +832,22 @@ class C_sb(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        store_data = Rp2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_sh(Instruction):
     # Instruction flags
@@ -682,6 +862,10 @@ class C_sh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_sh', machInst)
@@ -705,6 +889,22 @@ class C_sh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        store_data = Rp2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_fsd(Instruction):
     # Instruction flags
@@ -720,6 +920,10 @@ class C_fsd(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fsd', machInst)
@@ -743,6 +947,22 @@ class C_fsd(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Fp2_bits = operands.src_val_1
+
+        EA = 0
+
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+
+
+        EA = rvSext(Rp1 + offset)
+
+        store_data = Fp2_bits & 0xFFFFFFFFFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_sw(Instruction):
     # Instruction flags
@@ -757,6 +977,10 @@ class C_sw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_sw', machInst)
@@ -782,6 +1006,24 @@ class C_sw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        store_data = Rp2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_fsw(Instruction):
     # Instruction flags
@@ -797,6 +1039,10 @@ class C_fsw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fsw', machInst)
@@ -822,6 +1068,24 @@ class C_fsw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Fp2_bits = operands.src_val_1
+
+        EA = 0
+
+        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
+                 CIMM3(self.machInst) << 3 |
+                 bits(CIMM2(self.machInst), 0, 0) << 6)
+
+
+        EA = rvSext(Rp1 + offset)
+
+        store_data = Fp2_bits & 0xFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_sd(Instruction):
     # Instruction flags
@@ -836,6 +1100,10 @@ class C_sd(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_sd', machInst)
@@ -859,6 +1127,22 @@ class C_sd(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        EA = 0
+
+        offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
+
+
+        EA = Rp1 + offset
+
+        store_data = Rp2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_addi(Instruction):
     # Instruction flags
@@ -871,6 +1155,8 @@ class C_addi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_addi', machInst)
@@ -899,6 +1185,23 @@ class C_addi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rc1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if (RC1(self.machInst) == 0) != (imm == 0):
+            if RC1(self.machInst) == 0:
+                pass  # imm != 0 is HINT
+            else:
+                pass  # imm == 0 is HINT
+        Rc1 = rvSext(Rc1 + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class C_jal(Instruction):
     # Instruction flags
@@ -915,6 +1218,8 @@ class C_jal(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['ReturnAddrReg']
+    # Instruction category
+    category = 'JUMP_JAL'
 
     def __init__(self, machInst):
         super().__init__('c_jal', machInst)
@@ -948,6 +1253,20 @@ class C_jal(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        ra = rvSext(NPC)
+        NPC = rvSext(PC + imm)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return JumpJalResult(result_0=ra, new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -963,6 +1282,8 @@ class C_addiw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_addiw', machInst)
@@ -989,6 +1310,21 @@ class C_addiw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rc1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if RC1(self.machInst) == 0:
+            raise IllegalInstFault(
+                    "source reg x0", self.machInst)
+        Rc1 = (Rc1 + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rc1)
+
 
 class C_li(Instruction):
     # Instruction flags
@@ -1001,6 +1337,8 @@ class C_li(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'LUI_AUIPC'
 
     def __init__(self, machInst):
         super().__init__('c_li', machInst)
@@ -1024,6 +1362,18 @@ class C_li(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # RC1(self.machInst) == 0 is HINT
+        Rc1 = imm
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class C_addi16sp(Instruction):
     # Instruction flags
@@ -1036,6 +1386,8 @@ class C_addi16sp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['StackPointerReg']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_addi16sp', machInst)
@@ -1062,6 +1414,21 @@ class C_addi16sp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if imm == 0:
+            raise IllegalInstFault(
+                    "immediate = 0", self.machInst)
+        sp = rvSext(sp + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=sp)
+
 
 class C_lui(Instruction):
     # Instruction flags
@@ -1074,6 +1441,8 @@ class C_lui(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'LUI_AUIPC'
 
     def __init__(self, machInst):
         super().__init__('c_lui', machInst)
@@ -1100,6 +1469,21 @@ class C_lui(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # RC1(self.machInst) == 0 is HINT
+        if imm == 0:
+            raise IllegalInstFault(
+                    "immediate = 0", self.machInst)
+        Rc1 = imm
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rc1)
+
 
 class C_srli(Instruction):
     # Instruction flags
@@ -1112,6 +1496,8 @@ class C_srli(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_srli', machInst)
@@ -1141,6 +1527,24 @@ class C_srli(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        if imm == 0:
+            pass  # C.SRLI64, HINT for RV32/RV64
+        # The MSB can never be 1, hence no need to sign ext.
+        Rp1 = (Rp1 & 0xFFFFFFFFFFFFFFFF) >> imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rp1)
+
 
 class C_srai(Instruction):
     # Instruction flags
@@ -1153,6 +1557,8 @@ class C_srai(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_srai', machInst)
@@ -1181,6 +1587,23 @@ class C_srai(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        if imm == 0:
+            pass  # C.SRAI64, HINT for RV32/RV64
+        Rp1 = rvSext(Rp1) >> imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rp1)
+
 
 class C_andi(Instruction):
     # Instruction flags
@@ -1193,6 +1616,8 @@ class C_andi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_andi', machInst)
@@ -1218,6 +1643,18 @@ class C_andi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 & imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rp1)
+
 
 class C_sub(Instruction):
     # Instruction flags
@@ -1230,6 +1667,8 @@ class C_sub(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_sub', machInst)
@@ -1248,6 +1687,18 @@ class C_sub(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 - Rp2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_xor(Instruction):
     # Instruction flags
@@ -1260,6 +1711,8 @@ class C_xor(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_xor', machInst)
@@ -1278,6 +1731,18 @@ class C_xor(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 ^ Rp2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_or(Instruction):
     # Instruction flags
@@ -1290,6 +1755,8 @@ class C_or(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_or', machInst)
@@ -1308,6 +1775,18 @@ class C_or(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 | Rp2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_and(Instruction):
     # Instruction flags
@@ -1320,6 +1799,8 @@ class C_and(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_and', machInst)
@@ -1338,6 +1819,18 @@ class C_and(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        Rp2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 & Rp2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_subw(Instruction):
     # Instruction flags
@@ -1350,6 +1843,8 @@ class C_subw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_subw', machInst)
@@ -1368,6 +1863,18 @@ class C_subw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = signed_dword(operands.src_val_0)
+        Rp2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = Rp1 - Rp2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class C_addw(Instruction):
     # Instruction flags
@@ -1380,6 +1887,8 @@ class C_addw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_addw', machInst)
@@ -1398,6 +1907,18 @@ class C_addw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = signed_dword(operands.src_val_0)
+        Rp2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = Rp1 + Rp2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class C_mul(Instruction):
     # Instruction flags
@@ -1410,6 +1931,8 @@ class C_mul(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_mul', machInst)
@@ -1428,6 +1951,18 @@ class C_mul(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = signed_dword(operands.src_val_0)
+        Rp2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = rvSext(Rp1 * Rp2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class C_zext_b(Instruction):
     # Instruction flags
@@ -1440,6 +1975,8 @@ class C_zext_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_zext_b', machInst)
@@ -1457,6 +1994,17 @@ class C_zext_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = Rp1 & 0xFF
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_sext_b(Instruction):
     # Instruction flags
@@ -1469,6 +2017,8 @@ class C_sext_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_sext_b', machInst)
@@ -1486,6 +2036,17 @@ class C_sext_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = sext(Rp1 & 0xFF, 8)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_zext_h(Instruction):
     # Instruction flags
@@ -1498,6 +2059,8 @@ class C_zext_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_zext_h', machInst)
@@ -1515,6 +2078,17 @@ class C_zext_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = Rp1 & 0xFFFF
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_sext_h(Instruction):
     # Instruction flags
@@ -1527,6 +2101,8 @@ class C_sext_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_sext_h', machInst)
@@ -1544,6 +2120,17 @@ class C_sext_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = sext(Rp1 & 0xFFFF, 16)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_zext_w(Instruction):
     # Instruction flags
@@ -1556,6 +2143,8 @@ class C_zext_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_zext_w', machInst)
@@ -1573,6 +2162,17 @@ class C_zext_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = bits(Rp1, 31, 0)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_not(Instruction):
     # Instruction flags
@@ -1585,6 +2185,8 @@ class C_not(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = ['RP1 + 8']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_not', machInst)
@@ -1602,6 +2204,17 @@ class C_not(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rp1 = ~Rp1
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rp1)
+
 
 class C_j(Instruction):
     # Instruction flags
@@ -1616,6 +2229,8 @@ class C_j(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'JUMP_CJ'
 
     def __init__(self, machInst):
         super().__init__('c_j', machInst)
@@ -1646,6 +2261,18 @@ class C_j(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        PC = operands.pc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        NPC = rvSext(PC + imm)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return JumpCJResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -1664,6 +2291,8 @@ class C_beqz(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('c_beqz', machInst)
@@ -1696,6 +2325,23 @@ class C_beqz(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rp1) == 0:
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = NPC
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -1714,6 +2360,8 @@ class C_bnez(Instruction):
     # Register index specifications
     srcRegSpecs = ['RP1 + 8']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('c_bnez', machInst)
@@ -1746,6 +2394,23 @@ class C_bnez(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rp1 = operands.src_val_0
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rp1) != 0:
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = NPC
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -1761,6 +2426,8 @@ class C_slli(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('c_slli', machInst)
@@ -1790,6 +2457,24 @@ class C_slli(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rc1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        if imm == 0:
+            pass  # C.SLLI64, HINT for RV32/RV64
+        # RC1(self.machInst) == 0 is HINT
+        Rc1 = rvSext(Rc1 << imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rc1)
+
 
 class C_fldsp(Instruction):
     # Instruction flags
@@ -1804,6 +2489,10 @@ class C_fldsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['FC1']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fldsp', machInst)
@@ -1826,6 +2515,20 @@ class C_fldsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        sp = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_lwsp(Instruction):
     # Instruction flags
@@ -1839,6 +2542,10 @@ class C_lwsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('c_lwsp', machInst)
@@ -1864,6 +2571,20 @@ class C_lwsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        sp = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 1, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_flwsp(Instruction):
     # Instruction flags
@@ -1878,6 +2599,10 @@ class C_flwsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['FC1']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('c_flwsp', machInst)
@@ -1900,6 +2625,20 @@ class C_flwsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        sp = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | bits(CIMM2(self.machInst), 1, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_ldsp(Instruction):
     # Instruction flags
@@ -1913,6 +2652,10 @@ class C_ldsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_ldsp', machInst)
@@ -1938,6 +2681,20 @@ class C_ldsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        sp = operands.src_val_0
+
+        EA = 0
+
+        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
+
+
+        EA = sp + offset
+
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class C_jr(Instruction):
     # Instruction flags
@@ -1953,6 +2710,8 @@ class C_jr(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1']
     destRegSpecs = []
+    # Instruction category
+    category = 'JUMP_CJR'
 
     def __init__(self, machInst):
         super().__init__('c_jr', machInst)
@@ -1977,9 +2736,22 @@ class C_jr(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rc1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if RC1(self.machInst) == 0:
+            raise IllegalInstFault(
+                    "source reg x0", self.machInst)
+        NPC = rvSext(Rc1 & ~0x1)
+
+        # Construct and return result dataclass
+        return JumpCJRResult(new_npc=NPC)
+
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -1995,6 +2767,8 @@ class C_mv(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC2']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'INT_ALU_CM_MV'
 
     def __init__(self, machInst):
         super().__init__('c_mv', machInst)
@@ -2013,6 +2787,18 @@ class C_mv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rc2 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # RC1(self.machInst) == 0 is HINT
+        Rc1 = rvSext(Rc2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rc1)
+
 
 class C_ebreak(Instruction):
     # Instruction flags
@@ -2026,6 +2812,8 @@ class C_ebreak(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('c_ebreak', machInst)
@@ -2045,6 +2833,20 @@ class C_ebreak(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        misa = xc.readMiscReg(MISCREG_ISA)
+        virtualized = misa.rvh and virtualizationEnabled(xc)
+        # NB: Semihosting spec requires uncompressed ebreak,
+        # so this instruction does not check for semihosting.
+        raise BreakpointFault(xc.pcState(), virtualized)
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class C_jalr(Instruction):
     # Instruction flags
@@ -2061,6 +2863,8 @@ class C_jalr(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1']
     destRegSpecs = ['ReturnAddrReg']
+    # Instruction category
+    category = 'JUMP_JALR'
 
     def __init__(self, machInst):
         super().__init__('c_jalr', machInst)
@@ -2085,9 +2889,21 @@ class C_jalr(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rc1 = operands.src_val_0
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        ra = rvSext(NPC)
+        NPC = rvSext(Rc1 & ~0x1)
+
+        # Construct and return result dataclass
+        return JumpJalrResult(result_0=ra, new_npc=NPC)
+
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -2103,6 +2919,8 @@ class C_add(Instruction):
     # Register index specifications
     srcRegSpecs = ['RC1', 'RC2']
     destRegSpecs = ['RC1']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('c_add', machInst)
@@ -2122,6 +2940,19 @@ class C_add(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rc1 = signed_dword(operands.src_val_0)
+        Rc2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # RC1(self.machInst) == 0 is HINT
+        Rc1 = rvSext(Rc1 + Rc2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
 
 class Cm_jt(Instruction):
     # Instruction flags
@@ -2136,6 +2967,8 @@ class Cm_jt(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'JUMP_CJ'
 
     def __init__(self, machInst):
         super().__init__('cm_jt', machInst)
@@ -2159,9 +2992,21 @@ class Cm_jt(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        jvt = xc.read_misc_reg(MISCREG_JVT)
+        base = bits(jvt, 63, 6) << 6
+        imm = JTINDEX(self.machInst) << 3
+        NPC = rvSext((base + imm) & ~0x1)
+
+        # Construct and return result dataclass
+        return JumpCJResult(new_npc=NPC)
+
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -2181,6 +3026,8 @@ class Cm_jalt(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['ReturnAddrReg']
+    # Instruction category
+    category = 'JUMP_JALR'
 
     def __init__(self, machInst):
         super().__init__('cm_jalt', machInst)
@@ -2207,9 +3054,23 @@ class Cm_jalt(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        jvt = xc.read_misc_reg(MISCREG_JVT)
+        base = bits(jvt, 63, 6) << 6
+        imm = JTINDEX(self.machInst) << 3
+        ra = rvSext(NPC)
+        NPC = rvSext((base + imm) & ~0x1)
+
+        # Construct and return result dataclass
+        return JumpJalrResult(result_0=ra, new_npc=NPC)
+
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -2225,6 +3086,8 @@ class Cm_mvsa01(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'ZCMP_MV'
 
     def __init__(self, machInst):
         super().__init__('cm_mvsa01', machInst)
@@ -2249,6 +3112,25 @@ class Cm_mvsa01(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rdrs1 = bits(self.machInst, 9, 7)
+        rdrs2 = bits(self.machInst, 4, 2)
+        if rdrs1 == 0 or rdrs1 == 2:
+            raise IllegalInstFault("invalid rdrs1", self.machInst)
+        if rdrs2 == 0 or rdrs2 == 2:
+            raise IllegalInstFault("invalid rdrs2", self.machInst)
+        val_a0 = xc.get_int_reg(10)
+        val_a1 = xc.get_int_reg(11)
+        xc.set_int_reg(rdrs1, val_a0)
+        xc.set_int_reg(rdrs2 + 8, val_a1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Cm_mva01s(Instruction):
     # Instruction flags
@@ -2261,6 +3143,8 @@ class Cm_mva01s(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'ZCMP_MV'
 
     def __init__(self, machInst):
         super().__init__('cm_mva01s', machInst)
@@ -2285,6 +3169,25 @@ class Cm_mva01s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rdrs1 = bits(self.machInst, 9, 7)
+        rdrs2 = bits(self.machInst, 4, 2)
+        if rdrs1 == 0 or rdrs1 == 2:
+            raise IllegalInstFault("invalid rdrs1", self.machInst)
+        if rdrs2 == 0 or rdrs2 == 2:
+            raise IllegalInstFault("invalid rdrs2", self.machInst)
+        val_s0 = xc.get_int_reg(rdrs1)
+        val_s1 = xc.get_int_reg(rdrs2 + 8)
+        xc.set_int_reg(10, val_s0)
+        xc.set_int_reg(11, val_s1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Cm_push(Instruction):
     # Instruction flags
@@ -2297,6 +3200,8 @@ class Cm_push(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['StackPointerReg']
+    # Instruction category
+    category = 'ZCMP_STACK'
 
     def __init__(self, machInst):
         super().__init__('cm_push', machInst)
@@ -2338,6 +3243,41 @@ class Cm_push(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rlist = bits(self.machInst, 7, 4)
+        spimm = bits(self.machInst, 3, 0)
+        if rlist < 4:
+            raise IllegalInstFault("rlist < 4", self.machInst)
+        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        if rlist == 15:
+            num_regs = 12
+            start_idx = 0
+        else:
+            num_regs = rlist - 3
+            start_idx = 12 - num_regs
+        rv_type = getattr(self.machInst, "rv_type", 1)
+        reg_bytes = 8 if rv_type == 1 else 4
+        min_stack = num_regs * reg_bytes
+        extra_stack = (spimm + 1) * 16
+        stack_adj = max(min_stack, extra_stack)
+        sp = xc.get_int_reg(2)
+        offset = 0
+        for i in range(start_idx, 12):
+            reg_num = reg_list[i]
+            offset -= reg_bytes
+            reg_val = xc.get_int_reg(reg_num)
+            xc.mem_write(sp + offset, reg_bytes, reg_val)
+        sp = sp - stack_adj
+        xc.set_int_reg(2, sp)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=sp)
+
 
 class Cm_pop(Instruction):
     # Instruction flags
@@ -2350,6 +3290,8 @@ class Cm_pop(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['StackPointerReg']
+    # Instruction category
+    category = 'ZCMP_STACK'
 
     def __init__(self, machInst):
         super().__init__('cm_pop', machInst)
@@ -2390,6 +3332,40 @@ class Cm_pop(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rlist = bits(self.machInst, 7, 4)
+        spimm = bits(self.machInst, 3, 0)
+        if rlist < 4:
+            raise IllegalInstFault("rlist < 4", self.machInst)
+        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        if rlist == 15:
+            num_regs = 12
+            start_idx = 0
+        else:
+            num_regs = rlist - 3
+            start_idx = 12 - num_regs
+        rv_type = getattr(self.machInst, "rv_type", 1)
+        reg_bytes = 8 if rv_type == 1 else 4
+        min_stack = num_regs * reg_bytes
+        extra_stack = (spimm + 1) * 16
+        stack_adj = max(min_stack, extra_stack)
+        sp = xc.get_int_reg(2)
+        sp = sp + stack_adj
+        for i in range(start_idx, 12):
+            reg_num = reg_list[i]
+            reg_val = xc.mem_read(sp, reg_bytes)
+            xc.set_int_reg(reg_num, reg_val)
+            sp = sp + reg_bytes
+        xc.set_int_reg(2, sp)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=sp)
+
 
 class Cm_popretz(Instruction):
     # Instruction flags
@@ -2403,6 +3379,8 @@ class Cm_popretz(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['StackPointerReg']
+    # Instruction category
+    category = 'ZCMP_STACK'
 
     def __init__(self, machInst):
         super().__init__('cm_popretz', machInst)
@@ -2447,6 +3425,43 @@ class Cm_popretz(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rlist = bits(self.machInst, 7, 4)
+        spimm = bits(self.machInst, 3, 0)
+        if rlist < 4:
+            raise IllegalInstFault("rlist < 4", self.machInst)
+        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        if rlist == 15:
+            num_regs = 12
+            start_idx = 0
+        else:
+            num_regs = rlist - 3
+            start_idx = 12 - num_regs
+        rv_type = getattr(self.machInst, "rv_type", 1)
+        reg_bytes = 8 if rv_type == 1 else 4
+        min_stack = num_regs * reg_bytes
+        extra_stack = (spimm + 1) * 16
+        stack_adj = max(min_stack, extra_stack)
+        sp = xc.get_int_reg(2)
+        sp = sp + stack_adj
+        for i in range(start_idx, 12):
+            reg_num = reg_list[i]
+            reg_val = xc.mem_read(sp, reg_bytes)
+            xc.set_int_reg(reg_num, reg_val)
+            sp = sp + reg_bytes
+        xc.set_int_reg(2, sp)
+        xc.set_int_reg(10, 0)
+        return_addr = xc.get_int_reg(1)
+        NPC = return_addr
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=sp, new_npc=NPC)
+
 
 class Cm_popret(Instruction):
     # Instruction flags
@@ -2460,6 +3475,8 @@ class Cm_popret(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg']
     destRegSpecs = ['StackPointerReg']
+    # Instruction category
+    category = 'ZCMP_STACK'
 
     def __init__(self, machInst):
         super().__init__('cm_popret', machInst)
@@ -2503,6 +3520,42 @@ class Cm_popret(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        sp = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        rlist = bits(self.machInst, 7, 4)
+        spimm = bits(self.machInst, 3, 0)
+        if rlist < 4:
+            raise IllegalInstFault("rlist < 4", self.machInst)
+        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        if rlist == 15:
+            num_regs = 12
+            start_idx = 0
+        else:
+            num_regs = rlist - 3
+            start_idx = 12 - num_regs
+        rv_type = getattr(self.machInst, "rv_type", 1)
+        reg_bytes = 8 if rv_type == 1 else 4
+        min_stack = num_regs * reg_bytes
+        extra_stack = (spimm + 1) * 16
+        stack_adj = max(min_stack, extra_stack)
+        sp = xc.get_int_reg(2)
+        sp = sp + stack_adj
+        for i in range(start_idx, 12):
+            reg_num = reg_list[i]
+            reg_val = xc.mem_read(sp, reg_bytes)
+            xc.set_int_reg(reg_num, reg_val)
+            sp = sp + reg_bytes
+        xc.set_int_reg(2, sp)
+        return_addr = xc.get_int_reg(1)
+        NPC = return_addr
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=sp, new_npc=NPC)
+
 
 class C_fsdsp(Instruction):
     # Instruction flags
@@ -2518,6 +3571,10 @@ class C_fsdsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg', 'FC2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fsdsp', machInst)
@@ -2541,6 +3598,22 @@ class C_fsdsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        sp = operands.src_val_0
+        Fc2_bits = operands.src_val_1
+
+        EA = 0
+
+        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        store_data = Fc2_bits & 0xFFFFFFFFFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_swsp(Instruction):
     # Instruction flags
@@ -2555,6 +3628,10 @@ class C_swsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg', 'RC2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_swsp', machInst)
@@ -2578,6 +3655,22 @@ class C_swsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        sp = operands.src_val_0
+        Rc2 = operands.src_val_1
+
+        EA = 0
+
+        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        store_data = Rc2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_fswsp(Instruction):
     # Instruction flags
@@ -2593,6 +3686,10 @@ class C_fswsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg', 'FC2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_fswsp', machInst)
@@ -2616,6 +3713,22 @@ class C_fswsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        sp = operands.src_val_0
+        Fc2_bits = operands.src_val_1
+
+        EA = 0
+
+        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
+
+
+        EA = rvSext(sp + offset)
+
+        store_data = Fc2_bits & 0xFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class C_sdsp(Instruction):
     # Instruction flags
@@ -2630,6 +3743,10 @@ class C_sdsp(Instruction):
     # Register index specifications
     srcRegSpecs = ['StackPointerReg', 'RC2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('c_sdsp', machInst)
@@ -2653,6 +3770,22 @@ class C_sdsp(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        sp = operands.src_val_0
+        Rc2 = operands.src_val_1
+
+        EA = 0
+
+        offset = bits(CIMM6(self.machInst), 5, 3) << 3 | bits(CIMM6(self.machInst), 2, 0) << 6
+
+
+        EA = sp + offset
+
+        store_data = Rc2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Lb(Instruction):
     # Instruction flags
@@ -2666,6 +3799,10 @@ class Lb(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__('lb', machInst)
@@ -2684,6 +3821,16 @@ class Lb(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Lh(Instruction):
     # Instruction flags
@@ -2697,6 +3844,10 @@ class Lh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('lh', machInst)
@@ -2715,6 +3866,16 @@ class Lh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Lw(Instruction):
     # Instruction flags
@@ -2728,6 +3889,10 @@ class Lw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('lw', machInst)
@@ -2746,6 +3911,16 @@ class Lw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Ld(Instruction):
     # Instruction flags
@@ -2759,6 +3934,10 @@ class Ld(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('ld', machInst)
@@ -2777,6 +3956,16 @@ class Ld(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Lbu(Instruction):
     # Instruction flags
@@ -2790,6 +3979,10 @@ class Lbu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__('lbu', machInst)
@@ -2808,6 +4001,16 @@ class Lbu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Lhu(Instruction):
     # Instruction flags
@@ -2821,6 +4024,10 @@ class Lhu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('lhu', machInst)
@@ -2839,6 +4046,16 @@ class Lhu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Lwu(Instruction):
     # Instruction flags
@@ -2852,6 +4069,10 @@ class Lwu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('lwu', machInst)
@@ -2870,6 +4091,16 @@ class Lwu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Flh(Instruction):
     # Instruction flags
@@ -2884,6 +4115,10 @@ class Flh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('flh', machInst)
@@ -2902,6 +4137,16 @@ class Flh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Flw(Instruction):
     # Instruction flags
@@ -2916,6 +4161,10 @@ class Flw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('flw', machInst)
@@ -2934,6 +4183,16 @@ class Flw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Fld(Instruction):
     # Instruction flags
@@ -2948,6 +4207,10 @@ class Fld(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'LSU_FLOAT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('fld', machInst)
@@ -2965,6 +4228,16 @@ class Fld(Instruction):
         xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
+
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = sext(IMM12(self.machInst), 12)
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
 
 
 class Vle8_v(Instruction):
@@ -5782,6 +7055,8 @@ class Fence(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_FENCE'
 
     def __init__(self, machInst):
         super().__init__('fence', machInst)
@@ -5805,6 +7080,21 @@ class Fence(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Memory fence - ensures memory ordering
+        succ = (self.machInst >> 20) & 0xF
+        pred = (self.machInst >> 24) & 0xF
+        fm = (self.machInst >> 28) & 0xF
+        xc.do_fence(succ, pred, fm)
+
+        # Construct and return result dataclass
+        return SystemFenceResult()
+
 
 class Fence_i(Instruction):
     # Instruction flags
@@ -5819,6 +7109,8 @@ class Fence_i(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('fence_i', machInst)
@@ -5839,6 +7131,18 @@ class Fence_i(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Instruction fence - synchronizes instruction and data
+        xc.do_fence_i()
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Cbo_inval(Instruction):
     # Instruction flags
@@ -5853,6 +7157,10 @@ class Cbo_inval(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 64
 
     def __init__(self, machInst):
         super().__init__('cbo_inval', machInst)
@@ -5878,6 +7186,17 @@ class Cbo_inval(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        pass
+        EA = rvSext(Rs1)
+        store_data = 0
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Cbo_clean(Instruction):
     # Instruction flags
@@ -5892,6 +7211,10 @@ class Cbo_clean(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 64
 
     def __init__(self, machInst):
         super().__init__('cbo_clean', machInst)
@@ -5915,6 +7238,17 @@ class Cbo_clean(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        pass
+        EA = rvSext(Rs1)
+        store_data = 0
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Cbo_flush(Instruction):
     # Instruction flags
@@ -5929,6 +7263,10 @@ class Cbo_flush(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 64
 
     def __init__(self, machInst):
         super().__init__('cbo_flush', machInst)
@@ -5952,6 +7290,17 @@ class Cbo_flush(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        pass
+        EA = rvSext(Rs1)
+        store_data = 0
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Cbo_zero(Instruction):
     # Instruction flags
@@ -5966,6 +7315,10 @@ class Cbo_zero(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 64
 
     def __init__(self, machInst):
         super().__init__('cbo_zero', machInst)
@@ -5989,6 +7342,17 @@ class Cbo_zero(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        pass
+        EA = rvSext(Rs1)
+        store_data = 0
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Slli(Instruction):
     # Instruction flags
@@ -6001,11 +7365,13 @@ class Slli(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('slli', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6025,6 +7391,21 @@ class Slli(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        Rd = rvSext(Rs1 << imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Zip(Instruction):
     # Instruction flags
@@ -6037,11 +7418,13 @@ class Zip(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('zip', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6058,6 +7441,18 @@ class Zip(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_zip_32(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha256sum0(Instruction):
     # Instruction flags
@@ -6070,6 +7465,8 @@ class Sha256sum0(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha256sum0', machInst)
@@ -6091,6 +7488,18 @@ class Sha256sum0(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha256sum0(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha256sum1(Instruction):
     # Instruction flags
@@ -6103,6 +7512,8 @@ class Sha256sum1(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha256sum1', machInst)
@@ -6124,6 +7535,18 @@ class Sha256sum1(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha256sum1(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha256sig0(Instruction):
     # Instruction flags
@@ -6136,6 +7559,8 @@ class Sha256sig0(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha256sig0', machInst)
@@ -6157,6 +7582,18 @@ class Sha256sig0(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha256sig0(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha256sig1(Instruction):
     # Instruction flags
@@ -6169,6 +7606,8 @@ class Sha256sig1(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha256sig1', machInst)
@@ -6190,6 +7629,18 @@ class Sha256sig1(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha256sig1(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sum0(Instruction):
     # Instruction flags
@@ -6202,6 +7653,8 @@ class Sha512sum0(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha512sum0', machInst)
@@ -6223,6 +7676,18 @@ class Sha512sum0(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sum0(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sha512sum1(Instruction):
     # Instruction flags
@@ -6235,6 +7700,8 @@ class Sha512sum1(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha512sum1', machInst)
@@ -6256,6 +7723,18 @@ class Sha512sum1(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sum1(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sha512sig0(Instruction):
     # Instruction flags
@@ -6268,6 +7747,8 @@ class Sha512sig0(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha512sig0', machInst)
@@ -6289,6 +7770,18 @@ class Sha512sig0(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig0(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sha512sig1(Instruction):
     # Instruction flags
@@ -6301,6 +7794,8 @@ class Sha512sig1(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sha512sig1', machInst)
@@ -6322,6 +7817,18 @@ class Sha512sig1(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig1(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sm3p0(Instruction):
     # Instruction flags
@@ -6334,6 +7841,8 @@ class Sm3p0(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sm3p0', machInst)
@@ -6355,6 +7864,18 @@ class Sm3p0(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sm3p0(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sm3p1(Instruction):
     # Instruction flags
@@ -6367,6 +7888,8 @@ class Sm3p1(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sm3p1', machInst)
@@ -6388,6 +7911,18 @@ class Sm3p1(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sm3p1(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Bseti(Instruction):
     # Instruction flags
@@ -6400,11 +7935,13 @@ class Bseti(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('bseti', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6425,6 +7962,22 @@ class Bseti(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, self.machInst.rv_type)
+        Rd = sext(Rs1 | (1 << index))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Aes64im(Instruction):
     # Instruction flags
@@ -6437,6 +7990,8 @@ class Aes64im(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('aes64im', machInst)
@@ -6458,6 +8013,18 @@ class Aes64im(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64im(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Aes64ks1i(Instruction):
     # Instruction flags
@@ -6470,11 +8037,13 @@ class Aes64ks1i(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('aes64ks1i', machInst)
         imm = 0
-        imm = RNUM(self.machInst);
+        imm = RNUM(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6491,6 +8060,18 @@ class Aes64ks1i(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64ks1i(Rs1, imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Bclri(Instruction):
     # Instruction flags
@@ -6503,11 +8084,13 @@ class Bclri(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('bclri', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6528,6 +8111,22 @@ class Bclri(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, self.machInst.rv_type)
+        Rd = sext(Rs1 & (~(1 << index)))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Binvi(Instruction):
     # Instruction flags
@@ -6540,11 +8139,13 @@ class Binvi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('binvi', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6565,6 +8166,22 @@ class Binvi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        index = imm & rvSelect(31, 63, self.machInst.rv_type)
+        Rd = sext(Rs1 ^ (1 << index))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Clz(Instruction):
     # Instruction flags
@@ -6577,6 +8194,8 @@ class Clz(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('clz', machInst)
@@ -6594,6 +8213,17 @@ class Clz(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Ctz(Instruction):
     # Instruction flags
@@ -6606,6 +8236,8 @@ class Ctz(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('ctz', machInst)
@@ -6623,6 +8255,17 @@ class Ctz(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Cpop(Instruction):
     # Instruction flags
@@ -6635,6 +8278,8 @@ class Cpop(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('cpop', machInst)
@@ -6652,6 +8297,17 @@ class Cpop(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sext_b(Instruction):
     # Instruction flags
@@ -6664,6 +8320,8 @@ class Sext_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sext_b', machInst)
@@ -6681,6 +8339,17 @@ class Sext_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(Rs1, 8)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sext_h(Instruction):
     # Instruction flags
@@ -6693,6 +8362,8 @@ class Sext_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sext_h', machInst)
@@ -6710,6 +8381,17 @@ class Sext_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(Rs1, 16)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Addi(Instruction):
     # Instruction flags
@@ -6722,6 +8404,8 @@ class Addi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('addi', machInst)
@@ -6743,6 +8427,18 @@ class Addi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Slti(Instruction):
     # Instruction flags
@@ -6755,6 +8451,8 @@ class Slti(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('slti', machInst)
@@ -6776,6 +8474,18 @@ class Slti(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 1 if rvSext(Rs1) < imm else 0
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sltiu(Instruction):
     # Instruction flags
@@ -6788,11 +8498,13 @@ class Sltiu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sltiu', machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12);
+        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6809,6 +8521,18 @@ class Sltiu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < imm else 0
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Xori(Instruction):
     # Instruction flags
@@ -6821,6 +8545,8 @@ class Xori(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('xori', machInst)
@@ -6842,6 +8568,18 @@ class Xori(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 ^ imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Srli(Instruction):
     # Instruction flags
@@ -6854,11 +8592,13 @@ class Srli(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('srli', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6879,6 +8619,22 @@ class Srli(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+
+        Rd = rvSext(Rs1 >> imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Unzip(Instruction):
     # Instruction flags
@@ -6891,11 +8647,13 @@ class Unzip(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('unzip', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6912,6 +8670,18 @@ class Unzip(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_unzip_32(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Orc_b(Instruction):
     # Instruction flags
@@ -6924,11 +8694,13 @@ class Orc_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('orc_b', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6954,6 +8726,27 @@ class Orc_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = 0
+        result |= (0xff if bits(Rs1, 7, 0) else 0x0)
+        result |= (0xff if bits(Rs1, 15, 8) else 0x0) << 8
+        result |= (0xff if bits(Rs1, 23, 16) else 0x0) << 16
+        result |= (0xff if bits(Rs1, 31, 24) else 0x0) << 24
+        result |= (0xff if bits(Rs1, 39, 32) else 0x0) << 32
+        result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
+        result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
+        result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
+        Rd = rvSext(result)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Srai(Instruction):
     # Instruction flags
@@ -6966,11 +8759,13 @@ class Srai(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('srai', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -6991,6 +8786,22 @@ class Srai(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+
+        Rd = rvSext(Rs1) >> imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Bexti(Instruction):
     # Instruction flags
@@ -7003,11 +8814,13 @@ class Bexti(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('bexti', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7029,6 +8842,23 @@ class Bexti(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+
+        index = imm & rvSelect(31, 63, self.machInst.rv_type)
+        Rd = (Rs1 >> index) & 0x1
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Rori(Instruction):
     # Instruction flags
@@ -7041,11 +8871,13 @@ class Rori(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('rori', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7068,6 +8900,24 @@ class Rori(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
+            | (Rs1 << ((xlen - imm) & (xlen - 1))))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Rev8(Instruction):
     # Instruction flags
@@ -7080,6 +8930,8 @@ class Rev8(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('rev8', machInst)
@@ -7103,6 +8955,23 @@ class Rev8(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
+            raise IllegalInstFault(
+                    "shmat[5] != 0", self.machInst)
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = _rvk_emu_grev_32(Rs1, 0x18)
+        else:
+            Rd = _rvk_emu_grev_64(Rs1, 0x38)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Brev8(Instruction):
     # Instruction flags
@@ -7115,6 +8984,8 @@ class Brev8(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('brev8', machInst)
@@ -7135,6 +9006,20 @@ class Brev8(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = _rvk_emu_brev8_32(Rs1)
+        else:
+            Rd = _rvk_emu_brev8_64(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Prefetch_i(Instruction):
     # Instruction flags
@@ -7149,6 +9034,10 @@ class Prefetch_i(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('prefetch_i', machInst)
@@ -7168,6 +9057,18 @@ class Prefetch_i(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+
+        offset = IMM7(self.machInst) << 5
+
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Prefetch_r(Instruction):
     # Instruction flags
@@ -7182,6 +9083,10 @@ class Prefetch_r(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('prefetch_r', machInst)
@@ -7201,6 +9106,18 @@ class Prefetch_r(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+
+        offset = IMM7(self.machInst) << 5
+
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Prefetch_w(Instruction):
     # Instruction flags
@@ -7215,6 +9132,10 @@ class Prefetch_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('prefetch_w', machInst)
@@ -7234,6 +9155,18 @@ class Prefetch_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+
+        offset = IMM7(self.machInst) << 5
+
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Ori_hint(Instruction):
     # Instruction flags
@@ -7246,6 +9179,8 @@ class Ori_hint(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('ori_hint', machInst)
@@ -7267,6 +9202,18 @@ class Ori_hint(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 | imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Ori(Instruction):
     # Instruction flags
@@ -7279,6 +9226,8 @@ class Ori(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('ori', machInst)
@@ -7300,6 +9249,18 @@ class Ori(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 | imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Andi(Instruction):
     # Instruction flags
@@ -7312,6 +9273,8 @@ class Andi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('andi', machInst)
@@ -7333,6 +9296,18 @@ class Andi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 & imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Auipc(Instruction):
     # Instruction flags
@@ -7345,6 +9320,8 @@ class Auipc(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LUI_AUIPC'
 
     def __init__(self, machInst):
         super().__init__('auipc', machInst)
@@ -7366,6 +9343,18 @@ class Auipc(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        PC = operands.pc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(PC + (sext(imm, 20) << 12), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Addiw(Instruction):
     # Instruction flags
@@ -7378,6 +9367,8 @@ class Addiw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('addiw', machInst)
@@ -7399,6 +9390,18 @@ class Addiw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = (Rs1 + imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Slliw(Instruction):
     # Instruction flags
@@ -7411,11 +9414,13 @@ class Slliw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('slliw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7432,6 +9437,18 @@ class Slliw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 << imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Slli_uw(Instruction):
     # Instruction flags
@@ -7444,11 +9461,13 @@ class Slli_uw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('slli_uw', machInst)
         imm = 0
-        imm = SHAMT6(self.machInst);
+        imm = SHAMT6(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7465,6 +9484,18 @@ class Slli_uw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ((Rs1)) << imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Clzw(Instruction):
     # Instruction flags
@@ -7477,6 +9508,8 @@ class Clzw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('clzw', machInst)
@@ -7498,6 +9531,18 @@ class Clzw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = clz32(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Ctzw(Instruction):
     # Instruction flags
@@ -7510,6 +9555,8 @@ class Ctzw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('ctzw', machInst)
@@ -7531,6 +9578,18 @@ class Ctzw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ctz32(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Cpopw(Instruction):
     # Instruction flags
@@ -7543,6 +9602,8 @@ class Cpopw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('cpopw', machInst)
@@ -7564,6 +9625,18 @@ class Cpopw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = popCount(bits(Rs1, 31, 0))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Srliw(Instruction):
     # Instruction flags
@@ -7576,11 +9649,13 @@ class Srliw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('srliw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7597,6 +9672,18 @@ class Srliw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = (Rs1 >> imm)
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sraiw(Instruction):
     # Instruction flags
@@ -7609,11 +9696,13 @@ class Sraiw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('sraiw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7630,6 +9719,18 @@ class Sraiw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 >> imm
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Roriw(Instruction):
     # Instruction flags
@@ -7642,11 +9743,13 @@ class Roriw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RI'
 
     def __init__(self, machInst):
         super().__init__('roriw', machInst)
         imm = 0
-        imm = SHAMT5(self.machInst);
+        imm = SHAMT5(self.machInst); 
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7664,6 +9767,19 @@ class Roriw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ((Rs1 >> imm)
+            | (Rs1 << ((32 - imm) & (32 - 1))))
+
+        # Construct and return result dataclass
+        return IntAluRIResult(result_0=Rd)
+
 
 class Sb(Instruction):
     # Instruction flags
@@ -7677,6 +9793,10 @@ class Sb(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__('sb', machInst)
@@ -7695,6 +9815,18 @@ class Sb(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2 & 0xFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Sh(Instruction):
     # Instruction flags
@@ -7708,6 +9840,10 @@ class Sh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__('sh', machInst)
@@ -7726,6 +9862,18 @@ class Sh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2 & 0xFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Sw(Instruction):
     # Instruction flags
@@ -7739,6 +9887,10 @@ class Sw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 4
 
     def __init__(self, machInst):
         super().__init__('sw', machInst)
@@ -7757,6 +9909,18 @@ class Sw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2 & 0xFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Sd(Instruction):
     # Instruction flags
@@ -7770,6 +9934,10 @@ class Sd(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('sd', machInst)
@@ -7788,6 +9956,18 @@ class Sd(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Fsh(Instruction):
     # Instruction flags
@@ -7803,6 +9983,10 @@ class Fsh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'FS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('fsh', machInst)
@@ -7822,6 +10006,18 @@ class Fsh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Fs2_bits & 0xFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Fsw(Instruction):
     # Instruction flags
@@ -7837,6 +10033,10 @@ class Fsw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'FS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('fsw', machInst)
@@ -7856,6 +10056,18 @@ class Fsw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Fs2_bits & 0xFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Fsd(Instruction):
     # Instruction flags
@@ -7871,6 +10083,10 @@ class Fsd(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'FS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_FLOAT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('fsd', machInst)
@@ -7889,6 +10105,18 @@ class Fsd(Instruction):
 
 
         return None
+
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        EA = 0
+        offset = sext(IMM5(self.machInst) | (IMM7(self.machInst) << 5), 12)
+        EA = rvSext(Rs1 + offset)
+        store_data = Fs2_bits & 0xFFFFFFFFFFFFFFFF
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
 
 
 class Vse8_v(Instruction):
@@ -9640,6 +11868,8 @@ class Lr_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_LR_SC'
 
     def __init__(self, machInst):
         super().__init__('lr_w', machInst)
@@ -9656,6 +11886,16 @@ class Lr_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        Rd = sext(xc.load_reserved(EA, 4), 64)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Sc_w(Instruction):
     # Instruction flags
@@ -9668,6 +11908,8 @@ class Sc_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_LR_SC'
 
     def __init__(self, machInst):
         super().__init__('sc_w', machInst)
@@ -9686,6 +11928,18 @@ class Sc_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        success = xc.store_conditional(EA, 4, Rs2)
+        Rd = 0 if success else 1
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoadd_w(Instruction):
     # Instruction flags
@@ -9698,6 +11952,8 @@ class Amoadd_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoadd_w', machInst)
@@ -9716,6 +11972,18 @@ class Amoadd_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoswap_w(Instruction):
     # Instruction flags
@@ -9728,6 +11996,8 @@ class Amoswap_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoswap_w', machInst)
@@ -9746,6 +12016,18 @@ class Amoswap_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoxor_w(Instruction):
     # Instruction flags
@@ -9758,6 +12040,8 @@ class Amoxor_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoxor_w', machInst)
@@ -9776,6 +12060,18 @@ class Amoxor_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoor_w(Instruction):
     # Instruction flags
@@ -9788,6 +12084,8 @@ class Amoor_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoor_w', machInst)
@@ -9806,6 +12104,18 @@ class Amoor_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoand_w(Instruction):
     # Instruction flags
@@ -9818,6 +12128,8 @@ class Amoand_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoand_w', machInst)
@@ -9836,6 +12148,18 @@ class Amoand_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomin_w(Instruction):
     # Instruction flags
@@ -9848,6 +12172,8 @@ class Amomin_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomin_w', machInst)
@@ -9866,6 +12192,18 @@ class Amomin_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomax_w(Instruction):
     # Instruction flags
@@ -9878,6 +12216,8 @@ class Amomax_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomax_w', machInst)
@@ -9896,6 +12236,18 @@ class Amomax_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amominu_w(Instruction):
     # Instruction flags
@@ -9908,6 +12260,8 @@ class Amominu_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amominu_w', machInst)
@@ -9926,6 +12280,18 @@ class Amominu_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomaxu_w(Instruction):
     # Instruction flags
@@ -9938,6 +12304,8 @@ class Amomaxu_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomaxu_w', machInst)
@@ -9956,6 +12324,18 @@ class Amomaxu_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = rvSext(Rs1)
+        old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
+        Rd = rvSext(old_val)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Lr_d(Instruction):
     # Instruction flags
@@ -9968,6 +12348,8 @@ class Lr_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_LR_SC'
 
     def __init__(self, machInst):
         super().__init__('lr_d', machInst)
@@ -9984,6 +12366,16 @@ class Lr_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.load_reserved(EA, 8)
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Sc_d(Instruction):
     # Instruction flags
@@ -9996,6 +12388,8 @@ class Sc_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_LR_SC'
 
     def __init__(self, machInst):
         super().__init__('sc_d', machInst)
@@ -10014,6 +12408,18 @@ class Sc_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        success = xc.store_conditional(EA, 8, Rs2)
+        Rd = 0 if success else 1
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoadd_d(Instruction):
     # Instruction flags
@@ -10026,6 +12432,8 @@ class Amoadd_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoadd_d', machInst)
@@ -10043,6 +12451,17 @@ class Amoadd_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoswap_d(Instruction):
     # Instruction flags
@@ -10055,6 +12474,8 @@ class Amoswap_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoswap_d', machInst)
@@ -10072,6 +12493,17 @@ class Amoswap_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoxor_d(Instruction):
     # Instruction flags
@@ -10084,6 +12516,8 @@ class Amoxor_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoxor_d', machInst)
@@ -10101,6 +12535,17 @@ class Amoxor_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoor_d(Instruction):
     # Instruction flags
@@ -10113,6 +12558,8 @@ class Amoor_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoor_d', machInst)
@@ -10130,6 +12577,17 @@ class Amoor_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amoand_d(Instruction):
     # Instruction flags
@@ -10142,6 +12600,8 @@ class Amoand_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amoand_d', machInst)
@@ -10159,6 +12619,17 @@ class Amoand_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomin_d(Instruction):
     # Instruction flags
@@ -10171,6 +12642,8 @@ class Amomin_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomin_d', machInst)
@@ -10188,6 +12661,17 @@ class Amomin_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomax_d(Instruction):
     # Instruction flags
@@ -10200,6 +12684,8 @@ class Amomax_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomax_d', machInst)
@@ -10217,6 +12703,17 @@ class Amomax_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amominu_d(Instruction):
     # Instruction flags
@@ -10229,6 +12726,8 @@ class Amominu_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amominu_d', machInst)
@@ -10246,6 +12745,17 @@ class Amominu_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Amomaxu_d(Instruction):
     # Instruction flags
@@ -10258,6 +12768,8 @@ class Amomaxu_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_ATOMIC'
 
     def __init__(self, machInst):
         super().__init__('amomaxu_d', machInst)
@@ -10275,6 +12787,17 @@ class Amomaxu_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+        EA = Rs1
+        Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
+        # Construct and return result dataclass
+        return LsuEaResult(result_0=Rd)
+
 
 class Add(Instruction):
     # Instruction flags
@@ -10287,6 +12810,8 @@ class Add(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('add', machInst)
@@ -10305,6 +12830,18 @@ class Add(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 + Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sub(Instruction):
     # Instruction flags
@@ -10317,6 +12854,8 @@ class Sub(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sub', machInst)
@@ -10335,6 +12874,18 @@ class Sub(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 - Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Mul(Instruction):
     # Instruction flags
@@ -10347,6 +12898,8 @@ class Mul(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('mul', machInst)
@@ -10365,6 +12918,18 @@ class Mul(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 * Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sha512sum0r(Instruction):
     # Instruction flags
@@ -10377,6 +12942,8 @@ class Sha512sum0r(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sum0r', machInst)
@@ -10395,6 +12962,18 @@ class Sha512sum0r(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sum1r(Instruction):
     # Instruction flags
@@ -10407,6 +12986,8 @@ class Sha512sum1r(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sum1r', machInst)
@@ -10425,6 +13006,18 @@ class Sha512sum1r(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sig0l(Instruction):
     # Instruction flags
@@ -10437,6 +13030,8 @@ class Sha512sig0l(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sig0l', machInst)
@@ -10455,6 +13050,18 @@ class Sha512sig0l(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sig1l(Instruction):
     # Instruction flags
@@ -10467,6 +13074,8 @@ class Sha512sig1l(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sig1l', machInst)
@@ -10485,6 +13094,18 @@ class Sha512sig1l(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sig0h(Instruction):
     # Instruction flags
@@ -10497,6 +13118,8 @@ class Sha512sig0h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sig0h', machInst)
@@ -10515,6 +13138,18 @@ class Sha512sig0h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sha512sig1h(Instruction):
     # Instruction flags
@@ -10527,6 +13162,8 @@ class Sha512sig1h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sha512sig1h', machInst)
@@ -10545,6 +13182,18 @@ class Sha512sig1h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes32esi(Instruction):
     # Instruction flags
@@ -10557,6 +13206,8 @@ class Aes32esi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes32esi', machInst)
@@ -10574,6 +13225,17 @@ class Aes32esi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes32esmi(Instruction):
     # Instruction flags
@@ -10586,6 +13248,8 @@ class Aes32esmi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes32esmi', machInst)
@@ -10603,6 +13267,17 @@ class Aes32esmi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes32dsi(Instruction):
     # Instruction flags
@@ -10615,6 +13290,8 @@ class Aes32dsi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes32dsi', machInst)
@@ -10632,6 +13309,17 @@ class Aes32dsi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes32dsmi(Instruction):
     # Instruction flags
@@ -10644,6 +13332,8 @@ class Aes32dsmi(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes32dsmi', machInst)
@@ -10661,6 +13351,17 @@ class Aes32dsmi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Sm4ed(Instruction):
     # Instruction flags
@@ -10673,6 +13374,8 @@ class Sm4ed(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sm4ed', machInst)
@@ -10690,6 +13393,17 @@ class Sm4ed(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes64es(Instruction):
     # Instruction flags
@@ -10702,6 +13416,8 @@ class Aes64es(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes64es', machInst)
@@ -10720,6 +13436,18 @@ class Aes64es(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64es(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sm4ks(Instruction):
     # Instruction flags
@@ -10732,6 +13460,8 @@ class Sm4ks(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sm4ks', machInst)
@@ -10749,6 +13479,17 @@ class Sm4ks(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+        bs = BS(self.machInst)
+        Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
 
 class Aes64esm(Instruction):
     # Instruction flags
@@ -10761,6 +13502,8 @@ class Aes64esm(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes64esm', machInst)
@@ -10779,6 +13522,18 @@ class Aes64esm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64esm(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Aes64ds(Instruction):
     # Instruction flags
@@ -10791,6 +13546,8 @@ class Aes64ds(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes64ds', machInst)
@@ -10809,6 +13566,18 @@ class Aes64ds(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64ds(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Aes64dsm(Instruction):
     # Instruction flags
@@ -10821,6 +13590,8 @@ class Aes64dsm(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes64dsm', machInst)
@@ -10839,6 +13610,18 @@ class Aes64dsm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64dsm(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Aes64ks2(Instruction):
     # Instruction flags
@@ -10851,6 +13634,8 @@ class Aes64ks2(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('aes64ks2', machInst)
@@ -10869,6 +13654,18 @@ class Aes64ks2(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = _rvk_emu_aes64ks2(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sll(Instruction):
     # Instruction flags
@@ -10881,6 +13678,8 @@ class Sll(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sll', machInst)
@@ -10899,6 +13698,18 @@ class Sll(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Mulh(Instruction):
     # Instruction flags
@@ -10911,6 +13722,8 @@ class Mulh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('mulh', machInst)
@@ -10932,6 +13745,21 @@ class Mulh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = mulh(Rs1, Rs2)
+        else:
+            Rd = mulh(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Clmul(Instruction):
     # Instruction flags
@@ -10944,6 +13772,8 @@ class Clmul(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('clmul', machInst)
@@ -10966,6 +13796,22 @@ class Clmul(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = 0
+        for i in range(rvSelect(32, 64, self.machInst.rv_type)):
+            if (Rs2 >> i) & 1:
+                result ^= Rs1 << i
+        Rd = rvSext(result)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Bset(Instruction):
     # Instruction flags
@@ -10978,6 +13824,8 @@ class Bset(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('bset', machInst)
@@ -10997,6 +13845,19 @@ class Bset(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rs2 &= rvSelect(32 - 1, 64 - 1, self.machInst.rv_type)
+        Rd = sext(Rs1 | (1 << Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Bclr(Instruction):
     # Instruction flags
@@ -11009,6 +13870,8 @@ class Bclr(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('bclr', machInst)
@@ -11028,6 +13891,19 @@ class Bclr(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rs2 &= rvSelect(32 - 1, 64 - 1, self.machInst.rv_type)
+        Rd = sext(Rs1 & (~(1 << Rs2)))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Rol(Instruction):
     # Instruction flags
@@ -11040,6 +13916,8 @@ class Rol(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('rol', machInst)
@@ -11061,6 +13939,21 @@ class Rol(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        shamt = Rs2 & (xlen - 1)
+        Rd = sext((Rs1 << shamt)
+            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Binv(Instruction):
     # Instruction flags
@@ -11073,6 +13966,8 @@ class Binv(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('binv', machInst)
@@ -11092,6 +13987,19 @@ class Binv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rs2 &= rvSelect(32 - 1, 64 - 1, self.machInst.rv_type)
+        Rd = sext(Rs1 ^ (1 << Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Slt(Instruction):
     # Instruction flags
@@ -11104,6 +14012,8 @@ class Slt(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('slt', machInst)
@@ -11122,6 +14032,18 @@ class Slt(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 1 if rvSext(Rs1) < rvSext(Rs2) else 0
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Mulhsu(Instruction):
     # Instruction flags
@@ -11134,6 +14056,8 @@ class Mulhsu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('mulhsu', machInst)
@@ -11155,6 +14079,21 @@ class Mulhsu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = mulhsu(Rs1, Rs2)
+        else:
+            Rd = mulhsu(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Clmulr(Instruction):
     # Instruction flags
@@ -11167,6 +14106,8 @@ class Clmulr(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('clmulr', machInst)
@@ -11191,6 +14132,24 @@ class Clmulr(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = 0
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
+        for i in range(xlen):
+            if (Rs2 >> i) & 1:
+                result ^= zextRs1 >> (xlen-i-1)
+        Rd = rvSext(result)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh1add(Instruction):
     # Instruction flags
@@ -11203,6 +14162,8 @@ class Sh1add(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh1add', machInst)
@@ -11221,6 +14182,18 @@ class Sh1add(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext((Rs1 << 1) + Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Xperm4(Instruction):
     # Instruction flags
@@ -11233,6 +14206,8 @@ class Xperm4(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('xperm4', machInst)
@@ -11254,6 +14229,21 @@ class Xperm4(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = _rvk_emu_xperm4_32(Rs1, Rs2)
+        else:
+            Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sltu(Instruction):
     # Instruction flags
@@ -11266,6 +14256,8 @@ class Sltu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sltu', machInst)
@@ -11284,6 +14276,18 @@ class Sltu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF else 0
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Mulhu(Instruction):
     # Instruction flags
@@ -11296,6 +14300,8 @@ class Mulhu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('mulhu', machInst)
@@ -11317,6 +14323,21 @@ class Mulhu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = mulhu(Rs1, Rs2)
+        else:
+            Rd = mulhu(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Clmulh(Instruction):
     # Instruction flags
@@ -11329,6 +14350,8 @@ class Clmulh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('clmulh', machInst)
@@ -11354,6 +14377,25 @@ class Clmulh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = 0
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
+        for i in range(1, xlen):
+            if (Rs2 >> i) & 1:
+                result ^= zextRs1 >> (xlen-i)
+        # The MSB can never be 1, no need to sign extend.
+        Rd = result
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Xor(Instruction):
     # Instruction flags
@@ -11366,6 +14408,8 @@ class Xor(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('xor', machInst)
@@ -11384,6 +14428,18 @@ class Xor(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 ^ Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Div(Instruction):
     # Instruction flags
@@ -11396,6 +14452,8 @@ class Div(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('div', machInst)
@@ -11417,6 +14475,21 @@ class Div(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = div(Rs1, Rs2)
+        else:
+            Rd = div(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Pack(Instruction):
     # Instruction flags
@@ -11429,6 +14502,8 @@ class Pack(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('pack', machInst)
@@ -11451,6 +14526,22 @@ class Pack(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        Rd = sext(
+            (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
+            bits(Rs1, xlen/2-1, 0)
+        )
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Min(Instruction):
     # Instruction flags
@@ -11463,6 +14554,8 @@ class Min(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('min', machInst)
@@ -11481,6 +14574,18 @@ class Min(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = minrvSext(sext(Rs1), (Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh2add(Instruction):
     # Instruction flags
@@ -11493,6 +14598,8 @@ class Sh2add(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh2add', machInst)
@@ -11511,6 +14618,18 @@ class Sh2add(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext((Rs1 << 2) + Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Xperm8(Instruction):
     # Instruction flags
@@ -11523,6 +14642,8 @@ class Xperm8(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('xperm8', machInst)
@@ -11544,6 +14665,21 @@ class Xperm8(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = _rvk_emu_xperm8_32(Rs1, Rs2)
+        else:
+            Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Xnor(Instruction):
     # Instruction flags
@@ -11556,6 +14692,8 @@ class Xnor(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('xnor', machInst)
@@ -11574,6 +14712,18 @@ class Xnor(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(~(Rs1 ^ Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Srl(Instruction):
     # Instruction flags
@@ -11586,6 +14736,8 @@ class Srl(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('srl', machInst)
@@ -11605,6 +14757,19 @@ class Srl(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >>
+                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Divu(Instruction):
     # Instruction flags
@@ -11617,6 +14782,8 @@ class Divu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('divu', machInst)
@@ -11638,6 +14805,21 @@ class Divu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = divu(Rs1, Rs2)
+        else:
+            Rd = divu(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Czero_eqz(Instruction):
     # Instruction flags
@@ -11650,6 +14832,8 @@ class Czero_eqz(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('czero_eqz', machInst)
@@ -11668,6 +14852,18 @@ class Czero_eqz(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 0 if rvSext(Rs2) == 0 else rvSext(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sra(Instruction):
     # Instruction flags
@@ -11680,6 +14876,8 @@ class Sra(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sra', machInst)
@@ -11698,6 +14896,18 @@ class Sra(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Minu(Instruction):
     # Instruction flags
@@ -11710,6 +14920,8 @@ class Minu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('minu', machInst)
@@ -11728,6 +14940,18 @@ class Minu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(min(Rs1, Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Bext(Instruction):
     # Instruction flags
@@ -11740,6 +14964,8 @@ class Bext(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('bext', machInst)
@@ -11760,6 +14986,20 @@ class Bext(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rs2 &= (rvSelect(32, 64, self.machInst.rv_type) - 1)
+        # It doesn't need to sign ext because MSB is always 0
+        Rd = (Rs1 >> Rs2) & 0x1
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Ror(Instruction):
     # Instruction flags
@@ -11772,6 +15012,8 @@ class Ror(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('ror', machInst)
@@ -11793,6 +15035,21 @@ class Ror(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        xlen = rvSelect(32, 64, self.machInst.rv_type)
+        shamt = Rs2 & (xlen - 1)
+        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
+            | (Rs1 << ((xlen - shamt) & (xlen - 1))))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Or(Instruction):
     # Instruction flags
@@ -11805,6 +15062,8 @@ class Or(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('or', machInst)
@@ -11823,6 +15082,18 @@ class Or(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 | Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Rem(Instruction):
     # Instruction flags
@@ -11835,6 +15106,8 @@ class Rem(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('rem', machInst)
@@ -11856,6 +15129,21 @@ class Rem(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = rem(Rs1, Rs2)
+        else:
+            Rd = rem(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Max(Instruction):
     # Instruction flags
@@ -11868,6 +15156,8 @@ class Max(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('max', machInst)
@@ -11886,6 +15176,18 @@ class Max(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = maxrvSext(sext(Rs1), (Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh3add(Instruction):
     # Instruction flags
@@ -11898,6 +15200,8 @@ class Sh3add(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh3add', machInst)
@@ -11916,6 +15220,18 @@ class Sh3add(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext((Rs1 << 3) + Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Orn(Instruction):
     # Instruction flags
@@ -11928,6 +15244,8 @@ class Orn(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('orn', machInst)
@@ -11946,6 +15264,18 @@ class Orn(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 | ~Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class And(Instruction):
     # Instruction flags
@@ -11958,6 +15288,8 @@ class And(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('and', machInst)
@@ -11976,6 +15308,18 @@ class And(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 & Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Remu(Instruction):
     # Instruction flags
@@ -11988,6 +15332,8 @@ class Remu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('remu', machInst)
@@ -12009,6 +15355,21 @@ class Remu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if self.machInst.rv_type == RiscvISA.RV32:
+            Rd = remu(Rs1, Rs2)
+        else:
+            Rd = remu(Rs1, Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Packh(Instruction):
     # Instruction flags
@@ -12021,6 +15382,8 @@ class Packh(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('packh', machInst)
@@ -12040,6 +15403,19 @@ class Packh(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # It doesn't need to sign ext as MSB is always 0
+        Rd = (Rs2 << 8) | Rs1
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Maxu(Instruction):
     # Instruction flags
@@ -12052,6 +15428,8 @@ class Maxu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('maxu', machInst)
@@ -12070,6 +15448,18 @@ class Maxu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(max(Rs1, Rs2))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Czero_nez(Instruction):
     # Instruction flags
@@ -12082,6 +15472,8 @@ class Czero_nez(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('czero_nez', machInst)
@@ -12100,6 +15492,18 @@ class Czero_nez(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = 0 if rvSext(Rs2) != 0 else rvSext(Rs1)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Andn(Instruction):
     # Instruction flags
@@ -12112,6 +15516,8 @@ class Andn(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('andn', machInst)
@@ -12130,6 +15536,18 @@ class Andn(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(Rs1 & ~Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Lui(Instruction):
     # Instruction flags
@@ -12142,6 +15560,8 @@ class Lui(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LUI_AUIPC'
 
     def __init__(self, machInst):
         super().__init__('lui', machInst)
@@ -12162,6 +15582,17 @@ class Lui(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = (sext(imm, 20) << 12)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Addw(Instruction):
     # Instruction flags
@@ -12174,6 +15605,8 @@ class Addw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('addw', machInst)
@@ -12192,6 +15625,18 @@ class Addw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 + Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Mulw(Instruction):
     # Instruction flags
@@ -12204,6 +15649,8 @@ class Mulw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('mulw', machInst)
@@ -12222,6 +15669,18 @@ class Mulw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = (Rs1*Rs2)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Add_uw(Instruction):
     # Instruction flags
@@ -12234,6 +15693,8 @@ class Add_uw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('add_uw', machInst)
@@ -12252,6 +15713,18 @@ class Add_uw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 + Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Subw(Instruction):
     # Instruction flags
@@ -12264,6 +15737,8 @@ class Subw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('subw', machInst)
@@ -12282,6 +15757,18 @@ class Subw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 - Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sllw(Instruction):
     # Instruction flags
@@ -12294,6 +15781,8 @@ class Sllw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sllw', machInst)
@@ -12312,6 +15801,18 @@ class Sllw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 << bits(Rs2, 4, 0)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Rolw(Instruction):
     # Instruction flags
@@ -12324,6 +15825,8 @@ class Rolw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('rolw', machInst)
@@ -12344,6 +15847,20 @@ class Rolw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        shamt = Rs2 & (32 - 1)
+        Rd = ((Rs1 << shamt)
+            | (Rs1 >> ((32 - shamt) & (32 - 1))))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh1add_uw(Instruction):
     # Instruction flags
@@ -12356,6 +15873,8 @@ class Sh1add_uw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh1add_uw', machInst)
@@ -12374,6 +15893,18 @@ class Sh1add_uw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ((Rs1) << 1) + Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Divw(Instruction):
     # Instruction flags
@@ -12386,6 +15917,8 @@ class Divw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('divw', machInst)
@@ -12404,6 +15937,18 @@ class Divw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(div(Rs1, Rs2), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Packw(Instruction):
     # Instruction flags
@@ -12416,6 +15961,8 @@ class Packw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('packw', machInst)
@@ -12434,6 +15981,18 @@ class Packw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext((Rs2 << 16) | Rs1, 32)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh2add_uw(Instruction):
     # Instruction flags
@@ -12446,6 +16005,8 @@ class Sh2add_uw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh2add_uw', machInst)
@@ -12464,6 +16025,18 @@ class Sh2add_uw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ((Rs1) << 2) + Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Srlw(Instruction):
     # Instruction flags
@@ -12476,6 +16049,8 @@ class Srlw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('srlw', machInst)
@@ -12494,6 +16069,18 @@ class Srlw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = (Rs1 >> bits(Rs2, 4, 0))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Divuw(Instruction):
     # Instruction flags
@@ -12506,6 +16093,8 @@ class Divuw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('divuw', machInst)
@@ -12524,6 +16113,18 @@ class Divuw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(divu(Rs1, Rs2, 32))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sraw(Instruction):
     # Instruction flags
@@ -12536,6 +16137,8 @@ class Sraw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sraw', machInst)
@@ -12554,6 +16157,18 @@ class Sraw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Rs1 >> bits(Rs2, 4, 0)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Rorw(Instruction):
     # Instruction flags
@@ -12566,6 +16181,8 @@ class Rorw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('rorw', machInst)
@@ -12586,6 +16203,20 @@ class Rorw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        shamt = Rs2 & (32 - 1)
+        Rd = ((Rs1 >> shamt)
+            | (Rs1 << ((32 - shamt) & (32 - 1))))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Remw(Instruction):
     # Instruction flags
@@ -12598,6 +16229,8 @@ class Remw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('remw', machInst)
@@ -12616,6 +16249,18 @@ class Remw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+        Rs2 = signed_word(operands.src_val_1)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(rem(Rs1, Rs2), 64)
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Sh3add_uw(Instruction):
     # Instruction flags
@@ -12628,6 +16273,8 @@ class Sh3add_uw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('sh3add_uw', machInst)
@@ -12646,6 +16293,18 @@ class Sh3add_uw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = ((Rs1) << 3) + Rs2
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Remuw(Instruction):
     # Instruction flags
@@ -12658,6 +16317,8 @@ class Remuw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('remuw', machInst)
@@ -12676,6 +16337,18 @@ class Remuw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(remu(Rs1, Rs2, 32))
+
+        # Construct and return result dataclass
+        return IntAluRRResult(result_0=Rd)
+
 
 class Fmadd_s(Instruction):
     # Instruction flags
@@ -12688,6 +16361,8 @@ class Fmadd_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmadd_s', machInst)
@@ -12720,6 +16395,22 @@ class Fmadd_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        fs3 = bits_to_float32(Fs3_bits)
+        Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fmadd_d(Instruction):
     # Instruction flags
@@ -12732,6 +16423,8 @@ class Fmadd_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmadd_d', machInst)
@@ -12764,6 +16457,22 @@ class Fmadd_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        fs3 = bits_to_float64(Fs3_bits)
+        Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fmadd_h(Instruction):
     # Instruction flags
@@ -12776,6 +16485,8 @@ class Fmadd_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmadd_h', machInst)
@@ -12808,6 +16519,22 @@ class Fmadd_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        fs3 = bits_to_float16(Fs3_bits)
+        Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fmsub_s(Instruction):
     # Instruction flags
@@ -12820,6 +16547,8 @@ class Fmsub_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmsub_s', machInst)
@@ -12852,6 +16581,22 @@ class Fmsub_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        fs3 = bits_to_float32(Fs3_bits)
+        Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fmsub_d(Instruction):
     # Instruction flags
@@ -12864,6 +16609,8 @@ class Fmsub_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmsub_d', machInst)
@@ -12896,6 +16643,22 @@ class Fmsub_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        fs3 = bits_to_float64(Fs3_bits)
+        Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fmsub_h(Instruction):
     # Instruction flags
@@ -12908,6 +16671,8 @@ class Fmsub_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fmsub_h', machInst)
@@ -12940,6 +16705,22 @@ class Fmsub_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        fs3 = bits_to_float16(Fs3_bits)
+        Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmsub_s(Instruction):
     # Instruction flags
@@ -12952,6 +16733,8 @@ class Fnmsub_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmsub_s', machInst)
@@ -12984,6 +16767,22 @@ class Fnmsub_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        fs3 = bits_to_float32(Fs3_bits)
+        Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmsub_d(Instruction):
     # Instruction flags
@@ -12996,6 +16795,8 @@ class Fnmsub_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmsub_d', machInst)
@@ -13028,6 +16829,22 @@ class Fnmsub_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        fs3 = bits_to_float64(Fs3_bits)
+        Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmsub_h(Instruction):
     # Instruction flags
@@ -13040,6 +16857,8 @@ class Fnmsub_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmsub_h', machInst)
@@ -13072,6 +16891,22 @@ class Fnmsub_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        fs3 = bits_to_float16(Fs3_bits)
+        Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmadd_s(Instruction):
     # Instruction flags
@@ -13084,6 +16919,8 @@ class Fnmadd_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmadd_s', machInst)
@@ -13116,6 +16953,22 @@ class Fnmadd_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        fs3 = bits_to_float32(Fs3_bits)
+        Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmadd_d(Instruction):
     # Instruction flags
@@ -13128,6 +16981,8 @@ class Fnmadd_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmadd_d', machInst)
@@ -13160,6 +17015,22 @@ class Fnmadd_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        fs3 = bits_to_float64(Fs3_bits)
+        Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fnmadd_h(Instruction):
     # Instruction flags
@@ -13172,6 +17043,8 @@ class Fnmadd_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2', 'FS3']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_FMA'
 
     def __init__(self, machInst):
         super().__init__('fnmadd_h', machInst)
@@ -13204,6 +17077,22 @@ class Fnmadd_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+        Fs3_bits = operands.src_val_2
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        fs3 = bits_to_float16(Fs3_bits)
+        Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
+
+        # Construct and return result dataclass
+        return FpuFMAResult(result_0=Fd_bits)
+
 
 class Fadd_s(Instruction):
     # Instruction flags
@@ -13216,6 +17105,8 @@ class Fadd_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fadd_s', machInst)
@@ -13245,6 +17136,20 @@ class Fadd_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(fs1 + fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fadd_d(Instruction):
     # Instruction flags
@@ -13257,6 +17162,8 @@ class Fadd_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fadd_d', machInst)
@@ -13286,6 +17193,20 @@ class Fadd_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(fs1 + fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fadd_h(Instruction):
     # Instruction flags
@@ -13298,6 +17219,8 @@ class Fadd_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fadd_h', machInst)
@@ -13327,6 +17250,20 @@ class Fadd_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(fs1 + fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsub_s(Instruction):
     # Instruction flags
@@ -13339,6 +17276,8 @@ class Fsub_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsub_s', machInst)
@@ -13368,6 +17307,20 @@ class Fsub_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(fs1 - fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsub_d(Instruction):
     # Instruction flags
@@ -13380,6 +17333,8 @@ class Fsub_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsub_d', machInst)
@@ -13409,6 +17364,20 @@ class Fsub_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(fs1 - fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsub_h(Instruction):
     # Instruction flags
@@ -13421,6 +17390,8 @@ class Fsub_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsub_h', machInst)
@@ -13450,6 +17421,20 @@ class Fsub_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(fs1 - fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmul_s(Instruction):
     # Instruction flags
@@ -13462,6 +17447,8 @@ class Fmul_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmul_s', machInst)
@@ -13491,6 +17478,20 @@ class Fmul_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(fs1 * fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmul_d(Instruction):
     # Instruction flags
@@ -13503,6 +17504,8 @@ class Fmul_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmul_d', machInst)
@@ -13532,6 +17535,20 @@ class Fmul_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(fs1 * fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmul_h(Instruction):
     # Instruction flags
@@ -13544,6 +17561,8 @@ class Fmul_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmul_h', machInst)
@@ -13573,6 +17592,20 @@ class Fmul_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(fs1 * fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fdiv_s(Instruction):
     # Instruction flags
@@ -13585,6 +17618,8 @@ class Fdiv_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fdiv_s', machInst)
@@ -13614,6 +17649,20 @@ class Fdiv_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(fs1 / fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fdiv_d(Instruction):
     # Instruction flags
@@ -13626,6 +17675,8 @@ class Fdiv_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fdiv_d', machInst)
@@ -13655,6 +17706,20 @@ class Fdiv_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(fs1 / fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fdiv_h(Instruction):
     # Instruction flags
@@ -13667,6 +17732,8 @@ class Fdiv_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fdiv_h', machInst)
@@ -13696,6 +17763,20 @@ class Fdiv_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(fs1 / fs2)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsgnj_s(Instruction):
     # Instruction flags
@@ -13708,6 +17789,8 @@ class Fsgnj_s(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnj_s', machInst)
@@ -13732,6 +17815,19 @@ class Fsgnj_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        sign = (fs2 >> 31) & 1
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnjn_s(Instruction):
     # Instruction flags
@@ -13744,6 +17840,8 @@ class Fsgnjn_s(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_s', machInst)
@@ -13768,6 +17866,19 @@ class Fsgnjn_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        sign = (~(fs2 >> 31)) & 1
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnjx_s(Instruction):
     # Instruction flags
@@ -13780,6 +17891,8 @@ class Fsgnjx_s(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_s', machInst)
@@ -13804,6 +17917,19 @@ class Fsgnjx_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        sign = ((fs1 ^ fs2) >> 31) & 1
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnj_d(Instruction):
     # Instruction flags
@@ -13816,6 +17942,8 @@ class Fsgnj_d(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnj_d', machInst)
@@ -13839,6 +17967,18 @@ class Fsgnj_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnjn_d(Instruction):
     # Instruction flags
@@ -13851,6 +17991,8 @@ class Fsgnjn_d(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_d', machInst)
@@ -13874,6 +18016,18 @@ class Fsgnjn_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnjx_d(Instruction):
     # Instruction flags
@@ -13886,6 +18040,8 @@ class Fsgnjx_d(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'INT_ALU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_d', machInst)
@@ -13909,6 +18065,18 @@ class Fsgnjx_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = xc.get_float_reg(FS1(self.machInst))
+        fs2 = xc.get_float_reg(FS2(self.machInst))
+        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return IntAluRRResult()
+
 
 class Fsgnj_h(Instruction):
     # Instruction flags
@@ -13921,6 +18089,8 @@ class Fsgnj_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnj_h', machInst)
@@ -13951,6 +18121,21 @@ class Fsgnj_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = Fs1_bits & 0xFFFF
+        fs2 = Fs2_bits & 0xFFFF
+        sign = (fs2 >> 15) & 1
+        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsgnjn_h(Instruction):
     # Instruction flags
@@ -13963,6 +18148,8 @@ class Fsgnjn_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_h', machInst)
@@ -13993,6 +18180,21 @@ class Fsgnjn_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = Fs1_bits & 0xFFFF
+        fs2 = Fs2_bits & 0xFFFF
+        sign = (~(fs2 >> 15)) & 1
+        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fsgnjx_h(Instruction):
     # Instruction flags
@@ -14005,6 +18207,8 @@ class Fsgnjx_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_h', machInst)
@@ -14035,6 +18239,21 @@ class Fsgnjx_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = Fs1_bits & 0xFFFF
+        fs2 = Fs2_bits & 0xFFFF
+        sign = ((fs1 ^ fs2) >> 15) & 1
+        Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmin_s(Instruction):
     # Instruction flags
@@ -14047,6 +18266,8 @@ class Fmin_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmin_s', machInst)
@@ -14076,6 +18297,20 @@ class Fmin_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmax_s(Instruction):
     # Instruction flags
@@ -14088,6 +18323,8 @@ class Fmax_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmax_s', machInst)
@@ -14117,6 +18354,20 @@ class Fmax_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        Fd_bits = float32_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fminm_s(Instruction):
     # Instruction flags
@@ -14129,6 +18380,8 @@ class Fminm_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fminm_s', machInst)
@@ -14161,6 +18414,23 @@ class Fminm_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7FC00000
+        else:
+            Fd_bits = float32_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmaxm_s(Instruction):
     # Instruction flags
@@ -14173,6 +18443,8 @@ class Fmaxm_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmaxm_s', machInst)
@@ -14205,6 +18477,23 @@ class Fmaxm_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7FC00000
+        else:
+            Fd_bits = float32_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmin_d(Instruction):
     # Instruction flags
@@ -14217,6 +18506,8 @@ class Fmin_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmin_d', machInst)
@@ -14246,6 +18537,20 @@ class Fmin_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmax_d(Instruction):
     # Instruction flags
@@ -14258,6 +18563,8 @@ class Fmax_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmax_d', machInst)
@@ -14287,6 +18594,20 @@ class Fmax_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        Fd_bits = float64_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fminm_d(Instruction):
     # Instruction flags
@@ -14299,6 +18620,8 @@ class Fminm_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fminm_d', machInst)
@@ -14331,6 +18654,23 @@ class Fminm_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7FF8000000000000
+        else:
+            Fd_bits = float64_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmaxm_d(Instruction):
     # Instruction flags
@@ -14343,6 +18683,8 @@ class Fmaxm_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmaxm_d', machInst)
@@ -14375,6 +18717,23 @@ class Fmaxm_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7FF8000000000000
+        else:
+            Fd_bits = float64_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmin_h(Instruction):
     # Instruction flags
@@ -14387,6 +18746,8 @@ class Fmin_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmin_h', machInst)
@@ -14416,6 +18777,20 @@ class Fmin_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmax_h(Instruction):
     # Instruction flags
@@ -14428,6 +18803,8 @@ class Fmax_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmax_h', machInst)
@@ -14457,6 +18834,20 @@ class Fmax_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        Fd_bits = float16_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fminm_h(Instruction):
     # Instruction flags
@@ -14469,6 +18860,8 @@ class Fminm_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fminm_h', machInst)
@@ -14501,6 +18894,23 @@ class Fminm_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7E00
+        else:
+            Fd_bits = float16_to_bits(min(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fmaxm_h(Instruction):
     # Instruction flags
@@ -14513,6 +18923,8 @@ class Fmaxm_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmaxm_h', machInst)
@@ -14545,6 +18957,23 @@ class Fmaxm_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Fd_bits = 0x7E00
+        else:
+            Fd_bits = float16_to_bits(max(fs1, fs2))
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fcvt_s_d(Instruction):
     # Instruction flags
@@ -14557,6 +18986,8 @@ class Fcvt_s_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_d', machInst)
@@ -14583,6 +19014,18 @@ class Fcvt_s_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        Fd_bits = float32_to_bits(float(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_s_h(Instruction):
     # Instruction flags
@@ -14595,6 +19038,8 @@ class Fcvt_s_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_h', machInst)
@@ -14621,6 +19066,18 @@ class Fcvt_s_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        Fd_bits = float32_to_bits(float(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fround_s(Instruction):
     # Instruction flags
@@ -14633,6 +19090,8 @@ class Fround_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fround_s', machInst)
@@ -14665,6 +19124,24 @@ class Fround_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits
+        elif fs1 > 0:
+            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Froundnx_s(Instruction):
     # Instruction flags
@@ -14677,6 +19154,8 @@ class Froundnx_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('froundnx_s', machInst)
@@ -14709,6 +19188,24 @@ class Froundnx_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits
+        elif fs1 > 0:
+            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_s(Instruction):
     # Instruction flags
@@ -14721,6 +19218,8 @@ class Fcvt_d_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_s', machInst)
@@ -14747,6 +19246,18 @@ class Fcvt_d_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        Fd_bits = float64_to_bits(float(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_h(Instruction):
     # Instruction flags
@@ -14759,6 +19270,8 @@ class Fcvt_d_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_h', machInst)
@@ -14785,6 +19298,18 @@ class Fcvt_d_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        Fd_bits = float64_to_bits(float(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fround_d(Instruction):
     # Instruction flags
@@ -14797,6 +19322,8 @@ class Fround_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fround_d', machInst)
@@ -14829,6 +19356,24 @@ class Fround_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits
+        elif fs1 > 0:
+            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Froundnx_d(Instruction):
     # Instruction flags
@@ -14841,6 +19386,8 @@ class Froundnx_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('froundnx_d', machInst)
@@ -14873,6 +19420,24 @@ class Froundnx_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits
+        elif fs1 > 0:
+            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_s(Instruction):
     # Instruction flags
@@ -14885,6 +19450,8 @@ class Fcvt_h_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_s', machInst)
@@ -14911,6 +19478,18 @@ class Fcvt_h_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        Fd_bits = float16_to_bits(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_d(Instruction):
     # Instruction flags
@@ -14923,6 +19502,8 @@ class Fcvt_h_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_d', machInst)
@@ -14949,6 +19530,18 @@ class Fcvt_h_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        Fd_bits = float16_to_bits(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fround_h(Instruction):
     # Instruction flags
@@ -14961,6 +19554,8 @@ class Fround_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fround_h', machInst)
@@ -14993,6 +19588,24 @@ class Fround_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits & 0xFFFF
+        elif fs1 > 0:
+            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Froundnx_h(Instruction):
     # Instruction flags
@@ -15005,6 +19618,8 @@ class Froundnx_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('froundnx_h', machInst)
@@ -15037,6 +19652,24 @@ class Froundnx_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Fd_bits = Fs1_bits & 0xFFFF
+        elif fs1 > 0:
+            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
+        else:
+            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fsqrt_s(Instruction):
     # Instruction flags
@@ -15049,6 +19682,8 @@ class Fsqrt_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fsqrt_s', machInst)
@@ -15076,6 +19711,19 @@ class Fsqrt_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float32(Fs1_bits)
+        Fd_bits = float32_to_bits(math.sqrt(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fsqrt_d(Instruction):
     # Instruction flags
@@ -15088,6 +19736,8 @@ class Fsqrt_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fsqrt_d', machInst)
@@ -15115,6 +19765,19 @@ class Fsqrt_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float64(Fs1_bits)
+        Fd_bits = float64_to_bits(math.sqrt(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fsqrt_h(Instruction):
     # Instruction flags
@@ -15127,6 +19790,8 @@ class Fsqrt_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fsqrt_h', machInst)
@@ -15154,6 +19819,19 @@ class Fsqrt_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        import math
+        fs1 = bits_to_float16(Fs1_bits)
+        Fd_bits = float16_to_bits(math.sqrt(fs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fle_s(Instruction):
     # Instruction flags
@@ -15167,6 +19845,8 @@ class Fle_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fle_s', machInst)
@@ -15199,6 +19879,23 @@ class Fle_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Flt_s(Instruction):
     # Instruction flags
@@ -15212,6 +19909,8 @@ class Flt_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('flt_s', machInst)
@@ -15244,6 +19943,23 @@ class Flt_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Feq_s(Instruction):
     # Instruction flags
@@ -15257,6 +19973,8 @@ class Feq_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('feq_s', machInst)
@@ -15289,6 +20007,23 @@ class Feq_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 == fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fleq_s(Instruction):
     # Instruction flags
@@ -15302,6 +20037,8 @@ class Fleq_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fleq_s', machInst)
@@ -15334,6 +20071,23 @@ class Fleq_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fltq_s(Instruction):
     # Instruction flags
@@ -15347,6 +20101,8 @@ class Fltq_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fltq_s', machInst)
@@ -15379,6 +20135,23 @@ class Fltq_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        fs2 = bits_to_float32(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fle_d(Instruction):
     # Instruction flags
@@ -15392,6 +20165,8 @@ class Fle_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fle_d', machInst)
@@ -15424,6 +20199,23 @@ class Fle_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Flt_d(Instruction):
     # Instruction flags
@@ -15437,6 +20229,8 @@ class Flt_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('flt_d', machInst)
@@ -15469,6 +20263,23 @@ class Flt_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Feq_d(Instruction):
     # Instruction flags
@@ -15482,6 +20293,8 @@ class Feq_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('feq_d', machInst)
@@ -15514,6 +20327,23 @@ class Feq_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 == fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fleq_d(Instruction):
     # Instruction flags
@@ -15527,6 +20357,8 @@ class Fleq_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fleq_d', machInst)
@@ -15559,6 +20391,23 @@ class Fleq_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fltq_d(Instruction):
     # Instruction flags
@@ -15572,6 +20421,8 @@ class Fltq_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fltq_d', machInst)
@@ -15604,6 +20455,23 @@ class Fltq_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        fs2 = bits_to_float64(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fle_h(Instruction):
     # Instruction flags
@@ -15617,6 +20485,8 @@ class Fle_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fle_h', machInst)
@@ -15649,6 +20519,23 @@ class Fle_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Flt_h(Instruction):
     # Instruction flags
@@ -15662,6 +20549,8 @@ class Flt_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('flt_h', machInst)
@@ -15694,6 +20583,23 @@ class Flt_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Feq_h(Instruction):
     # Instruction flags
@@ -15707,6 +20613,8 @@ class Feq_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('feq_h', machInst)
@@ -15739,6 +20647,23 @@ class Feq_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 == fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fleq_h(Instruction):
     # Instruction flags
@@ -15752,6 +20677,8 @@ class Fleq_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fleq_h', machInst)
@@ -15784,6 +20711,23 @@ class Fleq_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 <= fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fltq_h(Instruction):
     # Instruction flags
@@ -15797,6 +20741,8 @@ class Fltq_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fltq_h', machInst)
@@ -15829,6 +20775,23 @@ class Fltq_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        fs2 = bits_to_float16(Fs2_bits)
+        if fs1 != fs1 or fs2 != fs2:
+            Rd = 0
+        else:
+            Rd = 1 if fs1 < fs2 else 0
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fmvp_d_x(Instruction):
     # Instruction flags
@@ -15842,6 +20805,8 @@ class Fmvp_d_x(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fmvp_d_x', machInst)
@@ -15869,6 +20834,18 @@ class Fmvp_d_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = ((Rs2 & 0xFFFFFFFF) << 32) | (Rs1 & 0xFFFFFFFF)
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Fd_bits)
+
 
 class Fcvt_w_s(Instruction):
     # Instruction flags
@@ -15882,6 +20859,8 @@ class Fcvt_w_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_s', machInst)
@@ -15919,6 +20898,29 @@ class Fcvt_w_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFF
+        elif fs1 > 0x7FFFFFFF:
+            Rd = 0x7FFFFFFF
+        elif fs1 < -0x80000000:
+            Rd = 0x7FFFFFFF
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+            if fs1 >= 0:
+                Rd = int(fs1)
+            else:
+                Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_wu_s(Instruction):
     # Instruction flags
@@ -15932,6 +20934,8 @@ class Fcvt_wu_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_s', machInst)
@@ -15965,6 +20969,25 @@ class Fcvt_wu_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFF
+        elif fs1 > 0xFFFFFFFF:
+            Rd = 0xFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_l_s(Instruction):
     # Instruction flags
@@ -15978,6 +21001,8 @@ class Fcvt_l_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_s', machInst)
@@ -16011,6 +21036,25 @@ class Fcvt_l_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 > 0x7FFFFFFFFFFFFFFF:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 < -0x8000000000000000:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        else:
+            Rd = intrvSext(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_lu_s(Instruction):
     # Instruction flags
@@ -16024,6 +21068,8 @@ class Fcvt_lu_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_s', machInst)
@@ -16057,6 +21103,25 @@ class Fcvt_lu_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 > 0xFFFFFFFFFFFFFFFF:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = intrvSext(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_w_d(Instruction):
     # Instruction flags
@@ -16070,6 +21135,8 @@ class Fcvt_w_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_d', machInst)
@@ -16103,6 +21170,25 @@ class Fcvt_w_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFF
+        elif fs1 > 0x7FFFFFFF:
+            Rd = 0x7FFFFFFF
+        elif fs1 < -0x80000000:
+            Rd = 0x7FFFFFFF
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_wu_d(Instruction):
     # Instruction flags
@@ -16116,6 +21202,8 @@ class Fcvt_wu_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_d', machInst)
@@ -16149,6 +21237,25 @@ class Fcvt_wu_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFF
+        elif fs1 > 0xFFFFFFFF:
+            Rd = 0xFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_l_d(Instruction):
     # Instruction flags
@@ -16162,6 +21269,8 @@ class Fcvt_l_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RD', 'FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_d', machInst)
@@ -16197,6 +21306,27 @@ class Fcvt_l_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rd = operands.src_val_0
+        Fs1_bits = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 > 0x7FFFFFFFFFFFFFFF:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 < -0x8000000000000000:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        else:
+            Rd = intrvSext(fs1)
+        Rd = Rd
+
+        # Construct and return result dataclass
+        return FpuRRResult(result_0=Rd)
+
 
 class Fcvt_lu_d(Instruction):
     # Instruction flags
@@ -16210,6 +21340,8 @@ class Fcvt_lu_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_d', machInst)
@@ -16243,6 +21375,25 @@ class Fcvt_lu_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 > 0xFFFFFFFFFFFFFFFF:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = intrvSext(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvtmod_w_d(Instruction):
     # Instruction flags
@@ -16256,6 +21407,8 @@ class Fcvtmod_w_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvtmod_w_d', machInst)
@@ -16289,6 +21442,25 @@ class Fcvtmod_w_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFF
+        elif fs1 > 0x7FFFFFFF:
+            Rd = 0x7FFFFFFF
+        elif fs1 < -0x80000000:
+            Rd = 0x7FFFFFFF
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_w_h(Instruction):
     # Instruction flags
@@ -16302,6 +21474,8 @@ class Fcvt_w_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_h', machInst)
@@ -16335,6 +21509,25 @@ class Fcvt_w_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFF
+        elif fs1 > 0x7FFFFFFF:
+            Rd = 0x7FFFFFFF
+        elif fs1 < -0x80000000:
+            Rd = 0x7FFFFFFF
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_wu_h(Instruction):
     # Instruction flags
@@ -16348,6 +21541,8 @@ class Fcvt_wu_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_h', machInst)
@@ -16381,6 +21576,25 @@ class Fcvt_wu_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFF
+        elif fs1 > 0xFFFFFFFF:
+            Rd = 0xFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = int(fs1) & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_l_h(Instruction):
     # Instruction flags
@@ -16394,6 +21608,8 @@ class Fcvt_l_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_h', machInst)
@@ -16427,6 +21643,25 @@ class Fcvt_l_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 > 0x7FFFFFFFFFFFFFFF:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        elif fs1 < -0x8000000000000000:
+            Rd = 0x7FFFFFFFFFFFFFFF
+        else:
+            Rd = intrvSext(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_lu_h(Instruction):
     # Instruction flags
@@ -16440,6 +21675,8 @@ class Fcvt_lu_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_h', machInst)
@@ -16473,6 +21710,25 @@ class Fcvt_lu_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        if fs1 != fs1:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 > 0xFFFFFFFFFFFFFFFF:
+            Rd = 0xFFFFFFFFFFFFFFFF
+        elif fs1 < 0:
+            Rd = 0
+        else:
+            Rd = intrvSext(fs1)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fcvt_s_w(Instruction):
     # Instruction flags
@@ -16486,6 +21742,8 @@ class Fcvt_s_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_w', machInst)
@@ -16511,6 +21769,17 @@ class Fcvt_s_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float32_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_s_wu(Instruction):
     # Instruction flags
@@ -16524,6 +21793,8 @@ class Fcvt_s_wu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_wu', machInst)
@@ -16549,6 +21820,17 @@ class Fcvt_s_wu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_s_l(Instruction):
     # Instruction flags
@@ -16562,6 +21844,8 @@ class Fcvt_s_l(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_l', machInst)
@@ -16587,6 +21871,17 @@ class Fcvt_s_l(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float32_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_s_lu(Instruction):
     # Instruction flags
@@ -16600,6 +21895,8 @@ class Fcvt_s_lu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_lu', machInst)
@@ -16625,6 +21922,17 @@ class Fcvt_s_lu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_w(Instruction):
     # Instruction flags
@@ -16638,6 +21946,8 @@ class Fcvt_d_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_w', machInst)
@@ -16663,6 +21973,17 @@ class Fcvt_d_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float64_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_wu(Instruction):
     # Instruction flags
@@ -16676,6 +21997,8 @@ class Fcvt_d_wu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_wu', machInst)
@@ -16701,6 +22024,17 @@ class Fcvt_d_wu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_l(Instruction):
     # Instruction flags
@@ -16714,6 +22048,8 @@ class Fcvt_d_l(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_l', machInst)
@@ -16739,6 +22075,17 @@ class Fcvt_d_l(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float64_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_d_lu(Instruction):
     # Instruction flags
@@ -16752,6 +22099,8 @@ class Fcvt_d_lu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_lu', machInst)
@@ -16777,6 +22126,17 @@ class Fcvt_d_lu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_w(Instruction):
     # Instruction flags
@@ -16790,6 +22150,8 @@ class Fcvt_h_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_w', machInst)
@@ -16815,6 +22177,17 @@ class Fcvt_h_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = signed_word(operands.src_val_0)
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float16_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_wu(Instruction):
     # Instruction flags
@@ -16828,6 +22201,8 @@ class Fcvt_h_wu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_wu', machInst)
@@ -16853,6 +22228,17 @@ class Fcvt_h_wu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_l(Instruction):
     # Instruction flags
@@ -16866,6 +22252,8 @@ class Fcvt_h_l(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_l', machInst)
@@ -16891,6 +22279,17 @@ class Fcvt_h_l(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float16_to_bits(float(Rs1))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fcvt_h_lu(Instruction):
     # Instruction flags
@@ -16904,6 +22303,8 @@ class Fcvt_h_lu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_lu', machInst)
@@ -16929,6 +22330,17 @@ class Fcvt_h_lu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fmv_x_w(Instruction):
     # Instruction flags
@@ -16942,6 +22354,8 @@ class Fmv_x_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_w', machInst)
@@ -16970,6 +22384,20 @@ class Fmv_x_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = Fs1_bits & 0xFFFFFFFF
+        if (result & 0x80000000) != 0:
+            result |= 0xFFFFFFFF00000000
+        Rd = result
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fclass_s(Instruction):
     # Instruction flags
@@ -16983,6 +22411,8 @@ class Fclass_s(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fclass_s', machInst)
@@ -17035,6 +22465,44 @@ class Fclass_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float32(Fs1_bits)
+        b = Fs1_bits & 0xFFFFFFFF
+        sign = (b >> 31) & 1
+        exp = (b >> 23) & 0xFF
+        frac = b & 0x7FFFFF
+        if exp == 0xFF and frac != 0:
+            if frac & 0x400000:
+                Rd = 1 << 9
+            else:
+                Rd = 1 << 8
+        elif sign == 1 and exp == 0xFF and frac == 0:
+            Rd = 1 << 0
+        elif sign == 1 and exp == 0 and frac == 0:
+            Rd = 1 << 3
+        elif sign == 1 and exp == 0 and frac != 0:
+            Rd = 1 << 2
+        elif sign == 1 and exp != 0 and exp != 0xFF:
+            Rd = 1 << 1
+        elif sign == 0 and exp == 0 and frac == 0:
+            Rd = 1 << 4
+        elif sign == 0 and exp == 0 and frac != 0:
+            Rd = 1 << 5
+        elif sign == 0 and exp != 0 and exp != 0xFF:
+            Rd = 1 << 6
+        elif sign == 0 and exp == 0xFF and frac == 0:
+            Rd = 1 << 7
+        else:
+            Rd = 0
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fmv_x_d(Instruction):
     # Instruction flags
@@ -17048,6 +22516,8 @@ class Fmv_x_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_d', machInst)
@@ -17073,6 +22543,17 @@ class Fmv_x_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = Fs1_bits
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fmvh_x_d(Instruction):
     # Instruction flags
@@ -17086,6 +22567,8 @@ class Fmvh_x_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmvh_x_d', machInst)
@@ -17111,6 +22594,17 @@ class Fmvh_x_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = sext(Fs1_bits >> 32, 32)
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fclass_d(Instruction):
     # Instruction flags
@@ -17124,6 +22618,8 @@ class Fclass_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fclass_d', machInst)
@@ -17176,6 +22672,44 @@ class Fclass_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float64(Fs1_bits)
+        b = Fs1_bits & 0xFFFFFFFFFFFFFFFF
+        sign = (b >> 63) & 1
+        exp = (b >> 52) & 0x7FF
+        frac = b & 0xFFFFFFFFFFFFF
+        if exp == 0x7FF and frac != 0:
+            if frac & 0x8000000000000:
+                Rd = 1 << 9
+            else:
+                Rd = 1 << 8
+        elif sign == 1 and exp == 0x7FF and frac == 0:
+            Rd = 1 << 0
+        elif sign == 1 and exp == 0 and frac == 0:
+            Rd = 1 << 3
+        elif sign == 1 and exp == 0 and frac != 0:
+            Rd = 1 << 2
+        elif sign == 1 and exp != 0 and exp != 0x7FF:
+            Rd = 1 << 1
+        elif sign == 0 and exp == 0 and frac == 0:
+            Rd = 1 << 4
+        elif sign == 0 and exp == 0 and frac != 0:
+            Rd = 1 << 5
+        elif sign == 0 and exp != 0 and exp != 0x7FF:
+            Rd = 1 << 6
+        elif sign == 0 and exp == 0x7FF and frac == 0:
+            Rd = 1 << 7
+        else:
+            Rd = 0
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fmv_x_h(Instruction):
     # Instruction flags
@@ -17189,6 +22723,8 @@ class Fmv_x_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_h', machInst)
@@ -17217,6 +22753,20 @@ class Fmv_x_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        result = Fs1_bits & 0xFFFF
+        if result & 0x8000:
+            result |= 0xFFFFFFFFFFFF0000
+        Rd = result
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fclass_h(Instruction):
     # Instruction flags
@@ -17230,6 +22780,8 @@ class Fclass_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fclass_h', machInst)
@@ -17282,6 +22834,44 @@ class Fclass_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        fs1 = bits_to_float16(Fs1_bits)
+        b = Fs1_bits & 0xFFFF
+        sign = (b >> 15) & 1
+        exp = (b >> 10) & 0x1F
+        frac = b & 0x3FF
+        if exp == 0x1F and frac != 0:
+            if frac & 0x200:
+                Rd = 1 << 9
+            else:
+                Rd = 1 << 8
+        elif sign == 1 and exp == 0x1F and frac == 0:
+            Rd = 1 << 0
+        elif sign == 1 and exp == 0 and frac == 0:
+            Rd = 1 << 3
+        elif sign == 1 and exp == 0 and frac != 0:
+            Rd = 1 << 2
+        elif sign == 1 and exp != 0 and exp != 0x1F:
+            Rd = 1 << 1
+        elif sign == 0 and exp == 0 and frac == 0:
+            Rd = 1 << 4
+        elif sign == 0 and exp == 0 and frac != 0:
+            Rd = 1 << 5
+        elif sign == 0 and exp != 0 and exp != 0x1F:
+            Rd = 1 << 6
+        elif sign == 0 and exp == 0x1F and frac == 0:
+            Rd = 1 << 7
+        else:
+            Rd = 0
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Rd)
+
 
 class Fmv_w_x(Instruction):
     # Instruction flags
@@ -17295,6 +22885,8 @@ class Fmv_w_x(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_w_x', machInst)
@@ -17320,6 +22912,17 @@ class Fmv_w_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = Rs1 & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fli_s(Instruction):
     # Instruction flags
@@ -17332,6 +22935,8 @@ class Fli_s(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fli_s', machInst)
@@ -17389,6 +22994,50 @@ class Fli_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        imm = [
+            0xbf800000,
+            0x00800000,
+            0x37800000,
+            0x38000000,
+            0x3b800000,
+            0x3c000000,
+            0x3d800000,
+            0x3e000000,
+            0x3e800000,
+            0x3ea00000,
+            0x3ec00000,
+            0x3ee00000,
+            0x3f000000,
+            0x3f200000,
+            0x3f400000,
+            0x3f600000,
+            0x3f800000,
+            0x3fa00000,
+            0x3fc00000,
+            0x3fe00000,
+            0x40000000,
+            0x40200000,
+            0x40400000,
+            0x40800000,
+            0x41000000,
+            0x41800000,
+            0x43000000,
+            0x43800000,
+            0x47000000,
+            0x47800000,
+            0x7f800000,
+            0x7FC00000
+        ]
+        Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fmv_d_x(Instruction):
     # Instruction flags
@@ -17402,6 +23051,8 @@ class Fmv_d_x(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_d_x', machInst)
@@ -17427,6 +23078,17 @@ class Fmv_d_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = Rs1 & 0xFFFFFFFFFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fli_d(Instruction):
     # Instruction flags
@@ -17439,6 +23101,8 @@ class Fli_d(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fli_d', machInst)
@@ -17496,6 +23160,50 @@ class Fli_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        imm = [
+            0xbff0000000000000,
+            0x0010000000000000,
+            0x3ef0000000000000,
+            0x3f00000000000000,
+            0x3f70000000000000,
+            0x3f80000000000000,
+            0x3fb0000000000000,
+            0x3fc0000000000000,
+            0x3fd0000000000000,
+            0x3fd4000000000000,
+            0x3fd8000000000000,
+            0x3fdc000000000000,
+            0x3fe0000000000000,
+            0x3fe4000000000000,
+            0x3fe8000000000000,
+            0x3fec000000000000,
+            0x3ff0000000000000,
+            0x3ff4000000000000,
+            0x3ff8000000000000,
+            0x3ffc000000000000,
+            0x4000000000000000,
+            0x4004000000000000,
+            0x4008000000000000,
+            0x4010000000000000,
+            0x4020000000000000,
+            0x4030000000000000,
+            0x4060000000000000,
+            0x4070000000000000,
+            0x40e0000000000000,
+            0x40f0000000000000,
+            0x7ff0000000000000,
+            0x7FF8000000000000
+        ]
+        Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFFFFFFFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fmv_h_x(Instruction):
     # Instruction flags
@@ -17509,6 +23217,8 @@ class Fmv_h_x(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fmv_h_x', machInst)
@@ -17534,6 +23244,17 @@ class Fmv_h_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Fd_bits = Rs1 & 0xFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
+
 
 class Fli_h(Instruction):
     # Instruction flags
@@ -17546,6 +23267,8 @@ class Fli_h(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['FD']
+    # Instruction category
+    category = 'FPU_RI'
 
     def __init__(self, machInst):
         super().__init__('fli_h', machInst)
@@ -17602,6 +23325,50 @@ class Fli_h(Instruction):
         xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        imm = [
+            0xbc00,
+            0x0400,
+            0x0100,
+            0x0200,
+            0x1c00,
+            0x2000,
+            0x2c00,
+            0x3000,
+            0x3400,
+            0x3500,
+            0x3600,
+            0x3700,
+            0x3800,
+            0x3900,
+            0x3a00,
+            0x3b00,
+            0x3c00,
+            0x3d00,
+            0x3e00,
+            0x3f00,
+            0x4000,
+            0x4100,
+            0x4200,
+            0x4400,
+            0x4800,
+            0x4c00,
+            0x5800,
+            0x5c00,
+            0x7800,
+            0x7c00,
+            0x7c00,
+            0x7E00
+        ]
+        Fd_bits = imm[RS1(self.machInst)] & 0xFFFF
+
+        # Construct and return result dataclass
+        return FpuRIResult(result_0=Fd_bits)
 
 
 class Vadd_vv(Instruction):
@@ -29403,6 +35170,8 @@ class Beq(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('beq', machInst)
@@ -29430,6 +35199,24 @@ class Beq(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rs1) == rvSext(Rs2):
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29449,6 +35236,8 @@ class Bne(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('bne', machInst)
@@ -29476,6 +35265,24 @@ class Bne(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rs1) != rvSext(Rs2):
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29495,6 +35302,8 @@ class Blt(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('blt', machInst)
@@ -29522,6 +35331,24 @@ class Blt(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rs1) < rvSext(Rs2):
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29541,6 +35368,8 @@ class Bge(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('bge', machInst)
@@ -29568,6 +35397,24 @@ class Bge(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if rvSext(Rs1) >= rvSext(Rs2):
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29587,6 +35434,8 @@ class Bltu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('bltu', machInst)
@@ -29614,6 +35463,24 @@ class Bltu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF:
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29633,6 +35500,8 @@ class Bgeu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'BRANCH'
 
     def __init__(self, machInst):
         super().__init__('bgeu', machInst)
@@ -29660,6 +35529,24 @@ class Bgeu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        if (Rs1 & 0xFFFFFFFFFFFFFFFF) >= (Rs2 & 0xFFFFFFFFFFFFFFFF):
+            NPC = rvSext(PC + imm)
+        else:
+            NPC = rvSext(NPC)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return BranchResult(new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29679,6 +35566,8 @@ class Jalr(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'JUMP_JALR'
 
     def __init__(self, machInst):
         super().__init__('jalr', machInst)
@@ -29703,9 +35592,21 @@ class Jalr(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(NPC)
+        NPC = rvSext((imm + Rs1) & ~0x1)
+
+        # Construct and return result dataclass
+        return JumpJalrResult(result_0=Rd, new_npc=NPC)
+
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
-        # For jal-like instructions, target = pc + imm.
-        # For jalr-like, downstream can provide rs1_val.
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
@@ -29725,6 +35626,8 @@ class Jal(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'JUMP_JAL'
 
     def __init__(self, machInst):
         super().__init__('jal', machInst)
@@ -29752,6 +35655,20 @@ class Jal(Instruction):
 
         return None
 
+    def compute(self, operands):
+        imm = self.imm
+        # Read from operand dataclass
+        PC = operands.pc_val
+        NPC = operands.npc_val
+
+        # Execute (using phased_code with xc refs replaced)
+
+        Rd = rvSext(NPC)
+        NPC = rvSext(PC + imm)
+
+        # Construct and return result dataclass (new_npc for branches)
+        return JumpJalResult(result_0=Rd, new_npc=NPC)
+
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
@@ -29770,6 +35687,8 @@ class Ecall(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('ecall', machInst)
@@ -29788,6 +35707,18 @@ class Ecall(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Environment call - simplified for Python
+        new_pc, cause = xc.do_ecall()
+        NPC = new_pc
+
+        # Construct and return result dataclass
+        return SystemPrivResult(new_npc=NPC)
+
 
 class Ebreak(Instruction):
     # Instruction flags
@@ -29802,6 +35733,8 @@ class Ebreak(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('ebreak', machInst)
@@ -29820,6 +35753,18 @@ class Ebreak(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Breakpoint - simplified for Python
+        new_pc, cause = xc.do_ebreak()
+        NPC = new_pc
+
+        # Construct and return result dataclass
+        return SystemPrivResult(new_npc=NPC)
+
 
 class Sret(Instruction):
     # Instruction flags
@@ -29835,6 +35780,8 @@ class Sret(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('sret', machInst)
@@ -29852,6 +35799,17 @@ class Sret(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Return from supervisor trap
+        NPC = xc.do_sret()
+
+        # Construct and return result dataclass
+        return SystemPrivResult(new_npc=NPC)
+
 
 class Wfi(Instruction):
     # Instruction flags
@@ -29867,6 +35825,8 @@ class Wfi(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('wfi', machInst)
@@ -29883,6 +35843,17 @@ class Wfi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Wait for interrupt - simplified as no-op for Python
+        xc.do_wfi()
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Sfence_vma(Instruction):
     # Instruction flags
@@ -29896,6 +35867,8 @@ class Sfence_vma(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('sfence_vma', machInst)
@@ -29912,6 +35885,17 @@ class Sfence_vma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # SFENCE.VMA - memory fence for VM(self.machInst) (simplified)
+        xc.do_fence(0xF, 0xF, 0)
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Sinval_vvma(Instruction):
     # Instruction flags
@@ -29925,6 +35909,8 @@ class Sinval_vvma(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('sinval_vvma', machInst)
@@ -29941,6 +35927,17 @@ class Sinval_vvma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # SINVAL.VVMA - simplified
+        pass
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Sfence_w_inval(Instruction):
     # Instruction flags
@@ -29954,6 +35951,8 @@ class Sfence_w_inval(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('sfence_w_inval', machInst)
@@ -29970,6 +35969,17 @@ class Sfence_w_inval(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # SFENCE.W.INVAL - simplified
+        pass
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Sfence_inval_ir(Instruction):
     # Instruction flags
@@ -29983,6 +35993,8 @@ class Sfence_inval_ir(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('sfence_inval_ir', machInst)
@@ -29999,6 +36011,17 @@ class Sfence_inval_ir(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # SFENCE.INVAL.IR - simplified
+        pass
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Hfence_vvma(Instruction):
     # Instruction flags
@@ -30012,6 +36035,8 @@ class Hfence_vvma(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('hfence_vvma', machInst)
@@ -30028,6 +36053,17 @@ class Hfence_vvma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # HFENCE.VVMA - hypervisor fence (simplified)
+        xc.do_fence(0xF, 0xF, 0)
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Hinval_vvma(Instruction):
     # Instruction flags
@@ -30041,6 +36077,8 @@ class Hinval_vvma(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('hinval_vvma', machInst)
@@ -30057,6 +36095,17 @@ class Hinval_vvma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # HINVAL.VVMA - simplified
+        pass
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Mret(Instruction):
     # Instruction flags
@@ -30072,6 +36121,8 @@ class Mret(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('mret', machInst)
@@ -30089,6 +36140,17 @@ class Mret(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # Return from machine trap
+        NPC = xc.do_mret()
+
+        # Construct and return result dataclass
+        return SystemPrivResult(new_npc=NPC)
+
 
 class Mnret(Instruction):
     # Instruction flags
@@ -30104,6 +36166,8 @@ class Mnret(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('mnret', machInst)
@@ -30141,6 +36205,37 @@ class Mnret(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # MNRET - Return from Machine Non-Maskable Interrupt
+        # Simplified for Python backend (smrnmi extension assumed enabled)
+        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
+            raise IllegalInstFault(
+                        "mnret at lower privilege", self.machInst)
+        else:
+            nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
+            status = xc.readMiscReg(MISCREG_STATUS)
+            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
+            mnpp = nstatus & 0x3
+            mnpv = (nstatus >> 2) & 0x1
+            # Update PRV to mnpp
+            xc.setMiscReg(MISCREG_PRV, mnpp)
+            if mnpp != RiscvISA.PRV_M:
+                # Clear MPRV in STATUS if returning to lower privilege
+                status = status & ~(1 << 17)
+            # Set NMIE=1, MNPP=PRV_U (0)
+            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
+            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
+            xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
+            xc.setMiscReg(MISCREG_STATUS, status)
+            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
+
+        # Construct and return result dataclass
+        return SystemPrivResult(new_npc=NPC)
+
 
 class Hfence_gvma(Instruction):
     # Instruction flags
@@ -30155,6 +36250,8 @@ class Hfence_gvma(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('hfence_gvma', machInst)
@@ -30192,6 +36289,38 @@ class Hfence_gvma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        # Execute (using phased_code with xc refs replaced)
+
+        # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
+        # Simplified for Python backend (no MMU demapPage)
+        pm = xc.readMiscReg(MISCREG_PRV)
+        status = xc.readMiscReg(MISCREG_STATUS)
+        misa = xc.readMiscReg(MISCREG_ISA)
+
+        # Check RVH bit (bit 7) in MISA
+        if not (misa & (1 << 7)):
+            raise IllegalInstFault(
+                            "hfence needs RVH",
+                            self.machInst)
+        # Check TVM bit (bit 20) in STATUS
+        tvm = (status >> 20) & 0x1
+        if pm < PRV_S or (pm == PRV_S and tvm == 1):
+            raise IllegalInstFault(
+                        "hfence in U or TVM on",
+                        self.machInst)
+        # MMU demapPage not available in Python backend
+        # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
+        pass  # Fence operation is implicit
+
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Hinval_gvma(Instruction):
     # Instruction flags
@@ -30205,6 +36334,8 @@ class Hinval_gvma(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'SYSTEM_PRIV'
 
     def __init__(self, machInst):
         super().__init__('hinval_gvma', machInst)
@@ -30220,6 +36351,16 @@ class Hinval_gvma(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        warn("hinval_gvma unimplemented")
+
+        # Construct and return result dataclass
+        return SystemPrivResult()
+
 
 class Csrrw(Instruction):
     # Instruction flags
@@ -30234,6 +36375,8 @@ class Csrrw(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrw', machInst)
@@ -30257,6 +36400,23 @@ class Csrrw(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        # Read CSR with validation (checks privilege, existence, etc.)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = Rs1 & 0xFFFFFFFFFFFFFFFF
+        # Write CSR with validation
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Csrrs(Instruction):
     # Instruction flags
@@ -30271,6 +36431,8 @@ class Csrrs(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrs', machInst)
@@ -30292,6 +36454,21 @@ class Csrrs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Csrrc(Instruction):
     # Instruction flags
@@ -30306,6 +36483,8 @@ class Csrrc(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrc', machInst)
@@ -30327,6 +36506,21 @@ class Csrrc(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+        Rs1 = operands.src_val_0
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Csrrwi(Instruction):
     # Instruction flags
@@ -30341,6 +36535,8 @@ class Csrrwi(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrwi', machInst)
@@ -30361,6 +36557,20 @@ class Csrrwi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = CSRIMMrvSext(self.machInst)
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Csrrsi(Instruction):
     # Instruction flags
@@ -30375,6 +36585,8 @@ class Csrrsi(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrsi', machInst)
@@ -30395,6 +36607,20 @@ class Csrrsi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = data | rvSext(CSRIMM(self.machInst))
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Csrrci(Instruction):
     # Instruction flags
@@ -30409,6 +36635,8 @@ class Csrrci(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'CSR'
 
     def __init__(self, machInst):
         super().__init__('csrrci', machInst)
@@ -30429,6 +36657,20 @@ class Csrrci(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+
+        csr_num = bits(self.machInst, 31, 20)
+        data = xc.read_csr(csr_num)
+        Rd = rvSext(data)
+        data = data & ~rvSext(CSRIMM(self.machInst))
+        xc.write_csr(csr_num, data)
+
+        # Construct and return result dataclass
+        return CsrResult(result_0=Rd)
+
 
 class Hlv_b(Instruction):
     # Instruction flags
@@ -30442,6 +36684,10 @@ class Hlv_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_b', machInst)
@@ -30460,6 +36706,16 @@ class Hlv_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hlv_bu(Instruction):
     # Instruction flags
@@ -30473,6 +36729,10 @@ class Hlv_bu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_bu', machInst)
@@ -30491,6 +36751,16 @@ class Hlv_bu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hsv_b(Instruction):
     # Instruction flags
@@ -30505,6 +36775,10 @@ class Hsv_b(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hsv_b', machInst)
@@ -30524,6 +36798,18 @@ class Hsv_b(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Hlv_h(Instruction):
     # Instruction flags
@@ -30537,6 +36823,10 @@ class Hlv_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_h', machInst)
@@ -30555,6 +36845,16 @@ class Hlv_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hlv_hu(Instruction):
     # Instruction flags
@@ -30568,6 +36868,10 @@ class Hlv_hu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_hu', machInst)
@@ -30586,6 +36890,16 @@ class Hlv_hu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hlvx_hu(Instruction):
     # Instruction flags
@@ -30599,6 +36913,10 @@ class Hlvx_hu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlvx_hu', machInst)
@@ -30617,6 +36935,16 @@ class Hlvx_hu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hsv_h(Instruction):
     # Instruction flags
@@ -30631,6 +36959,10 @@ class Hsv_h(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hsv_h', machInst)
@@ -30650,6 +36982,18 @@ class Hsv_h(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Hlv_w(Instruction):
     # Instruction flags
@@ -30663,6 +37007,10 @@ class Hlv_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_w', machInst)
@@ -30681,6 +37029,16 @@ class Hlv_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hlv_wu(Instruction):
     # Instruction flags
@@ -30694,6 +37052,10 @@ class Hlv_wu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_wu', machInst)
@@ -30712,6 +37074,16 @@ class Hlv_wu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hlvx_wu(Instruction):
     # Instruction flags
@@ -30725,6 +37097,10 @@ class Hlvx_wu(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlvx_wu', machInst)
@@ -30743,6 +37119,16 @@ class Hlvx_wu(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hsv_w(Instruction):
     # Instruction flags
@@ -30757,6 +37143,10 @@ class Hsv_w(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hsv_w', machInst)
@@ -30776,6 +37166,18 @@ class Hsv_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class Hlv_d(Instruction):
     # Instruction flags
@@ -30789,6 +37191,10 @@ class Hlv_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1']
     destRegSpecs = ['RD']
+    # Instruction category
+    category = 'LSU_INT_LOAD'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hlv_d', machInst)
@@ -30807,6 +37213,16 @@ class Hlv_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute effective address only
+        Rs1 = operands.src_val_0
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        result = LsuEaResult(eff_addr=EA)
+        return result
+
 
 class Hsv_d(Instruction):
     # Instruction flags
@@ -30821,6 +37237,10 @@ class Hsv_d(Instruction):
     # Register index specifications
     srcRegSpecs = ['RS1', 'RS2']
     destRegSpecs = []
+    # Instruction category
+    category = 'LSU_INT_STORE'
+    # Memory access size (bytes)
+    mem_size = 8
 
     def __init__(self, machInst):
         super().__init__('hsv_d', machInst)
@@ -30840,6 +37260,18 @@ class Hsv_d(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Phase B: compute EA + capture store data (no mem_write)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
+
+        EA = 0
+        offset = 0
+        EA = rvSext(Rs1 + offset)
+        store_data = Rs2
+        result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
+        return result
+
 
 class M5Op(Instruction):
     # Instruction flags
@@ -30852,6 +37284,8 @@ class M5Op(Instruction):
     # Register index specifications
     srcRegSpecs = []
     destRegSpecs = []
+    # Instruction category
+    category = 'PSEUDO_OP'
 
     def __init__(self, machInst):
         super().__init__('M5Op', machInst)
@@ -30864,3 +37298,12 @@ class M5Op(Instruction):
         # Write destination operands
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass
+
+        # Execute (using phased_code with xc refs replaced)
+        # M5Op - gem5 pseudo-instruction (no-op in Python backend)
+        # Construct and return result dataclass
+        return IntAluRRResult()
+

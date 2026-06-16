@@ -682,7 +682,14 @@ class DecodeCL(Component):
             """Populate (D) fields of DynInstFetchDecode from machInst.
 
             Spec reference: Decode Block Spec Section 3.2, Section 6.
-            Uses pyisa decoder for per-field decode.
+            Uses pyisa per-field decode functions for opClass, register counts,
+            and destination register indices. The full decoder is used only for
+            branch flags and branch target computation (no per-field functions
+            exist yet for IsBranch, IsCall, etc.).
+            
+            In hardware, each per-field decoder shares the decode tree and
+            extracts only the specific bits needed, reducing area vs. a full
+            instruction object instantiation.
             fd_inst_static_opcode carries the raw machine instruction
             encoding from Fetch; Decode preserves it and stores the
             opClass separately in fd_inst_op_class.
@@ -691,30 +698,29 @@ class DecodeCL(Component):
                 # No valid encoding — leave (D) fields at defaults
                 return None
 
-            # Full decode via pyisa for instruction flags and branch target
-            decoded = s._decoder.decode_inst(machInst)
-
-            # --- opClass (Spec Section 1.3 dr_inst_op_class) ---
-            op_class_str = decoded.opClass
+            # Per-field: opClass (Spec Section 1.3 dr_inst_op_class)
+            op_class_str = decode_opClass(machInst)
             op_class_int = _OPCLASS_MAP.get(op_class_str, 0)
 
             # --- static_opcode: store decoded opcode integer ---
             inst.fd_inst_static_opcode = machInst
             inst.fd_inst_op_class = op_class_int
 
-            # --- Register counts (Spec Section 1.3) ---
-            inst.fd_inst_num_srcs = decoded.numSrcRegs
-            inst.fd_inst_num_dests = decoded.numDestRegs
+            # Per-field: register counts (Spec Section 1.3)
+            inst.fd_inst_num_srcs = decode_numSrcRegs(machInst)
+            inst.fd_inst_num_dests = decode_numDestRegs(machInst)
 
-            # --- Destination register indices (Spec Section 1.3) ---
+            # Per-field: destination register indices (Spec Section 1.3)
+            dest_idx_list = decode_destRegIdx(machInst)
             dest_regs = []
-            for j in range(decoded.numDestRegs):
+            # Derive register class from opClass string (no full decoder needed)
+            is_float = op_class_str.startswith("Float")
+            is_vector = op_class_str.startswith("Vector")
+            for reg_idx in dest_idx_list:
                 try:
-                    reg_idx = decoded.get_dest_reg_idx(j)
-                    # Determine register class from instruction type
-                    if decoded.IsFloating:
+                    if is_float:
                         reg_class = 1  # REG_CLASS_FLOAT
-                    elif decoded.IsVector:
+                    elif is_vector:
                         reg_class = 2  # REG_CLASS_VEC
                     else:
                         reg_class = 0  # REG_CLASS_INT
@@ -726,35 +732,38 @@ class DecodeCL(Component):
                 dest_regs.append(RegId())
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
-            # --- isNop (Spec Section 1.3) ---
+            # Per-field: isNop (Spec Section 1.3)
             inst.fd_inst_is_nop = op_class_str == "No_OpClass"
 
-            # --- canIssue (Spec Section 1.3) ---
-            inst.fd_inst_can_issue = (decoded.numSrcRegs == 0)
+            # Per-field: canIssue (Spec Section 1.3)
+            inst.fd_inst_can_issue = (inst.fd_inst_num_srcs == 0)
 
-            # --- Branch flags (Spec Section 1.3) ---
-            inst.fd_inst_is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
-            inst.fd_inst_is_call = decoded.IsCall
-            inst.fd_inst_is_return = decoded.IsReturn
-            inst.fd_inst_is_uncond = decoded.IsUncondControl
+            # Full decoder: branch flags only (Spec Section 1.3)
+            # IsBranch, IsCall, etc. are not yet available as per-field functions.
+            decoded = s._decoder.decode_inst(machInst)
+            if decoded is not None:
+                inst.fd_inst_is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
+                inst.fd_inst_is_call = decoded.IsCall
+                inst.fd_inst_is_return = decoded.IsReturn
+                inst.fd_inst_is_uncond = decoded.IsUncondControl
 
-            # --- Branch type (Spec Section 1.3, matches BACCL BranchType) ---
-            if decoded.IsReturn:
-                inst.fd_inst_branch_type = BranchType.Return
-            elif decoded.IsCall and decoded.IsDirectControl:
-                inst.fd_inst_branch_type = BranchType.CallDirect
-            elif decoded.IsCall and decoded.IsIndirectControl:
-                inst.fd_inst_branch_type = BranchType.CallIndirect
-            elif decoded.IsCondControl and decoded.IsDirectControl:
-                inst.fd_inst_branch_type = BranchType.DirectCond
-            elif decoded.IsUncondControl and decoded.IsDirectControl:
-                inst.fd_inst_branch_type = BranchType.DirectUncond
-            elif decoded.IsCondControl and decoded.IsIndirectControl:
-                inst.fd_inst_branch_type = BranchType.IndirectCond
-            elif decoded.IsUncondControl and decoded.IsIndirectControl:
-                inst.fd_inst_branch_type = BranchType.IndirectUncond
-            else:
-                inst.fd_inst_branch_type = BranchType.NoBranch
+                # Branch type (Spec Section 1.3, matches BACCL BranchType)
+                if decoded.IsReturn:
+                    inst.fd_inst_branch_type = BranchType.Return
+                elif decoded.IsCall and decoded.IsDirectControl:
+                    inst.fd_inst_branch_type = BranchType.CallDirect
+                elif decoded.IsCall and decoded.IsIndirectControl:
+                    inst.fd_inst_branch_type = BranchType.CallIndirect
+                elif decoded.IsCondControl and decoded.IsDirectControl:
+                    inst.fd_inst_branch_type = BranchType.DirectCond
+                elif decoded.IsUncondControl and decoded.IsDirectControl:
+                    inst.fd_inst_branch_type = BranchType.DirectUncond
+                elif decoded.IsCondControl and decoded.IsIndirectControl:
+                    inst.fd_inst_branch_type = BranchType.IndirectCond
+                elif decoded.IsUncondControl and decoded.IsIndirectControl:
+                    inst.fd_inst_branch_type = BranchType.IndirectUncond
+                else:
+                    inst.fd_inst_branch_type = BranchType.NoBranch
 
             return decoded
 

@@ -30,7 +30,12 @@ _pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "..", "util", "pyisa"
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
-from riscv.decoder import Decoder as RiscvDecoder
+from riscv.decoder import (
+    Decoder as RiscvDecoder,
+    decode_opClass,
+    decode_numSrcRegs,
+    decode_numDestRegs,
+)
 
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
@@ -1078,29 +1083,26 @@ class PerThreadFetchCL(Component):
 
         if machInst is not None and machInst != 0:
             try:
+                # Per-field decoders: opClass (Spec Section 2.5), register counts
+                # These share the decode tree but avoid creating a full instruction object.
+                # In hardware, each per-field decoder extracts only the specific bits needed.
+                op_class_str = decode_opClass(machInst)
+                op_class = _OPCLASS_MAP.get(op_class_str, 0)
+                num_srcs = decode_numSrcRegs(machInst)
+                num_dests = decode_numDestRegs(machInst)
+                is_nop = (op_class_str == "No_OpClass")
+                can_issue = (num_srcs == 0)
+
+                # Full decoder: branch flags only (no per-field functions exist yet
+                # for IsBranch, IsCall, IsReturn, etc.)
                 decoded = s._decoder.decode_inst(machInst)
                 if decoded is not None:
-                    # opClass
-                    op_class_str = decoded.opClass
-                    op_class = _OPCLASS_MAP.get(op_class_str, 0)
-
-                    # register counts
-                    num_srcs = decoded.numSrcRegs
-                    num_dests = decoded.numDestRegs
-
-                    # isNop
-                    is_nop = (op_class_str == "No_OpClass")
-
-                    # canIssue
-                    can_issue = (decoded.numSrcRegs == 0)
-
-                    # Branch flags
                     is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
                     is_call = decoded.IsCall
                     is_return = decoded.IsReturn
                     is_uncond = decoded.IsUncondControl
 
-                    # Branch type
+                    # Branch type (Spec Section 2.5)
                     if decoded.IsReturn:
                         branch_type = BranchType.Return
                     elif decoded.IsCall and decoded.IsDirectControl:
