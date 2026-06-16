@@ -46,7 +46,6 @@ Notes:
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_invalidate[MaxThreads]` | MaxThreads | Invalidate FTQ for this thread. Sets FTQ to `Invalid` if non-empty. Asserted by Fetch's `bacResteer()` |
 | `pop_head_req_valid` | 1 | Request to pop the head entry |
 | `pop_head_req_tid` | ThreadIdWidth | Thread ID of the FTQ partition to pop from |
 
@@ -80,17 +79,6 @@ Queue status feedback to BAC for flow control (full/ready) and BPU checkpoint qu
 | `ftq_full[MaxThreads]` | MaxThreads | Per-thread queue full (`count[tid] >= FTQSize`) |
 | `ftq_ready[MaxThreads]` | MaxThreads | Per-thread FTQ is ready (`ftqStatus != Invalid`) |
 | `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the oldest entry with `bpu_history_valid == True`. `INVALID` if none exists |
-
-### 1.7 Concurrent Control Signal Arbitration
-
-Priority: `ftq_squash` > `ftq_invalidate`.
-
-```
-if (ftq_squash[tid]):
-    head[tid]=INVALID; tail[tid]=INVALID; count[tid]=0; ftqStatus[tid]=Valid
-elif (ftq_invalidate[tid] && count[tid] > 0):
-    ftqStatus[tid]=Invalid
-```
 
 ---
 
@@ -155,7 +143,7 @@ predict() → alloc() → bb_idx
 
 ### 2.3 Squash Recovery Flow
 
-Three distinct recovery paths, all ending with BAC calling `ftq.squash()`.
+Two distinct recovery paths, all ending with BAC calling `ftq.squash()`.
 
 **Path 1: BAC-initiated squash** (Commit/Decode mispredict, Drain)
 
@@ -170,14 +158,12 @@ Commit/Decode ──▶ BAC ──▶ squashBpuHistories(tid) ──▶ ftq.squa
                          (O(1) common case)         BAC resumes next cycle
 ```
 
-**Path 2: Fetch-initiated invalidate→squash** (popHead failure, PC out-of-range)
+**Path 2: popHead failure recovery** (bpu_history_valid still set)
 
 ```
-Fetch ──▶ popHead() fails ──▶ bacResteer() ──▶ ftq.invalidate(tid)
-                                    │               │
-                                    │               │ ftqStatus = Invalid
-                                    │               │ entries remain
-                                    ▼               ▼
+Fetch ──▶ popHead() fails ──▶ ftqStatus = Invalid
+                                    │
+                                    ▼
                                BAC (next cycle) ──▶ squashBpuHistories(tid)
                                                        │
                                                        ▼
@@ -259,7 +245,7 @@ SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head rea
 | State Variable | Type | Description |
 |----------------|------|-------------|
 | `ftqStatus[tid]` | 1-bit enum | FTQ status: `Invalid=0`, `Valid=1`. (`Full` and `Locked` states from gem5 are dead code — omitted; use counter comparison for full, squash for mismatch recovery) |
-| `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `resetState()` (invalidated) |
+| `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `resetState()` (cleared) |
 | `ftq_head_valid[tid]` | 1 bit | Whether `ftq_head_reg` contains valid data. Deasserted during 1-cycle SRAM read bubble after `popHead()`, and when FTQ is Invalid or empty |
 
 ### 3.4 FTQ Status State Machine (Summary)
@@ -269,7 +255,7 @@ Full transition table and actions: see [Section 5](#5-control-fsm--states-transi
 ```
     ┌───────────┐                     ┌──────────────┐
     │  Invalid  │◀── popHead fail ────│    Valid     │
-    │ (cannot   │    or invalidate    │  (normal     │
+    │ (cannot   │                     │  (normal     │
     │  consume) │                     │  operation)  │
     └─────┬─────┘                     └──────────────┘
           │
@@ -414,7 +400,7 @@ squash(tid):
     // Background FSM: walk from old head, clear valid[] bits
 ```
 
-**Timing:** 1 cycle (pointer reset). Background FSM frees entries over multiple cycles. Highest priority control signal — overrides invalidate.
+**Timing:** 1 cycle (pointer reset). Background FSM frees entries over multiple cycles. Highest priority control signal.
 
 **Recovery latency (BAC-initiated squash):**
 
@@ -424,38 +410,7 @@ squash(tid):
 | N+1 | BAC transitions to Running | Valid (empty) |
 | N+2 | First new FTQ enqueued via `bac_to_ftq` | Valid (1 entry) |
 
-### 4.5 Invalidate
-
-**Description:** Mark FTQ as `Invalid` without clearing entries. Called by Fetch to immediately block consumption.
-
-**Trigger:** `ftq_invalidate[tid] == 1` from Fetch's `bacResteer()`.
-
-**Pre-condition:** None (idempotent — no-op if FTQ already Invalid or empty).
-
-**Input data:** `tid` (from signal index).
-
-**Output data:** `ftqStatus[tid] = Invalid` (if non-empty), `ftq_head_valid[tid] = 0`.
-
-**Pseudo code:**
-```
-invalidate(tid):
-    if count[tid] > 0:
-        ftqStatus[tid] = Invalid
-    // No-op if queue is empty
-```
-
-**Timing:** Immediate (same cycle). BAC must later call `squash()` to clear entries and restore `Valid`.
-
-**Recovery latency (Fetch-initiated invalidate→squash):**
-
-| Cycle | Event | FTQ State |
-|-------|-------|-----------|
-| N | Fetch: popHead failure → `ftq_invalidate` | Invalid |
-| N+1 | BAC: `squashBpuHistories()` + `ftq_squash` | Valid (empty) |
-| N+2 | BAC transitions to Running | Valid (empty) |
-| N+3 | First new FTQ enqueued | Valid (1 entry) |
-
-### 4.6 Clear Head History
+### 4.5 Clear Head History
 
 **Description:** Clear `bb_idx` and `bpu_history_valid` on the head entry. Called by Fetch before `popHead()` on a correctly-predicted fetch target.
 
@@ -548,31 +503,27 @@ The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 2 states with well-
 |---|:---:|---|:---:|---|---|
 | T1 | Valid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
 | T2 | Invalid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
-| T3 | Valid | `ftq_invalidate[tid]` && count>0 | Invalid | ftq_head_valid=0 | Fetch |
-| T4 | Valid | `ftq_invalidate[tid]` && count==0 | Valid | (no-op) | Fetch |
-| T5 | Invalid | `ftq_invalidate[tid]` | Invalid | (no-op, idempotent) | Fetch |
-| T6 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
-| T7 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
-| T8 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
-| T9 | Valid | `resetState()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
-| T10 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
-| T11 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
+| T3 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
+| T4 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
+| T5 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
+| T6 | Valid | `resetState()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
+| T7 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
+| T8 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
 
 ### 5.3 Transition Priority (Same-Cycle Arbitration)
 
 When multiple control signals arrive in the same cycle:
 
 ```
-Priority: ftq_squash > ftq_invalidate > popHead > insert
+Priority: reset_state > ftq_squash > popHead > insert
 ```
 
 | Concurrent Signals | Winner | Result |
 |---|---|---|
-| ftq_squash + ftq_invalidate | ftq_squash | → Valid (empty) |
 | ftq_squash + popHead | ftq_squash | → Valid (empty), popHead ignored |
 | ftq_squash + insert | ftq_squash | → Valid (empty), insert ignored |
-| ftq_invalidate + insert | ftq_invalidate | → Invalid; insert blocked (BAC gates on ftq_ready) |
 | popHead + insert | Both | popHead removes head; insert adds at tail (independent) |
+| reset_state + any | reset_state | → Valid (empty), all other signals ignored |
 
 ### 5.4 State-Dependent Behavior Summary
 
@@ -652,17 +603,16 @@ BAC creates FetchTarget(start_pc, bb_idx)
 
 ## 8. Head Register Update Truth Table
 
-Priority: squash > popHead failure > popHead success > insert > invalidate.
+Priority: squash > popHead failure > popHead success > insert.
 
-| squash | popHead success | popHead fail | insert | invalidate | count_next | ftq_head_valid_next | ftq_head_reg_next |
-|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| 1 | X | X | X | X | 0 | 0 | don't-care |
-| 0 | 1 | 0 | 0 | 0 | count-1 | count>0 ? pending SRAM read : 0 | count>0 ? SRAM read pending : don't-care |
-| 0 | 1 | 0 | 1 | 0 | count | count>0 ? pending or forward : 0 | count>0 ? pending or forward : don't-care |
-| 0 | 0 | 1 | X | 0 | count/count-1 | 0 | don't-care |
-| 0 | 0 | 0 | 1 | 0 | count+1 | count==1 ? 1 (forward) : ftq_head_valid | count==1 ? bac_to_ftq data : ftq_head_reg |
-| 0 | 0 | 0 | 0 | 1 | count | count>0 ? 0 : ftq_head_valid | count>0 ? don't-care : ftq_head_reg |
-| 0 | 0 | 0 | 0 | 0 | count | ftq_head_valid | ftq_head_reg |
+| squash | popHead success | popHead fail | insert | count_next | ftq_head_valid_next | ftq_head_reg_next |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | X | X | X | 0 | 0 | don't-care |
+| 0 | 1 | 0 | 0 | count-1 | count>0 ? pending SRAM read : 0 | count>0 ? SRAM read pending : don't-care |
+| 0 | 1 | 0 | 1 | count | count>0 ? pending or forward : 0 | count>0 ? pending or forward : don't-care |
+| 0 | 0 | 1 | X | count | 0 | don't-care |
+| 0 | 0 | 0 | 1 | count+1 | count==1 ? 1 (forward) : ftq_head_valid | count==1 ? bac_to_ftq data : ftq_head_reg |
+| 0 | 0 | 0 | 0 | count | ftq_head_valid | ftq_head_reg |
 
 Key rules:
 - After successful `popHead()` with entries remaining: 1-cycle SRAM read bubble, then `ftq_head_valid` re-asserted.
@@ -674,8 +624,7 @@ Key rules:
 ## 9. Critical Paths
 
 1. **FTQ head read → Fetch I-cache access** — `start_pc` from `ftq_head_reg` must be available early for I-cache lookup. The registered head buffer avoids SRAM read latency on the critical path.
-2. **popHead failure → bacResteer → FTQ invalidate** — Must complete within one cycle (combinational path within Fetch).
-3. **ftq_full → BAC FTQFull transition** — Full signal must be available before BAC begins next prediction (combinational from counter).
+2. **ftq_full → BAC FTQFull transition** — Full signal must be available before BAC begins next prediction (combinational from counter).
 
 ---
 
