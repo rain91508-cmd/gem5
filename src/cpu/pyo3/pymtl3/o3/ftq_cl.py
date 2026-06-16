@@ -297,12 +297,14 @@ class FTQCL(Component):
 
         s.ftq_to_fetch = CallerIfcCL(Type=FtqToFetchReq)
 
+        s._pending_push_to_fetch = [False] * max_threads
+
         def _push_ftq_to_fetch(tid):
             """Push current head entry to Fetch via ftq_to_fetch CallerIfcCL.
-            
-            Called whenever _head_reg[tid] changes: after SRAM bubble resolution
-            (Phase 1), after insert into empty queue (Phase 4), and after squash
-            (head cleared).
+
+            Must be called from @update_once (not @update_ff) since it
+            uses CallerIfcCL, which dispatches to the callee's pending
+            buffer. The callee's @update_ff then commits the buffer.
             """
             head_ready = (
                 s._ftq_status[tid] != FTQCL.INVALID
@@ -315,10 +317,12 @@ class FTQCL(Component):
                 ftq_entry_count=s._sm.count[tid],
                 ftq_tid=tid,
             )
-            rdy = s.ftq_to_fetch.rdy() if s.ftq_to_fetch.rdy.method is not None else True
-            print(f"  [FTQ DEBUG] _push_ftq_to_fetch tid={tid}: valid={s._head_valid[tid]}, ready={head_ready}, rdy={rdy}, entry={s._head_reg[tid]}")
-            if rdy and s.ftq_to_fetch.method.method is not None:
-                s.ftq_to_fetch(req)
+            # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
+            # tests may not wire it)
+            if s.ftq_to_fetch.rdy.method is not None:
+                rdy = s.ftq_to_fetch.rdy()
+                if rdy:
+                    s.ftq_to_fetch(req)
 
         s._push_ftq_to_fetch = _push_ftq_to_fetch
 
@@ -540,8 +544,28 @@ class FTQCL(Component):
                     s._pending_clear_head_history[tid] = False
                 s._pending_insert = None
                 s._pending_pop_tid = None
+                for tid in range(s._max_threads):
+                    s._pending_push_to_fetch[tid] = False
             else:
                 s._process_update_ff()
+
+        # ------------------------------------------------------------------
+        # @update_once — dispatch pending head pushes to Fetch
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_ftq_dispatch():
+            """Dispatch pending head pushes to Fetch via CallerIfcCL.
+
+            _process_update_ff (in @update_ff) sets _pending_push_to_fetch[tid]
+            when the head changes. This @update_once block dispatches those
+            pushes via the ftq_to_fetch CallerIfcCL, which buffers into
+            FetchCL's _pending_ftq_head. FetchCL's @update_ff then commits.
+            """
+            for tid in range(s._max_threads):
+                if s._pending_push_to_fetch[tid]:
+                    s._pending_push_to_fetch[tid] = False
+                    _push_ftq_to_fetch(tid)
 
         # ------------------------------------------------------------------
         # _process_update_ff — resolve pending state updates
@@ -568,8 +592,8 @@ class FTQCL(Component):
                     else:
                         s._head_reg[tid] = None
                         s._head_valid[tid] = False
-                    # Push updated head to Fetch
-                    _push_ftq_to_fetch(tid)
+                    # Push updated head to Fetch in next @update_once
+                    s._pending_push_to_fetch[tid] = True
 
             # --- Phase 1b: Process pending clear_head_history ---
             # Must run before pop_head (Phase 3) since pop checks bpu_history_valid.
@@ -603,7 +627,7 @@ class FTQCL(Component):
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
                     # No re-read head — queue is empty after reset
-                    _push_ftq_to_fetch(tid)
+                    s._pending_push_to_fetch[tid] = True
                 elif s._pending_squash[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_squash[tid] = False
@@ -613,7 +637,7 @@ class FTQCL(Component):
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
-                    _push_ftq_to_fetch(tid)
+                    s._pending_push_to_fetch[tid] = True
 
             # --- Phase 3: Process pending pop_head ---
             if s._pending_pop_tid is not None:
@@ -628,14 +652,14 @@ class FTQCL(Component):
                         s._ftq_status[tid] = FTQCL.INVALID
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = False
-                        _push_ftq_to_fetch(tid)
+                        s._pending_push_to_fetch[tid] = True
                     # Success: remove entry, set _sram_read_pending
                     else:
                         s._sm.pop_front(tid)
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = True
                         # Head will be updated in Phase 1 of next cycle
-                        _push_ftq_to_fetch(tid)
+                        s._pending_push_to_fetch[tid] = True
 
             # --- Phase 4: Process pending insert ---
             # Insert is skipped for tids that had control signals
@@ -673,6 +697,6 @@ class FTQCL(Component):
                                     entry
                                 )
                                 s._head_valid[tid] = True
-                                _push_ftq_to_fetch(tid)
+                                s._pending_push_to_fetch[tid] = True
 
         s._process_update_ff = _process_update_ff

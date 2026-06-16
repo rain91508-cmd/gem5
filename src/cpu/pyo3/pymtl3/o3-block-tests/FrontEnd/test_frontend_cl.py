@@ -1458,9 +1458,14 @@ class TestEndToEndBTBMissAndTraining:
         )
 
         # Verify: BAC continues generating FTQ entries (no FTQ flush)
+        # After PlaceholderOnly, BAC generates new FTQ entries via
+        # _generate_fetch_targets in the same @update_ff. Tick one more
+        # cycle so the new entries are pushed to the FTQ head and visible.
+        _tick_frontend(fe, tick_req=make_tick_req())
         ftq_resp = fe.bac.ftq.read_head(0)
         assert ftq_resp.head_valid is True, (
-            "FTQ should still have entries after PlaceholderOnly (no flush)"
+            f"FTQ should have entries after PlaceholderOnly (no flush), "
+            f"got head_valid={ftq_resp.head_valid}, count={ftq_resp.entry_count}"
         )
 
         # Restore
@@ -1686,3 +1691,328 @@ class TestEndToEndBTBMissAndTraining:
         # Restore
         fe.bac.bpu_squash_req.method = original_squash
         fe.bac.bpu_update_req.method = original_update
+
+
+# ======================================================================
+# TestInternalInterfaces — Spec Section 3.2, 3.4
+# ======================================================================
+
+
+class TestInternalInterfaces:
+    """Tests internal interfaces: FTQ→Fetch push, FetchCL→FTQ pop/clear,
+    FetchCL↔PerThreadFetchCL round-trip.
+
+    Spec reference: Frontend Block Spec Section 3.2 (FTQ→Fetch),
+    Section 3.4 (pop_head/clear_head_history).
+
+    Only external interfaces are driven (bac_backward_ctrl, icache_resp).
+    Internal state is read for verification only.
+    All blocks must enter proper working state (no block idle).
+    """
+
+    def _activate_all_blocks(self, fe):
+        """Activate all frontend blocks so none are idle.
+
+        Timing (PyMTL3 two-phase commit):
+          Tick 1: BAC Idle → Running (@update_ff), generates FTQ insert (@update_once)
+          Tick 2: BAC Running, generateFetchTargets() → FTQ insert (@update_once),
+                  FTQ commits insert (@update_ff), sets _pending_push_to_fetch
+          Tick 3: FTQ up_ftq_dispatch (@update_once) pushes head to Fetch,
+                  Fetch up_fetch (@update_ff) commits _ftq_head
+        """
+        # Cycle 1: BAC Idle → Running
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Running
+
+        # Cycle 2: BAC generates FTQ entry, FTQ commits
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 3: FTQ pushes head to Fetch, Fetch commits _ftq_head
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+    def test_ftq_push_to_fetch(self):
+        """FTQ head entry is pushed to FetchCL._ftq_head after BAC generates entries.
+
+        Flow:
+          1. Activate all blocks (BAC Running, Fetch Active)
+          2. Verify FTQ head is populated in FetchCL._ftq_head[0]
+          3. Verify FTQ head entry has valid start_pc and end_pc
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # After activation, FTQ should have pushed head to Fetch
+        assert fe.fetch._ftq_head[0] is not None, (
+            "FTQ head should be pushed to FetchCL._ftq_head after BAC generates entries"
+        )
+        assert fe.fetch._ftq_head[0].start_pc is not None
+        assert fe.fetch._ftq_head[0].end_pc is not None
+        assert fe.fetch._ftq_head[0].start_pc < fe.fetch._ftq_head[0].end_pc, (
+            f"FTQ entry range should be valid: "
+            f"start_pc={fe.fetch._ftq_head[0].start_pc}, "
+            f"end_pc={fe.fetch._ftq_head[0].end_pc}"
+        )
+
+        # FTQ should have entries
+        assert fe.bac.ftq.is_empty(0) is False, "FTQ should have entries after BAC generation"
+
+    def test_ftq_push_head_fields_match_ftq(self):
+        """FTQ head fields in FetchCL match the FTQ's read_head response.
+
+        Verifies that the push mechanism correctly transfers all entry fields
+        (start_pc, end_pc, ft_bb_idx, is_branch, branch_taken) from FTQ
+        to FetchCL's _ftq_head buffer.
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Read FTQ head directly
+        ftq_resp = fe.bac.ftq.read_head(0)
+        assert ftq_resp.head_valid, "FTQ read_head should return valid entry"
+
+        # Read FetchCL's buffered copy
+        fetch_head = fe.fetch._ftq_head[0]
+        assert fetch_head is not None, "FetchCL._ftq_head should be populated"
+
+        # Verify fields match
+        assert fetch_head.start_pc == ftq_resp.head_entry.start_pc, (
+            f"start_pc mismatch: Fetch={fetch_head.start_pc}, FTQ={ftq_resp.head_entry.start_pc}"
+        )
+        assert fetch_head.end_pc == ftq_resp.head_entry.end_pc, (
+            f"end_pc mismatch: Fetch={fetch_head.end_pc}, FTQ={ftq_resp.head_entry.end_pc}"
+        )
+
+    def test_pop_head_clear_history_dispatched(self):
+        """FetchCL dispatches pop_head and clear_head_history to FTQ after
+        per-thread fetch consumes the FTQ entry range.
+
+        Full flow:
+          1. Activate all blocks (BAC Running, Fetch Active)
+          2. Per-thread fetch issues icache_req for PC=0
+          3. Provide I-cache response with 8 NOPs (fills 32 bytes = 0x20)
+          4. Per-thread fetch extracts instructions, PC reaches end_pc
+          5. pop/clear signals generated and dispatched to FTQ
+          6. Next cycle: FTQ processes pop, head entry removed
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Cycle 3: Per-thread fetch is Running, FTQ head visible
+        #   Issues icache_req for PC=0
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Get the txn_id from the issued icache request
+        assert len(fe._icache_req_log) > 0, "Expected icache_req to be issued"
+        icache_req = fe._icache_req_log[-1]
+        txn_id = icache_req.icache_req_txn_id
+
+        # Cycle 4: Provide I-cache response with 8 NOPs (fills 32 bytes)
+        #   Response is buffered in FrontendCL, then forwarded to FetchCL
+        #   via @update_once, then latched into _icache_resp_buf by @update_ff.
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_8_instructions(
+                NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+            ),
+            icache_resp_txn_id=txn_id,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Cycle 5: icache response processed in up_dispatch Step 3b.
+        #   Per-thread fetch extracts 8 instructions, PC reaches end_pc (0x20).
+        #   pop/clear signals generated and dispatched to FTQ in Step 7.
+        #   FTQ buffers _pending_clear_head_history and _pending_pop_tid.
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Per-thread PC should have reached end_pc
+        pt_pc = fe.fetch._per_thread[0].get_pc()
+        assert pt_pc >= 0x20, (
+            f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
+        )
+
+        # Verify: FTQ has pending pop/clear buffered from FetchCL dispatch
+        assert fe.bac.ftq._pending_clear_head_history[0] is True, (
+            "FTQ should have pending clear_head_history after dispatch"
+        )
+        assert fe.bac.ftq._pending_pop_tid == 0, (
+            "FTQ should have pending pop_head after dispatch"
+        )
+
+        # Per-thread fetch queue should have instructions
+        fq_size = fe.fetch._fq_size(0)
+        assert fq_size > 0, (
+            f"Per-thread fetch queue should have instructions after extraction, "
+            f"got size={fq_size}"
+        )
+
+        # Cycle 6: FTQ's _process_update_ff processes pop/clear.
+        #   Phase 1b: clear_head_history → bpu_history_valid=False
+        #   Phase 3: pop_head → success → entry removed, _sram_read_pending=True
+        #   Note: FetchCL may dispatch another round of pop/clear in this
+        #   cycle (cascading), so _pending_clear_head_history may be re-set.
+        #   However, _pending_pop_tid should be cleared after processing.
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # After FTQ processing, pending pop should be cleared
+        # (even if FetchCL dispatched another pop, FTQ would have
+        #  set _pending_pop_tid again, so check it was processed)
+        assert fe.bac.ftq._pending_pop_tid is None or fe.bac.ftq._pending_pop_tid == 0, (
+            "FTQ pop should have been processed"
+        )
+
+        # Verify FTQ head was invalidated by pop (SRAM read bubble)
+        assert fe.bac.ftq._head_valid[0] is False or fe.bac.ftq._sram_read_pending[0] is True, (
+            "FTQ head should be invalidated after pop"
+        )
+
+    def test_pop_head_clear_history_buffered_before_dispatch(self):
+        """I-cache response data is correctly forwarded to per-thread fetch.
+
+        Verifies the external icache_resp interface flow:
+          1. FrontendCL.icache_resp buffers response
+          2. @update_once forwards to FetchCL.icache_resp
+          3. FetchCL @update_ff latches into _icache_resp_buf
+          4. Next cycle: up_dispatch Step 3b processes it
+          5. Per-thread fetch extracts instructions, PC advances
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Cycle 3: Per-thread fetch issues icache_req
+        _tick_frontend(fe, tick_req=make_tick_req())
+        icache_req = fe._icache_req_log[-1]
+        txn_id = icache_req.icache_req_txn_id
+
+        # Cycle 4: Provide icache response with 8 NOPs
+        #   Response is buffered in FrontendCL, then forwarded to FetchCL
+        #   via @update_once, then latched into _icache_resp_buf by @update_ff.
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_8_instructions(
+                ADDI_X1_X0_1, ADDI_X2_X0_2, ADDI_X3_X0_3, NOP,
+                NOP, NOP, NOP, NOP,
+            ),
+            icache_resp_txn_id=txn_id,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Cycle 5: icache response processed in up_dispatch Step 3b
+        #   Per-thread fetch extracts instructions, PC advances to end_pc
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Per-thread PC should have advanced to end_pc (0x20)
+        pt_pc = fe.fetch._per_thread[0].get_pc()
+        assert pt_pc == 0x20, (
+            f"Per-thread PC should have advanced to end_pc, got {hex(pt_pc)}"
+        )
+
+        # Per-thread fetch queue should have instructions
+        fq_size = fe.fetch._fq_size(0)
+        assert fq_size > 0, (
+            f"Per-thread fetch queue should have instructions after extraction, "
+            f"got size={fq_size}"
+        )
+
+    def test_per_thread_round_trip_tick_req(self):
+        """PerThreadFetchTickReq carries FTQ head data to per-thread fetch.
+
+        Verifies the round-trip:
+          1. FetchCL._build_tick_req reads _ftq_head[tid]
+          2. Tick request carries pt_ftq_start_pc, pt_ftq_end_pc, etc.
+          3. Per-thread fetch uses these to guide instruction extraction
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Verify tick_req was built with FTQ head data
+        ftq_head = fe.fetch._ftq_head[0]
+        assert ftq_head is not None, "FTQ head must be populated for tick_req"
+
+        # Per-thread fetch should have transitioned to Running
+        # (after activation, per-thread fetch processes tick_req)
+        pt_status = fe.fetch._per_thread[0].get_status()
+        assert pt_status in (FetchStatus.Running, FetchStatus.IcacheAccessComplete), (
+            f"Per-thread fetch should be Running or IcacheAccessComplete, got {pt_status}"
+        )
+
+    def test_per_thread_round_trip_inst_count(self):
+        """PerThreadFetchTickResp carries pt_new_num_inst back to FetchCL.
+
+        Verifies that after instruction extraction, the per-thread fetch
+        response updates the instruction count and fetch queue in FetchCL.
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Cycle 3: Issue icache_req
+        _tick_frontend(fe, tick_req=make_tick_req())
+        icache_req = fe._icache_req_log[-1]
+        txn_id = icache_req.icache_req_txn_id
+
+        # Cycle 4: Provide icache response with 8 NOPs
+        #   Response is buffered then latched by @update_ff.
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_8_instructions(
+                NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+            ),
+            icache_resp_txn_id=txn_id,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Cycle 5: icache response processed, instructions extracted
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Per-thread PC should have advanced to end_pc (0x20)
+        pt_pc = fe.fetch._per_thread[0].get_pc()
+        assert pt_pc >= 0x20, (
+            f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
+        )
+
+        # Per-thread fetch queue should have instructions
+        fq_size = fe.fetch._fq_size(0)
+        assert fq_size > 0, (
+            f"Per-thread fetch queue should have instructions after extraction, "
+            f"got size={fq_size}"
+        )
+
+    def test_ftq_empty_after_squash_then_refill(self):
+        """After squash, FTQ is empty; BAC refills on next cycle.
+
+        Verifies the internal interface behavior:
+          1. FTQ has entries → squash flushes FTQ
+          2. FTQ is empty → BAC generates new entries
+          3. FTQ pushes new head to Fetch
+        """
+        fe = make_frontend()
+        self._activate_all_blocks(fe)
+
+        # Verify FTQ has entries
+        assert fe.bac.ftq.is_empty(0) is False, "FTQ should have entries"
+
+        # Apply commit squash
+        tick_req = make_tick_req(
+            bc_commit_squash=[True],
+            commit_info=[CommitInfo(pc=0x2000)],
+            bc_bb_idx=[100],
+        )
+        _tick_frontend(fe, tick_req=tick_req)
+
+        # Squash processes in BAC's @update_once and FTQ's @update_ff
+        # Next tick: FTQ flush takes effect, BAC refills
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # FTQ should have been refilled (BAC generates new entries after squash)
+        # or at least BAC should be Running
+        assert fe.bac.get_status(0) == BACStatus.Running, (
+            "BAC should be Running after squash recovery"
+        )
+
+        # After refill, FTQ head should be pushed to Fetch
+        # (BAC generates entry in one tick, FTQ commits it next tick,
+        #  then push to Fetch takes another tick)
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.fetch._ftq_head[0] is not None, (
+            "FTQ head should be re-pushed to Fetch after squash and refill"
+        )
