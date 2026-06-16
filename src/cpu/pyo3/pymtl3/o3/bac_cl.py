@@ -344,15 +344,19 @@ class BACCL(Component):
                 corrected_pc = tick_req.dec_bpu_next_pc
                 bb_idx = tick_req.dec_bpu_bb_idx
 
-                if tick_req.dec_bpu_branch_mispredict and tick_req.dec_bpu_btb_miss:
+                if tick_req.dec_bpu_btb_miss:
                     # Priority 3b: BTB-miss placeholder (type=2)
                     # No pipeline redirect — only allocate placeholder entries.
                     # The actual corrective squash happens at commit time.
+                    # Use FTQ's oldest BPU anchor as the anchor for the
+                    # placeholder.  If none exists (empty BTB), the BPU
+                    # inserts at the head of the history buffer.
+                    anchor_idx = s.ftq.get_oldest_bpu_anchor(tid)
                     s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.PlaceholderOnly,
-                            bpu_squash_bb_idx=bb_idx,  # anchor bb_idx from FTQ
+                            bpu_squash_bb_idx=anchor_idx,  # anchor bb_idx from FTQ
                             bpu_squash_tid=tid,
                             bpu_squash_pc=tick_req.dec_bpu_next_pc,
                             bpu_squash_target=corrected_pc,

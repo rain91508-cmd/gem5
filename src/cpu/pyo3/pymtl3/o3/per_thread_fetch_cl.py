@@ -17,9 +17,20 @@ Interface Contract:
   - itlb_req     : CallerIfcCL — ITLB request
 """
 
+import os
+import sys
 from enum import IntEnum
 
 from pymtl3 import *
+
+# ---------------------------------------------------------------------------
+# Path setup: pyisa
+# ---------------------------------------------------------------------------
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "..", "util", "pyisa", "out")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+
+from riscv.decoder import Decoder as RiscvDecoder
 
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
@@ -31,6 +42,97 @@ from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchTickResp,
 )
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# Branch type enum (matches BACCL BranchType, decode_cl.BranchType)
+# ---------------------------------------------------------------------------
+
+
+class BranchType(IntEnum):
+    NoBranch = 0
+    Return = 1
+    CallDirect = 2
+    CallIndirect = 3
+    DirectCond = 4
+    DirectUncond = 5
+    IndirectCond = 6
+    IndirectUncond = 7
+
+
+# ---------------------------------------------------------------------------
+# OpClass string -> integer mapping (matches decode_cl._OPCLASS_MAP)
+# ---------------------------------------------------------------------------
+
+_OPCLASS_MAP = {
+    "No_OpClass": 0,
+    "IntAluOp": 1,
+    "IntMultOp": 2,
+    "IntDivOp": 3,
+    "FloatAddOp": 4,
+    "FloatCmpOp": 5,
+    "FloatCvtOp": 6,
+    "FloatMultOp": 7,
+    "FloatDivOp": 8,
+    "FloatSqrtOp": 9,
+    "FloatMemReadOp": 10,
+    "FloatMemWriteOp": 11,
+    "MemReadOp": 12,
+    "MemWriteOp": 13,
+    "IprAccessOp": 14,
+    "InstPrefetchOp": 15,
+    "SimdAddOp": 16,
+    "SimdAddAccOp": 17,
+    "SimdAluOp": 18,
+    "SimdCmpOp": 19,
+    "SimdCvtOp": 20,
+    "SimdMiscOp": 21,
+    "SimdMultOp": 22,
+    "SimdMultAccOp": 23,
+    "SimdShiftOp": 24,
+    "SimdShiftAccOp": 25,
+    "SimdSqrtOp": 26,
+    "SimdFloatAddOp": 27,
+    "SimdFloatAluOp": 28,
+    "SimdFloatCmpOp": 29,
+    "SimdFloatCvtOp": 30,
+    "SimdFloatDivOp": 31,
+    "SimdFloatMiscOp": 32,
+    "SimdFloatMultOp": 33,
+    "SimdFloatMultAccOp": 34,
+    "SimdFloatSqrtOp": 35,
+    "SimdReduceAddOp": 36,
+    "SimdReduceAluOp": 37,
+    "SimdReduceCmpOp": 38,
+    "SimdReduceCvtOp": 39,
+    "SimdReduceDivOp": 40,
+    "SimdReduceMiscOp": 41,
+    "SimdReduceMultOp": 42,
+    "SimdReduceSqrtOp": 43,
+    "VectorAluOp": 44,
+    "VectorCmpOp": 45,
+    "VectorDivOp": 46,
+    "VectorMiscOp": 47,
+    "VectorMultOp": 48,
+    "VectorShiftOp": 49,
+    "VectorFloatAddOp": 50,
+    "VectorFloatCmpOp": 51,
+    "VectorFloatDivOp": 52,
+    "VectorFloatMiscOp": 53,
+    "VectorFloatMultOp": 54,
+    "VectorFloatSqrtOp": 55,
+    "VectorFloatCvtOp": 56,
+    "VectorReduceAddOp": 57,
+    "VectorReduceCmpOp": 58,
+    "VectorReduceDivOp": 59,
+    "VectorReduceMiscOp": 60,
+    "VectorReduceMultOp": 61,
+    "VectorReduceSqrtOp": 62,
+    "VectorReduceCvtOp": 63,
+    "MatrixAluOp": 64,
+    "MatrixCmpOp": 65,
+    "VectorConfigOp": 66,
+    "VectorConfigMovOp": 67,
+}
 
 # ---------------------------------------------------------------------------
 # FetchStatus Enum --- Section 5.1
@@ -118,6 +220,9 @@ class PerThreadFetchCL(Component):
         s._num_insts = fetch_buffer_size // inst_size
         s._max_outstanding = max_outstanding
 
+        # pyisa decoder instance for pre-decode
+        s._decoder = RiscvDecoder()
+
         # I-cache linked buffer: fixed-size arrays (index 0 = INVALID)
         num_slots = max_outstanding + 1  # indices 0..max_outstanding
         s._num_icache_entries = max_outstanding
@@ -191,6 +296,7 @@ class PerThreadFetchCL(Component):
         # Per-cycle FTQ is_branch flag (set by _fetch, read by build_inst)
         # Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ head
         s._current_ftq_is_branch = False
+        s._current_ftq_predicted_taken = False
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -538,6 +644,13 @@ class PerThreadFetchCL(Component):
                 s._next_status = FetchStatus.Running
                 return True
 
+        # Priority 8: Idle -> Running (if FTQ head valid)
+        # Spec reference: Section 2.11 — FTQ head availability starts fetch
+        if s._next_status == FetchStatus.Idle:
+            if tick_req.pt_ftq_head_valid and not tick_req.pt_stalls_drain:
+                s._next_status = FetchStatus.Running
+                return True
+
         return s._next_status != old_status
 
     # ==================================================================
@@ -590,13 +703,16 @@ class PerThreadFetchCL(Component):
             tick_req: PerThreadFetchTickReq with current per-thread state.
         """
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
-        # boundary (Section 5.1, single-phase FSM update)
+        # boundary (Section 5.1, single-phase FSM update).
+        # Fall through to instruction extraction — the shadow buffer was
+        # populated by _process_cache_completion in the same @update_once.
 
         # Spec change 5: Set is_branch from FTQ head entry for build_inst()
         s._current_ftq_is_branch = tick_req.pt_ftq_is_branch
+        s._current_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
         if s._next_status == FetchStatus.IcacheAccessComplete:
             s._next_status = FetchStatus.Running
-            return
+            # Fall through to instruction extraction
 
         # Only fetch in Running state
         if s._next_status != FetchStatus.Running:
@@ -610,7 +726,8 @@ class PerThreadFetchCL(Component):
                 pc=s._next_pc,
                 next_pc=s._next_pc + s._inst_size,
                 fault=s._next_fault_pending_data,
-                is_branch=s._current_ftq_is_branch,
+                ftq_is_branch=s._current_ftq_is_branch,
+                ftq_predicted_taken=s._current_ftq_predicted_taken,
             )
             s._next_fault_pending_valid = False
             s._resp.pt_activity = True
@@ -682,7 +799,8 @@ class PerThreadFetchCL(Component):
                 if s._next_fetch_buf_merge_valid:
                     # Use merge register data as machInst
                     next_pc = current_pc + s._inst_size
-                    inst = s.build_inst(pc=current_pc, next_pc=next_pc, is_branch=s._current_ftq_is_branch)
+                    merge_machInst = (s._next_fetch_buf_merge >> (fetch_offset * 8)) & 0xFFFFFFFF
+                    inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._current_ftq_is_branch, ftq_predicted_taken=s._current_ftq_predicted_taken, machInst=merge_machInst)
                     insts_fetched += 1
                     s._resp.pt_activity = True
                     s._next_fetch_buf_merge_valid = False
@@ -709,7 +827,7 @@ class PerThreadFetchCL(Component):
 
             # Create DynInst via build_inst()
             # Spec reference: Section 2.5 DynInst Creation
-            inst = s.build_inst(pc=current_pc, next_pc=next_pc, is_branch=s._current_ftq_is_branch)
+            inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._current_ftq_is_branch, ftq_predicted_taken=s._current_ftq_predicted_taken, machInst=s._extract_inst(current_pc))
 
             insts_fetched += 1
             s._resp.pt_activity = True
@@ -856,7 +974,8 @@ class PerThreadFetchCL(Component):
                     pc=s._next_pc,
                     next_pc=s._next_pc + s._inst_size,
                     fault=resp_fault,
-                    is_branch=s._current_ftq_is_branch,
+                    ftq_is_branch=s._current_ftq_is_branch,
+                    ftq_predicted_taken=s._current_ftq_predicted_taken,
                 )
                 s._next_status = FetchStatus.TrapPending
 
@@ -926,39 +1045,100 @@ class PerThreadFetchCL(Component):
     # Writes to _next_fetch_queue_* (combinational within tick).
     # ==================================================================
 
-    def build_inst(s, pc, next_pc, static_inst=None, fault=None, is_branch=False):
+    def build_inst(s, pc, next_pc, static_inst=None, fault=None, ftq_is_branch=False, ftq_predicted_taken=False, machInst=None):
         """Create a DynInst and push it to the fetch queue.
 
         Spec reference: Section 2.5 DynInst Creation.
-        Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ
-        head entry's is_branch field.
+        Uses pyisa pre-decode to set instruction properties from the
+        raw machine instruction encoding.
 
         Args:
             pc: Current instruction PC.
             next_pc: Predicted next PC.
             static_inst: Static instruction (unused in RISC-V simplified path).
             fault: Fault code (0 if no fault).
-            is_branch: Whether this instruction is a branch (from FTQ head).
+            ftq_is_branch: FTQ head's is_branch flag (for BTB miss detection).
+            ftq_predicted_taken: FTQ head's branch_taken flag.
+            machInst: Raw 32-bit instruction encoding from fetch buffer.
 
         Returns:
             The created DynInstFetchDecode.
         """
+        # Pre-decode with pyisa when machInst is available
+        is_branch = False
+        is_call = False
+        is_return = False
+        is_uncond = False
+        branch_type = 0
+        is_nop = False
+        can_issue = False
+        num_srcs = 0
+        num_dests = 0
+        op_class = 0
+
+        if machInst is not None and machInst != 0:
+            try:
+                decoded = s._decoder.decode_inst(machInst)
+                if decoded is not None:
+                    # opClass
+                    op_class_str = decoded.opClass
+                    op_class = _OPCLASS_MAP.get(op_class_str, 0)
+
+                    # register counts
+                    num_srcs = decoded.numSrcRegs
+                    num_dests = decoded.numDestRegs
+
+                    # isNop
+                    is_nop = (op_class_str == "No_OpClass")
+
+                    # canIssue
+                    can_issue = (decoded.numSrcRegs == 0)
+
+                    # Branch flags
+                    is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
+                    is_call = decoded.IsCall
+                    is_return = decoded.IsReturn
+                    is_uncond = decoded.IsUncondControl
+
+                    # Branch type
+                    if decoded.IsReturn:
+                        branch_type = BranchType.Return
+                    elif decoded.IsCall and decoded.IsDirectControl:
+                        branch_type = BranchType.CallDirect
+                    elif decoded.IsCall and decoded.IsIndirectControl:
+                        branch_type = BranchType.CallIndirect
+                    elif decoded.IsCondControl and decoded.IsDirectControl:
+                        branch_type = BranchType.DirectCond
+                    elif decoded.IsUncondControl and decoded.IsDirectControl:
+                        branch_type = BranchType.DirectUncond
+                    elif decoded.IsCondControl and decoded.IsIndirectControl:
+                        branch_type = BranchType.IndirectCond
+                    elif decoded.IsUncondControl and decoded.IsIndirectControl:
+                        branch_type = BranchType.IndirectUncond
+                    else:
+                        branch_type = BranchType.NoBranch
+            except Exception:
+                pass  # pyisa decode failed; leave fields at defaults
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=0,  # Assigned later by FetchCL
             fd_inst_tid=s._tid,
             fd_inst_pc=pc,
             fd_inst_pred_pc=next_pc,
             fd_inst_is_macroop=False,  # RISC-V: no macro-ops
-            fd_inst_static_opcode=0,  # Not decoded yet
-            fd_inst_num_srcs=0,  # Not decoded yet
-            fd_inst_num_dests=0,  # Not decoded yet
-            fd_inst_is_nop=False,
-            fd_inst_pred_taken=s._next_predicted_branch,
-            fd_inst_is_branch=is_branch,  # Set by Fetch (Spec change 5)
-            fd_inst_is_call=False,
-            fd_inst_is_return=False,
-            fd_inst_is_uncond=False,
-            fd_inst_branch_type=0,
+            fd_inst_static_opcode=machInst if machInst is not None else 0,
+            fd_inst_op_class=op_class,
+            fd_inst_num_srcs=num_srcs,
+            fd_inst_num_dests=num_dests,
+            fd_inst_is_nop=is_nop,
+            fd_inst_can_issue=can_issue,
+            fd_inst_pred_taken=ftq_predicted_taken,
+            fd_inst_is_branch=is_branch,
+            fd_inst_ftq_is_branch=ftq_is_branch,
+            fd_inst_is_call=is_call,
+            fd_inst_is_return=is_return,
+            fd_inst_is_uncond=is_uncond,
+            fd_inst_branch_type=int(branch_type),
             fd_inst_fault=fault if fault is not None else 0,
             fd_inst_fetch_tick=0,  # Set by FetchCL
             fd_inst_size=s._inst_size,
@@ -1492,6 +1672,27 @@ class PerThreadFetchCL(Component):
         """
         active = s._next_fetch_buf_active
         return s._next_fetch_buf_valid[active] and s._next_fetch_buf_pc[active] == s._align_to_buffer(pc)
+
+    def _extract_inst(s, pc):
+        """Extract the 32-bit instruction encoding at PC from the active fetch buffer.
+
+        Little-endian byte order: instruction at PC is at byte offset
+        (pc - buffer_pc) in the buffer.  For RISC-V fixed 4-byte instructions.
+
+        Args:
+            pc: Instruction PC.
+
+        Returns:
+            32-bit instruction encoding, or 0 if buffer not valid or PC out of range.
+        """
+        active = s._next_fetch_buf_active
+        if not s._next_fetch_buf_valid[active]:
+            return 0
+        buffer_pc = s._next_fetch_buf_pc[active]
+        buffer_offset = pc - buffer_pc
+        if buffer_offset < 0 or buffer_offset >= s._cache_blk_size:
+            return 0
+        return (s._next_fetch_buf[active] >> (buffer_offset * 8)) & 0xFFFFFFFF
 
     def _is_valid_paddr(s, paddr):
         """Check if physical address is within valid memory range.

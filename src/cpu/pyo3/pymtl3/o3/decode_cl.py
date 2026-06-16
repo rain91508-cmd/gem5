@@ -190,6 +190,7 @@ class DecodeBPUCorrectionReq:
     dec_bpu_tid: int = 0                    # Thread ID of squashing instruction
     dec_bpu_bb_idx: int = 0                 # Basic block index for BPU correction
     dec_bpu_next_pc: int = 0                # Corrected target PC for BAC redirect
+    dec_bpu_btb_miss: bool = False          # BTB missed this branch (decode discovered it)
 
 
 @dataclass
@@ -815,7 +816,8 @@ class DecodeCL(Component):
         # ===================================================================
 
         def _check_early_mispredict(inst, decoded, machInst, tid,
-                                     squash_req, bpu_req):
+                                     squash_req, bpu_req,
+                                     ftq_is_branch):
             """Check for early mispredict detection.
 
             Spec reference: Decode Block Spec Section 3.3.
@@ -825,6 +827,10 @@ class DecodeCL(Component):
                     Sets dec_bpu_squash but NOT dec_bpu_branch_mispredict.
             Case 2: Direct branch mispredict — actual_target != pred_pc.
                     Sets both dec_bpu_squash AND dec_bpu_branch_mispredict.
+            Case 3: BTB miss — instruction IS a direct branch but FTQ
+                    said non-branch (BTB had no entry).
+                    Sets dec_bpu_squash AND dec_bpu_btb_miss.
+                    No pipeline redirect — PlaceholderOnly squash.
             """
             is_control = decoded.IsCondControl or decoded.IsUncondControl or decoded.IsBranch
 
@@ -851,6 +857,22 @@ class DecodeCL(Component):
                     )
                     return True
 
+            # Case 3: BTB miss (Spec Section 3.3 Case 3)
+            # Instruction IS a direct branch but FTQ said non-branch
+            # → BTB missed it. PlaceholderOnly — no pipeline redirect.
+            if decoded.IsDirectControl and not ftq_is_branch and not inst.fd_inst_pred_taken:
+                actual_target = _compute_branch_target(inst, decoded, machInst)
+                # Use fallthrough PC as corrected_pc (no redirect at decode)
+                corrected_pc = (inst.fd_inst_pc + inst.fd_inst_size) & ((1 << 64) - 1)
+                _initiate_decode_squash(
+                    inst, tid, corrected_pc,
+                    squash_req, bpu_req,
+                    is_branch_mispredict=False,
+                    is_btb_miss=True,
+                    btb_miss_target=actual_target,
+                )
+                return True
+
             return False
 
         # ===================================================================
@@ -859,7 +881,9 @@ class DecodeCL(Component):
 
         def _initiate_decode_squash(inst, tid, corrected_pc,
                                      squash_req, bpu_req,
-                                     is_branch_mispredict):
+                                     is_branch_mispredict=False,
+                                     is_btb_miss=False,
+                                     btb_miss_target=None):
             """Initiate decode squash on early mispredict.
 
             Spec reference: Decode Block Spec Section 3.3
@@ -868,14 +892,22 @@ class DecodeCL(Component):
             flushes buffers, sets Squashing state.
 
             is_branch_mispredict: True for branch mispredict (Case 2),
-                False for control miss (Case 1).  dec_bpu_squash is set
-                for any decode-initiated squash; dec_bpu_branch_mispredict is
-                set only for actual branch mispredicts.
+                False for control miss (Case 1) or BTB miss (Case 3).
+            is_btb_miss: True for BTB miss (Case 3).
+            btb_miss_target: Actual branch target for BTB miss (Case 3),
+                used by BAC to allocate placeholder with correct target.
+            dec_bpu_squash is set for any decode-initiated squash;
+            dec_bpu_branch_mispredict is set only for actual branch
+            mispredicts; dec_bpu_btb_miss is set only for BTB misses.
             """
             # Signal Fetch — internal Frontend (Spec Section 1.4)
-            squash_req.dec_squash_valid = True
-            squash_req.dec_squash_next_pc = corrected_pc
-            squash_req.dec_squash_seqnum = inst.fd_inst_seqnum
+            # For BTB miss (PlaceholderOnly), we do NOT need to squash Fetch!
+            # Only BPU needs to allocate a placeholder; no PC redirect is needed.
+            # The fetch queue already has the correct instructions at the correct PC.
+            if not is_btb_miss:
+                squash_req.dec_squash_valid = True
+                squash_req.dec_squash_next_pc = corrected_pc
+                squash_req.dec_squash_seqnum = inst.fd_inst_seqnum
 
             # Signal BAC for BPU correction — internal Frontend (Spec Section 1.5)
             # dec_bpu_squash: any decode-initiated squash (including control miss)
@@ -883,10 +915,16 @@ class DecodeCL(Component):
             # dec_bpu_branch_mispredict: only for actual branch mispredicts
             if is_branch_mispredict:
                 bpu_req.dec_bpu_branch_mispredict = True
+            # dec_bpu_btb_miss: only for BTB misses
+            if is_btb_miss:
+                bpu_req.dec_bpu_btb_miss = True
             bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken
             bpu_req.dec_bpu_tid = tid
             bpu_req.dec_bpu_bb_idx = getattr(inst, 'fd_inst_bb_idx', 0)
-            bpu_req.dec_bpu_next_pc = corrected_pc
+            bpu_req.dec_bpu_next_pc = (
+                btb_miss_target if btb_miss_target is not None
+                else corrected_pc
+            )
 
             # Thread state (Spec Section 6.3)
             s._next_decode_status[tid] = DecodeStatus.Squashing
@@ -1094,6 +1132,14 @@ class DecodeCL(Component):
                     # and stores the opClass separately in fd_inst_op_class.
                     machInst = inst.fd_inst_static_opcode
 
+                    # Save FTQ's is_branch from fd_inst_ftq_is_branch.
+                    # fd_inst_is_branch is set by pyisa pre-decode (in Fetch);
+                    # _populate_d_fields overwrites it with the full decode result.
+                    # The original FTQ flag (from FTQ head) is carried in
+                    # fd_inst_ftq_is_branch and is needed for BTB miss detection
+                    # (Case 3 in _check_early_mispredict).
+                    ftq_is_branch = inst.fd_inst_ftq_is_branch
+
                     # Populate (D) fields using pyisa decoder (Spec Section 3.2)
                     decoded = _populate_d_fields(inst, machInst)
 
@@ -1102,6 +1148,7 @@ class DecodeCL(Component):
                         mispredict = _check_early_mispredict(
                             inst, decoded, machInst, selected_tid,
                             _squash_req, _bpu_req,
+                            ftq_is_branch=ftq_is_branch,
                         )
                         if mispredict:
                             # On mispredict, break out of instruction loop

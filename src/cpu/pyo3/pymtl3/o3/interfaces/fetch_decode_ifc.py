@@ -39,6 +39,7 @@ class DynInstFetchDecode:
     fd_inst_can_issue: bool = False
     fd_inst_pred_taken: bool = False
     fd_inst_is_branch: bool = False
+    fd_inst_ftq_is_branch: bool = False  # FTQ's is_branch (for BTB miss detection)
     fd_inst_is_call: bool = False
     fd_inst_is_return: bool = False
     fd_inst_is_uncond: bool = False
@@ -67,6 +68,7 @@ class DynInstFetchDecode:
             "fd_inst_can_issue": bool(self.fd_inst_can_issue),
             "fd_inst_pred_taken": bool(self.fd_inst_pred_taken),
             "fd_inst_is_branch": bool(self.fd_inst_is_branch),
+            "fd_inst_ftq_is_branch": bool(self.fd_inst_ftq_is_branch),
             "fd_inst_is_call": bool(self.fd_inst_is_call),
             "fd_inst_is_return": bool(self.fd_inst_is_return),
             "fd_inst_is_uncond": bool(self.fd_inst_is_uncond),
@@ -101,6 +103,7 @@ class DynInstFetchDecode:
             fd_inst_can_issue=d.get("fd_inst_can_issue", False),
             fd_inst_pred_taken=d.get("fd_inst_pred_taken", False),
             fd_inst_is_branch=d.get("fd_inst_is_branch", False),
+            fd_inst_ftq_is_branch=d.get("fd_inst_ftq_is_branch", False),
             fd_inst_is_call=d.get("fd_inst_is_call", False),
             fd_inst_is_return=d.get("fd_inst_is_return", False),
             fd_inst_is_uncond=d.get("fd_inst_is_uncond", False),

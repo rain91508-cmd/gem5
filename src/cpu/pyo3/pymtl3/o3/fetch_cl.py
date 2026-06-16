@@ -268,10 +268,16 @@ class FetchCL(Component):
             """Receive FtqToFetchReq from FTQ.  Buffer into pending wires.
 
             Spec reference: Fetch Block Spec Section 3.2 FTQ -> Fetch interface.
+            Uses ftq_tid for per-thread routing (-1 = apply to all threads).
             """
             if req is None:
                 return
-            for tid in range(s._max_threads):
+            tids = (
+                range(s._max_threads)
+                if req.ftq_tid == -1
+                else [req.ftq_tid]
+            )
+            for tid in tids:
                 if req.ftq_head_valid and req.ftq_head_entry is not None:
                     s._pending_ftq_head[tid] = req.ftq_head_entry
                     s._pending_ftq_head_valid[tid] = True
@@ -477,6 +483,19 @@ class FetchCL(Component):
                     s._pt_control[tid](
                         PerThreadFetchCtrlReq(cmd="set_trap", val=True)
                     )
+
+            # Step 3b: Process pending I-cache responses
+            # Forward icache responses to the per-thread fetch's
+            # _process_cache_completion for buffer fill and state
+            # transition (IcacheAccessComplete → Running).
+            # _icache_resp_buf is committed in @update_ff from the
+            # previous cycle's _pending_icache_resp.
+            for tid in range(s._max_threads):
+                if s._icache_resp_buf[tid] is not None:
+                    resp = s._icache_resp_buf[tid]
+                    s._icache_resp_buf[tid] = None
+                    pt = s._per_thread[tid]
+                    pt._process_cache_completion(resp)
 
             # Step 4: Fetch loop --- SMT arbiter selects threads
             # (Fetch Block Spec Section 2.20 step 4)

@@ -117,6 +117,13 @@ class FrontendCL(Component):
         s.fetch.bac_resteer_to_bac //= s.bac.bac_resteer_from_fetch
 
         # ------------------------------------------------------------------
+        # Wiring: FTQ -> Fetch (automatically pushes head entries)
+        # FTQ's ftq_to_fetch CallerIfcCL pushes head changes to Fetch's
+        # ftq_from CalleeIfcCL whenever _head_reg changes.
+        # ------------------------------------------------------------------
+        s.bac.ftq.ftq_to_fetch //= s.fetch.ftq_from
+
+        # ------------------------------------------------------------------
         # Wiring: Decode -> Fetch squash (internal Frontend)
         # Decode's decode_squash_to_fetch is a CallerIfcCL that needs to be
         # wired to Fetch's backward_ctrl or a dedicated squash interface.
@@ -145,8 +152,8 @@ class FrontendCL(Component):
         s._pending_icache_resp_valid = False
         s._pending_itlb_resp = None
         s._pending_itlb_resp_valid = False
-        s._pending_bac_backward_ctrl = None
-        s._pending_bac_backward_ctrl_valid = False
+        s._pending_decode_bpu_correction = None
+        s._pending_decode_bpu_correction_valid = False
 
         # ------------------------------------------------------------------
         # External CalleeIfcCL — incoming interfaces
@@ -192,11 +199,23 @@ class FrontendCL(Component):
             method=_itlb_resp_method, rdy=lambda: True
         )
 
-        # BAC backward control bus — forward directly to BAC
+        # BAC backward control bus — forward directly, but merge with decode correction first
         def _bac_backward_ctrl_method(req):
-            """Receive BACBackwardCtrlBus.  Forward directly to BAC."""
+            """Receive BACBackwardCtrlBus.  Merge with decode correction, forward to BAC."""
             if req is None:
                 return
+            # Merge any pending decode BPU correction into this request
+            if s._pending_decode_bpu_correction_valid and s._pending_decode_bpu_correction is not None:
+                corr = s._pending_decode_bpu_correction
+                s._pending_decode_bpu_correction = None
+                s._pending_decode_bpu_correction_valid = False
+                req.dec_bpu_squash = corr.dec_bpu_squash
+                req.dec_bpu_tid = corr.dec_bpu_tid
+                req.dec_bpu_next_pc = corr.dec_bpu_next_pc
+                req.dec_bpu_branch_mispredict = corr.dec_bpu_branch_mispredict
+                req.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
+                req.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
+                req.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
             if s.bac.backward_ctrl.rdy():
                 s.bac.backward_ctrl(req)
 
@@ -268,11 +287,11 @@ class FrontendCL(Component):
         )
         s.decode.decode_squash_to_fetch //= s.decode_squash_sink
 
-        # Decode BPU correction capture (internal Frontend signal)
-        s._decode_bpu_correction_log = []
-
+        # Decode BPU correction capture (internal Frontend signal → forward to BAC)
         def decode_bpu_correction_sink_method(req):
-            s._decode_bpu_correction_log.append(req)
+            """Buffer Decode's BPU correction for merge with BAC backward ctrl."""
+            s._pending_decode_bpu_correction = req
+            s._pending_decode_bpu_correction_valid = True
 
         def decode_bpu_correction_sink_rdy():
             return True
@@ -290,26 +309,23 @@ class FrontendCL(Component):
         def up_frontend():
             """Per-cycle Frontend dispatch.
 
-            1. Forward buffered BAC tick request
+            1. Merge Decode BPU correction and external BAC backward
+               control bus → forward to BAC
             2. Forward backward_ctrl to Fetch and Decode
             3. Forward icache_resp and itlb_resp to Fetch
-            4. Forward decode_squash_to_fetch and decode_bpu_correction
+            4. Forward decode_squash_to_fetch (internal Frontend)
             5. Print trace if enabled
             """
 
-            # --- 1. Dispatch buffered BAC backward control bus ---
-            if s._pending_bac_backward_ctrl_valid:
-                # Merge decode BPU correction signals into BACBackwardCtrlBus
-                bac_req = s._pending_bac_backward_ctrl
-                s._pending_bac_backward_ctrl = None
-                s._pending_bac_backward_ctrl_valid = False
-
-                # Check if Decode has a BPU correction to merge
-                # Decode's decode_bpu_correction CallerIfcCL is wired
-                # directly; the correction signals are carried in the
-                # BACBackwardCtrlBus fields (dec_bpu_*)
-                if s.bac.backward_ctrl.rdy():
-                    s.bac.backward_ctrl(bac_req)
+            # --- 1. Decode BPU correction is merged by _bac_backward_ctrl_method ---
+            # in the next cycle when bac_backward_ctrl is called externally.
+            # Do NOT forward here — BAC's up_tick has already run (it runs
+            # before Decode's up_dispatch in @update_once ordering), so
+            # calling bac.backward_ctrl() here would store the correction
+            # for the next cycle, where _bac_backward_ctrl_method would
+            # overwrite it with the next external tick_req.
+            # Instead, _pending_decode_bpu_correction persists and is
+            # merged by _bac_backward_ctrl_method next cycle.
 
             # --- 2. Forward backward_ctrl to Fetch and Decode ---
             if s._pending_bc_valid:
@@ -339,24 +355,10 @@ class FrontendCL(Component):
                 if s.fetch.itlb_resp.rdy():
                     s.fetch.itlb_resp(resp)
 
-            # --- 4. Forward decode_squash_to_fetch and decode_bpu_correction ---
-            # Decode's CallerIfcCL interfaces are wired internally:
-            #   - decode_squash_to_fetch: Decode -> Fetch (internal Frontend)
-            #   - decode_bpu_correction: Decode -> BAC (internal Frontend)
-            # These are already wired via //= where possible.
-            # For decode_squash_to_fetch, we need to forward the signal
-            # from Decode's output to Fetch's input.  Decode produces
-            # squash signals that Feed into Fetch via the backward bus
-            # (dec_to_fetch fields in BackwardCtrlBus) or directly.
-            # Since decode_squash_to_fetch is a CallerIfcCL and we need
-            # to route it to Fetch, we check if Decode has a pending
-            # squash and inject it into Fetch's backward bus processing.
+            # --- 4. Forward decode_squash_to_fetch (internal Frontend) ---
+            # decode_bpu_correction is handled in step 1 above (merged into
+            # BAC backward control bus).
             #
-            # The decode_squash_to_fetch CallerIfcCL is already wired
-            # through the //= operator where applicable.  For the
-            # internal Frontend path, Decode's squash signals are
-            # forwarded through the BackwardCtrlBus.dec_to_fetch fields
-            # or through a direct CallerIfcCL call.
 
             # --- 5. Print trace if enabled ---
             if s._trace_enabled:
@@ -376,8 +378,8 @@ class FrontendCL(Component):
                 s._pending_icache_resp_valid = False
                 s._pending_itlb_resp = None
                 s._pending_itlb_resp_valid = False
-                s._pending_bac_backward_ctrl = None
-                s._pending_bac_backward_ctrl_valid = False
+                s._pending_decode_bpu_correction = None
+                s._pending_decode_bpu_correction_valid = False
                 s._cycle_count = 0
             else:
                 # Latch next-state (sub-components handle their own state)
@@ -434,7 +436,7 @@ class FrontendCL(Component):
         it_reqs = len(s._itlb_req_log)
         dr_reqs = len(s._decode_to_rename_log)
         sq_reqs = len(s._decode_squash_log)
-        bp_reqs = len(s._decode_bpu_correction_log)
+        bp_reqs = int(s._pending_decode_bpu_correction_valid)
         parts.append(
             f"Out:[ic={ic_reqs} it={it_reqs} dr={dr_reqs} sq={sq_reqs} bp={bp_reqs}]"
         )

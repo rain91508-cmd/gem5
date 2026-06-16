@@ -62,6 +62,7 @@ class FtqToFetchReq:
 
     Single-entry consumption model: Fetch reads one head entry at a time.
     ftq_empty omitted per spec Section 9.5 (redundant with entry_count).
+    ftq_tid: thread ID (-1 = apply to all threads, per-thread otherwise).
     """
 
     ftq_head_valid: bool = (
@@ -74,6 +75,7 @@ class FtqToFetchReq:
     ftq_entry_count: int = (
         0  # Number of valid entries for the thread, log2(FTQSize+1) bits
     )
+    ftq_tid: int = -1  # Thread ID (-1 = apply to all threads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -83,6 +85,7 @@ class FtqToFetchReq:
             ),
             "ftq_head_ready": bool(self.ftq_head_ready),
             "ftq_entry_count": self.ftq_entry_count,
+            "ftq_tid": self.ftq_tid,
         }
 
     @classmethod
@@ -95,4 +98,5 @@ class FtqToFetchReq:
             ),
             ftq_head_ready=d.get("ftq_head_ready", False),
             ftq_entry_count=d.get("ftq_entry_count", 0),
+            ftq_tid=d.get("ftq_tid", -1),
         )

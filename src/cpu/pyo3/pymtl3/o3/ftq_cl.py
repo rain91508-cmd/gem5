@@ -34,6 +34,9 @@ from pymtl3 import *
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
 )
+from .interfaces.ftq_fetch_ifc import (
+    FtqToFetchReq,
+)
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
     PopHeadResp,
@@ -288,6 +291,37 @@ class FTQCL(Component):
         s.bac_to_ftq = CalleeIfcCL(
             method=bac_to_ftq_method, rdy=bac_to_ftq_rdy
         )
+
+        # ------------------------------------------------------------------
+        # FTQ -> Fetch interface (CallerIfcCL — pushes head to Fetch)
+        # ------------------------------------------------------------------
+
+        s.ftq_to_fetch = CallerIfcCL(Type=FtqToFetchReq)
+
+        def _push_ftq_to_fetch(tid):
+            """Push current head entry to Fetch via ftq_to_fetch CallerIfcCL.
+            
+            Called whenever _head_reg[tid] changes: after SRAM bubble resolution
+            (Phase 1), after insert into empty queue (Phase 4), and after squash
+            (head cleared).
+            """
+            head_ready = (
+                s._ftq_status[tid] != FTQCL.INVALID
+                and s._sm.count[tid] > 0
+            )
+            req = FtqToFetchReq(
+                ftq_head_valid=s._head_valid[tid],
+                ftq_head_entry=s._head_reg[tid],
+                ftq_head_ready=head_ready,
+                ftq_entry_count=s._sm.count[tid],
+                ftq_tid=tid,
+            )
+            rdy = s.ftq_to_fetch.rdy()
+            print(f"  [FTQ DEBUG] _push_ftq_to_fetch tid={tid}: valid={s._head_valid[tid]}, ready={head_ready}, rdy={rdy}, entry={s._head_reg[tid]}")
+            if rdy:
+                s.ftq_to_fetch(req)
+
+        s._push_ftq_to_fetch = _push_ftq_to_fetch
 
         # ------------------------------------------------------------------
         # Combinational read interfaces (CalleeIfcCL, always ready)
@@ -551,6 +585,8 @@ class FTQCL(Component):
                     else:
                         s._head_reg[tid] = None
                         s._head_valid[tid] = False
+                    # Push updated head to Fetch
+                    _push_ftq_to_fetch(tid)
 
             # --- Phase 1b: Process pending clear_head_history ---
             # Must run before pop_head (Phase 3) since pop checks bpu_history_valid.
@@ -585,6 +621,7 @@ class FTQCL(Component):
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
                     # No re-read head — queue is empty after reset
+                    _push_ftq_to_fetch(tid)
                 elif s._pending_squash[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_squash[tid] = False
@@ -595,6 +632,7 @@ class FTQCL(Component):
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
+                    _push_ftq_to_fetch(tid)
                 elif s._pending_invalidate[tid]:
                     _control_signal_tids.add(tid)
                     s._pending_invalidate[tid] = False
@@ -602,6 +640,7 @@ class FTQCL(Component):
                     if s._sm.count[tid] > 0:
                         s._ftq_status[tid] = FTQCL.INVALID
                         s._head_valid[tid] = False
+                        _push_ftq_to_fetch(tid)
 
             # --- Phase 3: Process pending pop_head ---
             if s._pending_pop_tid is not None:
@@ -616,11 +655,14 @@ class FTQCL(Component):
                         s._ftq_status[tid] = FTQCL.INVALID
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = False
+                        _push_ftq_to_fetch(tid)
                     # Success: remove entry, set _sram_read_pending
                     else:
                         s._sm.pop_front(tid)
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = True
+                        # Head will be updated in Phase 1 of next cycle
+                        _push_ftq_to_fetch(tid)
 
             # --- Phase 4: Process pending insert ---
             # Insert is skipped for tids that had control signals
@@ -658,5 +700,6 @@ class FTQCL(Component):
                                     entry
                                 )
                                 s._head_valid[tid] = True
+                                _push_ftq_to_fetch(tid)
 
         s._process_update_ff = _process_update_ff

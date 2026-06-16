@@ -987,15 +987,22 @@ class BPredUnitCL(Component):
         anchor_bb_idx = req.bpu_squash_bb_idx
 
         # Step 1: Read anchor entry
-        if anchor_bb_idx < 0 or anchor_bb_idx >= s.max_hist_depth:
-            return
-        anchor_entry = s.hist_buf.get_by_index(anchor_bb_idx)
-        if not anchor_entry["valid"]:
-            return
+        # When anchor_bb_idx is 0 or INVALID, or the entry is not valid,
+        # there is no valid anchor.  Fall through to insert at head without
+        # cloning the cpred checkpoint.
+        anchor_entry = None
+        if anchor_bb_idx >= 0 and anchor_bb_idx < s.max_hist_depth:
+            entry = s.hist_buf.get_by_index(anchor_bb_idx)
+            if entry is not None and entry.get("valid", False):
+                anchor_entry = entry
 
-        # Step 2: Clone cpred checkpoint
+        # If no valid anchor, use INVALID (-1) so insert_after inserts at head
+        if anchor_entry is None:
+            anchor_bb_idx = -1  # INVALID → insert at head of linked list
+
+        # Step 2: Clone cpred checkpoint (only if we have a valid anchor)
         new_cond_idx = -1
-        if anchor_entry["condBbIdx"] >= 0:
+        if anchor_entry is not None and anchor_entry.get("condBbIdx", -1) >= 0:
             s.cpred.squash_to_req(
                 CPredSquashToReq(
                     cPred_squash_to_valid=True,
