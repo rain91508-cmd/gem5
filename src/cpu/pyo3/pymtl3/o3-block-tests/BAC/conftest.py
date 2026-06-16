@@ -44,7 +44,7 @@ import pytest
 
 from o3.bac_cl import BACCL, BACStatus, BranchType, SquashType
 from o3.ftq_cl import FTQCL
-from o3.interfaces.bac_ctrl_ifc import BACTickReq
+from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
 from o3.interfaces.bpu_predict_ifc import BPUPredictReq
 from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
@@ -93,8 +93,8 @@ def make_ftq(**kwargs):
 
 
 def make_tick_req(**kwargs):
-    """Create a BACTickReq with default values (all signals quiesced)."""
-    return BACTickReq(**kwargs)
+    """Create a BACBackwardCtrlBus with default values (all signals quiesced)."""
+    return BACBackwardCtrlBus(**kwargs)
 
 
 def make_ftq_insert_req(**kwargs):

@@ -23,7 +23,7 @@ from .types import (
 
 
 @dataclass
-class BACTickReq:
+class BACBackwardCtrlBus:
     """BAC tick request — carries backward bus signals for one cycle.
 
     Spec reference: Section 2.1 tick(), Section 3.3 backward control bus.
@@ -82,7 +82,7 @@ class BACTickReq:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BACTickReq":
+    def from_dict(cls, d: Dict[str, Any]) -> "BACBackwardCtrlBus":
         return cls(
             bc_commit_squash=d.get("bc_commit_squash", [False] * P.MaxThreads),
             commit_info=[

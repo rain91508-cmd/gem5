@@ -17,7 +17,7 @@ External interfaces (CalleeIfcCL for incoming, CallerIfcCL for outgoing):
   - s.backward_ctrl  — receives BackwardCtrlBus
   - s.icache_resp    — receives ICacheToFetchResp
   - s.itlb_resp      — receives ITLBToFetchResp
-  - s.bac_tick_req   — receives BACTickReq
+  - s.bac_backward_ctrl   — receives BACBackwardCtrlBus
   - s.icache_req     — sends FetchToICacheReq
   - s.itlb_req       — sends FetchToITLBReq
   - s.decode_to_rename — sends DecodeToRenameReq
@@ -34,7 +34,7 @@ from .bac_cl import BACCL
 from .decode_cl import DecodeCL
 from .fetch_cl import FetchCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.bac_ctrl_ifc import BACTickReq, BACTickResp
+from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus, BACTickResp
 from .interfaces.fetch_icache_ifc import FetchToICacheReq, ICacheToFetchResp
 from .interfaces.fetch_itlb_ifc import FetchToITLBReq, ITLBToFetchResp
 from .interfaces.fetch_decode_ifc import FetchToDecodeReq
@@ -52,7 +52,7 @@ class FrontendCL(Component):
     and DecodeCL per the Frontend Block Spec.
 
     External interfaces:
-      - CalleeIfcCL: backward_ctrl, icache_resp, itlb_resp, bac_tick_req
+      - CalleeIfcCL: backward_ctrl, icache_resp, itlb_resp, bac_backward_ctrl
       - CallerIfcCL: icache_req, itlb_req, decode_to_rename
 
     State invariants:
@@ -126,7 +126,7 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
         # Wiring: Decode -> BAC correction (internal Frontend)
         # Decode's decode_bpu_correction is a CallerIfcCL whose signals
-        # feed into BAC's tick_req.  Forwarded in @update_once.
+        # feed into BAC's backward_ctrl.  Forwarded in @update_once.
         # ------------------------------------------------------------------
 
         # ------------------------------------------------------------------
@@ -145,8 +145,8 @@ class FrontendCL(Component):
         s._pending_icache_resp_valid = False
         s._pending_itlb_resp = None
         s._pending_itlb_resp_valid = False
-        s._pending_bac_tick_req = None
-        s._pending_bac_tick_req_valid = False
+        s._pending_bac_backward_ctrl = None
+        s._pending_bac_backward_ctrl_valid = False
 
         # ------------------------------------------------------------------
         # External CalleeIfcCL — incoming interfaces
@@ -192,16 +192,16 @@ class FrontendCL(Component):
             method=_itlb_resp_method, rdy=lambda: True
         )
 
-        # BAC tick request — forward directly to BAC
-        def _bac_tick_req_method(req):
-            """Receive BACTickReq.  Forward directly to BAC."""
+        # BAC backward control bus — forward directly to BAC
+        def _bac_backward_ctrl_method(req):
+            """Receive BACBackwardCtrlBus.  Forward directly to BAC."""
             if req is None:
                 return
-            if s.bac.tick_req_ifc.rdy():
-                s.bac.tick_req_ifc(req)
+            if s.bac.backward_ctrl.rdy():
+                s.bac.backward_ctrl(req)
 
-        s.bac_tick_req = CalleeIfcCL(
-            method=_bac_tick_req_method, rdy=lambda: True
+        s.bac_backward_ctrl = CalleeIfcCL(
+            method=_bac_backward_ctrl_method, rdy=lambda: True
         )
 
         # ------------------------------------------------------------------
@@ -297,19 +297,19 @@ class FrontendCL(Component):
             5. Print trace if enabled
             """
 
-            # --- 1. Dispatch buffered BAC tick request ---
-            if s._pending_bac_tick_req_valid:
-                # Merge decode BPU correction signals into BACTickReq
-                tick_req = s._pending_bac_tick_req
-                s._pending_bac_tick_req = None
-                s._pending_bac_tick_req_valid = False
+            # --- 1. Dispatch buffered BAC backward control bus ---
+            if s._pending_bac_backward_ctrl_valid:
+                # Merge decode BPU correction signals into BACBackwardCtrlBus
+                bac_req = s._pending_bac_backward_ctrl
+                s._pending_bac_backward_ctrl = None
+                s._pending_bac_backward_ctrl_valid = False
 
                 # Check if Decode has a BPU correction to merge
                 # Decode's decode_bpu_correction CallerIfcCL is wired
                 # directly; the correction signals are carried in the
-                # BACTickReq fields (dec_bpu_*)
-                if s.bac.tick_req_ifc.rdy():
-                    s.bac.tick_req_ifc(tick_req)
+                # BACBackwardCtrlBus fields (dec_bpu_*)
+                if s.bac.backward_ctrl.rdy():
+                    s.bac.backward_ctrl(bac_req)
 
             # --- 2. Forward backward_ctrl to Fetch and Decode ---
             if s._pending_bc_valid:
@@ -376,8 +376,8 @@ class FrontendCL(Component):
                 s._pending_icache_resp_valid = False
                 s._pending_itlb_resp = None
                 s._pending_itlb_resp_valid = False
-                s._pending_bac_tick_req = None
-                s._pending_bac_tick_req_valid = False
+                s._pending_bac_backward_ctrl = None
+                s._pending_bac_backward_ctrl_valid = False
                 s._cycle_count = 0
             else:
                 # Latch next-state (sub-components handle their own state)

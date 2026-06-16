@@ -79,13 +79,13 @@ def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None, itlb_resp=None)
 
     Args:
         fe: FrontendCL instance
-        tick_req: BACTickReq (or None)
+        tick_req: BACBackwardCtrlBus (or None)
         bc: BackwardCtrlBus (or None)
         icache_resp: ICacheToFetchResp (or None)
         itlb_resp: ITLBToFetchResp (or None)
     """
     if tick_req is not None:
-        fe.bac_tick_req(tick_req)
+        fe.bac_backward_ctrl(tick_req)
     if bc is not None:
         fe.backward_ctrl(bc)
     if icache_resp is not None:
@@ -167,7 +167,7 @@ class TestConstructionAndReset:
         fe._pending_bc_valid = True
         fe._pending_icache_resp_valid = True
         fe._pending_itlb_resp_valid = True
-        fe._pending_bac_tick_req_valid = True
+        fe._pending_bac_backward_ctrl_valid = True
         fe.sim_reset()
         # After reset, pending buffers should be cleared
         # (even though direct forwarding doesn't use them,
@@ -175,7 +175,7 @@ class TestConstructionAndReset:
         assert fe._pending_bc_valid is False
         assert fe._pending_icache_resp_valid is False
         assert fe._pending_itlb_resp_valid is False
-        assert fe._pending_bac_tick_req_valid is False
+        assert fe._pending_bac_backward_ctrl_valid is False
 
     def test_line_trace_format(self):
         """line_trace() returns a non-empty formatted string."""
@@ -799,16 +799,16 @@ class TestFrontendIntegration:
     buffers instructions -> Fetch drains to Decode -> Decode decodes.
     """
 
-    def test_bac_tick_req_dispatched(self):
-        """BACTickReq is dispatched to BAC via direct forwarding (Section 2.1).
+    def test_bac_backward_ctrl_dispatched(self):
+        """BACBackwardCtrlBus is dispatched to BAC via direct forwarding (Section 2.1).
 
-        FrontendCL's CalleeIfcCL forwards bac_tick_req directly to
-        BAC's tick_req_ifc (no buffering). BAC processes it during
+        FrontendCL's CalleeIfcCL forwards bac_backward_ctrl directly to
+        BAC's backward_ctrl (no buffering). BAC processes it during
         @update_once up_tick.
         """
         fe = make_frontend()
         tick_req = make_tick_req()
-        fe.bac_tick_req(tick_req)
+        fe.bac_backward_ctrl(tick_req)
 
         _tick_frontend(fe)
         # BAC should have transitioned from Idle to Running

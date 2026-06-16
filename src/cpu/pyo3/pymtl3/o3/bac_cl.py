@@ -7,7 +7,7 @@ mode only. Wires to BPredUnitCL via split CL interfaces (predict_req, update_req
 interfaces.
 
 Interface Contract:
-  - tick_req_ifc: Buffer a single BACTickReq covering all threads
+  - backward_ctrl: Buffer a single BACBackwardCtrlBus covering all threads
   - bac_resteer_from_fetch: Called by Fetch on redirect
   - get_resteer_ack(tid): Returns True in the same cycle as bac_resteer
 
@@ -25,7 +25,7 @@ from pymtl3 import *
 from .bpred_unit_cl import BPredUnitCL
 from .ftq_cl import FTQCL
 from .interfaces.bac_ctrl_ifc import (
-    BACTickReq,
+    BACBackwardCtrlBus,
     BACTickResp,
 )
 from .interfaces.bpu_btb_ifc import (
@@ -120,7 +120,7 @@ class BACCL(Component):
       - FTQFull implies ftq.is_full() == True
 
     Interface contract:
-      - tick_req_ifc: Buffer a single BACTickReq (covers all threads)
+      - backward_ctrl: Buffer a single BACBackwardCtrlBus (covers all threads)
         for processing during sim_tick(). Call before sim_tick().
         Processed by @update_once up_tick.
       - _tick_resp[tid]: Per-thread BACTickResp after sim_tick().
@@ -190,8 +190,8 @@ class BACCL(Component):
         s._next_bacPC = [0] * num_threads
         s._next_bacStatus = [BACStatus.Idle] * num_threads
 
-        # --- Per-thread buffered tick requests (written by tick_req_ifc, consumed by @update_once) ---
-        s._pending_tick_req = [None] * num_threads
+        # --- Per-thread buffered backward control bus (written by backward_ctrl, consumed by @update_once) ---
+        s._pending_backward_ctrl = [None] * num_threads
 
         # --- Per-thread tick response (written by @update_once up_tick, readable after sim_tick) ---
         s._tick_resp = [BACTickResp() for _ in range(num_threads)]
@@ -243,8 +243,8 @@ class BACCL(Component):
             Results written to _tick_resp[tid].
             """
             for tid in range(s._num_threads):
-                tick_req = s._pending_tick_req[tid]
-                s._pending_tick_req[tid] = None  # Clear after consumption
+                tick_req = s._pending_backward_ctrl[tid]
+                s._pending_backward_ctrl[tid] = None  # Clear after consumption
 
                 old_status = s._next_bacStatus[tid]
                 old_pc = s._next_bacPC[tid]
@@ -432,7 +432,7 @@ class BACCL(Component):
             # Must gate on _reg_bacStatus (committed state) to guarantee
             # the Squashing transient persists through at least one @update_ff
             # commit before transitioning. Using _next_bacStatus would allow
-            # bac_resteer + tick_req in the same cycle to skip Squashing
+            # bac_resteer + bac_req in the same cycle to skip Squashing
             # entirely, losing the resteer_ack signal (BAC Block Spec Section 3.6).
             if s._reg_bacStatus[tid] == BACStatus.Squashing:
                 s._next_bacStatus[tid] = BACStatus.Running
@@ -740,18 +740,18 @@ class BACCL(Component):
         # Wired to actual methods AFTER method definitions.
         # ===================================================================
 
-        # Tick request interface (BAC Block Spec Section 2.1) — buffers tick_req for @update_once up_tick
-        def _receive_tick_req(req):
-            """Buffer tick request for @update_once processing.
+        # Backward control bus interface (BAC Block Spec Section 1.5) — buffers bac_req for @update_once up_tick
+        def _receive_backward_ctrl(req):
+            """Buffer backward control bus request for @update_once processing.
 
-            The caller provides a single BACTickReq covering all threads.
+            The caller provides a single BACBackwardCtrlBus covering all threads.
             Stored for up_tick() to process during sim_tick().
             """
             for tid in range(s._num_threads):
-                s._pending_tick_req[tid] = req
+                s._pending_backward_ctrl[tid] = req
 
-        s.tick_req_ifc = CalleeIfcCL(
-            method=_receive_tick_req, rdy=lambda: True, Type=BACTickReq
+        s.backward_ctrl = CalleeIfcCL(
+            method=_receive_backward_ctrl, rdy=lambda: True, Type=BACBackwardCtrlBus
         )
 
         # Fetch -> BAC resteering (BAC Block Spec Section 3.6)
@@ -773,7 +773,7 @@ class BACCL(Component):
                     s._next_bacStatus[tid] = BACStatus.Idle
                     s._reg_resteer_ack[tid] = False
                     s._next_resteer_ack[tid] = False
-                    s._pending_tick_req[tid] = None
+                    s._pending_backward_ctrl[tid] = None
                     s._tick_resp[tid] = BACTickResp()
                     s._last_valid_bb_idx[tid] = -1
             else:

@@ -68,9 +68,9 @@ def make_frontend(**kwargs):
 
 
 def make_tick_req(**kwargs):
-    """Create a BACTickReq with default values (all signals quiesced)."""
-    from o3.interfaces.bac_ctrl_ifc import BACTickReq
-    return BACTickReq(**kwargs)
+    """Create a BACBackwardCtrlBus with default values (all signals quiesced)."""
+    from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+    return BACBackwardCtrlBus(**kwargs)
 
 
 def make_backward_ctrl_bus(**kwargs):

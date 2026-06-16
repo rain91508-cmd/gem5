@@ -67,7 +67,7 @@ class TestBACThreadStatusFSM:
 
         # Tick with no signals -> Idle -> Running
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
         assert bac._tick_resp[0].status_change is True
@@ -83,7 +83,7 @@ class TestBACThreadStatusFSM:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
         assert bac.get_pc(0) == 0x2000
@@ -97,7 +97,7 @@ class TestBACThreadStatusFSM:
         bac.sim_tick()
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
@@ -116,7 +116,7 @@ class TestBACThreadStatusFSM:
 
         # Tick should detect FTQFull
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.FTQFull
 
@@ -129,7 +129,7 @@ class TestBACThreadStatusFSM:
         assert bac.ftq.is_full(0) is False
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
@@ -152,7 +152,7 @@ class TestBACThreadStatusFSM:
         assert bac.ftq.is_ready(0) is False
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Idle
 
@@ -162,7 +162,7 @@ class TestBACThreadStatusFSM:
         bac.set_status(0, BACStatus.Running)
 
         tick_req = make_tick_req(bc_drain_stall=[True])
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Idle
 
@@ -181,7 +181,7 @@ class TestCheckSignalsAndUpdate:
             commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst(), branchTaken=True)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
         assert bac.get_pc(0) == 0x2000
@@ -196,7 +196,7 @@ class TestCheckSignalsAndUpdate:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
 
@@ -210,7 +210,7 @@ class TestCheckSignalsAndUpdate:
         )
         # This should process the update and fall through to
         # priority 10 (Idle -> Running)
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         # Status should be Running (after processing update + FTQ ready)
         assert bac.get_status(0) == BACStatus.Running
@@ -228,7 +228,7 @@ class TestCheckSignalsAndUpdate:
             dec_bpu_bb_idx=50,
             dec_bpu_tid=0,
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
         assert bac.get_pc(0) == 0x3000
@@ -245,7 +245,7 @@ class TestCheckSignalsAndUpdate:
             dec_bpu_bb_idx=50,
             dec_bpu_tid=0,
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
 
@@ -264,7 +264,7 @@ class TestCheckSignalsAndUpdate:
             dec_bpu_bb_idx=50,
             dec_bpu_tid=0,
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         # Commit squash should win — PC should be from commit
         assert bac.get_pc(0) == 0x2000
@@ -279,7 +279,7 @@ class TestCheckSignalsAndUpdate:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Squashing
 
@@ -311,7 +311,7 @@ class TestSquashHandling:
         bac.sim_tick()
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
@@ -346,7 +346,7 @@ class TestSquashHandling:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Should have called bpu_squash_req once with pc and bb_idx
@@ -396,7 +396,7 @@ class TestBacResteer:
         bac.sim_tick()
 
         # Cycle N+2: Squashing -> Running
-        bac.tick_req_ifc(make_tick_req())
+        bac.backward_ctrl(make_tick_req())
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
@@ -452,7 +452,7 @@ class TestTickBehavior:
         assert bac.get_status(0) == BACStatus.Idle
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
         assert bac._tick_resp[0].status_change is True
@@ -463,14 +463,14 @@ class TestTickBehavior:
         bac.set_status(0, BACStatus.Idle)
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         # After tick, status should transition to Running (priority 10)
         # But if we force Idle and make FTQ not ready...
         # Actually with FTQ ready, Idle -> Running happens
         # Let's test with Squashing status instead
         bac.set_status(0, BACStatus.Squashing)
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         # Squashing -> Running, but no FT generation this cycle
         # (checkSignalsAndUpdate runs first, sets Running, then FTs generated)
@@ -483,12 +483,12 @@ class TestTickBehavior:
         bac = make_bac()
         # Idle -> Running should set status_change
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac._tick_resp[0].status_change is True
 
         # Running -> Running should NOT set status_change
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac._tick_resp[0].status_change is False
 
@@ -690,7 +690,7 @@ class TestGenerateFetchTargets:
         tick_ftq(bac.ftq)
         assert bac.ftq.is_full(0) is True
         # BAC status transitions to FTQFull on next tick (priority 9)
-        bac.tick_req_ifc(make_tick_req())
+        bac.backward_ctrl(make_tick_req())
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.FTQFull
 
@@ -933,7 +933,7 @@ class TestBPUSquashSemantics:
             commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst(), branchTaken=True)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Should have called bpu_squash_req with bb_idx = mispredicted
@@ -985,7 +985,7 @@ class TestBPUSquashSemantics:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Should have called bpu_squash_req with bb_idx = ftq_anchor_idx
@@ -1019,7 +1019,7 @@ class TestBPUSquashSemantics:
             commit_info=[CommitInfo(pc=0x5000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         assert len(call_log) == 1
@@ -1052,7 +1052,7 @@ class TestBPUSquashSemantics:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # The bb_idx in bpu_squash_req should match what FTQ returns
@@ -1091,7 +1091,7 @@ class TestSpecCrossCheckGaps:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Verify tid was passed in the call
@@ -1125,7 +1125,7 @@ class TestSpecCrossCheckGaps:
             commit_info=[CommitInfo(), CommitInfo(pc=0x2000)],
             bc_bb_idx=[0, 100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         assert len(call_log) == 1
@@ -1172,12 +1172,12 @@ class TestSpecCrossCheckGaps:
         # With buffered FTQ API, FTQFull is detected one cycle later
         # (insert is buffered, is_full() reflects pre-insert state).
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Second tick: up_ftq processes the buffered insert, then
         # up_tick sees is_full() == True and transitions to FTQFull
-        bac.tick_req_ifc(make_tick_req())
+        bac.backward_ctrl(make_tick_req())
         bac.sim_tick()
 
         assert bac.get_status(0) == BACStatus.FTQFull
@@ -1205,7 +1205,7 @@ class TestSpecCrossCheckGaps:
         bac.update_bac_status = tracked_update_bac_status
 
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Status should have changed (Idle -> Running)
@@ -1229,7 +1229,7 @@ class TestSpecCrossCheckGaps:
 
         # Tick with Running status and no signals — no status change
         tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         assert bac._tick_resp[0].status_change is False
@@ -1420,7 +1420,7 @@ class TestBPUSMTAndValidation:
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Should have called bpu_squash_req with the anchor
@@ -1507,7 +1507,7 @@ class TestRound3Gaps:
         tick_req = make_tick_req(
             bc_commit_bb_idx=[42],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Verify BPU update was called with the correct bb_idx
@@ -1537,7 +1537,7 @@ class TestRound3Gaps:
         tick_req = make_tick_req(
             bc_commit_bb_idx=[0],
         )
-        bac.tick_req_ifc(tick_req)
+        bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
         # Verify BPU update was NOT called
