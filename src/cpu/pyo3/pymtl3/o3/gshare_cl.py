@@ -240,8 +240,10 @@ class GshareCL(Component):
           4. DO NOT update counter tables
 
         When squashed=False (commit):
-          1. Train counter tables with ground-truth direction
-          2. Release checkpoint from head
+          1. Restore predict-time GHR from checkpoint
+          2. Train counter tables at prediction-time index
+          3. Replay actual outcome into GHR
+          4. Release checkpoint from head
         """
         # Note: cPred_train_target unused by gshare (target does not affect counter training)
         tid = req.cPred_train_tid
@@ -261,13 +263,30 @@ class GshareCL(Component):
             ) & s._ghr_mask
             # Step 4: DO NOT update counter tables
         else:
-            # Normal train: compute index with current GHR, update counter, consume checkpoint
+            # Step 1: Restore predict-time GHR from checkpoint
+            # The counter must be trained at the prediction-time index,
+            # not the post-replay GHR index.
+            chkpt_ghr = s.ghr[tid]
+            if bb_idx < s._chkpt.depth:
+                entry = s._chkpt.get_by_index(bb_idx)
+                if entry["valid"]:
+                    chkpt_ghr = entry["ghr"]
+
+            # Step 2: Train counter with predict-time GHR
+            s.ghr[tid] = chkpt_ghr
             idx = s._compute_index(req.cPred_train_pc, tid)
             counter = s.counters[idx]
             if req.cPred_train_taken:
                 s.counters[idx] = min(counter + 1, 3)
             else:
                 s.counters[idx] = max(counter - 1, 0)
+
+            # Step 3: Replay actual outcome into GHR
+            s.ghr[tid] = (
+                (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
+            ) & s._ghr_mask
+
+            # Step 4: Release checkpoint
             if bb_idx < s._chkpt.depth:
                 s._chkpt.release_head(tid)
 
