@@ -52,8 +52,10 @@ from riscv.decoder import (
     decode_numDestRegs,
     decode_numSrcRegs,
     decode_opClass,
+    decode_branch_flag,
 )
 from riscv.decoder import Decoder as RiscvDecoder
+from pyisa.riscv.runtime import BranchFlags
 
 # ---------------------------------------------------------------------------
 # Decode FSM states (Spec Section 6)
@@ -683,16 +685,21 @@ class DecodeCL(Component):
 
             Spec reference: Decode Block Spec Section 3.2, Section 6.
             Uses pyisa per-field decode functions for opClass, register counts,
-            and destination register indices. The full decoder is used only for
-            branch flags and branch target computation (no per-field functions
-            exist yet for IsBranch, IsCall, etc.).
-            
+            destination register indices, and branch flags. The full decoder is
+            eliminated; branch flags use decode_branch_flag() which returns all
+            7 booleans in one decode-tree traversal without creating an instruction
+            object. The full decoder is only needed lazily in _compute_branch_target
+            for the branch_target(pc) method.
+
             In hardware, each per-field decoder shares the decode tree and
             extracts only the specific bits needed, reducing area vs. a full
             instruction object instantiation.
             fd_inst_static_opcode carries the raw machine instruction
             encoding from Fetch; Decode preserves it and stores the
             opClass separately in fd_inst_op_class.
+            
+            Returns:
+                BranchFlags namedtuple with all 7 branch flags, or None if machInst is 0.
             """
             if machInst == 0:
                 # No valid encoding — leave (D) fields at defaults
@@ -738,81 +745,86 @@ class DecodeCL(Component):
             # Per-field: canIssue (Spec Section 1.3)
             inst.fd_inst_can_issue = (inst.fd_inst_num_srcs == 0)
 
-            # Full decoder: branch flags only (Spec Section 1.3)
-            # IsBranch, IsCall, etc. are not yet available as per-field functions.
-            decoded = s._decoder.decode_inst(machInst)
-            if decoded is not None:
-                inst.fd_inst_is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
-                inst.fd_inst_is_call = decoded.IsCall
-                inst.fd_inst_is_return = decoded.IsReturn
-                inst.fd_inst_is_uncond = decoded.IsUncondControl
+            # Per-field: branch flags via decode_branch_flag (Phase 2b)
+            # Returns all 7 booleans in one decode-tree traversal,
+            # avoiding full instruction object construction.
+            flags = decode_branch_flag(machInst)
+            inst.fd_inst_is_branch = flags.isBranch or flags.isCondControl or flags.isUncondControl
+            inst.fd_inst_is_call = flags.isCall
+            inst.fd_inst_is_return = flags.isReturn
+            inst.fd_inst_is_uncond = flags.isUncondControl
 
-                # Branch type (Spec Section 1.3, matches BACCL BranchType)
-                if decoded.IsReturn:
-                    inst.fd_inst_branch_type = BranchType.Return
-                elif decoded.IsCall and decoded.IsDirectControl:
-                    inst.fd_inst_branch_type = BranchType.CallDirect
-                elif decoded.IsCall and decoded.IsIndirectControl:
-                    inst.fd_inst_branch_type = BranchType.CallIndirect
-                elif decoded.IsCondControl and decoded.IsDirectControl:
-                    inst.fd_inst_branch_type = BranchType.DirectCond
-                elif decoded.IsUncondControl and decoded.IsDirectControl:
-                    inst.fd_inst_branch_type = BranchType.DirectUncond
-                elif decoded.IsCondControl and decoded.IsIndirectControl:
-                    inst.fd_inst_branch_type = BranchType.IndirectCond
-                elif decoded.IsUncondControl and decoded.IsIndirectControl:
-                    inst.fd_inst_branch_type = BranchType.IndirectUncond
-                else:
-                    inst.fd_inst_branch_type = BranchType.NoBranch
+            # Branch type from per-field flags (Spec Section 1.3, matches BACCL BranchType)
+            if flags.isReturn:
+                inst.fd_inst_branch_type = BranchType.Return
+            elif flags.isCall and flags.isDirectControl:
+                inst.fd_inst_branch_type = BranchType.CallDirect
+            elif flags.isCall and flags.isIndirectControl:
+                inst.fd_inst_branch_type = BranchType.CallIndirect
+            elif flags.isCondControl and flags.isDirectControl:
+                inst.fd_inst_branch_type = BranchType.DirectCond
+            elif flags.isUncondControl and flags.isDirectControl:
+                inst.fd_inst_branch_type = BranchType.DirectUncond
+            elif flags.isCondControl and flags.isIndirectControl:
+                inst.fd_inst_branch_type = BranchType.IndirectCond
+            elif flags.isUncondControl and flags.isIndirectControl:
+                inst.fd_inst_branch_type = BranchType.IndirectUncond
+            else:
+                inst.fd_inst_branch_type = BranchType.NoBranch
 
-            return decoded
+            return flags
 
         # ===================================================================
         # Helper: compute branch target for early mispredict
         # (Spec Section 3.3 branch target adder)
         # ===================================================================
 
-        def _compute_branch_target(inst, decoded, machInst):
+        def _compute_branch_target(inst, branch_flags, machInst):
             """Compute actual branch target for direct PC-relative branches.
 
             Spec reference: Decode Block Spec Section 3.3.
-            Uses pyisa branch_target(pc) when available, otherwise
-            extracts immediate from RISC-V instruction encoding.
+            Uses BranchFlags for branch classification (avoids full decoder
+            object). Calls full decoder lazily only for branch_target(pc)
+            method when pyisa provides it.
             Returns None for indirect branches (cannot resolve at decode).
             """
-            if decoded.IsIndirectControl:
+            if branch_flags.isIndirectControl:
                 # JALR / indirect — cannot resolve without reading register file
                 return None
 
             pc = inst.fd_inst_pc
 
-            # Try pyisa branch_target method first
-            if hasattr(decoded, "branch_target"):
-                try:
+            # Try pyisa branch_target method — need full decoder for this
+            # Only decode when actually needed for mispredict target computation.
+            try:
+                decoded = s._decoder.decode_inst(machInst)
+                if decoded is not None and hasattr(decoded, "branch_target"):
                     target = decoded.branch_target(pc)
                     if target is not None:
                         return target & ((1 << 64) - 1)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
             # Fallback: manual RISC-V immediate extraction
+            # Uses branch_flags instead of decoded, avoiding full decoder in
+            # the common case (e.g., pyisa already handled direct branches).
             is_compressed = (machInst & 0x3) != 0x3
             if is_compressed:
                 # 16-bit compressed instruction
-                if decoded.IsUncondControl:
+                if branch_flags.isUncondControl:
                     # C.J
                     imm = _extract_c_j_imm(machInst)
-                elif decoded.IsCondControl:
+                elif branch_flags.isCondControl:
                     # C.BEQZ / C.BNEZ
                     imm = _extract_c_bnez_imm(machInst)
                 else:
                     return None
             else:
                 # 32-bit instruction
-                if decoded.IsUncondControl:
+                if branch_flags.isUncondControl:
                     # JAL
                     imm = _extract_jal_imm(machInst)
-                elif decoded.IsCondControl:
+                elif branch_flags.isCondControl:
                     # Conditional branch (BEQ, BNE, etc.)
                     imm = _extract_branch_imm(machInst)
                 else:
@@ -824,12 +836,13 @@ class DecodeCL(Component):
         # Helper: check early mispredict (Spec Section 3.3)
         # ===================================================================
 
-        def _check_early_mispredict(inst, decoded, machInst, tid,
+        def _check_early_mispredict(inst, branch_flags, machInst, tid,
                                      squash_req, bpu_req,
                                      ftq_is_branch):
             """Check for early mispredict detection.
 
             Spec reference: Decode Block Spec Section 3.3.
+            Uses BranchFlags (per-field decode) instead of full decoder object.
             Returns True if mispredict detected (breaks decode loop).
 
             Case 1: Control miss — predicted taken but not a control inst.
@@ -841,7 +854,7 @@ class DecodeCL(Component):
                     Sets dec_bpu_squash AND dec_bpu_btb_miss.
                     No pipeline redirect — PlaceholderOnly squash.
             """
-            is_control = decoded.IsCondControl or decoded.IsUncondControl or decoded.IsBranch
+            is_control = branch_flags.isCondControl or branch_flags.isUncondControl or branch_flags.isBranch
 
             # Case 1: Control miss (Spec Section 3.3 Case 1)
             # NOT a branch mispredict — only set dec_bpu_squash
@@ -856,8 +869,8 @@ class DecodeCL(Component):
 
             # Case 2: Direct branch mispredict (Spec Section 3.3 Case 2)
             # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_branch_mispredict
-            if decoded.IsDirectControl and (decoded.IsUncondControl or inst.fd_inst_pred_taken):
-                actual_target = _compute_branch_target(inst, decoded, machInst)
+            if branch_flags.isDirectControl and (branch_flags.isUncondControl or inst.fd_inst_pred_taken):
+                actual_target = _compute_branch_target(inst, branch_flags, machInst)
                 if actual_target is not None and actual_target != (inst.fd_inst_pred_pc & ((1 << 64) - 1)):
                     _initiate_decode_squash(
                         inst, tid, actual_target,
@@ -869,8 +882,8 @@ class DecodeCL(Component):
             # Case 3: BTB miss (Spec Section 3.3 Case 3)
             # Instruction IS a direct branch but FTQ said non-branch
             # → BTB missed it. PlaceholderOnly — no pipeline redirect.
-            if decoded.IsDirectControl and not ftq_is_branch and not inst.fd_inst_pred_taken:
-                actual_target = _compute_branch_target(inst, decoded, machInst)
+            if branch_flags.isDirectControl and not ftq_is_branch and not inst.fd_inst_pred_taken:
+                actual_target = _compute_branch_target(inst, branch_flags, machInst)
                 # Use fallthrough PC as corrected_pc (no redirect at decode)
                 corrected_pc = (inst.fd_inst_pc + inst.fd_inst_size) & ((1 << 64) - 1)
                 _initiate_decode_squash(
@@ -1143,19 +1156,20 @@ class DecodeCL(Component):
 
                     # Save FTQ's is_branch from fd_inst_ftq_is_branch.
                     # fd_inst_is_branch is set by pyisa pre-decode (in Fetch);
-                    # _populate_d_fields overwrites it with the full decode result.
+                    # _populate_d_fields overwrites it with decode_branch_flag result.
                     # The original FTQ flag (from FTQ head) is carried in
                     # fd_inst_ftq_is_branch and is needed for BTB miss detection
                     # (Case 3 in _check_early_mispredict).
                     ftq_is_branch = inst.fd_inst_ftq_is_branch
 
-                    # Populate (D) fields using pyisa decoder (Spec Section 3.2)
-                    decoded = _populate_d_fields(inst, machInst)
+                    # Populate (D) fields using per-field pyisa decoders (Spec Section 3.2)
+                    # Returns BranchFlags namedtuple with all 7 branch flags.
+                    branch_flags = _populate_d_fields(inst, machInst)
 
                     # Early mispredict check (Spec Section 3.3)
-                    if decoded is not None:
+                    if branch_flags is not None:
                         mispredict = _check_early_mispredict(
-                            inst, decoded, machInst, selected_tid,
+                            inst, branch_flags, machInst, selected_tid,
                             _squash_req, _bpu_req,
                             ftq_is_branch=ftq_is_branch,
                         )

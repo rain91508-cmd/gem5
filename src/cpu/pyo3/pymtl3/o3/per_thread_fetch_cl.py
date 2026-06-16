@@ -35,7 +35,9 @@ from riscv.decoder import (
     decode_opClass,
     decode_numSrcRegs,
     decode_numDestRegs,
+    decode_branch_flag,
 )
+from pyisa.riscv.runtime import BranchFlags
 
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
@@ -749,11 +751,15 @@ class PerThreadFetchCL(Component):
         if tick_req.pt_ftq_head_valid:
             # Lower-bound check: PC must be within FTQ entry range
             if s._next_pc < tick_req.pt_ftq_start_pc:
-                # PC is below FTQ range -- resteer to current PC
-                s._resp.pt_bac_resteer_req_valid = True
-                s._resp.pt_bac_resteer_req_pc = s._next_pc
-                s._next_status = FetchStatus.FtqWait
-                return
+                # PC is below FTQ range -- sync to FTQ head's start_pc.
+                # This happens when the per-thread fetch transitions from
+                # Idle (PC=0) to Running after a BAC resteer: the FTQ
+                # head has new entries at the resteer PC, but the per-thread
+                # fetch's PC hasn't been synced yet.  Issuing a BAC resteer
+                # would create an infinite loop (BAC resteers to new PC,
+                # per-thread fetch resteers back to stale PC).
+                # Instead, advance _next_pc to the FTQ head's start_pc.
+                s._next_pc = tick_req.pt_ftq_start_pc
             # Upper-bound check: PC has exceeded FTQ entry
             if s._next_pc >= tick_req.pt_ftq_end_pc:
                 s._resp.pt_bac_resteer_req_valid = True
@@ -1093,32 +1099,32 @@ class PerThreadFetchCL(Component):
                 is_nop = (op_class_str == "No_OpClass")
                 can_issue = (num_srcs == 0)
 
-                # Full decoder: branch flags only (no per-field functions exist yet
-                # for IsBranch, IsCall, IsReturn, etc.)
-                decoded = s._decoder.decode_inst(machInst)
-                if decoded is not None:
-                    is_branch = decoded.IsBranch or decoded.IsCondControl or decoded.IsUncondControl
-                    is_call = decoded.IsCall
-                    is_return = decoded.IsReturn
-                    is_uncond = decoded.IsUncondControl
+                # Per-field: branch flags via decode_branch_flag (Phase 2b)
+                # Returns all 7 branch flags in one decode-tree traversal,
+                # avoiding full instruction object construction.
+                flags = decode_branch_flag(machInst)
+                is_branch = flags.isBranch or flags.isCondControl or flags.isUncondControl
+                is_call = flags.isCall
+                is_return = flags.isReturn
+                is_uncond = flags.isUncondControl
 
-                    # Branch type (Spec Section 2.5)
-                    if decoded.IsReturn:
-                        branch_type = BranchType.Return
-                    elif decoded.IsCall and decoded.IsDirectControl:
-                        branch_type = BranchType.CallDirect
-                    elif decoded.IsCall and decoded.IsIndirectControl:
-                        branch_type = BranchType.CallIndirect
-                    elif decoded.IsCondControl and decoded.IsDirectControl:
-                        branch_type = BranchType.DirectCond
-                    elif decoded.IsUncondControl and decoded.IsDirectControl:
-                        branch_type = BranchType.DirectUncond
-                    elif decoded.IsCondControl and decoded.IsIndirectControl:
-                        branch_type = BranchType.IndirectCond
-                    elif decoded.IsUncondControl and decoded.IsIndirectControl:
-                        branch_type = BranchType.IndirectUncond
-                    else:
-                        branch_type = BranchType.NoBranch
+                # Branch type from per-field flags (Spec Section 2.5)
+                if flags.isReturn:
+                    branch_type = BranchType.Return
+                elif flags.isCall and flags.isDirectControl:
+                    branch_type = BranchType.CallDirect
+                elif flags.isCall and flags.isIndirectControl:
+                    branch_type = BranchType.CallIndirect
+                elif flags.isCondControl and flags.isDirectControl:
+                    branch_type = BranchType.DirectCond
+                elif flags.isUncondControl and flags.isDirectControl:
+                    branch_type = BranchType.DirectUncond
+                elif flags.isCondControl and flags.isIndirectControl:
+                    branch_type = BranchType.IndirectCond
+                elif flags.isUncondControl and flags.isIndirectControl:
+                    branch_type = BranchType.IndirectUncond
+                else:
+                    branch_type = BranchType.NoBranch
             except Exception:
                 pass  # pyisa decode failed; leave fields at defaults
 
