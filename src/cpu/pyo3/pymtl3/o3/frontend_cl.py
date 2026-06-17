@@ -31,6 +31,7 @@ from pymtl3 import *
 from .bac_cl import BACCL
 from .decode_cl import DecodeCL
 from .fetch_cl import FetchCL
+from .storage_manager_cl import StorageManagerCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus, BACTickResp
 from .interfaces.fetch_icache_ifc import FetchToICacheReq, ICacheToFetchResp
@@ -377,11 +378,11 @@ class FrontendCL(Component):
         ftq_head_valid = False
         ftq_pending_insert = s.bac.ftq._pending_insert is not None
         for tid in range(s._max_threads):
-            sm = s.bac.ftq._sm
-            curr = sm.head[tid]
-            while curr != sm.INVALID:
+            sm = s.bac.ftq.sm
+            curr = sm.head(tid)
+            while curr != StorageManagerCL.INVALID:
                 ftq_count += 1
-                curr = sm.next[curr]
+                curr = sm.next_ptr(curr)
             if tid == 0:
                 ftq_head_valid = s.bac.ftq.is_ready(tid)
         parts.append(f"FTQ:[cnt={ftq_count} hv={int(ftq_head_valid)} pi={int(ftq_pending_insert)}]")

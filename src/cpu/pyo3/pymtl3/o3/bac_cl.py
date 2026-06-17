@@ -24,6 +24,7 @@ from pymtl3 import *
 
 from .bpred_unit_cl import BPredUnitCL
 from .ftq_cl import FTQCL
+from .storage_manager_cl import StorageManagerCL
 from .interfaces.bac_ctrl_ifc import (
     BACBackwardCtrlBus,
     BACTickResp,
@@ -847,13 +848,12 @@ class BACCL(Component):
     def _count_entries(sm, tid):
         """Count entries in a StorageManager for thread tid (debug/trace only)."""
         count = 0
-        curr = sm.head[tid]
-        for _ in range(sm.depth):
-            if curr == sm.INVALID:
+        curr = sm.head(tid)
+        for _ in range(sm.depth()):
+            if curr == StorageManagerCL.INVALID:
                 break
             count += 1
-            # FTQ StorageManager uses self.next, BPU StorageManager uses self.next_ptr
-            curr = sm.next[curr] if hasattr(sm, 'next') else sm.next_ptr[curr]
+            curr = sm.next_ptr(curr)
         return count
 
     def line_trace(s):
@@ -866,7 +866,7 @@ class BACCL(Component):
             status = s._next_bacStatus[tid]
             pc = s._next_bacPC[tid]
             ack = s._next_resteer_ack[tid]
-            ftq_cnt = s._count_entries(s.ftq._sm, tid)
+            ftq_cnt = s._count_entries(s.ftq.sm, tid)
             parts.append(f"T{tid}:{status.name}:0x{pc:x}:ack={int(ack)}:ftq={ftq_cnt}")
         bpu_hist = sum(s._count_entries(s.bpu.hist_buf, tid) for tid in range(s._num_threads))
         return "BAC:[" + " ".join(parts) + f"] BPU:hist={bpu_hist}"

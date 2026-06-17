@@ -149,7 +149,7 @@ class TestBimodalSquash:
         resp = b.lookup_req(lookup_req)
         b.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert b._chkpt.head[0] != b._chkpt.INVALID
+        assert b.chkpt.head(0) != b.chkpt.INVALID
 
         # Squash should keep the anchor entry (squash_to keeps anchor)
         squash_req = CPredSquashToReq(
@@ -160,7 +160,7 @@ class TestBimodalSquash:
         b.squash_to_req(squash_req)
         b.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
-        assert b._chkpt.head[0] != b._chkpt.INVALID
+        assert b.chkpt.head(0) != b.chkpt.INVALID
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +210,7 @@ class TestBimodalTrainSquashed:
         )
         b.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert b._chkpt.head[0] != b._chkpt.INVALID
+        assert b.chkpt.head(0) != b.chkpt.INVALID
         b.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -223,4 +223,4 @@ class TestBimodalTrainSquashed:
             )
         )
         b.sim_tick()
-        assert b._chkpt.head[0] == b._chkpt.INVALID
+        assert b.chkpt.head(0) == b.chkpt.INVALID

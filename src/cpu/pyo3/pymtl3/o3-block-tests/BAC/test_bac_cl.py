@@ -10,7 +10,7 @@ import sys
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import (
+from .conftest import (
     make_bac,
     make_bpu,
     make_ftq_insert_req,
@@ -25,13 +25,13 @@ from o3.storage_manager_cl import StorageManager
 
 def _count_entries(sm):
     total = 0
-    for tid in range(len(sm.head)):
-        curr = sm.head[tid]
-        for _ in range(sm.depth):
+    for tid in range(sm._num_threads):
+        curr = sm.head(tid)
+        for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
                 break
             total += 1
-            curr = sm.next_ptr[curr]
+            curr = sm.next_ptr(curr)
     return total
 
 from o3.bac_cl import (
@@ -1350,8 +1350,8 @@ class TestBPUSMTAndValidation:
         idx0 = bpu.hist_buf.alloc(0)
         # Allocate for thread 1
         idx1 = bpu.hist_buf.alloc(1)
-        # Commit pending allocs (alloc() only reserves; commit writes to SRAM)
-        bpu.hist_buf.commit_pending_allocs()
+        # Commit pending allocs (alloc() only reserves; sim_tick commits to SRAM)
+        bpu.sim_tick()
 
         # Both should succeed
         assert idx0 >= 0, "hist_buf.alloc for tid=0 should succeed"

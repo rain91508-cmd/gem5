@@ -47,6 +47,7 @@ from .interfaces.ftq_read_head_ifc import (
     ReadHeadReq,
     ReadHeadResp,
 )
+from .storage_manager_cl import StorageManagerCL
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
@@ -78,113 +79,6 @@ class FTQEntry:
     bb_idx: int = 0
     bpu_history_valid: bool = False
     valid: bool = False
-
-
-# ---------------------------------------------------------------------------
-# StorageManager — per-thread linked-list storage in shared SRAM
-# ---------------------------------------------------------------------------
-
-
-class StorageManager:
-    """Per-thread StorageManager with linked-list pointers in shared SRAM.
-
-    Spec reference: Section 9.6 - StorageManager with per-thread
-    head/tail/count and free list.
-    """
-
-    INVALID = -1
-
-    def __init__(self, ftq_entries, max_threads):
-        self.depth = ftq_entries  # compile-time constant for bounded iteration
-        self.entries = [FTQEntry() for _ in range(ftq_entries)]
-        self.head = [self.INVALID] * max_threads
-        self.tail = [self.INVALID] * max_threads
-        self.count = [0] * max_threads
-        self.next = [self.INVALID] * ftq_entries
-        self.valid = [False] * ftq_entries
-        # Free list: initially all entries are free, linked 0->1->...->N-1
-        self.free_head = 0
-        for i in range(ftq_entries - 1):
-            self.next[i] = i + 1
-        self.next[ftq_entries - 1] = self.INVALID
-
-    def allocate(self):
-        """Pop from free list, return index. Returns INVALID if full."""
-        if self.free_head == self.INVALID:
-            return self.INVALID
-        idx = self.free_head
-        self.free_head = self.next[idx]
-        self.valid[idx] = True
-        self.next[idx] = self.INVALID
-        return idx
-
-    def free(self, idx):
-        """Push to free list."""
-        self.valid[idx] = False
-        self.entries[idx].valid = False
-        self.next[idx] = self.free_head
-        self.free_head = idx
-
-    def push_back(self, tid):
-        """Allocate a slot, link it to tid's tail, return the index.
-
-        Entry data must be written by the caller after this call.
-        Returns INVALID if no free slot.
-        """
-        idx = self.allocate()
-        if idx == self.INVALID:
-            return self.INVALID
-        if self.tail[tid] == self.INVALID:
-            self.head[tid] = idx
-        else:
-            self.next[self.tail[tid]] = idx
-        self.tail[tid] = idx
-        self.count[tid] += 1
-        return idx
-
-    def pop_front(self, tid):
-        """Remove and return head entry for tid. Returns None if empty."""
-        if self.count[tid] == 0:
-            return None
-        idx = self.head[tid]
-        entry = self.entries[idx]
-        self.head[tid] = self.next[idx]
-        if self.head[tid] == self.INVALID:
-            self.tail[tid] = self.INVALID
-        self.count[tid] -= 1
-        self.free(idx)
-        return entry
-
-    def peek_front(self, tid):
-        """Return head entry for tid without removing. Returns None if empty."""
-        if self.count[tid] == 0:
-            return None
-        return self.entries[self.head[tid]]
-
-    def clear(self, tid):
-        """Free all entries for tid, reset head/tail/count.
-        Bounded by depth (compile-time constant) for RTL convertibility.
-        """
-        idx = self.head[tid]
-        for _ in range(self.depth):
-            if idx == self.INVALID:
-                break
-            next_idx = self.next[idx]
-            self.free(idx)
-            idx = next_idx
-        self.head[tid] = self.INVALID
-        self.tail[tid] = self.INVALID
-        self.count[tid] = 0
-
-    def find_oldest_bpu_anchor(self, tid):
-        """Return head entry's bb_idx (O(1) lookup). Non-branch entries inherit
-        the most recent branch entry's bb_idx, so head entry's bb_idx is always
-        the oldest anchor. Returns INVALID (-1) if FTQ is empty.
-        """
-        if self.count[tid] == 0:
-            return self.INVALID
-        entry = self.entries[self.head[tid]]
-        return entry.bb_idx
 
 
 # ---------------------------------------------------------------------------
@@ -220,10 +114,15 @@ class FTQCL(Component):
         s._ftq_entries = ftq_entries
         s._max_threads = max_threads
 
-        # --- StorageManager (Section 9.6) ---
-        s._sm = StorageManager(ftq_entries, max_threads)
-        # Alias for test compatibility: _entries points to same list
-        s._entries = s._sm.entries
+        # --- StorageManager (Section 9.6) — unified Component ---
+        s.sm = StorageManagerCL(
+            depth=ftq_entries,
+            num_threads=max_threads,
+            entry_factory=lambda: FTQEntry(),
+            support_squash_at_idx=False,
+        )
+        # Note: s.sm.data is not available until after elaborate().
+        # Tests that need direct entry access should use s.sm.data.
 
         # --- Per-thread FTQ status ---
         s._ftq_status = [FTQCL.VALID] * max_threads
@@ -277,7 +176,7 @@ class FTQCL(Component):
             return True
 
         def bac_to_ftq_rdy():
-            return s._sm.free_head != StorageManager.INVALID
+            return not s.sm.is_full()
 
         s.bac_to_ftq = CalleeIfcCL(
             method=bac_to_ftq_method, rdy=bac_to_ftq_rdy
@@ -300,13 +199,13 @@ class FTQCL(Component):
             """
             head_ready = (
                 s._ftq_status[tid] != FTQCL.INVALID
-                and s._sm.count[tid] > 0
+                and s.sm.count(tid) > 0
             )
             req = FtqToFetchReq(
                 ftq_head_valid=s._head_valid[tid],
                 ftq_head_entry=s._head_reg[tid],
                 ftq_head_ready=head_ready,
-                ftq_entry_count=s._sm.count[tid],
+                ftq_entry_count=s.sm.count(tid),
                 ftq_tid=tid,
             )
             # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
@@ -332,9 +231,9 @@ class FTQCL(Component):
                 s._head_valid[tid] and s._ftq_status[tid] != FTQCL.INVALID
             )
             head_ready = (
-                s._ftq_status[tid] != FTQCL.INVALID and s._sm.count[tid] > 0
+                s._ftq_status[tid] != FTQCL.INVALID and s.sm.count(tid) > 0
             )
-            entry_count = s._sm.count[tid]
+            entry_count = s.sm.count(tid)
             return ReadHeadResp(
                 head_valid=head_valid,
                 head_entry=s._head_reg[tid],
@@ -350,7 +249,7 @@ class FTQCL(Component):
             Per-thread fullness based on _sm.count[tid].
             Spec reference: Section 2.8, Section 3.6.
             """
-            return s._sm.count[tid] >= s._ftq_entries
+            return s.sm.count(tid) >= s._ftq_entries
 
         s.is_full = CalleeIfcCL(method=is_full_method)
 
@@ -369,7 +268,7 @@ class FTQCL(Component):
             Returns True if status != INVALID and there are entries for tid.
             Spec reference: Section 2.8.
             """
-            return s._ftq_status[tid] != FTQCL.INVALID and s._sm.count[tid] > 0
+            return s._ftq_status[tid] != FTQCL.INVALID and s.sm.count(tid) > 0
 
         s.is_head_ready = CalleeIfcCL(method=is_head_ready_method)
 
@@ -378,7 +277,7 @@ class FTQCL(Component):
 
             Spec reference: Section 2.8.
             """
-            return s._sm.count[tid]
+            return s.sm.count(tid)
 
         s.size = CalleeIfcCL(method=size_method)
 
@@ -388,7 +287,7 @@ class FTQCL(Component):
             Per-thread based on _sm.count[tid].
             Spec reference: Section 2.8.
             """
-            return s._ftq_entries - s._sm.count[tid]
+            return s._ftq_entries - s.sm.count(tid)
 
         s.num_free_entries = CalleeIfcCL(method=num_free_entries_method)
 
@@ -397,7 +296,7 @@ class FTQCL(Component):
 
             Spec reference: Section 2.8.
             """
-            return s._sm.count[tid] == 0
+            return s.sm.count(tid) == 0
 
         s.is_empty = CalleeIfcCL(method=is_empty_method)
 
@@ -416,7 +315,7 @@ class FTQCL(Component):
             return True
 
         def insert_rdy():
-            return s._sm.free_head != StorageManager.INVALID
+            return not s.sm.is_full()
 
         s.insert = CalleeIfcCL(method=insert_method, rdy=insert_rdy)
 
@@ -430,9 +329,9 @@ class FTQCL(Component):
             tid = req.tid
             s._pending_pop_tid = tid
             # Return immediate response based on current state
-            if s._sm.count[tid] == 0:
+            if s.sm.count(tid) == 0:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
-            head_entry = s._sm.peek_front(tid)
+            head_entry = s.sm.peek_front(tid)
             if head_entry is None:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
@@ -502,7 +401,7 @@ class FTQCL(Component):
             Pure combinational read (no state mutation).
             Spec reference: Section 2.11 - get_oldest_bpu_anchor.
             """
-            return s._sm.find_oldest_bpu_anchor(tid)
+            return s.sm.find_oldest_bpu_anchor(tid)
 
         s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method)
 
@@ -513,20 +412,9 @@ class FTQCL(Component):
         @update_ff
         def up_ftq():
             if s.reset:
-                # Reset all state — every variable gets an explicit reset value
-                for i in range(s._ftq_entries):
-                    s._sm.entries[i].valid = False
-                    s._sm.valid[i] = False
-                    s._sm.next[i] = (
-                        (i + 1)
-                        if i < s._ftq_entries - 1
-                        else StorageManager.INVALID
-                    )
-                s._sm.free_head = 0
+                # Reset all FTQ state — every variable gets an explicit reset value.
+                # StorageManagerCL handles its own reset via its @update_ff block.
                 for tid in range(s._max_threads):
-                    s._sm.head[tid] = StorageManager.INVALID
-                    s._sm.tail[tid] = StorageManager.INVALID
-                    s._sm.count[tid] = 0
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_reg[tid] = None
                     s._head_valid[tid] = False
@@ -539,7 +427,13 @@ class FTQCL(Component):
                 for tid in range(s._max_threads):
                     s._pending_push_to_fetch[tid] = False
             else:
+                # Commit pending allocs from previous cycle before processing
+                # (StorageManagerCL's @update_ff may or may not have run yet)
+                s.sm._commit_pending_allocs()
                 s._process_update_ff()
+                # Commit pending allocs from this cycle's push_back
+                # (StorageManagerCL's @update_ff may have already run)
+                s.sm._commit_pending_allocs()
 
         # ------------------------------------------------------------------
         # @update_once — dispatch pending head pushes to Fetch
@@ -578,7 +472,7 @@ class FTQCL(Component):
             for tid in range(s._max_threads):
                 if s._sram_read_pending[tid]:
                     s._sram_read_pending[tid] = False
-                    head_entry = s._sm.peek_front(tid)
+                    head_entry = s.sm.peek_front(tid)
                     if head_entry is not None:
                         s._head_reg[tid] = _entry_to_head_entry(head_entry)
                         s._head_valid[tid] = True
@@ -595,10 +489,10 @@ class FTQCL(Component):
             for tid in range(s._max_threads):
                 if s._pending_clear_head_history[tid]:
                     s._pending_clear_head_history[tid] = False
-                    if s._sm.count[tid] > 0:
-                        idx = s._sm.head[tid]
-                        s._sm.entries[idx].bpu_history_valid = False
-                        s._sm.entries[idx].bb_idx = 0
+                    if s.sm.count(tid) > 0:
+                        idx = s.sm.head(tid)
+                        s.sm.data[idx].bpu_history_valid = False
+                        s.sm.data[idx].bb_idx = 0
                         # Also update head_reg if it matches
                         if s._head_valid[tid] and s._head_reg[tid] is not None:
                             s._head_reg[tid].bpu_history_valid = False
@@ -616,7 +510,7 @@ class FTQCL(Component):
                     # reset_state supersedes all other pending signals
                     s._pending_squash[tid] = False
                     # Clear all entries for tid, set VALID
-                    s._sm.clear(tid)
+                    s.sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
@@ -627,7 +521,7 @@ class FTQCL(Component):
                     _control_signal_tids.add(tid)
                     s._pending_squash[tid] = False
                     # Clear all entries for tid, set VALID
-                    s._sm.clear(tid)
+                    s.sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
@@ -638,7 +532,7 @@ class FTQCL(Component):
             if s._pending_pop_tid is not None:
                 tid = s._pending_pop_tid
                 s._pending_pop_tid = None
-                head_entry = s._sm.peek_front(tid)
+                head_entry = s.sm.peek_front(tid)
                 if head_entry is not None:
                     # Failure Case 1: bpu_history_valid=1
                     # -> set INVALID, entry NOT removed
@@ -650,7 +544,7 @@ class FTQCL(Component):
                         s._pending_push_to_fetch[tid] = True
                     # Success: remove entry, set _sram_read_pending
                     else:
-                        s._sm.pop_front(tid)
+                        s.sm.pop_front(tid)
                         s._head_valid[tid] = False
                         s._sram_read_pending[tid] = True
                         # Head will be updated in Phase 1 of next cycle
@@ -666,11 +560,11 @@ class FTQCL(Component):
                 if tid not in _control_signal_tids:
                     if (
                         s._ftq_status[tid] != FTQCL.INVALID
-                        and s._sm.free_head != StorageManager.INVALID
+                        and not s.sm.is_full()
                     ):
-                        idx = s._sm.push_back(tid)
-                        if idx != StorageManager.INVALID:
-                            entry = s._sm.entries[idx]
+                        idx = s.sm.push_back(tid)
+                        if idx != StorageManagerCL.INVALID:
+                            entry = s.sm.data[idx]
                             entry.tid = req.ftq_tid
                             entry.start_pc = req.ftq_start_pc
                             entry.end_pc = req.ftq_end_pc
@@ -685,7 +579,7 @@ class FTQCL(Component):
                             # If inserting into empty queue for this tid,
                             # forward data to _head_reg immediately
                             if (
-                                s._sm.count[tid] == 1
+                                s.sm.count(tid) == 1
                                 and not s._head_valid[tid]
                             ):
                                 s._head_reg[tid] = _entry_to_head_entry(

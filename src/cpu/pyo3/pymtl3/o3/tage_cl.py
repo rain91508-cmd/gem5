@@ -152,7 +152,7 @@ class TAGECL(Component):
         s.path_hist = [0] * num_threads
 
         # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
-        s._chkpt = StorageManager(
+        s.chkpt = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: {
@@ -169,7 +169,7 @@ class TAGECL(Component):
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
             method=s._lookup_req_method,
-            rdy=lambda: not s._chkpt.is_full(),
+            rdy=lambda: not s.chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
@@ -220,15 +220,20 @@ class TAGECL(Component):
                     s.path_hist[tid] = 0
 
                 # Reset checkpoint SRAM
-                s._chkpt.reset()
+                s._do_reset_chkpt()
 
                 # Clear pending operations
                 s._pending_updates.clear()
                 return
 
-            # Commit pending allocations (write checkpoint data to SRAM)
-            s._chkpt.commit_pending_allocs()
             # Normal cycle: process all pending operations
+            # Commit pending StorageManager allocations before processing
+            # operations that read from checkpoint SRAM.
+            # This ensures that allocations from the combinational phase
+            # (e.g., lookup) are committed to SRAM before @update_ff
+            # operations (train, squash_to) try to read them.
+            s.chkpt._commit_pending_allocs()
+
             for op_type, req in s._pending_updates:
                 if op_type == "update_hist":
                     s._do_update_hist(req)
@@ -239,6 +244,11 @@ class TAGECL(Component):
             s._pending_updates.clear()
 
         s.up_tage = up_tage
+
+        def _do_reset_chkpt():
+            s.chkpt.reset_storage()
+
+        s._do_reset_chkpt = _do_reset_chkpt
 
     # ------------------------------------------------------------------
     # Index and tag computation
@@ -318,7 +328,7 @@ class TAGECL(Component):
             taken = s.base_table[base_idx] >= 2
 
         # Allocate checkpoint saving current GHR and path_hist
-        chkpt_idx = s._chkpt.alloc(
+        chkpt_idx = s.chkpt.alloc(
             tid,
             {
                 "valid": True,
@@ -365,12 +375,12 @@ class TAGECL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s._chkpt.head[tid]
-        for _ in range(s._chkpt.depth):
+        curr = s.chkpt.head(tid)
+        for _ in range(s.chkpt.depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s._chkpt.next_ptr[curr]
+            curr = s.chkpt.next_ptr(curr)
         return count
 
     def _do_update_hist(s, req):
@@ -409,13 +419,13 @@ class TAGECL(Component):
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR and path_hist from checkpoint
-            if bb_idx >= 0 and bb_idx < s._chkpt.depth:
-                entry = s._chkpt.get_by_index(bb_idx)
+            if bb_idx >= 0 and bb_idx < s.chkpt.depth():
+                entry = s.chkpt.get_by_index(bb_idx)
                 if entry["valid"]:
                     s.ghr[tid] = entry["ghr"]
                     s.path_hist[tid] = entry["path_hist"]
                 # Step 2: Release checkpoint (squash_to — Frontend Block Spec Section 3.5.2)
-                s._chkpt.squash_to(tid, bb_idx)
+                s.chkpt.squash_to(tid, bb_idx)
             # Step 3: If speculative_hist_update (BPredUnit Block Spec Section 2.12), replay correct direction
             if s.speculative_hist_update:
                 s.ghr[tid] = (
@@ -456,7 +466,7 @@ class TAGECL(Component):
                         entry["useful"] = max(entry["useful"] - 1, 0)
 
             # Release checkpoint from head
-            s._chkpt.release_head(tid)
+            s.chkpt.release_head(tid)
 
     def _do_squash_to(s, req):
         """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
@@ -467,12 +477,12 @@ class TAGECL(Component):
         """
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s._chkpt.depth:
+        if bb_idx < 0 or bb_idx >= s.chkpt.depth():
             return
         # Read checkpoint and restore GHR and path_hist
-        entry = s._chkpt.get_by_index(bb_idx)
+        entry = s.chkpt.get_by_index(bb_idx)
         if entry["valid"]:
             s.ghr[tid] = entry["ghr"]
             s.path_hist[tid] = entry["path_hist"]
         # Invalidate all entries from bb_idx to tail
-        s._chkpt.squash_to(tid, bb_idx)
+        s.chkpt.squash_to(tid, bb_idx)

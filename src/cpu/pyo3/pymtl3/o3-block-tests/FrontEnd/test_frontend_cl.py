@@ -23,7 +23,7 @@ import sys
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import (
+from .conftest import (
     make_frontend,
     make_tick_req,
     make_backward_ctrl_bus,

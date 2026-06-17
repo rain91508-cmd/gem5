@@ -96,9 +96,9 @@ class TestTAGELookup:
         resp = t.lookup_req(req)
         t.sim_tick()
         # A checkpoint should have been allocated
-        assert t._chkpt.head[0] != t._chkpt.INVALID
+        assert t.chkpt.head(0) != t.chkpt.INVALID
         # The checkpoint should store the current GHR (0) and path_hist (0)
-        entry = t._chkpt.get_by_index(resp.cPred_lookup_bb_idx)
+        entry = t.chkpt.get_by_index(resp.cPred_lookup_bb_idx)
         assert entry["ghr"] == 0
         assert entry["path_hist"] == 0
 
@@ -160,6 +160,7 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
+        t.sim_tick()  # commit deferred checkpoint allocation
         bb_idx = resp.cPred_lookup_bb_idx
 
         # Mutate GHR and path_hist speculatively
@@ -188,7 +189,7 @@ class TestTAGESquash:
         resp = t.lookup_req(lookup_req)
         t.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert t._chkpt.head[0] != t._chkpt.INVALID
+        assert t.chkpt.head(0) != t.chkpt.INVALID
 
         squash_req = CPredSquashToReq(
             cPred_squash_to_valid=True,
@@ -198,7 +199,7 @@ class TestTAGESquash:
         t.squash_to_req(squash_req)
         t.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
-        assert t._chkpt.head[0] != t._chkpt.INVALID
+        assert t.chkpt.head(0) != t.chkpt.INVALID
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +313,7 @@ class TestTAGETrainSquashed:
         )
         t.sim_tick()
         idx = resp.cPred_lookup_bb_idx
-        assert t._chkpt.head[0] != t._chkpt.INVALID
+        assert t.chkpt.head(0) != t.chkpt.INVALID
         t.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -326,4 +327,4 @@ class TestTAGETrainSquashed:
         )
         t.sim_tick()
         # squash_to keeps the anchor; it will be released during commit
-        assert t._chkpt.head[0] != t._chkpt.INVALID
+        assert t.chkpt.head(0) != t.chkpt.INVALID

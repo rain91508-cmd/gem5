@@ -148,7 +148,7 @@ class SimpleIndirectPredictorCL(Component):
         s.path_hist = [0] * num_threads
 
         # Checkpoint SRAM
-        s._ckpt_sram = StorageManager(
+        s.ckpt_sram = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
@@ -208,14 +208,17 @@ class SimpleIndirectPredictorCL(Component):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
                 # Reset checkpoint SRAM
-                s._ckpt_sram.reset()
+                s._do_reset_ckpt_sram()
                 # Clear pending updates
                 s._pending_updates.clear()
             else:
-                # Commit pending allocations first — writes reserved
-                # checkpoint data to SRAM before any correct/squash_to
-                # operations try to read it.
-                s._ckpt_sram.commit_pending_allocs()
+                # Commit pending StorageManager allocations before processing
+                # operations that read from checkpoint SRAM.
+                # This ensures that allocations from the combinational phase
+                # (e.g., lookup) are committed to SRAM before @update_ff
+                # operations (correct, squash_to, commit) try to read them.
+                s.ckpt_sram._commit_pending_allocs()
+
                 # Process all buffered operations
                 for op_type, req in s._pending_updates:
                     if op_type == "spec_update":
@@ -230,15 +233,20 @@ class SimpleIndirectPredictorCL(Component):
 
         s.up_ipred = up_ipred
 
+        def _do_reset_ckpt_sram():
+            s.ckpt_sram.reset_storage()
+
+        s._do_reset_ckpt_sram = _do_reset_ckpt_sram
+
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s._ckpt_sram.head[tid]
-        for _ in range(s._ckpt_sram.depth):
+        curr = s.ckpt_sram.head(tid)
+        for _ in range(s.ckpt_sram.depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s._ckpt_sram.next_ptr[curr]
+            curr = s.ckpt_sram.next_ptr(curr)
         return count
 
     # ------------------------------------------------------------------
@@ -284,7 +292,7 @@ class SimpleIndirectPredictorCL(Component):
                 break
 
         # Allocate checkpoint saving current GHR and path_hist
-        chkpt_idx = s._ckpt_sram.alloc(
+        chkpt_idx = s.ckpt_sram.alloc(
             tid,
             {
                 "valid": True,
@@ -368,12 +376,12 @@ class SimpleIndirectPredictorCL(Component):
         hist_idx = req.iPred_correct_bb_idx
 
         # Step 1: Read checkpoint
-        ckpt = s._ckpt_sram.get_by_index(hist_idx)
+        ckpt = s.ckpt_sram.get_by_index(hist_idx)
         ckpt_ghr = ckpt["ghr"]
         ckpt_path_hist = ckpt["path_hist"]
 
         # Step 2: Release checkpoint (keep entry, free younger ones)
-        s._ckpt_sram.squash_to(tid, hist_idx)
+        s.ckpt_sram.squash_to(tid, hist_idx)
 
         # Step 3: Compute final GHR and path_hist from checkpoint values
         # (avoids multi-phase dependency: compute from ckpt values, not intermediate writes)
@@ -405,18 +413,18 @@ class SimpleIndirectPredictorCL(Component):
         """
         tid = req.iPred_squash_to_tid
         bb_idx = req.iPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s._ckpt_sram.depth:
+        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
             return
-        ckpt = s._ckpt_sram.get_by_index(bb_idx)
+        ckpt = s.ckpt_sram.get_by_index(bb_idx)
         if ckpt["valid"]:
             s.ghr[tid] = ckpt["ghr"]
             s.path_hist[tid] = ckpt["path_hist"]
-        s._ckpt_sram.squash_to(tid, bb_idx)
+        s.ckpt_sram.squash_to(tid, bb_idx)
 
     def _do_commit(s, req):
         """Commit: release checkpoint (no state restoration needed)."""
         tid = req.iPred_commit_tid
-        s._ckpt_sram.release_head(tid)
+        s.ckpt_sram.release_head(tid)
 
     # ------------------------------------------------------------------
     # Target cache installation

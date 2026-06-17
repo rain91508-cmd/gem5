@@ -9,7 +9,7 @@ popHead Case 2 removal, ft_seqnum_width removal, MaxThreads default change,
 control signal priority change, FSM encoding change).
 """
 
-from conftest import (
+from .conftest import (
     make_ftq,
     make_ftq_insert_req,
     make_pop_head_req,

@@ -9,7 +9,7 @@ concurrent operations, and edge cases.
 Spec reference: FTQ Block Spec Sections 2-3, 9.
 """
 
-from conftest import (
+from .conftest import (
     make_ftq,
     make_ftq_insert_req,
     make_pop_head_req,
@@ -565,9 +565,9 @@ class TestSquashOperations:
 
         ftq.squash(0)
         ftq.sim_tick()
-        assert ftq._sm.head[0] == -1  # StorageManager.INVALID
-        assert ftq._sm.tail[0] == -1  # StorageManager.INVALID
-        assert ftq._sm.count[0] == 0
+        assert ftq.sm.head(0) == -1  # StorageManagerCL.INVALID
+        assert ftq.sm.tail(0) == -1  # StorageManagerCL.INVALID
+        assert ftq.sm.count(0) == 0
 
     def test_squash_from_invalid(self):
         """Squash from INVALID state sets VALID and clears entries."""

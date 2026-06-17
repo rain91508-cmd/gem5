@@ -97,7 +97,7 @@ class BimodalCL(Component):
         s.counters = [0] * num_entries
 
         # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
-        s._chkpt = StorageManager(
+        s.chkpt = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
@@ -109,7 +109,7 @@ class BimodalCL(Component):
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
             method=s._lookup_req_method,
-            rdy=lambda: not s._chkpt.is_full(),
+            rdy=lambda: not s.chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
@@ -137,11 +137,16 @@ class BimodalCL(Component):
             if s.reset:
                 # Reset all state
                 s.counters = [0] * s.num_entries
-                s._chkpt.reset()
+                s._do_reset_chkpt()
                 s._pending_updates.clear()
             else:
-                # Commit pending allocations (write checkpoint data to SRAM)
-                s._chkpt.commit_pending_allocs()
+                # Commit pending StorageManager allocations before processing
+                # operations that read from checkpoint SRAM.
+                # This ensures that allocations from the combinational phase
+                # (e.g., lookup) are committed to SRAM before @update_ff
+                # operations (train, squash_to) try to read them.
+                s.chkpt._commit_pending_allocs()
+
                 # Process all buffered operations
                 for op_type, req in s._pending_updates:
                     if op_type == "train":
@@ -151,6 +156,11 @@ class BimodalCL(Component):
                 s._pending_updates.clear()
 
         s.up_bimodal = up_bimodal
+
+        def _do_reset_chkpt():
+            s.chkpt.reset_storage()
+
+        s._do_reset_chkpt = _do_reset_chkpt
 
         # ------------------------------------------------------------------
 
@@ -178,7 +188,7 @@ class BimodalCL(Component):
         taken = s.counters[idx] >= 2
 
         # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
-        bb_idx = s._chkpt.alloc(
+        bb_idx = s.chkpt.alloc(
             tid,
             {
                 "valid": True,
@@ -222,12 +232,12 @@ class BimodalCL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s._chkpt.head[tid]
-        for _ in range(s._chkpt.depth):
+        curr = s.chkpt.head(tid)
+        for _ in range(s.chkpt.depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s._chkpt.next_ptr[curr]
+            curr = s.chkpt.next_ptr(curr)
         return count
 
     def _do_train(s, req):
@@ -246,8 +256,8 @@ class BimodalCL(Component):
 
         if req.cPred_train_squashed:
             # Corrective squash: release checkpoint per BPredUnit Block Spec Section 3.5.2, do NOT update counter
-            if bb_idx < s._chkpt.depth:
-                s._chkpt.release_head(tid)
+            if bb_idx < s.chkpt.depth():
+                s.chkpt.release_head(tid)
         else:
             # Normal commit: update counter, release checkpoint from head
             idx = s._compute_index(req.cPred_train_pc)
@@ -256,8 +266,8 @@ class BimodalCL(Component):
                 s.counters[idx] = min(counter + 1, 3)
             else:
                 s.counters[idx] = max(counter - 1, 0)
-            if bb_idx < s._chkpt.depth:
-                s._chkpt.release_head(tid)
+            if bb_idx < s.chkpt.depth():
+                s.chkpt.release_head(tid)
 
     def _do_squash_to(s, req):
         """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
@@ -269,7 +279,7 @@ class BimodalCL(Component):
         """
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s._chkpt.depth:
+        if bb_idx < 0 or bb_idx >= s.chkpt.depth():
             return
         # No GHR to restore in bimodal
-        s._chkpt.squash_to(tid, bb_idx)
+        s.chkpt.squash_to(tid, bb_idx)

@@ -7,7 +7,7 @@ implementation at o3/ftq_cl.py.
 Spec reference: FTQ Block Spec Sections 2-3, 9.
 """
 
-from conftest import (
+from .conftest import (
     make_ftq,
     make_ftq_insert_req,
     make_pop_head_req,
@@ -62,7 +62,7 @@ class TestBbIdxRename:
         internal entry structure.
         """
         ftq = make_ftq()
-        entry = ftq._entries[0]
+        entry = ftq.sm.data[0]
         assert hasattr(entry, "bb_idx"), (
             "FTQEntry should have bb_idx attribute "
             "(currently has bpred_hist)"
@@ -74,7 +74,7 @@ class TestBbIdxRename:
         Spec reference: Section 9.2 - bpred_hist renamed to bb_idx.
         """
         ftq = make_ftq()
-        entry = ftq._entries[0]
+        entry = ftq.sm.data[0]
         assert not hasattr(entry, "bpred_hist"), (
             "FTQEntry should not have bpred_hist attribute "
             "(renamed to bb_idx per spec)"
@@ -137,45 +137,46 @@ class TestPerThreadStorageManager:
 
     The current implementation uses a single shared circular buffer with
     _head, _tail, _count (global). The spec requires per-thread
-    StorageManager with _sm.head[tid], _sm.tail[tid], _sm.count[tid].
+    StorageManager with sm.head[tid], sm.tail[tid], sm.count[tid].
 
     Spec reference: Section 9.6 - StorageManager with per-thread
     head/tail/count.
     """
 
     def test_sm_attribute_exists(self):
-        """FTQCL should have _sm attribute (StorageManager).
+        """FTQCL should have sm attribute (StorageManager).
 
         Spec reference: Section 9.6 - StorageManager manages per-thread
         storage pointers.
         """
         ftq = make_ftq()
-        assert hasattr(ftq, "_sm"), (
-            "FTQCL should have _sm StorageManager attribute "
+        assert hasattr(ftq, "sm"), (
+            "FTQCL should have sm StorageManager attribute "
             "(currently uses flat _head, _tail, _count)"
         )
 
     def test_sm_has_per_thread_head(self):
         """StorageManager should have per-thread head array.
 
-        Spec reference: Section 9.6 - _sm.head[tid] per-thread head pointer.
+        Spec reference: Section 9.6 - sm.head[tid] per-thread head pointer.
         """
         ftq = make_ftq()
-        assert hasattr(ftq, "_sm"), "FTQCL should have _sm StorageManager"
-        sm = ftq._sm
+        assert hasattr(ftq, "sm"), "FTQCL should have sm StorageManager"
+        sm = ftq.sm
         assert hasattr(sm, "head"), (
             "StorageManager should have head attribute (per-thread array)"
         )
-        assert len(sm.head) >= 1, "sm.head should be a per-thread array"
+        # head is a CalleeIfcCL method, verify it's callable
+        assert callable(sm.head), "sm.head should be callable"
 
     def test_sm_has_per_thread_tail(self):
         """StorageManager should have per-thread tail array.
 
-        Spec reference: Section 9.6 - _sm.tail[tid] per-thread tail pointer.
+        Spec reference: Section 9.6 - sm.tail[tid] per-thread tail pointer.
         """
         ftq = make_ftq()
-        assert hasattr(ftq, "_sm"), "FTQCL should have _sm StorageManager"
-        sm = ftq._sm
+        assert hasattr(ftq, "sm"), "FTQCL should have sm StorageManager"
+        sm = ftq.sm
         assert hasattr(sm, "tail"), (
             "StorageManager should have tail attribute (per-thread array)"
         )
@@ -183,48 +184,48 @@ class TestPerThreadStorageManager:
     def test_sm_has_per_thread_count(self):
         """StorageManager should have per-thread count array.
 
-        Spec reference: Section 9.6 - _sm.count[tid] per-thread entry count.
+        Spec reference: Section 9.6 - sm.count[tid] per-thread entry count.
         """
         ftq = make_ftq()
-        assert hasattr(ftq, "_sm"), "FTQCL should have _sm StorageManager"
-        sm = ftq._sm
+        assert hasattr(ftq, "sm"), "FTQCL should have sm StorageManager"
+        sm = ftq.sm
         assert hasattr(sm, "count"), (
             "StorageManager should have count attribute (per-thread array)"
         )
 
     def test_sm_head_initially_invalid(self):
-        """_sm.head[0] should be -1 (INVALID) initially.
+        """sm.head[0] should be -1 (INVALID) initially.
 
         Spec reference: Section 9.6 - head initialized to INVALID (-1)
         when no entries exist for the thread.
         """
         ftq = make_ftq()
-        assert ftq._sm.head[0] == -1, (
-            "_sm.head[0] should be -1 (INVALID) initially"
+        assert ftq.sm.head(0) == -1, (
+            "sm.head(0) should be -1 (INVALID) initially"
         )
 
     def test_sm_head_valid_after_insert(self):
-        """After insert, _sm.head[0] should be a valid index (>= 0).
+        """After insert, sm.head[0] should be a valid index (>= 0).
 
         Spec reference: Section 9.6 - head points to first entry after insert.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
-        assert ftq._sm.head[0] >= 0, (
-            "_sm.head[0] should be a valid index after insert"
+        assert ftq.sm.head(0) >= 0, (
+            "sm.head(0) should be a valid index after insert"
         )
 
     def test_sm_count_after_one_insert(self):
-        """_sm.count[0] should be 1 after one insert for tid=0.
+        """sm.count[0] should be 1 after one insert for tid=0.
 
         Spec reference: Section 9.6 - per-thread count tracking.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
-        assert ftq._sm.count[0] == 1, (
-            "_sm.count[0] should be 1 after one insert"
+        assert ftq.sm.count(0) == 1, (
+            "sm.count(0) should be 1 after one insert"
         )
 
 
@@ -410,9 +411,9 @@ class TestControlSignalPriority:
         after control signals in Phase 2. When squash is pending for a tid,
         the insert is skipped entirely.
 
-        We verify this by checking _sm.count[0]: if the insert was
-        processed, _sm.count[0] would be 1. If squash correctly takes
-        priority, _sm.count[0] should remain 0.
+        We verify this by checking sm.count[0]: if the insert was
+        processed, sm.count[0] would be 1. If squash correctly takes
+        priority, sm.count[0] should remain 0.
         """
         ftq = make_ftq()
         ftq.insert(
@@ -425,9 +426,9 @@ class TestControlSignalPriority:
         ftq.sim_tick()
 
         # Spec: insert not processed when squash is pending,
-        # so _sm.count[0] should remain 0
-        assert ftq._sm.count[0] == 0, (
-            "Insert should not increment _sm.count when squash is pending "
+        # so sm.count[0] should remain 0
+        assert ftq.sm.count(0) == 0, (
+            "Insert should not increment sm.count when squash is pending "
             "(priority: squash > insert)."
         )
 

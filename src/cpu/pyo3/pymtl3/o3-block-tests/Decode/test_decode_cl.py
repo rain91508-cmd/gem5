@@ -20,7 +20,7 @@ import sys
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import make_decode
+from .conftest import make_decode
 
 from o3.decode_cl import DecodeCL, DecodeStatus, BranchType, DecodeRenamePopReq
 from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode, FetchToDecodeReq

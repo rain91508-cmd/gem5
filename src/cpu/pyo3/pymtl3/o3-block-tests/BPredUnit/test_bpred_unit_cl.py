@@ -24,13 +24,13 @@ from o3.storage_manager_cl import StorageManager
 def _count_entries(sm):
     """Count total entries across all threads in a StorageManager (debug/trace only)."""
     total = 0
-    for tid in range(len(sm.head)):
-        curr = sm.head[tid]
-        for _ in range(sm.depth):
+    for tid in range(sm._num_threads):
+        curr = sm.head(tid)
+        for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
                 break
             total += 1
-            curr = sm.next_ptr[curr]
+            curr = sm.next_ptr(curr)
     return total
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
@@ -737,7 +737,7 @@ class TestDrainComplete:
         )
         bpu.sim_tick()  # commit pending alloc
         # The cpred checkpoint should be non-empty
-        assert _count_entries(bpu.cpred._chkpt) > 0
+        assert _count_entries(bpu.cpred.chkpt) > 0
         assert bpu.drain_complete_req(None) is False
 
     def test_drain_complete_with_ipred_checks_ipred_ckpt(self):
@@ -835,7 +835,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
-        cpred_count_before = _count_entries(bpu.cpred._chkpt)
+        cpred_count_before = _count_entries(bpu.cpred.chkpt)
 
         # Second prediction on full buffer
         resp = bpu.predict_req(
@@ -847,7 +847,7 @@ class TestHistFullBackPressure:
         )
         assert resp.bpu_hist_full is True
         # cpred checkpoint count should not have increased
-        assert _count_entries(bpu.cpred._chkpt) == cpred_count_before
+        assert _count_entries(bpu.cpred.chkpt) == cpred_count_before
 
     def test_predict_does_not_modify_ras_when_full(self):
         """Prediction on full buffer does not modify RAS state.
@@ -1356,18 +1356,18 @@ class TestPlaceholderAllocation:
         assert _count_entries(bpu.hist_buf) == 3
 
         # Verify linked list order: head → anchor → placeholder → younger → INVALID
-        head = bpu.hist_buf.head[0]
+        head = bpu.hist_buf.head(0)
         assert head == anchor_bb_idx, f"Expected head={anchor_bb_idx}, got {head}"
 
         # anchor's next should be the placeholder (not younger directly)
-        anchor_next = bpu.hist_buf.next_ptr[anchor_bb_idx]
+        anchor_next = bpu.hist_buf.next_ptr(anchor_bb_idx)
         assert anchor_next != younger_bb_idx, (
             "Placeholder should be between anchor and younger"
         )
         placeholder_bb_idx = anchor_next
 
         # placeholder's next should be younger
-        placeholder_next = bpu.hist_buf.next_ptr[placeholder_bb_idx]
+        placeholder_next = bpu.hist_buf.next_ptr(placeholder_bb_idx)
         assert placeholder_next == younger_bb_idx, (
             f"Expected placeholder->next={younger_bb_idx}, got {placeholder_next}"
         )
@@ -1420,7 +1420,7 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit placeholder (Phase 2: commit pending insert)
 
         # Find the placeholder entry (anchor's next)
-        placeholder_bb_idx = bpu.hist_buf.next_ptr[anchor_bb_idx]
+        placeholder_bb_idx = bpu.hist_buf.next_ptr(anchor_bb_idx)
         placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
 
         # Placeholder should have condBbIdx set (cloned from anchor)
@@ -1587,7 +1587,7 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit pending insert
 
         # Find placeholder bb_idx
-        placeholder_bb_idx = bpu.hist_buf.next_ptr[anchor_bb_idx]
+        placeholder_bb_idx = bpu.hist_buf.next_ptr(anchor_bb_idx)
 
         # Now issue type=1 corrective squash at placeholder bb_idx
         # (as commit would do)

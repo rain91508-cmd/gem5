@@ -53,7 +53,7 @@ class TestRASPush:
         )
         resp = ras.push_req(req)
         assert isinstance(resp, RASPushResp)
-        assert 0 <= resp.ras_push_bb_idx < ras.ckpt_sram.depth
+        assert 0 <= resp.ras_push_bb_idx < ras.ckpt_sram.depth()
 
     def test_push_stores_return_address(self):
         """Push should store the return address on the stack."""
@@ -158,7 +158,7 @@ class TestRASPop:
         )
         resp = ras.pop_req(pop_req)
         assert isinstance(resp, RASPopResp)
-        assert 0 <= resp.ras_pop_bb_idx < ras.ckpt_sram.depth
+        assert 0 <= resp.ras_pop_bb_idx < ras.ckpt_sram.depth()
 
     def test_pop_lifo_ordering(self):
         """Pop should return addresses in LIFO order."""

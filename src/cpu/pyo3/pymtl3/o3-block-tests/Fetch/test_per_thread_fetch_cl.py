@@ -7,7 +7,7 @@ Test plan: Fetch_Test_Plan.md PT-1 through PT-50 (initial batch).
 import pytest
 
 # conftest.py sets up real pymtl3 before any o3 imports
-from conftest import (
+from .conftest import (
     make_per_thread_fetch,
     make_per_thread_tick_req,
 )

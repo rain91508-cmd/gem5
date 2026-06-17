@@ -307,7 +307,7 @@ class BPredUnitCL(Component):
             """
             if s.reset:
                 # Reset history buffer (StorageManager)
-                s.hist_buf.reset()
+                s._do_reset_hist_buf()
 
                 # Clear all pending buffers
                 s._pending_updates.clear()
@@ -330,8 +330,12 @@ class BPredUnitCL(Component):
                 s._next_pipe_resp = BPUPredictResp()
                 s._next_pipe_stage1 = None
             else:
-                # Commit pending allocations to hist_buf SRAM
-                s.hist_buf.commit_pending_allocs()
+                # Commit pending StorageManager allocations before processing
+                # operations that read from the history buffer.
+                # This ensures that allocations from the combinational phase
+                # (e.g., predict, insert_after) are committed to SRAM before
+                # @update_ff operations (squash, update) try to read them.
+                s.hist_buf._commit_pending_allocs()
 
                 # Commit next-state pipeline registers
                 s._reg_pipe_occupied = s._next_pipe_occupied
@@ -376,6 +380,11 @@ class BPredUnitCL(Component):
                 s._pending_perf_branches = 0
 
         s.up_bpu = up_bpu
+
+        def _do_reset_hist_buf():
+            s.hist_buf.reset_storage()
+
+        s._do_reset_hist_buf = _do_reset_hist_buf
 
         # ------------------------------------------------------------------
 
@@ -753,19 +762,19 @@ class BPredUnitCL(Component):
         (3) no in-flight prediction requests.
         """
         # Check hist_buf
-        if any(s.hist_buf.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
+        if any(s.hist_buf.head(t) != StorageManager.INVALID for t in range(s.num_threads)):
             return False
         # Check cpred checkpoint SRAM (gshare/bimodal use _chkpt, tage uses _chkpt)
         if hasattr(s.cpred, "_chkpt"):
-            if any(s.cpred._chkpt.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
+            if any(s.cpred.chkpt.head(t) != StorageManager.INVALID for t in range(s.num_threads)):
                 return False
         # Check ipred checkpoint SRAM
         if s.ipred is not None:
             if hasattr(s.ipred, "_ckpt_sram"):
-                if any(s.ipred._ckpt_sram.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
+                if any(s.ipred.ckpt_sram.head(t) != StorageManager.INVALID for t in range(s.num_threads)):
                     return False
         # Check RAS checkpoint SRAM
-        if any(s.ras.ckpt_sram.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
+        if any(s.ras.ckpt_sram.head(t) != StorageManager.INVALID for t in range(s.num_threads)):
             return False
         # No in-flight prediction
         if s._reg_pipe_occupied or s._next_pipe_occupied:
@@ -804,7 +813,7 @@ class BPredUnitCL(Component):
         for _ in range(s.max_hist_depth):
             if s.hist_buf.is_empty(tid):
                 break
-            curr = s.hist_buf.head[tid]
+            curr = s.hist_buf.head(tid)
             if curr == StorageManager.INVALID:
                 break
             entry = s.hist_buf.get_by_index(curr)

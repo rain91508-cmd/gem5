@@ -5,7 +5,7 @@ Test plan: Fetch_Test_Plan.md F-1 through F-30 (initial batch).
 """
 
 import pytest
-from conftest import (
+from .conftest import (
     make_backward_ctrl_bus,
     make_fetch,
     make_per_thread_tick_req,

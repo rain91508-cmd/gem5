@@ -122,12 +122,16 @@ class RASCL(Component):
                     for i in range(s.depth):
                         s.stack[tid][i] = 0
                 s._pending_stack_writes.clear()
-                s.ckpt_sram.reset()
+                s._do_reset_ckpt_sram()
                 s._pending_squash_to.clear()
                 s._pending_commits.clear()
             else:
-                # 1. Commit pending checkpoint allocations to SRAM
-                s.ckpt_sram.commit_pending_allocs()
+                # Commit pending StorageManager allocations before processing
+                # operations that read from checkpoint SRAM.
+                # This ensures that allocations from the combinational phase
+                # (e.g., push/pop) are committed to SRAM before @update_ff
+                # operations (squash_to, commit) try to read them.
+                s.ckpt_sram._commit_pending_allocs()
 
                 # 2. Process buffered stack writes
                 for tid, idx, val in s._pending_stack_writes:
@@ -153,15 +157,20 @@ class RASCL(Component):
 
         s.up_ras = up_ras
 
+        def _do_reset_ckpt_sram():
+            s.ckpt_sram.reset_storage()
+
+        s._do_reset_ckpt_sram = _do_reset_ckpt_sram
+
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.ckpt_sram.head[tid]
-        for _ in range(s.ckpt_sram.depth):
+        curr = s.ckpt_sram.head(tid)
+        for _ in range(s.ckpt_sram.depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.ckpt_sram.next_ptr[curr]
+            curr = s.ckpt_sram.next_ptr(curr)
         return count
 
     # Push (combinational — @update_once semantics)
@@ -289,7 +298,7 @@ class RASCL(Component):
         """
         tid = req.ras_squash_to_tid
         bb_idx = req.ras_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth:
+        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
             return
         entry = s.ckpt_sram.get_by_index(bb_idx)
         if entry["valid"]:
