@@ -169,19 +169,23 @@ using a singly-linked list for program-order traversal.
 ```
 data[N]      : payload SRAM (width varies by structure)
 next[N]      : log2(N)-bit link SRAM (separate physical SRAM for simultaneous read)
-valid[N]     : 1-bit valid flag per entry
+              Dual-purpose: per-thread link when allocated, free-list link when free
+
+Global free list (one per StorageManager instance):
+  free_head  : log2(N) bits — head of free list (INVALID if empty)
+  free_tail  : log2(N) bits — tail of free list (INVALID if empty)
 
 Per thread (T = num_threads, power of 2):
-  head[tid]  : log2(N) bits — index of oldest valid entry (INVALID if empty)
-  tail[tid]  : log2(N) bits — index of newest valid entry (INVALID if empty)
-  count[tid] : log2(N)+1 bits — number of valid entries for this thread
+  head[tid]  : log2(N) bits — index of oldest entry (INVALID if empty)
+  tail[tid]  : log2(N) bits — index of newest entry (INVALID if empty)
 ```
 
 **Invariants:**
-- `head[tid] == INVALID` iff `count[tid] == 0`
+- `head[tid] == INVALID` iff thread `tid` has zero entries
 - Following `next` pointers from `head[tid]` visits all entries for thread `tid` in program order
 - `next[tail[tid]] == INVALID`
-- `valid[i] == 1` iff entry `i` is reachable from some thread's head
+- An entry is either in exactly one per-thread linked list (reachable from `head[tid]`) or in the global free list (reachable from `free_head`), never both
+- `free_head == INVALID` iff all entries are allocated (free list empty)
 
 #### 2.2.2 Operations
 
@@ -191,17 +195,16 @@ Allocates a new entry at the tail of thread `tid`'s linked list. Returns the
 index (used as `bb_idx` / checkpoint index).
 
 ```
-1. Priority encoder on ~valid → free_idx           // pipelined: find free entry in previous cycle
-2. valid[free_idx] = 1
+1. free_idx = free_head                              // pop from free list head, O(1)
+2. free_head = next[free_idx]
 3. Write payload to data[free_idx]
-4. If count[tid] > 0:
+4. If head[tid] != INVALID:
        next[tail[tid]] = free_idx                  // link after current tail
    Else:
        head[tid] = free_idx                        // first entry for this thread
 5. next[free_idx] = INVALID
 6. tail[tid] = free_idx
-7. count[tid]++
-8. Return free_idx
+7. Return free_idx
 ```
 
 **`insert_after(tid, new_idx, pred_idx)`**
@@ -240,39 +243,54 @@ during commit.
 ```
 1. old = head[tid]
 2. head[tid] = next[old]
-3. valid[old] = 0
-4. count[tid]--
-5. If count[tid] == 0:
+3. next[old] = free_head                              // push to free list head, O(1)
+4. free_head = old
+5. If head[tid] == INVALID:
        tail[tid] = INVALID
 ```
 
 **`squash_to(tid, bb_idx)`**
 
 Bulk squash: discards all entries younger than `bb_idx`. Prediction can
-restart in **1 cycle** (tail pointer update). Background FSM frees entries over
-multiple cycles.
+restart in **1 cycle** (tail pointer update). The freed chain is appended to
+the global free list in O(1) — no background FSM needed.
 
 ```
 1. saved_next = next[bb_idx]                     // save chain before breaking
-2. tail[tid] = bb_idx
-3. next[bb_idx] = INVALID
-4. count[tid] -= freed_count                       // known from (old_tail - bb_idx) in index space
-5. // Background FSM (multi-cycle):
-   curr = saved_next
-   while curr != INVALID:
-       valid[curr] = 0
-       curr = next[curr]
+2. old_tail = tail[tid]                          // save old tail for free list append
+3. tail[tid] = bb_idx
+4. next[bb_idx] = INVALID                        // break link: anchor becomes new tail
+5. // Append freed chain (saved_next..old_tail) to free list head, O(1):
+   next[old_tail] = free_head                    // link last freed entry to old free list
+   free_head = saved_next                        // first freed entry becomes new free list head
 ```
+
+> **Alternative — background FSM (retained for reference):** The freed chain
+> can alternatively be walked over multiple cycles by a background FSM:
+> ```
+> curr = saved_next
+> while curr != INVALID:
+>     curr = next[curr]
+> ```
+> This is not needed with the global free list approach, since `next` links
+> in the freed chain are already valid for free list traversal. The FSM
+> approach is only relevant if entries require per-entry cleanup (e.g.,
+> payload reset) before re-allocation.
 
 **`reset(tid)`**
 
 Full reset of all entries for a thread.
 
 ```
-1. // Background FSM: walk from head[tid], clear all valid bits
+1. // Walk from head[tid], push each entry to free list head
+   curr = head[tid]
+   while curr != INVALID:
+       next_curr = next[curr]
+       next[curr] = free_head
+       free_head = curr
+       curr = next_curr
 2. head[tid] = INVALID
 3. tail[tid] = INVALID
-4. count[tid] = 0
 ```
 
 #### 2.2.3 Why Linked List Instead of Static Partition
@@ -314,9 +332,9 @@ that cannot allocate stalls naturally, and its entries eventually commit/free.
 | FTQ storage | `std::list<FetchTargetPtr>` per thread | `StorageManager` with FTQ payload |
 | BPU history | `std::deque<PredictorHistory*>` (`predHist`) | `StorageManager` with hist_buf payload |
 | Sub-predictor checkpoints | Heap-allocated `void*` objects | `StorageManager` with predictor-specific payload |
-| History lifecycle | `new`/`delete` on heap | Fixed-depth SRAM with valid bits |
-| Squash | Walk deque, `delete` each entry | `squash_to()` — O(1) tail update + background FSM |
-| Commit | Walk deque from back, `delete` each entry | Walk linked list from head, clear valid bits |
+| History lifecycle | `new`/`delete` on heap | Fixed-depth SRAM with global free list |
+| Squash | Walk deque, `delete` each entry | `squash_to()` — O(1) tail update + O(1) free list append |
+| Commit | Walk deque from back, `delete` each entry | Walk linked list from head, push to free list |
 | Program order | Implicit in deque position | Explicit in `next` pointers |
 | Thread identification | `tid` field in each entry | Per-thread `head`/`tail` pointers (no `tid` field needed) |
 

@@ -15,6 +15,15 @@ Interface Contract:
   - fetch_to_decode: CallerIfcCL — output to Decode
   - icache_req   : CallerIfcCL — I-cache request
   - itlb_req     : CallerIfcCL — ITLB request
+
+State Invariants:
+  - _next_* is written by tick()/dispatch methods, committed to _reg_* in @update_ff
+  - _interrupt_pending and _trap_pending are persistent state set by CalleeIfcCL methods
+    (violation of CL discipline; should be buffered through pending wires)
+  - _resp is a per-cycle temporary; stale between ticks
+  - _current_ftq_* are per-cycle temporaries; stale between ticks
+  - I-cache linked buffer state is modified in-place during combinational phase
+    (known violation; acknowledged incomplete refactoring)
 """
 
 import os
@@ -439,7 +448,7 @@ class PerThreadFetchCL(Component):
 
     def _squash_dispatch(s, squash_req):
         """CalleeIfcCL dispatch for do_squash()."""
-        s.do_squash(squash_req.new_pc, squash_req.tid)
+        s.do_squash(squash_req.new_pc)
 
     def _control_dispatch(s, ctrl_req):
         """CalleeIfcCL dispatch for control operations."""
@@ -552,6 +561,9 @@ class PerThreadFetchCL(Component):
         if s._status != s._next_status:
             resp.pt_status_change = True
 
+        # Clear per-cycle temporaries
+        s._resp = None
+
         return resp
 
     # ==================================================================
@@ -663,7 +675,7 @@ class PerThreadFetchCL(Component):
     # Writes ONLY to _next_* variables; @update_ff commits to _*.
     # ==================================================================
 
-    def do_squash(s, new_pc, tid):
+    def do_squash(s, new_pc):
         """Squash the fetch pipeline and redirect to new_pc.
 
         Spec reference: Section 2.11 Squash Handling.
@@ -673,7 +685,6 @@ class PerThreadFetchCL(Component):
 
         Args:
             new_pc: The new PC to redirect fetch to.
-            tid: Thread ID (must match s._tid for safety).
         """
         s._next_pc = new_pc
         s._next_fetch_offset = 0
@@ -686,7 +697,7 @@ class PerThreadFetchCL(Component):
         s._next_fault_pending_valid = False
         s._next_fault_pending_data = 0
         # Squash I-cache linked buffer entries
-        s._icache_buf_squash(s._tid)
+        s._icache_buf_squash()
 
     # ==================================================================
     # _fetch() --- Section 2.4, 2.8
@@ -887,6 +898,10 @@ class PerThreadFetchCL(Component):
 
         s._resp.pt_new_num_inst = insts_fetched
 
+        # Clear per-cycle temporaries
+        s._current_ftq_is_branch = False
+        s._current_ftq_predicted_taken = False
+
     # ==================================================================
     # _fetch_cache_line() --- Section 2.2
     # ==================================================================
@@ -922,13 +937,13 @@ class PerThreadFetchCL(Component):
             return
 
         # Check if request already pending for this vaddr
-        if s._icache_buf_has_pending(s._tid, aligned_pc):
+        if s._icache_buf_has_pending(aligned_pc):
             # Already waiting for this line --- stay in Running,
             # I-cache linked buffer tracks the outstanding request
             return
 
         # Allocate I-cache linked buffer entry
-        txn_id = s._icache_buf_allocate(s._tid, aligned_pc)
+        txn_id = s._icache_buf_allocate(aligned_pc)
 
         # Stay in Running; I-cache linked buffer tracks the outstanding
         # request.  When the response arrives, _process_cache_completion()
@@ -1002,7 +1017,7 @@ class PerThreadFetchCL(Component):
 
             # Discard the linked buffer entry
             if s._icache_buf_head == idx:
-                s._icache_buf_pop_head(s._tid)
+                s._icache_buf_pop_head()
             else:
                 s._icache_buf_state[idx] = _ICacheBufState.Discarded
                 s._icache_free_entry(idx)
@@ -1056,8 +1071,8 @@ class PerThreadFetchCL(Component):
         if s._next_fetch_buf_valid[active]:
             next_line_pc = s._next_fetch_buf_pc[active] + s._cache_blk_size
             if s._next_pc >= next_line_pc - s._inst_size:
-                if not s._icache_buf_has_pending(s._tid, next_line_pc):
-                    s._icache_buf_allocate(s._tid, next_line_pc)
+                if not s._icache_buf_has_pending(next_line_pc):
+                    s._icache_buf_allocate(next_line_pc)
                     s._resp.pt_icache_req_valid = True
                     s._resp.pt_icache_req_vaddr = next_line_pc
 
@@ -1253,18 +1268,18 @@ class PerThreadFetchCL(Component):
         """
         if txn_id is None:
             return 0
+        # Bounded by num_icache_entries (small constant, ≤ max_outstanding)
         for idx in range(1, s._num_icache_entries + 1):
             if s._icache_buf_state[idx] != _ICacheBufState.Free and s._icache_buf_txn_id[idx] == txn_id:
                 return idx
         return 0
 
-    def _icache_buf_allocate(s, tid, vaddr):
+    def _icache_buf_allocate(s, vaddr):
         """Allocate a new entry in the I-cache linked buffer.
 
         Uses free list for O(1) allocation.
 
         Args:
-            tid: Thread ID.
             vaddr: Virtual address of the cache line request.
 
         Returns:
@@ -1321,15 +1336,12 @@ class PerThreadFetchCL(Component):
 
         # If this is the head entry, bypass to shadow fetchBuf
         if s._icache_buf_head == idx:
-            s._icache_buf_pop_head(s._tid)
+            s._icache_buf_pop_head()
 
-    def _icache_buf_pop_head(s, tid):
+    def _icache_buf_pop_head(s):
         """Pop the head entry if it has DataValid state.
 
         Writes data to shadow fetch buffer (via _next_* only).
-
-        Args:
-            tid: Thread ID.
         """
         if s._icache_buf_count == 0:
             return
@@ -1368,11 +1380,8 @@ class PerThreadFetchCL(Component):
         s._icache_free_list_next[idx] = s._icache_free_list_head
         s._icache_free_list_head = idx
 
-    def _icache_buf_squash(s, tid):
+    def _icache_buf_squash(s):
         """Mark all entries as Free and reset head/tail/count.
-
-        Args:
-            tid: Thread ID.
         """
         # Free all non-Free entries (walk linked list + scan for Discarded)
         # Bounded by num_icache_entries (compile-time constant) for RTL
@@ -1389,6 +1398,7 @@ class PerThreadFetchCL(Component):
             idx = next_idx
 
         # Also free any Discarded entries not in the linked list
+        # Bounded by num_icache_entries (small constant)
         for idx in range(1, s._num_icache_entries + 1):
             if s._icache_buf_state[idx] == _ICacheBufState.Discarded:
                 s._icache_buf_state[idx] = _ICacheBufState.Free
@@ -1400,14 +1410,13 @@ class PerThreadFetchCL(Component):
         s._icache_buf_tail = 0
         s._icache_buf_count = 0
 
-    def _icache_buf_has_pending(s, tid, vaddr):
+    def _icache_buf_has_pending(s, vaddr):
         """Check if a request is already pending for this virtual address.
 
         Linear scan of fixed-size array.  O(max_outstanding) but bounded
         by small constant.
 
         Args:
-            tid: Thread ID.
             vaddr: Virtual address to check.
 
         Returns:
@@ -1641,7 +1650,7 @@ class PerThreadFetchCL(Component):
         s._next_fetch_buf_merge_len = 0
 
         # Reset I-cache linked buffer
-        s._icache_buf_squash(s._tid)
+        s._icache_buf_squash()
 
     # ==================================================================
     # is_drained() --- Section 2.9

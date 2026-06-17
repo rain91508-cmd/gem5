@@ -20,6 +20,19 @@ from conftest import (
     make_update_req,
     tick_ftq,
 )
+from o3.storage_manager_cl import StorageManager
+
+
+def _count_entries(sm):
+    total = 0
+    for tid in range(len(sm.head)):
+        curr = sm.head[tid]
+        for _ in range(sm.depth):
+            if curr == StorageManager.INVALID:
+                break
+            total += 1
+            curr = sm.next_ptr[curr]
+    return total
 
 from o3.bac_cl import (
     BACStatus,
@@ -1351,8 +1364,8 @@ class TestBPUSMTAndValidation:
         )
         # Global count should be 2
         assert (
-            sum(bpu.hist_buf.count) == 2
-        ), f"Global hist_buf count should be 2, got {sum(bpu.hist_buf.count)}"
+            _count_entries(bpu.hist_buf) == 2
+        ), f"Global hist_buf count should be 2, got {_count_entries(bpu.hist_buf)}"
 
     def test_bpu_update_checks_valid(self):
         """BPU-VALID: _do_update with valid=False causes no state change."""
@@ -1377,7 +1390,7 @@ class TestBPUSMTAndValidation:
         )
         assert idx >= 0
 
-        count_before = sum(bpu.hist_buf.count)
+        count_before = _count_entries(bpu.hist_buf)
 
         # Call update with valid=False
         req = make_update_req(
@@ -1389,7 +1402,7 @@ class TestBPUSMTAndValidation:
 
         # State should be unchanged
         assert (
-            sum(bpu.hist_buf.count) == count_before
+            _count_entries(bpu.hist_buf) == count_before
         ), "hist_buf count should not change when update valid=False"
 
     def test_bpu_squash_checks_valid(self):
@@ -1415,7 +1428,7 @@ class TestBPUSMTAndValidation:
         )
         assert idx >= 0
 
-        count_before = sum(bpu.hist_buf.count)
+        count_before = _count_entries(bpu.hist_buf)
 
         # Call squash with valid=False
         req = make_squash_req(
@@ -1428,7 +1441,7 @@ class TestBPUSMTAndValidation:
 
         # State should be unchanged
         assert (
-            sum(bpu.hist_buf.count) == count_before
+            _count_entries(bpu.hist_buf) == count_before
         ), "hist_buf count should not change when squash valid=False"
 
     def test_ftq_entry_has_bpu_history_valid(self):

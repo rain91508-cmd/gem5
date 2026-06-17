@@ -184,6 +184,8 @@ class BACCL(Component):
         s._next_resteer_ack = [False] * num_threads
         # Per-thread last valid bb_idx (for non-branch entry propagation)
         s._last_valid_bb_idx = [-1] * num_threads
+        # Pending buffer for _last_valid_bb_idx updates (committed by @update_ff)
+        s._pending_last_valid_bb_idx = [None] * num_threads  # None = no update
 
         # --- Per-thread next-state wires (Checklist Item 1) ---
         # All state mutations write to _next_*; @update_ff commits to _reg_*.
@@ -264,7 +266,7 @@ class BACCL(Component):
                     s.bpu_squash_req(req)
                     squash_resp = s.bpu_squash_resp()
                     if squash_resp is not None and squash_resp.bpu_squash_resp_valid:
-                        s._last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
+                        s._pending_last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
                         s._pending_placeholder_squash[tid] = None
 
                 # Phase 1: checkSignalsAndUpdate (BAC Block Spec Section 2.2)
@@ -389,7 +391,7 @@ class BACCL(Component):
                     # and BAC must retry next cycle.
                     squash_resp = s.bpu_squash_resp()
                     if squash_resp is not None and squash_resp.bpu_squash_resp_valid:
-                        s._last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
+                        s._pending_last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
                     else:
                         # StorageManager full — buffer the request for retry
                         s._pending_placeholder_squash[tid] = BPUSquashReq(
@@ -587,7 +589,7 @@ class BACCL(Component):
                         predict_taken = pred_resp.bpu_predict_taken
                         bb_idx = pred_resp.bpu_predict_bb_idx
                         # Update last_valid_bb_idx for this thread
-                        s._last_valid_bb_idx[tid] = bb_idx
+                        s._pending_last_valid_bb_idx[tid] = bb_idx
                         if predict_taken:
                             next_pc = pred_resp.bpu_predict_target
                             num_taken += 1
@@ -658,7 +660,7 @@ class BACCL(Component):
             s._next_bacPC[tid] = new_pc
             s.ftq_squash(tid)
             # Reset last_valid_bb_idx on squash
-            s._last_valid_bb_idx[tid] = -1
+            s._pending_last_valid_bb_idx[tid] = -1
 
         s._squash = _squash
 
@@ -818,6 +820,7 @@ class BACCL(Component):
                     s._pending_backward_ctrl[tid] = None
                     s._tick_resp[tid] = BACTickResp()
                     s._last_valid_bb_idx[tid] = -1
+                    s._pending_last_valid_bb_idx[tid] = None
                     s._pending_placeholder_squash[tid] = None
             else:
                 # Commit: copy _next_* to _reg_*
@@ -827,6 +830,10 @@ class BACCL(Component):
                     # Commit resteer_ack, then clear next-state for next cycle
                     s._reg_resteer_ack[tid] = s._next_resteer_ack[tid]
                     s._next_resteer_ack[tid] = False
+                    # Commit pending _last_valid_bb_idx updates
+                    if s._pending_last_valid_bb_idx[tid] is not None:
+                        s._last_valid_bb_idx[tid] = s._pending_last_valid_bb_idx[tid]
+                        s._pending_last_valid_bb_idx[tid] = None
 
         # Expose update blocks for mock sim_tick/sim_reset
         s.up_tick = up_tick
@@ -835,6 +842,19 @@ class BACCL(Component):
     # ------------------------------------------------------------------
     # Trace helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _count_entries(sm, tid):
+        """Count entries in a StorageManager for thread tid (debug/trace only)."""
+        count = 0
+        curr = sm.head[tid]
+        for _ in range(sm.depth):
+            if curr == sm.INVALID:
+                break
+            count += 1
+            # FTQ StorageManager uses self.next, BPU StorageManager uses self.next_ptr
+            curr = sm.next[curr] if hasattr(sm, 'next') else sm.next_ptr[curr]
+        return count
 
     def line_trace(s):
         """Return a formatted string showing BAC per-thread status.
@@ -846,7 +866,7 @@ class BACCL(Component):
             status = s._next_bacStatus[tid]
             pc = s._next_bacPC[tid]
             ack = s._next_resteer_ack[tid]
-            ftq_cnt = s.ftq._sm.count[tid]
+            ftq_cnt = s._count_entries(s.ftq._sm, tid)
             parts.append(f"T{tid}:{status.name}:0x{pc:x}:ack={int(ack)}:ftq={ftq_cnt}")
-        bpu_hist = sum(s.bpu.hist_buf.count[tid] for tid in range(s._num_threads))
+        bpu_hist = sum(s._count_entries(s.bpu.hist_buf, tid) for tid in range(s._num_threads))
         return "BAC:[" + " ".join(parts) + f"] BPU:hist={bpu_hist}"

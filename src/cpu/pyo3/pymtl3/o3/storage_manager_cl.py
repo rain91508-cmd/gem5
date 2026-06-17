@@ -12,10 +12,18 @@ frontend speculative structures:
 
 Uses singly-linked lists with per-thread head/tail pointers for O(1)
 program-order traversal, O(1) bulk squash (tail pointer update), and
-O(1) allocation (append at tail).
+O(1) allocation (pop from free list head).
 
-StorageManager replaces gem5's heap-allocated void* pointers and STL
-deques with a fixed-depth hardware SRAM design.
+Global free list:
+  - free_head tracks all free entries in a singly-linked list.
+  - next_ptr doubles as free-list link when entry is free.
+  - squash_to appends the freed chain to free_head in O(1) — no
+    background FSM needed.  Per-entry valid bits are eliminated;
+    list membership (free list vs. per-thread list) determines
+    entry ownership.
+  - is_full() = (free_head == INVALID), is_empty(tid) = (head[tid] == INVALID).
+
+Design decision: see docs/adr/0001-storage-manager-global-free-list.md.
 """
 
 from pymtl3 import *
@@ -31,17 +39,21 @@ class StorageManager:
         num_threads: int — number of hardware threads
         data:        list[N] — payload SRAM entries
         next_ptr:    list[N] — link SRAM (log2(N)-bit pointers)
-        valid:       list[N] — 1-bit valid flags
+                         Dual-purpose: per-thread link when allocated,
+                         free-list link when free.
         head:        list[T] — per-thread head index (INVALID if empty)
         tail:        list[T] — per-thread tail index (INVALID if empty)
-        count:       list[T] — per-thread entry count
+        free_head:   int — head of global free list (INVALID if empty)
 
     Invariants:
-        - head[tid] == INVALID iff count[tid] == 0
+        - head[tid] == INVALID iff thread tid has zero entries
         - Following next_ptr from head[tid] visits all entries in
           program order
         - next_ptr[tail[tid]] == INVALID
-        - valid[i] == 1 iff entry i is reachable from some thread's head
+        - An entry is either in exactly one per-thread linked list
+          (reachable from head[tid]) or in the global free list
+          (reachable from free_head), never both
+        - free_head == INVALID iff all entries are allocated
 
     CL state-update discipline:
         alloc() only reserves an index and buffers the allocation data.
@@ -69,13 +81,16 @@ class StorageManager:
         self.data = [entry_factory() for _ in range(depth)]
         # Link SRAM — log2(depth) bits per entry
         self.next_ptr = [self.INVALID] * depth
-        # Valid bits
-        self.valid = [False] * depth
 
         # Per-thread pointers
         self.head = [self.INVALID] * num_threads
         self.tail = [self.INVALID] * num_threads
-        self.count = [0] * num_threads
+
+        # Global free list: initially all entries linked 0→1→2→...→N-1
+        self.free_head = 0
+        for i in range(depth - 1):
+            self.next_ptr[i] = i + 1
+        self.next_ptr[depth - 1] = self.INVALID
 
         # Pending allocation buffer — alloc() reserves an index and buffers
         # the allocation; commit_pending_allocs() writes to SRAM in @update_ff.
@@ -96,12 +111,13 @@ class StorageManager:
         Returns the index (bb_idx).
 
         CL discipline: This method only reserves the index and buffers
-        the allocation. The actual SRAM write happens in
-        commit_pending_allocs(), which must be called from @update_ff.
+        the allocation. The actual SRAM write (pop from free list + link)
+        happens in commit_pending_allocs(), which must be called from
+        @update_ff.
 
         Raises RuntimeError if no free entry available.
         """
-        free_idx = self._find_free(tid)
+        free_idx = self._find_free()
         if free_idx == self.INVALID:
             raise RuntimeError(
                 f"StorageManager: no free entries (depth={self.depth})"
@@ -115,7 +131,7 @@ class StorageManager:
         """Reserve a free entry and insert it after anchor_idx.
 
         Algorithm (linked-list insertion):
-          1. Read next_ptr[anchor_idx] → NEXT
+          1. Read next_ptr[anchor_idx] -> NEXT
           2. Allocate new free entry NEW
           3. Link: next_ptr[NEW] = NEXT, next_ptr[anchor_idx] = NEW
           4. If anchor_idx was tail, update tail[tid] = NEW
@@ -130,7 +146,7 @@ class StorageManager:
         Returns the index of the newly inserted entry.
         Raises RuntimeError if no free entry available.
         """
-        free_idx = self._find_free(tid)
+        free_idx = self._find_free()
         if free_idx == self.INVALID:
             raise RuntimeError(
                 f"StorageManager: no free entries (depth={self.depth})"
@@ -143,10 +159,10 @@ class StorageManager:
     def commit_pending_allocs(self):
         """Process all pending allocations and insertions — write to SRAM.
 
-        Phase 1: Regular allocs (append at tail via next_ptr[tail] = idx).
+        Phase 1: Regular allocs (pop from free list, append at tail).
 
-        Phase 2: Insert-after allocs (splice into linked list at
-        anchor_idx: anchor → NEW → NEXT, where NEXT = old next_ptr[anchor]).
+        Phase 2: Insert-after allocs (pop from free list, splice into
+        linked list at anchor_idx: anchor -> NEW -> NEXT).
 
         Must be called from @update_ff. After this, all reserved
         entries are written to the SRAM and the pending buffers are cleared.
@@ -155,21 +171,23 @@ class StorageManager:
         for tid, idx, data in self._pending_allocs:
             self._alloc_reserved.discard(idx)
 
-            self.valid[idx] = True
-            self.next_ptr[idx] = self.INVALID
+            # Pop from free list
+            assert idx == self.free_head, (
+                f"alloc: expected free_head={self.free_head}, got {idx}"
+            )
+            self.free_head = self.next_ptr[idx]
 
             # Write payload if provided
             if data is not None:
                 self.data[idx] = data
 
             # Link into thread's list
-            if self.count[tid] > 0:
+            self.next_ptr[idx] = self.INVALID
+            if self.head[tid] != self.INVALID:
                 self.next_ptr[self.tail[tid]] = idx
             else:
                 self.head[tid] = idx
-
             self.tail[tid] = idx
-            self.count[tid] += 1
 
         self._pending_allocs.clear()
 
@@ -177,21 +195,25 @@ class StorageManager:
         for tid, anchor_idx, new_idx, data in self._pending_inserts:
             self._alloc_reserved.discard(new_idx)
 
-            self.valid[new_idx] = True
+            # Pop from free list
+            assert new_idx == self.free_head, (
+                f"insert_after: expected free_head={self.free_head}, got {new_idx}"
+            )
+            self.free_head = self.next_ptr[new_idx]
 
             # Write payload if provided
             if data is not None:
                 self.data[new_idx] = data
 
-            if anchor_idx == self.INVALID or self.count[tid] == 0:
+            if anchor_idx == self.INVALID or self.head[tid] == self.INVALID:
                 # Insert at head: new entry becomes the new head
                 old_head = self.head[tid]
                 self.next_ptr[new_idx] = old_head
                 self.head[tid] = new_idx
-                if self.count[tid] == 0:
+                if self.tail[tid] == self.INVALID:
                     self.tail[tid] = new_idx
             else:
-                # Step 1: Save the old next pointer at anchor_idx → NEXT
+                # Step 1: Save the old next pointer at anchor_idx -> NEXT
                 old_next = self.next_ptr[anchor_idx]
 
                 # Step 2: Link new entry's next to old_next
@@ -204,22 +226,23 @@ class StorageManager:
                 if self.tail[tid] == anchor_idx:
                     self.tail[tid] = new_idx
 
-            self.count[tid] += 1
-
         self._pending_inserts.clear()
         self._alloc_reserved.clear()
 
-    def _find_free(self, tid):
-        """Priority encoder: find a free entry.
+    def _find_free(self):
+        """Walk the free list to find a non-reserved entry.
 
-        Prefers entries not exceeding this thread's soft quota when
-        contention exists (Section 2.2.4). Skips entries that are
+        Bounded by depth (<=64 entries).  Skips entries that are
         reserved but not yet committed (in _alloc_reserved).
         """
-        # Parallel scan: OK for small depth (<=64 entries)
-        for i in range(self.depth):
-            if not self.valid[i] and i not in self._alloc_reserved:
-                return i
+        # Walk free list: OK for small depth (<=64 entries)
+        curr = self.free_head
+        for _ in range(self.depth):
+            if curr == self.INVALID:
+                break
+            if curr not in self._alloc_reserved:
+                return curr
+            curr = self.next_ptr[curr]
         return self.INVALID
 
     # ------------------------------------------------------------------
@@ -232,7 +255,7 @@ class StorageManager:
         Spec reference: Section 2.2.2 get_oldest(tid)
         Returns entry data, or None if empty.
         """
-        if self.count[tid] == 0 or self.head[tid] == self.INVALID:
+        if self.head[tid] == self.INVALID:
             return None
         return self.data[self.head[tid]]
 
@@ -253,15 +276,15 @@ class StorageManager:
         Spec reference: Section 2.2.2 release_head(tid)
         Must be called from @update_ff.
         """
-        if self.count[tid] == 0:
+        if self.head[tid] == self.INVALID:
             return
         old = self.head[tid]
         self.head[tid] = self.next_ptr[old]
-        self.valid[old] = False
-        self.next_ptr[old] = self.INVALID
+        # Push to free list head, O(1)
+        self.next_ptr[old] = self.free_head
+        self.free_head = old
         self.data[old] = self.entry_factory()
-        self.count[tid] -= 1
-        if self.count[tid] == 0:
+        if self.head[tid] == self.INVALID:
             self.tail[tid] = self.INVALID
 
     def squash_to(self, tid, anchor_idx):
@@ -269,40 +292,46 @@ class StorageManager:
 
         Spec reference: Frontend Block Spec Section 2.2.2 squash_to(tid, bb_idx)
         O(1) for prediction restart: tail pointer update.
-        Background FSM frees entries over multiple cycles.
+        Freed chain is appended to free list head in O(1) — no background
+        FSM needed.
+
+        Caller MUST ensure anchor_idx is reachable from head[tid].
+        Debug assertion validates this in simulation.
 
         Must be called from @update_ff.
         """
-        if self.count[tid] == 0 or anchor_idx == self.INVALID:
+        if self.head[tid] == self.INVALID or anchor_idx == self.INVALID:
             return
 
-        # Validate anchor_idx is reachable from thread tid
-        if not self._is_reachable(tid, anchor_idx):
-            return
+        # Debug assertion: anchor_idx must be reachable from head[tid]
+        assert self._is_reachable(tid, anchor_idx), (
+            f"squash_to: anchor_idx={anchor_idx} not reachable from "
+            f"head[{tid}]={self.head[tid]}"
+        )
 
-        # Free entries from anchor_idx's successor to tail
-        # Bounded loop: OK for small depth (<=64 entries)
+        # Save the chain to free before breaking the link
         saved_next = self.next_ptr[anchor_idx]
-        freed = 0
-        curr = saved_next
-        for _ in range(self.depth):
-            if curr == self.INVALID:
-                break
-            next_curr = self.next_ptr[curr]
-            self.valid[curr] = False
-            self.next_ptr[curr] = self.INVALID
-            self.data[curr] = self.entry_factory()
-            freed += 1
-            curr = next_curr
+        if saved_next == self.INVALID:
+            return  # Nothing to free (anchor is already the tail)
 
-        # Update tail and count
+        old_tail = self.tail[tid]
+
+        # O(1) tail update: anchor becomes new tail
         self.tail[tid] = anchor_idx
         self.next_ptr[anchor_idx] = self.INVALID
-        self.count[tid] -= freed
+
+        # O(1) free list append: link freed chain (saved_next..old_tail)
+        # to the current free list head
+        self.next_ptr[old_tail] = self.free_head
+        self.free_head = saved_next
 
     def _is_reachable(self, tid, idx):
-        """Check if idx is reachable from head[tid]."""
-        if self.count[tid] == 0:
+        """Check if idx is reachable from head[tid].
+
+        Debug-only: used in assertion in squash_to().  O(depth) walk,
+        acceptable for debug assertion.
+        """
+        if self.head[tid] == self.INVALID:
             return False
         curr = self.head[tid]
         for _ in range(self.depth):
@@ -326,20 +355,19 @@ class StorageManager:
         """
         tids = range(self.num_threads) if tid is None else [tid]
         for t in tids:
-            # Walk from head and clear all valid bits
+            # Walk from head and push each entry to free list head
             # Bounded loop: OK for small depth (<=64 entries)
             curr = self.head[t]
             for _ in range(self.depth):
                 if curr == self.INVALID:
                     break
                 next_curr = self.next_ptr[curr]
-                self.valid[curr] = False
-                self.next_ptr[curr] = self.INVALID
+                self.next_ptr[curr] = self.free_head
+                self.free_head = curr
                 self.data[curr] = self.entry_factory()
                 curr = next_curr
             self.head[t] = self.INVALID
             self.tail[t] = self.INVALID
-            self.count[t] = 0
 
         # Clear pending allocations, insertions, and reservations
         self._pending_allocs.clear()
@@ -352,12 +380,19 @@ class StorageManager:
 
     def is_full(self):
         """Check if SRAM is at capacity (global, including reserved)."""
-        return sum(self.count) + len(self._alloc_reserved) >= self.depth
+        return self._find_free() == self.INVALID
 
     def is_empty(self, tid):
         """Check if SRAM is empty for a given thread."""
-        return self.count[tid] == 0
+        return self.head[tid] == self.INVALID
 
-    def num_free(self):
-        """Get number of free entries globally."""
-        return self.depth - sum(self.count)
+    def _count_free_list_entries(self):
+        """Count entries in the free list (debug/trace only)."""
+        count = 0
+        curr = self.free_head
+        for _ in range(self.depth):
+            if curr == self.INVALID:
+                break
+            count += 1
+            curr = self.next_ptr[curr]
+        return count

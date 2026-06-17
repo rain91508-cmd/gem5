@@ -18,6 +18,20 @@ from o3.interfaces.bpu_predict_ifc import (
     BPUPredictReq,
     BPUPredictResp,
 )
+from o3.storage_manager_cl import StorageManager
+
+
+def _count_entries(sm):
+    """Count total entries across all threads in a StorageManager (debug/trace only)."""
+    total = 0
+    for tid in range(len(sm.head)):
+        curr = sm.head[tid]
+        for _ in range(sm.depth):
+            if curr == StorageManager.INVALID:
+                break
+            total += 1
+            curr = sm.next_ptr[curr]
+    return total
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
@@ -380,7 +394,7 @@ class TestSquash:
         bpu.sim_tick()
 
         # Should have 2 history entries
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2
 
         # Simple squash: keep the first entry (anchor), free the second
         squash_req = BPUSquashReq(
@@ -393,7 +407,7 @@ class TestSquash:
         bpu.sim_tick()
 
         # Only the anchor entry should remain
-        assert sum(bpu.hist_buf.count) == 1
+        assert _count_entries(bpu.hist_buf) == 1
 
     def test_corrective_squash_corrects_mispredict(self):
         """Corrective squash sets mispredict, corrects predictors.
@@ -432,8 +446,8 @@ class TestSquash:
         # The history entry should be marked as mispredict
         hist_ptr = resp.bpu_predict_bb_idx
         entry = bpu.hist_buf.get_by_index(hist_ptr)
-        assert entry["mispredict"] is True
-        assert entry["actuallyTaken"] is False
+        assert entry.mispredict is True
+        assert entry.actuallyTaken is False
 
 
 # ===========================================================================
@@ -481,7 +495,7 @@ class TestUpdate:
         # Commit pending allocs before checking count
         bpu.sim_tick()
 
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2
 
         # Update: commit entries up to and including the first entry
         # bb_idx is the checkpoint index of the first prediction
@@ -494,7 +508,7 @@ class TestUpdate:
         bpu.sim_tick()
 
         # Only the second entry should remain
-        assert sum(bpu.hist_buf.count) == 1
+        assert _count_entries(bpu.hist_buf) == 1
 
 
 # ===========================================================================
@@ -723,7 +737,7 @@ class TestDrainComplete:
         )
         bpu.sim_tick()  # commit pending alloc
         # The cpred checkpoint should be non-empty
-        assert sum(bpu.cpred._chkpt.count) > 0
+        assert _count_entries(bpu.cpred._chkpt) > 0
         assert bpu.drain_complete_req(None) is False
 
     def test_drain_complete_with_ipred_checks_ipred_ckpt(self):
@@ -793,7 +807,7 @@ class TestHistFullBackPressure:
             )
         )
         bpu.sim_tick()  # commit pending alloc
-        assert sum(bpu.hist_buf.count) == 2  # buffer is full
+        assert _count_entries(bpu.hist_buf) == 2  # buffer is full
 
         # Third prediction should return hist_full
         resp = bpu.predict_req(
@@ -821,7 +835,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
-        cpred_count_before = sum(bpu.cpred._chkpt.count)
+        cpred_count_before = _count_entries(bpu.cpred._chkpt)
 
         # Second prediction on full buffer
         resp = bpu.predict_req(
@@ -833,7 +847,7 @@ class TestHistFullBackPressure:
         )
         assert resp.bpu_hist_full is True
         # cpred checkpoint count should not have increased
-        assert sum(bpu.cpred._chkpt.count) == cpred_count_before
+        assert _count_entries(bpu.cpred._chkpt) == cpred_count_before
 
     def test_predict_does_not_modify_ras_when_full(self):
         """Prediction on full buffer does not modify RAS state.
@@ -1186,7 +1200,7 @@ class TestBPUSquashTo:
             )
         )
         bpu.sim_tick()  # commit pending allocs
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2
 
         # Simple squash (type=0): keep the first entry, free the second
         bpu.squash_req(
@@ -1200,7 +1214,7 @@ class TestBPUSquashTo:
         bpu.sim_tick()
 
         # Only the anchor entry should remain
-        assert sum(bpu.hist_buf.count) == 1
+        assert _count_entries(bpu.hist_buf) == 1
 
 
 # ===========================================================================
@@ -1317,7 +1331,7 @@ class TestPlaceholderAllocation:
         younger_bb_idx = resp2.bpu_predict_bb_idx
         bpu.sim_tick()  # commit pending allocs
 
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2
 
         # Issue type=2 placeholder squash at anchor
         bpu.squash_req(
@@ -1339,7 +1353,7 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit placeholder (Phase 2: commit pending insert)
 
         # Should have 3 entries: anchor → placeholder → younger
-        assert sum(bpu.hist_buf.count) == 3
+        assert _count_entries(bpu.hist_buf) == 3
 
         # Verify linked list order: head → anchor → placeholder → younger → INVALID
         head = bpu.hist_buf.head[0]
@@ -1384,7 +1398,7 @@ class TestPlaceholderAllocation:
 
         # Get anchor's condBbIdx
         anchor_entry = bpu.hist_buf.get_by_index(anchor_bb_idx)
-        anchor_cond_idx = anchor_entry["condBbIdx"]
+        anchor_cond_idx = anchor_entry.condBbIdx
 
         # Issue type=2 placeholder squash
         bpu.squash_req(
@@ -1410,10 +1424,10 @@ class TestPlaceholderAllocation:
         placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
 
         # Placeholder should have condBbIdx set (cloned from anchor)
-        assert placeholder_entry["condBbIdx"] >= 0, (
+        assert placeholder_entry.condBbIdx >= 0, (
             "Placeholder should have valid condBbIdx"
         )
-        assert placeholder_entry["mispredict"] is True, (
+        assert placeholder_entry.mispredict is True, (
             "Placeholder should be marked as mispredict"
         )
 
@@ -1503,7 +1517,7 @@ class TestPlaceholderAllocation:
             )
         )
         bpu.sim_tick()
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2
 
         # Issue type=2 placeholder squash at anchor
         bpu.squash_req(
@@ -1525,8 +1539,8 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit pending insert
 
         # All original entries should remain (plus the placeholder)
-        assert sum(bpu.hist_buf.count) == 3, (
-            f"Expected 3 entries (2 original + 1 placeholder), got {sum(bpu.hist_buf.count)}"
+        assert _count_entries(bpu.hist_buf) == 3, (
+            f"Expected 3 entries (2 original + 1 placeholder), got {_count_entries(bpu.hist_buf)}"
         )
 
     def test_placeholder_commit_time_corrective_squash(self):
@@ -1592,8 +1606,8 @@ class TestPlaceholderAllocation:
 
         # The placeholder entry should be marked as mispredict
         placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
-        assert placeholder_entry["mispredict"] is True
-        assert placeholder_entry["actuallyTaken"] is True
+        assert placeholder_entry.mispredict is True
+        assert placeholder_entry.actuallyTaken is True
 
         # Only the anchor + placeholder should remain (younger squashed)
-        assert sum(bpu.hist_buf.count) == 2
+        assert _count_entries(bpu.hist_buf) == 2

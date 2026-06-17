@@ -111,6 +111,12 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 - [ ] **All state fields are modified after initialization**
   - Fields that are never modified after reset can be constants, not state
 
+- [ ] **Debug-only code is isolated from state logic**
+  - `print`, `line_trace`, and trace-only checks belong in `line_trace()` methods,
+    not in `@update_once` or `@update_ff` dispatch logic
+  - Debug assertions (`assert`) are acceptable in method bodies; they are
+    compiled out in optimized Python and have no RTL equivalent
+
 ## 9. Documentation
 
 - [ ] **Module has header comment with:**

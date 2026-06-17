@@ -283,6 +283,7 @@ class TestConstructionAndReset:
 
         # Now reset
         dut.reset_stage()
+        dut.sim_tick()  # Commit pending reset via @update_ff
 
         for tid in range(dut._max_threads):
             assert dut.get_status(tid) == DecodeStatus.Idle

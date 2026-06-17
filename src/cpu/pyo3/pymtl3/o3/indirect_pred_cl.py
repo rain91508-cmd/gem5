@@ -231,8 +231,15 @@ class SimpleIndirectPredictorCL(Component):
         s.up_ipred = up_ipred
 
     def checkpoint_count(s, tid):
-        """Return the number of checkpoint entries for thread tid."""
-        return s._ckpt_sram.count[tid]
+        """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
+        count = 0
+        curr = s._ckpt_sram.head[tid]
+        for _ in range(s._ckpt_sram.depth):
+            if curr == StorageManager.INVALID:
+                break
+            count += 1
+            curr = s._ckpt_sram.next_ptr[curr]
+        return count
 
     # ------------------------------------------------------------------
     # Index / tag computation

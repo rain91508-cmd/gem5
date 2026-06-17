@@ -22,6 +22,7 @@ Interface Contract:
     clear_head_history
 """
 
+from dataclasses import dataclass
 import os
 import sys
 
@@ -53,39 +54,30 @@ from .params import O3Params as P
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class FTQEntry:
     """Single FTQ entry storing fetch target data.
 
-    Spec reference: Section 2.1 FTQ Entry Structure.
-    Design decisions:
-      - NO seqnum field (bypassed per spec Section 9.2)
-      - NO actually_taken field (stored in BPU metadata per spec Section 7.1)
-      - NO branch_type field (not in spec's FTQ entry structure, Section 9.3)
-      - bpu_history_valid is implicit True at insertion (Section 2.1)
+    Bit widths:
+      tid:              log2(max_threads) bits
+      start_pc:         64 bits
+      end_pc:           64 bits
+      pred_target:      64 bits
+      is_branch:        1 bit
+      branch_taken:     1 bit
+      bb_idx:           log2(ftq_entries) bits
+      bpu_history_valid: 1 bit
+      valid:            1 bit
     """
-
-    __slots__ = [
-        "tid",
-        "start_pc",
-        "end_pc",
-        "pred_target",
-        "is_branch",
-        "branch_taken",
-        "bb_idx",
-        "bpu_history_valid",
-        "valid",
-    ]
-
-    def __init__(self):
-        self.tid = 0
-        self.start_pc = 0
-        self.end_pc = 0
-        self.pred_target = 0
-        self.is_branch = False
-        self.branch_taken = False
-        self.bb_idx = 0
-        self.bpu_history_valid = False
-        self.valid = False
+    tid: int = 0
+    start_pc: int = 0
+    end_pc: int = 0
+    pred_target: int = 0
+    is_branch: bool = False
+    branch_taken: bool = False
+    bb_idx: int = 0
+    bpu_history_valid: bool = False
+    valid: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +574,7 @@ class FTQCL(Component):
             Spec reference: Section 2.10 - control signal arbitration priority.
             """
             # --- Phase 1: Resolve SRAM read bubble ---
+            # Bounded by max_threads (small constant, power of 2)
             for tid in range(s._max_threads):
                 if s._sram_read_pending[tid]:
                     s._sram_read_pending[tid] = False
@@ -598,6 +591,7 @@ class FTQCL(Component):
             # --- Phase 1b: Process pending clear_head_history ---
             # Must run before pop_head (Phase 3) since pop checks bpu_history_valid.
             # Also before control signals (Phase 2) since reset/squash clear all entries.
+            # Bounded by max_threads (small constant, power of 2)
             for tid in range(s._max_threads):
                 if s._pending_clear_head_history[tid]:
                     s._pending_clear_head_history[tid] = False
@@ -614,6 +608,7 @@ class FTQCL(Component):
             # Arbitration priority: reset_state > squash
             # Track which tids had control signals so insert can be skipped
             _control_signal_tids = set()
+            # Bounded by max_threads (small constant, power of 2)
             for tid in range(s._max_threads):
                 if s._pending_reset_state[tid]:
                     _control_signal_tids.add(tid)

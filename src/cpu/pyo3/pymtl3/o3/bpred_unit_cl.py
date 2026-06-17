@@ -6,6 +6,7 @@ Orchestrates BTB, RAS, conditional predictor, and indirect predictor
 sub-components to provide a unified branch prediction interface.
 """
 
+from dataclasses import dataclass
 from enum import IntEnum
 
 from pymtl3 import *
@@ -75,31 +76,38 @@ class TargetProvider(IntEnum):
     Indirect = 3
 
 
-def _make_hist_entry():
-    """Factory for a default PredictorHistory entry.
+@dataclass
+class PredictorHistoryEntry:
+    """PredictorHistory entry (BPredUnit Block Spec Section 2.2).
 
-    Spec reference: BPredUnit Block Spec Section 2.2 — PredictorHistory entry.
-    Core 7 fields: type, call, uncond, mispredict, condBbIdx, rasBbIdx, indBbIdx.
-    pc is stored for training/correction (avoids ROB lookup).
-    inst_size is stored for RAS return address computation.
-    actuallyTaken is populated at corrective squash time.
+    Bit widths:
+      type:       3 bits (BranchType enum 0-7)
+      call:       1 bit
+      uncond:     1 bit
+      mispredict: 1 bit
+      condBbIdx:  log2(max_hist_depth) bits
+      rasBbIdx:   log2(max_hist_depth) bits
+      indBbIdx:   log2(max_hist_depth) bits
+      pc:         64 bits (architectural)
+      inst_size:  1 bit (0=16-bit, 1=32-bit)
+      actuallyTaken: 1 bit
     """
-    return {
-        "valid": False,
-        "type": BranchType.NoBranch,
-        "call": False,
-        "uncond": False,
-        "mispredict": False,
-        "condBbIdx": -1,
-        "rasBbIdx": -1,
-        "indBbIdx": -1,
-        # pc stored for training/correction (avoids ROB lookup)
-        "pc": 0,
-        # inst_size stored for RAS return address: pc + (inst_size ? 4 : 2)
-        "inst_size": 1,  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
-        # actuallyTaken populated at corrective squash
-        "actuallyTaken": False,
-    }
+    valid: bool = False
+    type: int = 0
+    call: bool = False
+    uncond: bool = False
+    mispredict: bool = False
+    condBbIdx: int = -1
+    rasBbIdx: int = -1
+    indBbIdx: int = -1
+    pc: int = 0
+    inst_size: int = 1
+    actuallyTaken: bool = False
+
+
+def _make_hist_entry():
+    """Factory for a default PredictorHistory entry."""
+    return PredictorHistoryEntry()
 
 
 class BPredUnitCL(Component):
@@ -131,6 +139,22 @@ class BPredUnitCL(Component):
         If True, BTB is updated at squash time; otherwise at commit.
     speculativeHistUpdate : bool
         If True, conditional predictor history is updated speculatively.
+
+    Interface Contract
+    ------------------
+    - predict_req: combinational; returns BPUPredictResp
+    - update_req: buffers update for @update_ff; always rdy
+    - squash_req: buffers squash for @update_ff; rdy when no pending squash
+    - squash_resp: returns combinational response from _buffer_squash
+    - drain_complete_req: returns True when all BPU queues are empty
+
+    State Invariants
+    ----------------
+    - _reg_* is only written by @update_ff (registered state)
+    - _next_* is written by _predict (next-state wires)
+    - _pending_updates / _pending_squashes are consumed by @update_ff
+    - _squash_resp is a combinational response wire (not persistent state)
+    - _placeholder_preallocated is set in _buffer_squash, consumed in _do_squash_placeholder
     """
 
     def construct(
@@ -293,6 +317,10 @@ class BPredUnitCL(Component):
                 s.perf_branches = 0
                 s.perf_mispredicts = 0
                 s._pending_perf_branches = 0
+
+                # Reset squash response and placeholder flag
+                s._squash_resp = BPUSquashResp()
+                s._placeholder_preallocated = False
 
                 # Reset pipeline registers (both _reg_ and _next_)
                 s._reg_pipe_occupied = False
@@ -580,21 +608,21 @@ class BPredUnitCL(Component):
         # Step 8: Allocate PredictorHistory entry via StorageManager
         bb_idx = s.hist_buf.alloc(
             tid,
-            data={
-                "valid": True,
-                "type": (
+            data=PredictorHistoryEntry(
+                valid=True,
+                type=(
                     branch_type if branch_detected else BranchType.NoBranch
                 ),
-                "call": is_call,
-                "uncond": is_uncond,
-                "mispredict": False,
-                "condBbIdx": cond_bb_idx,
-                "rasBbIdx": ras_hist_idx,
-                "indBbIdx": ind_hist_idx,
-                "pc": pc,
-                "inst_size": btb_inst_size,
-                "actuallyTaken": pred_taken,
-            },
+                call=is_call,
+                uncond=is_uncond,
+                mispredict=False,
+                condBbIdx=cond_bb_idx,
+                rasBbIdx=ras_hist_idx,
+                indBbIdx=ind_hist_idx,
+                pc=pc,
+                inst_size=btb_inst_size,
+                actuallyTaken=pred_taken,
+            ),
         )
 
         # Step 9: Return BPUPredictResp
@@ -665,29 +693,29 @@ class BPredUnitCL(Component):
             anchor_entry = None
             if bb_idx >= 0 and bb_idx < s.max_hist_depth:
                 entry = s.hist_buf.get_by_index(bb_idx)
-                if entry is not None and entry.get("valid", False):
+                if entry is not None and entry.valid:
                     anchor_entry = entry
             new_cond_idx = -1
-            if anchor_entry is not None and anchor_entry.get("condBbIdx", -1) >= 0:
-                new_cond_idx = anchor_entry["condBbIdx"] + 1
+            if anchor_entry is not None and anchor_entry.condBbIdx >= 0:
+                new_cond_idx = anchor_entry.condBbIdx + 1
 
             try:
                 new_bb_idx = s.hist_buf.insert_after(
                     tid,
                     bb_idx,  # anchor bb_idx from FTQ
-                    data={
-                        "valid": True,
-                        "type": req.bpu_squash_branch_type,
-                        "call": req.bpu_squash_is_call,
-                        "uncond": req.bpu_squash_is_uncond,
-                        "mispredict": True,
-                        "condBbIdx": new_cond_idx,
-                        "rasBbIdx": -1,
-                        "indBbIdx": -1,
-                        "pc": req.bpu_squash_pc,
-                        "inst_size": req.bpu_squash_inst_size,
-                        "actuallyTaken": req.bpu_squash_taken,
-                    },
+                    data=PredictorHistoryEntry(
+                        valid=True,
+                        type=req.bpu_squash_branch_type,
+                        call=req.bpu_squash_is_call,
+                        uncond=req.bpu_squash_is_uncond,
+                        mispredict=True,
+                        condBbIdx=new_cond_idx,
+                        rasBbIdx=-1,
+                        indBbIdx=-1,
+                        pc=req.bpu_squash_pc,
+                        inst_size=req.bpu_squash_inst_size,
+                        actuallyTaken=req.bpu_squash_taken,
+                    ),
                 )
                 s._squash_resp = BPUSquashResp(
                     bpu_squash_resp_valid=True,
@@ -716,6 +744,7 @@ class BPredUnitCL(Component):
         s._pending_squashes.append(req)
 
     def _drain_complete(s, _req):
+        # _req unused: drain_complete is stateless
         """Spec Section 3.7: drain_complete.
 
         Returns True when all BPU internal queues are empty:
@@ -724,19 +753,19 @@ class BPredUnitCL(Component):
         (3) no in-flight prediction requests.
         """
         # Check hist_buf
-        if any(s.hist_buf.count[t] > 0 for t in range(s.num_threads)):
+        if any(s.hist_buf.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
             return False
         # Check cpred checkpoint SRAM (gshare/bimodal use _chkpt, tage uses _chkpt)
         if hasattr(s.cpred, "_chkpt"):
-            if any(s.cpred._chkpt.count[t] > 0 for t in range(s.num_threads)):
+            if any(s.cpred._chkpt.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
                 return False
         # Check ipred checkpoint SRAM
         if s.ipred is not None:
             if hasattr(s.ipred, "_ckpt_sram"):
-                if any(s.ipred._ckpt_sram.count[t] > 0 for t in range(s.num_threads)):
+                if any(s.ipred._ckpt_sram.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
                     return False
         # Check RAS checkpoint SRAM
-        if any(s.ras.ckpt_sram.count[t] > 0 for t in range(s.num_threads)):
+        if any(s.ras.ckpt_sram.head[t] != StorageManager.INVALID for t in range(s.num_threads)):
             return False
         # No in-flight prediction
         if s._reg_pipe_occupied or s._next_pipe_occupied:
@@ -779,56 +808,56 @@ class BPredUnitCL(Component):
             if curr == StorageManager.INVALID:
                 break
             entry = s.hist_buf.get_by_index(curr)
-            if not entry["valid"]:
+            if not entry.valid:
                 break
 
             # Train conditional predictor
-            if entry["condBbIdx"] >= 0:
+            if entry.condBbIdx >= 0:
                 s.cpred.train_req(
                     CPredTrainReq(
                         cPred_train_valid=True,
-                        cPred_train_pc=entry["pc"],
+                        cPred_train_pc=entry.pc,
                         cPred_train_tid=tid,
-                        cPred_train_taken=entry["actuallyTaken"],
-                        cPred_train_bb_idx=entry["condBbIdx"],
+                        cPred_train_taken=entry.actuallyTaken,
+                        cPred_train_bb_idx=entry.condBbIdx,
                         cPred_train_squashed=False,
                         cPred_train_target=0,  # target not stored in hist_buf
                     )
                 )
 
             # Commit indirect predictor
-            if s.ipred is not None and entry["indBbIdx"] >= 0:
+            if s.ipred is not None and entry.indBbIdx >= 0:
                 s.ipred.commit_req(
                     IPredCommitReq(
                         iPred_commit_valid=True,
                         iPred_commit_tid=tid,
-                        iPred_commit_bb_idx=entry["indBbIdx"],
+                        iPred_commit_bb_idx=entry.indBbIdx,
                     )
                 )
 
             # Commit RAS
-            if entry["rasBbIdx"] >= 0:
+            if entry.rasBbIdx >= 0:
                 s.ras.commit_req(
                     RASCommitReq(
                         ras_commit_valid=True,
                         ras_commit_tid=tid,
-                        ras_commit_mispredict=entry["mispredict"],
-                        ras_commit_br_type=entry["type"],
-                        ras_commit_bb_idx=entry["rasBbIdx"],
+                        ras_commit_mispredict=entry.mispredict,
+                        ras_commit_br_type=entry.type,
+                        ras_commit_bb_idx=entry.rasBbIdx,
                     )
                 )
 
             # BTB update (if actually taken and not updateBTBAtSquash)
             # Spec Section 2.11: Skip BTB update for returns when
             # !requiresBTBHit, and for indirects when ipred is available
-            if entry["actuallyTaken"] and not s.updateBTBAtSquash:
+            if entry.actuallyTaken and not s.updateBTBAtSquash:
                 skip_btb_update = False
-                if not s.requiresBTBHit and entry["type"] == BranchType.Return:
+                if not s.requiresBTBHit and entry.type == BranchType.Return:
                     skip_btb_update = True
                 if (
                     not s.requiresBTBHit
                     and s.ipred is not None
-                    and entry["type"]
+                    and entry.type
                     in (
                         BranchType.IndirectCond,
                         BranchType.IndirectUncond,
@@ -841,31 +870,31 @@ class BPredUnitCL(Component):
                     s.btb.update_req(
                         BTBUpdateReq(
                             btb_update_valid=True,
-                            btb_update_pc=entry["pc"],
+                            btb_update_pc=entry.pc,
                             btb_update_tid=tid,
                             btb_update_target=0,  # target not stored in hist_buf
-                            btb_update_type=entry["type"],
-                            btb_update_is_call=entry["call"],
+                            btb_update_type=entry.type,
+                            btb_update_is_call=entry.call,
                             btb_update_is_return=(
-                                entry["type"] == BranchType.Return
+                                entry.type == BranchType.Return
                             ),
                             btb_update_is_indirect=(
-                                entry["type"]
+                                entry.type
                                 in (
                                     BranchType.IndirectCond,
                                     BranchType.IndirectUncond,
                                     BranchType.CallIndirect,
                                 )
                             ),
-                            btb_update_is_uncond=entry["uncond"],
+                            btb_update_is_uncond=entry.uncond,
                             btb_update_inst_size=(
-                                4 if entry["inst_size"] else 2
+                                4 if entry.inst_size else 2
                             ),
                         )
                     )
 
             # Spec Section 3.6: Increment mispredict counter on commit
-            if entry["mispredict"]:
+            if entry.mispredict:
                 s.perf_mispredicts += 1
 
             # Release history entry
@@ -907,35 +936,35 @@ class BPredUnitCL(Component):
             return
 
         entry = s.hist_buf.get_by_index(bb_idx)
-        if not entry["valid"]:
+        if not entry.valid:
             return
 
         # Step 2: squash_to on all sub-predictor checkpoint SRAMs
         # This restores sub-predictor state to the checkpoint at bb_idx
-        if entry["condBbIdx"] >= 0:
+        if entry.condBbIdx >= 0:
             s.cpred.squash_to_req(
                 CPredSquashToReq(
                     cPred_squash_to_valid=True,
                     cPred_squash_to_tid=tid,
-                    cPred_squash_to_bb_idx=entry["condBbIdx"],
+                    cPred_squash_to_bb_idx=entry.condBbIdx,
                 )
             )
 
-        if entry["rasBbIdx"] >= 0:
+        if entry.rasBbIdx >= 0:
             s.ras.squash_to_req(
                 RASSquashToReq(
                     ras_squash_to_valid=True,
                     ras_squash_to_tid=tid,
-                    ras_squash_to_bb_idx=entry["rasBbIdx"],
+                    ras_squash_to_bb_idx=entry.rasBbIdx,
                 )
             )
 
-        if s.ipred is not None and entry["indBbIdx"] >= 0:
+        if s.ipred is not None and entry.indBbIdx >= 0:
             s.ipred.squash_to_req(
                 IPredSquashToReq(
                     iPred_squash_to_valid=True,
                     iPred_squash_to_tid=tid,
-                    iPred_squash_to_bb_idx=entry["indBbIdx"],
+                    iPred_squash_to_bb_idx=entry.indBbIdx,
                 )
             )
 
@@ -947,32 +976,32 @@ class BPredUnitCL(Component):
             # Re-read entry (squash_to may have invalidated subsequent
             # entries but the anchor entry at bb_idx is preserved)
             entry = s.hist_buf.get_by_index(bb_idx)
-            if not entry["valid"]:
+            if not entry.valid:
                 return
 
             # Mark as mispredict
-            entry["mispredict"] = True
-            entry["actuallyTaken"] = req.bpu_squash_taken
+            entry.mispredict = True
+            entry.actuallyTaken = req.bpu_squash_taken
 
             # pc from interface
             pc = req.bpu_squash_pc
 
             # cPred train with squash=True
-            if entry["condBbIdx"] >= 0:
+            if entry.condBbIdx >= 0:
                 s.cpred.train_req(
                     CPredTrainReq(
                         cPred_train_valid=True,
                         cPred_train_pc=pc,
                         cPred_train_tid=tid,
                         cPred_train_taken=req.bpu_squash_taken,
-                        cPred_train_bb_idx=entry["condBbIdx"],
+                        cPred_train_bb_idx=entry.condBbIdx,
                         cPred_train_squashed=True,
                         cPred_train_target=req.bpu_squash_target,
                     )
                 )
 
             # iPred correct
-            if s.ipred is not None and entry["indBbIdx"] >= 0:
+            if s.ipred is not None and entry.indBbIdx >= 0:
                 s.ipred.correct_req(
                     IPredCorrectReq(
                         iPred_correct_valid=True,
@@ -980,8 +1009,8 @@ class BPredUnitCL(Component):
                         iPred_correct_tid=tid,
                         iPred_correct_taken=req.bpu_squash_taken,
                         iPred_correct_target=req.bpu_squash_target,
-                        iPred_correct_br_type=entry["type"],
-                        iPred_correct_bb_idx=entry["indBbIdx"],
+                        iPred_correct_br_type=entry.type,
+                        iPred_correct_bb_idx=entry.indBbIdx,
                     )
                 )
 
@@ -996,22 +1025,22 @@ class BPredUnitCL(Component):
                         btb_update_pc=pc,
                         btb_update_tid=tid,
                         btb_update_target=req.bpu_squash_target,
-                        btb_update_type=entry["type"],
-                        btb_update_is_call=entry["call"],
+                        btb_update_type=entry.type,
+                        btb_update_is_call=entry.call,
                         btb_update_is_return=(
-                            entry["type"] == BranchType.Return
+                            entry.type == BranchType.Return
                         ),
                         btb_update_is_indirect=(
-                            entry["type"]
+                            entry.type
                             in (
                                 BranchType.IndirectCond,
                                 BranchType.IndirectUncond,
                                 BranchType.CallIndirect,
                             )
                         ),
-                        btb_update_is_uncond=entry["uncond"],
+                        btb_update_is_uncond=entry.uncond,
                         btb_update_inst_size=(
-                            4 if entry["inst_size"] else 2
+                            4 if entry.inst_size else 2
                         ),
                     )
                 )
@@ -1030,10 +1059,10 @@ class BPredUnitCL(Component):
         actually_taken = req.bpu_squash_taken
 
         if actually_taken:
-            if entry["call"]:
+            if entry.call:
                 # Push return address: pc + (inst_size ? 4 : 2)
                 pc = req.bpu_squash_pc
-                return_addr = pc + (4 if entry["inst_size"] else 2)
+                return_addr = pc + (4 if entry.inst_size else 2)
                 s.ras.push_req(
                     RASPushReq(
                         ras_push_valid=True,
@@ -1041,7 +1070,7 @@ class BPredUnitCL(Component):
                         ras_push_return_addr=return_addr,
                     )
                 )
-            elif entry["type"] == BranchType.Return:
+            elif entry.type == BranchType.Return:
                 s.ras.pop_req(
                     RASPopReq(
                         ras_pop_valid=True,
@@ -1077,7 +1106,7 @@ class BPredUnitCL(Component):
         anchor_entry = None
         if anchor_bb_idx >= 0 and anchor_bb_idx < s.max_hist_depth:
             entry = s.hist_buf.get_by_index(anchor_bb_idx)
-            if entry is not None and entry.get("valid", False):
+            if entry is not None and entry.valid:
                 anchor_entry = entry
 
         # If no valid anchor, use INVALID (-1) so insert_after inserts at head
@@ -1086,16 +1115,16 @@ class BPredUnitCL(Component):
 
         # Step 2: Clone cpred checkpoint (only if we have a valid anchor)
         new_cond_idx = -1
-        if anchor_entry is not None and anchor_entry.get("condBbIdx", -1) >= 0:
+        if anchor_entry is not None and anchor_entry.condBbIdx >= 0:
             s.cpred.squash_to_req(
                 CPredSquashToReq(
                     cPred_squash_to_valid=True,
                     cPred_squash_to_tid=tid,
-                    cPred_squash_to_bb_idx=anchor_entry["condBbIdx"],
+                    cPred_squash_to_bb_idx=anchor_entry.condBbIdx,
                     cPred_squash_to_clone=True,
                 )
             )
-            new_cond_idx = anchor_entry["condBbIdx"] + 1  # Placeholder: next sequential index
+            new_cond_idx = anchor_entry.condBbIdx + 1  # Placeholder: next sequential index
 
         # Step 3: Allocate hist_buf placeholder via insert_after
         # Skip if _buffer_squash already pre-allocated (same-cycle response).
@@ -1103,19 +1132,19 @@ class BPredUnitCL(Component):
             s.hist_buf.insert_after(
                 tid,
                 anchor_bb_idx,
-                data={
-                    "valid": True,
-                    "type": req.bpu_squash_branch_type,
-                    "call": req.bpu_squash_is_call,
-                    "uncond": req.bpu_squash_is_uncond,
-                    "mispredict": True,
-                    "condBbIdx": new_cond_idx,
-                    "rasBbIdx": -1,
-                    "indBbIdx": -1,
-                    "pc": req.bpu_squash_pc,
-                    "inst_size": req.bpu_squash_inst_size,
-                    "actuallyTaken": req.bpu_squash_taken,
-                },
+                data=PredictorHistoryEntry(
+                    valid=True,
+                    type=req.bpu_squash_branch_type,
+                    call=req.bpu_squash_is_call,
+                    uncond=req.bpu_squash_is_uncond,
+                    mispredict=True,
+                    condBbIdx=new_cond_idx,
+                    rasBbIdx=-1,
+                    indBbIdx=-1,
+                    pc=req.bpu_squash_pc,
+                    inst_size=req.bpu_squash_inst_size,
+                    actuallyTaken=req.bpu_squash_taken,
+                ),
             )
 
         # Step 4: Update BTB with correct target

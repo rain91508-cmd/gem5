@@ -377,7 +377,11 @@ class FrontendCL(Component):
         ftq_head_valid = False
         ftq_pending_insert = s.bac.ftq._pending_insert is not None
         for tid in range(s._max_threads):
-            ftq_count += s.bac.ftq._sm.count[tid]
+            sm = s.bac.ftq._sm
+            curr = sm.head[tid]
+            while curr != sm.INVALID:
+                ftq_count += 1
+                curr = sm.next[curr]
             if tid == 0:
                 ftq_head_valid = s.bac.ftq.is_ready(tid)
         parts.append(f"FTQ:[cnt={ftq_count} hv={int(ftq_head_valid)} pi={int(ftq_pending_insert)}]")

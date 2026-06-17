@@ -393,6 +393,7 @@ class DecodeCL(Component):
         s._pending_fetch_req_valid = False
         s._pending_bc = None
         s._pending_bc_valid = False
+        s._pending_reset_stage = False
 
         # ===================================================================
         # CallerIfcCL request buffers — written by @update_once,
@@ -1351,7 +1352,63 @@ class DecodeCL(Component):
                 s._caller_decode_bpu_correction_req = None
                 s._caller_decode_drain_sel_valid = False
                 s._caller_decode_drain_sel_req = None
+                s._pending_reset_stage = False
             else:
+                # Process pending reset_stage
+                if s._pending_reset_stage:
+                    s._pending_reset_stage = False
+                    for tid in range(s._max_threads):
+                        s._reg_decode_status[tid] = DecodeStatus.Idle
+                        s._reg_stalls_rename[tid] = False
+                        s._next_decode_status[tid] = DecodeStatus.Idle
+                        s._next_stalls_rename[tid] = False
+                    s._reg_rr_ptr = 0
+                    s._reg_wrote_to_time_buffer = False
+                    s._next_rr_ptr = 0
+                    s._next_wrote_to_time_buffer = False
+                    s._reg_tid_sel = 0
+                    s._reg_tid_sel_valid = False
+                    s._next_tid_sel = 0
+                    s._next_tid_sel_valid = False
+
+                    # Reset preload buffer
+                    total_preload = s._preload_buf_size * s._max_threads
+                    s._pb_data = [None] * (total_preload + 1)
+                    s._pb_next = [0] * (total_preload + 1)
+                    s._pb_valid = [False] * (total_preload + 1)
+                    s._pb_head = [0] * s._max_threads
+                    s._pb_tail = [0] * s._max_threads
+                    s._pb_count = [0] * s._max_threads
+                    s._pb_free_head = 1
+                    s._pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
+                    s._pb_free_tail = total_preload
+
+                    # Reset decode-to-rename buffer
+                    total_dr = s._decode_rename_buf_size * s._max_threads
+                    s._dr_data = [None] * (total_dr + 1)
+                    s._dr_next = [0] * (total_dr + 1)
+                    s._dr_valid = [False] * (total_dr + 1)
+                    s._dr_head = [0] * s._max_threads
+                    s._dr_tail = [0] * s._max_threads
+                    s._dr_count = [0] * s._max_threads
+                    s._dr_free_head = 1
+                    s._dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
+                    s._dr_free_tail = total_dr
+
+                    # Reset pending wires
+                    s._pending_fetch_req_valid = False
+                    s._pending_fetch_req = None
+                    s._pending_bc_valid = False
+                    s._pending_bc = None
+
+                    # Reset CallerIfcCL buffers
+                    s._caller_decode_to_rename_valid = False
+                    s._caller_decode_to_rename_req = None
+                    s._caller_decode_squash_to_fetch_valid = False
+                    s._caller_decode_squash_to_fetch_req = None
+                    s._caller_decode_bpu_correction_valid = False
+                    s._caller_decode_bpu_correction_req = None
+
                 # Commit: copy _next_* to _reg_*
                 for tid in range(s._max_threads):
                     s._reg_decode_status[tid] = s._next_decode_status[tid]
@@ -1458,58 +1515,8 @@ class DecodeCL(Component):
         s.wrote_to_time_buffer = wrote_to_time_buffer
 
         def reset_stage():
-            """Full reset of Decode stage (Spec Section 6)."""
-            for tid in range(s._max_threads):
-                s._next_decode_status[tid] = DecodeStatus.Idle
-                s._next_stalls_rename[tid] = False
-                s._reg_decode_status[tid] = DecodeStatus.Idle
-                s._reg_stalls_rename[tid] = False
-            s._next_rr_ptr = 0
-            s._reg_rr_ptr = 0
-            s._next_wrote_to_time_buffer = False
-            s._reg_wrote_to_time_buffer = False
-            s._next_tid_sel = 0
-            s._reg_tid_sel = 0
-            s._next_tid_sel_valid = False
-            s._reg_tid_sel_valid = False
-
-            # Reset preload buffer
-            total_preload = s._preload_buf_size * s._max_threads
-            s._pb_data = [None] * (total_preload + 1)
-            s._pb_next = [0] * (total_preload + 1)
-            s._pb_valid = [False] * (total_preload + 1)
-            s._pb_head = [0] * s._max_threads
-            s._pb_tail = [0] * s._max_threads
-            s._pb_count = [0] * s._max_threads
-            s._pb_free_head = 1
-            s._pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
-            s._pb_free_tail = total_preload
-
-            # Reset decode-to-rename buffer
-            total_dr = s._decode_rename_buf_size * s._max_threads
-            s._dr_data = [None] * (total_dr + 1)
-            s._dr_next = [0] * (total_dr + 1)
-            s._dr_valid = [False] * (total_dr + 1)
-            s._dr_head = [0] * s._max_threads
-            s._dr_tail = [0] * s._max_threads
-            s._dr_count = [0] * s._max_threads
-            s._dr_free_head = 1
-            s._dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
-            s._dr_free_tail = total_dr
-
-            # Reset pending wires
-            s._pending_fetch_req_valid = False
-            s._pending_fetch_req = None
-            s._pending_bc_valid = False
-            s._pending_bc = None
-
-            # Reset CallerIfcCL buffers
-            s._caller_decode_to_rename_valid = False
-            s._caller_decode_to_rename_req = None
-            s._caller_decode_squash_to_fetch_valid = False
-            s._caller_decode_squash_to_fetch_req = None
-            s._caller_decode_bpu_correction_valid = False
-            s._caller_decode_bpu_correction_req = None
+            """Buffer a reset request for @update_ff processing."""
+            s._pending_reset_stage = True
 
         s.reset_stage = reset_stage
 

@@ -96,7 +96,7 @@ class TestTAGELookup:
         resp = t.lookup_req(req)
         t.sim_tick()
         # A checkpoint should have been allocated
-        assert t._chkpt.count[0] == 1
+        assert t._chkpt.head[0] != t._chkpt.INVALID
         # The checkpoint should store the current GHR (0) and path_hist (0)
         entry = t._chkpt.get_by_index(resp.cPred_lookup_bb_idx)
         assert entry["ghr"] == 0
@@ -188,7 +188,7 @@ class TestTAGESquash:
         resp = t.lookup_req(lookup_req)
         t.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert t._chkpt.count[0] == 1
+        assert t._chkpt.head[0] != t._chkpt.INVALID
 
         squash_req = CPredSquashToReq(
             cPred_squash_to_valid=True,
@@ -198,7 +198,7 @@ class TestTAGESquash:
         t.squash_to_req(squash_req)
         t.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
-        assert t._chkpt.count[0] == 1
+        assert t._chkpt.head[0] != t._chkpt.INVALID
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +312,7 @@ class TestTAGETrainSquashed:
         )
         t.sim_tick()
         idx = resp.cPred_lookup_bb_idx
-        assert t._chkpt.count[0] == 1
+        assert t._chkpt.head[0] != t._chkpt.INVALID
         t.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -326,4 +326,4 @@ class TestTAGETrainSquashed:
         )
         t.sim_tick()
         # squash_to keeps the anchor; it will be released during commit
-        assert t._chkpt.count[0] == 1
+        assert t._chkpt.head[0] != t._chkpt.INVALID

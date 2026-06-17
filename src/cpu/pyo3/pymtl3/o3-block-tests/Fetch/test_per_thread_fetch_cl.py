@@ -252,7 +252,7 @@ class TestDoSquash:
         """PT-50: do_squash() sets PC to new_pc (Section 2.11 step 1)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_pc() == 0x2000
 
     def test_pt51_squash_resets_fetch_offset(self):
@@ -260,7 +260,7 @@ class TestDoSquash:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
         pt._fetch_offset = 12
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_fetch_offset() == 0
 
     # REMOVED: PT-52 squash_nulls_mem_req_id — _mem_req_id removed
@@ -273,7 +273,7 @@ class TestDoSquash:
         """PT-54: do_squash() sets status to Squashing (Section 2.11 step 7)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
 
     def test_pt55_squash_clears_fetch_queue(self):
@@ -284,14 +284,14 @@ class TestDoSquash:
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         pt.latch_state()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 2
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_fetch_queue_size() == 0
 
     def test_pt56_squash_sets_delayed_commit(self):
         """PT-56: do_squash() sets delayedCommit to True (Section 2.11 step 9)."""
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_delayed_commit() is True
 
     def test_pt57_squash_clears_resteering(self):
@@ -299,7 +299,7 @@ class TestDoSquash:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
         pt._resteering = True
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_resteering() is False
 
     def test_pt58_squash_invalidates_buffer(self):
@@ -307,7 +307,7 @@ class TestDoSquash:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
         pt._fetch_buf_valid[pt._fetch_buf_active] = True
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_fetch_buffer_valid() is False
 
 
@@ -734,7 +734,7 @@ class TestSquashHandling:
         pt._status = FetchStatus.Running
         pt._fault_pending_valid = True
         pt._fault_pending_data = 42
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_fault_pending_valid() is False
 
     # REMOVED: PT-202 squash_from_itlb_wait — FetchStatus.ItlbWait removed
@@ -901,7 +901,7 @@ class TestNoGoodAddrAndQuiesce:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.NoGoodAddr
         pt._pc = 0x1000
-        pt.do_squash(0x2000, 0)
+        pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
 
 

@@ -154,8 +154,15 @@ class RASCL(Component):
         s.up_ras = up_ras
 
     def checkpoint_count(s, tid):
-        """Return the number of checkpoint entries for thread tid."""
-        return s.ckpt_sram.count[tid]
+        """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
+        count = 0
+        curr = s.ckpt_sram.head[tid]
+        for _ in range(s.ckpt_sram.depth):
+            if curr == StorageManager.INVALID:
+                break
+            count += 1
+            curr = s.ckpt_sram.next_ptr[curr]
+        return count
 
     # Push (combinational — @update_once semantics)
 

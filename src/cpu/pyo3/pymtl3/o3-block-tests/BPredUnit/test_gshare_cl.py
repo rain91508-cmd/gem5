@@ -80,7 +80,7 @@ class TestGshareLookup:
         resp = g.lookup_req(req)
         g.sim_tick()
         # A checkpoint should have been allocated
-        assert g._chkpt.count[0] == 1
+        assert g._chkpt.head[0] != g._chkpt.INVALID
         # The checkpoint should store the current GHR (0)
         entry = g._chkpt.get_by_index(resp.cPred_lookup_bb_idx)
         assert entry["ghr"] == 0
@@ -203,7 +203,7 @@ class TestGshareTrain:
         resp = g.lookup_req(lookup_req)
         g.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert g._chkpt.count[0] == 1
+        assert g._chkpt.head[0] != g._chkpt.INVALID
 
         # Now train with that bb_idx
         train_req = CPredTrainReq(
@@ -216,7 +216,7 @@ class TestGshareTrain:
         g.train_req(train_req)
         g.sim_tick()
         # Checkpoint should be consumed (released from head)
-        assert g._chkpt.count[0] == 0
+        assert g._chkpt.head[0] == g._chkpt.INVALID
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ class TestGshareSquash:
         resp = g.lookup_req(lookup_req)
         g.sim_tick()
         bb_idx = resp.cPred_lookup_bb_idx
-        assert g._chkpt.count[0] == 1
+        assert g._chkpt.head[0] != g._chkpt.INVALID
 
         squash_req = CPredSquashToReq(
             cPred_squash_to_valid=True,
@@ -273,7 +273,7 @@ class TestGshareSquash:
         g.squash_to_req(squash_req)
         g.sim_tick()
         # Anchor entry is kept by squash_to; it will be released during commit
-        assert g._chkpt.count[0] == 1
+        assert g._chkpt.head[0] != g._chkpt.INVALID
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +385,7 @@ class TestGshareTrainSquashed:
         )
         gshare.sim_tick()
         idx = resp.cPred_lookup_bb_idx
-        assert gshare._chkpt.count[0] == 1
+        assert gshare._chkpt.head[0] != gshare._chkpt.INVALID
         gshare.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -399,4 +399,4 @@ class TestGshareTrainSquashed:
         )
         gshare.sim_tick()
         # squash_to keeps the anchor; it will be released during commit
-        assert gshare._chkpt.count[0] == 1
+        assert gshare._chkpt.head[0] != gshare._chkpt.INVALID

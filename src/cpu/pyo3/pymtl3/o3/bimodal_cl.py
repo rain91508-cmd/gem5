@@ -220,8 +220,15 @@ class BimodalCL(Component):
     # ------------------------------------------------------------------
 
     def checkpoint_count(s, tid):
-        """Return the number of checkpoint entries for thread tid."""
-        return s._chkpt.count[tid]
+        """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
+        count = 0
+        curr = s._chkpt.head[tid]
+        for _ in range(s._chkpt.depth):
+            if curr == StorageManager.INVALID:
+                break
+            count += 1
+            curr = s._chkpt.next_ptr[curr]
+        return count
 
     def _do_train(s, req):
         """Train counter table and consume checkpoint.

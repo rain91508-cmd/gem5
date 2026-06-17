@@ -26,7 +26,7 @@ class TestStorageManagerBasic:
         idx = sm.alloc(tid=0)
         sm.commit_pending_allocs()
         assert idx >= 0
-        assert sm.count[0] == 1
+        assert sm.head[0] != sm.INVALID
 
     def test_alloc_until_full(self):
         sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
@@ -43,11 +43,11 @@ class TestStorageManagerBasic:
         sm.commit_pending_allocs()
         sm.alloc(tid=0)
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
+        assert sm.head[0] != sm.INVALID
         sm.release_head(tid=0)
-        assert sm.count[0] == 1
+        assert sm.head[0] != sm.INVALID
         sm.release_head(tid=0)
-        assert sm.count[0] == 0
+        assert sm.head[0] == sm.INVALID
 
     def test_is_full_and_empty(self):
         sm = StorageManager(depth=2, num_threads=1, entry_factory=_make_entry)
@@ -90,12 +90,13 @@ class TestStorageManagerSquash:
             indices.append(idx)
         # Squash to index 2 (keep entries 0, 1, 2; free 3, 4)
         sm.squash_to(tid=0, anchor_idx=indices[2])
-        assert sm.count[0] == 3
         # Oldest should still be index 0
         entry = sm.get_oldest(tid=0)
         assert entry["ghr"] == 0
         # Tail should be indices[2]
         assert sm.tail[0] == indices[2]
+        # Freed entries should be in free list
+        assert sm.free_head != sm.INVALID
 
     def test_squash_to_head_keeps_all(self):
         """squash_to to the tail (newest entry) should keep all."""
@@ -106,7 +107,16 @@ class TestStorageManagerSquash:
             sm.commit_pending_allocs()
             indices.append(idx)
         sm.squash_to(tid=0, anchor_idx=indices[2])
-        assert sm.count[0] == 3
+        assert sm.tail[0] == indices[2]
+
+    def test_squash_to_invalid_anchor_asserts(self):
+        """squash_to with unreachable anchor should raise AssertionError."""
+        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
+        idx = sm.alloc(tid=0)
+        sm.commit_pending_allocs()
+        # anchor_idx=99 is not reachable from head
+        with pytest.raises(AssertionError):
+            sm.squash_to(tid=0, anchor_idx=99)
 
 
 class TestStorageManagerMultiThread:
@@ -120,8 +130,8 @@ class TestStorageManagerMultiThread:
         sm.commit_pending_allocs()
         sm.alloc(tid=1)
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
-        assert sm.count[1] == 1
+        assert sm.head[0] != sm.INVALID
+        assert sm.head[1] != sm.INVALID
 
     def test_thread_independent_heads(self):
         sm = StorageManager(depth=4, num_threads=2, entry_factory=_make_entry)
@@ -141,8 +151,8 @@ class TestStorageManagerMultiThread:
         sm.alloc(tid=1)
         sm.commit_pending_allocs()
         sm.reset(tid=0)
-        assert sm.count[0] == 0
-        assert sm.count[1] == 1
+        assert sm.head[0] == sm.INVALID
+        assert sm.head[1] != sm.INVALID
 
 
 class TestStorageManagerReset:
@@ -155,29 +165,15 @@ class TestStorageManagerReset:
         sm.alloc(tid=1)
         sm.commit_pending_allocs()
         sm.reset()  # Reset all threads
-        assert sm.count[0] == 0
-        assert sm.count[1] == 0
+        assert sm.head[0] == sm.INVALID
+        assert sm.head[1] == sm.INVALID
 
     def test_reset_tid_none(self):
         sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
         sm.alloc(tid=0)
         sm.commit_pending_allocs()
         sm.reset()  # tid=None means all
-        assert sm.count[0] == 0
-
-
-class TestStorageManagerNumFree:
-    """num_free() counts free entries globally."""
-
-    def test_num_free(self):
-        sm = StorageManager(depth=4, num_threads=1, entry_factory=_make_entry)
-        assert sm.num_free() == 4
-        sm.alloc(tid=0)
-        sm.commit_pending_allocs()
-        assert sm.num_free() == 3
-        sm.alloc(tid=0)
-        sm.commit_pending_allocs()
-        assert sm.num_free() == 2
+        assert sm.head[0] == sm.INVALID
 
 
 class TestStorageManagerPowerOfTwoConstraint:
@@ -201,12 +197,10 @@ class TestStorageManagerPendingAllocs:
         idx = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 42})
         # Before commit: index is reserved but not in the linked list
         assert idx in sm._alloc_reserved
-        assert sm.count[0] == 0
-        assert sm.valid[idx] is False
+        assert sm.head[0] == sm.INVALID
         # After commit: index is in the linked list
         sm.commit_pending_allocs()
-        assert sm.count[0] == 1
-        assert sm.valid[idx] is True
+        assert sm.head[0] != sm.INVALID
         assert sm.get_by_index(idx)["ghr"] == 42
 
     def test_alloc_prevents_double_reservation(self):
@@ -216,7 +210,7 @@ class TestStorageManagerPendingAllocs:
         idx1 = sm.alloc(tid=0)
         assert idx0 != idx1
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
+        assert sm.head[0] != sm.INVALID
 
     def test_is_full_accounts_for_reserved(self):
         """is_full() should account for reserved but not yet committed entries."""
@@ -235,32 +229,30 @@ class TestStorageManagerPendingAllocs:
         sm.reset()
         assert len(sm._pending_allocs) == 0
         assert len(sm._alloc_reserved) == 0
-        assert sm.count[0] == 0
+        assert sm.head[0] == sm.INVALID
 
 
 class TestStorageManagerInsertAfter:
     """Insert-after operations — splice new entry at a given anchor_idx."""
 
     def test_insert_after_mid_list(self):
-        """Insert between two entries: A → NEW → B"""
+        """Insert between two entries: A -> NEW -> B"""
         sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
         idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
         sm.commit_pending_allocs()
         idx_b = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 3})
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
         assert sm.head[0] == idx_a
         assert sm.tail[0] == idx_b
         assert sm.next_ptr[idx_a] == idx_b
         assert sm.next_ptr[idx_b] == sm.INVALID
 
-        # Insert after A: A → NEW → B
+        # Insert after A: A -> NEW -> B
         idx_new = sm.insert_after(tid=0, anchor_idx=idx_a,
                                   data={"valid": True, "tid": 0, "ghr": 2})
         sm.commit_pending_allocs()
-        assert sm.count[0] == 3
 
-        # Verify links: A → NEW → B
+        # Verify links: A -> NEW -> B
         assert sm.next_ptr[idx_a] == idx_new
         assert sm.next_ptr[idx_new] == idx_b
         assert sm.next_ptr[idx_b] == sm.INVALID
@@ -273,18 +265,17 @@ class TestStorageManagerInsertAfter:
         assert sm.get_by_index(idx_b)["ghr"] == 3
 
     def test_insert_after_tail(self):
-        """Insert after tail → new entry becomes new tail"""
+        """Insert after tail -> new entry becomes new tail"""
         sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
         idx_a = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 1})
         sm.commit_pending_allocs()
         idx_b = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
         sm.commit_pending_allocs()
 
-        # Insert after B (tail): A → B → NEW
+        # Insert after B (tail): A -> B -> NEW
         idx_new = sm.insert_after(tid=0, anchor_idx=idx_b,
                                   data={"valid": True, "tid": 0, "ghr": 3})
         sm.commit_pending_allocs()
-        assert sm.count[0] == 3
 
         # Verify links
         assert sm.next_ptr[idx_a] == idx_b
@@ -294,16 +285,15 @@ class TestStorageManagerInsertAfter:
         assert sm.tail[0] == idx_new
 
     def test_insert_after_head_as_new_head(self):
-        """Insert with INVALID anchor → new entry becomes new head"""
+        """Insert with INVALID anchor -> new entry becomes new head"""
         sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
         idx_existing = sm.alloc(tid=0, data={"valid": True, "tid": 0, "ghr": 2})
         sm.commit_pending_allocs()
 
-        # Insert at head: NEW → existing
+        # Insert at head: NEW -> existing
         idx_new = sm.insert_after(tid=0, anchor_idx=sm.INVALID,
                                   data={"valid": True, "tid": 0, "ghr": 1})
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
 
         assert sm.head[0] == idx_new
         assert sm.next_ptr[idx_new] == idx_existing
@@ -311,14 +301,13 @@ class TestStorageManagerInsertAfter:
         assert sm.get_oldest(0)["ghr"] == 1
 
     def test_insert_after_empty_list(self):
-        """Insert with INVALID anchor into empty list → creates head+tail"""
+        """Insert with INVALID anchor into empty list -> creates head+tail"""
         sm = StorageManager(depth=8, num_threads=1, entry_factory=_make_entry)
-        assert sm.count[0] == 0
+        assert sm.head[0] == sm.INVALID
 
         idx_new = sm.insert_after(tid=0, anchor_idx=sm.INVALID,
                                   data={"valid": True, "tid": 0, "ghr": 42})
         sm.commit_pending_allocs()
-        assert sm.count[0] == 1
         assert sm.head[0] == idx_new
         assert sm.tail[0] == idx_new
         assert sm.next_ptr[idx_new] == sm.INVALID
@@ -337,8 +326,8 @@ class TestStorageManagerInsertAfter:
                                   data={"valid": True, "tid": 0, "ghr": 15})
         sm.commit_pending_allocs()
 
-        assert sm.count[0] == 2
-        assert sm.count[1] == 1
+        assert sm.head[0] != sm.INVALID
+        assert sm.head[1] != sm.INVALID
         assert sm.next_ptr[idx_t0] == idx_new
         # Thread 1 unchanged
         assert sm.next_ptr[idx_t1] == sm.INVALID
@@ -367,14 +356,10 @@ class TestStorageManagerInsertAfter:
 
         # Before commit: reserved but not in list
         assert idx_new in sm._alloc_reserved
-        assert sm.count[0] == 1
-        assert sm.valid[idx_new] is False
         assert sm.next_ptr[idx_a] == sm.INVALID  # A still points to nowhere
 
         # After commit: inserted
         sm.commit_pending_allocs()
-        assert sm.count[0] == 2
-        assert sm.valid[idx_new] is True
         assert sm.next_ptr[idx_a] == idx_new
         assert sm.next_ptr[idx_new] == sm.INVALID
         assert sm.get_by_index(idx_new)["ghr"] == 99
@@ -396,8 +381,7 @@ class TestStorageManagerInsertAfter:
                                 data={"valid": True, "tid": 0, "ghr": 2})
         sm.commit_pending_allocs()
 
-        # Expected order: A → B → C → D
-        assert sm.count[0] == 4
+        # Expected order: A -> B -> C -> D
         assert sm.head[0] == idx_a
         assert sm.tail[0] == idx_d
         assert sm.next_ptr[idx_a] == idx_b

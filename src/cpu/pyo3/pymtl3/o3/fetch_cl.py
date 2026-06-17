@@ -20,6 +20,7 @@ State Invariants:
   - _global_status in {Active, Inactive}
 """
 
+from dataclasses import dataclass
 from enum import IntEnum
 
 from pymtl3 import *
@@ -75,15 +76,11 @@ class FetchGlobalStatus(IntEnum):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class StallFlags:
-    """Per-thread stall flags.
-
-    Spec reference: Fetch Block Spec Section 2.9 Stall Sources.
-    """
-
-    def __init__(self):
-        self.decode = False
-        self.drain = False
+    """Per-thread stall flags (Fetch Block Spec Section 2.9)."""
+    decode: bool = False
+    drain: bool = False
 
 
 class FetchCL(Component):
@@ -578,12 +575,7 @@ class FetchCL(Component):
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
 
-            # Trace: log key events
-            if s._trace_enabled:
-                for tid in range(s._max_threads):
-                    pt = s._per_thread[tid]
-                    if pt._next_status != pt._status:
-                        print(f'  [Fetch] T{tid}: {pt._status.name} -> {pt._next_status.name}')
+            # Trace: log key events (handled in line_trace())
 
         # --- get_fetching_thread() --- Fetch Block Spec Section 2.10 ---
         def get_fetching_thread():
@@ -612,6 +604,7 @@ class FetchCL(Component):
             # RoundRobin: rotate through priority_list, find first eligible
             # (Fetch Block Spec Section 2.10 RoundRobin)
             # Use flag-based skip instead of O(N) list.remove()
+            # Bounded by max_threads (small constant, power of 2)
             start_idx = s._next_priority_idx % s._max_threads
             for offset in range(s._max_threads):
                 idx = (start_idx + offset) % s._max_threads
@@ -682,7 +675,9 @@ class FetchCL(Component):
             """
             pt = s._per_thread[tid]
             pt.wake_from_quiesce()
+            # RTL: replace with bitmask. O(max_threads) OK for small N.
             if tid not in s._next_priority_list:
+                # RTL: use bitmask instead of list. Bounded by max_threads.
                 s._next_priority_list.append(tid)
 
         s.wake_from_quiesce = wake_from_quiesce
@@ -1237,6 +1232,8 @@ class FetchCL(Component):
 
         Format: Fetch:Active [T0:Running:0x1000 fq=3] [T1:Idle:0x0 fq=0]
         """
+        if not s._trace_enabled:
+            return ""
         parts = []
         for tid in range(s._max_threads):
             pt = s._per_thread[tid]
