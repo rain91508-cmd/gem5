@@ -87,6 +87,8 @@ class GshareCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
+            max_allocs_per_cycle=hist_depth,
+            max_inserts_per_cycle=1,
         )
 
         # --- Buffered operations for @update_ff ---

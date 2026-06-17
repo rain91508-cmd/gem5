@@ -39,6 +39,12 @@ support_squash_at_idx : bool
     If False (FTQ mode): count[] is maintained and readable.
     push_back(), pop_front(), peek_front(), clear(), find_oldest_bpu_anchor()
     are available.
+max_allocs_per_cycle : int
+    Maximum number of alloc/push_back calls per cycle (fixed buffer size).
+    Default 1.  Must be >= 1.
+max_inserts_per_cycle : int
+    Maximum number of insert_after calls per cycle (fixed buffer size).
+    Default 1.  Only relevant when support_squash_at_idx=True.
 
 Interface Contract (CalleeIfcCL)
 --------------------------------
@@ -116,6 +122,8 @@ class StorageManagerCL(Component):
         num_threads=1,
         entry_factory=None,
         support_squash_at_idx=True,
+        max_allocs_per_cycle=1,
+        max_inserts_per_cycle=1,
     ):
         if depth & (depth - 1) != 0:
             raise ValueError(
@@ -123,11 +131,15 @@ class StorageManagerCL(Component):
             )
         if entry_factory is None:
             entry_factory = lambda: {}
+        if not support_squash_at_idx:
+            max_inserts_per_cycle = 0
 
         s._depth = depth
         s._num_threads = num_threads
         s.entry_factory = entry_factory
         s.support_squash_at_idx = support_squash_at_idx
+        s._max_allocs = max_allocs_per_cycle
+        s._max_inserts = max_inserts_per_cycle
 
         # --- Payload SRAM ---
         s.data = [entry_factory() for _ in range(depth)]
@@ -147,29 +159,58 @@ class StorageManagerCL(Component):
             s._next_ptr[i] = i + 1
         s._next_ptr[depth - 1] = s.INVALID
 
-        # --- Pending allocation buffer ---
-        # alloc() reserves an index and buffers the allocation;
-        # @update_ff auto-commits by writing to SRAM.
-        s._pending_allocs = []  # [(tid, idx, data), ...]
-        # Pending insert-after buffer
-        s._pending_inserts = []  # [(tid, anchor_idx, new_idx, data), ...]
-        s._alloc_reserved = set()  # indices reserved in current cycle
+        # --- Pending allocation buffer (fixed-size arrays) ---
+        # _pa = pending allocs: parallel arrays indexed by slot [0, max_allocs_per_cycle)
+        s._pa_tid = [0] * max_allocs_per_cycle
+        s._pa_idx = [s.INVALID] * max_allocs_per_cycle
+        s._pa_data = [None] * max_allocs_per_cycle
+        s._pa_count = 0  # number of valid entries
+
+        # --- Pending insert-after buffer (fixed-size arrays) ---
+        # _pi = pending inserts: parallel arrays indexed by slot [0, max_inserts_per_cycle)
+        s._pi_tid = [0] * max_inserts_per_cycle
+        s._pi_anchor = [s.INVALID] * max_inserts_per_cycle
+        s._pi_idx = [s.INVALID] * max_inserts_per_cycle
+        s._pi_data = [None] * max_inserts_per_cycle
+        s._pi_count = 0  # number of valid entries
+
+        # --- Reserved index tracking (fixed-size array + count) ---
+        # Combined size: allocs + inserts can each reserve one index
+        _max_reserved = max_allocs_per_cycle + max_inserts_per_cycle
+        s._reserved_idx = [s.INVALID] * _max_reserved
+        s._reserved_count = 0
 
         # ------------------------------------------------------------------
         # Internal helpers
         # ------------------------------------------------------------------
 
+        def _is_reserved(idx):
+            """Check if idx is in the reserved set (O(max_reserved) scan)."""
+            for i in range(s._reserved_count):
+                if s._reserved_idx[i] == idx:
+                    return True
+            return False
+
+        s._is_reserved = _is_reserved
+
+        def _add_reserved(idx):
+            """Add idx to the reserved set."""
+            s._reserved_idx[s._reserved_count] = idx
+            s._reserved_count += 1
+
+        s._add_reserved = _add_reserved
+
         def _find_free():
             """Walk the free list to find a non-reserved entry.
 
             Bounded by depth (<=64 entries).  Skips entries that are
-            reserved but not yet committed (in _alloc_reserved).
+            reserved but not yet committed.
             """
             curr = s.free_head
             for _ in range(s._depth):
                 if curr == s.INVALID:
                     break
-                if curr not in s._alloc_reserved:
+                if not s._is_reserved(curr):
                     return curr
                 curr = s._next_ptr[curr]
             return s.INVALID
@@ -184,8 +225,10 @@ class StorageManagerCL(Component):
             linked list at anchor_idx).
             """
             # --- Phase 1: Regular allocs (append at tail) ---
-            for tid, idx, data in s._pending_allocs:
-                s._alloc_reserved.discard(idx)
+            for i in range(s._pa_count):
+                tid = s._pa_tid[i]
+                idx = s._pa_idx[i]
+                data = s._pa_data[i]
 
                 # Pop from free list
                 assert idx == s.free_head, (
@@ -209,11 +252,18 @@ class StorageManagerCL(Component):
                 if not s.support_squash_at_idx:
                     s._count[tid] += 1
 
-            s._pending_allocs.clear()
+            # Clear pending allocs
+            for i in range(s._pa_count):
+                s._pa_idx[i] = s.INVALID
+                s._pa_data[i] = None
+            s._pa_count = 0
 
             # --- Phase 2: Insert-after allocs (splice at anchor_idx) ---
-            for tid, anchor_idx, new_idx, data in s._pending_inserts:
-                s._alloc_reserved.discard(new_idx)
+            for i in range(s._pi_count):
+                tid = s._pi_tid[i]
+                anchor_idx = s._pi_anchor[i]
+                new_idx = s._pi_idx[i]
+                data = s._pi_data[i]
 
                 # Pop from free list
                 assert new_idx == s.free_head, (
@@ -250,8 +300,15 @@ class StorageManagerCL(Component):
                 if not s.support_squash_at_idx:
                     s._count[tid] += 1
 
-            s._pending_inserts.clear()
-            s._alloc_reserved.clear()
+            # Clear pending inserts and reserved set
+            for i in range(s._pi_count):
+                s._pi_anchor[i] = s.INVALID
+                s._pi_idx[i] = s.INVALID
+                s._pi_data[i] = None
+            s._pi_count = 0
+            for i in range(s._reserved_count):
+                s._reserved_idx[i] = s.INVALID
+            s._reserved_count = 0
 
         s._commit_pending_allocs = _commit_pending_allocs
 
@@ -361,7 +418,10 @@ class StorageManagerCL(Component):
                 "(BPU mode). Use count_entries() for debug/trace."
             )
             # Include pending allocs (not yet committed by @update_ff)
-            pending = sum(1 for t, _, _ in s._pending_allocs if t == tid)
+            pending = 0
+            for i in range(s._pa_count):
+                if s._pa_tid[i] == tid:
+                    pending += 1
             return s._count[tid] + pending
 
         s.count = CalleeIfcCL(method=count_method)
@@ -396,16 +456,24 @@ class StorageManagerCL(Component):
             the allocation. The actual SRAM write happens in @update_ff
             (auto-commit).
 
-            Raises RuntimeError if no free entry available.
+            Raises RuntimeError if no free entry available or buffer full.
             """
             free_idx = s._find_free()
             if free_idx == s.INVALID:
                 raise RuntimeError(
                     f"StorageManager: no free entries (depth={s._depth})"
                 )
+            assert s._pa_count < s._max_allocs, (
+                f"StorageManager: alloc buffer full "
+                f"(max_allocs_per_cycle={s._max_allocs})"
+            )
 
-            s._alloc_reserved.add(free_idx)
-            s._pending_allocs.append((tid, free_idx, data))
+            s._add_reserved(free_idx)
+            slot = s._pa_count
+            s._pa_tid[slot] = tid
+            s._pa_idx[slot] = free_idx
+            s._pa_data[slot] = data
+            s._pa_count += 1
             return free_idx
 
         def alloc_rdy():
@@ -430,7 +498,7 @@ class StorageManagerCL(Component):
             @update_ff auto-commits.
 
             Returns the index of the newly inserted entry.
-            Raises RuntimeError if no free entry available.
+            Raises RuntimeError if no free entry available or buffer full.
             """
             assert s.support_squash_at_idx, (
                 "insert_after is only available when support_squash_at_idx=True"
@@ -440,9 +508,18 @@ class StorageManagerCL(Component):
                 raise RuntimeError(
                     f"StorageManager: no free entries (depth={s._depth})"
                 )
+            assert s._pi_count < s._max_inserts, (
+                f"StorageManager: insert buffer full "
+                f"(max_inserts_per_cycle={s._max_inserts})"
+            )
 
-            s._alloc_reserved.add(free_idx)
-            s._pending_inserts.append((tid, anchor_idx, free_idx, data))
+            s._add_reserved(free_idx)
+            slot = s._pi_count
+            s._pi_tid[slot] = tid
+            s._pi_anchor[slot] = anchor_idx
+            s._pi_idx[slot] = free_idx
+            s._pi_data[slot] = data
+            s._pi_count += 1
             return free_idx
 
         def insert_after_rdy():
@@ -542,9 +619,18 @@ class StorageManagerCL(Component):
                     s._count[t] = 0
 
             # Clear pending allocations, insertions, and reservations
-            s._pending_allocs.clear()
-            s._pending_inserts.clear()
-            s._alloc_reserved.clear()
+            for i in range(s._pa_count):
+                s._pa_idx[i] = s.INVALID
+                s._pa_data[i] = None
+            s._pa_count = 0
+            for i in range(s._pi_count):
+                s._pi_anchor[i] = s.INVALID
+                s._pi_idx[i] = s.INVALID
+                s._pi_data[i] = None
+            s._pi_count = 0
+            for i in range(s._reserved_count):
+                s._reserved_idx[i] = s.INVALID
+            s._reserved_count = 0
 
         s.reset_storage = CalleeIfcCL(method=reset_method)
 
@@ -569,14 +655,20 @@ class StorageManagerCL(Component):
             FTQ mode: increments count[tid].
             Like alloc() but without data (caller writes via write_entry).
 
-            Returns INVALID if no free slot.
+            Returns INVALID if no free slot or buffer full.
             """
             free_idx = s._find_free()
             if free_idx == s.INVALID:
                 return s.INVALID
+            if s._pa_count >= s._max_allocs:
+                return s.INVALID
 
-            s._alloc_reserved.add(free_idx)
-            s._pending_allocs.append((tid, free_idx, None))
+            s._add_reserved(free_idx)
+            slot = s._pa_count
+            s._pa_tid[slot] = tid
+            s._pa_idx[slot] = free_idx
+            s._pa_data[slot] = None
+            s._pa_count += 1
             return free_idx
 
         def push_back_rdy():
@@ -636,7 +728,20 @@ class StorageManagerCL(Component):
             if not s.support_squash_at_idx:
                 s._count[tid] = 0
             # Clear pending allocs for this tid (same-cycle insert)
-            s._pending_allocs = [(t, i, d) for t, i, d in s._pending_allocs if t != tid]
+            # Compact: shift non-matching entries down
+            new_count = 0
+            for i in range(s._pa_count):
+                if s._pa_tid[i] != tid:
+                    if new_count != i:
+                        s._pa_tid[new_count] = s._pa_tid[i]
+                        s._pa_idx[new_count] = s._pa_idx[i]
+                        s._pa_data[new_count] = s._pa_data[i]
+                    new_count += 1
+            # Clear vacated slots
+            for i in range(new_count, s._pa_count):
+                s._pa_idx[i] = s.INVALID
+                s._pa_data[i] = None
+            s._pa_count = new_count
 
         s.clear = CalleeIfcCL(method=clear_method)
 
@@ -674,9 +779,20 @@ class StorageManagerCL(Component):
                     s._head[tid] = s.INVALID
                     s._tail[tid] = s.INVALID
                     s._count[tid] = 0
-                s._pending_allocs.clear()
-                s._pending_inserts.clear()
-                s._alloc_reserved.clear()
+                for i in range(s._max_allocs):
+                    s._pa_tid[i] = 0
+                    s._pa_idx[i] = s.INVALID
+                    s._pa_data[i] = None
+                s._pa_count = 0
+                for i in range(s._max_inserts):
+                    s._pi_tid[i] = 0
+                    s._pi_anchor[i] = s.INVALID
+                    s._pi_idx[i] = s.INVALID
+                    s._pi_data[i] = None
+                s._pi_count = 0
+                for i in range(s._max_allocs + s._max_inserts):
+                    s._reserved_idx[i] = s.INVALID
+                s._reserved_count = 0
             else:
                 # Auto-commit pending allocations to SRAM
                 s._commit_pending_allocs()

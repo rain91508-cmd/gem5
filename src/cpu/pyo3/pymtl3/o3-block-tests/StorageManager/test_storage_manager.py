@@ -198,7 +198,7 @@ class TestStorageManagerPendingAllocs:
         sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry)
         idx = sm.alloc(0, data={"valid": True, "tid": 0, "ghr": 42})
         # Before tick: index is reserved but not in the linked list
-        assert idx in sm._alloc_reserved
+        assert sm._is_reserved(idx)
         assert sm.head(0) == sm.INVALID
         # After tick: index is in the linked list
         sm.sim_tick()
@@ -207,7 +207,7 @@ class TestStorageManagerPendingAllocs:
 
     def test_alloc_prevents_double_reservation(self):
         """Two alloc() calls in the same cycle should get different indices."""
-        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry)
+        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry, max_allocs_per_cycle=2)
         idx0 = sm.alloc(0)
         idx1 = sm.alloc(0)
         assert idx0 != idx1
@@ -216,7 +216,7 @@ class TestStorageManagerPendingAllocs:
 
     def test_is_full_accounts_for_reserved(self):
         """is_full() should account for reserved but not yet committed entries."""
-        sm = make_storage_manager(depth=2, num_threads=1, entry_factory=_make_entry)
+        sm = make_storage_manager(depth=2, num_threads=1, entry_factory=_make_entry, max_allocs_per_cycle=2)
         sm.alloc(0)
         sm.alloc(0)
         assert sm.is_full()  # reserved entries count toward capacity
@@ -225,12 +225,12 @@ class TestStorageManagerPendingAllocs:
 
     def test_reset_clears_pending(self):
         """reset() should clear pending allocations and reservations."""
-        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry)
+        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry, max_allocs_per_cycle=2)
         sm.alloc(0)
         sm.alloc(0)
         sm.reset_storage()
-        assert len(sm._pending_allocs) == 0
-        assert len(sm._alloc_reserved) == 0
+        assert sm._pa_count == 0
+        assert sm._reserved_count == 0
         assert sm.head(0) == sm.INVALID
 
 
@@ -357,7 +357,7 @@ class TestStorageManagerInsertAfter:
                                   data={"valid": True, "tid": 0, "ghr": 99})
 
         # Before tick: reserved but not in list
-        assert idx_new in sm._alloc_reserved
+        assert sm._is_reserved(idx_new)
         assert sm.next_ptr(idx_a) == sm.INVALID  # A still points to nowhere
 
         # After tick: inserted

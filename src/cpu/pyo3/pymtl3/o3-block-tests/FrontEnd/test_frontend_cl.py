@@ -951,6 +951,7 @@ class TestFrontendIntegration:
                 ftq_end_pc=(i + 1) * 0x100,
             ))
             fe.bac.ftq._process_update_ff()
+            fe.bac.ftq.sm._commit_pending_allocs()
 
         assert fe.bac.ftq.is_full(0) is True
 
@@ -1916,11 +1917,11 @@ class TestBPUSquashRespInPlaceholder:
             f"Expected valid bb_idx >= 0, got {last_resp.bpu_squash_resp_bb_idx}"
         )
 
-        # Verify: BAC captured the new bb_idx in _pending_last_valid_bb_idx
-        # (committed to _last_valid_bb_idx by @update_ff next cycle)
-        assert fe.bac._pending_last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
+        # Verify: BAC captured the new bb_idx in _last_valid_bb_idx
+        # (_pending_last_valid_bb_idx is committed to _last_valid_bb_idx by @update_ff)
+        assert fe.bac._last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
             f"BAC should propagate new bb_idx={last_resp.bpu_squash_resp_bb_idx} "
-            f"to _pending_last_valid_bb_idx, got {fe.bac._pending_last_valid_bb_idx[0]}"
+            f"to _last_valid_bb_idx, got {fe.bac._last_valid_bb_idx[0]}"
         )
 
         # Restore

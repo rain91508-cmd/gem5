@@ -161,6 +161,7 @@ class TAGECL(Component):
                 "ghr": 0,
                 "path_hist": 0,
             },
+            max_allocs_per_cycle=hist_depth,
         )
 
         # --- Buffered operations for @update_ff ---
