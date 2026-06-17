@@ -250,19 +250,9 @@ class FrontendCL(Component):
         )
         s.decode.decode_to_rename //= s.decode_to_rename_sink
 
-        # Decode squash-to-fetch capture (internal Frontend signal)
-        s._decode_squash_log = []
-
-        def decode_squash_sink_method(req):
-            s._decode_squash_log.append(req)
-
-        def decode_squash_sink_rdy():
-            return True
-
-        s.decode_squash_sink = CalleeIfcCL(
-            method=decode_squash_sink_method, rdy=decode_squash_sink_rdy
-        )
-        s.decode.decode_squash_to_fetch //= s.decode_squash_sink
+        # Decode→Fetch squash (Decode Block Spec Section 1.4)
+        # Wire Decode's decode_squash_to_fetch CallerIfcCL directly to FetchCL
+        s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch
 
         # Decode BPU correction capture (internal Frontend signal → forward to BAC)
         def decode_bpu_correction_sink_method(req):
@@ -401,10 +391,9 @@ class FrontendCL(Component):
         # Outgoing interface activity
         ic_reqs = len(s._icache_req_log)
         dr_reqs = len(s._decode_to_rename_log)
-        sq_reqs = len(s._decode_squash_log)
         bp_reqs = int(s._pending_decode_bpu_correction_valid)
         parts.append(
-            f"Out:[ic={ic_reqs} dr={dr_reqs} sq={sq_reqs} bp={bp_reqs}]"
+            f"Out:[ic={ic_reqs} dr={dr_reqs} bp={bp_reqs}]"
         )
 
         return " ".join(parts)

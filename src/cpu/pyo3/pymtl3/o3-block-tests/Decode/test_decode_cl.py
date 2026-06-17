@@ -184,12 +184,9 @@ def make_backward_ctrl(num_threads=1, **kwargs):
                     setattr(bus, attr_name, [False] * num_threads)
                 elif val and isinstance(val[0], int):
                     setattr(bus, attr_name, [0] * num_threads)
-    # Pad commit_info and dec_to_fetch to num_threads
+    # Pad commit_info to num_threads
     if len(bus.commit_info) < num_threads:
         bus.commit_info = [CommitInfo() for _ in range(num_threads)]
-    from o3.interfaces.backward_ctrl_ifc import DecodeToFetchInfo
-    if len(bus.dec_to_fetch) < num_threads:
-        bus.dec_to_fetch = [DecodeToFetchInfo() for _ in range(num_threads)]
     # Apply overrides
     for key, value in kwargs.items():
         setattr(bus, key, value)

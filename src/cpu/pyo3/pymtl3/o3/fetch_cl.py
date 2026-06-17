@@ -8,7 +8,8 @@ SMT round-robin arbitration. Decoupled front-end mode only.
 Interface Contract:
   - sim_tick():  Drive one cycle (up_dispatch → up_fetch)
   - sim_reset(): Reset state for one cycle
-  - CalleeIfcCL: ftq_from, icache_resp, backward_ctrl, bac_resteer_from_bac
+  - CalleeIfcCL: ftq_from, icache_resp, backward_ctrl, bac_resteer_from_bac,
+    decode_drain_sel, decode_squash_to_fetch
   - CallerIfcCL: fetch_to_decode, icache_req, bac_resteer_to_bac,
     ftq_pop_head, ftq_clear_head_history, pt_tick_*, pt_squash_*,
     pt_control_*, pt_drain_*
@@ -48,6 +49,7 @@ from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchTickReq,
     PerThreadFetchTickResp,
 )
+from .decode_cl import DecodeSquashToFetchReq
 from .params import O3Params as P
 from .per_thread_fetch_cl import (
     FetchStatus,
@@ -235,6 +237,8 @@ class FetchCL(Component):
         s._pending_bac_resteer_ack_valid = [False] * max_threads
         s._pending_ftq_clear_head_history = [False] * max_threads
         s._pending_ftq_pop_req = [False] * max_threads
+        s._pending_decode_squash = None
+        s._pending_decode_squash_valid = False
 
         # ===================================================================
         # CallerIfcCL request buffers --- written by tick(),
@@ -347,6 +351,22 @@ class FetchCL(Component):
             method=decode_drain_sel_method, rdy=lambda: True
         )
 
+        # Decode→Fetch squash (Decode Block Spec Section 1.4)
+        def decode_squash_to_fetch_method(req):
+            """Receive DecodeSquashToFetchReq from Decode.  Buffer into pending wire.
+
+            Spec reference: Decode Block Spec Section 1.4.
+            Decode-initiated squash for early mispredict detection.
+            """
+            if req is None:
+                return
+            s._pending_decode_squash = req
+            s._pending_decode_squash_valid = True
+
+        s.decode_squash_to_fetch = CalleeIfcCL(
+            method=decode_squash_to_fetch_method, rdy=lambda: True
+        )
+
         # ===================================================================
         # CallerIfcCL --- outgoing interfaces
         # ===================================================================
@@ -429,23 +449,28 @@ class FetchCL(Component):
                     s._fq_flush_all(tid)
                     s._thread_skip[tid] = True
 
-                # GAP-02: Decode squash (Priority 4)
-                # Spec reference: Fetch Block Spec Section 2.11 Priority 4
-                di = bc.dec_to_fetch[tid]
-                if di.squash_valid:
-                    s._pt_squash[tid](
-                        PerThreadFetchSquashReq(
-                            new_pc=di.squash_next_pc, tid=tid
-                        )
-                    )
-                    s._fq_flush_all(tid)
-                    s._thread_skip[tid] = True
-
                 # GAP-03: Drain stall from backward bus (Spec Change 6)
                 if bc.stalls_drain[tid]:
                     s._next_stalls_drain[tid] = True
                 else:
                     s._next_stalls_drain[tid] = False
+
+            # GAP-02: Decode squash (Priority 4)
+            # Spec reference: Fetch Block Spec Section 2.11 Priority 4
+            # Decode squash is driven by decode_squash_to_fetch CalleeIfcCL,
+            # not via backward_ctrl.  Only one thread can squash per cycle.
+            ds = s._pending_decode_squash
+            if ds is not None and ds.dec_squash_valid:
+                tid = ds.dec_squash_tid
+                s._pt_squash[tid](
+                    PerThreadFetchSquashReq(
+                        new_pc=ds.dec_squash_next_pc, tid=tid
+                    )
+                )
+                s._fq_flush_all(tid)
+                s._thread_skip[tid] = True
+                s._pending_decode_squash = None
+                s._pending_decode_squash_valid = False
 
             # Step 3: Process interrupt handling
             # (Fetch Block Spec Section 2.20 step 3, Section 3.3)
@@ -1118,6 +1143,8 @@ class FetchCL(Component):
                 # Reset pending buffer wires
                 s._pending_bc_valid = False
                 s._pending_bc = None
+                s._pending_decode_squash = None
+                s._pending_decode_squash_valid = False
                 for tid in range(s._max_threads):
                     s._pending_ftq_head_valid[tid] = False
                     s._pending_icache_resp_valid[tid] = False

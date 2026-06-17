@@ -18,8 +18,8 @@ from o3.fetch_cl import (
 )
 from o3.interfaces.backward_ctrl_ifc import (
     CommitInfo,
-    DecodeToFetchInfo,
 )
+from o3.decode_cl import DecodeSquashToFetchReq
 from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
 from o3.per_thread_fetch_cl import FetchStatus
@@ -518,15 +518,17 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.FtqWait
 
     def test_f101_decode_squash_calls_do_squash(self):
-        """F-101: When dec_to_fetch[tid].squash_valid is True, FetchCL.tick() calls pt.do_squash() with dec_to_fetch[tid].squash_next_pc."""
+        """F-101: DecodeSquashToFetchReq via decode_squash_to_fetch calls pt.do_squash() with dec_squash_next_pc."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
-        bc = make_backward_ctrl_bus()
-        bc.dec_to_fetch[0].squash_valid = True
-        bc.dec_to_fetch[0].squash_next_pc = 0x3000
-        fetch._bc_snapshot[0] = bc
+        ds_req = DecodeSquashToFetchReq(
+            dec_squash_valid=True,
+            dec_squash_next_pc=0x3000,
+            dec_squash_tid=0,
+        )
+        fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
         assert pt.get_pc() == 0x3000
         assert pt.get_status() == FetchStatus.Squashing
@@ -563,7 +565,7 @@ class TestSquashAtFetchCL:
         assert not hasattr(bc, 'bc_decode_unblock_to_fetch')
 
     def test_f105_commit_squash_priority_over_decode(self):
-        """F-105: Both commit and decode squash: commit squash is processed first in tick, but both are applied."""
+        """F-105: Both commit and decode squash: commit squash is processed first, then decode squash."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
@@ -571,9 +573,13 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
-        bc.dec_to_fetch[0].squash_valid = True
-        bc.dec_to_fetch[0].squash_next_pc = 0x3000
         fetch._bc_snapshot[0] = bc
+        ds_req = DecodeSquashToFetchReq(
+            dec_squash_valid=True,
+            dec_squash_next_pc=0x3000,
+            dec_squash_tid=0,
+        )
+        fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
         # Both do_squash() calls are applied sequentially:
         # commit squash first (PC=0x2000), then decode squash (PC=0x3000)
@@ -1006,39 +1012,6 @@ class TestCommitInfo:
         assert ci.interruptPending is True
 
 
-class TestDecodeToFetchInfo:
-    """F-310 through F-320: DecodeToFetchInfo dataclass tests (Spec Change 6)."""
-
-    def test_f310_decode_to_fetch_info_defaults(self):
-        """F-310: DecodeToFetchInfo has correct default values."""
-        di = DecodeToFetchInfo()
-        assert di.squash_valid is False
-        assert di.squash_next_pc == 0
-        assert di.squash_seqnum == 0
-
-    def test_f311_decode_to_fetch_info_squash(self):
-        """F-311: DecodeToFetchInfo squash fields can be set."""
-        di = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x3000, squash_seqnum=42)
-        assert di.squash_valid is True
-        assert di.squash_next_pc == 0x3000
-        assert di.squash_seqnum == 42
-
-    def test_f312_decode_to_fetch_info_to_dict(self):
-        """F-312: DecodeToFetchInfo serializes to dict correctly."""
-        di = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x4000)
-        d = di.to_dict()
-        assert d["squash_valid"] is True
-        assert d["squash_next_pc"] == 0x4000
-
-    def test_f313_decode_to_fetch_info_from_dict(self):
-        """F-313: DecodeToFetchInfo deserializes from dict correctly."""
-        d = {"squash_valid": True, "squash_next_pc": 0x5000, "squash_seqnum": 10}
-        di = DecodeToFetchInfo.from_dict(d)
-        assert di.squash_valid is True
-        assert di.squash_next_pc == 0x5000
-        assert di.squash_seqnum == 10
-
-
 class TestBackwardCtrlBusRestructure:
     """F-320 through F-340: BackwardCtrlBus restructure tests (Spec Change 6)."""
 
@@ -1048,11 +1021,10 @@ class TestBackwardCtrlBusRestructure:
         assert hasattr(bc, 'commit_info')
         assert isinstance(bc.commit_info, list)
 
-    def test_f321_bc_has_dec_to_fetch(self):
-        """F-321: BackwardCtrlBus has dec_to_fetch list."""
+    def test_f321_bc_no_dec_to_fetch(self):
+        """F-321: BackwardCtrlBus no longer has dec_to_fetch (decode squash via decode_squash_to_fetch interface)."""
         bc = make_backward_ctrl_bus()
-        assert hasattr(bc, 'dec_to_fetch')
-        assert isinstance(bc.dec_to_fetch, list)
+        assert not hasattr(bc, 'dec_to_fetch')
 
     def test_f322_bc_has_stalls_drain(self):
         """F-322: BackwardCtrlBus has stalls_drain list."""
@@ -1084,11 +1056,10 @@ class TestBackwardCtrlBusRestructure:
         for ci in bc.commit_info:
             assert isinstance(ci, CommitInfo)
 
-    def test_f325_bc_dec_to_fetch_per_thread(self):
-        """F-325: BackwardCtrlBus dec_to_fetch has per-thread DecodeToFetchInfo entries."""
+    def test_f325_bc_no_dec_to_fetch_per_thread(self):
+        """F-325: BackwardCtrlBus no longer has dec_to_fetch (decode squash via decode_squash_to_fetch interface)."""
         bc = make_backward_ctrl_bus()
-        for di in bc.dec_to_fetch:
-            assert isinstance(di, DecodeToFetchInfo)
+        assert not hasattr(bc, 'dec_to_fetch')
 
     def test_f326_bc_stalls_drain_defaults(self):
         """F-326: BackwardCtrlBus stalls_drain defaults to all False."""
@@ -1108,15 +1079,18 @@ class TestBackwardCtrlBusRestructure:
         fetch.sim_tick()
         assert pt.get_pc() == 0xABCD
 
-    def test_f328_bc_dec_to_fetch_squash_triggers_squash(self):
-        """F-328: Setting dec_to_fetch[tid].squash_valid triggers do_squash in FetchCL."""
+    def test_f328_decode_squash_to_fetch_triggers_squash(self):
+        """F-328: DecodeSquashToFetchReq via decode_squash_to_fetch interface triggers do_squash in FetchCL."""
         fetch = make_fetch()
         pt = fetch._per_thread[0]
         pt._status = FetchStatus.Running
         pt._pc = 0x1000
-        bc = make_backward_ctrl_bus()
-        bc.dec_to_fetch[0] = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0xBEEF)
-        fetch._bc_snapshot[0] = bc
+        ds_req = DecodeSquashToFetchReq(
+            dec_squash_valid=True,
+            dec_squash_next_pc=0xBEEF,
+            dec_squash_tid=0,
+        )
+        fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
         assert pt.get_pc() == 0xBEEF
 
@@ -1169,15 +1143,12 @@ class TestBackwardCtrlBusRestructure:
         """F-332: BackwardCtrlBus to_dict/from_dict roundtrip preserves new fields."""
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(squash=True, pc=0x1000, interruptPending=True)
-        bc.dec_to_fetch[0] = DecodeToFetchInfo(squash_valid=True, squash_next_pc=0x2000)
         bc.stalls_drain[0] = True
         d = bc.to_dict()
         bc2 = type(bc).from_dict(d)
         assert bc2.commit_info[0].squash is True
         assert bc2.commit_info[0].pc == 0x1000
         assert bc2.commit_info[0].interruptPending is True
-        assert bc2.dec_to_fetch[0].squash_valid is True
-        assert bc2.dec_to_fetch[0].squash_next_pc == 0x2000
         assert bc2.stalls_drain[0] is True
 
 

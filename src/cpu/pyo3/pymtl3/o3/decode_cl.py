@@ -179,6 +179,7 @@ class DecodeSquashToFetchReq:
     dec_squash_valid: bool = False      # Decode-initiated squash valid
     dec_squash_next_pc: int = 0         # Corrected PC for Fetch redirect
     dec_squash_seqnum: int = 0          # SeqNum of squashing instruction
+    dec_squash_tid: int = 0            # Thread being squashed
 
 
 @dataclass
@@ -930,6 +931,7 @@ class DecodeCL(Component):
                 squash_req.dec_squash_valid = True
                 squash_req.dec_squash_next_pc = corrected_pc
                 squash_req.dec_squash_seqnum = inst.fd_inst_seqnum
+                squash_req.dec_squash_tid = tid
 
             # Signal BAC for BPU correction — internal Frontend (Spec Section 1.5)
             # dec_bpu_squash: any decode-initiated squash (including control miss)

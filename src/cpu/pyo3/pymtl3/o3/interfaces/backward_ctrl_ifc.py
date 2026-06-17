@@ -67,33 +67,6 @@ class CommitInfo:
 
 
 @dataclass
-class DecodeToFetchInfo:
-    """Per-thread decode-to-fetch signals (Spec Change 6).
-
-    New signals: dec_squash_valid, dec_squash_next_pc, dec_squash_seqnum.
-    """
-
-    squash_valid: bool = False
-    squash_next_pc: int = 0
-    squash_seqnum: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "squash_valid": bool(self.squash_valid),
-            "squash_next_pc": _u64(self.squash_next_pc),
-            "squash_seqnum": _u48(self.squash_seqnum),
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "DecodeToFetchInfo":
-        return cls(
-            squash_valid=d.get("squash_valid", False),
-            squash_next_pc=d.get("squash_next_pc", 0),
-            squash_seqnum=d.get("squash_seqnum", 0),
-        )
-
-
-@dataclass
 class BcMispredictInst:
     """Mispredicted instruction metadata (Section 3.4.6)."""
 
@@ -167,19 +140,15 @@ class BackwardCtrlBus:
     """All backward control bus signals from Section 3.2.1.
 
     Spec Change 6: Backward bus restructured.
-    - Per-thread structs: commit_info[tid] (CommitInfo) and
-      dec_to_fetch[tid] (DecodeToFetchInfo).
+    - Per-thread structs: commit_info[tid] (CommitInfo).
     - stalls_drain[tid] level signal for drain control.
+    - Decode squash is driven by internal decode_squash_to_fetch interface,
+      not via backward_ctrl.
     """
 
     # --- Restructured per-thread structs (Spec Change 6) ---
     commit_info: List[CommitInfo] = field(
         default_factory=lambda: [CommitInfo() for _ in range(P.MaxThreads)]
-    )
-    dec_to_fetch: List[DecodeToFetchInfo] = field(
-        default_factory=lambda: [
-            DecodeToFetchInfo() for _ in range(P.MaxThreads)
-        ]
     )
     stalls_drain: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
@@ -188,18 +157,6 @@ class BackwardCtrlBus:
     # --- Kept fields (used by other stages) ---
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_decode_branch_mispredict_to_fetch: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_decode_branch_taken_to_fetch: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
-    bc_decode_bb_idx_to_fetch: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )
-    bc_decode_squash: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
     )
     bc_rename_block: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
@@ -292,19 +249,8 @@ class BackwardCtrlBus:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "commit_info": [ci.to_dict() for ci in self.commit_info],
-            "dec_to_fetch": [di.to_dict() for di in self.dec_to_fetch],
             "stalls_drain": list(self.stalls_drain),
             "bc_commit_bb_idx": [_u8(v) for v in self.bc_commit_bb_idx],
-            "bc_decode_branch_mispredict_to_fetch": list(
-                self.bc_decode_branch_mispredict_to_fetch
-            ),
-            "bc_decode_branch_taken_to_fetch": list(
-                self.bc_decode_branch_taken_to_fetch
-            ),
-            "bc_decode_bb_idx_to_fetch": [
-                _u8(v) for v in self.bc_decode_bb_idx_to_fetch
-            ],
-            "bc_decode_squash": list(self.bc_decode_squash),
             "bc_rename_block": list(self.bc_rename_block),
             "bc_rename_unblock": list(self.bc_rename_unblock),
             "bc_rename_squash": list(self.bc_rename_squash),
@@ -352,28 +298,8 @@ class BackwardCtrlBus:
                     [CommitInfo().to_dict() for _ in range(P.MaxThreads)],
                 )
             ],
-            dec_to_fetch=[
-                DecodeToFetchInfo.from_dict(x)
-                for x in d.get(
-                    "dec_to_fetch",
-                    [
-                        DecodeToFetchInfo().to_dict()
-                        for _ in range(P.MaxThreads)
-                    ],
-                )
-            ],
             stalls_drain=d.get("stalls_drain", [False] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [0] * P.MaxThreads),
-            bc_decode_branch_mispredict_to_fetch=d.get(
-                "bc_decode_branch_mispredict_to_fetch", [False] * P.MaxThreads
-            ),
-            bc_decode_branch_taken_to_fetch=d.get(
-                "bc_decode_branch_taken_to_fetch", [False] * P.MaxThreads
-            ),
-            bc_decode_bb_idx_to_fetch=d.get(
-                "bc_decode_bb_idx_to_fetch", [0] * P.MaxThreads
-            ),
-            bc_decode_squash=d.get("bc_decode_squash", [False] * P.MaxThreads),
             bc_rename_block=d.get("bc_rename_block", [False] * P.MaxThreads),
             bc_rename_unblock=d.get(
                 "bc_rename_unblock", [False] * P.MaxThreads

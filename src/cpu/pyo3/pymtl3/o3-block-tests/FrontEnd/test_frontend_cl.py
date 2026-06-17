@@ -32,11 +32,10 @@ from conftest import (
 
 from o3.bac_cl import BACStatus
 from o3.fetch_cl import FetchGlobalStatus, FetchStatus
-from o3.decode_cl import DecodeStatus, DecodeBPUCorrectionReq
+from o3.decode_cl import DecodeStatus, DecodeBPUCorrectionReq, DecodeSquashToFetchReq
 from o3.interfaces.backward_ctrl_ifc import (
     BcMispredictInst,
     CommitInfo,
-    DecodeToFetchInfo,
 )
 from o3.interfaces.ftq_fetch_ifc import (
     FtqHeadEntry,
@@ -582,20 +581,25 @@ class TestSquashFlow:
         assert fe.bac.get_status(0) == BACStatus.Running
 
     def test_decode_squash_via_backward_ctrl(self):
-        """Decode squash via dec_to_fetch triggers Fetch do_squash (Section 3.3.2).
+        """Decode squash via decode_squash_to_fetch triggers Fetch do_squash.
 
-        Spec reference: BackwardCtrlBus.dec_to_fetch[tid].squash_valid
-        triggers do_squash in Fetch with squash_next_pc.
+        Spec reference: Decode Block Spec Section 1.4.
+        decode_squash_to_fetch with dec_squash_valid=True triggers
+        do_squash in Fetch with squash_next_pc.
         """
         fe = make_frontend()
         fe.fetch._per_thread[0]._status = FetchStatus.Running
         fe.fetch._per_thread[0]._pc = 0x1000
 
-        bc = make_backward_ctrl_bus()
-        bc.dec_to_fetch[0] = DecodeToFetchInfo(
-            squash_valid=True, squash_next_pc=0x3000
+        # Drive decode squash through the internal decode_squash_to_fetch interface
+        ds_req = DecodeSquashToFetchReq(
+            dec_squash_valid=True,
+            dec_squash_next_pc=0x3000,
+            dec_squash_tid=0,
         )
-        _tick_frontend(fe, tick_req=make_tick_req(), bc=bc)
+        # Directly call the CalleeIfcCL method on FetchCL
+        fe.fetch.decode_squash_to_fetch.method(ds_req)
+        _tick_frontend(fe, tick_req=make_tick_req())
 
         # Fetch per-thread PC should be updated to decode squash PC
         assert fe.fetch._per_thread[0].get_pc() == 0x3000

@@ -841,6 +841,18 @@ class PerThreadFetchCL(Component):
             insts_fetched += 1
             s._resp.pt_activity = True
 
+            # Fetch pre-decode reconciliation (Spec Section 3.4)
+            # Check: pre-decoded instruction is NOT a branch but FTQ predicted
+            # taken → control miss.  Resteer BAC with fallthrough PC, clear the
+            # stale FTQ head, and stop the fetch loop.
+            if not inst.fd_inst_is_branch and s._current_ftq_predicted_taken:
+                s._resp.pt_bac_resteer_req_valid = True
+                s._resp.pt_bac_resteer_req_pc = next_pc
+                s._resp.pt_ftq_pop_req = True
+                s._resp.pt_ftq_clear_head_history = True
+                s._next_status = FetchStatus.FtqWait
+                break
+
             # Check predicted branch --- stop fetching after predicted taken
             # Spec reference: Section 2.4 Branch Prediction
             if s._next_predicted_branch:
