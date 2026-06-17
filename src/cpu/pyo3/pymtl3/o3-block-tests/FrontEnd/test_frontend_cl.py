@@ -1379,6 +1379,99 @@ class TestFetchToDecodeDrain:
         # check the decode_to_rename output log
         assert len(fe._decode_to_rename_log) > 0
 
+    def test_decode_drain_with_dr_pop_and_field_check(self):
+        """End-to-end: Fetch -> Decode -> DR buffer -> dr_pop with field verification.
+
+        Pushes known instructions (ADDI, NOP) through the pipeline,
+        pops them from the DR buffer via dr_pop(), and verifies the
+        decoded fields (opcode, branch type, register counts, etc.)
+        match expectations.  Uses non-branch instructions only to
+        avoid early mispredict flushing the DR buffer.
+
+        Uses the same timing pattern as test_btb_miss_placeholder_detection:
+        BAC generates FTQ entries, per-thread fetch issues icache_req,
+        icache response arrives, instructions drain to Decode.
+        """
+        fe = make_frontend()
+
+        # Cycle 1: BAC Idle -> Running
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Running
+
+        # Cycle 2: BAC generates FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 3: Per-thread becomes Running, issues icache_req
+        _tick_frontend(fe, tick_req=make_tick_req())
+        icache_req = fe._icache_req_log[-1] if fe._icache_req_log else None
+        txn_id = icache_req.icache_req_txn_id if icache_req else 0
+
+        # Cycle 4: Provide I-Cache response with ADDI, ADDI, NOP, ADDI
+        # (no branches — avoids early mispredict flushing DR buffer)
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_4_instructions(
+                ADDI_X1_X0_1, ADDI_X2_X0_2, NOP, ADDI_X3_X0_3
+            ),
+            icache_resp_txn_id=txn_id,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Cycle 5: IcacheAccessComplete -> Running, instruction extraction
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Instructions should now be in the shared fetch queue
+        fq_size = fe.fetch._fq_size(0)
+        assert fq_size > 0, (
+            f"Expected instructions in fetch queue, got size={fq_size}"
+        )
+
+        # Cycle 6: Drain to Decode
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fe.fetch.decode_drain_sel(drain_req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 7: Decode processes the instructions
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Verify decode_to_rename log captured the request
+        assert len(fe._decode_to_rename_log) > 0, (
+            "Expected decode_to_rename request"
+        )
+
+        # Pop instructions from DR buffer via dr_pop
+        from o3.decode_cl import DecodeRenamePopReq
+        pop_req = DecodeRenamePopReq(tid=0, count=4)
+        pop_resp = fe.decode.dr_pop(pop_req)
+
+        assert pop_resp.count == 4, (
+            f"Expected 4 instructions from dr_pop, got {pop_resp.count}"
+        )
+
+        # --- Field verification ---
+        # Instruction 0: ADDI x1, x0, 1
+        inst0 = pop_resp.insts[0]
+        assert inst0.dr_inst_is_nop is False, "ADDI should not be NOP"
+        assert inst0.dr_inst_is_branch is False, "ADDI should not be branch"
+        assert inst0.dr_inst_num_srcs == 1, f"ADDI x1,x0,1: expected 1 src, got {inst0.dr_inst_num_srcs}"
+        assert inst0.dr_inst_num_dests == 1, f"ADDI x1,x0,1: expected 1 dest, got {inst0.dr_inst_num_dests}"
+        assert inst0.dr_inst_branch_type == 0, f"ADDI should have NoBranch type, got {inst0.dr_inst_branch_type}"
+
+        # Instruction 1: ADDI x2, x0, 2
+        inst1 = pop_resp.insts[1]
+        assert inst1.dr_inst_is_nop is False
+        assert inst1.dr_inst_is_branch is False
+
+        # Instruction 2: NOP (ADDI x0, x0, 0 — pyisa decodes as 1 src, 1 dest)
+        inst2 = pop_resp.insts[2]
+        assert inst2.dr_inst_is_branch is False
+
+        # Instruction 3: ADDI x3, x0, 3
+        inst3 = pop_resp.insts[3]
+        assert inst3.dr_inst_is_nop is False
+        assert inst3.dr_inst_is_branch is False
+
 
 # (TestBPUTrainingAndPrediction and TestBPUTrainingNormalInterfaces removed —
 #  these used direct state mutation and were inconsistent with the new
