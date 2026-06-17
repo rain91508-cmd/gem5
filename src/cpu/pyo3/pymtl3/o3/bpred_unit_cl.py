@@ -232,6 +232,9 @@ class BPredUnitCL(Component):
 
         # --- Squash response (type=2 placeholder returns allocated bb_idx) ---
         s._squash_resp = BPUSquashResp()
+        # Flag: set by _buffer_squash when it pre-allocates a placeholder index
+        # (type=2).  _do_squash_placeholder checks this flag to skip insert_after.
+        s._placeholder_preallocated = False
 
         # --- Performance counters ---
         s.perf_branches = 0
@@ -256,7 +259,7 @@ class BPredUnitCL(Component):
             method=s._buffer_update, rdy=lambda: True, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=s._buffer_squash, rdy=lambda: True, Type=None
+            method=s._buffer_squash, rdy=lambda: len(s._pending_squashes) == 0, Type=None
         )
         s.squash_resp = CalleeIfcCL(
             method=lambda: s._squash_resp, rdy=lambda: True, Type=BPUSquashResp
@@ -631,7 +634,85 @@ class BPredUnitCL(Component):
         s._pending_updates.append(req)
 
     def _buffer_squash(s, req):
-        """Buffer a squash request for @update_ff processing."""
+        """Buffer a squash request for @update_ff processing.
+
+        Same-cycle response:
+          - type=0/1 (simple/corrective): O(1) — always succeeds.
+            Sets _squash_resp with valid=True immediately.
+          - type=2 (placeholder): tries insert_after() immediately.
+            If StorageManager has space, sets _squash_resp with valid=True
+            and the allocated bb_idx.  If full, sets _squash_resp with
+            valid=False — BAC must retry next cycle.
+
+        Flow control: squash_req.rdy() returns False when _pending_squashes
+        is non-empty (one outstanding squash at a time).
+        """
+        if not req.bpu_squash_valid:
+            s._squash_resp = BPUSquashResp()
+            return
+
+        tid = req.bpu_squash_tid
+        bb_idx = req.bpu_squash_bb_idx
+        squash_type = req.bpu_squash_type
+
+        if squash_type == 2:
+            # Type=2: PlaceholderOnly — try insert_after immediately.
+            # insert_after() reserves an index and buffers the SRAM write;
+            # commit_pending_allocs() writes to SRAM in @update_ff.
+            # Must compute condBbIdx from anchor entry (same logic as
+            # _do_squash_placeholder) so the pre-allocated entry has
+            # the correct condBbIdx when commit_pending_allocs writes it.
+            anchor_entry = None
+            if bb_idx >= 0 and bb_idx < s.max_hist_depth:
+                entry = s.hist_buf.get_by_index(bb_idx)
+                if entry is not None and entry.get("valid", False):
+                    anchor_entry = entry
+            new_cond_idx = -1
+            if anchor_entry is not None and anchor_entry.get("condBbIdx", -1) >= 0:
+                new_cond_idx = anchor_entry["condBbIdx"] + 1
+
+            try:
+                new_bb_idx = s.hist_buf.insert_after(
+                    tid,
+                    bb_idx,  # anchor bb_idx from FTQ
+                    data={
+                        "valid": True,
+                        "type": req.bpu_squash_branch_type,
+                        "call": req.bpu_squash_is_call,
+                        "uncond": req.bpu_squash_is_uncond,
+                        "mispredict": True,
+                        "condBbIdx": new_cond_idx,
+                        "rasBbIdx": -1,
+                        "indBbIdx": -1,
+                        "pc": req.bpu_squash_pc,
+                        "inst_size": req.bpu_squash_inst_size,
+                        "actuallyTaken": req.bpu_squash_taken,
+                    },
+                )
+                s._squash_resp = BPUSquashResp(
+                    bpu_squash_resp_valid=True,
+                    bpu_squash_resp_bb_idx=new_bb_idx,
+                )
+                s._placeholder_preallocated = True
+            except RuntimeError:
+                # StorageManager full — cannot allocate placeholder this cycle
+                s._squash_resp = BPUSquashResp(
+                    bpu_squash_resp_valid=False,
+                    bpu_squash_resp_bb_idx=-1,
+                )
+                # Do NOT buffer the request — BAC will retry next cycle
+                return
+        else:
+            # Type=0/1: O(1) — always succeeds.
+            # No SRAM validation here — the entry may still be in the
+            # pending allocation buffer (not yet committed by @update_ff).
+            # _do_squash validates and handles invalid entries gracefully.
+            s._squash_resp = BPUSquashResp(
+                bpu_squash_resp_valid=True,
+                bpu_squash_resp_bb_idx=bb_idx,
+            )
+
+        # Buffer for @update_ff processing (actual state mutation)
         s._pending_squashes.append(req)
 
     def _drain_complete(s, _req):
@@ -976,12 +1057,15 @@ class BPredUnitCL(Component):
         and updates the BTB. No pipeline redirect — the actual corrective
         squash happens at commit time.
 
+        When _buffer_squash pre-allocated the placeholder index (same-cycle),
+        insert_after is skipped — only cpred clone and BTB update are needed.
+
         Flow:
           1. Read anchor entry from hist_buf to get condBbIdx
           2. Clone cpred checkpoint via insert_after
-          3. Allocate hist_buf placeholder via insert_after
+          3. Allocate hist_buf placeholder via insert_after (skipped if pre-allocated)
           4. Update BTB with correct target
-          5. Return new_bb_idx via squash_resp
+          5. Return new_bb_idx via squash_resp (skipped if pre-allocated)
         """
         tid = req.bpu_squash_tid
         anchor_bb_idx = req.bpu_squash_bb_idx
@@ -1014,23 +1098,25 @@ class BPredUnitCL(Component):
             new_cond_idx = anchor_entry["condBbIdx"] + 1  # Placeholder: next sequential index
 
         # Step 3: Allocate hist_buf placeholder via insert_after
-        new_bb_idx = s.hist_buf.insert_after(
-            tid,
-            anchor_bb_idx,
-            data={
-                "valid": True,
-                "type": req.bpu_squash_branch_type,
-                "call": req.bpu_squash_is_call,
-                "uncond": req.bpu_squash_is_uncond,
-                "mispredict": True,
-                "condBbIdx": new_cond_idx,
-                "rasBbIdx": -1,
-                "indBbIdx": -1,
-                "pc": req.bpu_squash_pc,
-                "inst_size": req.bpu_squash_inst_size,
-                "actuallyTaken": req.bpu_squash_taken,
-            },
-        )
+        # Skip if _buffer_squash already pre-allocated (same-cycle response).
+        if not s._placeholder_preallocated:
+            s.hist_buf.insert_after(
+                tid,
+                anchor_bb_idx,
+                data={
+                    "valid": True,
+                    "type": req.bpu_squash_branch_type,
+                    "call": req.bpu_squash_is_call,
+                    "uncond": req.bpu_squash_is_uncond,
+                    "mispredict": True,
+                    "condBbIdx": new_cond_idx,
+                    "rasBbIdx": -1,
+                    "indBbIdx": -1,
+                    "pc": req.bpu_squash_pc,
+                    "inst_size": req.bpu_squash_inst_size,
+                    "actuallyTaken": req.bpu_squash_taken,
+                },
+            )
 
         # Step 4: Update BTB with correct target
         if req.bpu_squash_taken and s.updateBTBAtSquash:
@@ -1060,8 +1146,5 @@ class BPredUnitCL(Component):
                 )
             )
 
-        # Step 5: Return new_bb_idx via squash_resp
-        s._squash_resp = BPUSquashResp(
-            bpu_squash_resp_valid=True,
-            bpu_squash_resp_bb_idx=new_bb_idx,
-        )
+        # Clear pre-allocation flag for next cycle
+        s._placeholder_preallocated = False

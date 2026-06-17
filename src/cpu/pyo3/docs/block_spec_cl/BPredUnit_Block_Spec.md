@@ -69,6 +69,8 @@ Unified squash interface. Type field distinguishes bulk-history-only, corrective
 - **type=1 (corrective):** `squash_to(bb_idx)` on all 4 BPU SRAMs, then correct the mispredicted entry at `bb_idx`. Subsumes the bulk history squash since `bb_idx ≥ oldest_anchor`. No separate `squashBpuHistories()` call needed — the corrective squash restores BPU state to the checkpoint at `bb_idx` directly.
 - **type=2 (placeholder-only):** Allocate a placeholder `hist_buf` entry after `bb_idx` (the anchor) without squashing younger entries. Used when Decode detects a BTB miss on a taken branch — the placeholder provides a valid `bb_idx` for the ROB entry before the full corrective squash arrives at commit time. No sub-predictor `squash_to` is performed. Returns the allocated `bb_idx` via `squash_resp`.
 
+**Flow control:** `squash_req.rdy()` returns False when `_pending_squashes` is non-empty (one outstanding squash at a time).
+
 ### 1.3a BPU → BAC: `squash_resp` (Registered)
 
 Response interface for placeholder-only allocation requests.
@@ -78,7 +80,7 @@ Response interface for placeholder-only allocation requests.
 | `bpu_squash_resp_valid` | 1 | Response valid |
 | `bpu_squash_resp_bb_idx` | BasicBlockIdxWidth | Allocated placeholder `bb_idx` (valid for type=2) |
 
-**Protocol:** BPU asserts `bpu_squash_resp_valid` in the cycle after processing a type=2 squash request. BAC uses the returned `bb_idx` to allocate the corresponding ROB entry.
+**Response timing:** `_buffer_squash` (in @update_once) computes the response immediately, not deferred to @update_ff. Type=0/1 are O(1) and always succeed same-cycle. Type=2 (placeholder) calls `insert_after()` immediately (pure Python index reservation). Returns `valid=True` with `bb_idx` if StorageManager has space, `valid=False` if full. `_do_squash_placeholder` skips `insert_after` when pre-allocated by `_buffer_squash`.
 
 ### 1.4 BPU → Pipeline Controller: Drain Status
 
@@ -242,6 +244,7 @@ Per thread:
 - `squash_to(tid, bb_idx)`: Truncate tail to `bb_idx`. O(1) restart, background FSM cleanup.
 - `get_by_index(idx)`: Direct SRAM read. O(1).
 - `reset(tid)`: Clear all entries for a thread.
+- `insert_after(tid, pred_idx, payload)`: Insert new entry after `pred_idx`. O(1). Used for placeholder allocation.
 
 ### 2.3 Checkpoint SRAMs
 
@@ -420,7 +423,7 @@ squash(tid, oldest_anchor):
     // Background FSM frees entries from oldest_anchor+1 to old tail
 ```
 
-**Key property:** O(1) restart — tail pointer update completes in one cycle.
+**Key property:** O(1) restart — tail pointer update completes in one cycle. Response is computed immediately in `_buffer_squash` (@update_once), not deferred to @update_ff.
 
 ### 3.4 `squash()` — Corrective Squash (type=1)
 
@@ -495,6 +498,8 @@ squash(tid, bb_idx, pc, actually_taken, target):
 **Input:** `bpu_squash_tid`, `bpu_squash_pc`, `bpu_squash_target`, `bpu_squash_taken`, `bpu_squash_branch_type`, `bpu_squash_is_call`, `bpu_squash_is_uncond`, `bpu_squash_inst_size`, `bpu_squash_anchor_bb_idx`.
 
 **Output:** `bpu_squash_resp_valid=1` + `bpu_squash_resp_bb_idx`.
+
+**Response timing:** `_buffer_squash` (in @update_once) computes the response immediately by calling `insert_after()` (pure Python index reservation). Returns `valid=True` with `bb_idx` if StorageManager has space, `valid=False` if full. `_do_squash_placeholder` skips `insert_after` when pre-allocated by `_buffer_squash`.
 
 **Pseudo code:**
 
@@ -578,6 +583,9 @@ Cycle M+K:  Walk hist_buf from head[tid], train sub-predictors
 
 ```
 Cycle S:      bpu_squash_valid asserted
+              _buffer_squash computes response immediately (same-cycle)
+              Type=0/1: O(1), always succeeds
+              Type=2: insert_after() immediately; returns valid/bb_idx or valid=False
 Cycle S+1:    squash_to(tid, bb_idx) on all 4 BPU SRAMs — O(1) tail update
               Prediction can restart immediately
 Cycle S+2..K: Background FSM frees entries
@@ -665,11 +673,12 @@ Decode detects BTB-miss taken branch → BAC
   → bpu_squash_valid + type=2 + pc + target + taken + branch_type
     + is_call + is_uncond + inst_size + anchor_bb_idx
   → BPU.squash_placeholder():
+      _buffer_squash computes response immediately (same-cycle)
       Read hist_buf[anchor_bb_idx] → anchor_entry
       cPred.squash_to_req(clone=True, tid, anchor_entry.condHistIdx) → new_cond_idx
       hist_buf.insert_after(tid, anchor_bb_idx, placeholder_entry) → new_bb_idx
       BTB.update(pc, target, ...)
-  → bpu_squash_resp_valid + bpu_squash_resp_bb_idx
+  → bpu_squash_resp_valid + bpu_squash_resp_bb_idx (or valid=False if full)
   → BAC allocates ROB entry at new_bb_idx
   → Later at commit: corrective squash (type=1) at new_bb_idx
 ```

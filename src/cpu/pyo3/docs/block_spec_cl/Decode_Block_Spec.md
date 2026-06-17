@@ -94,15 +94,16 @@ Per-instruction field bundle. Fields marked (F) are set by Fetch; fields marked 
 
 > **Note:** `decodeTick` (gem5's `inst->decodeTick = curTick - inst->fetchTick`) is a software-only profiling field with no hardware equivalent. Omit in hardware.
 
-### 1.4 Decode → Fetch: Internal Frontend Squash Signals
+### 1.4 Decode → Fetch: Internal Frontend Squash Signals (`decode_squash_to_fetch`)
 
-Internal Frontend signals for early mispredict. These do NOT go through the backward control bus.
+Internal Frontend signals for early mispredict. These do NOT go through the backward control bus. Decode has `decode_squash_to_fetch` CallerIfcCL; Fetch has `decode_squash_to_fetch` CalleeIfcCL. FrontendCL wires: `s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch`.
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `dec_squash_valid` | 1 | Decode → Fetch | Early mispredict detected — redirect Fetch |
 | `dec_squash_next_pc` | PCStateWidth | Decode → Fetch | Corrected PC from decode mispredict |
 | `dec_squash_seqnum` | SeqNumWidth | Decode → Fetch | SeqNum of mispredicted instruction |
+| `dec_squash_tid` | ThreadIdWidth | Decode → Fetch | Thread ID being squashed |
 
 > **No block/unblock signals needed.** Backpressure is handled by the preload buffer's natural capacity — when the preload buffer for a thread is full, Fetch stops draining that thread's fetchQueue. The preload buffer exposes `preload_not_full[tid]` to Fetch.
 
@@ -118,6 +119,7 @@ Internal Frontend signals for BPU correction on early mispredict. BAC consumes t
 | `dec_bpu_branch_taken` | 1 | Decode → BAC | Actual branch direction |
 | `dec_bpu_bb_idx` | BasicBlockIdxWidth | Decode → BAC | `bb_idx` of decode-squashed branch |
 | `dec_bpu_next_pc` | PCStateWidth | Decode → BAC | Corrected PC from decode mispredict |
+| `dec_bpu_btb_miss` | 1 | Decode → BAC | BTB missed this branch (decode discovered it) |
 
 > **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. BPU correction uses `bb_idx` directly.
 
@@ -299,10 +301,11 @@ checkEarlyMispredict(inst, tid):
 
 **`initiateDecodeSquash(inst, tid, corrected_pc)`:**
 ```
-    // Signal Fetch (internal Frontend)
-    dec_squash_valid[tid] = 1
-    dec_squash_next_pc[tid] = corrected_pc
-    dec_squash_seqnum[tid] = inst.seqNum
+    // Signal Fetch via decode_squash_to_fetch (internal Frontend)
+    dec_squash_valid = 1
+    dec_squash_next_pc = corrected_pc
+    dec_squash_seqnum = inst.seqNum
+    dec_squash_tid = tid
 
     // Signal BAC for BPU correction (internal Frontend)
     dec_bpu_squash = 1
@@ -311,6 +314,7 @@ checkEarlyMispredict(inst, tid):
     dec_bpu_branch_taken = inst.readPredTaken || inst.isUncondCtrl
     dec_bpu_bb_idx = inst.bb_idx
     dec_bpu_next_pc = corrected_pc
+    dec_bpu_btb_miss = !inst.btbHit
 
     // Thread state
     decodeStatus[tid] = Squashing
@@ -377,7 +381,7 @@ squashFromCommit(tid):
 | Decode → Rename (decode-to-rename buffer) | 0 cycles (combinational read) | Rename reads directly from buffer head |
 | Rename → Decode (block/unblock) | Combinational (same-cycle) | Per top-level spec timing recommendation |
 | Commit → Decode (squash) | Combinational (same-cycle) | Per top-level spec timing recommendation |
-| Decode → Fetch (squash/redirect) | Combinational (same-cycle) | Internal Frontend signal |
+| Decode → Fetch (squash/redirect) | Combinational (same-cycle) | Internal Frontend signal via `decode_squash_to_fetch` |
 | Decode → BAC (BPU correction) | Combinational (same-cycle) | Internal Frontend signal |
 
 ### 4.3 Early Mispredict Recovery Timeline
@@ -418,8 +422,8 @@ Decode-to-rename buffer → Rename (pop_head)
 
 ```
 Decode detects direct PC-relative branch target mismatch
-    → dec_squash_*[tid] = 1 (internal Frontend signal to Fetch)
-    → dec_bpu_*[tid] = 1 (internal Frontend signal to BAC for BPU correction)
+    → dec_squash_* (internal Frontend signal to Fetch via decode_squash_to_fetch)
+    → dec_bpu_* (internal Frontend signal to BAC for BPU correction)
     → Fetch: doSquash(corrected_pc) on next cycle
     → BAC: squashBpuHistories() + bpu.squash() + redirect
     → Decode: flush preload buffer + decode-to-rename buffer for tid

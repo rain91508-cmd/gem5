@@ -123,9 +123,16 @@ Redirects BAC to a new PC on misprediction or FTQ mismatch. Also invalidates the
 | `bac_resteer_req_pc` | PCStateWidth | New PC to redirect to |
 | `bac_resteer_req_tid` | ThreadIdWidth | Thread being resteered |
 | `bac_resteer_req_invalidate_ftq` | 1 | Also invalidate the FTQ |
-| `bac_resteer_ack` | 1 | BAC acknowledgment |
 
 Fetch tracks `resteering[tid]` flag: set on `bac_resteer_req_valid`, cleared on `bac_resteer_ack`. While set, no new resteer for same thread.
+
+### 1.8 Fetch ← BAC: `bac_resteer_ack` (CalleeIfcCL)
+
+BAC provides a single-cycle registered pulse acknowledgment. FetchCL buffers it via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bac_resteer_ack` | 1 | Single-cycle registered pulse: BAC has processed the redirect |
 
 ### 1.10 Backward Bus Signals Consumed by Fetch
 
@@ -158,13 +165,14 @@ IEW→Fetch (SMT policy only):
 
 ### 1.11 Decode → Fetch (Internal Frontend)
 
-Internal Frontend signals for early mispredict from Decode. These are NOT on the backward control bus.
+Internal Frontend signals for early mispredict from Decode. These are NOT on the backward control bus. Decode has `decode_squash_to_fetch` CallerIfcCL; Fetch has `decode_squash_to_fetch` CalleeIfcCL. FrontendCL wires: `s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch`.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `dec_squash_valid` | 1 | Decode-detected mispredict squash (only one thread can squash per cycle) |
 | `dec_squash_next_pc` | PCStateWidth | Corrected PC from decode mispredict |
 | `dec_squash_seqnum` | SeqNumWidth | SeqNum of mispredicted instruction |
+| `dec_squash_tid` | ThreadIdWidth | Thread ID being squashed |
 
 > **No block/unblock signals from Decode.** Backpressure is handled by preload buffer capacity — Fetch stops draining when `preload_not_full[tid]` is false.
 
@@ -184,7 +192,7 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `fetchBufValid[tid][2]` | 2 | Per-buffer valid flags |
 | `fetchBufActive[tid]` | 1 | Which buffer is active (0 or 1). Swaps on line boundary crossing |
 | `fetchBufMerge[tid]` | CacheLineWidth bytes | Merge register for instructions spanning cache line boundary |
-| `fetchBufMergeValid[tid]` | 1 | Merge register contains partial tail bytes from previous line |
+| `fetchBufMergeValid[tid]` | 1 | Merge register contains valid partial tail bytes from previous line |
 | `fetchBufMergeLen[tid]` | log2(CacheLineWidth+1) | Number of valid bytes in merge register |
 | `macroop[tid]` | MacroopIdWidth | Current macro-op being expanded (0 if none) |
 | `delayedCommit[tid]` | 1 | Prevents interrupt handling during micro-op sequences |
@@ -194,6 +202,7 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `stalls[tid].decode` | 1 | Decode backpressure active |
 | `stalls[tid].drain` | 1 | Drain stall active |
 | `issuePipelinedIfetch[tid]` | 1 | Pipelined I-cache prefetch requested this cycle |
+| `_bac_resteer_ack_buf[tid]` | 1 | Buffered BAC resteer acknowledgment (set by `bac_resteer_from_bac` CalleeIfcCL) |
 
 ### 2.2 Global State
 
@@ -621,6 +630,16 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
             bacResteer(actual_target, tid)
             break
         // Match: continue normally; Fetch calls clear_head_history() before popHead()
+    else:
+        // Control miss: pre-decoded instruction is non-branch but FTQ predicted taken
+        if curFT.pred_taken:
+            // Resteer BAC with fallthrough PC, pop FTQ head, clear head history
+            pt_bac_resteer_req_valid = 1
+            pt_bac_resteer_req_pc = pc[tid] + instSize
+            pt_ftq_pop_req = 1
+            pt_ftq_clear_head_history = 1
+            break
+
     newMacro |= pc[tid].instAddr() != next_pc.instAddr()
     set(pc[tid], next_pc)
 
@@ -639,14 +658,21 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
 
 **Input data:** Pre-decoded instruction type from decoder (`is_branch`, `is_call`, `is_return`, `is_uncond`, `branch_type`); FTQ entry prediction (`pred_taken`, `pred_target`).
 
-**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7).
+**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7). On control miss (non-branch predicted taken), uses `pt_bac_resteer_req_valid`, `pt_bac_resteer_req_pc`, `pt_ftq_pop_req`, `pt_ftq_clear_head_history` in PerThreadFetchTickResp.
 
 **Reconciliation logic:**
 
 ```
 reconcilePreDecode(tid, decoder, curFT):
     if !decoder.isBranch:
-        return    // non-branch: no reconciliation needed
+        // Control miss: non-branch but FTQ predicted taken
+        if curFT.pred_taken:
+            // Resteer BAC with fallthrough PC
+            pt_bac_resteer_req_valid = 1
+            pt_bac_resteer_req_pc = pc[tid] + instSize
+            pt_ftq_pop_req = 1
+            pt_ftq_clear_head_history = 1
+        return
 
     // Determine actual behavior from pre-decode
     if decoder.isUncond || decoder.isCall || decoder.isReturn:
@@ -669,7 +695,8 @@ reconcilePreDecode(tid, decoder, curFT):
 
 | Scenario | Condition | Fetch Action | BAC Internal Handling |
 |----------|-----------|--------------|----------------------|
-| Non-branch instruction | `!is_branch` | Continue normally | No action |
+| Non-branch instruction, not predicted taken | `!is_branch && !pred_taken` | Continue normally | No action |
+| Control miss (non-branch predicted taken) | `!is_branch && pred_taken` | `pt_bac_resteer_req_valid=1`, `pt_ftq_pop_req=1`, `pt_ftq_clear_head_history=1` | BAC resteer with fallthrough PC |
 | Prediction matches pre-decode | `actual_taken == pred_taken && target matches` | Continue normally | Fetch calls `clear_head_history()` then `popHead()` |
 | Unconditional branch target mismatch | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)` | BAC: `squashBpuHistories()` + `predict()` + FTQ invalidate + `generateFetchTargets()` |
 | Conditional branch taken/not-taken mismatch | Conditional, `actual_taken != pred_taken` | `bacResteer(actual_target, tid)` | Same as above |
@@ -736,7 +763,7 @@ if fd_tid_sel_valid:
 
 ### 3.7 `bacResteer()` — Fetch Redirect
 
-**Description:** Redirect BAC after misprediction or PC mismatch. Uses dedicated `bac_resteer` bundle with acknowledgment.
+**Description:** Redirect BAC after misprediction or PC mismatch. Uses dedicated `bac_resteer` bundle with acknowledgment. The acknowledgment is a single-cycle registered pulse: set in `bac_resteer()`, committed by @update_ff, cleared next cycle. FetchCL buffers the ack via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
 
 **Trigger:** PC out of FTQ range, or `popHead()` failure (`bpu_history_valid=True`).
 
@@ -769,7 +796,7 @@ bacResteer(new_pc, tid):
 | 1 | `bc_decode_block` / `bc_decode_unblock` | Update `stalls[tid].decode` |
 | 2 | `bc_commit_squash` | `squashFromCommit()` → `doSquash()` + `removeInstsNotInROB` |
 | 3 | `bc_trap_pending` | `fetchStatus[tid] = TrapPending` |
-| 4 | `bc_decode_squash` (if not already squashing) | `squashFromDecode()` → `doSquash()` + `removeInstsUntil` |
+| 4 | `dec_squash_valid` (if not already squashing) | `squashFromDecode()` → `doSquash()` + `removeInstsUntil` |
 | 5 | `checkStall(tid)` | `fetchStatus[tid] = Blocked` |
 | 6 | `Blocked`/`Squashing` → `Running` | Transition (or `FtqWait` if FTQ empty) |
 | 7 | `FtqWait` && FTQ non-empty | `Running` |
@@ -919,7 +946,7 @@ Cycle N (tick):
 | Source → Destination | Delay | Notes |
 |---------------------|-------|-------|
 | Commit → Fetch | 1 cycle | `commitToFetchDelay` |
-| Decode → Fetch | 1 cycle | `decodeToFetchDelay` |
+| Decode → Fetch | 1 cycle | `decodeToFetchDelay` (via internal Frontend `decode_squash_to_fetch`) |
 | Fetch → BAC | 1 cycle | `fetchToBacDelay` (via `bac_resteer` bundle) |
 | Commit → Fetch (drain) | 0 cycles | Same-cycle wire, bypasses pipeline register |
 | IEW → Fetch (SMT policy) | 1 cycle | `iewToFetchDelay` |
@@ -938,6 +965,7 @@ Cycle N+2: Fetch: Running → resumes from corrected PC
 Cycle N:   Fetch: popHead() failure or PC out of range
            bacResteer() → bac_resteer_req_valid, ftq_invalidate
 Cycle N+1: BAC: squashBpuHistories() + ftq.squash()
+           BAC asserts bac_resteer_ack (single-cycle registered pulse)
 Cycle N+2: BAC resumes generateFetchTargets() from corrected PC
 ```
 
@@ -991,8 +1019,9 @@ Commit detects mispredict
 Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_uncond, branch_type)
     -> read prediction from FTQ entry (pred_taken, pred_target)
     -> compare pre-decode with prediction
-    Match:     continue normally (BAC auto-cleanup on popHead())
-    Mismatch:  bacResteer(correct_target, tid) -> BAC handles all BPU state internally
+    Non-branch + pred_taken:  control miss -> pt_bac_resteer_req_valid, pt_ftq_pop_req, pt_ftq_clear_head_history
+    Match:                    continue normally (BAC auto-cleanup on popHead())
+    Mismatch:                 bacResteer(correct_target, tid) -> BAC handles all BPU state internally
 ```
 
 ### 5.5 Fault Flow

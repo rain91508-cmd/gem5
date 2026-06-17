@@ -193,6 +193,11 @@ class BACCL(Component):
         # --- Per-thread buffered backward control bus (written by backward_ctrl, consumed by @update_once) ---
         s._pending_backward_ctrl = [None] * num_threads
 
+        # --- Per-thread pending placeholder squash (retry when StorageManager full) ---
+        # Set when bpu_squash_resp returns valid=False for a PlaceholderOnly
+        # squash.  BAC retries in the next cycle's up_tick.
+        s._pending_placeholder_squash = [None] * num_threads
+
         # --- Per-thread tick response (written by @update_once up_tick, readable after sim_tick) ---
         s._tick_resp = [BACTickResp() for _ in range(num_threads)]
 
@@ -250,6 +255,17 @@ class BACCL(Component):
                 old_pc = s._next_bacPC[tid]
                 status_change = False
                 activity = False
+
+                # Phase 0: Retry pending placeholder squash (StorageManager was full)
+                # Retry by re-issuing the bpu_squash_req.  If still full,
+                # _pending_placeholder_squash remains set for next cycle.
+                if s._pending_placeholder_squash[tid] is not None:
+                    req = s._pending_placeholder_squash[tid]
+                    s.bpu_squash_req(req)
+                    squash_resp = s.bpu_squash_resp()
+                    if squash_resp is not None and squash_resp.bpu_squash_resp_valid:
+                        s._last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
+                        s._pending_placeholder_squash[tid] = None
 
                 # Phase 1: checkSignalsAndUpdate (BAC Block Spec Section 2.2)
                 if tick_req is not None:
@@ -367,6 +383,28 @@ class BACCL(Component):
                             bpu_squash_inst_size=1,
                         )
                     )
+                    # Read squash_resp same-cycle — BPU's _buffer_squash
+                    # (called from @update_once) computes the response
+                    # immediately.  If StorageManager was full, valid=False
+                    # and BAC must retry next cycle.
+                    squash_resp = s.bpu_squash_resp()
+                    if squash_resp is not None and squash_resp.bpu_squash_resp_valid:
+                        s._last_valid_bb_idx[tid] = squash_resp.bpu_squash_resp_bb_idx
+                    else:
+                        # StorageManager full — buffer the request for retry
+                        s._pending_placeholder_squash[tid] = BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.PlaceholderOnly,
+                            bpu_squash_bb_idx=anchor_idx,
+                            bpu_squash_tid=tid,
+                            bpu_squash_pc=tick_req.dec_bpu_next_pc,
+                            bpu_squash_target=corrected_pc,
+                            bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_branch_type=0,
+                            bpu_squash_is_call=False,
+                            bpu_squash_is_uncond=False,
+                            bpu_squash_inst_size=1,
+                        )
                     # NO _squash() — no FTQ flush, no PC redirect
                     # BAC stays in Running state
                     return False
@@ -780,6 +818,7 @@ class BACCL(Component):
                     s._pending_backward_ctrl[tid] = None
                     s._tick_resp[tid] = BACTickResp()
                     s._last_valid_bb_idx[tid] = -1
+                    s._pending_placeholder_squash[tid] = None
             else:
                 # Commit: copy _next_* to _reg_*
                 for tid in range(s._num_threads):

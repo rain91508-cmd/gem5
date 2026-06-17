@@ -40,7 +40,7 @@ Direct method-call style control signals from BAC to FTQ.
 |--------|-------|-------------|
 | `ftq_squash[MaxThreads]` | MaxThreads | Squash all entries for a thread. Called after `bpu_squash()` |
 | `ftq_anchor_req[MaxThreads]` | MaxThreads | Request oldest BPU anchor `bb_idx` for `bpu_squash(oldest_anchor)` |
-| `ftq_reset[MaxThreads]` | MaxThreads | Reset FTQ to Valid (empty). Called during `clearStates()` / thread init |
+| `ftq_reset_state[MaxThreads]` | MaxThreads | CallerIfcCL: Reset FTQ to Valid (empty). Called during `clearStates()` / thread init. FTQ has corresponding `reset_state` CalleeIfcCL that clears all entries for tid, sets VALID status, invalidates head, processed in @update_ff via `_pending_reset_state[tid]` |
 
 Note: `ftq_clear_head_history` is a direct Fetch → FTQ signal (not through BAC). Fetch clears `bpu_history_valid` and `bb_idx` on the FTQ head entry after successful `popHead()`.
 
@@ -67,11 +67,13 @@ Fetch-initiated redirect on misprediction or PC mismatch. Uses acknowledgment to
 
 **BAC → Fetch (resteer acknowledgment):**
 
+`bac_resteer_ack` is a single-cycle registered pulse: set in `bac_resteer()`, committed by @update_ff, cleared next cycle. `get_resteer_ack(tid)` reads from `_next_resteer_ack` for same-cycle visibility. FetchCL buffers the ack via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bac_resteer_ack` | 1 | BAC has processed the redirect |
+| `bac_resteer_ack` | 1 | Single-cycle registered pulse: BAC has processed the redirect |
 
-Protocol: Fetch asserts `bac_resteer_req_valid` on cycle N; BAC processes squash on cycle N+1 and asserts `bac_resteer_ack`; BAC returns to Running on cycle N+2.
+Protocol: Fetch asserts `bac_resteer_req_valid` on cycle N; BAC processes squash on cycle N+1 and asserts `bac_resteer_ack` (registered pulse); BAC returns to Running on cycle N+2.
 
 ### 1.5 Backward Control Bus → BAC (Registered)
 
@@ -160,6 +162,8 @@ BAC owns the BPU and acts as the interface layer between the pipeline and the br
 | `bpu_squash_resp_valid` | 1 | Response valid |
 | `bpu_squash_resp_bb_idx` | BasicBlockIdxWidth | Allocated placeholder `bb_idx` (valid for type=2) |
 
+The squash response is computed immediately in `_buffer_squash` (@update_once), not deferred to @update_ff. Type=0/1 are O(1) and always succeed same-cycle. Type=2 (placeholder) calls `insert_after()` immediately (pure Python index reservation). Returns `valid=True` with `bb_idx` if StorageManager has space, `valid=False` if full. `squash_req.rdy()` returns False when `_pending_squashes` is non-empty (flow control — one outstanding squash at a time). `_do_squash_placeholder` skips `insert_after` when pre-allocated by `_buffer_squash`.
+
 ---
 
 ## 2. Internal Data Structures
@@ -171,6 +175,9 @@ BAC owns the BPU and acts as the interface layer between the pipeline and the br
 | `bacPC[tid]` | AddrWidth | Current fetch target generation address. Updated by `generateFetchTargets()` and `squash()` |
 | `bacStatus[tid]` | 2-bit enum | Thread status: `Idle=0`, `Running=1`, `Squashing=2`, `FTQFull=3` |
 | `stalls_drain[tid]` | 1 | Pipeline drain request. Active high |
+| `_last_valid_bb_idx[tid]` | BasicBlockIdxWidth | Last valid bb_idx allocated by placeholder squash (updated from bpu_squash_resp) |
+| `_pending_placeholder_squash[tid]` | struct | Buffered placeholder squash request when StorageManager is full. Retried in Phase 0 of up_tick |
+| `_next_resteer_ack[tid]` | 1 | Next-cycle resteer acknowledgment (read by `get_resteer_ack(tid)` for same-cycle visibility) |
 
 ### 2.2 FTQ Entry Structure (Reference)
 
@@ -213,6 +220,10 @@ All four structures are synchronized at the same `bb_idx`.
 ```
 tick():
     for each active thread tid:
+        // Phase 0: Retry pending placeholder squashes
+        if _pending_placeholder_squash[tid] is valid:
+            retry_placeholder_squash(tid)
+        
         checkSignalsAndUpdate(tid)           // priority-based signal processing
         if bacStatus[tid] == Running:
             generateFetchTargets(tid)         // produce FTQ entries
@@ -259,11 +270,16 @@ checkSignalsAndUpdate(tid):
 
     // Priority 3b: Decode BTB-miss placeholder (no redirect)
     if dec_bpu_squash && dec_bpu_tid == tid && dec_bpu_branch_mispredict && dec_bpu_btb_miss:
-        bpu_squash(type=2, anchor_bb_idx=dec_bpu_anchor_bb_idx, tid=tid,
+        bpu_squash(type=2, anchor_bb_idx=dec_bpu_bb_idx, tid=tid,
                    pc=dec_bpu_pc, target=dec_bpu_next_pc, taken=dec_bpu_branch_taken,
                    branch_type=..., is_call=..., ...)
+        // Read bpu_squash_resp() same-cycle
+        if bpu_squash_resp_valid:
+            _last_valid_bb_idx[tid] = bpu_squash_resp_bb_idx
+        else:
+            // StorageManager full: buffer for retry
+            _pending_placeholder_squash[tid] = {pc, target, taken, branch_type, ...}
         // NO squash(), NO ftq_squash, NO bacPC redirect
-        // BPU returns squash_resp with allocated bb_idx
         // Pipeline continues normally; actual squash at commit
         return  // Stay in Running state
 
@@ -272,6 +288,7 @@ checkSignalsAndUpdate(tid):
         squash(bac_resteer_req_pc, tid)
         bpu_squash(simple, ftq_anchor_idx, bac_resteer_req_pc, tid)
         bac_resteer_ack = 1
+        _next_resteer_ack[tid] = 1       // set for same-cycle visibility
         bacStatus[tid] = Squashing
         return
 
@@ -417,7 +434,7 @@ squash(corrected_pc, tid):
 
 **Corrective squash** (mispredict) passes `type=1`, `bb_idx` = mispredicted branch's `bb_idx` (from `bc_commit_bb_idx` or `dec_bpu_bb_idx`), and `squash_pc` = corrected PC for RAS correction. BPU does `squash_to(bb_idx)` on all sub-predictor SRAMs, which restores state to the mispredicted branch's checkpoint (subsuming the bulk history squash), then corrects the entry at `bb_idx`. **Simple squash** (trap, fetch resteer, drain) passes `type=0`, `bb_idx` = `ftq_anchor_idx` (oldest FTQ anchor), and `squash_pc` = new PC. BPU does `squash_to(oldest_anchor)` to restore to pre-FTQ state.
 
-**PlaceholderOnly squash** (type=2) is used for decode-time BTB-miss branches. It does NOT call `squash()` — no FTQ flush, no PC redirect, no state transition to Squashing. BAC issues `bpu_squash(type=2, ...)` to allocate a placeholder `bb_idx` in the BPU's history buffer. The BPU returns the allocated `bb_idx` via `bpu_squash_resp`. The pipeline continues normally; the actual squash and redirect happen later at commit when the branch resolves.
+**PlaceholderOnly squash** (type=2) is used for decode-time BTB-miss branches. It does NOT call `squash()` — no FTQ flush, no PC redirect, no state transition to Squashing. BAC issues `bpu_squash(type=2, ...)` to allocate a placeholder `bb_idx` in the BPU's history buffer. The BPU returns the allocated `bb_idx` via `bpu_squash_resp` same-cycle. If valid, BAC updates `_last_valid_bb_idx[tid]` with the allocated `bb_idx`. If StorageManager full (`valid=False`), BAC buffers the request in `_pending_placeholder_squash[tid]` and retries next cycle in Phase 0 of up_tick. The pipeline continues normally; the actual squash and redirect happen later at commit when the branch resolves.
 
 **Timing:** `bpu_squash(anchor)` is O(1) — BPU performs single tail pointer update via `squash_to()`. Squash-to-Running latency: 2 cycles (Commit), 1 cycle (Decode/Fetch).
 
@@ -462,7 +479,26 @@ clearStates(tid):
     bacStatus[tid] = Running
     bacPC[tid] = cpu_committed_pc[tid]          // reload from CPU committed state
     stalls_drain[tid] = 0
-    ftq_reset[tid] = 1
+    ftq_reset_state[tid] = 1                    // CallerIfcCL → FTQ.reset_state CalleeIfcCL
+    _pending_placeholder_squash[tid] = invalid
+    _next_resteer_ack[tid] = 0
+```
+
+### 3.8 Retry Pending Placeholder Squash
+
+**Description:** Retry a buffered placeholder squash request when StorageManager was full on the previous attempt.
+
+**Trigger:** Phase 0 of up_tick, when `_pending_placeholder_squash[tid]` is valid.
+
+**Pseudo code:**
+```
+retry_placeholder_squash(tid):
+    req = _pending_placeholder_squash[tid]
+    bpu_squash(type=2, ..., tid=tid, ...)
+    if bpu_squash_resp_valid:
+        _last_valid_bb_idx[tid] = bpu_squash_resp_bb_idx
+        _pending_placeholder_squash[tid] = invalid
+    // else: remains pending, retry next cycle
 ```
 
 ---
@@ -472,9 +508,10 @@ clearStates(tid):
 ### 4.1 Pipeline Stage Timing
 
 ```
-Phase 1 (combinational): checkSignalsAndUpdate()          — 50–100 ps
-Phase 2 (combinational): generateFetchTargets()            — 460–720 ps (critical path)
-Phase 3 (registered):     FTQ write + bacPC latch + status — 80–150 ps
+Phase 0 (combinational): retry_placeholder_squash()          — 50–100 ps
+Phase 1 (combinational): checkSignalsAndUpdate()              — 50–100 ps
+Phase 2 (combinational): generateFetchTargets()               — 460–720 ps (critical path)
+Phase 3 (registered):     FTQ write + bacPC latch + status    — 80–150 ps
 ```
 
 ### 4.2 Critical Path Budget
@@ -536,6 +573,20 @@ Commit sends bc_commit_bb_idx → BAC initiates training walk from head[tid] to 
   Walk terminates when curr_idx > commit_bb_idx
 ```
 
+### 5.4 PlaceholderOnly Squash Flow
+
+```
+Decode detects BTB-miss branch → dec_bpu_squash + dec_bpu_btb_miss
+  → BAC: bpu_squash(type=2, ...)
+  → BPU: _buffer_squash computes response immediately
+    → StorageManager has space: insert_after() → bpu_squash_resp_valid=1, bb_idx
+    → StorageManager full: bpu_squash_resp_valid=0
+  → BAC: if valid, _last_valid_bb_idx[tid] = bb_idx
+  → BAC: if full, buffer in _pending_placeholder_squash[tid], retry next cycle
+  → NO pipeline redirect, NO ftq squash
+  → Pipeline continues normally; actual squash at commit
+```
+
 ---
 
 ## 6. Control FSM — States, Transitions, and Actions
@@ -559,8 +610,8 @@ States: **Idle**, **Running**, **Squashing**, **FTQFull**.
 |---|:---:|---|:---:|---|---|
 | T1 | Any | `bc_commit_squash[tid]` | Squashing | `bpu_squash(anchor)` + `squash()` | Commit |
 | T2 | Any | `dec_bpu_squash && dec_bpu_tid == tid && !dec_bpu_btb_miss` | Squashing | `bpu_squash(anchor)` + `squash()` | Decode |
-| T2b | Any | `dec_bpu_squash && dec_bpu_tid == tid && dec_bpu_btb_miss` | Running (no change) | `bpu_squash(type=2, ...)` only; no `squash()`, no FTQ flush, no PC redirect | Decode BTB-miss |
-| T3 | Any ≠ Squashing | `bac_resteer_req_valid` | Squashing | `bpu_squash(anchor)` + `squash()` + `bac_resteer_ack` | Fetch |
+| T2b | Any | `dec_bpu_squash && dec_bpu_tid == tid && dec_bpu_btb_miss` | Running (no change) | `bpu_squash(type=2, ...)` only; read resp same-cycle; no `squash()`, no FTQ flush, no PC redirect | Decode BTB-miss |
+| T3 | Any ≠ Squashing | `bac_resteer_req_valid` | Squashing | `bpu_squash(anchor)` + `squash()` + `bac_resteer_ack=1`, `_next_resteer_ack[tid]=1` | Fetch |
 | T4 | Any | `stalls_drain[tid]` | Idle | `bpu_squash(anchor)` + `ftq_squash` | Control |
 | T5 | Running/Squashing/FTQFull | `!ftq_ready[tid]` | Idle | Halt generation | FTQ |
 | T6 | FTQFull | `!ftq_full[tid]` | Running | Resume generation | FTQ |

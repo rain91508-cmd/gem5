@@ -778,6 +778,40 @@ class TestBACResteerFlow:
         assert hasattr(fe.fetch, 'bac_resteer_to_bac')
         assert hasattr(fe.bac, 'bac_resteer_from_fetch')
 
+    def test_fetch_resteer_to_bac_end_to_end(self):
+        """FetchCL bac_resteer_to_bac -> BAC -> ack visible end-to-end (Section 3.6).
+
+        Verifies the full resteer path through the Frontend wiring:
+          1. FetchCL dispatches a bac_resteer request via its CallerIfcCL
+          2. The request reaches BACCL via //= wiring
+          3. BAC redirects PC, sets Squashing status
+          4. BAC ack is visible via get_resteer_ack()
+        """
+        fe = make_frontend()
+        # Get BAC to Running
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Running
+
+        # Call Fetch's bac_resteer_to_bac CallerIfcCL, which is wired to
+        # BAC's bac_resteer_from_fetch CalleeIfcCL via //=.
+        from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+        req = FetchToBACResteerReq(
+            bac_resteer_req_valid=True,
+            bac_resteer_req_pc=0x4000,
+            bac_resteer_req_tid=0,
+        )
+        fe.fetch.bac_resteer_to_bac(req)
+
+        # BAC PC should be redirected immediately (bac_resteer is combinational)
+        assert fe.bac.get_pc(0) == 0x4000, (
+            f"Expected BAC PC=0x4000, got 0x{fe.bac.get_pc(0):x}"
+        )
+        assert fe.bac.get_status(0) == BACStatus.Squashing, (
+            f"Expected BAC Squashing, got {fe.bac.get_status(0)}"
+        )
+        # Ack should be visible in same cycle
+        assert fe.bac.get_resteer_ack(0) is True
+
 
 # ======================================================================
 # TestFrontendIntegration — End-to-end flow
@@ -1695,6 +1729,108 @@ class TestEndToEndBTBMissAndTraining:
         # Restore
         fe.bac.bpu_squash_req.method = original_squash
         fe.bac.bpu_update_req.method = original_update
+
+
+class TestBPUSquashRespInPlaceholder:
+    """bpu_squash_resp returns new bb_idx after PlaceholderOnly squash.
+
+    Spec reference: BAC Block Spec Section 3.4.3, BPredUnit Block Spec Section 3.6.
+    After a BTB miss PlaceholderOnly squash, the BPU allocates a new hist_buf
+    entry and returns its bb_idx via squash_resp. BAC must capture this bb_idx
+    and propagate it to subsequent non-branch FTQ entries.
+    """
+
+    def test_bpu_squash_resp_returns_bb_idx(self):
+        """After PlaceholderOnly, bpu_squash_resp returns valid bb_idx."""
+        fe = make_frontend()
+
+        # Intercept bpu_squash_req to verify PlaceholderOnly type
+        squash_calls = []
+        original_squash = fe.bac.bpu_squash_req.method
+
+        def mock_squash(req):
+            squash_calls.append(req)
+            # Call through to original so _buffer_squash runs (same-cycle response)
+            original_squash(req)
+
+        fe.bac.bpu_squash_req.method = mock_squash
+
+        # Intercept bpu_squash_resp to capture the response
+        squash_resp_calls = []
+        original_squash_resp = fe.bac.bpu_squash_resp.method
+
+        def mock_squash_resp():
+            resp = original_squash_resp()
+            squash_resp_calls.append(resp)
+            return resp
+
+        fe.bac.bpu_squash_resp.method = mock_squash_resp
+
+        # Run the BTB miss flow (same timing as test_btb_miss_placeholder_detection)
+        # Cycle 1: BAC Idle → Running
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 2: BAC generates FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 3: Per-thread becomes Running, issues icache_req
+        _tick_frontend(fe, tick_req=make_tick_req())
+        icache_req = fe._icache_req_log[-1] if fe._icache_req_log else None
+        txn_id = icache_req.icache_req_txn_id if icache_req else 0
+
+        # Cycle 4: Provide icache response after request was issued
+        resp = make_icache_resp(
+            icache_resp_valid=True,
+            icache_resp_data=_pack_4_instructions(
+                BEQ_ALWAYS_8, NOP, NOP, NOP
+            ),
+            icache_resp_txn_id=txn_id,
+        )
+        _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
+
+        # Cycle 5: IcacheAccessComplete → Running, instruction extraction
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 6: Drain to Decode
+        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        fe.fetch.decode_drain_sel(drain_req)
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 7: Decode processes BEQ instruction
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Cycle 8: BAC processes the BTB miss correction → PlaceholderOnly
+        _tick_frontend(fe, tick_req=make_tick_req())
+
+        # Verify: PlaceholderOnly squash was issued
+        placeholder_calls = [
+            c for c in squash_calls
+            if c.bpu_squash_valid and c.bpu_squash_type == 2
+        ]
+        assert len(placeholder_calls) > 0, "PlaceholderOnly squash should have occurred"
+
+        # Verify: bpu_squash_resp was called and returned a valid bb_idx
+        assert len(squash_resp_calls) > 0, (
+            "bpu_squash_resp should have been called after PlaceholderOnly"
+        )
+        last_resp = squash_resp_calls[-1]
+        assert last_resp.bpu_squash_resp_valid is True, (
+            "bpu_squash_resp should be valid after PlaceholderOnly"
+        )
+        assert last_resp.bpu_squash_resp_bb_idx >= 0, (
+            f"Expected valid bb_idx >= 0, got {last_resp.bpu_squash_resp_bb_idx}"
+        )
+
+        # Verify: BAC captured the new bb_idx in _last_valid_bb_idx
+        assert fe.bac._last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
+            f"BAC should propagate new bb_idx={last_resp.bpu_squash_resp_bb_idx} "
+            f"to _last_valid_bb_idx, got {fe.bac._last_valid_bb_idx[0]}"
+        )
+
+        # Restore
+        fe.bac.bpu_squash_req.method = original_squash
+        fe.bac.bpu_squash_resp.method = original_squash_resp
 
 
 # ======================================================================

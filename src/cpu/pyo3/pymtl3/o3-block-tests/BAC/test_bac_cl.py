@@ -25,6 +25,7 @@ from o3.bac_cl import (
     BACStatus,
     BranchType,
 )
+from o3.ftq_cl import FTQCL
 from o3.interfaces.backward_ctrl_ifc import (
     BcMispredictInst,
     CommitInfo,
@@ -138,18 +139,24 @@ class TestBACThreadStatusFSM:
 
         When FTQ is not ready (INVALID state) and BAC is not Idle,
         transition to Idle.
+
+        FTQ enters INVALID state when pop_head fails due to
+        bpu_history_valid=True (Section 2.3.2 Failure Case 1).
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
 
-        # Insert an entry first (invalidate only sets INVALID if non-empty)
+        # Insert an entry (bpu_history_valid is True by default at insertion)
         bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
         tick_ftq(bac.ftq)
+        assert bac.ftq.is_ready(0) is True
 
-        # Make FTQ not ready (set to INVALID state)
-        bac.ftq.invalidate(0)
+        # Trigger INVALID state: pop_head fails because bpu_history_valid=True
+        from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
+        pop_resp = bac.ftq.pop_head(PopHeadReq(tid=0))
+        assert pop_resp.success is False  # Failure Case 1
         tick_ftq(bac.ftq)
-        assert bac.ftq.is_ready(0) is False
+        assert bac.ftq.is_ready(0) is False  # Now INVALID
 
         tick_req = make_tick_req()
         bac.backward_ctrl(tick_req)
@@ -1267,6 +1274,50 @@ class TestSpecCrossCheckMisc:
         assert (
             params["committed_pc"].default is inspect.Parameter.empty
         ), "committed_pc must be a required parameter (no default)"
+
+
+class TestFTQResetState:
+    """GAP: ftq_reset_state goes through @update_ff — verify direct state read."""
+
+    def test_ftq_reset_state_clears_ftq(self):
+        """clear_states() → ftq_reset_state → FTQ empty + head invalid after @update_ff."""
+        bac = make_bac()
+        # Insert entries into FTQ
+        bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
+        tick_ftq(bac.ftq)
+        assert bac.ftq.is_empty(0) is False
+        assert bac.ftq._head_valid[0] is True
+
+        # Call clear_states (calls ftq_reset_state via CallerIfcCL)
+        bac.clear_states(0, committed_pc=0x5000)
+        # clear_states sets _next_* but ftq_reset_state buffers pending;
+        # sim_tick() commits both BAC and FTQ state via @update_ff
+        bac.sim_tick()
+
+        # FTQ should be empty after reset_state
+        assert bac.ftq.is_empty(0) is True
+        assert bac.ftq._head_valid[0] is False
+        assert bac.ftq._head_reg[0] is None
+        assert bac.ftq._ftq_status[0] == FTQCL.VALID
+        # BAC state should be Running (clear_states sets Running)
+        assert bac.get_status(0) == BACStatus.Running
+
+    def test_ftq_reset_state_via_sim_reset(self):
+        """sim_reset() clears FTQ state via @update_ff reset path."""
+        bac = make_bac()
+        # Insert entries into FTQ
+        bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
+        tick_ftq(bac.ftq)
+        assert bac.ftq.is_empty(0) is False
+
+        # sim_reset() clears all state
+        bac.sim_reset()
+
+        # FTQ should be empty after reset
+        assert bac.ftq.is_empty(0) is True
+        assert bac.ftq._head_valid[0] is False
+        assert bac.ftq._head_reg[0] is None
+        assert bac.ftq._ftq_status[0] == FTQCL.VALID
 
 
 class TestBPUSMTAndValidation:

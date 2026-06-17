@@ -55,7 +55,7 @@ transition from architectural to physical register naming.
 │  │Fetch│ ────────────────────→ │  Decode  │                     │
 │  │     │                       │          │                     │
 │  │     │ ←──────────────────── │          │                     │
-│  │     │  squash/block/unblock │          │                     │
+│  │     │  decode_squash_to_fetch│          │                     │
 │  └─────┘                       └────┬─────┘                     │
 │                                      │                           │
 │                                      │ decode_to_rename          │
@@ -91,6 +91,11 @@ BAC (prediction, squash, update). Fetch does not directly access BPU;
 instead, Fetch reads predictions from FTQ entries and calls `bacResteer()`
 when pre-decode disagrees with a prediction, and BAC handles all BPU state
 management internally.
+
+Decode-initiated squashes use a direct `decode_squash_to_fetch` interface
+(internal Frontend signal), NOT the backward control bus. Decode has
+`decode_squash_to_fetch` CallerIfcCL; Fetch has `decode_squash_to_fetch`
+CalleeIfcCL. FrontendCL wires: `s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch`.
 
 The **Frontend→Control boundary** is at the `decode_to_rename` interface.
 Instructions crossing this boundary have complete architectural-level metadata
@@ -436,7 +441,7 @@ Commit signals `bb_idx` to BAC → BAC calls BPU.update(bb_idx, tid):
 | # | Trigger | Source | FTQ Action | BPU Action | Corrective? |
 |---|---------|--------|-----------|------------|:---:|
 | 1 | Commit mispredict | Commit | `squashBpuHistories` + `ftq.squash` | `squash(bb_idx, actually_taken, target, tid, from_commit)` | Yes |
-| 2 | Decode early mispredict | Decode (internal) | Internal Frontend squash to Fetch; BPU correction via Decode→BAC signals | `squash(bb_idx, actually_taken, target, tid, from_commit=false)` | Yes |
+| 2 | Decode early mispredict | Decode (internal) | Internal Frontend squash to Fetch via `decode_squash_to_fetch`; BPU correction via Decode→BAC signals | `squash(bb_idx, actually_taken, target, tid, from_commit=false)` | Yes |
 | 3 | Fetch resteer (popHead fail) | Fetch | `squashBpuHistories` + `ftq.squash` | None (FTQ-anchored only) | No |
 | 4 | Drain stall | CPU | `squashBpuHistories` + `ftq.squash` | None | No |
 | 5 | PreDecode type mismatch | BAC (via `bacResteer()`) | `squashBpuHistories` + `ftq.squash` | None (fresh predict follows) | No |
@@ -688,7 +693,7 @@ commit time.
 |-----------|-----------|---------|
 | `bac_to_ftq` (insert) | BAC → FTQ | Enqueue fetch target |
 | `squash` | BAC → FTQ | Clear all entries for thread |
-| `clear_head_history` | Fetch → FTQ | Clear bb_idx and bpu_history_valid on head entry after successful `popHead()` |
+| `ftq_reset_state` | BAC → FTQ | CallerIfcCL: Reset FTQ to Valid (empty). FTQ has corresponding `reset_state` CalleeIfcCL |
 
 ### 6.3 FTQ → Fetch
 
@@ -719,13 +724,19 @@ commit time.
 
 > **Pull model:** Decode selects which thread to accept. Fetch drains that thread's fetchQueue. All instructions in one beat belong to the same thread — no sorting needed.
 
-### 6.6 Decode → Fetch (Internal Frontend)
+### 6.6 Decode → Fetch (Internal Frontend, `decode_squash_to_fetch`)
 
-| Interface | Direction | Purpose |
-|-----------|-----------|---------|
-| `dec_squash_valid` | Decode → Fetch | Early mispredict detected — redirect Fetch |
-| `dec_squash_next_pc` | Decode → Fetch | Corrected PC from decode mispredict |
-| `dec_squash_seqnum` | Decode → Fetch | SeqNum of mispredicted instruction |
+Decode-initiated squashes use a direct `decode_squash_to_fetch` interface
+(internal Frontend signal), NOT the backward control bus. Decode has
+`decode_squash_to_fetch` CallerIfcCL; Fetch has `decode_squash_to_fetch`
+CalleeIfcCL. FrontendCL wires: `s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch`.
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `dec_squash_valid` | 1 | Decode → Fetch | Early mispredict detected — redirect Fetch |
+| `dec_squash_next_pc` | PCStateWidth | Decode → Fetch | Corrected PC from decode mispredict |
+| `dec_squash_seqnum` | SeqNumWidth | Decode → Fetch | SeqNum of mispredicted instruction |
+| `dec_squash_tid` | ThreadIdWidth | Decode → Fetch | Thread ID being squashed |
 
 > **No block/unblock signals.** Backpressure is handled by the preload buffer's natural capacity — `preload_not_full[tid]` feeds back to Fetch. When the preload buffer for a thread is full, Fetch stops draining that thread's fetchQueue.
 
@@ -739,8 +750,9 @@ commit time.
 | `dec_bpu_branch_taken` | Decode → BAC | Actual branch direction |
 | `dec_bpu_bb_idx` | Decode → BAC | `bb_idx` of decode-squashed branch |
 | `dec_bpu_next_pc` | Decode → BAC | Corrected PC from decode mispredict |
+| `dec_bpu_btb_miss` | Decode → BAC | BTB missed this branch (decode discovered it) |
 
-> **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. `dec_bpu_bb_idx` is used for BPU correction.
+> **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. `dec_bpu_bb_idx` is used for BPU correction. FrontendCL buffers the decode BPU correction in `_pending_decode_bpu_correction` and merges into BAC's backward_ctrl bus.
 
 ### 6.8 Decode → Rename (Frontend→Control Boundary, StorageManager Buffer)
 
@@ -781,6 +793,8 @@ commit time.
 |----------------|---------------|
 | `insert_req` | Eliminated. hist_buf entries are allocated at `predict()` or placeholder time, not inserted via a separate interface. `insert_after()` is an internal StorageManager operation. |
 | `btb_lookup_req` (standalone) | Merged into `predict_req`. BTB lookup is part of the unified prediction pipeline. |
+| `DecodeToFetchInfo` dataclass | Eliminated. Decode→Fetch squash uses direct `decode_squash_to_fetch` interface, not the backward control bus. |
+| `dec_to_fetch` list in BackwardCtrlBus | Eliminated. Decode signals are internal Frontend signals. |
 
 ---
 

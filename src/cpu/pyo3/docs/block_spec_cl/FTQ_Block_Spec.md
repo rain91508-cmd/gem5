@@ -70,6 +70,10 @@ Notes:
 |--------|-------|-------------|
 | `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on the head entry before `popHead()` |
 
+### 1.5b BAC → FTQ: `reset_state` (CalleeIfcCL)
+
+`reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid, sets VALID status, invalidates head. Processed in @update_ff via `_pending_reset_state[tid]`.
+
 ### 1.6 FTQ → BAC: Status Signals (Combinational)
 
 Queue status feedback to BAC for flow control (full/ready) and BPU checkpoint queries (anchor index).
@@ -245,8 +249,9 @@ SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head rea
 | State Variable | Type | Description |
 |----------------|------|-------------|
 | `ftqStatus[tid]` | 1-bit enum | FTQ status: `Invalid=0`, `Valid=1`. (`Full` and `Locked` states from gem5 are dead code — omitted; use counter comparison for full, squash for mismatch recovery) |
-| `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `resetState()` (cleared) |
+| `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `reset_state()` (cleared) |
 | `ftq_head_valid[tid]` | 1 bit | Whether `ftq_head_reg` contains valid data. Deasserted during 1-cycle SRAM read bubble after `popHead()`, and when FTQ is Invalid or empty |
+| `_pending_reset_state[tid]` | 1 bit | Pending reset_state request, processed in @update_ff |
 
 ### 3.4 FTQ Status State Machine (Summary)
 
@@ -267,7 +272,7 @@ Full transition table and actions: see [Section 5](#5-control-fsm--states-transi
     └──────────────┘
 ```
 
-- `ftq_squash` / `resetState` transitions from **any** state to `Valid` (empty).
+- `ftq_squash` / `reset_state` transitions from **any** state to `Valid` (empty).
 - No `Locked` state — mismatch recovery uses squash directly.
 
 ---
@@ -466,15 +471,15 @@ get_oldest_bpu_anchor(tid) -> bb_idx:
 
 All combinational (0-cycle latency).
 
-### 4.10 Reset
+### 4.10 Reset State
 
-**Description:** Full reset of FTQ state for a thread. Called during initialization and thread removal.
+**Description:** Full reset of FTQ state for a thread. Called during initialization and thread removal. `reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid, sets VALID status, invalidates head. Processed in @update_ff via `_pending_reset_state[tid]`.
 
 **Trigger:** BAC's `clearStates()` / `resetStage()`.
 
 **Pseudo code:**
 ```
-resetState(tid):
+reset_state(tid):
     head[tid] = INVALID
     tail[tid] = INVALID
     count[tid] = 0
@@ -506,7 +511,7 @@ The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 2 states with well-
 | T3 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
 | T4 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
 | T5 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
-| T6 | Valid | `resetState()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
+| T6 | Valid | `reset_state()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
 | T7 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
 | T8 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
 
@@ -551,7 +556,7 @@ Latency: 2 cycles (squashBpuHistories + squash). BAC resumes prediction on cycle
 **Any → Valid** (direct via squash or reset):
 ```
 Any ──[BAC: ftq_squash]──▶ Valid (empty)
-Any ──[resetState()]──▶ Valid (empty)
+Any ──[reset_state()]──▶ Valid (empty)
 ```
 Latency: 1 cycle.
 
@@ -583,7 +588,7 @@ BAC creates FetchTarget(start_pc, bb_idx)
 │  bpu_history_valid = 1                      │
 │                                             │
 │  ┌──────────────┐   ┌───────────────────┐   │
-│  │ clear_head_  │   │ popHead failure   │   │
+│  │ clear_head_   │   │ popHead failure   │   │
 │  │ history()    │   │ (Case 1 or 2)     │   │
 │  │ (normal      │   │ → Invalid         │   │
 │  │  match)      │   │ → bacResteer()    │   │

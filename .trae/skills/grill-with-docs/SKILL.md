@@ -11,6 +11,8 @@ Ask the questions one at a time, waiting for feedback on each question before co
 
 If a question can be answered by exploring the codebase, explore the codebase instead.
 
+If used in TRAE, use the interactive dialog feature to ask questions.
+
 </what-to-do>
 
 <supporting-info>
