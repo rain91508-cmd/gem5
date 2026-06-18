@@ -18,7 +18,7 @@ Notes on the checkpoint scheme:
     in lockstep.
 
 State invariants:
-  - s.entries: list[list[dict]], fixed size num_sets × assoc.
+  - s.entries: list[list[BTBEntry]], fixed size num_sets × assoc.
     Each entry has a "valid" flag; invalid entries have valid=False.
     Within a set, at most one valid entry has a given tag.
   - s.lru: list[list[int]], one per set, ordered MRU→LRU.
@@ -33,6 +33,8 @@ State invariants:
 
 import math
 
+from dataclasses import dataclass
+
 from pymtl3 import *
 
 from .interfaces.bpu_btb_ifc import (
@@ -42,19 +44,23 @@ from .interfaces.bpu_btb_ifc import (
 )
 
 
+@dataclass
+class BTBEntry:
+    """A BTB entry."""
+    valid: bool = False
+    tag: int = 0
+    target: int = 0
+    branch_type: int = 0
+    is_call: bool = False
+    is_return: bool = False
+    is_indirect: bool = False
+    is_uncond: bool = False
+    inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
+
+
 def _make_entry():
     """Factory for an empty BTB entry."""
-    return {
-        "valid": False,
-        "tag": 0,
-        "target": 0,
-        "branch_type": 0,
-        "is_call": False,
-        "is_return": False,
-        "is_indirect": False,
-        "is_uncond": False,
-        "inst_size": 1,  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
-    }
+    return BTBEntry()
 
 
 class BTBCL(Component):
@@ -177,17 +183,17 @@ class BTBCL(Component):
                     way = s.lru[set_idx][-1]
 
                 # Install the entry
-                s.entries[set_idx][way] = {
-                    "valid": True,
-                    "tag": tag,
-                    "target": req.btb_update_target,
-                    "branch_type": req.btb_update_type,
-                    "is_call": req.btb_update_is_call,
-                    "is_return": req.btb_update_is_return,
-                    "is_indirect": req.btb_update_is_indirect,
-                    "is_uncond": req.btb_update_is_uncond,
-                    "inst_size": req.btb_update_inst_size,
-                }
+                s.entries[set_idx][way] = BTBEntry(
+                    valid=True,
+                    tag=tag,
+                    target=req.btb_update_target,
+                    branch_type=req.btb_update_type,
+                    is_call=req.btb_update_is_call,
+                    is_return=req.btb_update_is_return,
+                    is_indirect=req.btb_update_is_indirect,
+                    is_uncond=req.btb_update_is_uncond,
+                    inst_size=req.btb_update_inst_size,
+                )
                 s._mru_update(set_idx, way)
 
             # Apply MRU update from _access AFTER processing update
@@ -221,7 +227,7 @@ class BTBCL(Component):
         # Iteration order: way 0..assoc-1. Order is irrelevant — at most one valid entry matches a given tag (enforced by invariant).
         for way in range(s.assoc):
             entry = s.entries[set_idx][way]
-            if entry["valid"] and entry["tag"] == tag:
+            if entry.valid and entry.tag == tag:
                 return way
         return -1
 
@@ -257,13 +263,13 @@ class BTBCL(Component):
             s._pending_mru_update = (set_idx, way)
             return BTBAccessResp(
                 btb_access_hit=True,
-                btb_access_target=entry["target"],
-                btb_access_type=entry["branch_type"],
-                btb_access_is_call=entry["is_call"],
-                btb_access_is_return=entry["is_return"],
-                btb_access_is_indirect=entry["is_indirect"],
-                btb_access_is_uncond=entry["is_uncond"],
-                btb_access_inst_size=entry["inst_size"],
+                btb_access_target=entry.target,
+                btb_access_type=entry.branch_type,
+                btb_access_is_call=entry.is_call,
+                btb_access_is_return=entry.is_return,
+                btb_access_is_indirect=entry.is_indirect,
+                btb_access_is_uncond=entry.is_uncond,
+                btb_access_inst_size=entry.inst_size,
             )
         return BTBAccessResp(btb_access_hit=False)
 

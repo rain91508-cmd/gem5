@@ -16,7 +16,17 @@ Checkpoint scheme (Frontend Block Spec):
 - bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+
+
+@dataclass
+class GshareChkptEntry:
+    """Checkpoint entry for gshare predictor (GHR snapshot)."""
+    valid: bool = False
+    tid: int = 0
+    ghr: int = 0
 
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
@@ -65,6 +75,7 @@ class GshareCL(Component):
         inst_shift=2,
         num_threads=1,
         hist_depth=64,
+        max_pending_updates=None,
     ):
         s.ghr_width = ghr_width
         s.num_counters = num_counters
@@ -76,6 +87,9 @@ class GshareCL(Component):
         s.num_threads = num_threads
         s.hist_depth = hist_depth
 
+        if max_pending_updates is None:
+            max_pending_updates = hist_depth + 4
+
         # --- Internal state ---
         s.counters = [0] * num_counters
         s.ghr = [0] * num_threads
@@ -86,13 +100,15 @@ class GshareCL(Component):
         s.chkpt = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
-            entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
-            max_allocs_per_cycle=hist_depth,
+            entry_factory=lambda: GshareChkptEntry(),
+            max_allocs_per_cycle=1,
             max_inserts_per_cycle=1,
         )
 
-        # --- Buffered operations for @update_ff ---
-        s._pending_updates = []
+        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        s._pu_type = [""] * max_pending_updates
+        s._pu_req = [None] * max_pending_updates
+        s._pu_count = 0
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -139,24 +155,20 @@ class GshareCL(Component):
                 # Reset checkpoint SRAM
                 s._do_reset_chkpt()
                 # Clear pending updates
-                s._pending_updates.clear()
+                s._pu_count = 0
             else:
-                # Commit pending StorageManager allocations before processing
-                # operations that read from checkpoint SRAM.
-                # This ensures that allocations from the combinational phase
-                # (e.g., lookup) are committed to SRAM before @update_ff
-                # operations (train, squash_to) try to read them.
-                s.chkpt._commit_pending_allocs()
-
+                # StorageManager's @update_ff auto-commits pending allocs.
                 # Process all pending operations in order
-                for op_type, req in s._pending_updates:
+                for i in range(s._pu_count):
+                    op_type = s._pu_type[i]
+                    req = s._pu_req[i]
                     if op_type == "update_hist":
                         s._do_update_hist(req)
                     elif op_type == "train":
                         s._do_train(req)
                     elif op_type == "squash_to":
                         s._do_squash_to(req)
-                s._pending_updates.clear()
+                s._pu_count = 0
 
         s.up_gshare = up_gshare
 
@@ -193,11 +205,7 @@ class GshareCL(Component):
         # Allocate checkpoint saving current GHR
         chkpt_idx = s.chkpt.alloc(
             tid,
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": s.ghr[tid],
-            },
+            GshareChkptEntry(valid=True, tid=tid, ghr=s.ghr[tid]),
         )
 
         return CPredLookupResp(
@@ -212,12 +220,24 @@ class GshareCL(Component):
     def _update_hist_req_method(s, req):
         """Buffer a speculative GHR update for @update_ff."""
         if req.cPred_update_hist_valid:
-            s._pending_updates.append(("update_hist", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"GshareCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "update_hist"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _train_req_method(s, req):
         """Buffer a training request for @update_ff."""
         if req.cPred_train_valid:
-            s._pending_updates.append(("train", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"GshareCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "train"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
@@ -225,7 +245,13 @@ class GshareCL(Component):
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         """
         if req.cPred_squash_to_valid:
-            s._pending_updates.append(("squash_to", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"GshareCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "squash_to"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -272,8 +298,8 @@ class GshareCL(Component):
             # Step 1: Restore GHR from checkpoint
             if bb_idx < s.chkpt.depth():
                 entry = s.chkpt.get_by_index(bb_idx)
-                if entry["valid"]:
-                    s.ghr[tid] = entry["ghr"]
+                if entry.valid:
+                    s.ghr[tid] = entry.ghr
                 # Step 2: squash_to — bulk release younger entries (keeps bb_idx, frees younger) per Frontend Block Spec Section 3.5.2
                 s.chkpt.squash_to(tid, bb_idx)
             # Step 3: Replay correct direction into GHR
@@ -288,8 +314,8 @@ class GshareCL(Component):
             chkpt_ghr = s.ghr[tid]
             if bb_idx < s.chkpt.depth():
                 entry = s.chkpt.get_by_index(bb_idx)
-                if entry["valid"]:
-                    chkpt_ghr = entry["ghr"]
+                if entry.valid:
+                    chkpt_ghr = entry.ghr
 
             # Step 2: Train counter with predict-time GHR
             s.ghr[tid] = chkpt_ghr
@@ -327,22 +353,18 @@ class GshareCL(Component):
         # Clone mode: read checkpoint, insert copy after it
         if req.cPred_squash_to_clone:
             entry = s.chkpt.get_by_index(bb_idx)
-            if not entry["valid"]:
+            if not entry.valid:
                 return
             s.chkpt.insert_after(
                 tid,
                 bb_idx,
-                {
-                    "valid": True,
-                    "tid": tid,
-                    "ghr": entry["ghr"],
-                },
+                GshareChkptEntry(valid=True, tid=tid, ghr=entry.ghr),
             )
             return
 
         # Normal squash_to: read checkpoint and restore GHR
         entry = s.chkpt.get_by_index(bb_idx)
-        if entry["valid"]:
-            s.ghr[tid] = entry["ghr"]
+        if entry.valid:
+            s.ghr[tid] = entry.ghr
         # Invalidate all entries from bb_idx to tail
         s.chkpt.squash_to(tid, bb_idx)

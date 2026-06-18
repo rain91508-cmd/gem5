@@ -14,7 +14,17 @@ Checkpoint scheme (Frontend Block Spec):
 - bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+
+
+@dataclass
+class BimodalChkptEntry:
+    """Checkpoint entry for bimodal predictor (GHR=0, bimodal has no GHR)."""
+    valid: bool = False
+    tid: int = 0
+    ghr: int = 0
 
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
@@ -81,7 +91,8 @@ class BimodalCL(Component):
     """
 
     def construct(
-        s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64
+        s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64,
+        max_pending_updates=None,
     ):
         if num_entries & (num_entries - 1) != 0:
             raise ValueError(
@@ -93,6 +104,9 @@ class BimodalCL(Component):
         s.num_threads = num_threads
         s.hist_depth = hist_depth
 
+        if max_pending_updates is None:
+            max_pending_updates = hist_depth + 4
+
         # --- Internal state ---
         s.counters = [0] * num_entries
 
@@ -100,12 +114,14 @@ class BimodalCL(Component):
         s.chkpt = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
-            entry_factory=lambda: {"valid": False, "tid": 0, "ghr": 0},
-            max_allocs_per_cycle=hist_depth,
+            entry_factory=lambda: BimodalChkptEntry(),
+            max_allocs_per_cycle=1,
         )
 
-        # --- Buffered operations for @update_ff ---
-        s._pending_updates = []
+        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        s._pu_type = [""] * max_pending_updates
+        s._pu_req = [None] * max_pending_updates
+        s._pu_count = 0
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -139,22 +155,19 @@ class BimodalCL(Component):
                 # Reset all state
                 s.counters = [0] * s.num_entries
                 s._do_reset_chkpt()
-                s._pending_updates.clear()
+                s._pu_count = 0
             else:
-                # Commit pending StorageManager allocations before processing
-                # operations that read from checkpoint SRAM.
-                # This ensures that allocations from the combinational phase
-                # (e.g., lookup) are committed to SRAM before @update_ff
-                # operations (train, squash_to) try to read them.
-                s.chkpt._commit_pending_allocs()
-
+                # StorageManager's @update_ff auto-commits pending allocs
+                # before this block runs (no explicit commit needed).
                 # Process all buffered operations
-                for op_type, req in s._pending_updates:
+                for i in range(s._pu_count):
+                    op_type = s._pu_type[i]
+                    req = s._pu_req[i]
                     if op_type == "train":
                         s._do_train(req)
                     elif op_type == "squash_to":
                         s._do_squash_to(req)
-                s._pending_updates.clear()
+                s._pu_count = 0
 
         s.up_bimodal = up_bimodal
 
@@ -191,11 +204,7 @@ class BimodalCL(Component):
         # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
         bb_idx = s.chkpt.alloc(
             tid,
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": 0,
-            },
+            BimodalChkptEntry(valid=True, tid=tid, ghr=0),
         )
 
         return CPredLookupResp(
@@ -215,7 +224,13 @@ class BimodalCL(Component):
     def _train_req_method(s, req):
         """Buffer a training request for @update_ff."""
         if req.cPred_train_valid:
-            s._pending_updates.append(("train", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"BimodalCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "train"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
@@ -224,7 +239,13 @@ class BimodalCL(Component):
         O(1) bulk squash — invalidates from bb_idx to tail.
         """
         if req.cPred_squash_to_valid:
-            s._pending_updates.append(("squash_to", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"BimodalCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "squash_to"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     # ------------------------------------------------------------------
     # @update_ff implementations

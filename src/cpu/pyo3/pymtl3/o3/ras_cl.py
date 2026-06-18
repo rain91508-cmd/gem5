@@ -17,7 +17,21 @@ Interface Contract
 - commit_req   : buffered (@update_ff); releases checkpoint (no restore)
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+
+
+@dataclass
+class RASChkptEntry:
+    """Checkpoint entry for RAS predictor."""
+    valid: bool = False
+    tid: int = 0
+    tos: int = 0
+    used: int = 0
+    pushed: bool = False
+    poped: bool = False
+    saved_tos_addr: int = 0
 
 from .interfaces.bpu_ras_ifc import (
     RASCommitReq,
@@ -32,15 +46,7 @@ from .storage_manager_cl import StorageManager
 
 def _ckpt_entry():
     """Factory for a default checkpoint entry."""
-    return {
-        "valid": False,
-        "tid": 0,
-        "tos": 0,
-        "used": 0,
-        "pushed": False,
-        "poped": False,
-        "saved_tos_addr": 0,
-    }
+    return RASChkptEntry()
 
 
 class RASCL(Component):
@@ -59,11 +65,17 @@ class RASCL(Component):
     """
 
     def construct(
-        s, depth, checkpoint_with_addr=True, num_threads=1, hist_depth=64
+        s, depth, checkpoint_with_addr=True, num_threads=1, hist_depth=64,
+        max_squash_per_cycle=1,
+        max_stack_writes_per_cycle=4,
+        max_commits_per_cycle=None,
     ):
         s.depth = depth
         s.checkpoint_with_addr = checkpoint_with_addr
         s.num_threads = num_threads
+
+        if max_commits_per_cycle is None:
+            max_commits_per_cycle = hist_depth + 4
 
         # Per-thread RAS state
         s.stack = [[0] * depth for _ in range(num_threads)]
@@ -82,15 +94,22 @@ class RASCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=hist_depth,
+            max_allocs_per_cycle=1,
         )
 
-        # Deferred request buffers for @update_ff processing
-        s._pending_squash_to = []
-        s._pending_commits = []
+        # Deferred request buffers for @update_ff processing (fixed-size arrays)
+        s._ps_type = [""] * max_squash_per_cycle
+        s._ps_req = [None] * max_squash_per_cycle
+        s._ps_count = 0
+        s._pc_type = [""] * max_commits_per_cycle
+        s._pc_req = [None] * max_commits_per_cycle
+        s._pc_count = 0
 
         # Buffered stack writes — processed in @update_ff
-        s._pending_stack_writes = []
+        s._pw_tid = [0] * max_stack_writes_per_cycle
+        s._pw_idx = [0] * max_stack_writes_per_cycle
+        s._pw_val = [0] * max_stack_writes_per_cycle
+        s._pw_count = 0
 
         # --- Interface ports ---
         s.push_req = CalleeIfcCL(
@@ -122,39 +141,33 @@ class RASCL(Component):
                     s.used[tid] = 0
                     for i in range(s.depth):
                         s.stack[tid][i] = 0
-                s._pending_stack_writes.clear()
+                s._pw_count = 0
                 s._do_reset_ckpt_sram()
-                s._pending_squash_to.clear()
-                s._pending_commits.clear()
+                s._ps_count = 0
+                s._pc_count = 0
             else:
-                # Commit pending StorageManager allocations before processing
-                # operations that read from checkpoint SRAM.
-                # This ensures that allocations from the combinational phase
-                # (e.g., push/pop) are committed to SRAM before @update_ff
-                # operations (squash_to, commit) try to read them.
-                s.ckpt_sram._commit_pending_allocs()
+                # StorageManager's @update_ff auto-commits pending allocs.
+                # 1. Process buffered stack writes
+                for i in range(s._pw_count):
+                    s.stack[s._pw_tid[i]][s._pw_idx[i]] = s._pw_val[i]
+                s._pw_count = 0
 
-                # 2. Process buffered stack writes
-                for tid, idx, val in s._pending_stack_writes:
-                    s.stack[tid][idx] = val
-                s._pending_stack_writes.clear()
-
-                # 3. Process pending squash_to BEFORE committing tos/used
+                # 2. Process pending squash_to BEFORE committing tos/used
                 #    so that _reg_ reflects the post-squash state
-                for req in s._pending_squash_to:
-                    s._do_squash_to(req)
-                s._pending_squash_to.clear()
+                for i in range(s._ps_count):
+                    s._do_squash_to(s._ps_req[i])
+                s._ps_count = 0
 
-                # 4. Commit next-state to registered state
+                # 3. Commit next-state to registered state
                 #    (after squash_to so _reg_ has the restored values)
                 for tid in range(s.num_threads):
                     s._reg_tos[tid] = s.tos[tid]
                     s._reg_used[tid] = s.used[tid]
 
-                # 5. Process pending commits (release checkpoints)
-                for req in s._pending_commits:
-                    s._do_commit_impl(req)
-                s._pending_commits.clear()
+                # 4. Process pending commits (release checkpoints)
+                for i in range(s._pc_count):
+                    s._do_commit_impl(s._pc_req[i])
+                s._pc_count = 0
 
         s.up_ras = up_ras
 
@@ -192,19 +205,22 @@ class RASCL(Component):
         cur_used = s.used[tid]
 
         # Save PRE-push state in checkpoint
-        ckpt_data = _ckpt_entry()
-        ckpt_data["valid"] = True
-        ckpt_data["tid"] = tid
-        ckpt_data["tos"] = cur_tos
-        ckpt_data["used"] = cur_used
-        ckpt_data["pushed"] = True
-        ckpt_data["poped"] = False
-        ckpt_data["saved_tos_addr"] = 0
+        ckpt_data = RASChkptEntry(
+            valid=True, tid=tid, tos=cur_tos, used=cur_used,
+            pushed=True, poped=False, saved_tos_addr=0,
+        )
 
         bb_idx = s.ckpt_sram.alloc(tid, ckpt_data)
 
         # Buffer the stack write (committed in @update_ff)
-        s._pending_stack_writes.append((tid, cur_tos, addr))
+        assert s._pw_count < len(s._pw_tid), (
+            f"RASCL: pending stack write buffer full "
+            f"(max={len(s._pw_tid)})"
+        )
+        s._pw_tid[s._pw_count] = tid
+        s._pw_idx[s._pw_count] = cur_tos
+        s._pw_val[s._pw_count] = addr
+        s._pw_count += 1
 
         # Update next-state wires
         s.tos[tid] = (cur_tos + 1) % s.depth
@@ -238,15 +254,10 @@ class RASCL(Component):
         saved_addr = s._read_stack(tid, pop_idx)
 
         # Save PRE-pop state in checkpoint
-        ckpt_data = _ckpt_entry()
-        ckpt_data["valid"] = True
-        ckpt_data["tid"] = tid
-        ckpt_data["tos"] = cur_tos
-        ckpt_data["used"] = cur_used
-        ckpt_data["pushed"] = False
-        ckpt_data["poped"] = True
-        ckpt_data["saved_tos_addr"] = (
-            saved_addr if s.checkpoint_with_addr else 0
+        ckpt_data = RASChkptEntry(
+            valid=True, tid=tid, tos=cur_tos, used=cur_used,
+            pushed=False, poped=True,
+            saved_tos_addr=saved_addr if s.checkpoint_with_addr else 0,
         )
 
         bb_idx = s.ckpt_sram.alloc(tid, ckpt_data)
@@ -273,12 +284,11 @@ class RASCL(Component):
         # Scan in reverse to find the most recent write to this (tid, index)
         # Bounded iteration: iterate up to depth (max possible pending writes
         # equals RAS depth since each push/pop generates at most one pending write)
-        max_pending = len(s._pending_stack_writes)
+        max_pending = s._pw_count
         bound = min(max_pending, s.depth)
         for i in range(bound - 1, -1, -1):
-            wt, wi, wv = s._pending_stack_writes[i]
-            if wt == tid and wi == index:
-                return wv
+            if s._pw_tid[i] == tid and s._pw_idx[i] == index:
+                return s._pw_val[i]
         return s.stack[tid][index]
 
     # Squash-to (deferred — buffers for @update_ff processing)
@@ -290,7 +300,13 @@ class RASCL(Component):
         O(1) bulk squash — restores RAS tos/used from checkpoint.
         """
         if req.ras_squash_to_valid:
-            s._pending_squash_to.append(req)
+            assert s._ps_count < len(s._ps_type), (
+                f"RASCL: pending squash buffer full "
+                f"(max={len(s._ps_type)})"
+            )
+            s._ps_type[s._ps_count] = "squash_to"
+            s._ps_req[s._ps_count] = req
+            s._ps_count += 1
 
     def _do_squash_to(s, req):
         """Bulk squash: restore RAS state from checkpoint, invalidate from bb_idx to tail.
@@ -302,9 +318,9 @@ class RASCL(Component):
         if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
             return
         entry = s.ckpt_sram.get_by_index(bb_idx)
-        if entry["valid"]:
-            s.tos[tid] = entry["tos"]
-            s.used[tid] = entry["used"]
+        if entry.valid:
+            s.tos[tid] = entry.tos
+            s.used[tid] = entry.used
         s.ckpt_sram.squash_to(tid, bb_idx)
 
     # Commit (deferred — buffers for @update_ff processing)
@@ -312,7 +328,13 @@ class RASCL(Component):
     def _commit_req_method(s, req):
         """Buffer a commit request for @update_ff."""
         if req.ras_commit_valid:
-            s._pending_commits.append(req)
+            assert s._pc_count < len(s._pc_type), (
+                f"RASCL: pending commit buffer full "
+                f"(max={len(s._pc_type)})"
+            )
+            s._pc_type[s._pc_count] = "commit"
+            s._pc_req[s._pc_count] = req
+            s._pc_count += 1
 
     def _do_commit_impl(s, req):
         """Process a commit request: release checkpoint.

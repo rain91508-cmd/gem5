@@ -152,7 +152,7 @@ class BPredUnitCL(Component):
     ----------------
     - _reg_* is only written by @update_ff (registered state)
     - _next_* is written by _predict (next-state wires)
-    - _pending_updates / _pending_squashes are consumed by @update_ff
+    - _pu_req / _ps_req (fixed-size arrays) are consumed by @update_ff
     - _squash_resp is a combinational response wire (not persistent state)
     - _placeholder_preallocated is set in _buffer_squash, consumed in _do_squash_placeholder
     """
@@ -248,13 +248,22 @@ class BPredUnitCL(Component):
             depth=max_hist_depth,
             num_threads=num_threads,
             entry_factory=_make_hist_entry,
-            max_allocs_per_cycle=max_hist_depth,
+            max_allocs_per_cycle=1,
             max_inserts_per_cycle=1,
         )
 
-        # --- Buffered operations for @update_ff ---
-        s._pending_updates = []
-        s._pending_squashes = []
+        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        # One slot per thread: at most one update per thread per cycle.
+        s._pu_req = [None] * num_threads
+        s._pu_count = 0
+        s._ps_req = [None] * 1
+        s._ps_count = 0
+
+        # --- Update FSM (multi-cycle commit walk) ---
+        # Processes one history entry per cycle per thread.
+        # Squashes cancel the active walk for the squashed thread.
+        s._update_fsm_active = [False] * num_threads
+        s._update_fsm_bb_idx = [0] * num_threads
 
         # --- Squash response (type=2 placeholder returns allocated bb_idx) ---
         s._squash_resp = BPUSquashResp()
@@ -285,7 +294,7 @@ class BPredUnitCL(Component):
             method=s._buffer_update, rdy=lambda: True, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=s._buffer_squash, rdy=lambda: len(s._pending_squashes) == 0, Type=None
+            method=s._buffer_squash, rdy=lambda: s._ps_count == 0, Type=None
         )
         s.squash_resp = CalleeIfcCL(
             method=lambda: s._squash_resp, rdy=lambda: True, Type=BPUSquashResp
@@ -312,8 +321,13 @@ class BPredUnitCL(Component):
                 s._do_reset_hist_buf()
 
                 # Clear all pending buffers
-                s._pending_updates.clear()
-                s._pending_squashes.clear()
+                s._pu_count = 0
+                s._ps_count = 0
+
+                # Clear FSM state
+                for tid in range(s.num_threads):
+                    s._update_fsm_active[tid] = False
+                    s._update_fsm_bb_idx[tid] = 0
 
                 # Reset performance counters
                 s.perf_branches = 0
@@ -337,8 +351,6 @@ class BPredUnitCL(Component):
                 # This ensures that allocations from the combinational phase
                 # (e.g., predict, insert_after) are committed to SRAM before
                 # @update_ff operations (squash, update) try to read them.
-                s.hist_buf._commit_pending_allocs()
-
                 # Commit next-state pipeline registers
                 s._reg_pipe_occupied = s._next_pipe_occupied
                 s._reg_pipe_resp = s._next_pipe_resp
@@ -368,14 +380,33 @@ class BPredUnitCL(Component):
                     s._next_pipe_stage1 = None
 
                 # Process squashes (they may remove entries that updates would commit)
-                for req in s._pending_squashes:
-                    s._do_squash(req)
-                s._pending_squashes.clear()
+                for i in range(s._ps_count):
+                    s._do_squash(s._ps_req[i])
+                    # Cancel active FSM walk for squashed thread
+                    tid = s._ps_req[i].bpu_squash_tid
+                    s._update_fsm_active[tid] = False
+                s._ps_count = 0
 
-                # Process updates
-                for req in s._pending_updates:
-                    s._do_update(req)
-                s._pending_updates.clear()
+                # Start new FSM walks from pending updates
+                for i in range(s._pu_count):
+                    req = s._pu_req[i]
+                    if req.bpu_update_valid:
+                        tid = req.bpu_update_tid
+                        if not s._update_fsm_active[tid]:
+                            # Start new walk
+                            s._update_fsm_active[tid] = True
+                            s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
+                        else:
+                            # Extend ongoing walk to new bb_idx boundary
+                            s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
+                s._pu_count = 0
+
+                # Step each active FSM walk by one entry
+                for tid in range(s.num_threads):
+                    if s._update_fsm_active[tid]:
+                        done = s._do_update_step(tid)
+                        if done:
+                            s._update_fsm_active[tid] = False
 
                 # Flush buffered performance counters to state
                 s.perf_branches += s._pending_perf_branches
@@ -670,7 +701,12 @@ class BPredUnitCL(Component):
 
     def _buffer_update(s, req):
         """Buffer an update request for @update_ff processing."""
-        s._pending_updates.append(req)
+        assert s._pu_count < len(s._pu_req), (
+            f"BPredUnitCL: pending update buffer full "
+            f"(max={len(s._pu_req)})"
+        )
+        s._pu_req[s._pu_count] = req
+        s._pu_count += 1
 
     def _buffer_squash(s, req):
         """Buffer a squash request for @update_ff processing.
@@ -683,7 +719,7 @@ class BPredUnitCL(Component):
             and the allocated bb_idx.  If full, sets _squash_resp with
             valid=False — BAC must retry next cycle.
 
-        Flow control: squash_req.rdy() returns False when _pending_squashes
+        Flow control: squash_req.rdy() returns False when _ps_count > 0
         is non-empty (one outstanding squash at a time).
         """
         if not req.bpu_squash_valid:
@@ -752,7 +788,12 @@ class BPredUnitCL(Component):
             )
 
         # Buffer for @update_ff processing (actual state mutation)
-        s._pending_squashes.append(req)
+        assert s._ps_count < len(s._ps_req), (
+            f"BPredUnitCL: pending squash buffer full "
+            f"(max={len(s._ps_req)})"
+        )
+        s._ps_req[s._ps_count] = req
+        s._ps_count += 1
 
     def _drain_complete(s, _req):
         # _req unused: drain_complete is stateless
@@ -792,128 +833,120 @@ class BPredUnitCL(Component):
     # @update_ff implementations
     # ------------------------------------------------------------------
 
-    def _do_update(s, req):
-        """BPredUnit Block Spec Section 2.4: Update (commit) flow.
+    def _do_update_step(s, tid):
+        """BPredUnit Block Spec Section 2.4: Update (commit) — one entry.
 
-        Walk history from head forward using StorageManager linked list,
-        commit entries up to and including the entry at the bb_idx boundary.
-        For each: cPred train, iPred commit, RAS commit, BTB update.
+        Processes one history entry at the head of the commit walk
+        for thread tid.  Returns True when the walk is complete
+        (head is empty or the bb_idx boundary is reached).
 
-        bb_idx (from BPUUpdateReq) is the commit walk boundary — a
-        checkpoint index in the StorageManager. The walk commits all
-        entries from head up to and including the entry whose index
-        matches the requested bb_idx.
+        The FSM is driven by the hist_buf linked list: each call
+        processes the head entry and releases it, naturally advancing
+        to the next entry.  Multiple threads can have active walks
+        simultaneously.
         """
-        if not req.bpu_update_valid:
-            return
+        bb_idx = s._update_fsm_bb_idx[tid]
 
-        tid = req.bpu_update_tid
-        bb_idx = req.bpu_update_bb_idx
+        # Check if walk is complete
+        if s.hist_buf.is_empty(tid):
+            return True
+        curr = s.hist_buf.head(tid)
+        if curr == StorageManager.INVALID:
+            return True
 
-        # Walk head→tail (oldest→newest) using linked list
-        # Commit entries up to and including the bb_idx boundary
-        for _ in range(s.max_hist_depth):
-            if s.hist_buf.is_empty(tid):
-                break
-            curr = s.hist_buf.head(tid)
-            if curr == StorageManager.INVALID:
-                break
-            entry = s.hist_buf.get_by_index(curr)
-            if not entry.valid:
-                break
+        entry = s.hist_buf.get_by_index(curr)
+        if not entry.valid:
+            return True
 
-            # Train conditional predictor
-            if entry.condBbIdx >= 0:
-                s.cpred.train_req(
-                    CPredTrainReq(
-                        cPred_train_valid=True,
-                        cPred_train_pc=entry.pc,
-                        cPred_train_tid=tid,
-                        cPred_train_taken=entry.actuallyTaken,
-                        cPred_train_bb_idx=entry.condBbIdx,
-                        cPred_train_squashed=False,
-                        cPred_train_target=0,  # target not stored in hist_buf
+        # Train conditional predictor
+        if entry.condBbIdx >= 0:
+            s.cpred.train_req(
+                CPredTrainReq(
+                    cPred_train_valid=True,
+                    cPred_train_pc=entry.pc,
+                    cPred_train_tid=tid,
+                    cPred_train_taken=entry.actuallyTaken,
+                    cPred_train_bb_idx=entry.condBbIdx,
+                    cPred_train_squashed=False,
+                    cPred_train_target=0,
+                )
+            )
+
+        # Commit indirect predictor
+        if s.ipred is not None and entry.indBbIdx >= 0:
+            s.ipred.commit_req(
+                IPredCommitReq(
+                    iPred_commit_valid=True,
+                    iPred_commit_tid=tid,
+                    iPred_commit_bb_idx=entry.indBbIdx,
+                )
+            )
+
+        # Commit RAS
+        if entry.rasBbIdx >= 0:
+            s.ras.commit_req(
+                RASCommitReq(
+                    ras_commit_valid=True,
+                    ras_commit_tid=tid,
+                    ras_commit_mispredict=entry.mispredict,
+                    ras_commit_br_type=entry.type,
+                    ras_commit_bb_idx=entry.rasBbIdx,
+                )
+            )
+
+        # BTB update (if actually taken and not updateBTBAtSquash)
+        if entry.actuallyTaken and not s.updateBTBAtSquash:
+            skip_btb_update = False
+            if not s.requiresBTBHit and entry.type == BranchType.Return:
+                skip_btb_update = True
+            if (
+                not s.requiresBTBHit
+                and s.ipred is not None
+                and entry.type
+                in (
+                    BranchType.IndirectCond,
+                    BranchType.IndirectUncond,
+                    BranchType.CallIndirect,
+                )
+            ):
+                skip_btb_update = True
+
+            if not skip_btb_update:
+                s.btb.update_req(
+                    BTBUpdateReq(
+                        btb_update_valid=True,
+                        btb_update_pc=entry.pc,
+                        btb_update_tid=tid,
+                        btb_update_target=0,
+                        btb_update_type=entry.type,
+                        btb_update_is_call=entry.call,
+                        btb_update_is_return=(
+                            entry.type == BranchType.Return
+                        ),
+                        btb_update_is_indirect=(
+                            entry.type
+                            in (
+                                BranchType.IndirectCond,
+                                BranchType.IndirectUncond,
+                                BranchType.CallIndirect,
+                            )
+                        ),
+                        btb_update_is_uncond=entry.uncond,
+                        btb_update_inst_size=(
+                            4 if entry.inst_size else 2
+                        ),
                     )
                 )
 
-            # Commit indirect predictor
-            if s.ipred is not None and entry.indBbIdx >= 0:
-                s.ipred.commit_req(
-                    IPredCommitReq(
-                        iPred_commit_valid=True,
-                        iPred_commit_tid=tid,
-                        iPred_commit_bb_idx=entry.indBbIdx,
-                    )
-                )
+        # Increment mispredict counter on commit
+        if entry.mispredict:
+            s.perf_mispredicts += 1
 
-            # Commit RAS
-            if entry.rasBbIdx >= 0:
-                s.ras.commit_req(
-                    RASCommitReq(
-                        ras_commit_valid=True,
-                        ras_commit_tid=tid,
-                        ras_commit_mispredict=entry.mispredict,
-                        ras_commit_br_type=entry.type,
-                        ras_commit_bb_idx=entry.rasBbIdx,
-                    )
-                )
+        # Release history entry (advances head to next entry)
+        s.hist_buf.release_head(tid)
 
-            # BTB update (if actually taken and not updateBTBAtSquash)
-            # Spec Section 2.11: Skip BTB update for returns when
-            # !requiresBTBHit, and for indirects when ipred is available
-            if entry.actuallyTaken and not s.updateBTBAtSquash:
-                skip_btb_update = False
-                if not s.requiresBTBHit and entry.type == BranchType.Return:
-                    skip_btb_update = True
-                if (
-                    not s.requiresBTBHit
-                    and s.ipred is not None
-                    and entry.type
-                    in (
-                        BranchType.IndirectCond,
-                        BranchType.IndirectUncond,
-                        BranchType.CallIndirect,
-                    )
-                ):
-                    skip_btb_update = True
-
-                if not skip_btb_update:
-                    s.btb.update_req(
-                        BTBUpdateReq(
-                            btb_update_valid=True,
-                            btb_update_pc=entry.pc,
-                            btb_update_tid=tid,
-                            btb_update_target=0,  # target not stored in hist_buf
-                            btb_update_type=entry.type,
-                            btb_update_is_call=entry.call,
-                            btb_update_is_return=(
-                                entry.type == BranchType.Return
-                            ),
-                            btb_update_is_indirect=(
-                                entry.type
-                                in (
-                                    BranchType.IndirectCond,
-                                    BranchType.IndirectUncond,
-                                    BranchType.CallIndirect,
-                                )
-                            ),
-                            btb_update_is_uncond=entry.uncond,
-                            btb_update_inst_size=(
-                                4 if entry.inst_size else 2
-                            ),
-                        )
-                    )
-
-            # Spec Section 3.6: Increment mispredict counter on commit
-            if entry.mispredict:
-                s.perf_mispredicts += 1
-
-            # Release history entry
-            s.hist_buf.release_head(tid)
-
-            # Stop after committing the entry at bb_idx
-            if curr == bb_idx:
-                break
+        # Return True if we've reached the bb_idx boundary
+        return curr == bb_idx
 
     def _do_squash(s, req):
         """Frontend Block Spec Section 3.5.3: Squash flow (unified interface).

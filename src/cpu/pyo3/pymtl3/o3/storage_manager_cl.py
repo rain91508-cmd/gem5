@@ -23,7 +23,7 @@ Global free list:
     entry ownership.
   - is_full() = (free_head == INVALID), is_empty(tid) = (_head[tid] == INVALID).
 
-Design decision: see docs/adr/0001-storage-manager-global-free-list.md.
+Design decision: see docs/adr/0004-storage-manager-pending-buffer-all.md.
 
 Parameters
 ----------
@@ -45,6 +45,21 @@ max_allocs_per_cycle : int
 max_inserts_per_cycle : int
     Maximum number of insert_after calls per cycle (fixed buffer size).
     Default 1.  Only relevant when support_squash_at_idx=True.
+max_squashes_per_cycle : int
+    Maximum number of squash_to calls per cycle (fixed buffer size).
+    Default 1.  Only relevant when support_squash_at_idx=True.
+max_releases_per_cycle : int
+    Maximum number of release_head calls per cycle (fixed buffer size).
+    Default 1.
+max_pops_per_cycle : int
+    Maximum number of pop_front calls per cycle (fixed buffer size).
+    Default 1.  Only relevant when support_squash_at_idx=False.
+max_clears_per_cycle : int
+    Maximum number of clear calls per cycle (fixed buffer size).
+    Default 1.  Only relevant when support_squash_at_idx=False.
+max_resets_per_cycle : int
+    Maximum number of reset calls per cycle (fixed buffer size).
+    Default 1.
 
 Interface Contract (CalleeIfcCL)
 --------------------------------
@@ -62,7 +77,7 @@ Read (combinational):
   - find_oldest_bpu_anchor(tid) -> int (FTQ mode)
   - count_entries(tid) -> int (debug/trace: O(N) walk)
 
-Write (buffered for @update_ff):
+Write (buffered for @update_ff — all operations go through pending buffers):
   - alloc(tid, data=None) -> int (index)
   - insert_after(tid, anchor_idx, data=None) -> int (BPU mode only)
   - release_head(tid) -> None
@@ -89,11 +104,16 @@ State Invariants
   - When support_squash_at_idx=False: _count[tid] == number of entries in tid's list
 
 CL state-update discipline:
-  - alloc() / insert_after() / push_back() reserve an index and buffer the
-    allocation data.  The @update_ff block auto-commits pending allocations
-    by writing to the SRAM.
-  - release_head(), squash_to(), reset(), pop_front(), clear() directly mutate
-    state.  They MUST be called from the host's @update_ff block.
+  - ALL CalleeIfcCL methods only buffer requests to pending variables.
+    They NEVER modify persistent state (free_head, data[], _head[], _tail[],
+    _next_ptr[], _count[]).
+  - The @update_ff block processes all pending operations in order:
+    cancel allocs for squashed threads -> commit remaining allocs ->
+    execute squashes -> execute release_heads -> execute pop_fronts ->
+    execute clears -> execute resets.
+  - Host components do NOT call _commit_pending_allocs() or any other
+    internal processing method. All operations are auto-committed by
+    StorageManager's own @update_ff.
   - write_entry() is a direct combinational write to data[idx].
 """
 
@@ -106,12 +126,9 @@ class StorageManagerCL(Component):
     Spec reference: Frontend Block Spec Section 2.2.1, 2.2.2
 
     CL state-update discipline:
-        alloc() / insert_after() / push_back() only reserve an index and
-        buffer the allocation data.  The @update_ff block auto-commits
-        pending allocations by writing to the SRAM.  Host components no
-        longer need to call commit_pending_allocs().
-        release_head(), squash_to(), reset(), pop_front(), clear() directly
-        mutate state and MUST be called from the host's @update_ff block.
+        ALL CalleeIfcCL methods only buffer requests to pending variables.
+        The @update_ff block processes all pending operations in order.
+        Host components do NOT call _commit_pending_allocs().
     """
 
     INVALID = -1  # Sentinel for empty linked list pointers
@@ -124,6 +141,11 @@ class StorageManagerCL(Component):
         support_squash_at_idx=True,
         max_allocs_per_cycle=1,
         max_inserts_per_cycle=1,
+        max_squashes_per_cycle=1,
+        max_releases_per_cycle=1,
+        max_pops_per_cycle=1,
+        max_clears_per_cycle=1,
+        max_resets_per_cycle=1,
     ):
         if depth & (depth - 1) != 0:
             raise ValueError(
@@ -133,6 +155,7 @@ class StorageManagerCL(Component):
             entry_factory = lambda: {}
         if not support_squash_at_idx:
             max_inserts_per_cycle = 0
+            max_squashes_per_cycle = 0
 
         s._depth = depth
         s._num_threads = num_threads
@@ -140,6 +163,11 @@ class StorageManagerCL(Component):
         s.support_squash_at_idx = support_squash_at_idx
         s._max_allocs = max_allocs_per_cycle
         s._max_inserts = max_inserts_per_cycle
+        s._max_squashes = max_squashes_per_cycle
+        s._max_releases = max_releases_per_cycle
+        s._max_pops = max_pops_per_cycle
+        s._max_clears = max_clears_per_cycle
+        s._max_resets = max_resets_per_cycle
 
         # --- Payload SRAM ---
         s.data = [entry_factory() for _ in range(depth)]
@@ -180,6 +208,29 @@ class StorageManagerCL(Component):
         s._reserved_idx = [s.INVALID] * _max_reserved
         s._reserved_count = 0
 
+        # --- Pending squash buffer (BPU mode) ---
+        s._ps_tid = [0] * max_squashes_per_cycle
+        s._ps_anchor = [s.INVALID] * max_squashes_per_cycle
+        s._ps_count = 0
+
+        # --- Pending release_head buffer ---
+        s._pr_tid = [0] * max_releases_per_cycle
+        s._pr_count = 0
+
+        # --- Pending pop_front buffer (FTQ mode) ---
+        s._pp_tid = [0] * max_pops_per_cycle
+        s._pp_result = [None] * max_pops_per_cycle
+        s._pp_count = 0
+
+        # --- Pending clear buffer (FTQ mode) ---
+        s._pc_tid = [0] * max_clears_per_cycle
+        s._pc_count = 0
+
+        # --- Pending reset buffer ---
+        # None = reset all, otherwise tid
+        s._prst_tid = [None] * max_resets_per_cycle
+        s._prst_count = 0
+
         # ------------------------------------------------------------------
         # Internal helpers
         # ------------------------------------------------------------------
@@ -217,14 +268,96 @@ class StorageManagerCL(Component):
 
         s._find_free = _find_free
 
-        def _commit_pending_allocs():
-            """Process all pending allocations and insertions — write to SRAM.
+        def _is_reachable(tid, idx):
+            """Check if idx is reachable from _head[tid].
 
-            Phase 1: Regular allocs (pop from free list, append at tail).
-            Phase 2: Insert-after allocs (pop from free list, splice into
-            linked list at anchor_idx).
+            Debug-only: used in assertion in squash_to().  O(depth) walk,
+            acceptable for debug assertion.
             """
-            # --- Phase 1: Regular allocs (append at tail) ---
+            if s._head[tid] == s.INVALID:
+                return False
+            curr = s._head[tid]
+            for _ in range(s._depth):
+                if curr == idx:
+                    return True
+                if curr == s.INVALID:
+                    break
+                curr = s._next_ptr[curr]
+            return False
+
+        s._is_reachable = _is_reachable
+
+        def _count_free_list_entries():
+            """Count entries in the free list (debug/trace only)."""
+            count = 0
+            curr = s.free_head
+            for _ in range(s._depth):
+                if curr == s.INVALID:
+                    break
+                count += 1
+                curr = s._next_ptr[curr]
+            return count
+
+        s._count_free_list_entries = _count_free_list_entries
+
+        # ------------------------------------------------------------------
+        # Internal: process pending operations (called from @update_ff)
+        # ------------------------------------------------------------------
+
+        def _process_pending():
+            """Process all pending operations in order.
+
+            Order: cancel allocs for squashed threads -> commit remaining
+            allocs -> execute squashes -> execute release_heads ->
+            execute pop_fronts -> execute clears -> execute resets.
+            """
+
+            # --- Step 0: Cancel allocs/inserts for squashed threads ---
+            for si in range(s._ps_count):
+                squashed_tid = s._ps_tid[si]
+                # Cancel pending allocs for this thread
+                new_pa_count = 0
+                for ai in range(s._pa_count):
+                    if s._pa_tid[ai] == squashed_tid:
+                        # Remove reservation for this alloc
+                        reserved_idx = s._pa_idx[ai]
+                        for ri in range(s._reserved_count):
+                            if s._reserved_idx[ri] == reserved_idx:
+                                s._reserved_idx[ri] = s.INVALID
+                                break
+                        # Clear the pending alloc slot
+                        s._pa_idx[ai] = s.INVALID
+                        s._pa_data[ai] = None
+                    else:
+                        if new_pa_count != ai:
+                            s._pa_tid[new_pa_count] = s._pa_tid[ai]
+                            s._pa_idx[new_pa_count] = s._pa_idx[ai]
+                            s._pa_data[new_pa_count] = s._pa_data[ai]
+                        new_pa_count += 1
+                s._pa_count = new_pa_count
+
+                # Cancel pending inserts for this thread
+                new_pi_count = 0
+                for ii in range(s._pi_count):
+                    if s._pi_tid[ii] == squashed_tid:
+                        reserved_idx = s._pi_idx[ii]
+                        for ri in range(s._reserved_count):
+                            if s._reserved_idx[ri] == reserved_idx:
+                                s._reserved_idx[ri] = s.INVALID
+                                break
+                        s._pi_anchor[ii] = s.INVALID
+                        s._pi_idx[ii] = s.INVALID
+                        s._pi_data[ii] = None
+                    else:
+                        if new_pi_count != ii:
+                            s._pi_tid[new_pi_count] = s._pi_tid[ii]
+                            s._pi_anchor[new_pi_count] = s._pi_anchor[ii]
+                            s._pi_idx[new_pi_count] = s._pi_idx[ii]
+                            s._pi_data[new_pi_count] = s._pi_data[ii]
+                        new_pi_count += 1
+                s._pi_count = new_pi_count
+
+            # --- Step 1: Commit pending allocs (append at tail) ---
             for i in range(s._pa_count):
                 tid = s._pa_tid[i]
                 idx = s._pa_idx[i]
@@ -258,7 +391,7 @@ class StorageManagerCL(Component):
                 s._pa_data[i] = None
             s._pa_count = 0
 
-            # --- Phase 2: Insert-after allocs (splice at anchor_idx) ---
+            # --- Step 2: Commit pending inserts (splice at anchor_idx) ---
             for i in range(s._pi_count):
                 tid = s._pi_tid[i]
                 anchor_idx = s._pi_anchor[i]
@@ -300,49 +433,142 @@ class StorageManagerCL(Component):
                 if not s.support_squash_at_idx:
                     s._count[tid] += 1
 
-            # Clear pending inserts and reserved set
+            # Clear pending inserts
             for i in range(s._pi_count):
                 s._pi_anchor[i] = s.INVALID
                 s._pi_idx[i] = s.INVALID
                 s._pi_data[i] = None
             s._pi_count = 0
+
+            # Clear reserved set (all pending ops have been processed)
             for i in range(s._reserved_count):
                 s._reserved_idx[i] = s.INVALID
             s._reserved_count = 0
 
-        s._commit_pending_allocs = _commit_pending_allocs
+            # --- Step 3: Execute pending squashes ---
+            for i in range(s._ps_count):
+                tid = s._ps_tid[i]
+                anchor_idx = s._ps_anchor[i]
 
-        def _is_reachable(tid, idx):
-            """Check if idx is reachable from _head[tid].
+                if s._head[tid] == s.INVALID or anchor_idx == s.INVALID:
+                    continue
 
-            Debug-only: used in assertion in squash_to().  O(depth) walk,
-            acceptable for debug assertion.
-            """
-            if s._head[tid] == s.INVALID:
-                return False
-            curr = s._head[tid]
-            for _ in range(s._depth):
-                if curr == idx:
-                    return True
-                if curr == s.INVALID:
-                    break
-                curr = s._next_ptr[curr]
-            return False
+                # Debug assertion: anchor_idx must be reachable from _head[tid]
+                assert s._is_reachable(tid, anchor_idx), (
+                    f"squash_to: anchor_idx={anchor_idx} not reachable from "
+                    f"_head[{tid}]={s._head[tid]}"
+                )
 
-        s._is_reachable = _is_reachable
+                saved_next = s._next_ptr[anchor_idx]
+                if saved_next == s.INVALID:
+                    continue  # Nothing to free (anchor is already the tail)
 
-        def _count_free_list_entries():
-            """Count entries in the free list (debug/trace only)."""
-            count = 0
-            curr = s.free_head
-            for _ in range(s._depth):
-                if curr == s.INVALID:
-                    break
-                count += 1
-                curr = s._next_ptr[curr]
-            return count
+                old_tail = s._tail[tid]
 
-        s._count_free_list_entries = _count_free_list_entries
+                # O(1) tail update: anchor becomes new tail
+                s._tail[tid] = anchor_idx
+                s._next_ptr[anchor_idx] = s.INVALID
+
+                # O(1) free list append: link freed chain to free list head
+                s._next_ptr[old_tail] = s.free_head
+                s.free_head = saved_next
+
+            # Clear pending squashes
+            for i in range(s._ps_count):
+                s._ps_anchor[i] = s.INVALID
+            s._ps_count = 0
+
+            # --- Step 4: Execute pending release_heads ---
+            for i in range(s._pr_count):
+                tid = s._pr_tid[i]
+                if s._head[tid] == s.INVALID:
+                    continue
+                old = s._head[tid]
+                s._head[tid] = s._next_ptr[old]
+                # Push to free list head, O(1)
+                s._next_ptr[old] = s.free_head
+                s.free_head = old
+                s.data[old] = s.entry_factory()
+                if s._head[tid] == s.INVALID:
+                    s._tail[tid] = s.INVALID
+                # Update count (FTQ mode)
+                if not s.support_squash_at_idx:
+                    s._count[tid] -= 1
+
+            # Clear pending release_heads
+            s._pr_count = 0
+
+            # --- Step 5: Execute pending pop_fronts ---
+            for i in range(s._pp_count):
+                tid = s._pp_tid[i]
+                if s._head[tid] == s.INVALID:
+                    s._pp_result[i] = None
+                    continue
+                idx = s._head[tid]
+                entry = s.data[idx]
+                s._head[tid] = s._next_ptr[idx]
+                if s._head[tid] == s.INVALID:
+                    s._tail[tid] = s.INVALID
+                # Push to free list
+                s._next_ptr[idx] = s.free_head
+                s.free_head = idx
+                s.data[idx] = s.entry_factory()
+                if not s.support_squash_at_idx:
+                    s._count[tid] -= 1
+                s._pp_result[i] = entry
+
+            # Clear pending pop_fronts
+            for i in range(s._pp_count):
+                s._pp_tid[i] = 0
+                s._pp_result[i] = None
+            s._pp_count = 0
+
+            # --- Step 6: Execute pending clears ---
+            for i in range(s._pc_count):
+                tid = s._pc_tid[i]
+                idx = s._head[tid]
+                for _ in range(s._depth):
+                    if idx == s.INVALID:
+                        break
+                    next_idx = s._next_ptr[idx]
+                    s._next_ptr[idx] = s.free_head
+                    s.free_head = idx
+                    s.data[idx] = s.entry_factory()
+                    idx = next_idx
+                s._head[tid] = s.INVALID
+                s._tail[tid] = s.INVALID
+                if not s.support_squash_at_idx:
+                    s._count[tid] = 0
+
+            # Clear pending clears
+            s._pc_count = 0
+
+            # --- Step 7: Execute pending resets ---
+            for i in range(s._prst_count):
+                tid = s._prst_tid[i]
+                tids = range(s._num_threads) if tid is None else [tid]
+                for t in tids:
+                    # Walk from head and push each entry to free list head
+                    curr = s._head[t]
+                    for _ in range(s._depth):
+                        if curr == s.INVALID:
+                            break
+                        next_curr = s._next_ptr[curr]
+                        s._next_ptr[curr] = s.free_head
+                        s.free_head = curr
+                        s.data[curr] = s.entry_factory()
+                        curr = next_curr
+                    s._head[t] = s.INVALID
+                    s._tail[t] = s.INVALID
+                    if not s.support_squash_at_idx:
+                        s._count[t] = 0
+
+            # Clear pending resets
+            for i in range(s._prst_count):
+                s._prst_tid[i] = None
+            s._prst_count = 0
+
+        s._process_pending = _process_pending
 
         # ------------------------------------------------------------------
         # CalleeIfcCL interfaces — Read (combinational)
@@ -530,109 +756,71 @@ class StorageManagerCL(Component):
         )
 
         def release_head_method(tid):
-            """Release the oldest entry (commit side).
+            """Buffer a release_head request for thread tid.
 
             Spec reference: Section 2.2.2 release_head(tid)
-            Must be called from @update_ff.
+            Buffered for @update_ff processing.
             """
-            if s._head[tid] == s.INVALID:
-                return
-            old = s._head[tid]
-            s._head[tid] = s._next_ptr[old]
-            # Push to free list head, O(1)
-            s._next_ptr[old] = s.free_head
-            s.free_head = old
-            s.data[old] = s.entry_factory()
-            if s._head[tid] == s.INVALID:
-                s._tail[tid] = s.INVALID
-            # Update count (FTQ mode)
-            if not s.support_squash_at_idx:
-                s._count[tid] -= 1
+            assert s._pr_count < s._max_releases, (
+                f"StorageManager: release_head buffer full "
+                f"(max_releases_per_cycle={s._max_releases})"
+            )
+            s._pr_tid[s._pr_count] = tid
+            s._pr_count += 1
 
-        s.release_head = CalleeIfcCL(method=release_head_method)
+        def release_head_rdy():
+            return s._pr_count < s._max_releases
+
+        s.release_head = CalleeIfcCL(
+            method=release_head_method, rdy=release_head_rdy
+        )
 
         def squash_to_method(tid, anchor_idx):
-            """Bulk squash: discard all entries younger than anchor_idx.
+            """Buffer a squash_to request for thread tid.
 
             Spec reference: Frontend Block Spec Section 2.2.2 squash_to(tid, bb_idx)
-            O(1) for prediction restart: tail pointer update.
-            Freed chain is appended to free list head in O(1).
+            Buffered for @update_ff processing.
 
             Only available when support_squash_at_idx=True (BPU mode).
-
-            Caller MUST ensure anchor_idx is reachable from _head[tid].
-            Debug assertion validates this in simulation.
-
-            Must be called from @update_ff.
             """
             assert s.support_squash_at_idx, (
                 "squash_to is only available when support_squash_at_idx=True"
             )
-            if s._head[tid] == s.INVALID or anchor_idx == s.INVALID:
-                return
-
-            # Debug assertion: anchor_idx must be reachable from _head[tid]
-            assert s._is_reachable(tid, anchor_idx), (
-                f"squash_to: anchor_idx={anchor_idx} not reachable from "
-                f"_head[{tid}]={s._head[tid]}"
+            assert s._ps_count < s._max_squashes, (
+                f"StorageManager: squash buffer full "
+                f"(max_squashes_per_cycle={s._max_squashes})"
             )
+            s._ps_tid[s._ps_count] = tid
+            s._ps_anchor[s._ps_count] = anchor_idx
+            s._ps_count += 1
 
-            # Save the chain to free before breaking the link
-            saved_next = s._next_ptr[anchor_idx]
-            if saved_next == s.INVALID:
-                return  # Nothing to free (anchor is already the tail)
+        def squash_to_rdy():
+            return s.support_squash_at_idx and s._ps_count < s._max_squashes
 
-            old_tail = s._tail[tid]
-
-            # O(1) tail update: anchor becomes new tail
-            s._tail[tid] = anchor_idx
-            s._next_ptr[anchor_idx] = s.INVALID
-
-            # O(1) free list append: link freed chain to free list head
-            s._next_ptr[old_tail] = s.free_head
-            s.free_head = saved_next
-
-        s.squash_to = CalleeIfcCL(method=squash_to_method)
+        s.squash_to = CalleeIfcCL(
+            method=squash_to_method, rdy=squash_to_rdy
+        )
 
         def reset_method(tid=None):
-            """Full reset of entries.
+            """Buffer a reset request.
 
             If tid is None, reset all threads.
             Spec reference: Frontend Block Spec Section 2.2.2 reset(tid)
-            Must be called from @update_ff.
+            Buffered for @update_ff processing.
             """
-            tids = range(s._num_threads) if tid is None else [tid]
-            for t in tids:
-                # Walk from head and push each entry to free list head
-                curr = s._head[t]
-                for _ in range(s._depth):
-                    if curr == s.INVALID:
-                        break
-                    next_curr = s._next_ptr[curr]
-                    s._next_ptr[curr] = s.free_head
-                    s.free_head = curr
-                    s.data[curr] = s.entry_factory()
-                    curr = next_curr
-                s._head[t] = s.INVALID
-                s._tail[t] = s.INVALID
-                if not s.support_squash_at_idx:
-                    s._count[t] = 0
+            assert s._prst_count < s._max_resets, (
+                f"StorageManager: reset buffer full "
+                f"(max_resets_per_cycle={s._max_resets})"
+            )
+            s._prst_tid[s._prst_count] = tid
+            s._prst_count += 1
 
-            # Clear pending allocations, insertions, and reservations
-            for i in range(s._pa_count):
-                s._pa_idx[i] = s.INVALID
-                s._pa_data[i] = None
-            s._pa_count = 0
-            for i in range(s._pi_count):
-                s._pi_anchor[i] = s.INVALID
-                s._pi_idx[i] = s.INVALID
-                s._pi_data[i] = None
-            s._pi_count = 0
-            for i in range(s._reserved_count):
-                s._reserved_idx[i] = s.INVALID
-            s._reserved_count = 0
+        def reset_rdy():
+            return s._prst_count < s._max_resets
 
-        s.reset_storage = CalleeIfcCL(method=reset_method)
+        s.reset_storage = CalleeIfcCL(
+            method=reset_method, rdy=reset_rdy
+        )
 
         def write_entry_method(idx, data):
             """Write entry data at index (post-allocation field update).
@@ -677,27 +865,27 @@ class StorageManagerCL(Component):
         s.push_back = CalleeIfcCL(method=push_back_method, rdy=push_back_rdy)
 
         def pop_front_method(tid):
-            """Remove and return head entry for tid. Returns None if empty.
+            """Buffer a pop_front request for thread tid.
 
             FTQ mode: decrements count[tid].
-            Must be called from @update_ff.
+            Buffered for @update_ff processing.
+            Returns None (result available next cycle via _pp_result).
             """
-            if s._head[tid] == s.INVALID:
-                return None
-            idx = s._head[tid]
-            entry = s.data[idx]
-            s._head[tid] = s._next_ptr[idx]
-            if s._head[tid] == s.INVALID:
-                s._tail[tid] = s.INVALID
-            # Push to free list
-            s._next_ptr[idx] = s.free_head
-            s.free_head = idx
-            s.data[idx] = s.entry_factory()
-            if not s.support_squash_at_idx:
-                s._count[tid] -= 1
-            return entry
+            assert s._pp_count < s._max_pops, (
+                f"StorageManager: pop buffer full "
+                f"(max_pops_per_cycle={s._max_pops})"
+            )
+            s._pp_tid[s._pp_count] = tid
+            s._pp_count += 1
+            # Result will be available in _pp_result after @update_ff
+            return None
 
-        s.pop_front = CalleeIfcCL(method=pop_front_method)
+        def pop_front_rdy():
+            return s._pp_count < s._max_pops
+
+        s.pop_front = CalleeIfcCL(
+            method=pop_front_method, rdy=pop_front_rdy
+        )
 
         def peek_front_method(tid):
             """Return head entry for tid without removing. Returns None if empty."""
@@ -708,42 +896,24 @@ class StorageManagerCL(Component):
         s.peek_front = CalleeIfcCL(method=peek_front_method)
 
         def clear_method(tid):
-            """Free all entries for tid, reset head/tail/count.
+            """Buffer a clear request for thread tid.
 
-            Bounded by depth (compile-time constant) for RTL convertibility.
-            Must be called from @update_ff.
-            Also clears pending allocs for this tid (same-cycle insert).
+            FTQ mode: frees all entries for tid, resets head/tail/count.
+            Buffered for @update_ff processing.
             """
-            idx = s._head[tid]
-            for _ in range(s._depth):
-                if idx == s.INVALID:
-                    break
-                next_idx = s._next_ptr[idx]
-                s._next_ptr[idx] = s.free_head
-                s.free_head = idx
-                s.data[idx] = s.entry_factory()
-                idx = next_idx
-            s._head[tid] = s.INVALID
-            s._tail[tid] = s.INVALID
-            if not s.support_squash_at_idx:
-                s._count[tid] = 0
-            # Clear pending allocs for this tid (same-cycle insert)
-            # Compact: shift non-matching entries down
-            new_count = 0
-            for i in range(s._pa_count):
-                if s._pa_tid[i] != tid:
-                    if new_count != i:
-                        s._pa_tid[new_count] = s._pa_tid[i]
-                        s._pa_idx[new_count] = s._pa_idx[i]
-                        s._pa_data[new_count] = s._pa_data[i]
-                    new_count += 1
-            # Clear vacated slots
-            for i in range(new_count, s._pa_count):
-                s._pa_idx[i] = s.INVALID
-                s._pa_data[i] = None
-            s._pa_count = new_count
+            assert s._pc_count < s._max_clears, (
+                f"StorageManager: clear buffer full "
+                f"(max_clears_per_cycle={s._max_clears})"
+            )
+            s._pc_tid[s._pc_count] = tid
+            s._pc_count += 1
 
-        s.clear = CalleeIfcCL(method=clear_method)
+        def clear_rdy():
+            return s._pc_count < s._max_clears
+
+        s.clear = CalleeIfcCL(
+            method=clear_method, rdy=clear_rdy
+        )
 
         def find_oldest_bpu_anchor_method(tid):
             """Return head entry's bb_idx (O(1) lookup).
@@ -762,7 +932,7 @@ class StorageManagerCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff — auto-commit pending allocations
+        # @update_ff — process all pending operations
         # ------------------------------------------------------------------
 
         @update_ff
@@ -793,9 +963,21 @@ class StorageManagerCL(Component):
                 for i in range(s._max_allocs + s._max_inserts):
                     s._reserved_idx[i] = s.INVALID
                 s._reserved_count = 0
+                for i in range(s._max_squashes):
+                    s._ps_anchor[i] = s.INVALID
+                s._ps_count = 0
+                s._pr_count = 0
+                for i in range(s._max_pops):
+                    s._pp_tid[i] = 0
+                    s._pp_result[i] = None
+                s._pp_count = 0
+                s._pc_count = 0
+                for i in range(s._max_resets):
+                    s._prst_tid[i] = None
+                s._prst_count = 0
             else:
-                # Auto-commit pending allocations to SRAM
-                s._commit_pending_allocs()
+                # Process all pending operations in order
+                s._process_pending()
 
         s.up_storage_manager = up_storage_manager
 

@@ -130,6 +130,7 @@ Cycle N:
 **关键规则:**
 - CalleeIfcCL方法只写pending buffer,不碰持久状态
 - `@update_ff` 处理所有pending请求,更新持久状态
+- **所有跨周期持久状态必须在 `@update_ff` 中更新。** 任何 CalleeIfcCL 方法或 `@update_once` 块都不能直接修改持久状态(寄存器、SRAM、链表指针等)。持久状态的修改只能发生在 `@update_ff` 中。
 - 没有组件需要同周期读-after-write — 读的是上一周期已提交的状态
 - Pending buffer必须是固定大小的数组,有最大容量限制(协议约束,溢出是调用方bug)
 

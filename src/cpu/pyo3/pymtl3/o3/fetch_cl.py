@@ -679,6 +679,9 @@ class FetchCL(Component):
             if tid not in s._next_priority_list:
                 # RTL: use bitmask instead of list. Bounded by max_threads.
                 s._next_priority_list.append(tid)
+                assert len(s._next_priority_list) <= s._max_threads, (
+                    f"FetchCL: priority list overflow (max={s._max_threads})"
+                )
 
         s.wake_from_quiesce = wake_from_quiesce
 

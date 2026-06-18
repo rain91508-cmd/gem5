@@ -16,7 +16,26 @@ Checkpoint scheme (Frontend Block Spec):
 - bb_idx is used for BPU-internal tracking (squash, checkpoint access).
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+
+
+@dataclass
+class TAGETaggedEntry:
+    """Tagged table entry for TAGE predictor."""
+    tag: int = 0
+    counter: int = 0
+    useful: int = 0
+
+
+@dataclass
+class TAGEChkptEntry:
+    """Checkpoint entry for TAGE predictor."""
+    valid: bool = False
+    tid: int = 0
+    ghr: int = 0
+    path_hist: int = 0
 
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
@@ -71,8 +90,8 @@ class TAGECL(Component):
     State Invariants
     ----------------
     - base_table[i] ∈ [0, 3]  (2-bit saturating counters)
-    - tagged_tables[t][i]["counter"] ∈ [0, 3]
-    - tagged_tables[t][i]["useful"] ∈ [0, 2^useful_bits - 1]
+    - tagged_tables[t][i].counter ∈ [0, 3]
+    - tagged_tables[t][i].useful ∈ [0, 2^useful_bits - 1]
     - ghr[tid] ∈ [0, 2^max_hist - 1]
     - path_hist[tid] ∈ [0, 2^max_hist - 1]
     - _chkpt entries are managed per-thread via StorageManager
@@ -91,6 +110,7 @@ class TAGECL(Component):
         num_threads=1,
         hist_depth=64,
         speculative_hist_update=True,
+        max_pending_updates=None,
     ):
         s.num_tables = num_tables
         s.max_hist = max_hist
@@ -99,6 +119,9 @@ class TAGECL(Component):
         s.tag_bits = tag_bits
         s.useful_bits = useful_bits
         s.inst_shift = inst_shift
+
+        if max_pending_updates is None:
+            max_pending_updates = hist_depth + 4
         s.num_threads = num_threads
         s.hist_depth = hist_depth
         s.speculative_hist_update = speculative_hist_update
@@ -141,10 +164,7 @@ class TAGECL(Component):
         # Tagged tables: each entry has {tag, counter, useful}
         s.tagged_tables = []
         for _ in range(num_tables):
-            table = [
-                {"tag": 0, "counter": 0, "useful": 0}
-                for _ in range(tagged_size)
-            ]
+            table = [TAGETaggedEntry() for _ in range(tagged_size)]
             s.tagged_tables.append(table)
 
         # GHR and path history per thread
@@ -155,17 +175,14 @@ class TAGECL(Component):
         s.chkpt = StorageManager(
             depth=hist_depth,
             num_threads=num_threads,
-            entry_factory=lambda: {
-                "valid": False,
-                "tid": 0,
-                "ghr": 0,
-                "path_hist": 0,
-            },
-            max_allocs_per_cycle=hist_depth,
+            entry_factory=lambda: TAGEChkptEntry(),
+            max_allocs_per_cycle=1,
         )
 
-        # --- Buffered operations for @update_ff ---
-        s._pending_updates = []
+        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        s._pu_type = [""] * max_pending_updates
+        s._pu_req = [None] * max_pending_updates
+        s._pu_count = 0
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -209,11 +226,7 @@ class TAGECL(Component):
                 # Reset tagged tables to default entries
                 for t in range(s.num_tables):
                     for i in range(s.tagged_size):
-                        s.tagged_tables[t][i] = {
-                            "tag": 0,
-                            "counter": 0,
-                            "useful": 0,
-                        }
+                        s.tagged_tables[t][i] = TAGETaggedEntry()
 
                 # Reset GHR and path history
                 for tid in range(s.num_threads):
@@ -224,25 +237,21 @@ class TAGECL(Component):
                 s._do_reset_chkpt()
 
                 # Clear pending operations
-                s._pending_updates.clear()
+                s._pu_count = 0
                 return
 
             # Normal cycle: process all pending operations
-            # Commit pending StorageManager allocations before processing
-            # operations that read from checkpoint SRAM.
-            # This ensures that allocations from the combinational phase
-            # (e.g., lookup) are committed to SRAM before @update_ff
-            # operations (train, squash_to) try to read them.
-            s.chkpt._commit_pending_allocs()
-
-            for op_type, req in s._pending_updates:
+            # StorageManager's @update_ff auto-commits pending allocs.
+            for i in range(s._pu_count):
+                op_type = s._pu_type[i]
+                req = s._pu_req[i]
                 if op_type == "update_hist":
                     s._do_update_hist(req)
                 elif op_type == "train":
                     s._do_train(req)
                 elif op_type == "squash_to":
                     s._do_squash_to(req)
-            s._pending_updates.clear()
+            s._pu_count = 0
 
         s.up_tage = up_tage
 
@@ -313,7 +322,7 @@ class TAGECL(Component):
         for t in range(s.num_tables - 1, -1, -1):
             idx = s._compute_tagged_index(pc, tid, t)
             entry = s.tagged_tables[t][idx]
-            if entry["tag"] == s._compute_tag(pc):
+            if entry.tag == s._compute_tag(pc):
                 provider_table = t
                 provider_idx = idx
                 break
@@ -321,7 +330,7 @@ class TAGECL(Component):
         if provider_table >= 0:
             # Tagged hit: use the tagged table's counter
             taken = (
-                s.tagged_tables[provider_table][provider_idx]["counter"] >= 2
+                s.tagged_tables[provider_table][provider_idx].counter >= 2
             )
         else:
             # No tagged hit: use base table
@@ -331,12 +340,7 @@ class TAGECL(Component):
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s.chkpt.alloc(
             tid,
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": s.ghr[tid],
-                "path_hist": s.path_hist[tid],
-            },
+            TAGEChkptEntry(valid=True, tid=tid, ghr=s.ghr[tid], path_hist=s.path_hist[tid]),
         )
 
         return CPredLookupResp(
@@ -352,12 +356,24 @@ class TAGECL(Component):
         """Buffer a speculative GHR/path_hist update for @update_ff."""
         # Note: cPred_update_hist_bb_idx, target, uncond unused by TAGE update_hist
         if req.cPred_update_hist_valid:
-            s._pending_updates.append(("update_hist", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"TAGECL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "update_hist"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _train_req_method(s, req):
         """Buffer a training request for @update_ff."""
         if req.cPred_train_valid:
-            s._pending_updates.append(("train", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"TAGECL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "train"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
@@ -367,7 +383,13 @@ class TAGECL(Component):
         invalidates from bb_idx to tail.
         """
         if req.cPred_squash_to_valid:
-            s._pending_updates.append(("squash_to", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"TAGECL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "squash_to"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -422,9 +444,9 @@ class TAGECL(Component):
             # Step 1: Restore GHR and path_hist from checkpoint
             if bb_idx >= 0 and bb_idx < s.chkpt.depth():
                 entry = s.chkpt.get_by_index(bb_idx)
-                if entry["valid"]:
-                    s.ghr[tid] = entry["ghr"]
-                    s.path_hist[tid] = entry["path_hist"]
+                if entry.valid:
+                    s.ghr[tid] = entry.ghr
+                    s.path_hist[tid] = entry.path_hist
                 # Step 2: Release checkpoint (squash_to — Frontend Block Spec Section 3.5.2)
                 s.chkpt.squash_to(tid, bb_idx)
             # Step 3: If speculative_hist_update (BPredUnit Block Spec Section 2.12), replay correct direction
@@ -452,19 +474,19 @@ class TAGECL(Component):
             for t in range(s.num_tables):
                 idx = s._compute_tagged_index(pc, tid, t)
                 entry = s.tagged_tables[t][idx]
-                if entry["tag"] == s._compute_tag(pc):
+                if entry.tag == s._compute_tag(pc):
                     # Update counter
-                    ctr = entry["counter"]
+                    ctr = entry.counter
                     if taken:
-                        entry["counter"] = min(ctr + 1, 3)
+                        entry.counter = min(ctr + 1, 3)
                     else:
-                        entry["counter"] = max(ctr - 1, 0)
+                        entry.counter = max(ctr - 1, 0)
                     # Update useful bits (increment on correct, decrement on wrong)
                     max_useful = (1 << s.useful_bits) - 1
                     if (ctr >= 2) == taken:
-                        entry["useful"] = min(entry["useful"] + 1, max_useful)
+                        entry.useful = min(entry.useful + 1, max_useful)
                     else:
-                        entry["useful"] = max(entry["useful"] - 1, 0)
+                        entry.useful = max(entry.useful - 1, 0)
 
             # Release checkpoint from head
             s.chkpt.release_head(tid)
@@ -482,8 +504,8 @@ class TAGECL(Component):
             return
         # Read checkpoint and restore GHR and path_hist
         entry = s.chkpt.get_by_index(bb_idx)
-        if entry["valid"]:
-            s.ghr[tid] = entry["ghr"]
-            s.path_hist[tid] = entry["path_hist"]
+        if entry.valid:
+            s.ghr[tid] = entry.ghr
+            s.path_hist[tid] = entry.path_hist
         # Invalidate all entries from bb_idx to tail
         s.chkpt.squash_to(tid, bb_idx)

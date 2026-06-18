@@ -429,11 +429,7 @@ class FTQCL(Component):
             else:
                 # Commit pending allocs from previous cycle before processing
                 # (StorageManagerCL's @update_ff may or may not have run yet)
-                s.sm._commit_pending_allocs()
                 s._process_update_ff()
-                # Commit pending allocs from this cycle's push_back
-                # (StorageManagerCL's @update_ff may have already run)
-                s.sm._commit_pending_allocs()
 
         # ------------------------------------------------------------------
         # @update_once — dispatch pending head pushes to Fetch

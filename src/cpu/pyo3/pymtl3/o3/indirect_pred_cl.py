@@ -48,7 +48,26 @@ State Invariants
    which requires AND-mask indexing — hence the power-of-2 constraint.
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+
+
+@dataclass
+class IPredTargetEntry:
+    """Target cache entry for indirect predictor."""
+    valid: bool = False
+    tag: int = 0
+    target: int = 0
+
+
+@dataclass
+class IPredChkptEntry:
+    """Checkpoint entry for indirect predictor."""
+    valid: bool = False
+    tid: int = 0
+    ghr: int = 0
+    path_hist: int = 0
 
 from .interfaces.bpu_ipred_ifc import (
     IPredCommitReq,
@@ -63,12 +82,7 @@ from .storage_manager_cl import StorageManager
 
 def _ckpt_entry():
     """Factory for a default checkpoint entry."""
-    return {
-        "valid": False,
-        "tid": 0,
-        "ghr": 0,
-        "path_hist": 0,
-    }
+    return IPredChkptEntry()
 
 
 class SimpleIndirectPredictorCL(Component):
@@ -104,6 +118,7 @@ class SimpleIndirectPredictorCL(Component):
         inst_shift=2,
         num_threads=1,
         hist_depth=64,
+        max_pending_updates=None,
     ):
         s.num_entries = num_entries
         s.assoc = assoc
@@ -113,6 +128,9 @@ class SimpleIndirectPredictorCL(Component):
         s.inst_shift = inst_shift
         s.num_threads = num_threads
         s.hist_depth = hist_depth
+
+        if max_pending_updates is None:
+            max_pending_updates = hist_depth + 4
 
         # Derived parameters
         s.num_sets = num_entries // assoc
@@ -137,7 +155,7 @@ class SimpleIndirectPredictorCL(Component):
         for _ in range(s.num_sets):
             ways = []
             for _ in range(assoc):
-                ways.append({"valid": False, "tag": 0, "target": 0})
+                ways.append(IPredTargetEntry())
             s.target_cache.append(ways)
 
         # LRU counters per set
@@ -152,11 +170,13 @@ class SimpleIndirectPredictorCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=hist_depth,
+            max_allocs_per_cycle=1,
         )
 
-        # Buffered operations for @update_ff
-        s._pending_updates = []
+        # Buffered operations for @update_ff (fixed-size arrays)
+        s._pu_type = [""] * max_pending_updates
+        s._pu_req = [None] * max_pending_updates
+        s._pu_count = 0
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -211,17 +231,13 @@ class SimpleIndirectPredictorCL(Component):
                 # Reset checkpoint SRAM
                 s._do_reset_ckpt_sram()
                 # Clear pending updates
-                s._pending_updates.clear()
+                s._pu_count = 0
             else:
-                # Commit pending StorageManager allocations before processing
-                # operations that read from checkpoint SRAM.
-                # This ensures that allocations from the combinational phase
-                # (e.g., lookup) are committed to SRAM before @update_ff
-                # operations (correct, squash_to, commit) try to read them.
-                s.ckpt_sram._commit_pending_allocs()
-
+                # StorageManager's @update_ff auto-commits pending allocs.
                 # Process all buffered operations
-                for op_type, req in s._pending_updates:
+                for i in range(s._pu_count):
+                    op_type = s._pu_type[i]
+                    req = s._pu_req[i]
                     if op_type == "spec_update":
                         s._do_spec_update(req)
                     elif op_type == "correct":
@@ -230,7 +246,7 @@ class SimpleIndirectPredictorCL(Component):
                         s._do_squash_to(req)
                     elif op_type == "commit":
                         s._do_commit(req)
-                s._pending_updates.clear()
+                s._pu_count = 0
 
         s.up_ipred = up_ipred
 
@@ -287,20 +303,15 @@ class SimpleIndirectPredictorCL(Component):
         hit = False
         target = 0
         for way in s.target_cache[set_idx]:
-            if way["valid"] and way["tag"] == tag:
+            if way.valid and way.tag == tag:
                 hit = True
-                target = way["target"]
+                target = way.target
                 break
 
         # Allocate checkpoint saving current GHR and path_hist
         chkpt_idx = s.ckpt_sram.alloc(
             tid,
-            {
-                "valid": True,
-                "tid": tid,
-                "ghr": s.ghr[tid],
-                "path_hist": s.path_hist[tid],
-            },
+            IPredChkptEntry(valid=True, tid=tid, ghr=s.ghr[tid], path_hist=s.path_hist[tid]),
         )
 
         return IPredLookupResp(
@@ -316,12 +327,24 @@ class SimpleIndirectPredictorCL(Component):
     def _spec_update_req_method(s, req):
         """Buffer a speculative update request for @update_ff."""
         if req.iPred_spec_update_valid:
-            s._pending_updates.append(("spec_update", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"IndirectPredCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "spec_update"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _correct_req_method(s, req):
         """Buffer a correct request for @update_ff."""
         if req.iPred_correct_valid:
-            s._pending_updates.append(("correct", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"IndirectPredCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "correct"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
@@ -330,12 +353,24 @@ class SimpleIndirectPredictorCL(Component):
         O(1) bulk squash — restores GHR+path_hist from checkpoint.
         """
         if req.iPred_squash_to_valid:
-            s._pending_updates.append(("squash_to", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"IndirectPredCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "squash_to"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     def _commit_req_method(s, req):
         """Buffer a commit request for @update_ff."""
         if req.iPred_commit_valid:
-            s._pending_updates.append(("commit", req))
+            assert s._pu_count < len(s._pu_type), (
+                f"IndirectPredCL: pending update buffer full "
+                f"(max={len(s._pu_type)})"
+            )
+            s._pu_type[s._pu_count] = "commit"
+            s._pu_req[s._pu_count] = req
+            s._pu_count += 1
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -378,8 +413,8 @@ class SimpleIndirectPredictorCL(Component):
 
         # Step 1: Read checkpoint
         ckpt = s.ckpt_sram.get_by_index(hist_idx)
-        ckpt_ghr = ckpt["ghr"]
-        ckpt_path_hist = ckpt["path_hist"]
+        ckpt_ghr = ckpt.ghr
+        ckpt_path_hist = ckpt.path_hist
 
         # Step 2: Release checkpoint (keep entry, free younger ones)
         s.ckpt_sram.squash_to(tid, hist_idx)
@@ -417,9 +452,9 @@ class SimpleIndirectPredictorCL(Component):
         if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
             return
         ckpt = s.ckpt_sram.get_by_index(bb_idx)
-        if ckpt["valid"]:
-            s.ghr[tid] = ckpt["ghr"]
-            s.path_hist[tid] = ckpt["path_hist"]
+        if ckpt.valid:
+            s.ghr[tid] = ckpt.ghr
+            s.path_hist[tid] = ckpt.path_hist
         s.ckpt_sram.squash_to(tid, bb_idx)
 
     def _do_commit(s, req):
@@ -442,8 +477,8 @@ class SimpleIndirectPredictorCL(Component):
         # Check for a matching valid entry
         # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i, way in enumerate(ways):
-            if way["valid"] and way["tag"] == tag:
-                way["target"] = target
+            if way.valid and way.tag == tag:
+                way.target = target
                 # Update LRU: mark this way as most recently used
                 s._touch_lru(set_idx, i)
                 return
@@ -451,18 +486,18 @@ class SimpleIndirectPredictorCL(Component):
         # Find an invalid way
         # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i, way in enumerate(ways):
-            if not way["valid"]:
-                way["valid"] = True
-                way["tag"] = tag
-                way["target"] = target
+            if not way.valid:
+                way.valid = True
+                way.tag = tag
+                way.target = target
                 s._touch_lru(set_idx, i)
                 return
 
         # Evict LRU way
         lru_way = s._find_lru(set_idx)
-        ways[lru_way]["valid"] = True
-        ways[lru_way]["tag"] = tag
-        ways[lru_way]["target"] = target
+        ways[lru_way].valid = True
+        ways[lru_way].tag = tag
+        ways[lru_way].target = target
         s._touch_lru(set_idx, lru_way)
 
     def _touch_lru(s, set_idx, way_idx):
