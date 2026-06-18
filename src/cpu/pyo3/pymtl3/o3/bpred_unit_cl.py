@@ -248,7 +248,7 @@ class BPredUnitCL(Component):
             depth=max_hist_depth,
             num_threads=num_threads,
             entry_factory=_make_hist_entry,
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=max_hist_depth,
             max_inserts_per_cycle=1,
         )
 
@@ -301,6 +301,15 @@ class BPredUnitCL(Component):
         )
         s.drain_complete_req = CalleeIfcCL(
             method=s._drain_complete, rdy=lambda: True, Type=bool
+        )
+
+        # BTB access delegation (for BAC's fetch-target scanning)
+        # BAC calls this instead of reaching through to s.btb directly.
+        def _btb_access_method(req):
+            return s.btb.access_req(req)
+
+        s.btb_access_req = CalleeIfcCL(
+            method=_btb_access_method, rdy=lambda: True, Type=BTBAccessResp
         )
 
         # ------------------------------------------------------------------

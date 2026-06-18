@@ -177,7 +177,7 @@ class TestResetClearStates:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         pt.clear_states()
         assert pt.get_fetch_queue_size() == 1
 
@@ -282,7 +282,7 @@ class TestDoSquash:
         pt._status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 2
         pt.do_squash(0x2000)
         assert pt.get_fetch_queue_size() == 0
@@ -347,7 +347,7 @@ class TestBuildInstAndDrain:
         """PT-64: build_inst() pushes to fetchQueue (Section 2.5 step 6)."""
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 1
 
     def test_pt65_build_inst_with_fault(self):
@@ -368,7 +368,7 @@ class TestBuildInstAndDrain:
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         pt.build_inst(pc=0x1008, next_pc=0x100C)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(2)
         assert len(result) == 2
         assert pt.get_fetch_queue_size() == 1
@@ -378,7 +378,7 @@ class TestBuildInstAndDrain:
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(10)
         assert len(result) == 2
         assert pt.get_fetch_queue_size() == 0
@@ -388,7 +388,7 @@ class TestBuildInstAndDrain:
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         result = pt.drain_fetch_queue(2)
         assert result[0].fd_inst_pc == 0x1000
         assert result[1].fd_inst_pc == 0x1004
@@ -411,7 +411,7 @@ class TestIsDrained:
         """PT-71: Not drained when fetchQueue has entries."""
         pt = make_per_thread_fetch()
         pt.build_inst(pc=0x1000, next_pc=0x1004)
-        pt.latch_state()
+        pt.sim_tick()
         assert pt.is_drained() is False
 
     def test_pt72_not_drained_with_fault_pending(self):
@@ -599,7 +599,7 @@ class TestLatchState:
         pt = make_per_thread_fetch()
         pt._status = FetchStatus.Idle
         pt._next_status = FetchStatus.Running
-        pt.latch_state()
+        pt.sim_tick()
         assert pt.get_status() == FetchStatus.Running
 
     def test_pt121_latch_pc(self):
@@ -607,7 +607,7 @@ class TestLatchState:
         pt = make_per_thread_fetch()
         pt._pc = 0
         pt._next_pc = 0x2000
-        pt.latch_state()
+        pt.sim_tick()
         assert pt.get_pc() == 0x2000
 
     def test_pt122_latch_fetch_offset(self):
@@ -615,7 +615,7 @@ class TestLatchState:
         pt = make_per_thread_fetch()
         pt._fetch_offset = 0
         pt._next_fetch_offset = 8
-        pt.latch_state()
+        pt.sim_tick()
         assert pt.get_fetch_offset() == 8
 
     def test_pt123_latch_buffer_valid(self):
@@ -624,7 +624,7 @@ class TestLatchState:
         active = pt._fetch_buf_active
         pt._fetch_buf_valid[active] = False
         pt._next_fetch_buf_valid[active] = True
-        pt.latch_state()
+        pt.sim_tick()
         assert pt.get_fetch_buffer_valid() is True
 
     # REMOVED: PT-124 latch_cache_blocked — _next_cache_blocked removed

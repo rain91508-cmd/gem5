@@ -105,15 +105,15 @@ def make_ftq_insert_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle (processes pending operations).
 
-    Calls ftq.sm._commit_pending_allocs() before and after
+    Calls ftq.sm._process_pending() before and after
     _process_update_ff() to commit deferred allocations from
     push_back/alloc (which update _head/_tail/_next_ptr).
     First commit handles pending allocs from previous cycle;
     second commit handles allocs from push_back in this cycle.
     """
-    ftq.sm._commit_pending_allocs()
+    ftq.sm._process_pending()
     ftq._process_update_ff()
-    ftq.sm._commit_pending_allocs()
+    ftq.sm._process_pending()
 
 
 def make_resteer_req(**kwargs):

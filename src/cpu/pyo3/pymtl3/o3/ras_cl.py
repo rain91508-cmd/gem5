@@ -74,6 +74,11 @@ class RASCL(Component):
         s.checkpoint_with_addr = checkpoint_with_addr
         s.num_threads = num_threads
 
+        if depth & (depth - 1) != 0:
+            raise ValueError(
+                f"RAS depth must be a power of 2, got {depth}"
+            )
+
         if max_commits_per_cycle is None:
             max_commits_per_cycle = hist_depth + 4
 
@@ -94,7 +99,7 @@ class RASCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=hist_depth,
         )
 
         # Deferred request buffers for @update_ff processing (fixed-size arrays)

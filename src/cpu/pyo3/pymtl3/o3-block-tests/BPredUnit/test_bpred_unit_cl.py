@@ -105,33 +105,30 @@ def install_btb_entry(
     # Find an invalid way or use LRU
     for way in range(bpu.btb.assoc):
         entry = bpu.btb.entries[set_idx][way]
-        if not entry["valid"]:
-            entry.update(
-                valid=True,
-                tag=tag,
-                target=target,
-                branch_type=br_type,
-                is_call=is_call,
-                is_return=is_return,
-                is_indirect=is_indirect,
-                is_uncond=is_uncond,
-                inst_size=1,
-            )
+        if not entry.valid:
+            entry.valid = True
+            entry.tag = tag
+            entry.target = target
+            entry.branch_type = br_type
+            entry.is_call = is_call
+            entry.is_return = is_return
+            entry.is_indirect = is_indirect
+            entry.is_uncond = is_uncond
+            entry.inst_size = 1
             bpu.btb.lru[set_idx].append(way)
             return
     # Evict LRU
     lru_way = bpu.btb.lru[set_idx].pop(0)
-    bpu.btb.entries[set_idx][lru_way].update(
-        valid=True,
-        tag=tag,
-        target=target,
-        branch_type=br_type,
-        is_call=is_call,
-        is_return=is_return,
-        is_indirect=is_indirect,
-        is_uncond=is_uncond,
-        inst_size=4,
-    )
+    entry = bpu.btb.entries[set_idx][lru_way]
+    entry.valid = True
+    entry.tag = tag
+    entry.target = target
+    entry.branch_type = br_type
+    entry.is_call = is_call
+    entry.is_return = is_return
+    entry.is_indirect = is_indirect
+    entry.is_uncond = is_uncond
+    entry.inst_size = 4
     bpu.btb.lru[set_idx].append(lru_way)
 
 

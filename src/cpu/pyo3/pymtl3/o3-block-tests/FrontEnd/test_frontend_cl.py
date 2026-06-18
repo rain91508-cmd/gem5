@@ -951,7 +951,7 @@ class TestFrontendIntegration:
                 ftq_end_pc=(i + 1) * 0x100,
             ))
             fe.bac.ftq._process_update_ff()
-            fe.bac.ftq.sm._commit_pending_allocs()
+            fe.bac.ftq.sm._process_pending()
 
         assert fe.bac.ftq.is_full(0) is True
 

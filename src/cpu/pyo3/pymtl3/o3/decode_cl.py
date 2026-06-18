@@ -407,7 +407,7 @@ class DecodeCL(Component):
         s._caller_decode_bpu_correction_req = None
         s._caller_decode_bpu_correction_valid = False
 
-        # Decode→Fetch drain selection buffer (Spec Change 7: pull model)
+        # Decode → Fetch drain selection buffer (Spec Change 7: pull model)
         s._caller_decode_drain_sel_req = None
         s._caller_decode_drain_sel_valid = False
 

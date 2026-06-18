@@ -236,6 +236,11 @@ class PerThreadFetchCL(Component):
         s._num_insts = fetch_buffer_size // inst_size
         s._max_outstanding = max_outstanding
 
+        if fetch_queue_size & (fetch_queue_size - 1) != 0:
+            raise ValueError(
+                f"fetch_queue_size must be a power of 2, got {fetch_queue_size}"
+            )
+
         # pyisa decoder instance for pre-decode
         s._decoder = RiscvDecoder()
 
@@ -276,8 +281,11 @@ class PerThreadFetchCL(Component):
         s._fault_pending_data = 0
         s._resteering = False
         s._predicted_branch = False
+        # Interrupt/trap pending: next-state wires for CL discipline
+        s._next_interrupt_pending = False
+        s._next_trap_pending = False
+
         # Fixed-size fetch queue ring buffer (Section 2.7)
-        s._fetch_queue_entries = [None] * fetch_queue_size
         s._fetch_queue_valid = [False] * fetch_queue_size
         s._fetch_queue_head = 0
         s._fetch_queue_tail = 0
@@ -299,6 +307,12 @@ class PerThreadFetchCL(Component):
         s._next_fault_pending_data = 0
         s._next_resteering = False
         s._next_predicted_branch = False
+        # Fetch queue current-cycle state
+        s._fetch_queue_entries = [None] * fetch_queue_size
+        s._fetch_queue_valid = [False] * fetch_queue_size
+        s._fetch_queue_head = 0
+        s._fetch_queue_tail = 0
+        s._fetch_queue_count = 0
         # Fetch queue next-cycle state
         s._next_fetch_queue_entries = [None] * fetch_queue_size
         s._next_fetch_queue_valid = [False] * fetch_queue_size
@@ -335,6 +349,8 @@ class PerThreadFetchCL(Component):
                 s._delayed_commit = False
                 s._interrupt_pending = False
                 s._trap_pending = False
+                s._next_interrupt_pending = False
+                s._next_trap_pending = False
                 s._fault_pending_valid = False
                 s._fault_pending_data = 0
                 s._resteering = False
@@ -401,6 +417,8 @@ class PerThreadFetchCL(Component):
                 s._fault_pending_data = s._next_fault_pending_data
                 s._resteering = s._next_resteering
                 s._predicted_branch = s._next_predicted_branch
+                s._interrupt_pending = s._next_interrupt_pending
+                s._trap_pending = s._next_trap_pending
 
                 # Latch fetch queue ring buffer state
                 s._fetch_queue_entries = list(s._next_fetch_queue_entries)
@@ -500,7 +518,7 @@ class PerThreadFetchCL(Component):
             pt_new_fetch_buffer_valid=s._next_fetch_buf_valid[active],
             pt_new_fetch_buffer_pc=s._next_fetch_buf_pc[active],
             pt_new_delayed_commit=s._next_delayed_commit,
-            pt_new_interrupt_pending=s._interrupt_pending,
+            pt_new_interrupt_pending=s._interrupt_pending or s._next_interrupt_pending,
             pt_new_stalls_decode=tick_req.pt_stalls_decode,
             pt_new_stalls_drain=tick_req.pt_stalls_drain,
             pt_new_fault_pending_valid=s._next_fault_pending_valid,
@@ -549,7 +567,7 @@ class PerThreadFetchCL(Component):
             s._next_fetch_buf_active
         ]
         resp.pt_new_delayed_commit = s._next_delayed_commit
-        resp.pt_new_interrupt_pending = s._interrupt_pending
+        resp.pt_new_interrupt_pending = s._interrupt_pending or s._next_interrupt_pending
         resp.pt_new_fault_pending_valid = s._next_fault_pending_valid
         resp.pt_new_fault_pending_data = s._next_fault_pending_data
         resp.pt_new_resteering = s._next_resteering
@@ -613,9 +631,10 @@ class PerThreadFetchCL(Component):
 
         # Priority 3: trap pending -> set TrapPending, return
         # Spec reference: Section 2.11 Priority 3
-        if s._trap_pending:
+        if s._trap_pending or s._next_trap_pending:
             s._next_status = FetchStatus.TrapPending
             s._trap_pending = False
+            s._next_trap_pending = False
             return True
 
         # Priority 4: decode squash -> do_squash(), return
@@ -751,7 +770,7 @@ class PerThreadFetchCL(Component):
 
         # Check for pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
-        if s._interrupt_pending and not s._next_delayed_commit:
+        if (s._interrupt_pending or s._next_interrupt_pending) and not s._next_delayed_commit:
             s._next_status = FetchStatus.TrapPending
             return
 
@@ -921,7 +940,7 @@ class PerThreadFetchCL(Component):
         """
         # Guard: pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
-        if s._interrupt_pending and not s._next_delayed_commit:
+        if (s._interrupt_pending or s._next_interrupt_pending) and not s._next_delayed_commit:
             s._next_status = FetchStatus.TrapPending
             return
 
@@ -1081,7 +1100,7 @@ class PerThreadFetchCL(Component):
     # Writes to _next_fetch_queue_* (combinational within tick).
     # ==================================================================
 
-    def build_inst(s, pc, next_pc, static_inst=None, fault=None, ftq_is_branch=False, ftq_predicted_taken=False, machInst=None):
+    def build_inst(s, pc, next_pc, fault=None, ftq_is_branch=False, ftq_predicted_taken=False, machInst=None):
         """Create a DynInst and push it to the fetch queue.
 
         Spec reference: Section 2.5 DynInst Creation.
@@ -1091,7 +1110,6 @@ class PerThreadFetchCL(Component):
         Args:
             pc: Current instruction PC.
             next_pc: Predicted next PC.
-            static_inst: Static instruction (unused in RISC-V simplified path).
             fault: Fault code (0 if no fault).
             ftq_is_branch: FTQ head's is_branch flag (for BTB miss detection).
             ftq_predicted_taken: FTQ head's branch_taken flag.
@@ -1491,18 +1509,18 @@ class PerThreadFetchCL(Component):
     # ==================================================================
 
     def set_interrupt_pending(s, val):
-        """Set the interrupt pending flag.
+        """Set the interrupt pending flag (buffered to next-state wire).
 
         Spec reference: Section 2.11 Priority 3.
         """
-        s._interrupt_pending = val
+        s._next_interrupt_pending = val
 
     def set_trap_pending(s, val):
-        """Set the trap pending flag.
+        """Set the trap pending flag (buffered to next-state wire).
 
         Spec reference: Section 2.11 Priority 3.
         """
-        s._trap_pending = val
+        s._next_trap_pending = val
 
     def set_predicted_branch(s, val):
         """Set the predicted branch flag.
@@ -1523,19 +1541,6 @@ class PerThreadFetchCL(Component):
         s._next_status = status
 
     # ==================================================================
-    # latch_state() --- DEPRECATED, kept for backward compatibility
-    # State commits are now handled by @update_ff up_per_thread_fetch.
-    # ==================================================================
-
-    def latch_state(s):
-        """Latch combinational state into registers.
-
-        DEPRECATED: State commits are now handled by @update_ff
-        up_per_thread_fetch.  This method is kept for backward
-        compatibility but is a no-op.
-        """
-        pass
-
     # ==================================================================
     # drain_fetch_queue() --- Section 2.7
     # ==================================================================
@@ -1628,6 +1633,8 @@ class PerThreadFetchCL(Component):
         # Also reset non-double-buffered state
         s._interrupt_pending = False
         s._trap_pending = False
+        s._next_interrupt_pending = False
+        s._next_trap_pending = False
 
     # ==================================================================
     # clear_states() --- Section 5.4

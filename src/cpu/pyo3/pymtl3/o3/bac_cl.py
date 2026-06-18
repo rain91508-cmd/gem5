@@ -547,7 +547,7 @@ class BACCL(Component):
                         btb_access_pc=search_addr,
                         btb_access_tid=tid,
                     )
-                    btb_resp = s.bpu.btb.access_req(btb_req)
+                    btb_resp = s.bpu.btb_access_req(btb_req)
 
                     if btb_resp is not None and btb_resp.btb_access_hit:
                         # BTB hit -> branch found

@@ -406,14 +406,18 @@ class FTQCL(Component):
         s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method)
 
         # ------------------------------------------------------------------
-        # @update_ff — sequential state updates
+        # @update — process pending state updates + dispatch to Fetch
         # ------------------------------------------------------------------
+        # CL discipline: @update (edge-triggered, blocking) is used instead of
+        # @update_ff because _process_update_ff() calls SM CalleeIfcCL methods
+        # (clear, pop_front, push_back). CalleeIfcCL calls are not legal in
+        # @update_ff. @update also ensures the block runs on every clock edge.
+        # The SM's own @update_ff commits pending allocs after this block.
 
-        @update_ff
-        def up_ftq():
+        @update
+        def up_ftq_process():
             if s.reset:
-                # Reset all FTQ state — every variable gets an explicit reset value.
-                # StorageManagerCL handles its own reset via its @update_ff block.
+                # Reset FTQ state — SM handles its own reset.
                 for tid in range(s._max_threads):
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_reg[tid] = None
@@ -422,32 +426,22 @@ class FTQCL(Component):
                     s._pending_squash[tid] = False
                     s._pending_reset_state[tid] = False
                     s._pending_clear_head_history[tid] = False
+                    s._pending_push_to_fetch[tid] = False
                 s._pending_insert = None
                 s._pending_pop_tid = None
-                for tid in range(s._max_threads):
-                    s._pending_push_to_fetch[tid] = False
             else:
-                # Commit pending allocs from previous cycle before processing
-                # (StorageManagerCL's @update_ff may or may not have run yet)
                 s._process_update_ff()
-
-        # ------------------------------------------------------------------
-        # @update_once — dispatch pending head pushes to Fetch
-        # ------------------------------------------------------------------
-
-        @update_once
-        def up_ftq_dispatch():
-            """Dispatch pending head pushes to Fetch via CallerIfcCL.
-
-            _process_update_ff (in @update_ff) sets _pending_push_to_fetch[tid]
-            when the head changes. This @update_once block dispatches those
-            pushes via the ftq_to_fetch CallerIfcCL, which buffers into
-            FetchCL's _pending_ftq_head. FetchCL's @update_ff then commits.
-            """
-            for tid in range(s._max_threads):
-                if s._pending_push_to_fetch[tid]:
-                    s._pending_push_to_fetch[tid] = False
-                    _push_ftq_to_fetch(tid)
+                # Commit pending SM operations immediately (_process_pending is NOT
+                # a CalleeIfcCL method — it's a plain internal helper, so calling it
+                # from @update is CL-discipline compliant). SM's own @update_ff also
+                # runs but may execute before this @update block, so explicit commit
+                # ensures correct ordering regardless of PyMTL3 scheduler.
+                s.sm._process_pending()
+                # Dispatch pending head pushes to Fetch
+                for tid in range(s._max_threads):
+                    if s._pending_push_to_fetch[tid]:
+                        s._pending_push_to_fetch[tid] = False
+                        _push_ftq_to_fetch(tid)
 
         # ------------------------------------------------------------------
         # _process_update_ff — resolve pending state updates

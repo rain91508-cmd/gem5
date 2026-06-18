@@ -39,15 +39,15 @@ class TestStorageManagerBasic:
             sm.alloc(0)
 
     def test_release_head_fifo(self):
-        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry)
+        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry, max_releases_per_cycle=2)
         sm.alloc(0)
         sm.sim_tick()
         sm.alloc(0)
         sm.sim_tick()
         assert sm.head(0) != sm.INVALID
         sm.release_head(0)
-        assert sm.head(0) != sm.INVALID
         sm.release_head(0)
+        sm.sim_tick()
         assert sm.head(0) == sm.INVALID
 
     def test_is_full_and_empty(self):
@@ -59,6 +59,7 @@ class TestStorageManagerBasic:
         sm.sim_tick()
         assert sm.is_full()
         sm.release_head(0)
+        sm.sim_tick()
         assert not sm.is_full()
 
     def test_get_oldest_returns_head(self):
@@ -83,7 +84,7 @@ class TestStorageManagerSquash:
     """Bulk squash_to() operations per Section 2.2.2."""
 
     def test_squash_to_bulk(self):
-        sm = make_storage_manager(depth=8, num_threads=1, entry_factory=_make_entry)
+        sm = make_storage_manager(depth=8, num_threads=1, entry_factory=_make_entry, max_squashes_per_cycle=2)
         indices = []
         for i in range(5):
             idx = sm.alloc(0, data={"valid": True, "tid": 0, "ghr": i})
@@ -91,6 +92,7 @@ class TestStorageManagerSquash:
             indices.append(idx)
         # Squash to index 2 (keep entries 0, 1, 2; free 3, 4)
         sm.squash_to(0, anchor_idx=indices[2])
+        sm.sim_tick()
         # Oldest should still be index 0
         entry = sm.get_oldest(0)
         assert entry["ghr"] == 0
@@ -108,6 +110,7 @@ class TestStorageManagerSquash:
             sm.sim_tick()
             indices.append(idx)
         sm.squash_to(0, anchor_idx=indices[2])
+        sm.sim_tick()
         assert sm.tail(0) == indices[2]
 
     def test_squash_to_invalid_anchor_asserts(self):
@@ -116,8 +119,10 @@ class TestStorageManagerSquash:
         idx = sm.alloc(0)
         sm.sim_tick()
         # anchor_idx=99 is not reachable from head
+        # Assertion is deferred to @update_ff (buffered operation)
+        sm.squash_to(0, anchor_idx=99)
         with pytest.raises(AssertionError):
-            sm.squash_to(0, anchor_idx=99)
+            sm.sim_tick()
 
 
 class TestStorageManagerMultiThread:
@@ -152,6 +157,7 @@ class TestStorageManagerMultiThread:
         sm.alloc(1)
         sm.sim_tick()
         sm.reset_storage(0)
+        sm.sim_tick()
         assert sm.head(0) == sm.INVALID
         assert sm.head(1) != sm.INVALID
 
@@ -166,6 +172,7 @@ class TestStorageManagerReset:
         sm.alloc(1)
         sm.sim_tick()
         sm.reset_storage()  # Reset all threads
+        sm.sim_tick()
         assert sm.head(0) == sm.INVALID
         assert sm.head(1) == sm.INVALID
 
@@ -174,6 +181,7 @@ class TestStorageManagerReset:
         sm.alloc(0)
         sm.sim_tick()
         sm.reset_storage()  # tid=None means all
+        sm.sim_tick()
         assert sm.head(0) == sm.INVALID
 
 
@@ -225,10 +233,11 @@ class TestStorageManagerPendingAllocs:
 
     def test_reset_clears_pending(self):
         """reset() should clear pending allocations and reservations."""
-        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry, max_allocs_per_cycle=2)
+        sm = make_storage_manager(depth=4, num_threads=1, entry_factory=_make_entry, max_allocs_per_cycle=2, max_resets_per_cycle=1)
         sm.alloc(0)
         sm.alloc(0)
         sm.reset_storage()
+        sm.sim_tick()
         assert sm._pa_count == 0
         assert sm._reserved_count == 0
         assert sm.head(0) == sm.INVALID

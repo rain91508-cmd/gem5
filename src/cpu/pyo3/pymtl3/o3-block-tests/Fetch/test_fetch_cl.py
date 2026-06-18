@@ -615,7 +615,7 @@ class TestSquashAtFetchCL:
         pt._pc = 0x1000
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
-        pt.latch_state()  # Commit next-cycle queue to current state
+        pt.sim_tick()  # Commit next-cycle queue to current state
         assert pt.get_fetch_queue_size() == 2
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True

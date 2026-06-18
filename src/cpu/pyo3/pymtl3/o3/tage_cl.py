@@ -176,7 +176,7 @@ class TAGECL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: TAGEChkptEntry(),
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=hist_depth,
         )
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
